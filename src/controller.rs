@@ -1250,12 +1250,10 @@ impl Controller {
         }
     }
 
-    /// Handles Ctrl+Z: while a remove on the open playlist waits on the server, holds the undo
-    /// for that latest remove instead of falling through to an older edit (C71 M1).
+    /// Handles Ctrl+Z: while any remove for this account waits on the server, holds the undo
+    /// for the latest waiting remove instead of falling through to an older edit (C71 M1/F1).
     pub fn undo_shortcut(self: &Rc<Self>) {
-        if let Some(id) = self.page.borrow().playlist.as_ref().map(|p| p.id.clone())
-            && self.want_pending_remove_undo(&id)
-        {
+        if self.want_pending_remove_undo() {
             return;
         }
         self.undo_last();

@@ -503,8 +503,8 @@ impl Controller {
         self.own_lists.pending_removes.borrow_mut().finish(number)
     }
 
-    pub(crate) fn want_pending_remove_undo(&self, playlist_id: &str) -> bool {
-        self.own_lists.pending_removes.borrow_mut().want_undo(playlist_id)
+    pub(crate) fn want_pending_remove_undo(&self) -> bool {
+        self.own_lists.pending_removes.borrow_mut().want_undo()
     }
 
     pub(crate) fn cancel_playlist_removes(&self, playlist_id: &str) {

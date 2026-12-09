@@ -3500,3 +3500,90 @@ fn c71_s3_local_playlist_delete_cancels_waiting_remove_and_its_timer() {
     rig.settle();
     assert_eq!(rig.toast(), "Playlist deleted");
 }
+
+/// C71 F1: Ctrl+Z after leaving the playlist while a remove waits still marks that waiting
+/// remove instead of falling through to an older edit, and puts it back once confirmed.
+#[test]
+fn c71_f1_ctrl_z_after_leaving_playlist_holds_undo_for_waiting_remove() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    // Remove alder and settle (arms Undo for alder).
+    ctl.open_track_menu(rig.row_of("alder"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("alder removed", |_| rig.shown() == ids(&["birch", "cedar"]));
+
+    // Start held remove of birch, navigate away from the playlist, then press Ctrl+Z.
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    rig.open(Route::Settings);
+    rig.settle();
+
+    ctl.undo_shortcut();
+    rig.settle();
+    assert_eq!(rig.lib().playlist, ids(&["birch", "cedar"]), "Ctrl+Z off-page must not restore alder");
+
+    // Server confirms birch's removal -> birch is immediately put back with "Put back", alder stays gone.
+    rig.release(write, Release::Answer);
+    rig.until("birch put back with Put back toast", |_| {
+        rig.toast() == "Put back" && rig.lib().playlist == ids(&["birch", "cedar"])
+    });
+    assert_eq!(rig.lib().playlist, ids(&["birch", "cedar"]));
+}
+
+/// C71 F5: Play on a full online artist page when unreachable is set (but Offline mode setting
+/// is off) still asks getAlbum and fails loudly with the queue untouched.
+#[test]
+fn c71_f5_play_on_full_artist_page_with_unreachable_flag_and_offline_setting_off_asks_album_and_fails_loudly() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let mut local_song = song("alder");
+    local_song.album_id = "al-1".into();
+    local_song.artist_id = "art-1".into();
+    local_song.album = "Long Hours".into();
+    let dl_dir = rig.folder.join("dl-f5");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(dl_dir.join("alder.mp3"), b"fake-audio").unwrap();
+    let entry = crate::downloads::Entry { song: local_song, file: "alder.mp3".into(), bytes: 10, at: 1 };
+    std::fs::write(crate::downloads::index_file(&dl_dir, "test"), serde_json::to_vec(&[entry]).unwrap()).unwrap();
+    *ctl.downloads.borrow_mut() = crate::downloads::Downloads::load(dl_dir, "test");
+
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("full online artist page loaded", |_| !ctl.page.borrow().local && ctl.page.borrow().title == "Slow Signal");
+
+    // Mark server unreachable while Offline mode setting stays off.
+    ctl.set_unreachable(true);
+    assert!(ctl.is_offline() && !ctl.settings.borrow().offline);
+
+    let asks_before = rig.asked("/rest/getAlbum");
+    rig.hold("/rest/getAlbum", 1);
+    ctl.play_page(true);
+    let held = rig.held("/rest/getAlbum");
+    assert_eq!(rig.asked("/rest/getAlbum"), asks_before + 1, "full artist page must ask getAlbum when Offline setting is off");
+    rig.release(held, Release::Close);
+    rig.until("error toast shown", |_| rig.toast().contains("Can't reach the server"));
+    assert!(ctl.playback.borrow().order.is_empty(), "queue must stay untouched on getAlbum failure");
+}
+
+/// C71 F6: Turning Offline mode off while an uncached fallback artist page is open refreshes it
+/// immediately to the full online artist page with Popular.
+#[test]
+fn c71_f6_turning_offline_mode_off_with_fallback_artist_page_open_loads_popular() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().top_songs = ids(&["alder", "birch"]);
+
+    ctl.set_offline_mode(true);
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("offline fallback artist page loaded", |_| ctl.page.borrow().local && ctl.page.borrow().label == "Artist");
+    assert_ne!(ctl.page.borrow().tracks_title, "Popular");
+
+    // Turn Offline mode off without leaving the page -> full page with Popular loads.
+    ctl.set_offline_mode(false);
+    rig.until("full artist page with Popular loaded after turning Offline off", |_| {
+        !ctl.page.borrow().local && ctl.page.borrow().tracks_title == "Popular" && !ctl.page.borrow().songs.is_empty()
+    });
+}

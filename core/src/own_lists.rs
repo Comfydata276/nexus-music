@@ -611,10 +611,10 @@ impl PendingRemovals {
         self.waiting.remove(&number)
     }
 
-    /// Holds Ctrl+Z for the latest waiting removal on `playlist_id` (C71 M1). Returns whether a
-    /// waiting removal on that playlist took the shortcut.
-    pub fn want_undo(&mut self, playlist_id: &str) -> bool {
-        let Some(&latest) = self.waiting.iter().filter(|(_, (id, _, _))| id == playlist_id).map(|(n, _)| n).max() else {
+    /// Holds Ctrl+Z for the latest waiting removal across all playlists (C71 M1/F1). Returns
+    /// whether any waiting removal took the shortcut.
+    pub fn want_undo(&mut self) -> bool {
+        let Some(&latest) = self.waiting.keys().max() else {
             return false;
         };
         if let Some(entry) = self.waiting.get_mut(&latest) {

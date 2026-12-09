@@ -78,10 +78,9 @@ fn pending_removals_ignore_same_song_hold_undo_for_latest_and_clear_on_delete() 
     assert_eq!(pending.start(4, "p", vec![("a".into(), 1), ("c".into(), 0)]), vec![("c".into(), 0)]);
     assert_eq!(pending.pending_places("p", &ids), [0, 3].into_iter().collect());
 
-    // Ctrl+Z (want_undo) marks only the latest waiting removal on that playlist (4, not 1),
-    // and returns false on another playlist with no waiting removal (M1).
-    assert!(!pending.want_undo("other"));
-    assert!(pending.want_undo("p"));
+    // Ctrl+Z (want_undo) marks only the highest waiting edit across all playlists (4, not 1),
+    // and returns false only when nothing is waiting (M1/F1).
+    assert!(pending.want_undo());
     assert_eq!(pending.finish(1), Some(("p".into(), vec![("a".into(), 0)], false)));
     let after_first = ["a", "b", "c"];
     // Now "a" is settled, so another copy of "a" can be claimed again.
@@ -89,9 +88,10 @@ fn pending_removals_ignore_same_song_hold_undo_for_latest_and_clear_on_delete() 
     assert_eq!(pending.finish(4), Some(("p".into(), vec![("c".into(), 0)], true)));
     assert_eq!(pending.pending_places("p", &after_first), [0].into_iter().collect());
 
-    // Delete clears all waiting edits on that playlist.
+    // Delete clears all waiting edits on that playlist; then want_undo returns false.
     assert_eq!(pending.clear_playlist("p"), vec![5]);
     assert!(pending.pending_places("p", &after_first).is_empty());
+    assert!(!pending.want_undo());
 }
 
 #[test]

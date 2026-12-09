@@ -296,6 +296,9 @@ impl Controller {
         } else {
             // Find out whether the server is really there before assuming so.
             self.check_connection();
+            if self.page.borrow().local {
+                self.refresh_page();
+            }
         }
     }
 

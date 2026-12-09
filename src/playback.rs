@@ -3095,7 +3095,7 @@ impl Controller {
             crate::pages::PlaySource::Albums(ids) => {
                 let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
                 let choice = self.link_choice();
-                let use_local = local_page || self.is_offline();
+                let use_local = local_page || self.settings.borrow().offline;
                 let downloads = if use_local { self.downloads.borrow().songs() } else { Vec::new() };
                 self.request(
                     move |client| {
