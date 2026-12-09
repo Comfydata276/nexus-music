@@ -383,7 +383,8 @@ impl Controller {
         if !owed {
             return;
         }
-        let moment = if forced { Moment::Forced } else { Moment::Changed };
+        let playing = !self.playback.borrow().source_list.is_empty() && self.playback.borrow().source == key;
+        let moment = if forced { Moment::Forced } else if playing && self.on_screen_key().as_deref() != Some(key) { Moment::Playing } else { Moment::Changed };
         if key == SIDEBAR {
             match self.list_ask(SIDEBAR, moment) {
                 Some(ticket) => self.read_sidebar(ticket),
@@ -678,6 +679,19 @@ impl Controller {
         {
             self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
+    }
+
+    /// A peer sent a live playlist hint over the link (C72).
+    pub(crate) fn playlist_hint_received(self: &Rc<Self>, hint: nexus_core::link::message::PlaylistHint) {
+        if self.client().is_none() { return; }
+        let on_screen = self.on_screen_key();
+        let playing = { let pb = self.playback.borrow(); (!pb.source_list.is_empty() && pb.source.starts_with("playlist:")).then(|| pb.source.clone()) };
+        for key in rule::playlist_hint_keys(&hint, on_screen.as_deref(), playing.as_deref()) {
+            let Some(ticket) = self.list_ask(&key, Moment::Hint) else { continue };
+            if key == SIDEBAR { self.read_sidebar(ticket); }
+            else if let Some(route) = own_route(&key) { self.read_list(route, key, ticket, Stage::of(ticket, Stage::List)); }
+        }
+        self.arm_list_check();
     }
 
     /// The pointer rests on a link to a playlist with no kept copy: it is read ahead of the

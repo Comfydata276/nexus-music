@@ -3587,3 +3587,194 @@ fn c71_f6_turning_offline_mode_off_with_fallback_artist_page_open_loads_popular(
         !ctl.page.borrow().local && ctl.page.borrow().tracks_title == "Popular" && !ctl.page.borrow().songs.is_empty()
     });
 }
+
+/// C72: a received playlist hint updates the side bar, the open playlist page, and an off-screen
+/// playlist the queue follows, without queueing any outgoing hint (no echo).
+#[test]
+fn c72_received_hint_updates_sidebar_open_playlist_and_playing_queue_without_echo() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    ctl.reload_playlists();
+    rig.until("side bar has Porch (2)", |_| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch" && p.song_count == 2)
+    });
+
+    // External rename + add on server; hint arrives without waiting 30 s.
+    {
+        let mut lib = rig.lib();
+        lib.name = "Veranda".into();
+        lib.playlist = ids(&["alder", "birch", "cedar"]);
+    }
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    rig.until("side bar and open page updated from hint", |_| {
+        rig.shown() == ids(&["alder", "birch", "cedar"])
+            && ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Veranda" && p.song_count == 3)
+    });
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "received hint must never echo to outbox");
+
+    // Queue playing from playlist:p while user is on Settings (off-screen).
+    ctl.play_page(true);
+    rig.until("queue started from playlist:p", |_| {
+        ctl.playback.borrow().source == "playlist:p" && ctl.playback.borrow().queue.len() == 3
+    });
+    rig.open(Route::Settings);
+    rig.settle();
+    rig.lib().playlist = ids(&["alder", "birch", "cedar", "dogwood"]);
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    rig.until("off-screen playing queue updated from hint", |_| {
+        ctl.playback.borrow().queue.iter().any(|s| s.id == "dogwood")
+    });
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "off-screen hint read must never echo");
+}
+
+/// C72: a playlist hint arriving while an own edit is waiting defers until the edit settles
+/// and then reads once, taking the server's merged truth.
+#[test]
+fn c72_hint_while_own_edit_waits_defers_until_settlement_and_reads_once() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+
+    // Hint arrives while remove waits (reads.changing > 0): must NOT fire a racing getPlaylist now.
+    let gets_before = rig.asked("/rest/getPlaylist");
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), gets_before, "hint must defer while own edit waits");
+
+    // Another device added dogwood; our remove confirms -> settles and reads merged truth once.
+    rig.lib().playlist.push("dogwood".into());
+    rig.release(write, Release::Answer);
+    rig.until("merged truth shown after own edit settles", |_| {
+        rig.shown() == ids(&["alder", "cedar", "dogwood"])
+    });
+}
+
+/// C72: a playlist hint arriving while a read is already in flight triggers one trailing read
+/// as soon as the in-flight read completes.
+#[test]
+fn c72_hint_during_inflight_read_triggers_one_trailing_read() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+
+    // Hold a periodic read (carrying old 2-song snapshot), then mutate server and deliver hint.
+    rig.hold("/rest/getPlaylist", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let inflight = rig.held("/rest/getPlaylist");
+    rig.lib().playlist = ids(&["alder", "birch", "cedar"]);
+    let gets_during = rig.asked("/rest/getPlaylist");
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    assert_eq!(rig.asked("/rest/getPlaylist"), gets_during, "no second concurrent read while one is out");
+
+    // Releasing the old read triggers exactly one trailing read that brings in cedar.
+    rig.release(inflight, Release::Answer);
+    rig.until("trailing read picked up cedar", |_| rig.shown() == ids(&["alder", "birch", "cedar"]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), gets_during + 1, "exactly one trailing read");
+}
+
+/// C72: a playlist hint for a playlist deleted elsewhere retires the open page and drops it
+/// from the side bar without waiting 30 s.
+#[test]
+fn c72_hint_for_deleted_playlist_retires_open_page_and_sidebar() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    ctl.reload_playlists();
+    rig.until("side bar lists Porch", |_| ctl.playlists.borrow().iter().any(|p| p.id == "p"));
+
+    rig.lib().deleted = true;
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("open playlist retired and side bar cleared", |_| {
+        view.get_error() == "This playlist has been deleted." && ctl.playlists.borrow().is_empty()
+    });
+}
+
+/// C72: a playlist hint is ignored while Offline, while the window is hidden, and late reads
+/// from before an account switch are dropped.
+#[test]
+fn c72_hint_ignored_when_offline_hidden_or_after_account_switch() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    ctl.reload_playlists();
+    rig.until("side bar loaded", |_| ctl.playlists.borrow().len() == 1);
+
+    // Offline mode: hint sends zero server requests.
+    ctl.set_offline_mode(true);
+    let asks = rig.asked("/rest/getPlaylists") + rig.asked("/rest/getPlaylist");
+    ctl.playlist_hint_received(PlaylistHint::All);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylists") + rig.asked("/rest/getPlaylist"), asks, "offline must ask nothing");
+    ctl.set_offline_mode(false);
+    rig.settle();
+
+    // Account switch while a hint-started getPlaylists is in flight: stale reply dropped.
+    rig.lib().name = "Old Account List".into();
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
+    let held = rig.held("/rest/getPlaylists");
+    ctl.playlists.borrow_mut().clear();
+    ctl.turn.set(ctl.turn.get().wrapping_add(1));
+    ctl.new_list_turn();
+    rig.release(held, Release::Answer);
+    rig.settle();
+    assert!(ctl.playlists.borrow().is_empty(), "stale hint read after account switch must be dropped");
+}
+
+/// C72: only server-confirmed writes queue outgoing playlist hints; refusals, zero-writes, and
+/// periodic polls queue nothing.
+#[test]
+fn c72_only_confirmed_writes_send_hints_never_refusals_zero_writes_or_polls() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    // 1. Periodic poll queues no hint.
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.settle();
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "poll must not queue a hint");
+
+    // 2. Server refusal on remove queues no hint.
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let refused = rig.held("/rest/updatePlaylist");
+    rig.release(refused, Release::Refuse(50));
+    rig.until("refusal toast", |_| rig.toast().contains("Not removed"));
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "refused write must not queue a hint");
+
+    // 3. Zero-write (song already gone elsewhere) queues no hint.
+    rig.lib().playlist = ids(&["alder", "cedar"]);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("zero-write reconciled", |_| rig.shown() == ids(&["alder", "cedar"]));
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "zero-write must not queue a hint");
+
+    // 4. Confirmed remove queues a hint ONLY after server confirms (never at press).
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("cedar"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let held = rig.held("/rest/updatePlaylist");
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "never queued at press before server answers");
+    rig.release(held, Release::Answer);
+    rig.until("cedar removed", |_| rig.shown() == ids(&["alder"]));
+    let hint = ctl.link.playlist_outbox.borrow_mut().take(crate::nexus::link_now_ms() + 200, 1);
+    assert_eq!(hint, Some(PlaylistHint::Ids(vec!["p".into()])));
+}

@@ -1376,6 +1376,7 @@ impl Controller {
                     move |ctl, result| match result {
                         Ok((playlist, ids)) => {
                             let at = chrono::Utc::now().timestamp();
+                            ctl.link_playlist_settled(Some(&playlist.id));
                             ctl.change_added(move |added| {
                                 added.create(&playlist.id, &ids, at);
                                 true
@@ -1423,6 +1424,7 @@ impl Controller {
                                 ctl.playlist_renamed_here(&renamed.0, &renamed.1);
                                 ctl.list_outdated(&key);
                                 ctl.sidebar_changed();
+                                ctl.link_playlist_settled(Some(&renamed.0));
                             }
                             Err(e) => {
                                 ctl.sidebar_changed();
@@ -1461,6 +1463,7 @@ impl Controller {
                     ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
                     if let Route::Playlist(id) = &page {
                         let id = id.clone();
+                        ctl.link_playlist_settled(Some(&id));
                         ctl.change_added(move |added| {
                             added.forget(&id);
                             false
@@ -1587,10 +1590,12 @@ impl Controller {
             move |ctl, result| match result {
                 Ok((playlist_id, ids)) => {
                     let at = chrono::Utc::now().timestamp();
+                    let hinted = playlist_id.clone();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
                         true
                     });
+                    ctl.link_playlist_settled(Some(&hinted));
                     // (Answered after the limit said it was not added: the server's truth is
                     // read again, and nothing more said.)
                     if !ctl.edit_answered(number, &key) {
