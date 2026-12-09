@@ -499,8 +499,12 @@ impl Controller {
         self.own_lists.pending_removes.borrow_mut().start(number, playlist_id, chosen)
     }
 
-    pub(crate) fn finish_pending_remove(&self, number: u64, removed: bool) -> Option<(String, Vec<(String, usize)>)> {
-        self.own_lists.pending_removes.borrow_mut().finish(number, removed)
+    pub(crate) fn finish_pending_remove(&self, number: u64) -> Option<(String, Vec<(String, usize)>, bool)> {
+        self.own_lists.pending_removes.borrow_mut().finish(number)
+    }
+
+    pub(crate) fn want_pending_remove_undo(&self, playlist_id: &str) -> bool {
+        self.own_lists.pending_removes.borrow_mut().want_undo(playlist_id)
     }
 
     pub(crate) fn cancel_playlist_removes(&self, playlist_id: &str) {
@@ -513,6 +517,7 @@ impl Controller {
             self.own_lists.at_limit.borrow_mut().remove(&number);
             self.own_lists.edit_limits.borrow_mut().answered(number);
             self.own_lists.lists.borrow_mut().changed(&key);
+            self.own_lists.lists.borrow_mut().changed(SIDEBAR);
         }
         self.arm_edit_timer();
     }
@@ -537,9 +542,13 @@ impl Controller {
         self.arm_list_check();
     }
 
-    /// The playlist `key` was deleted: its copies go, and none is made again.
+    /// The playlist `key` was deleted: its copies go, waiting removes and their timers are
+    /// cancelled, and no copy is made again.
     pub(crate) fn list_deleted(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().deleted(key);
+        if let Some(id) = key.strip_prefix("playlist:") {
+            self.cancel_playlist_removes(id);
+        }
         self.cache.borrow_mut().remove(key);
         let Some((owner, dir)) = self.list_owner() else { return };
         self.own_lists.copies.retire(&owner, key);
@@ -1159,7 +1168,6 @@ impl Controller {
     pub(crate) fn playlist_gone(self: &Rc<Self>, key: &str) {
         self.list_deleted(key);
         let Some(id) = key.strip_prefix("playlist:") else { return };
-        self.cancel_playlist_removes(id);
         let listed = {
             let mut playlists = self.playlists.borrow_mut();
             let before = playlists.len();

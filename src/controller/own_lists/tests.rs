@@ -53,6 +53,8 @@ struct Library {
     playlist: Vec<String>,
     /// The songs of the album "a".
     album: Vec<String>,
+    /// Popular songs returned by `/rest/getTopSongs`.
+    top_songs: Vec<String>,
     name: String,
     deleted: bool,
     /// Requests by path ("/rest/getStarred2"), counted.
@@ -114,7 +116,7 @@ impl Library {
                 r#""artist":{"id":"art-1","name":"Slow Signal","coverArt":"ar-1","album":[{"id":"al-1","name":"Long Hours","artist":"Slow Signal","artistId":"art-1","year":2023}]}"#.into(),
             ),
             "/rest/getArtistInfo2" => Reply::Ok(r#""artistInfo2":{"biography":""}"#.into()),
-            "/rest/getTopSongs" => Reply::Ok(r#""topSongs":{"song":[]}"#.into()),
+            "/rest/getTopSongs" => Reply::Ok(format!(r#""topSongs":{{"song":[{}]}}"#, entries(&self.top_songs, false))),
             "/rest/getSong" => {
                 let liked = self.liked.iter().any(|liked| liked == id);
                 Reply::Ok(format!(r#""song":{}"#, entries(&[id.to_string()], liked)))
@@ -3244,4 +3246,257 @@ fn c71_r3_playlist_deleted_elsewhere_while_remove_waits_retires_page_without_not
     ctl.edits_due();
     rig.settle();
     assert_eq!(rig.toast(), toast_before, "cancelled timeout must not fire");
+}
+
+/// C71 M1 (order 1): Ctrl+Z while a remove waits must never undo an older edit; once the
+/// server says yes to the waiting remove, it is undone at once with one toast ("Put back").
+#[test]
+fn c71_m1_ctrl_z_while_remove_waits_holds_undo_for_latest_remove_without_undoing_older_edit() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    // First remove settles and arms Undo for "alder".
+    ctl.open_track_menu(rig.row_of("alder"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("alder removed", |_| rig.shown() == ids(&["birch", "cedar"]));
+    assert!(rig.toast().contains("Removed from the playlist"));
+
+    // Start removing "birch" while updatePlaylist is held, then press Ctrl+Z.
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+
+    ctl.undo_shortcut();
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["birch", "cedar"]), "Ctrl+Z must not undo older edit (alder)");
+    assert_eq!(rig.lib().playlist, ids(&["birch", "cedar"]), "server must still not have alder back");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "birch stays dimmed while waiting");
+
+    // Server confirms birch's removal -> immediately undone ("Put back"), alder stays removed.
+    rig.release(write, Release::Answer);
+    rig.until("birch put back on server and toast says Put back", |_| {
+        rig.toast() == "Put back" && rig.lib().playlist == ids(&["birch", "cedar"]) && !ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing
+    });
+    assert_eq!(rig.shown(), ids(&["birch", "cedar"]), "birch stays restored and alder stays gone");
+}
+
+/// C71 M1 (order 2): Ctrl+Z while a remove waits, then the remove times out -> older edit is
+/// never undone, the waiting row un-dims with the timeout toast.
+#[test]
+fn c71_m1_ctrl_z_while_remove_waits_then_timeout_does_not_undo_older_edit() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    ctl.open_track_menu(rig.row_of("alder"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("alder removed", |_| rig.shown() == ids(&["birch", "cedar"]));
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let _write = rig.held("/rest/updatePlaylist");
+
+    ctl.undo_shortcut();
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["birch", "cedar"]), "older edit must not be undone");
+
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Not removed from the playlist. The server didn't answer in time.");
+    assert_eq!(rig.shown(), ids(&["birch", "cedar"]), "alder stays removed, birch stays present");
+    assert!(!ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+}
+
+/// C71 M2(a): hover prefetch during an outage must never store a fallback artist page in the
+/// memory cache; opening after recovery asks the server and shows Popular.
+#[test]
+fn c71_m2a_prefetch_during_outage_does_not_cache_fallback_artist_page() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().top_songs = ids(&["alder", "birch"]);
+
+    rig.hold("/rest/getArtist", 1);
+    ctl.prefetch(Route::Artist("art-1".into()));
+    let held = rig.held("/rest/getArtist");
+    rig.release(held, Release::Close);
+    rig.until("prefetch finished", |_| !ctl.prefetching.borrow().contains("artist:art-1"));
+    assert!(!ctl.cache.borrow().contains_key("artist:art-1"), "fallback artist page must never enter memory cache");
+
+    // Server recovered: opening the artist asks the server and loads Popular.
+    let asked = rig.asked("/rest/getArtist");
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("full artist page with Popular loaded", |_| {
+        !ctl.page.borrow().local && ctl.page.borrow().tracks_title == "Popular" && !ctl.page.borrow().songs.is_empty()
+    });
+    assert!(rig.asked("/rest/getArtist") > asked, "server must be asked after outage prefetch");
+}
+
+/// C71 M2(b): a network failure behind an artist fallback still reaches the connection check
+/// (`set_unreachable(true)`), and recovery refreshes the open artist page with Popular.
+#[test]
+fn c71_m2b_artist_fallback_on_network_error_marks_unreachable_and_recovers_with_popular() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().top_songs = ids(&["alder"]);
+
+    rig.hold("/rest/getArtist", 1);
+    rig.open(Route::Artist("art-1".into()));
+    let held = rig.held("/rest/getArtist");
+    rig.release(held, Release::Close);
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("fallback artist shown and server marked unreachable", |_| {
+        !view.get_loading() && ctl.page.borrow().local && ctl.unreachable.get()
+    });
+    assert_eq!(view.get_error(), "");
+
+    // Server back: connection check succeeds and recovery refreshes the open artist page with Popular.
+    ctl.check_connection();
+    rig.until("artist page refreshed with Popular after recovery", |_| {
+        !ctl.unreachable.get() && !ctl.page.borrow().local && ctl.page.borrow().tracks_title == "Popular" && !ctl.page.borrow().songs.is_empty()
+    });
+}
+
+/// C71 M3: Play on a full online artist page with a failed album lookup shows the failure and
+/// leaves the queue untouched (no silent partial local queue); fallback/offline plays locally.
+#[test]
+fn c71_m3_play_on_full_online_artist_page_fails_loudly_without_partial_queue_while_fallback_plays_local() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let mut local_song = song("alder");
+    local_song.album_id = "al-1".into();
+    local_song.artist_id = "art-1".into();
+    local_song.album = "Long Hours".into();
+    let dl_dir = rig.folder.join("dl-m3");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    std::fs::write(dl_dir.join("alder.mp3"), b"fake-audio").unwrap();
+    let entry = crate::downloads::Entry { song: local_song.clone(), file: "alder.mp3".into(), bytes: 10, at: 1 };
+    std::fs::write(crate::downloads::index_file(&dl_dir, "test"), serde_json::to_vec(&[entry]).unwrap()).unwrap();
+    *ctl.downloads.borrow_mut() = crate::downloads::Downloads::load(dl_dir, "test");
+
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("online artist page loaded", |_| !ctl.page.borrow().local && ctl.page.borrow().title == "Slow Signal");
+
+    // Fail getAlbum on the full online page -> toast reports error, queue stays empty.
+    rig.hold("/rest/getAlbum", 1);
+    ctl.play_page(true);
+    let held = rig.held("/rest/getAlbum");
+    rig.release(held, Release::Close);
+    rig.until("failure toast shown", |_| rig.toast().contains("Can't reach the server"));
+    assert!(ctl.playback.borrow().order.is_empty(), "online album lookup failure must leave queue untouched");
+
+    // Offline fallback page (uncached): Play uses local album songs without hitting getAlbum.
+    ctl.invalidate("artist:art-1");
+    ctl.set_offline_mode(true);
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("offline fallback artist page loaded", |_| ctl.page.borrow().local && ctl.page.borrow().can_play);
+    let album_asks = rig.asked("/rest/getAlbum");
+    ctl.play_page(true);
+    rig.until("fallback artist page plays local album songs", |_| !ctl.playback.borrow().order.is_empty());
+    assert_eq!(rig.asked("/rest/getAlbum"), album_asks, "offline fallback must not call getAlbum");
+}
+
+/// C71 S1: a second remove of the same song id while the first waits is ignored; a zero-write
+/// outcome (song already gone elsewhere) un-dims and re-reads without "Removed" or Undo.
+#[test]
+fn c71_s1_duplicate_song_ignored_while_waiting_and_zero_write_ends_without_removed_toast() {
+    let rig = Rig::new(&[], &["alder", "birch", "alder", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "alder", "cedar"]);
+
+    let alder_rows: Vec<usize> = ctl.tracks_model.iter().enumerate().filter_map(|(r, t)| (t.id == "alder").then_some(r)).collect();
+    assert_eq!(alder_rows.len(), 2, "two copies of alder shown");
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(alder_rows[0], 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    assert!(ctl.tracks_model.row_data(alder_rows[0]).unwrap().removing);
+
+    // Second remove of the other copy of "alder" while the first waits is ignored.
+    let writes_before = rig.asked("/rest/updatePlaylist");
+    ctl.open_track_menu(alder_rows[1], 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.settle();
+    assert!(!ctl.tracks_model.row_data(alder_rows[1]).unwrap().removing, "second copy of same song must be ignored while first waits");
+    rig.release(write, Release::Answer);
+    rig.until("one alder removed", |_| rig.shown().len() == 3);
+    assert_eq!(rig.asked("/rest/updatePlaylist"), writes_before, "no second write for ignored duplicate");
+    assert_eq!(rig.lib().playlist.iter().filter(|id| id.as_str() == "alder").count(), 1, "surviving alder untouched on server");
+
+    // Zero-write outcome: another device already removed "birch" on server before our worker reads it.
+    *ctl.undo.borrow_mut() = None;
+    ctl.toast("Ready");
+    rig.lib().playlist = ids(&["alder", "cedar"]);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("page re-read to server truth", |_| rig.shown() == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert!(!rig.toast().contains("Removed"), "zero-write must not claim Removed: {}", rig.toast());
+    assert!(ctl.undo.borrow().is_none(), "zero-write must not arm Undo");
+}
+
+/// C71 S2: a remove fences the side bar count through settlement and asks for a fresh side bar
+/// listing afterward so a pre-write listing cannot revert the count.
+#[test]
+fn c71_s2_remove_fences_stale_sidebar_listing_and_refreshes_sidebar_after_settlement() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.song_count);
+    ctl.reload_playlists();
+    rig.until("side bar has 3", |_| listed() == Some(3));
+
+    // Hold a pre-write getPlaylists (count 3) before starting the remove.
+    rig.hold("/rest/getPlaylists", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let stale_sidebar = rig.held("/rest/getPlaylists");
+
+    // Remove birch and let it settle -> count drops to 2 and a fresh getPlaylists runs.
+    let before_fresh = rig.asked("/rest/getPlaylists");
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("birch removed and fresh sidebar asked", |_| {
+        rig.shown() == ids(&["alder", "cedar"]) && listed() == Some(2) && rig.asked("/rest/getPlaylists") > before_fresh
+    });
+
+    // Release the pre-write getPlaylists (which carried count 3): fenced, must not revert count to 3!
+    rig.release(stale_sidebar, Release::Answer);
+    rig.settle();
+    assert_eq!(listed(), Some(2), "pre-write sidebar listing must not revert count to 3");
+}
+
+/// C71 S3: deleting the playlist on this PC cancels waiting removes and their timers so no
+/// "Not removed…" can follow "Playlist deleted".
+#[test]
+fn c71_s3_local_playlist_delete_cancels_waiting_remove_and_its_timer() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let held_remove = rig.held("/rest/updatePlaylist");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+
+    // Delete the playlist locally via its menu.
+    ctl.list_deleted("playlist:p");
+    ctl.toast("Playlist deleted");
+
+    // Advancing past the 20 s limit must NOT fire "Not removed…".
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Playlist deleted", "cancelled remove timer must not say Not removed");
+
+    // Releasing the held remove late is also silent.
+    rig.release(held_remove, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.toast(), "Playlist deleted");
 }

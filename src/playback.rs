@@ -3081,9 +3081,9 @@ impl Controller {
         if !playing || self.is_playing_from(&key) {
             return self.set_playing(playing);
         }
-        let (source, context) = {
+        let (source, context, local_page) = {
             let page = self.page.borrow();
-            (page.play.clone(), page.context.clone())
+            (page.play.clone(), page.context.clone(), page.local)
         };
         // A sorted or filtered list plays as it's shown.
         let songs = self.visible_songs();
@@ -3095,30 +3095,29 @@ impl Controller {
             crate::pages::PlaySource::Albums(ids) => {
                 let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
                 let choice = self.link_choice();
-                let downloads = self.downloads.borrow().songs();
+                let use_local = local_page || self.is_offline();
+                let downloads = if use_local { self.downloads.borrow().songs() } else { Vec::new() };
                 self.request(
                     move |client| {
                         let mut all = Vec::new();
-                        let mut seen = std::collections::HashSet::new();
-                        for id in ids.iter().take(40) {
-                            match client.album(id) {
-                                Ok(album) => all.extend(album.songs),
-                                Err(crate::subsonic::ApiError::Network(_)) => {
-                                    let index = crate::search::current();
-                                    let mut local: Vec<Song> = index
-                                        .as_deref()
-                                        .map(|i| i.library.songs.as_slice())
-                                        .unwrap_or(&[])
-                                        .iter()
-                                        .chain(downloads.iter())
-                                        .filter(|s| s.album_id == *id && (s.id.is_empty() || seen.insert(s.id.clone())))
-                                        .cloned()
-                                        .collect();
-                                    local.sort_by_key(|s| (s.disc_number, s.track, s.title.to_lowercase()));
-                                    all.extend(local);
-                                }
-                                Err(e) => return Err(e),
+                        if use_local {
+                            let index = crate::search::current();
+                            let pool = index.as_deref().map(|i| i.library.songs.as_slice()).unwrap_or(&[]);
+                            let mut seen = std::collections::HashSet::new();
+                            for id in ids.iter().take(40) {
+                                let mut local: Vec<Song> = pool
+                                    .iter()
+                                    .chain(downloads.iter())
+                                    .filter(|s| s.album_id == *id && (s.id.is_empty() || seen.insert(s.id.clone())))
+                                    .cloned()
+                                    .collect();
+                                local.sort_by_key(|s| (s.disc_number, s.track, s.title.to_lowercase()));
+                                all.extend(local);
                             }
+                            return Ok(all);
+                        }
+                        for id in ids.iter().take(40) {
+                            all.extend(client.album(id)?.songs);
                         }
                         Ok(all)
                     },

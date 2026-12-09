@@ -18,8 +18,8 @@ pub const HIDES_SONGS: &str = "Some songs in this playlist are missing from your
 pub enum Outcome {
     /// Carried out (or there was nothing to do). `elsewhere` is whether the playlist had
     /// changed since the page took its copy; `before` is the playlist as the change was
-    /// worked out from.
-    Done { elsewhere: bool, before: Vec<String> },
+    /// worked out from; `changed` is whether a write was actually sent to the server.
+    Done { elsewhere: bool, before: Vec<String>, changed: bool },
     /// Nothing was sent: the playlist holds songs the server doesn't show, so a position or
     /// a whole new list would be taken to mean something other than what the page meant.
     HidesSongs,
@@ -35,23 +35,29 @@ pub fn carry_out(client: &Client, id: &str, expected: &[String], edit: &Edit) ->
         return Ok(Outcome::HidesSongs);
     }
     let now: Vec<String> = playlist.songs.into_iter().map(|song| song.id).collect();
-    match edit {
+    let changed = match edit {
         Edit::Remove(spots) => {
             let places = positions(&now, spots);
             if !places.is_empty() {
                 client.remove_many_from_playlist(id, &places)?;
+                true
+            } else {
+                false
             }
         }
         _ => {
             let next = apply(&now, edit);
             if next != now {
                 client.replace_playlist(id, &next)?;
+                true
+            } else {
+                false
             }
         }
-    }
+    };
     // (What the change did is worked out from `before` and the change itself, not read
     // back afterwards: a later read can show another device's change as well.)
-    Ok(Outcome::Done { elsewhere: now != expected, before: now })
+    Ok(Outcome::Done { elsewhere: now != expected, before: now, changed })
 }
 
 /// A playlist as a spreadsheet file: one line per song, with the column names Spotify
@@ -162,7 +168,7 @@ mod tests {
         stored.lock().unwrap().songs[0].1 = false;
         let shown = list("x a b c d");
         let outcome = carry_out(&client, "p1", &shown, &Edit::Remove(vec![spot(&shown, 2).unwrap()])).unwrap();
-        assert_eq!(outcome, Outcome::Done { elsewhere: false, before: list("x a b c d") });
+        assert_eq!(outcome, Outcome::Done { elsewhere: false, before: list("x a b c d"), changed: true });
         assert_eq!(held(&stored), list("x a c d"));
     }
 

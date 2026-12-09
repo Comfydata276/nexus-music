@@ -1102,19 +1102,26 @@ impl Controller {
         let turn = self.turn.get();
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
-        // A reading of the playlist asked meanwhile may not have this edit (C59).
+        // A reading of the playlist (and, for a remove, of the side bar count) asked meanwhile
+        // may not have this edit (C59, C71 S2).
         self.list_changing(&key);
+        if is_remove {
+            self.sidebar_changing();
+        }
         // Not answered by the limit, it ends as a refusal would (C66).
         self.edit_on_limit(number, {
             let id = id.clone();
             Box::new(move |ctl| {
                 ctl.list_changed(&format!("playlist:{id}"));
+                if is_remove {
+                    ctl.sidebar_changed();
+                }
                 ctl.playlist_edit_failed(&id, is_remove.then_some(number), own_lists::NO_ANSWER);
             })
         });
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
-            if let (Ok(Outcome::Done { before, .. }), Some(observed)) = (&result, &observed) {
+            if let (Ok(Outcome::Done { before, changed: true, .. }), Some(observed)) = (&result, &observed) {
                 match &edit {
                     Edit::Remove(spots) => {
                         let rows = crate::playlists::positions(before, spots);
@@ -1135,7 +1142,7 @@ impl Controller {
                 if !late && !is_remove {
                     ctl.list_changed(&key);
                 }
-                if let Ok(Outcome::Done { before, .. }) = &result {
+                if let Ok(Outcome::Done { before, changed: true, .. }) = &result {
                     let (id, before, at) = (id.clone(), before.clone(), chrono::Utc::now().timestamp());
                     ctl.change_added(move |added| match dates {
                         Some(dates) => added.restored(&id, &before, &edit, &dates, at),
@@ -1146,33 +1153,52 @@ impl Controller {
                     return;
                 }
                 match result {
-                    Ok(Outcome::Done { .. }) => {
+                    Ok(Outcome::Done { changed, .. }) => {
                         if let Some(undo_dates) = remove_dates {
-                            let Some((_, spots)) = ctl.finish_pending_remove(number, true) else { return };
+                            let Some((_, spots, undo_wanted)) = ctl.finish_pending_remove(number) else { return };
+                            if !changed {
+                                ctl.sync_removing();
+                                ctl.list_changed(&key);
+                                ctl.sidebar_changed();
+                                ctl.list_outdated(&key);
+                                return;
+                            }
                             let count = spots.len();
                             let before_songs = if ctl.page.borrow().playlist.as_ref().is_some_and(|p| p.id == id) {
                                 Some(ctl.page.borrow().songs.clone())
                             } else {
                                 ctl.kept_list(&key).map(|(_, p)| p.songs)
                             };
-                            if let Some(before) = before_songs {
+                            let armed = if let Some(before) = before_songs {
                                 let cur_ids: Vec<&str> = before.iter().map(|s| s.id.as_str()).collect();
                                 let places = nexus_core::own_lists::places_of(&cur_ids, &spots);
                                 let dates = if places.len() == undo_dates.len() { undo_dates } else { ctl.added.borrow().undo_dates(&id, &before, &places) };
                                 *ctl.undo.borrow_mut() = Some((Instant::now(), Undo::Removed { playlist: id.clone(), before, places, dates }));
-                            }
+                                true
+                            } else {
+                                false
+                            };
                             ctl.playlist_edited_here(&id, own_lists::ListEdit::Remove(spots));
                             ctl.sync_removing();
-                            ctl.toast_with_undo(if count == 1 { "Removed from the playlist".into() } else { format!("{count} songs removed from the playlist") });
                             ctl.list_changed(&key);
+                            if undo_wanted && armed {
+                                ctl.list_changed(nexus_core::own_lists::SIDEBAR);
+                                ctl.undo_last();
+                            } else {
+                                ctl.sidebar_changed();
+                                ctl.toast_with_undo(if count == 1 { "Removed from the playlist".into() } else { format!("{count} songs removed from the playlist") });
+                                ctl.list_outdated(&key);
+                            }
+                            return;
                         }
                         ctl.list_outdated(&key);
                     }
                     Ok(Outcome::HidesSongs) => {
                         if is_remove {
-                            ctl.finish_pending_remove(number, false);
+                            ctl.finish_pending_remove(number);
                             ctl.sync_removing();
                             ctl.list_changed(&key);
+                            ctl.sidebar_changed();
                         }
                         let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
                         let mut undo = ctl.undo.borrow_mut();
@@ -1187,12 +1213,15 @@ impl Controller {
                         }
                     }
                     Err(crate::subsonic::ApiError::Server { code: 70, .. }) if is_remove => {
+                        ctl.finish_pending_remove(number);
                         ctl.list_changed(&key);
+                        ctl.sidebar_changed();
                         ctl.playlist_gone(&key);
                     }
                     Err(e) => {
                         if is_remove {
                             ctl.list_changed(&key);
+                            ctl.sidebar_changed();
                         }
                         ctl.playlist_edit_failed(&id, is_remove.then_some(number), &e.to_string());
                     }
@@ -1206,7 +1235,7 @@ impl Controller {
         let key = format!("playlist:{id}");
         match remove_number {
             Some(number) => {
-                self.finish_pending_remove(number, false);
+                self.finish_pending_remove(number);
                 self.sync_removing();
                 self.list_outdated(&key);
                 self.toast(format!("Not removed from the playlist. {why}"));
@@ -1219,6 +1248,17 @@ impl Controller {
                 }
             }
         }
+    }
+
+    /// Handles Ctrl+Z: while a remove on the open playlist waits on the server, holds the undo
+    /// for that latest remove instead of falling through to an older edit (C71 M1).
+    pub fn undo_shortcut(self: &Rc<Self>) {
+        if let Some(id) = self.page.borrow().playlist.as_ref().map(|p| p.id.clone())
+            && self.want_pending_remove_undo(&id)
+        {
+            return;
+        }
+        self.undo_last();
     }
 
     /// Takes back a clear while its toast is visible, or a playlist edit from the last minute.
@@ -3391,7 +3431,7 @@ impl Controller {
                 if ctl.turn.get() != turn {
                     return;
                 }
-                if let Ok(page) = page {
+                if let Ok(page) = page && !page.local {
                     ctl.remember(&key, Instant::now(), page);
                 }
             });
@@ -3585,24 +3625,29 @@ impl Controller {
                     });
                 }
             };
+            if matches!(route, Route::Artist(_)) && page.local {
+                post(move |ctl| {
+                    if !ctl.settings.borrow().offline {
+                        ctl.set_unreachable(true);
+                    }
+                    if !shown && ctl.nav.borrow().generation == generation {
+                        ctl.apply_page(page, scroll);
+                    }
+                });
+                return;
+            }
             if !shown {
                 // First paint as soon as the essentials are in; extras follow.
                 let page = page.clone();
                 let key = key.clone();
-                let keep_first = !(matches!(route, Route::Artist(_)) && page.local);
                 post(move |ctl| {
-                    if keep_first {
-                        ctl.remember(&key, Instant::now(), page.clone());
-                    }
+                    ctl.remember(&key, Instant::now(), page.clone());
                     ctl.observe_playlist(&page);
                     ctl.source_list_now(&key, &page.songs);
                     if ctl.nav.borrow().generation == generation {
                         ctl.apply_page(page, scroll);
                     }
                 });
-            }
-            if matches!(route, Route::Artist(_)) && page.local {
-                return;
             }
             // Extras that take a while are shown part by part as they come in. A search's are
             // shown while it is wanted: its page is on screen, or the same words are and it is
@@ -4989,7 +5034,7 @@ impl Controller {
             });
         });
         app.on_undo(|| {
-            with(|ctl| ctl.undo_last());
+            with(|ctl| ctl.undo_shortcut());
         });
         self.ui.global::<ui::Toast>().on_acted(|| {
             // "OK" on a kept link notice reads it (F16 M2); otherwise the toast's "Undo".
