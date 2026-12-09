@@ -243,8 +243,9 @@ impl Lists {
             Moment::Forced => true,
             Moment::Hover => seen.window_shown && age.is_none() && !backing_off,
             _ if backing_off => false,
-            // The side bar: when the window comes to the front, at most every 30 s, and after an
-            // own change to the playlists (one made while hidden is read on coming back).
+            // The side bar: when the window comes to the front or on the periodic check, at most
+            // every 30 s, and after an own change to the playlists (one made while hidden is read
+            // on coming back).
             _ if sidebar => match moment {
                 Moment::Changed if !seen.window_shown => {
                     reads.again = true;
@@ -252,7 +253,7 @@ impl Lists {
                     false
                 }
                 Moment::Changed => true,
-                Moment::Front => seen.window_shown && (reads.again || age.is_none_or(|age| age >= SIDEBAR_EVERY_MS)),
+                Moment::Front | Moment::Tick => seen.window_shown && (reads.again || age.is_none_or(|age| age >= SIDEBAR_EVERY_MS)),
                 _ => false,
             },
             Moment::Playing => seen.window_shown,
@@ -490,7 +491,7 @@ impl Lists {
     /// When the app is next to check whether `key` is due ([`Moment::Tick`]), if at all: never
     /// while it is not on screen in a shown window, offline, or gone.
     pub fn next_check_ms(&self, key: &str, now_ms: u64, seen: Seen) -> Option<u64> {
-        if seen.offline || !seen.on_screen || !seen.window_shown || key == SIDEBAR {
+        if seen.offline || !seen.on_screen || !seen.window_shown {
             return None;
         }
         let Some(reads) = self.reads.get(key) else { return Some(now_ms) };
@@ -500,11 +501,12 @@ impl Lists {
         if let Some(out) = reads.out {
             return out.started_ms.map(|started| started.saturating_add(ASK_LOST_MS));
         }
+        let every = if key == SIDEBAR { SIDEBAR_EVERY_MS } else { LOOK_EVERY_MS };
         let mut at = match reads.read_at_ms {
             None => now_ms,
             Some(read) if reads.again => read.min(now_ms),
             Some(read) if reads.owed => read.saturating_add(FRESH_MS),
-            Some(read) => read.saturating_add(LOOK_EVERY_MS),
+            Some(read) => read.saturating_add(every),
         };
         if let Some(until) = reads.backoff_until_ms {
             at = at.max(until);
@@ -575,6 +577,77 @@ impl EditLimits {
 
     /// Another account's turn: no edit of the last one is answered or said to have failed.
     pub fn forget(&mut self) {
+        self.waiting.clear();
+    }
+}
+
+/// Playlist row removals waiting on the server (C71 R3), keyed by their [`EditLimits`] number.
+/// Each entry holds the playlist id and the song occurrences `(song_id, occurrence)` waiting to
+/// be removed.
+#[derive(Debug, Clone, Default)]
+pub struct PendingRemovals {
+    waiting: HashMap<u64, (String, Vec<(String, usize)>)>,
+}
+
+impl PendingRemovals {
+    /// Claims `chosen` on `playlist_id` under `number`, dropping any occurrence already waiting
+    /// on that playlist. Returns the newly claimed spots (empty if all were already waiting).
+    pub fn start(&mut self, number: u64, playlist_id: &str, chosen: Vec<(String, usize)>) -> Vec<(String, usize)> {
+        let claimed: Vec<(String, usize)> = chosen
+            .into_iter()
+            .filter(|spot| !self.waiting.values().any(|(id, spots)| id == playlist_id && spots.contains(spot)))
+            .collect();
+        if !claimed.is_empty() {
+            self.waiting.insert(number, (playlist_id.to_string(), claimed.clone()));
+        }
+        claimed
+    }
+
+    /// Ends the waiting removal `number`. When `removed` is true, shifts down higher occurrences
+    /// of the same song in any other removal still waiting on that playlist.
+    pub fn finish(&mut self, number: u64, removed: bool) -> Option<(String, Vec<(String, usize)>)> {
+        let (playlist_id, spots) = self.waiting.remove(&number)?;
+        if removed {
+            for (other_id, other_spots) in self.waiting.values_mut() {
+                if other_id != &playlist_id {
+                    continue;
+                }
+                for (song_id, occ) in other_spots.iter_mut() {
+                    let earlier = spots.iter().filter(|(id, o)| id == song_id && o < occ).count();
+                    *occ = occ.saturating_sub(earlier);
+                }
+            }
+        }
+        Some((playlist_id, spots))
+    }
+
+    /// Row indices in `ids` currently waiting to be removed on `playlist_id`.
+    pub fn pending_places<S: AsRef<str>>(&self, playlist_id: &str, ids: &[S]) -> HashSet<usize> {
+        let mut all = Vec::new();
+        for (id, spots) in self.waiting.values() {
+            if id == playlist_id {
+                all.extend(spots.iter().cloned());
+            }
+        }
+        places_of(ids, &all).into_iter().collect()
+    }
+
+    /// Clears all waiting removals for a deleted playlist, returning their edit numbers.
+    pub fn clear_playlist(&mut self, playlist_id: &str) -> Vec<u64> {
+        let mut dropped: Vec<u64> = self
+            .waiting
+            .iter()
+            .filter_map(|(&num, (id, _))| (id == playlist_id).then_some(num))
+            .collect();
+        dropped.sort_unstable();
+        for num in &dropped {
+            self.waiting.remove(num);
+        }
+        dropped
+    }
+
+    /// Another account's turn: drops all waiting removals.
+    pub fn clear(&mut self) {
         self.waiting.clear();
     }
 }

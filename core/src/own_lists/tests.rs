@@ -38,17 +38,56 @@ fn coming_to_the_front_asks_for_the_list_on_screen_only_in_a_shown_window() {
 }
 
 #[test]
-fn the_side_bar_is_asked_for_on_coming_to_the_front_at_most_every_thirty_seconds() {
+fn the_side_bar_is_asked_for_on_coming_to_the_front_and_on_tick_at_most_every_thirty_seconds() {
     let mut lists = Lists::new();
     let hidden = Seen { window_shown: false, ..IN_VIEW };
+    let offline = Seen { offline: true, ..IN_VIEW };
     assert!(lists.ask(SIDEBAR, Moment::Front, 0, hidden).is_none(), "not while hidden");
+    assert!(lists.ask(SIDEBAR, Moment::Tick, 0, hidden).is_none(), "no tick while hidden");
+    assert!(lists.ask(SIDEBAR, Moment::Tick, 0, offline).is_none(), "no tick while offline");
+    assert_eq!(lists.next_check_ms(SIDEBAR, 0, hidden), None);
+    assert_eq!(lists.next_check_ms(SIDEBAR, 0, offline), None);
+    assert_eq!(lists.next_check_ms(SIDEBAR, 0, IN_VIEW), Some(0));
+
     let ticket = lists.ask(SIDEBAR, Moment::Front, 0, IN_VIEW).expect("asked");
     assert!(lists.answered(SIDEBAR, ticket));
     assert!(lists.ask(SIDEBAR, Moment::Front, SIDEBAR_EVERY_MS - 1, IN_VIEW).is_none());
-    assert!(lists.ask(SIDEBAR, Moment::Tick, 10 * SIDEBAR_EVERY_MS, IN_VIEW).is_none(), "never by the check");
+    assert!(lists.ask(SIDEBAR, Moment::Tick, SIDEBAR_EVERY_MS - 1, IN_VIEW).is_none());
     assert!(lists.ask(SIDEBAR, Moment::Opened, 10 * SIDEBAR_EVERY_MS, IN_VIEW).is_none());
-    assert!(lists.ask(SIDEBAR, Moment::Front, SIDEBAR_EVERY_MS, IN_VIEW).is_some());
-    assert_eq!(lists.next_check_ms(SIDEBAR, 0, IN_VIEW), None);
+    assert_eq!(lists.next_check_ms(SIDEBAR, 1_000, IN_VIEW), Some(SIDEBAR_EVERY_MS));
+
+    let tick = lists.ask(SIDEBAR, Moment::Tick, SIDEBAR_EVERY_MS, IN_VIEW).expect("due on tick");
+    assert!(lists.answered(SIDEBAR, tick));
+    assert_eq!(lists.next_check_ms(SIDEBAR, SIDEBAR_EVERY_MS + 1, IN_VIEW), Some(2 * SIDEBAR_EVERY_MS));
+
+    // Account switch voids any in-flight sidebar reading.
+    let stale = lists.ask(SIDEBAR, Moment::Tick, 2 * SIDEBAR_EVERY_MS, IN_VIEW).expect("asked");
+    lists.new_turn(2);
+    assert!(!lists.answered(SIDEBAR, stale), "stale turn sidebar reading rejected");
+}
+
+#[test]
+fn pending_removals_track_concurrent_spots_shift_duplicates_and_clear_on_delete() {
+    let mut pending = PendingRemovals::default();
+    let ids = ["a", "a", "b", "c"];
+    // First remove claims first "a" (occ 0); duplicate claim of same spot is ignored.
+    assert_eq!(pending.start(1, "p", vec![("a".into(), 0)]), vec![("a".into(), 0)]);
+    assert!(pending.start(2, "p", vec![("a".into(), 0)]).is_empty());
+    // Second remove claims second "a" (occ 1) and "c" (occ 0).
+    assert_eq!(pending.start(3, "p", vec![("a".into(), 1), ("c".into(), 0)]), vec![("a".into(), 1), ("c".into(), 0)]);
+    assert_eq!(pending.pending_places("p", &ids), [0, 1, 3].into_iter().collect());
+
+    // First remove confirmed: second remove's ("a", 1) shifts to ("a", 0) on the shortened list.
+    assert_eq!(pending.finish(1, true), Some(("p".into(), vec![("a".into(), 0)])));
+    let after_first = ["a", "b", "c"];
+    assert_eq!(pending.pending_places("p", &after_first), [0, 2].into_iter().collect());
+
+    // Failure un-dims without shifting others; delete clears all waiting edits on that playlist.
+    assert_eq!(pending.start(4, "p", vec![("b".into(), 0)]), vec![("b".into(), 0)]);
+    assert_eq!(pending.finish(4, false), Some(("p".into(), vec![("b".into(), 0)])));
+    assert_eq!(pending.pending_places("p", &after_first), [0, 2].into_iter().collect());
+    assert_eq!(pending.clear_playlist("p"), vec![3]);
+    assert!(pending.pending_places("p", &after_first).is_empty());
 }
 
 #[test]

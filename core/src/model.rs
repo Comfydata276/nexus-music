@@ -304,6 +304,52 @@ pub fn artist_songs(songs: &[Song], artist_id: &str) -> Vec<Song> {
     matched
 }
 
+/// Every distinct album owned by `artist_id` found in `songs`, deduplicated by song id and
+/// album id, ordered newest year first then name A to Z (matching online artist pages).
+pub fn artist_albums(songs: &[Song], artist_id: &str) -> Vec<Album> {
+    if artist_id.is_empty() {
+        return Vec::new();
+    }
+    let mut seen_songs = std::collections::HashSet::new();
+    let mut by_id: std::collections::HashMap<String, Album> = std::collections::HashMap::new();
+    for song in songs {
+        if song.album_id.is_empty() || (!song.id.is_empty() && !seen_songs.insert(song.id.as_str())) {
+            continue;
+        }
+        let owns = if !song.album_artists.is_empty() {
+            song.album_artists.iter().any(|credit| credit.id == artist_id)
+        } else {
+            song.credited_to(artist_id)
+        };
+        if !owns {
+            continue;
+        }
+        let entry = by_id.entry(song.album_id.clone()).or_insert_with(|| Album {
+            id: song.album_id.clone(),
+            name: song.album.clone(),
+            artist: song.artist_label().to_string(),
+            artist_id: artist_id.to_string(),
+            cover_art: song.cover_art.clone(),
+            year: song.year,
+            ..Default::default()
+        });
+        entry.song_count += 1;
+        entry.duration = entry.duration.saturating_add(song.duration);
+        if entry.year == 0 && song.year > 0 {
+            entry.year = song.year;
+        }
+        if entry.cover_art.is_empty() && !song.cover_art.is_empty() {
+            entry.cover_art = song.cover_art.clone();
+        }
+        if entry.name.is_empty() && !song.album.is_empty() {
+            entry.name = song.album.clone();
+        }
+    }
+    let mut albums: Vec<Album> = by_id.into_values().collect();
+    albums.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
+    albums
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +457,24 @@ mod tests {
         // An artist with no songs, and an empty artist id, both return nothing.
         assert!(artist_songs(&library, "art-none").is_empty());
         assert!(artist_songs(&library, "").is_empty());
+    }
+
+    #[test]
+    fn artist_albums_gathers_owned_albums_deduped_newest_first_excluding_other_artists_compilations() {
+        let songs = vec![
+            Song { id: "s1".into(), album_id: "al-old".into(), album: "Early Days".into(), year: 2019, duration: 200, cover_art: "c-old".into(), artist_id: "art-1".into(), artist: "Slow Signal".into(), album_artists: vec![credit("art-1", "Slow Signal")], ..Default::default() },
+            // Duplicate of s1 (e.g. merged library + downloads): counted once.
+            Song { id: "s1".into(), album_id: "al-old".into(), album: "Early Days".into(), year: 2019, duration: 200, cover_art: "c-old".into(), artist_id: "art-1".into(), artist: "Slow Signal".into(), album_artists: vec![credit("art-1", "Slow Signal")], ..Default::default() },
+            Song { id: "s2".into(), album_id: "al-new".into(), album: "Long Hours".into(), year: 2024, duration: 300, artist_id: "art-1".into(), artist: "Slow Signal".into(), ..Default::default() },
+            // Featured on another artist's album: belongs in All songs, not in art-1's Albums shelf.
+            Song { id: "s3".into(), album_id: "al-comp".into(), album: "Night Comp".into(), year: 2025, duration: 180, artist_id: "art-1".into(), artist: "Slow Signal".into(), album_artists: vec![credit("art-va", "Various Artists")], ..Default::default() },
+            // Same artist name, different id: never mixed.
+            Song { id: "s4".into(), album_id: "al-other".into(), album: "Wrong".into(), year: 2026, artist_id: "art-other".into(), artist: "Slow Signal".into(), ..Default::default() },
+        ];
+        let albums = artist_albums(&songs, "art-1");
+        assert_eq!(albums.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["al-new", "al-old"]);
+        assert_eq!(albums[1].song_count, 1);
+        assert_eq!(albums[1].duration, 200);
+        assert!(artist_albums(&songs, "art-none").is_empty());
     }
 }
