@@ -490,24 +490,17 @@ fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
 /// The rule over random sequences of start, sign-in, sign-out, checks failing each way and
 /// succeeding, another backend answering, the session ended, Offline, the network, in use,
 /// Reconnect, and time passing (by the line's timer or only the tick), with the random spread
-/// drawn. The search stops at `NEXUS_RECHECK_SEQUENCES` sequences (default 20,000) of 40
-/// steps, or 60 seconds, and must reach its count.
+/// drawn. Runs `NEXUS_RECHECK_SEQUENCES` fixed deterministic seeds (default 20,000) of 40
+/// steps, with no wall-clock cap so CPU contention never fails or trims the search.
 #[test]
 fn a_signed_in_unverified_account_online_always_has_a_check_in_flight_or_due() {
     let sequences: u64 = std::env::var("NEXUS_RECHECK_SEQUENCES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut ran = 0;
     for seed in 0..sequences {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
         if let Err((steps, why)) = run(seed, 40) {
             panic!("seed {seed}: {why}\n  steps: {steps:?}");
         }
-        ran += 1;
     }
-    eprintln!("the re-check rule: {ran} sequences of 40 steps, no failure");
-    assert_eq!(ran, sequences, "the search was cut short by its time limit");
+    eprintln!("the re-check rule: {sequences} sequences of 40 steps, no failure");
 }
 
 /// P35's case and the numbers: a start with the server down (a proxy's 502), the checks back
