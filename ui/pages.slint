@@ -545,14 +545,17 @@ component ColumnHeader inherits Rectangle {
 component SectionTitle inherits Rectangle {
     in property <string> text;
     in property <string> route;
+    in property <string> route-label;
     height: 44px;
 
     HorizontalLayout {
         padding-left: Theme.page-pad;
         padding-right: Theme.page-pad;
+        spacing: 12px;
 
         Text {
             horizontal-stretch: 1;
+            min-width: 0px;
             text: root.text;
             color: Theme.text;
             font-family: Theme.display;
@@ -565,8 +568,9 @@ component SectionTitle inherits Rectangle {
         if root.route != "": VerticalLayout {
             alignment: center;
             LinkText {
-                text: "Show all";
+                text: root.route-label != "" ? root.route-label : "Show all";
                 font-weight: 600;
+                keyboard: true;
                 clicked => { App.navigate(root.route); }
             }
         }
@@ -1066,9 +1070,10 @@ export component StackPage inherits Rectangle {
                 shelf: shelf;
             }
 
-            if View.tracks.length > 0 && View.tracks-title != "": SectionTitle {
+            if (View.tracks.length > 0 || View.tracks-route != "") && View.tracks-title != "": SectionTitle {
                 text: View.tracks-title;
                 route: View.tracks-route;
+                route-label: View.tracks-action;
             }
 
             for track[index] in View.tracks: HorizontalLayout {
