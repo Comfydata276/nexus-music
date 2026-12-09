@@ -246,6 +246,13 @@ fn title_bar_lines_are_kept_and_shown_on_this_pc_only() -> std::io::Result<()> {
     assert_eq!(shown.lines().count(), 5, "{shown}");
     assert!(shown.lines().all(|line| line.starts_with("Title bar taken over at this start after 2") && line.ends_with(" UTC)")), "{shown}");
     assert!(shown.contains("after 21 tries") && shown.contains("after 25 tries"));
+    // The file he exports carries them; the report sent to the server doesn't.
+    let session = Session { about: Session::about(&config::Settings::default(), true), observations: diag::Record::default(), linking: String::new() };
+    export_report(&paths, session)?;
+    let exported = fs::read_to_string(&paths.diagnostics)?;
+    assert!(exported.contains("\n\nOn this PC only, not sent:\nTitle bar taken over at this start after 21 tries") && exported.contains("after 25 tries"), "{exported}");
+    let sent = report_text(&paths)?;
+    assert!(!sent.contains("Title bar") && diag::Report::read(&sent).is_ok());
     Ok(())
 }
 

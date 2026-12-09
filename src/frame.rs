@@ -16,9 +16,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-    IsZoomed, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_SHOWWINDOW, WM_SIZE,
+    IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, RegisterWindowMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER,
+    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
 };
 
 /// Where things are in the top bar, in the interface's own units.
@@ -45,7 +45,25 @@ thread_local! {
     /// C68: the takeover at this start, and what was said of Windows' caption found back.
     static TAKEOVER: RefCell<Takeover> = RefCell::default();
     static CAME_BACK: RefCell<CameBack> = RefCell::default();
-    static REFRAMING: Cell<bool> = const { Cell::new(false) };
+    /// A frame check is queued or running: no other is queued (working the frame out again
+    /// resizes the client area, which must not queue another). And the person is moving or
+    /// sizing the window (a drag, a snap): nothing is checked until they let go.
+    static CHECK_QUEUED: Cell<bool> = const { Cell::new(false) };
+    static SIZING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The message the watcher sends itself to check the frame once the moment's messages are over.
+fn check_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(windows::core::w!("NexusMusic.CheckFrame")) })
+}
+
+/// Queues a frame check for after `moment`, unless one is queued or the person is moving or
+/// sizing the window.
+fn queue_check(hwnd: HWND, moment: Moment) {
+    if !CHECK_QUEUED.get() && !SIZING.get() && unsafe { PostMessageW(Some(hwnd), check_message(), WPARAM(moment as usize), LPARAM(0)) }.is_ok() {
+        CHECK_QUEUED.set(true);
+    }
 }
 
 /// Whether Windows' caption is on the window (`None` while it is minimised, when there's
@@ -64,12 +82,10 @@ fn caption(hwnd: HWND) -> Option<bool> {
 /// frame is worked out again, and that is written down (once a moment and outcome). A moment
 /// where that didn't help isn't tried again (C68 R1).
 fn check_frame(hwnd: HWND, moment: Moment) {
-    if REFRAMING.get() || CAME_BACK.with_borrow(|came| came.gave_up(moment)) || caption(hwnd) != Some(true) {
+    if CAME_BACK.with_borrow(|came| came.gave_up(moment)) || caption(hwnd) != Some(true) {
         return;
     }
-    REFRAMING.set(true);
     reframe();
-    REFRAMING.set(false);
     let still = caption(hwnd) == Some(true);
     if let Some(line) = CAME_BACK.with_borrow_mut(|came| came.line(moment, still)) {
         crate::controller::post(move |ctl| crate::diagnostics::title_bar(&ctl.paths, &line));
@@ -100,7 +116,22 @@ unsafe extern "system" fn on_message(
         crate::controller::post(|ctl| ctl.came_to_front());
     }
     // (Windows ending the session is watched on its own: `session`, C57-2.)
+    match message {
+        WM_ENTERSIZEMOVE => SIZING.set(true),
+        WM_EXITSIZEMOVE => SIZING.set(false),
+        _ => {}
+    }
     let layout = LAYOUT.get();
+    // The queued check (C68 R1): only while the app's title bar is asked for; the next can be
+    // queued only once this one, and what it set off, is over.
+    if message == check_message() {
+        if layout.enabled {
+            let moment = match wparam.0 { 0 => Moment::Shown, 1 => Moment::Activated, _ => Moment::Restored };
+            check_frame(hwnd, moment);
+        }
+        CHECK_QUEUED.set(false);
+        return LRESULT(0);
+    }
     if !layout.enabled {
         return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     }
@@ -147,17 +178,19 @@ unsafe extern "system" fn on_message(
                     || x >= layout.controls_left;
                 LRESULT(if y < layout.height && !on_control { HTCAPTION } else { HTCLIENT } as isize)
             }
-            // Moments the frame is worked out anew: checked after Windows and winit have had them.
-            WM_ACTIVATE | WM_SHOWWINDOW | WM_SIZE => {
+            // Moments the frame is worked out anew: checked once Windows, winit and the move or
+            // resize are done with them.
+            WM_ACTIVATE | WM_SHOWWINDOW | WM_SIZE | WM_EXITSIZEMOVE => {
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 let moment = match message {
                     WM_ACTIVATE if wparam.0 & 0xffff != 0 => Some(Moment::Activated),
                     WM_SHOWWINDOW if wparam.0 != 0 => Some(Moment::Shown),
                     WM_SIZE if matches!(wparam.0 as u32, SIZE_RESTORED | SIZE_MAXIMIZED) => Some(Moment::Restored),
+                    WM_EXITSIZEMOVE => Some(Moment::Restored),
                     _ => None,
                 };
                 if let Some(moment) = moment {
-                    check_frame(hwnd, moment);
+                    queue_check(hwnd, moment);
                 }
                 result
             }
@@ -200,7 +233,11 @@ fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Tried {
     }
     WINDOW.set(hwnd.0 as isize);
     set_enabled(enabled);
-    Ok(caption(hwnd) == Some(true))
+    let still = caption(hwnd) == Some(true);
+    if still && enabled {
+        queue_check(hwnd, Moment::Shown);
+    }
+    Ok(still)
 }
 
 /// Tries to take the title bar over, unless it was at this start (C68 R1: for as long as the
@@ -247,8 +284,21 @@ pub fn set_scale(scale: f32) {
 #[cfg(test)]
 mod end_tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WINDOW_EX_STYLE,
+        WS_OVERLAPPEDWINDOW,
+    };
     use windows::core::w;
+
+    /// Runs the queued frame checks; how many there were.
+    unsafe fn run_checks(hwnd: HWND) -> u32 {
+        let (mut msg, mut count) = (MSG::default(), 0);
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), check_message(), check_message(), PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&msg) };
+            count += 1;
+        }
+        count
+    }
 
     /// C55, on Windows itself: `uninstall` takes the title bar's watching off the window
     /// (Windows says it was there and is now gone) and forgets the window.
@@ -288,6 +338,43 @@ mod end_tests {
             assert_eq!(caption(hwnd), Some(false), "found back and worked out again");
             assert!(CAME_BACK.with_borrow(|came| !came.gave_up(Moment::Activated)), "it helped");
             set_enabled(false);
+            uninstall();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// C68, on Windows itself: a frame check waits for the moment to be over, never runs while
+    /// the window is moved or sized, and cannot loop: the check's own working out (which
+    /// resizes the client area) and an activation meanwhile queue nothing more.
+    #[test]
+    fn the_frame_check_waits_and_cannot_loop() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            // Windows' caption on the window, with the app's title bar asked for.
+            LAYOUT.set(Layout { enabled: true, ..LAYOUT.get() });
+            assert_eq!(caption(hwnd), Some(true));
+            let send = |message, wparam| SendMessageW(hwnd, message, Some(WPARAM(wparam)), Some(LPARAM(0)));
+            send(WM_ENTERSIZEMOVE, 0);
+            send(WM_SIZE, SIZE_RESTORED as usize);
+            assert_eq!(run_checks(hwnd), 0, "nothing while the window is sized");
+            send(WM_EXITSIZEMOVE, 0);
+            send(WM_ACTIVATE, 1);
+            assert_eq!(caption(hwnd), Some(true), "nothing done inside the moment");
+            assert_eq!(run_checks(hwnd), 1, "one check, once the person let go");
+            assert_eq!(caption(hwnd), Some(false), "worked out again");
+            assert_eq!(run_checks(hwnd), 0, "and nothing more queued by it");
+            assert!(!CHECK_QUEUED.get());
+            // Asked for Windows' own: a check queued before is let go without acting.
+            send(WM_ACTIVATE, 1);
+            LAYOUT.set(Layout { enabled: false, ..LAYOUT.get() });
+            reframe();
+            assert_eq!(caption(hwnd), Some(true));
+            assert_eq!(run_checks(hwnd), 1);
+            assert_eq!(caption(hwnd), Some(true), "Windows' own left alone");
+            assert!(!CHECK_QUEUED.get());
             uninstall();
             let _ = DestroyWindow(hwnd);
         }
