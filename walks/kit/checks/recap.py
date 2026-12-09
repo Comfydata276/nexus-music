@@ -8,7 +8,9 @@ R3 (C61, K4) is Accept, then Later while it works: the backend stopped (one pres
 "couldn't reach", so the address must be checked again), then the front frozen (the check
 hangs, so the Accept is held behind it), Accept, and Later at once. With everything back, the
 server's record must still say no notice accepted. Later closes the notice, which R1 and R2
-need open: run R3 by itself (`--only R3`).
+need open, so R3 comes last; R1 before it accepts, so R3 first sets the account back to "not
+accepted" in the stand-in backend's data, opens Settings, About (whose row is read again every
+15 s while in view) and waits for the app to open the notice again.
 
 Verdicts come from what the app cannot fake by drawing: the backend's record of the account's
 accepted notice version and its listening rows (copied out of the stand-in's data volume). The
@@ -186,13 +188,23 @@ def recap_checks(w):
     def later_while_it_works():
         """R3 (K4): an Accept made for a press that Later has ended is never written."""
         folder = w.out / "evidence" / "R3"
-        button = pc.recap_button()
-        if not pc.recap_open() or not button:
-            raise NotRun("the recap notice is not open with Accept placed")
-        if accepted_version() != 0:
-            raise NotRun("the account had accepted a notice before the check (run R3 by itself: --only R3)")
-        w.arm()
         seen = []
+        if accepted_version() != 0:
+            # (R1 accepted it.) As an admin would; the app reads the notice again while About's
+            # row is in view (C64, every 15 s), and opens the notice by itself.
+            rig.set_recap_notice(w.run, email, 0)
+            seen.append("the account set back to not accepted")
+            pc.key("Escape")
+            pc.key("ctrl+comma", "Settings")
+            about = until(lambda: pc.words("About"), 10, 0.5)
+            if about:
+                pc.click(about, "About (Settings)")
+        if not until(lambda: pc.recap_open() and pc.recap_button(), 90, 2):
+            raise NotRun("the recap notice is not open with Accept placed")
+        button = pc.recap_button()
+        if accepted_version() != 0:
+            raise NotRun("the account had accepted a notice before the check")
+        w.arm()
         stop, start = stopped("backend")
         freeze, thaw = paused("front")
         stopped_now = frozen = False
@@ -245,5 +257,5 @@ def recap_checks(w):
              held_while_hanging),
             ("R1", "Windows: recap Accept with the backend stopped (the front answers 502), then back", ["pc"],
              accept_while_away),
-            ("R3", "Windows: recap Accept, then Later while it works: nothing is accepted (run alone)", ["pc"],
+            ("R3", "Windows: recap Accept, then Later while it works: nothing is accepted", ["pc"],
              later_while_it_works)]

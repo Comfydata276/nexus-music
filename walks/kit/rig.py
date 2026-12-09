@@ -113,6 +113,31 @@ def stop_backend(run: Run):
                                                      capture_output=True).returncode != 0 or None, 20)
 
 
+def set_recap_notice(run: Run, email, version=0):
+    """The account's accepted recap notice set to `version` (0: not accepted) in the stand-in
+    backend's own data, as an admin would: the backend stopped meanwhile, then started again."""
+    import sqlite3
+    import tempfile
+    stop_backend(run)
+    vol = run.name("data")
+    with tempfile.TemporaryDirectory() as folder:
+        tar = subprocess.run(["docker", "run", "--rm", "-v", f"{vol}:/data", "alpine:3.20", "tar", "-C", "/data", "-cf",
+                              "-", "."], capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
+        db = next(Path(folder).rglob("nexus.db"))
+        c = sqlite3.connect(db)
+        c.execute("UPDATE accounts SET recap_notice_version = ? WHERE email = ?", (version, email))
+        c.commit()
+        # (WAL: the change folded into the file itself, which alone is put back.)
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        c.close()
+        rel = db.relative_to(folder)
+        subprocess.run(["docker", "run", "--rm", "-i", "-v", f"{vol}:/data", "alpine:3.20", "sh", "-c",
+                        f"cat > /data/{rel} && rm -f /data/{rel}-wal /data/{rel}-shm && chown 65532:65532 /data/{rel}"],
+                       input=db.read_bytes(), check=True)
+    start_backend(run)
+
+
 def front_status(run: Run, path="/nexus/api/hello"):
     """The status line and first bytes the front gives for `path`: what the app is answered."""
     import socket

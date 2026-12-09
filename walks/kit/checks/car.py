@@ -40,10 +40,13 @@ Verdicts come from what was seen: the lists the car was given (the probe's data)
 player (its media session and `dumpsys audio`), the music gate's own log (`music.log`: which
 songs were streamed, and that nothing reached the server while it was out of reach)."""
 import json
+import re
 import subprocess
 import time
 
 from config import PC_NAME
+import library
+from rig import CAR_PLAYLIST
 from walk import Fail, NotRun, Record, until
 
 PLAYLIST = "Night Drive"
@@ -532,7 +535,8 @@ def car_checks(w):
     def car_record():
         if not stand_in(PROBE):
             raise NotRun("the phone app is a release build: it believes only Android Auto's own car-connection "
-                         "provider, so it never sees the rig's car. Walk C8 with a debug build.")
+                         "provider, so it never sees the rig's car. C8 is walked on the car record build "
+                         "(-PnexusMinifiedDebug=true; walks/line's car-record set).")
         try:
             return car_record_seen()
         finally:
@@ -580,9 +584,25 @@ def car_checks(w):
         missing = [f"{where}: {want!r}" for where, part, want in wants if want not in part]
         if "no car app has connected" in bound:
             missing.append("the probe's session says no car app connected")
+        # P81: a folder's line says what its slowest call waited on.
+        if "its slowest call: " not in bound:
+            missing.append("the probe's session: no folder's 'its slowest call: ...' line")
+        # Nothing private or of the code: no class name, no address, no title of the library.
+        titles = {name for artist, album, _, tracks in library.ALBUMS for name in (artist, album, *(t[0] for t in tracks))}
+        titles.add(CAR_PLAYLIST[0])
+        private = re.compile(r"\b(?:[a-z_][a-z0-9_]*\.)+[A-Z][\w$]*|\b\w+(?:Exception|Error)\b|https?://|\blocalhost\b|"
+                             r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[\w-]+\.(?:org|com|net|lan|local|internal)\b|\w@\w|"
+                             + "|".join(rf"\b{re.escape(t)}\b" for t in sorted(titles)))
+        leaks = [f"{line.strip()!r} ({hit.group(0)!r})" for session in found for line in session
+                 if (hit := private.search(line))]
+        if leaks:
+            missing.append("lines holding a class name, an address or a title: " + "; ".join(leaks[:5]))
         if missing:
             raise Fail(f"the Car section is not right ({'; '.join(missing)}): {text[:900]}")
-        return f"the Car section shows the silent session and the probe's, newest first: {found[0][0].strip()} / {found[1][0].strip()}"
+        slowest = next(line.strip() for line in found[1] if "its slowest call: " in line)
+        return (f"the Car section shows the silent session and the probe's, newest first: {found[0][0].strip()} / "
+                f"{found[1][0].strip()}; {slowest!r}; no class name, address or title in its "
+                f"{sum(len(x) for x in found)} lines")
 
     return [
         ("C1", "The car connects with the app not running: Home and Playlists", NEEDS, cold_home),

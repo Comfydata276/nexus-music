@@ -65,6 +65,7 @@ and starts nothing.
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
 | `--only <ids>` | only these checks of the set, in its order (`--only L13,L14,L15,L16`) |
+| `--skip <ids>` | leave these checks of the set out (`--skip C8`) |
 | `--repeat <n>` | the chosen checks n times over (rows `L16#2`, `L16#3`, ...) |
 | `--seed <dir>` | start the Windows copy from a copy of a kept profile from before the backend (its `config/` and `data/`, its music server renamed as the rig's, its theme left out), e.g. `~/.cache/nexus-music-android/walk-kept/home-A` (0.40.4); signing in carries it over. Used by the deeds set's F1 |
 
@@ -113,8 +114,10 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   finds its row in the new form in the backend's own data (a copy of its volume). R2 runs
   first: one press with the backend paused (calls hang to their deadlines), which must end in
   words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
-  `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail). R3 (C61, run it by
-  itself with `--only R3`, since Later closes the notice the others need): one press with the
+  `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail). R3 (C61) comes last,
+  since Later closes the notice the others need; R1 has accepted, so R3 first sets the account
+  back to "not accepted" in the stand-in backend's data and opens Settings, About, whose row is
+  read again while in view, until the app opens the notice: then one press with the
   backend stopped ends in "couldn't reach"; then the front is frozen (`docker pause`), so the
   next press's check hangs and its Accept is held; Later is pressed at once. With everything
   back for 30 s, the server's record must still say no notice accepted.
@@ -155,8 +158,11 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   song plays. C7: the car's search, online and (server out of reach) from the phone. C8 (P77):
   the car record on Settings, About, Diagnostics: a session in which the probe connects and
   opens Home, then one of 40 s in which it never binds, read from the page's "Car" section
-  (the silent one says no car app connected or asked; needs a debug build, whose stand-in for
-  Android Auto takes the probe's car-connection answer; a release build gives NOT RUN). C6 is a
+  (the silent one says no car app connected or asked; a folder's line says what its slowest call
+  waited on; no line holds a class name, an address or a title). C8 needs the car record build
+  (`-PnexusMinifiedDebug=true`: the debug type with the release's R8 renaming, whose stand-in
+  for Android Auto takes the probe's car-connection answer; a release build gives NOT RUN), so
+  `walks/line` walks it alone as the set `car-record` and runs `car` with `--skip C8`. C6 is a
   **record**, not a pass or fail: the PC playing and the phone following, what the car shows
   and what its Play and Next do. Verdicts: the lists the car was given (with the phone's clock
   on every load of a folder it keeps open), the phone's media session and `dumpsys audio`, the

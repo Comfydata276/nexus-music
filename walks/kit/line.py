@@ -11,10 +11,13 @@ the Windows commit; each build through the machine's queue (`build-turn`), and r
 was already made for the same commit; the car probe (the phone repository's `tools/carprobe`)
 is built beside the APK from the phone kit's own sources. Then runs the set with the kit of the
 commits under test (their `walks/`), writes the page to `<line dir>/<windows8>-<phone8>.md` and
-adds one line to the board. The default set, `everything`, is `all`, `presses`, `car` and
-`recap`, one after another on one emulator (kept from set to set, stopped before `recap`, which
-is Windows only); the page and the board line give the counts of each set and in total, and a
-set that could not run says why in one line.
+adds one line to the board. The default set, `everything`, is `all`, `presses`, `car`,
+`car-record` and `recap`, one after another on one emulator (kept from set to set, stopped
+before `recap`, which is Windows only). `car-record` is the car set's C8 alone, on the car record
+build (the debug type with the release's R8 renaming, -PnexusMinifiedDebug=true, which keeps
+the rig's car stand-in); `car` leaves C8 out. The page's first line gives the counts and the
+exit, and why when it is not 0; the board line gives the counts of each set and in total, and
+a set that could not run says why in one line.
 
 Safe with no one watching: all waiting is inside (the build queue; an emulator slot, waited
 for up to --slot-wait minutes, after which the page says NOT RUN: no emulator slot); a lock so
@@ -220,26 +223,31 @@ def signer(apk, keys=None):
     return found.group(1).replace(":", "").lower() if found else None
 
 
-def phone_build(repo, commit, notes):
-    """The APK as a beta is built, one-host linking on, signed with the throwaway key."""
+def phone_build(repo, commit, notes, record=False):
+    """The APK as a beta is built, one-host linking on, signed with the throwaway key. With
+    `record`, the car record build instead (K1): the debug type with the release's R8 renaming
+    (-PnexusMinifiedDebug=true), which keeps the rig's car stand-in; for C8 alone."""
     folder = ROOT / "builds" / f"phone-{commit[:12]}"
-    apk = folder / "app-release.apk"
+    kind, task = ("debug", ":app:assembleDebug") if record else ("release", ":app:assembleRelease")
+    apk = folder / ("app-debug-minified.apk" if record else "app-release.apk")
     if apk.exists():
-        notes.append(f"phone APK reused (built before from {commit[:8]})")
+        notes.append(f"phone {'car record ' if record else ''}APK reused (built before from {commit[:8]})")
         return apk
     need_disk("the phone build")
     work = ROOT / "work" / "phone"
     logs = ROOT / "logs" / f"phone-{commit[:12]}.log"
     logs.parent.mkdir(parents=True, exist_ok=True)
     source(repo, commit, work)
+    if record and "nexusMinifiedDebug" not in (work / "app" / "build.gradle.kts").read_text():
+        raise NotRun(f"phone {commit[:8]} has no car record build (-PnexusMinifiedDebug)")
     keys = debug_key()
-    log(f"building the phone app {commit[:8]} (one-host linking on, throwaway key); log {logs}")
+    log(f"building the phone app {commit[:8]} ({kind}, one-host linking on, throwaway key); log {logs}")
     started = time.monotonic()
-    out = work / "app" / "build" / "outputs" / "apk" / "release" / "app-release.apk"
+    out = work / "app" / "build" / "outputs" / "apk" / kind / f"app-{kind}.apk"
     out.unlink(missing_ok=True)
     # Android's tools take the debug key from ANDROID_USER_HOME: the kit's own folder.
-    code = sh(BUILD_TURN, "scripts/dx", "./gradlew", "--no-daemon", ":app:assembleRelease",
-              "-PnexusChannel=beta", "-PnexusOneHost=true", cwd=work, check=False, out=logs,
+    code = sh(BUILD_TURN, "scripts/dx", "./gradlew", "--no-daemon", task, "-PnexusChannel=beta", "-PnexusOneHost=true",
+              *(["-PnexusMinifiedDebug=true"] if record else []), cwd=work, check=False, out=logs,
               env=queue_env("phone", DX_DOCKER_ARGS=f"-v {keys}:/walkkey -e ANDROID_USER_HOME=/walkkey"))
     if code or not out.exists():
         raise NotRun(f"the phone build of {commit[:8]} failed (exit {code}); log {logs}")
@@ -247,8 +255,8 @@ def phone_build(repo, commit, notes):
         raise NotRun(f"the phone build of {commit[:8]} is not signed with the kit's throwaway key; not used")
     folder.mkdir(parents=True, exist_ok=True)
     shutil.copy2(out, apk)
-    notes.append(f"phone APK built from {commit[:8]} in {time.monotonic() - started:.0f} s, one-host linking on, "
-                 "signed with the kit's throwaway debug key")
+    notes.append(f"phone {'car record APK (debug type, R8 renaming) ' if record else 'APK '}built from {commit[:8]} in "
+                 f"{time.monotonic() - started:.0f} s, one-host linking on, signed with the kit's throwaway debug key")
     return apk
 
 
@@ -294,8 +302,9 @@ def other_emulators():
     return [n for n in names if n.startswith("nexus-emu-") and n != f"nexus-emu-{SLICE}-phone"]
 
 
-SETS = {"everything": ["all", "presses", "car", "recap"]}
-PHONE_SETS = {"local", "linking", "all", "presses", "car"}
+# car-record: the car set's C8 alone, on the car record build (K1); the car set leaves C8 out.
+SETS = {"everything": ["all", "presses", "car", "car-record", "recap"]}
+PHONE_SETS = {"local", "linking", "all", "presses", "car", "car-record"}
 
 
 def run_env(phone_repo):
@@ -312,7 +321,7 @@ def walk(exe, apk, image, kit, phone_repo, which, slot_minutes, extra=(), env_ex
         if len(busy) < 2:
             log(f"walking the {which} set with {kit / 'run'}")
             child = subprocess.Popen([sys.executable, str(kit / "kit" / "run.py"), "--windows", str(exe), "--apk", str(apk),
-                                      "--set", which, "--server-image", image, *extra], env=env, stdout=subprocess.PIPE,
+                                      "--set", "car" if which == "car-record" else which, "--server-image", image, *extra], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, text=True)
             CHILDREN.append(child)
             said = []
@@ -338,6 +347,18 @@ def emulator_down(phone_repo):
     tool = Path(phone_repo) / "walks" / "emulator"
     if tool.exists():
         subprocess.run([str(tool), "down"], env=run_env(phone_repo), capture_output=True, timeout=120)
+
+
+ROW = re.compile(r"^\| (\S+) \| .*? \| (FAIL|NOT RUN|RIG) \|", re.M)
+
+
+def top_line(results, bodies, code):
+    """One line a person can read: the counts, and why the exit is not 0 when it is not."""
+    c = tuple(sum(r[1][k] for r in results if r[1]) for k in range(5))
+    why = [f"{name} could not run ({reason})" for name, counts_, reason, _ in results if counts_ is None]
+    why += [f"{check} {status}" for body in bodies for check, status in ROW.findall(body)]
+    return (f"**Result: {c[0]} passed, {c[1]} failed, {c[2]} not run — exit {code}"
+            + (f": {'; '.join(why)}**" if code else ": every check passed**"))
 
 
 COUNTS = re.compile(r"\*\*(\d+) passed, (\d+) failed, (\d+) not run(?:, (\d+) rig)?(?:, (\d+) recorded)?")
@@ -377,10 +398,10 @@ def tag(ref):
     return re.sub(r"[^A-Za-z0-9.]+", "-", str(ref))[:8 if re.fullmatch(r"[0-9a-f]{40}", str(ref)) else 40]
 
 
-def page(win, phone, body, notes, started):
+def page(win, phone, body, notes, started, top=None):
     ROOT.mkdir(parents=True, exist_ok=True)
     path = ROOT / f"{tag(win)}-{tag(phone)}.md"
-    head = [f"# Line walk: Windows {win[:8]} + phone {phone[:8]}", "",
+    head = [f"# Line walk: Windows {win[:8]} + phone {phone[:8]}", "", *([top, ""] if top else []),
             f"Windows `{win}`, phone `{phone}`; {time.strftime('%Y-%m-%d %H:%M %Z')}, "
             f"{(time.monotonic() - started) / 60:.0f} min from start to end.", ""]
     head += [f"- {n}" for n in notes] + [""]
@@ -426,12 +447,15 @@ def main(argv=None):
     parser.add_argument("--windows", default=LINES["windows"], help="Windows commit or branch (default: the line)")
     parser.add_argument("--phone", default=LINES["phone"], help="phone commit or branch (default: the line)")
     parser.add_argument("--set", default="everything", dest="which",
-                        choices=["everything", "all", "local", "linking", "presses", "recap", "car"],
-                        help="which set (default everything: all, presses, car and recap)")
+                        help="which set, or several with commas (default everything: all, presses, car, car-record "
+                             "and recap; others: local, linking)")
     parser.add_argument("--slot-wait", type=int, default=90, help="minutes to wait for an emulator slot")
     parser.add_argument("--own-kit", action="store_true",
                         help="run this checkout's walks/ (and NEXUS_PHONE_REPO's), not the commits' own")
     args = parser.parse_args(argv)
+    known = {"everything", "all", "local", "linking", "presses", "recap", "car", "car-record"}
+    if not set(args.which.split(",")) <= known:
+        parser.error(f"--set: {args.which!r} is not among {', '.join(sorted(known))}")
 
     def stop(signum, frame):
         raise KeyboardInterrupt(f"signal {signum}")
@@ -477,7 +501,7 @@ def main(argv=None):
                 notes.append(f"Windows {win[:8]} has no walks/ kit: this checkout's was used")
             if not (phone_repo / "walks" / "phone.py").exists():
                 raise NotRun(f"phone {phone[:8]} has no walks/ (the phone half of the kit)")
-        sets = SETS.get(args.which, [args.which])
+        sets = SETS.get(args.which, args.which.split(","))
         notes.append(f"kit: {'this checkout' if args.own_kit else 'the commits’ own walks/'}; set {args.which}"
                      + (f" ({', '.join(sets)})" if len(sets) > 1 else ""))
         last_phone = max((i for i, name in enumerate(sets) if name in PHONE_SETS), default=-1)
@@ -485,15 +509,18 @@ def main(argv=None):
         for i, name in enumerate(sets):
             set_started = time.monotonic()
             try:
-                extra = []
-                if name == "car":
+                extra, set_apk = [], apk
+                if name in ("car", "car-record"):
                     if not (kit / "kit" / "checks" / "car.py").exists():
                         raise NotRun("this Windows kit has no car set (walks/kit/checks/car.py)")
                     if not (Path(phone_repo) / "walks" / "car.py").exists():
                         raise NotRun("this phone kit has no car driver (walks/car.py)")
                     extra = ["--probe", str(probe_build(phone_repo, notes))]
+                    extra += ["--skip", "C8"] if name == "car" else ["--only", "C8"]
+                    if name == "car-record":
+                        set_apk = phone_build(repos["phone"], phone, notes, record=True)
                 keep = {"NEXUS_KEEP_EMULATOR": "1"} if name in PHONE_SETS and i < last_phone else {}
-                code, report, text = walk(exe, apk, image, kit, phone_repo, name, args.slot_wait, extra, keep)
+                code, report, text = walk(exe, set_apk, image, kit, phone_repo, name, args.slot_wait, extra, keep)
                 if i == last_phone:
                     emulator_down(phone_repo)
                 if report is None or not report.exists():
@@ -516,7 +543,8 @@ def main(argv=None):
         lines.append(f"| **total** | **{say_counts(total)}** | {(time.monotonic() - started) / 60:.0f} |")
         overall = f"**{say_counts(total)}**" + (f" — {sum(1 for r in results if r[1] is None)} set(s) could not run"
                                                   if any(r[1] is None for r in results) else "")
-        path = page(win, phone, "\n".join([overall, "", *lines, "", *bodies]), notes, started)
+        path = page(win, phone, "\n".join([overall, "", *lines, "", *bodies]), notes, started,
+                    top_line(results, bodies, worst))
         per = "; ".join(f"{name} {say_counts(c) if c else 'NOT RUN: ' + why}" for name, c, why, _ in results)
         board(f"walks: {win[:8]} + {phone[:8]}: {say_counts(total)} ({per}), "
               f"{(time.monotonic() - started) / 60:.0f} min, {path}")
@@ -525,7 +553,7 @@ def main(argv=None):
     except (NotRun, KeyboardInterrupt, Exception) as why:  # noqa: BLE001 - every end gets a page
         reason = str(why) if isinstance(why, NotRun) else (
             f"interrupted ({why})" if isinstance(why, KeyboardInterrupt) else f"the line runner failed: {type(why).__name__}: {why}")
-        path = page(win, phone, f"**NOT RUN: {reason}**\n", notes, started)
+        path = page(win, phone, f"**NOT RUN: {reason}**\n", notes, started, f"**Result: not run — exit 4: {reason}**")
         board(f"walks: {tag(win)} + {tag(phone)}: NOT RUN: {reason}, {path}")
         log(f"NOT RUN: {reason}; page {path}")
         return 4

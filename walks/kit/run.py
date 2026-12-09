@@ -51,11 +51,13 @@ def main(argv=None):
     parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
+    parser.add_argument("--skip", default="", help="leave these checks of the set out (C8)")
     parser.add_argument("--repeat", type=int, default=1, help="run the chosen checks this many times (rows #2, #3...)")
     parser.add_argument("--seed", type=Path, help="start the Windows copy from a copy of this kept profile from "
                         "before the backend (its config/ and data/; its music server renamed as the rig's)")
     args = parser.parse_args(argv)
     only = {c.strip() for c in args.only.split(",") if c.strip()}
+    skip = {c.strip() for c in args.skip.split(",") if c.strip()}
 
     run = Run(server_image=args.server_image)
     use_phone = args.which in ("linking", "presses", "all", "car") or (args.which == "local" and not args.no_phone)
@@ -136,7 +138,7 @@ def main(argv=None):
         if args.which == "car":
             sets.append(car_checks(w))
         for checks in sets:
-            checks = [c for c in checks if not only or c[0] in only]
+            checks = [c for c in checks if (not only or c[0] in only) and c[0] not in skip]
             for turn in range(1, max(1, args.repeat) + 1):
                 for id, name, needs, body in checks:
                     if turn > 1:
