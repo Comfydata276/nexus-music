@@ -1068,37 +1068,53 @@ impl Controller {
         self.edit_playlist_with_dates(id, expected, edit, None, None);
     }
 
-    /// As `edit_playlist`, for an edit already shown wherever the playlist is: if the server
-    /// does not take it, `undo` puts back what it changed, and only that (D1).
-    pub(crate) fn edit_playlist_undoing(
-        self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit, undo: own_lists::ListEdit,
+    /// Removes `chosen` songs from playlist `id`, waiting for the server's yes before removing
+    /// the rows, dropping counts, or showing "Removed from the playlist [Undo]" (C71 R3).
+    pub(crate) fn remove_playlist_confirming(
+        self: &Rc<Self>, id: String, expected: Vec<String>, chosen: Vec<(String, usize)>,
+        dates: Vec<crate::added::UndoDate>,
     ) {
-        self.edit_playlist_with_dates(id, expected, edit, None, Some(undo));
+        self.edit_playlist_with_dates(id, expected, crate::playlists::Edit::Remove(Vec::new()), None, Some((chosen, dates)));
     }
 
     fn edit_playlist_with_dates(
-        self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit,
-        dates: Option<Vec<crate::added::UndoDate>>, undo: Option<own_lists::ListEdit>,
+        self: &Rc<Self>, id: String, expected: Vec<String>, mut edit: crate::playlists::Edit,
+        dates: Option<Vec<crate::added::UndoDate>>, removing: Option<(Vec<(String, usize)>, Vec<crate::added::UndoDate>)>,
     ) {
-        use crate::playlists::{Outcome, carry_out};
+        use crate::playlists::{Edit, Outcome, carry_out};
         let Some(client) = self.client() else { return };
+        let key = format!("playlist:{id}");
+        let is_remove = removing.is_some();
+        let number = self.edit_waits(Box::new(|_| {}));
+        let remove_dates = if let Some((chosen, undo_dates)) = removing {
+            let claimed = self.start_pending_remove(number, &id, chosen);
+            if claimed.is_empty() {
+                let _ = self.edit_answered(number, &key);
+                return;
+            }
+            let rows = nexus_core::own_lists::places_of(&expected, &claimed);
+            edit = Edit::Remove(rows.iter().filter_map(|&row| crate::playlists::spot(&expected, row)).collect());
+            self.sync_removing();
+            Some(undo_dates)
+        } else {
+            None
+        };
         let turn = self.turn.get();
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
         // A reading of the playlist asked meanwhile may not have this edit (C59).
-        self.list_changing(&format!("playlist:{id}"));
+        self.list_changing(&key);
         // Not answered by the limit, it ends as a refusal would (C66).
-        let number = self.edit_waits({
-            let (id, undo) = (id.clone(), undo.clone());
+        self.edit_on_limit(number, {
+            let id = id.clone();
             Box::new(move |ctl| {
                 ctl.list_changed(&format!("playlist:{id}"));
-                ctl.playlist_edit_failed(&id, undo, own_lists::NO_ANSWER);
+                ctl.playlist_edit_failed(&id, is_remove.then_some(number), own_lists::NO_ANSWER);
             })
         });
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
             if let (Ok(Outcome::Done { before, .. }), Some(observed)) = (&result, &observed) {
-                use crate::playlists::Edit;
                 match &edit {
                     Edit::Remove(spots) => {
                         let rows = crate::playlists::positions(before, spots);
@@ -1111,21 +1127,16 @@ impl Controller {
                 }
             }
             post(move |ctl| {
-                if ctl.turn.get() != turn {
+                if ctl.turn.get() != turn || (is_remove && ctl.list_is_gone(&key)) {
                     return;
                 }
-                let key = format!("playlist:{id}");
                 // (Answered after the limit, only the server's truth is read again.)
                 let late = !ctl.edit_answered(number, &key);
-                if !late {
+                if !late && !is_remove {
                     ctl.list_changed(&key);
                 }
-                // The person's own change, taken by the server: what it added is dated, and
-                // what it took out is told to the other devices. (Only what the change itself
-                // did: whatever else the playlist gained meanwhile is not this PC's to date.)
                 if let Ok(Outcome::Done { before, .. }) = &result {
-                    let (id, before) = (id.clone(), before.clone());
-                    let at = chrono::Utc::now().timestamp();
+                    let (id, before, at) = (id.clone(), before.clone(), chrono::Utc::now().timestamp());
                     ctl.change_added(move |added| match dates {
                         Some(dates) => added.restored(&id, &before, &edit, &dates, at),
                         None => added.edited(&id, &before, &edit, at),
@@ -1135,13 +1146,34 @@ impl Controller {
                     return;
                 }
                 match result {
-                    // It may have changed elsewhere, and its length and running time on the page
-                    // want bringing up to date: the page as kept stays (it shows the edit),
-                    // and is asked for again; on screen, taken in without a jump (C59).
-                    Ok(Outcome::Done { .. }) => ctl.list_outdated(&key),
-                    // Nothing was sent. The page already shows the change, so it goes back to
-                    // what the server has, and there's nothing to undo.
+                    Ok(Outcome::Done { .. }) => {
+                        if let Some(undo_dates) = remove_dates {
+                            let Some((_, spots)) = ctl.finish_pending_remove(number, true) else { return };
+                            let count = spots.len();
+                            let before_songs = if ctl.page.borrow().playlist.as_ref().is_some_and(|p| p.id == id) {
+                                Some(ctl.page.borrow().songs.clone())
+                            } else {
+                                ctl.kept_list(&key).map(|(_, p)| p.songs)
+                            };
+                            if let Some(before) = before_songs {
+                                let cur_ids: Vec<&str> = before.iter().map(|s| s.id.as_str()).collect();
+                                let places = nexus_core::own_lists::places_of(&cur_ids, &spots);
+                                let dates = if places.len() == undo_dates.len() { undo_dates } else { ctl.added.borrow().undo_dates(&id, &before, &places) };
+                                *ctl.undo.borrow_mut() = Some((Instant::now(), Undo::Removed { playlist: id.clone(), before, places, dates }));
+                            }
+                            ctl.playlist_edited_here(&id, own_lists::ListEdit::Remove(spots));
+                            ctl.sync_removing();
+                            ctl.toast_with_undo(if count == 1 { "Removed from the playlist".into() } else { format!("{count} songs removed from the playlist") });
+                            ctl.list_changed(&key);
+                        }
+                        ctl.list_outdated(&key);
+                    }
                     Ok(Outcome::HidesSongs) => {
+                        if is_remove {
+                            ctl.finish_pending_remove(number, false);
+                            ctl.sync_removing();
+                            ctl.list_changed(&key);
+                        }
                         let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
                         let mut undo = ctl.undo.borrow_mut();
                         if undo.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
@@ -1154,29 +1186,30 @@ impl Controller {
                             ctl.refresh();
                         }
                     }
-                    Err(e) => ctl.playlist_edit_failed(&id, undo, &e.to_string()),
+                    Err(crate::subsonic::ApiError::Server { code: 70, .. }) if is_remove => {
+                        ctl.list_changed(&key);
+                        ctl.playlist_gone(&key);
+                    }
+                    Err(e) => {
+                        if is_remove {
+                            ctl.list_changed(&key);
+                        }
+                        ctl.playlist_edit_failed(&id, is_remove.then_some(number), &e.to_string());
+                    }
                 }
             });
         });
     }
 
     /// A playlist edit made here was not taken, or not answered by the limit (`why`).
-    fn playlist_edit_failed(self: &Rc<Self>, id: &str, undo: Option<own_lists::ListEdit>, why: &str) {
+    fn playlist_edit_failed(self: &Rc<Self>, id: &str, remove_number: Option<u64>, why: &str) {
         let key = format!("playlist:{id}");
-        match undo {
-            // Not taken (D1): what the edit changed is put back wherever it shows, and only
-            // that; the copy stays, and is read again when it can be.
-            Some(undo) => {
-                let removal = matches!(undo, own_lists::ListEdit::PutBack(_));
-                // (Nothing to take back any more: it is back.)
-                let mut kept = self.undo.borrow_mut();
-                if kept.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id)) {
-                    *kept = None;
-                }
-                drop(kept);
-                self.playlist_edited_here(id, undo);
+        match remove_number {
+            Some(number) => {
+                self.finish_pending_remove(number, false);
+                self.sync_removing();
                 self.list_outdated(&key);
-                self.toast(if removal { format!("Not removed from the playlist. {why}") } else { format!("That didn't save. {why}") });
+                self.toast(format!("Not removed from the playlist. {why}"));
             }
             None => {
                 self.invalidate(&key);
@@ -3519,8 +3552,11 @@ impl Controller {
         if search && let Ok(mut searches) = pages::SEARCHES.lock() {
             searches.started(&key, generation);
         }
+        let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
+            .then(|| self.downloads.borrow().songs())
+            .unwrap_or_default();
         self.api_pool.spawn(move || {
-            let first = pages::load(&client, &route);
+            let first = pages::load_with_downloads(&client, &route, &downloads);
             let page = match first {
                 Ok(page) => page,
                 Err(e) => {
@@ -3553,14 +3589,20 @@ impl Controller {
                 // First paint as soon as the essentials are in; extras follow.
                 let page = page.clone();
                 let key = key.clone();
+                let keep_first = !(matches!(route, Route::Artist(_)) && page.local);
                 post(move |ctl| {
-                    ctl.remember(&key, Instant::now(), page.clone());
+                    if keep_first {
+                        ctl.remember(&key, Instant::now(), page.clone());
+                    }
                     ctl.observe_playlist(&page);
                     ctl.source_list_now(&key, &page.songs);
                     if ctl.nav.borrow().generation == generation {
                         ctl.apply_page(page, scroll);
                     }
                 });
+            }
+            if matches!(route, Route::Artist(_)) && page.local {
+                return;
             }
             // Extras that take a while are shown part by part as they come in. A search's are
             // shown while it is wanted: its page is on screen, or the same words are and it is
@@ -3920,7 +3962,14 @@ impl Controller {
                 self.tracks_model.set_row_data(row, track);
             }
         }
-        let rows: Vec<ui::Track> = (first..first + came).map(|row| self.track_row_at(&page, map[row])).collect();
+        let removing = self.pending_remove_places(&page);
+        let rows: Vec<ui::Track> = (first..first + came)
+            .map(|row| {
+                let mut track = self.track_row_at(&page, map[row]);
+                track.removing = removing.contains(&map[row]);
+                track
+            })
+            .collect();
         // Where each song is among the rows, where noted (`each_row_of`), follows: the rows
         // after the change move by as many as came less those gone.
         {
@@ -3960,6 +4009,7 @@ impl Controller {
         self.selection_anchor.set(None);
         self.ui.global::<ui::View>().set_selection_count(0);
         self.sync_track_view();
+        self.sync_removing();
         true
     }
 
@@ -3990,6 +4040,20 @@ impl Controller {
             let (Some(song), Some(mut track)) = (page.songs.get(index), self.tracks_model.row_data(row)) else { continue };
             let unavailable = offline && !self.plays_offline(song);
             if std::mem::replace(&mut track.unavailable, unavailable) != unavailable {
+                self.tracks_model.set_row_data(row, track);
+            }
+        }
+    }
+
+    /// Updates dimmed state on playlist rows waiting for the server to confirm removal (C71 R3).
+    pub(crate) fn sync_removing(&self) {
+        let page = self.page.borrow();
+        let removing = self.pending_remove_places(&page);
+        let map = self.track_view.borrow().map.clone();
+        for (row, &index) in map.iter().enumerate() {
+            let Some(mut track) = self.tracks_model.row_data(row) else { continue };
+            let is_removing = removing.contains(&index);
+            if std::mem::replace(&mut track.removing, is_removing) != is_removing {
                 self.tracks_model.set_row_data(row, track);
             }
         }
@@ -4460,12 +4524,14 @@ impl Controller {
         let multi_disc = data.disc_sections && state.sort == 0 && data.songs.iter().any(|s| s.disc_number > 1);
         let mut last_disc = 0;
         let mut sections = 0;
+        let removing = self.pending_remove_places(data);
         state
             .map
             .iter()
             .filter_map(|&i| data.songs.get(i).map(|song| (i, song)))
             .map(|(i, song)| {
                 let mut row = self.track_row_at(data, i);
+                row.removing = removing.contains(&i);
                 if multi_disc && song.disc_number != last_disc {
                     last_disc = song.disc_number;
                     row.section = format!("Disc {}", song.disc_number.max(1)).into();
@@ -4516,6 +4582,7 @@ impl Controller {
             progress: self.downloads.borrow().progress_of(&song.id),
             selected: false,
             unavailable: self.is_offline() && !self.plays_offline(song),
+            removing: false,
             downloaded: self.downloads.borrow().has(&song.id),
         }
     }

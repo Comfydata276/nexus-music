@@ -78,6 +78,7 @@ pub struct OwnLists {
     /// The playlist edits made here still waiting on the server, each with what is done and
     /// said if it has not answered by the limit (C66), and when the next one is due.
     edit_limits: RefCell<rule::EditLimits>,
+    pending_removes: RefCell<rule::PendingRemovals>,
     at_limit: RefCell<HashMap<u64, AtLimit>>,
     edit_timer: slint::Timer,
     edit_due_ms: std::cell::Cell<Option<u64>>,
@@ -128,9 +129,6 @@ pub(crate) enum ListEdit {
     /// An add the server did not take, taken back (D1): the last copy of each of these songs
     /// comes out, the latest first; whatever else changed meanwhile stands.
     Unappend(Vec<String>),
-    /// A removal the server did not take, taken back (D1): these songs go back where they
-    /// were, the places in order.
-    PutBack(Vec<(usize, Song)>),
 }
 
 /// What the page of a playlist deleted elsewhere says (B4, D2).
@@ -173,17 +171,6 @@ fn apply_edit(page: &mut PageData, edit: &ListEdit) -> bool {
             }
             changed
         }
-        ListEdit::PutBack(songs) => {
-            if songs.is_empty() {
-                return false;
-            }
-            for (at, song) in songs {
-                let at = (*at).min(page.songs.len());
-                page.songs.insert(at, song.clone());
-            }
-            summed(page);
-            true
-        }
     }
 }
 
@@ -215,6 +202,7 @@ impl Default for OwnLists {
             sidebar_wake_ms: Default::default(),
             cold: RefCell::default(),
             edit_limits: RefCell::default(),
+            pending_removes: RefCell::default(),
             at_limit: RefCell::default(),
             edit_timer: slint::Timer::default(),
             edit_due_ms: Default::default(),
@@ -501,9 +489,38 @@ impl Controller {
     /// The account is being left: no edit waiting for it ends in words under the next.
     pub(crate) fn forget_edits(&self) {
         self.own_lists.edit_limits.borrow_mut().forget();
+        self.own_lists.pending_removes.borrow_mut().clear();
         self.own_lists.at_limit.borrow_mut().clear();
         self.own_lists.edit_timer.stop();
         self.own_lists.edit_due_ms.set(None);
+    }
+
+    pub(crate) fn start_pending_remove(&self, number: u64, playlist_id: &str, chosen: Vec<(String, usize)>) -> Vec<(String, usize)> {
+        self.own_lists.pending_removes.borrow_mut().start(number, playlist_id, chosen)
+    }
+
+    pub(crate) fn finish_pending_remove(&self, number: u64, removed: bool) -> Option<(String, Vec<(String, usize)>)> {
+        self.own_lists.pending_removes.borrow_mut().finish(number, removed)
+    }
+
+    pub(crate) fn cancel_playlist_removes(&self, playlist_id: &str) {
+        let dropped = self.own_lists.pending_removes.borrow_mut().clear_playlist(playlist_id);
+        if dropped.is_empty() {
+            return;
+        }
+        let key = format!("playlist:{playlist_id}");
+        for number in dropped {
+            self.own_lists.at_limit.borrow_mut().remove(&number);
+            self.own_lists.edit_limits.borrow_mut().answered(number);
+            self.own_lists.lists.borrow_mut().changed(&key);
+        }
+        self.arm_edit_timer();
+    }
+
+    pub(crate) fn pending_remove_places(&self, page: &PageData) -> std::collections::HashSet<usize> {
+        let Some(playlist) = &page.playlist else { return std::collections::HashSet::new() };
+        let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+        self.own_lists.pending_removes.borrow().pending_places(&playlist.id, &ids)
     }
 
     /// An own change to `key` the kept copy does not draw by itself was taken by the server:
@@ -566,6 +583,7 @@ impl Controller {
         if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Forced) {
             self.read_sidebar(ticket);
         }
+        self.arm_list_check();
     }
 
     /// An own change to the playlists (a rename, a new one, a deletion, songs added) is on its
@@ -628,6 +646,7 @@ impl Controller {
                     }
                 }
                 ctl.ask_owed(SIDEBAR);
+                ctl.arm_list_check();
             });
         });
     }
@@ -694,17 +713,26 @@ impl Controller {
         true
     }
 
-    /// The page on screen is not an own list: nothing is checked.
+    /// The page on screen is not an own list: keep checking the side bar while signed in.
     pub(super) fn left_own_lists(&self) {
         *self.own_lists.shown.borrow_mut() = None;
-        self.own_lists.timer.stop();
+        self.arm_list_check();
     }
 
-    /// Arms the check for the list on screen at the time it is next due, or stops it.
+    /// Arms the check for the list on screen and the side bar at the earliest time due, or stops it.
     pub(crate) fn arm_list_check(&self) {
-        let Some(key) = self.on_screen_key() else { return self.own_lists.timer.stop() };
+        if self.client().is_none() {
+            return self.own_lists.timer.stop();
+        }
         let now = self.list_now_ms();
-        let due = self.own_lists.lists.borrow().next_check_ms(&key, now, self.list_seen(&key));
+        let lists = self.own_lists.lists.borrow();
+        let page_due = self.on_screen_key().and_then(|key| lists.next_check_ms(&key, now, self.list_seen(&key)));
+        let bar_due = lists.next_check_ms(SIDEBAR, now, self.list_seen(SIDEBAR));
+        drop(lists);
+        let due = match (page_due, bar_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match due {
             None => self.own_lists.timer.stop(),
             Some(at) => {
@@ -716,12 +744,17 @@ impl Controller {
         }
     }
 
-    /// The check has come round: the list on screen is asked for again if that is due.
+    /// The check has come round: the side bar and any list on screen are asked for if due.
     pub(crate) fn own_list_tick(self: &Rc<Self>) {
-        let (Some(route), Some(key)) = (self.current_route(), self.on_screen_key()) else {
+        if self.client().is_none() {
             return self.own_lists.timer.stop();
-        };
-        if let Some(ticket) = self.list_ask(&key, Moment::Tick) {
+        }
+        if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Tick) {
+            self.read_sidebar(ticket);
+        }
+        if let (Some(route), Some(key)) = (self.current_route(), self.on_screen_key())
+            && let Some(ticket) = self.list_ask(&key, Moment::Tick)
+        {
             self.read_list(route, key, ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
@@ -1123,9 +1156,10 @@ impl Controller {
     /// The playlist `key` is not on the server (deleted elsewhere, or no longer shared): its
     /// copies go and none is made again, the side bar drops it, and if its page is on screen
     /// nothing playable is left there and the person is told (B4).
-    fn playlist_gone(self: &Rc<Self>, key: &str) {
+    pub(crate) fn playlist_gone(self: &Rc<Self>, key: &str) {
         self.list_deleted(key);
         let Some(id) = key.strip_prefix("playlist:") else { return };
+        self.cancel_playlist_removes(id);
         let listed = {
             let mut playlists = self.playlists.borrow_mut();
             let before = playlists.len();
@@ -1462,7 +1496,6 @@ impl Controller {
                         (None, ListEdit::Append(songs)) => was.saturating_add(songs.len() as u32),
                         (None, ListEdit::Remove(chosen)) => was.saturating_sub(chosen.len() as u32),
                         (None, ListEdit::Unappend(ids)) => was.saturating_sub(ids.len() as u32),
-                        (None, ListEdit::PutBack(songs)) => was.saturating_add(songs.len() as u32),
                         (None, ListEdit::Like(..)) => was,
                     };
                     listed.song_count != was

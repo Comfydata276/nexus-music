@@ -301,12 +301,16 @@ pub fn hint(kind: Kind, title: &str, subtitle: &str, cover: &str) -> Option<Page
 }
 
 pub fn load(client: &Client, route: &Route) -> ApiResult<PageData> {
+    load_with_downloads(client, route, &[])
+}
+
+pub fn load_with_downloads(client: &Client, route: &Route, downloads: &[Song]) -> ApiResult<PageData> {
     match route {
         Route::Home => home(client),
         Route::Search(query) => search(client, query),
         Route::Album(id) => album(client, id),
-        Route::Artist(id) => artist(client, id),
-        Route::ArtistSongs(id) => Ok(artist_songs(client, id)),
+        Route::Artist(id) => artist_with_downloads(client, id, downloads),
+        Route::ArtistSongs(id) => Ok(artist_songs_with_downloads(client, id, downloads)),
         Route::Playlist(id) => playlist(client, id),
         Route::Liked => liked(client),
         Route::Songs => Ok(all_songs()),
@@ -1259,31 +1263,32 @@ fn all_songs() -> PageData {
 
 /// Every song in the library credited to an artist, ordered by title A to Z. Made from the
 /// copy of the library kept on this PC, so it works offline and without blocking the window.
-fn artist_songs(client: &Client, id: &str) -> PageData {
-    artist_songs_from(crate::search::current().as_deref(), client, id)
-}
-
-fn artist_songs_from(index: Option<&crate::search::Index>, client: &Client, id: &str) -> PageData {
-    let library_loaded = index.is_some();
-    let (mut songs, mut name, mut cover) = match index {
-        Some(index) => {
-            let songs = nexus_core::model::artist_songs(&index.library.songs, id);
-            let card = index.library.artists.iter().find(|artist| artist.id == id);
-            let name = card.map(|artist| artist.title.clone()).unwrap_or_default();
-            let cover = card.map(|artist| artist.cover.clone()).unwrap_or_default();
-            (songs, name, cover)
-        }
-        None => (Vec::new(), String::new(), String::new()),
-    };
+fn local_artist_parts(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> (Vec<Song>, String, String, bool) {
+    let combined: Vec<Song> = index.map(|i| i.library.songs.as_slice()).unwrap_or(&[])
+        .iter().chain(downloads.iter()).filter(|song| song.credited_to(id)).cloned().collect();
+    let songs = nexus_core::model::artist_songs(&combined, id);
+    let card = index.and_then(|i| i.library.artists.iter().find(|artist| artist.id == id));
+    let mut name = card.map(|artist| artist.title.clone()).unwrap_or_default();
     if name.is_empty() {
-        name = songs
-            .iter()
-            .flat_map(|song| song.artists.iter().chain(&song.album_artists))
-            .find(|credit| credit.id == id && !credit.name.is_empty())
-            .map(|credit| credit.name.clone())
-            .or_else(|| songs.iter().find(|song| song.artist_id == id && !song.artist.is_empty()).map(|song| song.artist.clone()))
+        name = songs.iter().flat_map(|s| s.artists.iter().chain(&s.album_artists))
+            .find(|c| c.id == id && !c.name.is_empty()).map(|c| c.name.clone())
+            .or_else(|| songs.iter().find(|s| s.artist_id == id && !s.artist.is_empty()).map(|s| s.artist.clone()))
             .unwrap_or_default();
     }
+    let mut cover = card.map(|artist| artist.cover.clone()).unwrap_or_default();
+    if cover.is_empty() {
+        cover = songs.iter().find(|s| !s.cover_art.is_empty()).map(|s| s.cover_art.clone()).unwrap_or_default();
+    }
+    (songs, name, cover, card.is_some())
+}
+
+fn artist_songs_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> PageData {
+    artist_songs_from(crate::search::current().as_deref(), downloads, client, id)
+}
+
+fn artist_songs_from(index: Option<&crate::search::Index>, downloads: &[Song], client: &Client, id: &str) -> PageData {
+    let library_loaded = index.is_some();
+    let (mut songs, mut name, mut cover, _) = local_artist_parts(index, downloads, id);
     if name.is_empty() {
         if let Ok(artist) = client.artist(id) {
             name = artist.name;
@@ -1374,8 +1379,19 @@ fn plain_text(html: &str) -> String {
     out.trim().trim_end_matches("Read more on Last.fm").trim().to_string()
 }
 
+#[cfg(test)]
 fn artist(client: &Client, id: &str) -> ApiResult<PageData> {
-    let artist = client.artist(id)?;
+    artist_with_downloads(client, id, &[])
+}
+
+fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiResult<PageData> {
+    let artist = match client.artist(id) {
+        Ok(artist) => artist,
+        Err(crate::subsonic::ApiError::Network(_)) => {
+            return Ok(artist_offline(crate::search::current().as_deref(), downloads, id));
+        }
+        Err(other) => return Err(other),
+    };
     let mut albums: Vec<&Album> = artist.albums.iter().collect();
     albums.sort_by(|a, b| b.year.cmp(&a.year).then(a.name.cmp(&b.name)));
     let (singles, full): (Vec<&Album>, Vec<&Album>) =
@@ -1411,6 +1427,34 @@ fn artist(client: &Client, id: &str) -> ApiResult<PageData> {
         play: PlaySource::Albums(albums.iter().map(|a| a.id.clone()).collect()),
         ..Default::default()
     })
+}
+
+/// Builds an artist page from what this PC holds (library copy and downloads) when Offline
+/// mode is on or the server cannot be reached (C71 R2).
+fn artist_offline(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> PageData {
+    let (songs, mut name, cover, has_card) = local_artist_parts(index, downloads, id);
+    let albums = nexus_core::model::artist_albums(&songs, id);
+    if name.is_empty() { name = "Artist".into(); }
+    if !has_card && songs.is_empty() && albums.is_empty() {
+        return PageData {
+            label: "Artist".into(), title: name.clone(), cover_round: true, local: true,
+            empty: "Nothing by this artist is kept on this PC while offline.".into(), context: name, ..Default::default()
+        };
+    }
+    let shelves = (!albums.is_empty()).then(|| ShelfData {
+        title: "Albums".into(), route: String::new(), wrap: true, cards: albums.iter().map(CardData::album_by_year).collect(),
+    }).into_iter().collect();
+    let meta = if !albums.is_empty() { count(albums.len() as u32, "album") } else if !songs.is_empty() { count(songs.len() as u32, "song") } else { String::new() };
+    let (tracks_title, tracks_route, tracks_action) = if !songs.is_empty() {
+        ("Songs".into(), format!("artist-songs:{id}"), "All songs".into())
+    } else { Default::default() };
+    PageData {
+        label: "Artist".into(), title: name.clone(), meta, cover, cover_round: true, local: true,
+        can_play: !albums.is_empty(), tracks_title, tracks_route, tracks_action,
+        show_album: true, show_cover: true, show_number: true, shelves,
+        empty: if albums.is_empty() && songs.is_empty() { "Nothing by this artist is kept on this PC while offline.".into() } else { String::new() },
+        context: name, play: PlaySource::Albums(albums.iter().map(|a| a.id.clone()).collect()), ..Default::default()
+    }
 }
 
 /// Popular songs, biography and (with requests on) missing albums. The server gets popular
@@ -1496,6 +1540,9 @@ fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn F
 fn artist_extras_with(
     client: &Client, id: &str, page: &PageData, asking: bool, publish: &mut dyn FnMut(PageData),
 ) -> Option<PageData> {
+    if page.local || client.is_offline() {
+        return None;
+    }
     let name = page.title.clone();
     let (info, top) = std::thread::scope(|scope| {
         let info = scope.spawn(|| client.artist_info(id).unwrap_or_default());
@@ -1893,12 +1940,57 @@ mod tests {
         let offline = Client::new("http://127.0.0.1:9", "tester", "secret");
         offline.set_offline(true);
 
-        let page = artist_songs_from(Some(&index), &offline, "art-1");
+        let page = artist_songs_from(Some(&index), &[], &offline, "art-1");
         assert_eq!((page.label.as_str(), page.title.as_str(), page.cover.as_str()), ("All songs", "Alder", "ar-1"));
         assert!(page.local && page.can_play && page.show_album && page.show_cover && page.show_number && page.cover_round);
         let titles: Vec<&str> = page.songs.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Acorn", "Pinecone"]);
         assert_eq!(Route::parse("artist-songs:art-1"), Some(Route::ArtistSongs("art-1".into())));
         assert_eq!(Route::ArtistSongs("art-1".into()).cache_key(), "artist-songs:art-1");
+    }
+
+    #[test]
+    fn c71_r2_artist_page_opens_offline_from_library_and_downloads_without_popular_or_load_error() {
+        use nexus_core::model::Credit;
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), music_brainz_id: String::new() };
+        let library = crate::search::Library {
+            artists: vec![CardData { kind: Kind::Artist, id: "art-1".into(), title: "Slow Signal".into(), cover: "ar-1".into(), ..Default::default() }],
+            songs: vec![
+                Song { id: "s1".into(), title: "Hour One".into(), album: "Long Hours".into(), album_id: "al-1".into(), year: 2023, artist: "Slow Signal".into(), artist_id: "art-1".into(), album_artists: vec![credit("art-1", "Slow Signal")], cover_art: "c-1".into(), duration: 240, ..Default::default() },
+                Song { id: "s2".into(), title: "Hour Two".into(), album: "Long Hours".into(), album_id: "al-1".into(), year: 2023, artist: "Slow Signal".into(), artist_id: "art-1".into(), album_artists: vec![credit("art-1", "Slow Signal")], cover_art: "c-1".into(), duration: 200, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let index = crate::search::Index::new(library);
+        let dl_only = Song { id: "s3".into(), title: "Bonus Signal".into(), album: "Side B".into(), album_id: "al-2".into(), year: 2025, artist: "Slow Signal".into(), artist_id: "art-1".into(), album_artists: vec![credit("art-1", "Slow Signal")], cover_art: "c-2".into(), duration: 180, ..Default::default() };
+
+        let page = artist_offline(Some(&index), &[dl_only.clone()], "art-1");
+        assert!(page.local && page.empty.is_empty());
+        assert_eq!((page.label.as_str(), page.title.as_str(), page.cover.as_str()), ("Artist", "Slow Signal", "ar-1"));
+        assert_eq!((page.tracks_title.as_str(), page.tracks_route.as_str(), page.tracks_action.as_str()), ("Songs", "artist-songs:art-1", "All songs"));
+        assert!(page.songs.is_empty(), "Popular is left out offline");
+        let albums = page.shelves.iter().find(|s| s.title == "Albums").expect("Albums shelf");
+        let album_ids: Vec<&str> = albums.cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(album_ids, ["al-2", "al-1"], "newest album first, including download-only album");
+
+        // All songs also merges downloads with library copy offline.
+        let offline = Client::new("http://127.0.0.1:9", "tester", "secret");
+        offline.set_offline(true);
+        let all = artist_songs_from(Some(&index), &[dl_only], &offline, "art-1");
+        let titles: Vec<&str> = all.songs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Bonus Signal", "Hour One", "Hour Two"]);
+
+        // artist_extras does nothing for an offline/local artist page.
+        assert!(artist_extras_with(&offline, "art-1", &page, false, &mut |_| {}).is_none());
+    }
+
+    #[test]
+    fn c71_r2_artist_page_offline_with_nothing_kept_uses_page_words_not_load_error() {
+        let offline = Client::new("http://127.0.0.1:9", "tester", "secret");
+        offline.set_offline(true);
+        let page = artist_with_downloads(&offline, "art-unknown", &[]).expect("opens without load error");
+        assert!(page.local && !page.can_play);
+        assert!(page.shelves.is_empty() && page.tracks_route.is_empty());
+        assert!(page.empty.contains("Nothing by this artist"), "page's own words: {}", page.empty);
     }
 }

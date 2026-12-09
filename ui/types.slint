@@ -34,6 +34,8 @@ export struct Track {
     selected: bool,
     // Can't be played right now: the app is offline and the song isn't downloaded.
     unavailable: bool,
+    // Waiting for the server to confirm removal from a playlist.
+    removing: bool,
 }
 
 export struct Card {

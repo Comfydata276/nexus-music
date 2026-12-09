@@ -1625,8 +1625,9 @@ impl Controller {
         self.toast(format!("Not added to “{name}”. {why}"));
     }
 
-    /// Takes songs out of the playlist on screen. They disappear at once; the server is told
-    /// in the background, and the page is reloaded from it if that fails.
+    /// Takes songs out of the playlist on screen once the server confirms (C71 R3). While
+    /// waiting, only the chosen rows dim and counts stay as the server has them; on confirmation
+    /// the rows leave and the toast with Undo appears.
     fn remove_rows_from_playlist(self: &Rc<Self>, playlist_id: String, rows: &[usize]) {
         if self.refuse_playlist_edit_offline() {
             return;
@@ -1645,27 +1646,10 @@ impl Controller {
         if rows.is_empty() {
             return;
         }
-        // Which songs go, said by the songs themselves and not by where they sit: the
-        // playlist may have changed on the server since this page loaded.
         let ids: Vec<String> = before.iter().map(|song| song.id.clone()).collect();
-        let edit = crate::playlists::Edit::Remove(rows.iter().filter_map(|&row| crate::playlists::spot(&ids, row)).collect());
-        let dates = self.added.borrow().undo_dates(&playlist_id, &before, &rows);
-        // What puts it back if the server does not take it (D1).
-        let put_back = crate::controller::own_lists::ListEdit::PutBack(rows.iter().map(|&row| (row, before[row].clone())).collect());
-        *self.undo.borrow_mut() = Some((
-            std::time::Instant::now(),
-            crate::controller::Undo::Removed { playlist: playlist_id.clone(), before, places: rows.clone(), dates },
-        ));
-        // Gone at once wherever the playlist is shown: the rows, its count and running time, the
-        // side bar, the queue playing from it, and its copies (B2).
         let chosen = nexus_core::own_lists::chosen_at(&ids, rows.iter().copied());
-        self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Remove(chosen));
-        self.toast_with_undo(if rows.len() == 1 {
-            "Removed from the playlist".to_string()
-        } else {
-            format!("{} songs removed from the playlist", rows.len())
-        });
-        self.edit_playlist_undoing(playlist_id, ids, edit, put_back);
+        let dates = self.added.borrow().undo_dates(&playlist_id, &before, &rows);
+        self.remove_playlist_confirming(playlist_id, ids, chosen, dates);
     }
 
     /// Writes a playlist out as a spreadsheet file: where the system's save window says, or

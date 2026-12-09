@@ -647,6 +647,10 @@ impl Client {
         self.inner.gate.wake();
     }
 
+    pub fn is_offline(&self) -> bool {
+        self.inner.gate.offline.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn check_online(&self) -> ApiResult<()> {
         if self.inner.gate.offline.load(std::sync::atomic::Ordering::SeqCst) {
             Err(ApiError::Network("Offline mode is on.".into()))

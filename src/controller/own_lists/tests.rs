@@ -35,6 +35,8 @@ enum Release {
     Garbage,
     /// As `Garbage`, but the write was carried out first.
     DoneThenGarbage,
+    /// Closes the connection without answering (network error).
+    Close,
 }
 
 struct Held {
@@ -108,6 +110,11 @@ impl Library {
                 self.album.len(),
                 self.album.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
             )),
+            "/rest/getArtist" => Reply::Ok(
+                r#""artist":{"id":"art-1","name":"Slow Signal","coverArt":"ar-1","album":[{"id":"al-1","name":"Long Hours","artist":"Slow Signal","artistId":"art-1","year":2023}]}"#.into(),
+            ),
+            "/rest/getArtistInfo2" => Reply::Ok(r#""artistInfo2":{"biography":""}"#.into()),
+            "/rest/getTopSongs" => Reply::Ok(r#""topSongs":{"song":[]}"#.into()),
             "/rest/getSong" => {
                 let liked = self.liked.iter().any(|liked| liked == id);
                 Reply::Ok(format!(r#""song":{}"#, entries(&[id.to_string()], liked)))
@@ -239,6 +246,9 @@ impl Rig {
                     }
                     drop(library);
                     garbage(stream);
+                }
+                Release::Close => {
+                    drop(library);
                 }
             }
         });
@@ -1689,9 +1699,9 @@ fn c59_b1_every_heart_follows_liked_songs_as_last_read_over_a_kept_pages_word() 
     assert!(row("birch"));
 }
 
-/// B2 (MUST 6): online, a song taken out of a playlist leaves its rows, its count, the side
-/// bar's count, its copy in memory and its copy on disk together, at once, before the server
-/// has answered. On 6d5ee33 the count stayed old until a reading, and the side bar with it.
+/// B2 / C71 R3: online, a song taken out of a playlist dims while waiting (counts and copies
+/// stay as the server has them, no "Removed" toast yet); once the server says yes, it leaves
+/// its rows, counts, side bar, and both copies together with the Undo toast.
 #[test]
 fn c59_b2_a_removal_shows_at_once_in_the_rows_the_counts_and_both_copies() {
     let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
@@ -1706,15 +1716,21 @@ fn c59_b2_a_removal_shows_at_once_in_the_rows_the_counts_and_both_copies() {
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
     let write = rig.held("/rest/updatePlaylist");
-    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "the rows");
+    // While waiting: row stays dimmed, counts and copies stay as the server has them, no "Removed" toast.
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "row stays until server says yes");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "waiting row is dimmed");
+    assert!(ctl.page.borrow().meta.starts_with("3 songs"), "count stays: {}", ctl.page.borrow().meta);
+    assert_eq!(listed(), Some(3), "side bar count stays");
+    assert!(!rig.toast().contains("Removed"), "never claims Removed before server says yes: {}", rig.toast());
+    rig.release(write, Release::Answer);
+    rig.until("done on the server", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.until("rows updated after yes", |_| rig.shown() == ids(&["alder", "cedar"]));
     assert!(ctl.page.borrow().meta.starts_with("2 songs"), "the count: {}", ctl.page.borrow().meta);
     assert_eq!(listed(), Some(2), "the side bar's count");
     assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar"])), "the copy in memory");
     rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "cedar"])));
-    rig.release(write, Release::Answer);
-    rig.until("done on the server", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
-    rig.settle();
-    assert_eq!(rig.shown(), ids(&["alder", "cedar"]));
+    assert!(rig.toast().contains("Removed from the playlist"), "toast with Undo after yes: {}", rig.toast());
+    assert!(ctl.undo.borrow().is_some(), "Undo armed after yes");
 }
 
 /// B2: online, songs added to a playlist go into its rows (if on screen), its count, the side
@@ -1842,9 +1858,8 @@ fn c59_d1_only_the_add_not_taken_is_undone_and_one_done_after_all_comes_back_onc
     assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar", "dogwood"])));
 }
 
-/// D1: a removal the server does not take puts the song back where it was, in the rows, the
-/// count and both copies, and the person is told; its Undo goes (nothing to put back twice).
-/// On 3aee909 the kept copy was deleted and the page read again.
+/// D1 / C71 R3: a removal the server does not take un-dims the row, keeps counts and copies
+/// intact, and tells the person; no Undo was ever armed.
 #[test]
 fn c59_d1_a_removal_not_taken_puts_the_song_back_and_keeps_the_copy() {
     let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
@@ -1857,12 +1872,14 @@ fn c59_d1_a_removal_not_taken_puts_the_song_back_and_keeps_the_copy() {
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
     let write = rig.held("/rest/updatePlaylist");
-    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "gone at once");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "row stays while waiting");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "dimmed while waiting");
     rig.lib().refuse.insert("/rest/getPlaylist".into(), 0);
     rig.release(write, Release::Refuse(0));
     rig.until("told", |_| rig.toast().contains("Not removed"));
     rig.settle();
-    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "back where it was");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "still where it was");
+    assert!(!ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "un-dimmed after refusal");
     assert_eq!(ctl.page.borrow().meta, meta, "the count and summary");
     assert_eq!(rig.kept(key), Some(ids(&["alder", "birch", "cedar"])), "the copy in memory");
     rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch", "cedar"])));
@@ -2058,6 +2075,8 @@ fn c59_b4_a_rename_or_count_from_a_reading_reaches_the_side_bar() {
     let rig = Rig::new(&[], &["alder"]);
     let ctl = &rig.ctl;
     rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    // Read the side bar at +20 s so its own 30 s tick is not yet due when the playlist ticks at +31 s.
+    rig.later(20_000);
     ctl.reload_playlists();
     let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| (p.name.clone(), p.song_count));
     rig.until("the side bar read", |_| listed() == Some(("Porch".into(), 1)));
@@ -2067,7 +2086,7 @@ fn c59_b4_a_rename_or_count_from_a_reading_reaches_the_side_bar() {
         library.name = "Veranda".into();
         library.playlist.push("birch".into());
     }
-    rig.later(31_000);
+    rig.later(11_000);
     ctl.own_list_tick();
     rig.until("the reading taken", |_| rig.shown() == ids(&["alder", "birch"]));
     assert_eq!(listed(), Some(("Veranda".into(), 2)), "the side bar");
@@ -2718,10 +2737,10 @@ fn c66_an_unlike_between_a_readings_ask_and_its_answer_is_taken_at_the_next_read
     assert!(!ctl.ui.global::<ui::Player>().get_track().starred);
 }
 
-/// C66 R3 (X19 fault 4): a removal the server does not answer shows as taken out (with Undo)
-/// until the limit, then puts the song back with words, 20 s from the press. Its answer coming
+/// C66 R3 / C71 R3: a removal the server does not answer dims the row without claiming
+/// "Removed" or dropping counts; at the 20 s limit it un-dims with words. Its answer coming
 /// just after (done after all) says nothing more: the playlist is read again from the server
-/// and shows what it has. On 5f83bc1 the words came at 30.5 s, the client's own limit.
+/// and shows what it has.
 #[test]
 fn c66_a_removal_not_answered_ends_in_words_at_the_limit_and_a_late_answer_says_nothing_twice() {
     let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
@@ -2731,17 +2750,20 @@ fn c66_a_removal_not_answered_ends_in_words_at_the_limit_and_a_late_answer_says_
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
     let first = rig.held("/rest/getPlaylist");
-    assert_eq!(rig.shown(), ids(&["alder", "cedar"]));
-    assert!(rig.toast().contains("Removed from the playlist"), "{}", rig.toast());
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "dimmed while waiting");
+    assert!(!rig.toast().contains("Removed"), "never claims Removed while held: {}", rig.toast());
     rig.later(nexus_core::own_lists::EDIT_LIMIT_MS - 1_000);
     ctl.edits_due();
     rig.settle();
-    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "still waiting before the limit");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "still waiting before the limit");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "still dimmed before limit");
     rig.later(1_000);
     ctl.edits_due();
     rig.settle();
     assert_eq!(rig.toast(), "Not removed from the playlist. The server didn't answer in time.");
-    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "back where it was");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "still in place");
+    assert!(!ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "un-dimmed at limit");
     assert!(ctl.undo.borrow().is_none(), "no Undo left");
     // The server answers just after, and carries the removal out.
     ctl.ui.global::<ui::Toast>().set_text("".into());
@@ -3010,4 +3032,216 @@ fn c70_pending_press_cancels_queued_followup_on_controller() {
     rig.release(write, Release::Answer);
     rig.until("own press settles untouched", |_| !ctl.like_pending("birch"));
     assert!(row_heart(&rig, "birch"));
+}
+
+/// C71 R1 + hostile ordering 5: a playlist made, renamed, or deleted elsewhere shows in the
+/// side bar on the 30 s look (including from the empty state, on any page); a side bar look
+/// answering after sign-out or an account switch changes nothing.
+#[test]
+fn c71_r1_sidebar_follows_playlists_created_renamed_and_deleted_elsewhere_from_empty_and_rejects_stale_turn() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    // Start with an empty side bar on a non-own-list page (Settings).
+    rig.lib().deleted = true;
+    rig.open(Route::Settings);
+    ctl.reload_playlists();
+    rig.until("empty side bar loaded", |_| ctl.playlists.borrow().is_empty());
+    assert_eq!(ctl.ui.global::<ui::App>().get_playlists().row_count(), 0);
+
+    // Playlist created elsewhere appears on the 30 s look without pressing Ctrl+R.
+    {
+        let mut lib = rig.lib();
+        lib.deleted = false;
+        lib.name = "Evening Walk".into();
+        lib.playlist = ids(&["alder", "birch"]);
+    }
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("created playlist appears in side bar", |_| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Evening Walk" && p.song_count == 2)
+    });
+
+    // Playlist renamed elsewhere updates on the next 30 s look.
+    rig.lib().name = "Morning Walk".into();
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("renamed playlist updates in side bar", |_| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Morning Walk")
+    });
+
+    // Playlist deleted elsewhere disappears on the next 30 s look.
+    rig.lib().deleted = true;
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("deleted playlist leaves side bar", |_| ctl.playlists.borrow().is_empty());
+
+    // Hostile ordering 5: side bar look held in flight while account switches -> late answer ignored.
+    rig.lib().deleted = false;
+    rig.lib().name = "Old Account List".into();
+    rig.hold("/rest/getPlaylists", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let held = rig.held("/rest/getPlaylists");
+    ctl.turn.set(ctl.turn.get().wrapping_add(1));
+    ctl.new_list_turn();
+    rig.release(held, Release::Answer);
+    rig.settle();
+    assert!(ctl.playlists.borrow().is_empty(), "stale side bar reading from previous account must not populate new account");
+}
+
+/// C71 R2 + hostile ordering 6: Offline switched on while the artist page is loading falls
+/// back cleanly to the offline artist page without a load error.
+#[test]
+fn c71_r2_offline_switched_on_while_artist_page_is_loading_opens_cleanly_without_error() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.hold("/rest/getArtist", 1);
+    rig.open(Route::Artist("art-1".into()));
+    let held = rig.held("/rest/getArtist");
+    // Server drops / Offline switched on while artist load is in flight -> falls back to offline artist page.
+    ctl.client().unwrap().set_offline(true);
+    rig.release(held, Release::Close);
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("artist page settled without error", |_| !view.get_loading());
+    assert_eq!(view.get_error(), "", "offline artist page must never show load error");
+    assert_eq!(ctl.page.borrow().label, "Artist");
+    assert!(ctl.page.borrow().local);
+    // And opening another uncached artist while Offline mode is on also opens cleanly without error.
+    ctl.set_offline_mode(true);
+    rig.open(Route::Artist("art-2".into()));
+    rig.until("second offline artist settled", |_| !view.get_loading() && ctl.current_route() == Some(Route::Artist("art-2".into())));
+    assert_eq!(view.get_error(), "", "offline artist page must never show load error");
+    assert!(ctl.page.borrow().empty.contains("Nothing by this artist"));
+}
+
+/// C71 R3 hostile ordering 1: the 30 s look landing while a remove waits must not flicker the
+/// row back undimmed or make it vanish early.
+#[test]
+fn c71_r3_look_landing_while_remove_waits_keeps_row_dimmed_without_flicker_or_early_vanish() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    // Hold the look's getPlaylist so it lands AFTER remove starts, and hold updatePlaylist so remove waits.
+    rig.hold("/rest/getPlaylist", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let look = rig.held("/rest/getPlaylist");
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+
+    // The 30 s look answers while remove is waiting: row stays dimmed and does not vanish early.
+    rig.release(look, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "must not vanish early");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing, "must not flicker back undimmed");
+
+    rig.release(write, Release::Answer);
+    rig.until("removed after yes", |_| rig.shown() == ids(&["alder", "cedar"]));
+    assert!(rig.toast().contains("Removed from the playlist"));
+}
+
+/// C71 R3 hostile ordering 2: two removes on the same playlist while the first waits dim both
+/// rows independently and settle cleanly in order without losing the second dim.
+#[test]
+fn c71_r3_two_removes_while_first_waits_settle_independently_and_keep_remaining_dimmed() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar", "dogwood"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar", "dogwood"]);
+
+    rig.hold("/rest/updatePlaylist", usize::MAX);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write1 = rig.held("/rest/updatePlaylist");
+
+    // Second remove on cedar while first remove on birch is still waiting.
+    ctl.open_track_menu(rig.row_of("cedar"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar", "dogwood"]));
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+    assert!(ctl.tracks_model.row_data(rig.row_of("cedar")).unwrap().removing);
+    assert!(!ctl.tracks_model.row_data(rig.row_of("alder")).unwrap().removing);
+
+    // First remove confirms -> birch leaves, cedar STAYS dimmed until its own write confirms.
+    rig.release(write1, Release::Answer);
+    let write2 = rig.held("/rest/updatePlaylist");
+    rig.until("birch removed", |_| rig.shown() == ids(&["alder", "cedar", "dogwood"]));
+    assert!(ctl.tracks_model.row_data(rig.row_of("cedar")).unwrap().removing, "second pending remove stays dimmed");
+
+    rig.stop("/rest/updatePlaylist");
+    rig.release(write2, Release::Answer);
+    rig.until("cedar removed", |_| rig.shown() == ids(&["alder", "dogwood"]));
+    assert!(!ctl.tracks_model.row_data(rig.row_of("alder")).unwrap().removing);
+    assert!(!ctl.tracks_model.row_data(rig.row_of("dogwood")).unwrap().removing);
+}
+
+/// C71 R3 hostile ordering 3: remove then Undo then late answer from an earlier timed-out
+/// remove keeps the put-back intact and never says "Removed" twice.
+#[test]
+fn c71_r3_remove_then_undo_then_late_answer_keeps_put_back_without_false_toast() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+
+    // Remove 1 times out at 20 s (no Undo, row un-dimmed).
+    rig.hold("/rest/getPlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let stale_get = rig.held("/rest/getPlaylist");
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Not removed from the playlist. The server didn't answer in time.");
+    assert!(!ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+
+    // Release Remove 1's held getPlaylist now, holding its updatePlaylist so it arrives late AFTER Undo!
+    rig.hold("/rest/updatePlaylist", 1);
+    rig.release(stale_get, Release::Answer);
+    let late_write = rig.held("/rest/updatePlaylist");
+    rig.release(late_write, Release::Answer);
+    rig.until("server carried out late remove", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.until("UI synced to server truth", |_| rig.shown() == ids(&["alder", "cedar"]));
+
+    // Now test fresh remove -> server yes -> Undo -> song put back on screen and on server.
+    ctl.open_track_menu(rig.row_of("cedar"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("cedar removed", |_| rig.shown() == ids(&["alder"]));
+    assert!(rig.toast().contains("Removed from the playlist"));
+    ctl.undo_last();
+    rig.until("Undo puts cedar back on server", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]));
+    assert_eq!(rig.toast(), "Put back");
+}
+
+/// C71 R3 hostile ordering 4: playlist deleted elsewhere while its page is open and a remove
+/// waits -> retires the page cleanly without later showing "Not removed…".
+#[test]
+fn c71_r3_playlist_deleted_elsewhere_while_remove_waits_retires_page_without_not_removed_toast() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+
+    rig.hold("/rest/getPlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let held = rig.held("/rest/getPlaylist");
+    assert!(ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().removing);
+
+    // Playlist is deleted on the server while remove is waiting; server answers code 70.
+    rig.lib().deleted = true;
+    rig.release(held, Release::Answer);
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("page retired as deleted", |_| view.get_error() == "This playlist has been deleted.");
+    assert!(!rig.toast().contains("Not removed"), "must not say Not removed on deleted playlist: {}", rig.toast());
+    // Advancing past the 20 s limit must not fire a stale timeout toast either.
+    let toast_before = rig.toast();
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), toast_before, "cancelled timeout must not fire");
 }
