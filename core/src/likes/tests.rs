@@ -663,3 +663,81 @@ fn c66_a_song_that_left_while_hidden_is_read_when_shown_and_forgotten_at_sign_ou
     bar.forget();
     assert_eq!(bar.look(6_000, None, true, false), None, "nothing owed under the next account");
 }
+
+#[test]
+fn c70_outbox_coalesces_collapses_above_four_paces_and_expires_when_line_is_down() {
+    use crate::link::message::LikeHint;
+    let mut box_ = LikeOutbox::default();
+    box_.note("s1", 100);
+    box_.note("s1", 120);
+    box_.note("s2", 180);
+    assert_eq!(box_.take(249, 1), None, "inside 150 ms coalesce window");
+    assert_eq!(box_.next_ms(200), Some(250));
+    assert_eq!(box_.take(250, 1), Some(LikeHint::Songs(vec!["s1".into(), "s2".into()])));
+    // Second frame paced by 500 ms; third frame held until 1_000 ms after first (<= 2/s).
+    box_.note("s3", 300);
+    assert_eq!(box_.take(749, 1), None);
+    assert_eq!(box_.take(750, 1), Some(LikeHint::Songs(vec!["s3".into()])));
+    box_.note("s4", 800);
+    assert_eq!(box_.take(1_249, 1), None, "at most 2 frames per rolling second");
+    assert_eq!(box_.take(1_250, 1), Some(LikeHint::Songs(vec!["s4".into()])));
+
+    // Bulk > 4 songs collapses to All.
+    for n in 0..200 {
+        box_.note(&format!("b{n}"), 3_000);
+    }
+    assert_eq!(box_.take(3_150, 1), Some(LikeHint::All));
+
+    // Line down (0 peers) or expired (> 3 s): dropped, never queued for hours.
+    box_.note("s5", 5_000);
+    assert_eq!(box_.take(5_200, 0), None);
+    assert_eq!(box_.take(5_200, 1), None, "dropped when peer_count was 0");
+    box_.note("s6", 6_000);
+    assert_eq!(box_.take(6_000 + LIKE_EXPIRE_MS + 1, 1), None, "expired after 3 s");
+    box_.note("s7", 10_000);
+    box_.clear();
+    assert_eq!(box_.take(10_200, 1), None, "cleared on offline/sign-out/close");
+}
+
+#[test]
+fn c70_inbox_bounds_inflight_follows_up_like_then_unlike_and_respects_pending_hidden_offline() {
+    use crate::link::message::LikeHint;
+    let mut inbox = LikeInbox::default();
+    let none = |_: &str| false;
+    // Hidden or offline: zero requests.
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, false, false, &none), LikeInboxAct::Ignore);
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, true, true, &none), LikeInboxAct::Ignore);
+    // Pending own press (including dimmed heart): ignored.
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, true, false, &|id| id == "a"), LikeInboxAct::Ignore);
+    // One reading per song out at a time; a second hint while out triggers one follow-up on finish.
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 200, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 250, true, false, &none), LikeInboxAct::Ignore);
+    assert!(inbox.finished("a"), "follow-up owed for second hint");
+    assert!(!inbox.finished("a"), "done once follow-up completes");
+    // Cap of 4 in-flight: 5th song escalates to ReadList, paced by BULK_HINT_PACE_MS.
+    assert_eq!(
+        inbox.receive(LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()]), 1_000, true, false, &none),
+        LikeInboxAct::ReadSongs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()])
+    );
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["s5".into()]), 1_100, true, false, &none), LikeInboxAct::ReadList);
+    assert_eq!(inbox.receive(LikeHint::All, 1_200, true, false, &none), LikeInboxAct::Ignore, "throttled inside bulk pace");
+    assert_eq!(inbox.receive(LikeHint::All, 1_100 + BULK_HINT_PACE_MS, true, false, &none), LikeInboxAct::ReadList);
+}
+
+#[test]
+fn c70_read_song_outcome_distinguishes_stale_from_pending_and_no_change() {
+    let mut likes = Likes::new();
+    likes.took_list(Vec::<String>::new());
+    let mark = likes.mark();
+    // Another reading of the same song completes while ours is out -> Stale (so hint retries once).
+    assert_eq!(likes.read_song_outcome("a", false, mark), ReadSong::Same);
+    assert_eq!(likes.read_song_outcome("a", true, mark), ReadSong::Stale);
+    // Fresh retry with current mark succeeds.
+    let retry_mark = likes.mark();
+    assert_eq!(likes.read_song_outcome("a", true, retry_mark), ReadSong::Turned);
+    // Pending own press returns Same (never Stale, so never retried).
+    let before_press = likes.mark();
+    let _ = likes.press("b", true, false);
+    assert_eq!(likes.read_song_outcome("b", false, before_press), ReadSong::Same);
+    assert_eq!(likes.liked_known("b"), Some(true));
+}

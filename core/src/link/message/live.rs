@@ -13,6 +13,54 @@ pub(crate) const APPLIED_STEPS: u64 = 1 << 4;
 pub(crate) const APPLIED_LIST: u64 = 1 << 5;
 pub(crate) const APPLIED_MUTE: u64 = 1 << 6;
 
+pub const MAX_HINT_IDS: usize = 4;
+pub const MOST_LIKE_HINT: usize = 512;
+
+/// A hint that songs' likes changed on the music server (C70), sent as `PeerKind::State` (`number: None`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum LikeHint { Songs(Vec<String>), All }
+
+impl LikeHint {
+    pub fn merge(self, other: Self) -> Self {
+        let (Self::Songs(mut a), Self::Songs(b)) = (self, other) else { return Self::All };
+        for id in b {
+            if !a.contains(&id) { a.push(id); }
+        }
+        if a.len() > MAX_HINT_IDS { Self::All } else { Self::Songs(a) }
+    }
+
+    pub fn payload(&self) -> Option<Payload> {
+        let value = match self {
+            Self::Songs(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => {
+                json!({"t": "like", "v": 1, "ids": ids})
+            }
+            Self::All => json!({"t": "like", "v": 1, "all": true}),
+            _ => return None,
+        };
+        let payload = Payload::read(value.to_string().as_bytes()).ok()?;
+        Self::read(&payload).map(|_| payload)
+    }
+
+    pub fn read(payload: &Payload) -> Option<Self> {
+        let bytes = payload.bytes();
+        if bytes.len() > MOST_LIKE_HINT { return None; }
+        let fields = fields(bytes)?;
+        if fields.get("t")?.as_str()? != "like" || fields.get("v")?.as_u64()? != 1 { return None; }
+        match (fields.get("ids"), fields.get("all")) {
+            (Some(Value::Array(raw)), None) if !raw.is_empty() && raw.len() <= MAX_HINT_IDS => {
+                let mut ids = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let id = item.as_str().filter(|id| id_ok(id))?;
+                    if !ids.iter().any(|seen| seen == id) { ids.push(id.to_string()); }
+                }
+                Some(Self::Songs(ids))
+            }
+            (None, Some(Value::Bool(true))) => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Against {
     pub at: At,
@@ -499,5 +547,40 @@ mod steer_is_unchanged {
         assert_eq!(Why::read("not_host"), None);
         let refused = Payload::read(br#"{"refused":"not_host"}"#).unwrap();
         assert_eq!(LiveAnswer::read(&refused), Some(LiveAnswer::Refused(Why::NotHost)));
+    }
+
+    #[test]
+    fn like_hint_round_trips_strictly_and_is_ignored_as_live_state() {
+        let one = LikeHint::Songs(vec!["s1".into(), "s2".into()]);
+        let payload = one.payload().unwrap();
+        assert_eq!(LikeHint::read(&payload), Some(one.clone()));
+        assert_eq!(LiveState::read(&payload), None, "old builds must ignore as LiveState");
+        assert_eq!(LiveState::read_notice(&payload), None, "old builds must ignore as LiveState notice");
+
+        let all = LikeHint::All;
+        let all_payload = all.payload().unwrap();
+        assert_eq!(LikeHint::read(&all_payload), Some(LikeHint::All));
+        assert_eq!(LiveState::read_notice(&all_payload), None);
+
+        // Merging joins unique ids up to MAX_HINT_IDS and collapses above 4 to All.
+        let joined = one.merge(LikeHint::Songs(vec!["s2".into(), "s3".into(), "s4".into()]));
+        assert_eq!(joined, LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()]));
+        assert_eq!(joined.merge(LikeHint::Songs(vec!["s5".into()])), LikeHint::All);
+
+        // Strict rejections: empty, >4, both ids and all, wrong version, duplicate keys, oversized.
+        for bad in [
+            br#"{"t":"like","v":1,"ids":[]}"#.as_slice(),
+            br#"{"t":"like","v":1,"ids":["a","b","c","d","e"]}"#,
+            br#"{"t":"like","v":1,"ids":[""]}"#,
+            br#"{"t":"like","v":1,"ids":["a"],"all":true}"#,
+            br#"{"t":"like","v":1,"all":false}"#,
+            br#"{"t":"like","v":2,"all":true}"#,
+            br#"{"t":"like","v":1,"all":true,"all":true}"#,
+        ] {
+            if let Ok(payload) = Payload::read(bad) {
+                assert_eq!(LikeHint::read(&payload), None, "must reject {}", String::from_utf8_lossy(bad));
+            }
+        }
+        assert!(LikeHint::Songs(vec!["x".repeat(MOST_LIKE_HINT)]).payload().is_none());
     }
 }

@@ -478,16 +478,23 @@ impl Likes {
     /// any reading; an older reading never turns a heart back.) Returns whether the heart is
     /// now other than it was.
     pub fn read_song(&mut self, id: &str, liked: bool, asked: u64) -> bool {
-        if self.songs.contains_key(id) || self.list_mark > asked || self.touched.get(id).is_some_and(|&at| at > asked) {
-            return false;
-        }
+        self.read_song_outcome(id, liked, asked) == ReadSong::Turned
+    }
+
+    /// As [`Likes::read_song`], distinguishing a reading refused as older than a concurrent reading (`Stale`).
+    pub fn read_song_outcome(&mut self, id: &str, liked: bool, asked: u64) -> ReadSong {
+        if self.songs.contains_key(id) { return ReadSong::Same; }
+        if self.list_mark > asked || self.touched.get(id).is_some_and(|&at| at > asked) { return ReadSong::Stale; }
         let before = self.liked_known(id);
         self.heard.insert(id.to_string(), liked);
         let mark = self.number();
         self.touched.insert(id.to_string(), mark);
-        before != Some(liked)
+        if before != Some(liked) { ReadSong::Turned } else { ReadSong::Same }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSong { Turned, Same, Stale }
 
 /// The song on the player bar is asked about at most this often, by itself (C65): its heart is
 /// no more than about this far behind the server.
@@ -631,10 +638,114 @@ impl BarHeart {
         Some(at.max(now_ms))
     }
 
+    /// A peer bulk hint says likes changed: let the next [`BarHeart::look`] read the bar's song at once.
+    pub fn wake(&mut self) { self.asked_ms = None; }
+
     /// Another account's turn (a sign-out): nothing asked under the last one is taken.
     pub fn forget(&mut self) {
         let serial = self.serial;
         *self = Self { serial, ..Self::default() };
+    }
+}
+
+pub const LIKE_COALESCE_MS: u64 = 150;
+pub const LIKE_PACE_MS: u64 = 500;
+pub const LIKE_EXPIRE_MS: u64 = 3_000;
+pub const BULK_HINT_PACE_MS: u64 = crate::own_lists::FRESH_MS;
+
+/// Coalesces and paces outgoing like hints after the music server confirms writes (C70).
+#[derive(Debug, Clone, Default)]
+pub struct LikeOutbox {
+    pending: Option<crate::link::message::LikeHint>,
+    since_ms: u64,
+    sent: [Option<u64>; 2],
+}
+
+impl LikeOutbox {
+    pub fn note(&mut self, id: &str, now_ms: u64) {
+        if id.is_empty() { return; }
+        let next = crate::link::message::LikeHint::Songs(vec![id.to_string()]);
+        self.pending = Some(match self.pending.take() {
+            None => { self.since_ms = now_ms; next }
+            Some(old) => old.merge(next),
+        });
+    }
+
+    fn ready_ms(&self) -> u64 {
+        let mut at = self.since_ms.saturating_add(LIKE_COALESCE_MS);
+        if let Some(last) = self.sent[1] { at = at.max(last.saturating_add(LIKE_PACE_MS)); }
+        if let Some(older) = self.sent[0] { at = at.max(older.saturating_add(1_000)); }
+        at
+    }
+
+    pub fn take(&mut self, now_ms: u64, peer_count: usize) -> Option<crate::link::message::LikeHint> {
+        self.pending.as_ref()?;
+        if peer_count == 0 || now_ms.saturating_sub(self.since_ms) > LIKE_EXPIRE_MS {
+            self.pending = None;
+            return None;
+        }
+        if now_ms < self.ready_ms() { return None; }
+        self.sent = [self.sent[1], Some(now_ms)];
+        self.pending.take()
+    }
+
+    pub fn next_ms(&self, now_ms: u64) -> Option<u64> {
+        self.pending.as_ref().map(|_| self.ready_ms().max(now_ms))
+    }
+
+    pub fn clear(&mut self) { self.pending = None; }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LikeInboxAct { Ignore, ReadSongs(Vec<String>), ReadList }
+
+/// Deduplicates and bounds music-server reads triggered by peer like hints (C70).
+#[derive(Debug, Clone, Default)]
+pub struct LikeInbox {
+    inflight: HashMap<String, bool>,
+    last_list_ms: Option<u64>,
+}
+
+impl LikeInbox {
+    pub fn receive(
+        &mut self, hint: crate::link::message::LikeHint, now_ms: u64, shown: bool, offline: bool,
+        pending: &dyn Fn(&str) -> bool,
+    ) -> LikeInboxAct {
+        use crate::link::message::{LikeHint, MAX_HINT_IDS};
+        if offline || !shown { return LikeInboxAct::Ignore; }
+        let bulk = |last: &mut Option<u64>| {
+            if last.is_some_and(|at| now_ms.saturating_sub(at) < BULK_HINT_PACE_MS) {
+                LikeInboxAct::Ignore
+            } else {
+                *last = Some(now_ms);
+                LikeInboxAct::ReadList
+            }
+        };
+        let LikeHint::Songs(ids) = hint else { return bulk(&mut self.last_list_ms) };
+        let mut start = Vec::new();
+        for id in ids {
+            if pending(&id) { continue; }
+            if let Some(again) = self.inflight.get_mut(&id) { *again = true; }
+            else if !start.contains(&id) { start.push(id); }
+        }
+        if self.inflight.len() + start.len() > MAX_HINT_IDS { return bulk(&mut self.last_list_ms); }
+        if start.is_empty() { return LikeInboxAct::Ignore; }
+        for id in &start { self.inflight.insert(id.clone(), false); }
+        LikeInboxAct::ReadSongs(start)
+    }
+
+    pub fn finished(&mut self, id: &str) -> bool {
+        if self.inflight.get(id) == Some(&true) {
+            self.inflight.insert(id.to_string(), false);
+            return true;
+        }
+        self.inflight.remove(id);
+        false
+    }
+
+    pub fn forget(&mut self) {
+        self.inflight.clear();
+        self.last_list_ms = None;
     }
 }
 

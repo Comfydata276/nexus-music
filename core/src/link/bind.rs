@@ -2227,12 +2227,13 @@ pub(super) enum PeerPayload {
     Ask(Option<(super::message::LiveAsk, u64, u64)>),
     Answer(Option<super::message::LiveAnswer>, Option<super::message::LiveState>),
     State(Option<super::message::LiveState>),
+    Like(super::message::LikeHint),
 }
 
 impl MarkedPeer {
     pub fn at_ingress(line: crate::nexus::client::LineId, frame: crate::nexus::line::FromPeer) -> Self {
         use crate::nexus::line::PeerKind;
-        use super::message::{LiveAnswer, LiveAsk, LiveState};
+        use super::message::{LikeHint, LiveAnswer, LiveAsk, LiveState};
 
         let decoded = match frame.kind {
             PeerKind::Ask => PeerPayload::Ask(LiveAsk::read_with_offer(&frame.payload)),
@@ -2242,7 +2243,10 @@ impl MarkedPeer {
                     None => PeerPayload::Answer(None, LiveState::read(&frame.payload)),
                 }
             }
-            PeerKind::State if frame.number.is_none() => PeerPayload::State(LiveState::read_notice(&frame.payload)),
+            PeerKind::State if frame.number.is_none() => match LikeHint::read(&frame.payload) {
+                Some(hint) => PeerPayload::Like(hint),
+                None => PeerPayload::State(LiveState::read_notice(&frame.payload)),
+            },
             PeerKind::State => PeerPayload::State(None),
         };
         Self { line, frame, decoded }

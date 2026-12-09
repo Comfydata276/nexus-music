@@ -2984,3 +2984,57 @@ fn c49_a_new_press_replaces_a_deferred_resend_without_a_refusal() {
     assert_eq!(pause.id.nonce, nonce(22));
     assert!(pause.deferred_ask.is_none(), "Pause is also a stop");
 }
+
+#[test]
+fn c70_like_hint_sends_receives_and_ignores_unknown_state_without_loop_in_both_modes() {
+    use crate::link::message::LikeHint;
+    for one_host in [false, true] {
+        let mut sender = if one_host { LiveDevice::one_host(Here::Pc, 1) } else { LiveDevice::new(Here::Pc) };
+        let mut receiver = if one_host { LiveDevice::one_host(Here::Phone, 2) } else { LiveDevice::new(Here::Phone) };
+        let a = place(1, "Desk");
+        let b = place(2, "Pocket");
+        sender.ready(LINE, ready(&a, vec![b.clone()]), NOW);
+        receiver.ready(LINE, ready(&b, vec![a.clone()]), NOW);
+        let peer_b = peer(LINE, &b);
+        let peer_a = peer(LINE, &a);
+
+        let hint = LikeHint::Songs(vec!["song-1".into()]);
+        let mut player = Player::new();
+        let authorized = |_: LivePeer, _: u64| true;
+        let sent = {
+            let mut turn = LiveTurn { now_ms: NOW, authorized: &authorized, player: &mut player };
+            sender.send_like_hint(peer_b, nonce(70), &hint, &mut turn).expect("sent")
+        };
+        let LiveEffect::Send { line, peer: frame, until_ms } = sent else { panic!("expected Send") };
+        assert_eq!((line, frame.kind, frame.number, until_ms), (LINE, PeerKind::State, None, None));
+
+        // Receiving emits LikeHint and zero Send effects (R5: no loop).
+        let inbound = FromPeer { from: a.place, device: a.device, kind: frame.kind, number: frame.number, nonce: frame.nonce, payload: frame.payload.clone() };
+        let marked = MarkedPeer::at_ingress(LINE, inbound.clone());
+        assert!(!marked.carries_state_notice(), "like hint must not look like a playback state notice");
+        let got = {
+            let mut turn = LiveTurn { now_ms: NOW + 1, authorized: &authorized, player: &mut player };
+            receiver.receive(marked, &mut turn)
+        };
+        assert!(matches!(&got[..], [LiveEffect::LikeHint { peer, hint: got_hint }] if *peer == peer_a && *got_hint == hint), "{got:?}");
+
+        // Unauthorized peer is ignored silently.
+        let denied = |_: LivePeer, _: u64| false;
+        let blocked = {
+            let mut turn = LiveTurn { now_ms: NOW + 2, authorized: &denied, player: &mut player };
+            receiver.receive(MarkedPeer::at_ingress(LINE, inbound), &mut turn)
+        };
+        assert!(blocked.is_empty());
+
+        // Old-build R4 path: an unknown State payload (`PeerPayload::State(None)`) is a silent no-op.
+        let unknown = FromPeer {
+            from: a.place, device: a.device, kind: PeerKind::State, number: None, nonce: nonce(71),
+            payload: Payload::read(br#"{"t":"future_hint","v":9}"#).unwrap(),
+        };
+        let ignored = {
+            let mut turn = LiveTurn { now_ms: NOW + 3, authorized: &authorized, player: &mut player };
+            receiver.receive(MarkedPeer::at_ingress(LINE, unknown), &mut turn)
+        };
+        assert!(ignored.is_empty());
+    }
+}

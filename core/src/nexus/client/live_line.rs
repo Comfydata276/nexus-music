@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::link::host::{ClaimHold, RivalRetirements, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
-use crate::link::message::LiveState;
+use crate::link::message::{LikeHint, LiveState};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -510,6 +510,7 @@ enum PeerSend {
     Ask,
     Reply,
     State { sound: bool },
+    Like,
 }
 
 #[derive(Clone, Copy)]
@@ -524,7 +525,7 @@ impl FrameKind {
             Self::Peer(_, _, PeerSend::Reply) => 0,
             Self::Heartbeat => 1,
             Self::Peer(_, _, PeerSend::Ask) => 2,
-            Self::Peer(_, _, PeerSend::State { .. }) => 3,
+            Self::Peer(_, _, PeerSend::State { .. } | PeerSend::Like) => 3,
         }
     }
 
@@ -1700,6 +1701,7 @@ impl Client {
         let kind = match peer.kind {
             PeerKind::Ask => PeerSend::Ask,
             PeerKind::Answer => PeerSend::Reply,
+            PeerKind::State if LikeHint::read(&peer.payload).is_some() => PeerSend::Like,
             PeerKind::State => PeerSend::State {
                 sound: LiveState::read(&peer.payload).is_some_and(|state| state.is_sound_notice()),
             },
@@ -1717,13 +1719,28 @@ impl Client {
         effects.push(LineEffect::Delivery { line: id, reply: line::Reply { to, nonce, delivery } });
     }
 
-    fn stage_frame(&mut self, frame: ClientFrame, kind: FrameKind, until_ms: Option<u64>) -> bool {
+    fn stage_frame(&mut self, mut frame: ClientFrame, kind: FrameKind, until_ms: Option<u64>) -> bool {
         let expires = self.line.at_ms.saturating_add(line::SEND_WITHIN_MS).min(until_ms.unwrap_or(u64::MAX));
         if expires <= self.line.at_ms {
             return false;
         }
         let Some(conn) = &self.line.connection else { return false };
         let id = conn.id;
+        if let FrameKind::Peer(to, _, PeerSend::Like) = kind
+            && let Some(old) = self.line.frames.iter().position(|queued|
+                !queued.offered && matches!(queued.kind, FrameKind::Peer(place, _, PeerSend::Like) if place == to))
+        {
+            if let ClientFrame::Peer(mut next) = frame {
+                if let Ok(ClientFrame::Peer(prior)) = ClientFrame::read(self.line.frames[old].body.expose().as_bytes())
+                    && let (Some(a), Some(b)) = (LikeHint::read(&prior.payload), LikeHint::read(&next.payload))
+                    && let Some(merged) = a.merge(b).payload()
+                {
+                    next.payload = merged;
+                }
+                frame = ClientFrame::Peer(next);
+            }
+            self.line.frames.remove(old);
+        }
         let Ok(body) = frame.encode() else { return false };
         if let FrameKind::Peer(to, _, state @ PeerSend::State { .. }) = kind
             && let Some(old) = self.line.frames.iter().position(|frame|

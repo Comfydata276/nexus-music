@@ -1363,3 +1363,79 @@ fn c49_the_ask_grant_preserves_the_frame_and_its_local_write_deadline() {
     assert_eq!(json["text"], std::str::from_utf8(ClientFrame::Peer(ask).encode().unwrap().bytes()).unwrap());
     assert_eq!(json["write_by_ms"], 5);
 }
+
+#[test]
+fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merge() {
+    use crate::link::message::LikeHint;
+    use line::{Nonce, PeerKind};
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame, until_ms: None });
+
+    // Fill the 7-frame window so subsequent frames queue unsent in `self.line.frames`.
+    for _ in 0..7 {
+        let effects = input(&mut client, 1_100, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("seven ordinary places") };
+        client.waits_for_line(permit, 1_100).unwrap();
+    }
+
+    let state = |nonce: u8| {
+        let mut f = ask.clone();
+        f.kind = PeerKind::State;
+        f.number = None;
+        f.nonce = Nonce::from_bytes([nonce; 16]);
+        f
+    };
+    let like = |nonce: u8, hint: LikeHint| {
+        let mut f = state(nonce);
+        f.payload = hint.payload().unwrap();
+        f
+    };
+
+    // 1. Playback notice followed by two like hints -> playback notice kept, two like hints merged into one; both go in order.
+    let playback = state(10);
+    let hint1 = like(11, LikeHint::Songs(vec!["a".into(), "b".into()]));
+    let hint2 = like(12, LikeHint::Songs(vec!["b".into(), "c".into()]));
+    for f in [playback.clone(), hint1, hint2] {
+        assert!(input(&mut client, 1_101, f).effects.is_empty());
+    }
+    let mut sent = Vec::new();
+    for at in [2_100, 2_243] {
+        let released = drive(&mut client, at, LineEvent::Tick { scope });
+        let [LineEffect::Send { permit }] = released.effects[..] else { panic!("expected one paced send at {at}") };
+        let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("text") };
+        let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+        sent.push(frame);
+    }
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].nonce, playback.nonce, "playback notice went first, never replaced by like hint");
+    assert_eq!(LikeHint::read(&sent[1].payload), Some(LikeHint::Songs(vec!["a".into(), "b".into(), "c".into()])), "unsent like hints merged");
+    assert!(drive(&mut client, 2_400, LineEvent::Tick { scope }).effects.is_empty());
+
+    // 2. Opposite order: like hint (>4 merged -> All) followed by playback notice -> both go in order, neither lost.
+    for _ in 0..5 {
+        let effects = input(&mut client, 2_400, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("fill window") };
+        client.waits_for_line(permit, 2_400).unwrap();
+    }
+    let h_a = like(21, LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into()]));
+    let h_b = like(22, LikeHint::Songs(vec!["s4".into(), "s5".into()]));
+    let playback2 = state(23);
+    for f in [h_a, h_b, playback2.clone()] {
+        assert!(input(&mut client, 2_401, f).effects.is_empty());
+    }
+    let mut sent2 = Vec::new();
+    for at in [3_400, 3_543] {
+        let released = drive(&mut client, at, LineEvent::Tick { scope });
+        let [LineEffect::Send { permit }] = released.effects[..] else { panic!("expected paced send at {at}") };
+        let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("text") };
+        let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+        sent2.push(frame);
+    }
+    assert_eq!(LikeHint::read(&sent2[0].payload), Some(LikeHint::All), "like hint >4 merged to All and went first");
+    assert_eq!(sent2[1].nonce, playback2.nonce, "playback notice went second, never replaced");
+}
