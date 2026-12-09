@@ -67,26 +67,30 @@ fn the_side_bar_is_asked_for_on_coming_to_the_front_and_on_tick_at_most_every_th
 }
 
 #[test]
-fn pending_removals_track_concurrent_spots_shift_duplicates_and_clear_on_delete() {
+fn pending_removals_ignore_same_song_hold_undo_for_latest_and_clear_on_delete() {
     let mut pending = PendingRemovals::default();
     let ids = ["a", "a", "b", "c"];
-    // First remove claims first "a" (occ 0); duplicate claim of same spot is ignored.
+    // First remove claims first "a" (occ 0); a second remove of the same song id ("a", even occ 1)
+    // is ignored until the first settles (S1), while a different song ("c") is still claimed.
     assert_eq!(pending.start(1, "p", vec![("a".into(), 0)]), vec![("a".into(), 0)]);
     assert!(pending.start(2, "p", vec![("a".into(), 0)]).is_empty());
-    // Second remove claims second "a" (occ 1) and "c" (occ 0).
-    assert_eq!(pending.start(3, "p", vec![("a".into(), 1), ("c".into(), 0)]), vec![("a".into(), 1), ("c".into(), 0)]);
-    assert_eq!(pending.pending_places("p", &ids), [0, 1, 3].into_iter().collect());
+    assert!(pending.start(3, "p", vec![("a".into(), 1)]).is_empty());
+    assert_eq!(pending.start(4, "p", vec![("a".into(), 1), ("c".into(), 0)]), vec![("c".into(), 0)]);
+    assert_eq!(pending.pending_places("p", &ids), [0, 3].into_iter().collect());
 
-    // First remove confirmed: second remove's ("a", 1) shifts to ("a", 0) on the shortened list.
-    assert_eq!(pending.finish(1, true), Some(("p".into(), vec![("a".into(), 0)])));
+    // Ctrl+Z (want_undo) marks only the latest waiting removal on that playlist (4, not 1),
+    // and returns false on another playlist with no waiting removal (M1).
+    assert!(!pending.want_undo("other"));
+    assert!(pending.want_undo("p"));
+    assert_eq!(pending.finish(1), Some(("p".into(), vec![("a".into(), 0)], false)));
     let after_first = ["a", "b", "c"];
-    assert_eq!(pending.pending_places("p", &after_first), [0, 2].into_iter().collect());
+    // Now "a" is settled, so another copy of "a" can be claimed again.
+    assert_eq!(pending.start(5, "p", vec![("a".into(), 0)]), vec![("a".into(), 0)]);
+    assert_eq!(pending.finish(4), Some(("p".into(), vec![("c".into(), 0)], true)));
+    assert_eq!(pending.pending_places("p", &after_first), [0].into_iter().collect());
 
-    // Failure un-dims without shifting others; delete clears all waiting edits on that playlist.
-    assert_eq!(pending.start(4, "p", vec![("b".into(), 0)]), vec![("b".into(), 0)]);
-    assert_eq!(pending.finish(4, false), Some(("p".into(), vec![("b".into(), 0)])));
-    assert_eq!(pending.pending_places("p", &after_first), [0, 2].into_iter().collect());
-    assert_eq!(pending.clear_playlist("p"), vec![3]);
+    // Delete clears all waiting edits on that playlist.
+    assert_eq!(pending.clear_playlist("p"), vec![5]);
     assert!(pending.pending_places("p", &after_first).is_empty());
 }
 

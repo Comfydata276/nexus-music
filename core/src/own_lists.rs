@@ -582,49 +582,52 @@ impl EditLimits {
 }
 
 /// Playlist row removals waiting on the server (C71 R3), keyed by their [`EditLimits`] number.
-/// Each entry holds the playlist id and the song occurrences `(song_id, occurrence)` waiting to
-/// be removed.
+/// Each entry holds the playlist id, the song occurrences `(song_id, occurrence)` waiting to be
+/// removed, and whether Ctrl+Z was pressed to undo that remove once confirmed (C71 M1).
 #[derive(Debug, Clone, Default)]
 pub struct PendingRemovals {
-    waiting: HashMap<u64, (String, Vec<(String, usize)>)>,
+    waiting: HashMap<u64, (String, Vec<(String, usize)>, bool)>,
 }
 
 impl PendingRemovals {
-    /// Claims `chosen` on `playlist_id` under `number`, dropping any occurrence already waiting
-    /// on that playlist. Returns the newly claimed spots (empty if all were already waiting).
+    /// Claims `chosen` on `playlist_id` under `number`, ignoring any song id already waiting on
+    /// that playlist (C71 S1). Returns the newly claimed spots (empty if all were ignored).
     pub fn start(&mut self, number: u64, playlist_id: &str, chosen: Vec<(String, usize)>) -> Vec<(String, usize)> {
         let claimed: Vec<(String, usize)> = chosen
             .into_iter()
-            .filter(|spot| !self.waiting.values().any(|(id, spots)| id == playlist_id && spots.contains(spot)))
+            .filter(|(song_id, _)| {
+                !self.waiting.values().any(|(id, spots, _)| id == playlist_id && spots.iter().any(|(s, _)| s == song_id))
+            })
             .collect();
         if !claimed.is_empty() {
-            self.waiting.insert(number, (playlist_id.to_string(), claimed.clone()));
+            self.waiting.insert(number, (playlist_id.to_string(), claimed.clone(), false));
         }
         claimed
     }
 
-    /// Ends the waiting removal `number`. When `removed` is true, shifts down higher occurrences
-    /// of the same song in any other removal still waiting on that playlist.
-    pub fn finish(&mut self, number: u64, removed: bool) -> Option<(String, Vec<(String, usize)>)> {
-        let (playlist_id, spots) = self.waiting.remove(&number)?;
-        if removed {
-            for (other_id, other_spots) in self.waiting.values_mut() {
-                if other_id != &playlist_id {
-                    continue;
-                }
-                for (song_id, occ) in other_spots.iter_mut() {
-                    let earlier = spots.iter().filter(|(id, o)| id == song_id && o < occ).count();
-                    *occ = occ.saturating_sub(earlier);
-                }
-            }
+    /// Ends the waiting removal `number`, returning its playlist id, spots, and whether Ctrl+Z
+    /// was held for it.
+    pub fn finish(&mut self, number: u64) -> Option<(String, Vec<(String, usize)>, bool)> {
+        self.waiting.remove(&number)
+    }
+
+    /// Holds Ctrl+Z for the latest waiting removal on `playlist_id` (C71 M1). Returns whether a
+    /// waiting removal on that playlist took the shortcut.
+    pub fn want_undo(&mut self, playlist_id: &str) -> bool {
+        let Some(&latest) = self.waiting.iter().filter(|(_, (id, _, _))| id == playlist_id).map(|(n, _)| n).max() else {
+            return false;
+        };
+        if let Some(entry) = self.waiting.get_mut(&latest) {
+            entry.2 = true;
+            return true;
         }
-        Some((playlist_id, spots))
+        false
     }
 
     /// Row indices in `ids` currently waiting to be removed on `playlist_id`.
     pub fn pending_places<S: AsRef<str>>(&self, playlist_id: &str, ids: &[S]) -> HashSet<usize> {
         let mut all = Vec::new();
-        for (id, spots) in self.waiting.values() {
+        for (id, spots, _) in self.waiting.values() {
             if id == playlist_id {
                 all.extend(spots.iter().cloned());
             }
@@ -637,7 +640,7 @@ impl PendingRemovals {
         let mut dropped: Vec<u64> = self
             .waiting
             .iter()
-            .filter_map(|(&num, (id, _))| (id == playlist_id).then_some(num))
+            .filter_map(|(&num, (id, _, _))| (id == playlist_id).then_some(num))
             .collect();
         dropped.sort_unstable();
         for num in &dropped {
