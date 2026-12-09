@@ -23,12 +23,17 @@ pub const SAY_NOT_YET_MS: u64 = 10_000;
 /// worked out again (one SetWindowPos) at most this often (C68 F2).
 pub const REFRAME_EVERY_MS: u64 = 1_000;
 
+/// After this many of them leave Windows' caption on the window, the tries stop working the
+/// frame out (they still measure); only the moments may then (C68 S3).
+pub const REFRAMES_AT_MOST: u32 = 20;
+
 /// The takeover at this start.
 #[derive(Debug, Default)]
 pub struct Takeover {
     tries: u32,
     first_ms: Option<u64>,
     reframed_ms: Option<u64>,
+    reframes_left_on: u32,
     taken: bool,
     said_not_yet: bool,
 }
@@ -40,15 +45,29 @@ impl Takeover {
         !self.taken
     }
 
-    /// Whether this try may work the frame out again: not within [`REFRAME_EVERY_MS`] of the
-    /// last time.
+    /// Whether a moment's check may work the frame out again: once taken over, always; while
+    /// not, not within [`REFRAME_EVERY_MS`] of the last time, whoever did it (C68 S1).
     pub fn reframe_due(&self, at_ms: u64) -> bool {
-        self.reframed_ms.is_none_or(|last| at_ms.saturating_sub(last) >= REFRAME_EVERY_MS)
+        self.taken || self.reframed_ms.is_none_or(|last| at_ms.saturating_sub(last) >= REFRAME_EVERY_MS)
     }
 
-    /// Notes that the frame was worked out again at `at_ms`.
-    pub fn reframed(&mut self, at_ms: u64) {
+    /// Whether a try may: as a moment, and not once [`REFRAMES_AT_MOST`] left the caption on.
+    pub fn try_may_reframe(&self, at_ms: u64) -> bool {
+        self.reframe_due(at_ms) && self.reframes_left_on < REFRAMES_AT_MOST
+    }
+
+    /// Notes a SetWindowPos really made at `at_ms` while not taken over, and whether the
+    /// caption was measured gone after. The line when the tries stop working the frame out.
+    pub fn reframed(&mut self, at_ms: u64, gone: bool) -> Option<String> {
+        if self.taken {
+            return None;
+        }
         self.reframed_ms = Some(at_ms);
+        self.reframes_left_on += u32::from(!gone);
+        let ms = at_ms.saturating_sub(self.first_ms.unwrap_or(at_ms));
+        (!gone && self.reframes_left_on == REFRAMES_AT_MOST).then(|| format!(
+            "stopped working the frame out at each try after {REFRAMES_AT_MOST} times left Windows' caption on, {ms} ms after the first; still measured, and worked out again only when the window is shown, activated or restored"
+        ))
     }
 
     /// Counts a try made at `at_ms` (milliseconds on any steady clock). `own`: the setting asks
@@ -164,16 +183,40 @@ mod tests {
         assert!(still.tried(10_000, true, Ok(Some(true)), false).unwrap().contains(": Windows' caption still on the window;"));
     }
 
-    /// C68 F2: the frame is worked out again at most once a second, whatever the tries.
+    /// C68 F2, S1: while not taken over, the frame is worked out again at most once a second,
+    /// by the tries and the moments' checks together; once taken over the moments are free.
     #[test]
     fn the_frame_is_worked_out_again_at_most_once_a_second() {
         let mut takeover = Takeover::default();
-        assert!(takeover.reframe_due(0));
-        takeover.reframed(0);
-        assert!(!takeover.reframe_due(60) && !takeover.reframe_due(999));
-        assert!(takeover.reframe_due(1_000));
-        takeover.reframed(1_250);
+        assert!(takeover.reframe_due(0) && takeover.try_may_reframe(0));
+        takeover.reframed(0, false);
+        assert!(!takeover.reframe_due(60) && !takeover.reframe_due(999), "a moment's check too");
+        assert!(!takeover.try_may_reframe(999));
+        assert!(takeover.reframe_due(1_000) && takeover.try_may_reframe(1_000));
+        takeover.reframed(1_250, false);
         assert!(!takeover.reframe_due(2_000) && takeover.reframe_due(2_250));
+        takeover.tried(1_300, true, Ok(Some(false)), true);
+        assert!(takeover.reframe_due(1_301), "taken over: the moments' own rule only");
+        assert_eq!(takeover.reframed(1_302, false), None);
+    }
+
+    /// C68 S3: after 20 workings out that left the caption on, the tries stop working the frame
+    /// out (said once, with the count and time); they still measure, and the moments still may,
+    /// once a second.
+    #[test]
+    fn the_tries_stop_working_the_frame_out_after_twenty_that_did_not_help() {
+        let mut takeover = Takeover::default();
+        takeover.tried(0, true, Ok(Some(true)), false);
+        let said: Vec<_> = (0..25).filter_map(|n| takeover.reframed(1_000 + n * 1_000, false)).collect();
+        assert_eq!(said, ["stopped working the frame out at each try after 20 times left Windows' caption on, 20000 ms after the first; still measured, and worked out again only when the window is shown, activated or restored"]);
+        assert!(!takeover.try_may_reframe(60_000) && !takeover.try_may_reframe(600_000), "never again by the tries");
+        assert!(takeover.reframe_due(60_000), "the moments may");
+        assert!(takeover.tried(61_000, true, Ok(Some(false)), true).unwrap().starts_with("taken over at this start after 2 tries"), "still measured");
+        let mut helped = Takeover::default();
+        for n in 0..30 {
+            helped.reframed(n * 1_000, true);
+        }
+        assert!(helped.try_may_reframe(30_000), "only those that left it on count");
     }
 
     /// R1: past C57-2's 10 s it is still wanted; "not yet" is said once, then the late takeover.

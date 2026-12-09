@@ -1630,7 +1630,7 @@ impl Controller {
             return;
         }
         let own = !self.settings.borrow().standard_title_bar;
-        if let Some(line) = crate::frame::take_over(&self.ui, own) {
+        for line in crate::frame::take_over(&self.ui, own) {
             diagnostics::title_bar(&self.paths, &line);
         }
         crate::frame::set_scale(self.ui.window().scale_factor());

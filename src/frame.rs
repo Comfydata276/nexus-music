@@ -96,15 +96,26 @@ fn caption(hwnd: HWND) -> Option<bool> {
 /// At a moment Windows works the frame out anew: if its caption is back on the window, the
 /// frame is worked out again, and that is written down (once a moment and outcome). A moment
 /// where that didn't help isn't tried again (C68 R1).
+/// While not taken over, it shares the tries' once-a-second limit; a check that didn't work the
+/// frame out (the limit, a drag) leaves its moment free to try again (C68 S1).
 fn check_frame(hwnd: HWND, moment: Moment) {
-    if CAME_BACK.with_borrow(|came| came.gave_up(moment)) || caption(hwnd) != Some(true) {
+    let at_ms = now_ms();
+    if CAME_BACK.with_borrow(|came| came.gave_up(moment)) || caption(hwnd) != Some(true)
+        || !TAKEOVER.with_borrow(|takeover| takeover.reframe_due(at_ms)) || !reframe() {
         return;
     }
-    reframe();
-    let still = caption(hwnd) == Some(true);
-    if let Some(line) = CAME_BACK.with_borrow_mut(|came| came.line(moment, still)) {
-        crate::controller::post(move |ctl| crate::diagnostics::title_bar(&ctl.paths, &line));
+    let after = caption(hwnd);
+    let mut lines: Vec<String> = TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms, after == Some(false))).into_iter().collect();
+    lines.extend(CAME_BACK.with_borrow_mut(|came| came.line(moment, after == Some(true))));
+    if !lines.is_empty() {
+        crate::controller::post(move |ctl| lines.iter().for_each(|line| crate::diagnostics::title_bar(&ctl.paths, line)));
     }
+}
+
+/// Milliseconds since this start's first takeover try (or this call).
+fn now_ms() -> u64 {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
 /// Thickness of the window's resize border, in screen pixels.
@@ -218,14 +229,16 @@ unsafe extern "system" fn on_message(
 
 /// Has Windows work out the window's frame again, after the title bar is taken out or put back.
 /// Never while Windows' move or size loop runs (C68 F1): false then, and the work waits for the
-/// next moment (the drag's end) or try.
+/// next moment (the drag's end) or try. True when the SetWindowPos was made, whatever Windows
+/// answered (C68 S1).
 fn reframe() -> bool {
     let hwnd = HWND(WINDOW.get() as *mut _);
     if hwnd.is_invalid() || moving() {
         return false;
     }
     let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-    unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) }.is_ok()
+    let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) };
+    true
 }
 
 /// The id `on_message` watches the window under.
@@ -241,7 +254,8 @@ pub fn uninstall() -> bool {
 
 /// Starts watching the window's messages (again: Windows keeps one watcher per id). While it
 /// can't (no window yet, or refused), Windows' own title bar stays.
-fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Result<HWND, Refusal> {
+/// With whether that worked the frame out (the takeover itself, at the first).
+fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Result<(HWND, bool), Refusal> {
     let window = ui.window().window_handle();
     let Ok(handle) = window.window_handle() else { return Err(Refusal::NoWindow) };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else { return Err(Refusal::NoWindow) };
@@ -250,36 +264,36 @@ fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Result<HWND, Refusal> {
         return Err(Refusal::Refused);
     }
     WINDOW.set(hwnd.0 as isize);
-    set_enabled(enabled);
-    Ok(hwnd)
+    Ok((hwnd, set_enabled(enabled)))
 }
 
 /// Tries to take the title bar over, unless it was at this start (C68 R1: for as long as the
 /// window is open, not only at the start). `own`: the setting asks for the app's. The line for
-/// the PC's log, when there is one (R2).
-pub fn take_over(ui: &crate::ui::MainWindow, own: bool) -> Option<String> {
-    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// the PC's log (R2).
+pub fn take_over(ui: &crate::ui::MainWindow, own: bool) -> Vec<String> {
     if taken() {
-        return None;
+        return Vec::new();
     }
-    let at_ms = FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let at_ms = now_ms();
     // C68 F2: taken only when a measurement shows Windows' caption gone. While it is still on,
-    // each try may work the frame out again, at most once a second (`REFRAME_EVERY_MS`): one
-    // SetWindowPos and two measurements at most, never in a drag. With Windows' own title bar
-    // asked for, the frame isn't touched.
-    let first = !LAYOUT.get().enabled && own;
-    let tried: Tried = install(ui, own).map(|hwnd| {
+    // each try may work the frame out again, at most once a second with the moments' checks
+    // (`REFRAME_EVERY_MS`) and not after 20 that left it on (C68 S1, S3): one SetWindowPos and
+    // two measurements at most, never in a drag. With Windows' own title bar asked for, the
+    // frame isn't touched. The first install is the takeover itself, as before.
+    let mut lines = Vec::new();
+    let tried: Tried = install(ui, own).map(|(hwnd, first)| {
         let mut shown = if own { caption(hwnd) } else { None };
-        if first {
-            TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms));
-        } else if own && shown == Some(true) && TAKEOVER.with_borrow(|takeover| takeover.reframe_due(at_ms)) && reframe() {
-            TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms));
+        if own && !first && shown == Some(true) && TAKEOVER.with_borrow(|takeover| takeover.try_may_reframe(at_ms)) && reframe() {
             shown = caption(hwnd);
+        } else if !(own && first) {
+            return shown;
         }
+        lines.extend(TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms, shown == Some(false))));
         shown
     });
     let in_front = unsafe { GetForegroundWindow() }.0 as isize == WINDOW.get();
-    TAKEOVER.with_borrow_mut(|takeover| takeover.tried(at_ms, own, tried, in_front))
+    lines.extend(TAKEOVER.with_borrow_mut(|takeover| takeover.tried(at_ms, own, tried, in_front)));
+    lines
 }
 
 /// Whether the title bar was taken over at this start: measured, not merely watched (C68 F2).
@@ -293,14 +307,15 @@ pub fn watching() -> bool {
     WINDOW.get() != 0
 }
 
-/// Switches between the app's title bar and Windows' own.
-pub fn set_enabled(enabled: bool) {
+/// Switches between the app's title bar and Windows' own; whether the frame was worked out.
+pub fn set_enabled(enabled: bool) -> bool {
     let mut layout = LAYOUT.get();
-    if layout.enabled != enabled {
-        layout.enabled = enabled;
-        LAYOUT.set(layout);
-        reframe();
+    if layout.enabled == enabled {
+        return false;
     }
+    layout.enabled = enabled;
+    LAYOUT.set(layout);
+    reframe()
 }
 
 /// Notes where the top bar's controls are; everything else in the bar drags the window.
@@ -496,6 +511,37 @@ mod end_tests {
             let mut msg = MSG::default();
             assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_NULL, WM_NULL, PM_REMOVE).as_bool() || msg.message != WM_NULL);
             LAYOUT.set(Layout { enabled: false, ..LAYOUT.get() });
+            uninstall();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// C68 S1, on Windows itself: while not taken over, a moment's check that didn't work the
+    /// frame out (a drag, or within a second of the last working out, whoever made it) leaves
+    /// its moment free to try; one that did holds the tries back for a second.
+    #[test]
+    fn a_check_that_did_not_run_leaves_its_moment_free() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            LAYOUT.set(Layout { enabled: true, ..LAYOUT.get() });
+            assert_eq!(caption(hwnd), Some(true));
+            SIZING.set(true);
+            check_frame(hwnd, Moment::Activated);
+            SIZING.set(false);
+            assert_eq!(caption(hwnd), Some(true), "not in a drag");
+            assert!(CAME_BACK.with_borrow(|came| !came.gave_up(Moment::Activated)), "free to try after the drag");
+            TAKEOVER.with_borrow_mut(|takeover| drop(takeover.reframed(now_ms(), false)));
+            check_frame(hwnd, Moment::Activated);
+            assert_eq!(caption(hwnd), Some(true), "held back by the tries' working out");
+            assert!(CAME_BACK.with_borrow(|came| !came.gave_up(Moment::Activated)), "free to try after the limit");
+            TAKEOVER.set(Takeover::default());
+            check_frame(hwnd, Moment::Activated);
+            assert_eq!(caption(hwnd), Some(false), "worked out once due");
+            assert!(!TAKEOVER.with_borrow(|takeover| takeover.try_may_reframe(now_ms())), "and that holds the tries back");
+            set_enabled(false);
             uninstall();
             let _ = DestroyWindow(hwnd);
         }
