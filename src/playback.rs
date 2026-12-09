@@ -1693,6 +1693,9 @@ impl Controller {
         }
         #[cfg(windows)]
         crate::frame::set_scale(self.ui.window().scale_factor());
+        // The title bar's takeover, while it isn't done (C68 R1, F2): nothing once it is.
+        #[cfg(windows)]
+        self.watch_once();
         let position = self.engine.position();
         self.notice_stall(position);
         self.link_tick();

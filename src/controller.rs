@@ -62,21 +62,17 @@ pub fn end_window_thread(ctl: Rc<Controller>) -> bool {
 /// Puts the window's watchers on (`session`, then the title bar's, `frame`) once the window is
 /// there: it is made as the event loop starts, and a start slower than the first try left both
 /// off for the whole run before C57-2 (no title bar of the app's own, and nothing saved when
-/// Windows ended the session). Tried every 60 ms, for about 10 s.
+/// Windows ended the session). Tried every 60 ms, for about 10 s; the title bar then at every
+/// tick and each time the window is shown, until it is taken over (C68 R1, F2). The session's
+/// watcher keeps the line's timing (C68 F5).
 #[cfg(windows)]
-fn watch_window(tries: u32, session: bool, frame: bool) {
+fn watch_window(tries: u32, session: bool) {
     slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
         with(|ctl| {
             let session = session || crate::session::install(&ctl.ui);
-            let frame = frame || {
-                let own = !ctl.settings.borrow().standard_title_bar;
-                let installed = crate::frame::install(&ctl.ui, own);
-                crate::frame::set_scale(ctl.ui.window().scale_factor());
-                ctl.ui.global::<ui::App>().set_custom_frame(installed && own);
-                installed
-            };
-            if !(session && frame) && tries < 160 {
-                watch_window(tries + 1, session, frame);
+            ctl.watch_once();
+            if !(session && crate::frame::taken()) && tries < 160 {
+                watch_window(tries + 1, session);
             }
         });
     });
@@ -1326,7 +1322,7 @@ impl Controller {
         // Watch for Windows ending the session, and take over the title bar, once there is a
         // window to do it on: tried until there is (C57-2).
         #[cfg(windows)]
-        watch_window(0, false, false);
+        watch_window(0, false);
         // Likewise the buttons on the taskbar thumbnail.
         #[cfg(windows)]
         slint::Timer::single_shot(Duration::from_millis(400), || {
@@ -1626,9 +1622,26 @@ impl Controller {
         (window.is_visible() && !window.is_minimized()) || self.mini_open.get()
     }
 
+    /// Tries the title bar's takeover while it isn't done (`watch_window`). Its line goes to the
+    /// PC's log, written by the Diagnostics worker (C68 R2, F3).
+    #[cfg(windows)]
+    pub(crate) fn watch_once(&self) {
+        if crate::frame::taken() {
+            return;
+        }
+        let own = !self.settings.borrow().standard_title_bar;
+        for line in crate::frame::take_over(&self.ui, own) {
+            diagnostics::title_bar(&self.paths, &line);
+        }
+        crate::frame::set_scale(self.ui.window().scale_factor());
+        self.ui.global::<ui::App>().set_custom_frame(crate::frame::watching() && own);
+    }
+
     /// Brings the window back from the tray or from behind other apps.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn show_window(self: &Rc<Self>) {
+        #[cfg(windows)]
+        self.watch_once();
         let was_visible = self.requests_window_visible();
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
@@ -5175,7 +5188,7 @@ impl Controller {
                 #[cfg(windows)]
                 {
                     crate::frame::set_enabled(!on);
-                    ctl.ui.global::<ui::App>().set_custom_frame(!on);
+                    ctl.ui.global::<ui::App>().set_custom_frame(!on && crate::frame::watching());
                 }
             });
         });
@@ -5776,7 +5789,13 @@ mod person_waiting_tests {
         let frame = include_str!("frame.rs");
         assert!(!frame.contains("WM_ENDSESSION") && !frame.contains("WM_QUERYENDSESSION"), "not the title bar's watcher");
         let watch = body(include_str!("controller.rs"), "watch_window");
-        assert!(watch.contains("crate::session::install(") && watch.contains("watch_window(tries + 1"), "tried again until the window is there");
+        assert!(watch.contains("crate::session::install(") && watch.contains("ctl.watch_once()") && watch.contains("watch_window(tries + 1"), "tried again until the window is there");
+        // C68 R1: the title bar after those 10 s, at every tick and each time the window is
+        // shown; the session's watcher only in those 10 s, as before (F5).
+        let once = body(include_str!("controller.rs"), "watch_once");
+        assert!(!once.contains("session::install") && once.contains("crate::frame::take_over("));
+        assert!(body(include_str!("playback.rs"), "tick").contains("self.watch_once();"));
+        assert!(body(include_str!("controller.rs"), "show_window").contains("self.watch_once();"));
     }
 
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history

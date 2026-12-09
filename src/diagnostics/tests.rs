@@ -228,6 +228,62 @@ fn a_panic_outside_the_apps_files_is_placed_by_crate_version_path_and_line() -> 
     Ok(())
 }
 
+/// C68 R2: the title bar's lines are kept (the last 20) beside the crash log and shown, the
+/// last five, after "not sent" on the page and in the saved file; never in the sent report.
+#[test]
+fn title_bar_lines_are_kept_and_shown_on_this_pc_only() -> std::io::Result<()> {
+    let dir = TestFolder::new()?;
+    let paths = dir.paths();
+    fs::create_dir_all(paths.crash_log.parent().unwrap())?;
+    for start in 1..=25 {
+        title_bar(&paths, &format!("taken over at this start after {start} tries, 60 ms after the first; the window was in front; frame the app's own"));
+    }
+    worker_done();
+    let kept = fs::read_to_string(title_bar_path(&paths.crash_log))?;
+    assert_eq!(kept.lines().count(), 20, "{kept}");
+    assert!(kept.lines().next().unwrap().contains("after 6 tries") && kept.ends_with("frame the app's own\n"));
+    let page = with_linking("REPORT".into(), &with_places("Linking: one host".into(), &paths.crash_log));
+    let shown = page.strip_prefix("REPORT\n\nOn this PC only, not sent:\nLinking: one host\n").expect(&page);
+    assert_eq!(shown.lines().count(), 5, "{shown}");
+    assert!(shown.lines().all(|line| line.starts_with("Title bar taken over at this start after 2") && line.ends_with(" UTC)")), "{shown}");
+    assert!(shown.contains("after 21 tries") && shown.contains("after 25 tries"));
+    // The file he exports carries them; the report sent to the server doesn't.
+    let session = Session { about: Session::about(&config::Settings::default(), true), observations: diag::Record::default(), linking: String::new() };
+    export_report(&paths, session)?;
+    let exported = fs::read_to_string(&paths.diagnostics)?;
+    assert!(exported.contains("\n\nOn this PC only, not sent:\nTitle bar taken over at this start after 21 tries") && exported.contains("after 25 tries"), "{exported}");
+    let sent = report_text(&paths)?;
+    assert!(!sent.contains("Title bar") && diag::Report::read(&sent).is_ok());
+    Ok(())
+}
+
+/// Waits for what was queued on the Diagnostics worker before now.
+fn worker_done() {
+    let (done, wait) = mpsc::channel();
+    worker().spawn(move || { let _ = done.send(()); });
+    wait.recv_timeout(Duration::from_secs(10)).expect("the Diagnostics worker");
+}
+
+/// C68 F3: a title bar line is written by the Diagnostics worker, after what it has queued
+/// (its clean-up, an export), never by the caller (the window's thread); and its folder is made
+/// when a first start hasn't made it yet.
+#[test]
+fn title_bar_lines_are_written_by_the_diagnostics_worker_into_a_folder_it_makes() -> std::io::Result<()> {
+    let dir = TestFolder::new()?;
+    let mut paths = dir.paths();
+    paths.crash_log = dir.0.join("data").join("crash.log");
+    let path = title_bar_path(&paths.crash_log);
+    assert!(!path.parent().unwrap().exists(), "no data folder yet");
+    let (go, held) = mpsc::channel::<()>();
+    worker().spawn(move || { let _ = held.recv_timeout(Duration::from_secs(10)); });
+    title_bar(&paths, "taken over at this start after 1 try, 0 ms after the first; the window was in front; frame the app's own");
+    assert!(!path.exists(), "not written by the caller");
+    go.send(()).unwrap();
+    worker_done();
+    assert!(fs::read_to_string(&path)?.ends_with("\ttaken over at this start after 1 try, 0 ms after the first; the window was in front; frame the app's own\n"));
+    Ok(())
+}
+
 #[test]
 fn crash_tail_and_rendered_entries_are_bounded() -> std::io::Result<()> {
     let dir = TestFolder::new()?;
