@@ -611,3 +611,88 @@ fn c66_sign_out_forgets_the_edits_waiting() {
     assert!(!limits.answered(edit));
     assert!(limits.start(0) > edit, "numbers are never handed out twice");
 }
+
+#[test]
+fn playlist_outbox_coalesces_paces_at_two_per_second_expires_at_three_seconds_and_clears() {
+    use crate::link::message::PlaylistHint;
+    let mut out = PlaylistOutbox::default();
+    out.note(Some("p1"), 100);
+    out.note(Some("p2"), 150);
+    assert_eq!(out.next_ms(150), Some(250));
+    assert_eq!(out.take(249, 1), None, "waits 150 ms coalesce window");
+    assert_eq!(out.take(250, 1), Some(PlaylistHint::Ids(vec!["p1".into(), "p2".into()])));
+
+    // Pacing: at most 2 frames per second (500 ms spacing).
+    out.note(Some("p3"), 300);
+    assert_eq!(out.take(749, 1), None);
+    assert_eq!(out.take(750, 1), Some(PlaylistHint::Ids(vec!["p3".into()])));
+    out.note(Some("p4"), 800);
+    assert_eq!(out.take(1_249, 1), None);
+    assert_eq!(out.take(1_250, 1), Some(PlaylistHint::Ids(vec!["p4".into()])));
+
+    // None (import) or bad id or >4 collapses to All.
+    out.note(Some("bad id"), 2_000);
+    assert_eq!(out.take(2_200, 1), Some(PlaylistHint::All));
+    out.note(None, 3_000);
+    assert_eq!(out.take(3_200, 1), Some(PlaylistHint::All));
+
+    // Expiry past 3 s drops without sending; peer_count == 0 or clear() drops too.
+    out.note(Some("p5"), 4_000);
+    assert_eq!(out.take(7_001, 1), None, "expired past 3 s");
+    out.note(Some("p6"), 8_000);
+    assert_eq!(out.take(8_200, 0), None, "no peers drops");
+    out.note(Some("p7"), 9_000);
+    out.clear();
+    assert_eq!(out.next_ms(9_000), None);
+}
+
+#[test]
+fn playlist_hint_moment_asks_sidebar_open_and_playing_but_defers_while_changing_or_busy() {
+    use crate::link::message::PlaylistHint;
+    let h = PlaylistHint::Ids(vec!["p1".into()]);
+    assert_eq!(playlist_hint_keys(&h, None, None), vec![SIDEBAR]);
+    assert_eq!(playlist_hint_keys(&h, Some("playlist:p1"), None), vec![SIDEBAR, "playlist:p1"]);
+    assert_eq!(playlist_hint_keys(&h, Some("playlist:p2"), Some("playlist:p1")), vec![SIDEBAR, "playlist:p1"]);
+    assert_eq!(playlist_hint_keys(&PlaylistHint::All, Some("playlist:p2"), Some("playlist:p1")), vec![SIDEBAR, "playlist:p2"]);
+
+    let mut lists = Lists::new();
+    // Idle shown online: asks sidebar and open/playing playlist immediately.
+    let sb = lists.ask(SIDEBAR, Moment::Hint, 1_000, IN_VIEW).expect("sidebar asked");
+    let pl = lists.ask("playlist:p1", Moment::Hint, 1_000, Seen { on_screen: false, ..IN_VIEW }).expect("playing playlist asked");
+    // While in flight: defers to one trailing read (`again`).
+    assert!(lists.ask("playlist:p1", Moment::Hint, 1_100, IN_VIEW).is_none());
+    assert!(lists.answered("playlist:p1", pl));
+    assert!(lists.owed_now("playlist:p1"), "trailing read owed after in-flight finishes");
+    assert!(lists.answered(SIDEBAR, sb));
+
+    // While an own edit is waiting (`changing > 0`): defers until `changed`.
+    let t2 = lists.ask("playlist:p1", Moment::Changed, 1_200, IN_VIEW).unwrap();
+    assert!(lists.answered("playlist:p1", t2));
+    lists.changing("playlist:p1");
+    assert!(lists.ask("playlist:p1", Moment::Hint, 1_300, IN_VIEW).is_none());
+    assert!(!lists.owed_now("playlist:p1"), "not owed while own edit waits");
+    lists.changed("playlist:p1");
+    assert!(lists.owed_now("playlist:p1"), "owed once own edit settles");
+}
+
+#[test]
+fn playlist_hint_moment_ignores_hidden_offline_gone_and_backoff() {
+    let mut lists = Lists::new();
+    let hidden = Seen { window_shown: false, ..IN_VIEW };
+    let offline = Seen { offline: true, ..IN_VIEW };
+    assert!(lists.ask(SIDEBAR, Moment::Hint, 1_000, hidden).is_none());
+    assert!(lists.ask("playlist:p1", Moment::Hint, 1_000, hidden).is_none());
+    assert!(!lists.owed_now(SIDEBAR) && !lists.owed_now("playlist:p1"), "hidden must remember nothing");
+    assert!(lists.ask(SIDEBAR, Moment::Hint, 1_000, offline).is_none());
+    assert!(lists.ask("playlist:p1", Moment::Hint, 1_000, offline).is_none());
+
+    // Gone playlist ignored.
+    lists.deleted("playlist:gone");
+    assert!(lists.ask("playlist:gone", Moment::Hint, 1_000, IN_VIEW).is_none());
+
+    // Backing off ignored (and does not set again).
+    let failed = lists.ask("playlist:p2", Moment::Opened, 1_000, IN_VIEW).unwrap();
+    lists.failed("playlist:p2", failed, 1_100);
+    assert!(lists.ask("playlist:p2", Moment::Hint, 2_000, IN_VIEW).is_none());
+    assert!(!lists.owed_now("playlist:p2"));
+}

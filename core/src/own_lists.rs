@@ -75,6 +75,9 @@ pub enum Moment {
     /// then at most every 30 s while such a heart is drawn (B1). Kept, not drawn unless on
     /// screen.
     Hearts,
+    /// A peer sent a live playlist hint over the link (C72): read at once in a shown online
+    /// window, or defer to one trailing read while an ask or own edit is already out.
+    Hint,
 }
 
 /// How things stand around the list at that moment.
@@ -212,7 +215,7 @@ impl Lists {
 
     /// Whether to ask the server for `key` now; if so, the ask is made (one is out from now).
     pub fn ask(&mut self, key: &str, moment: Moment, now_ms: u64, seen: Seen) -> Option<Ticket> {
-        if seen.offline {
+        if seen.offline || (moment == Moment::Hint && !seen.window_shown) {
             return None;
         }
         let sidebar = key == SIDEBAR;
@@ -221,12 +224,13 @@ impl Lists {
         if reads.gone {
             return None;
         }
+        let backing_off = reads.backoff_until_ms.is_some_and(|until| now_ms < until);
         if let Some(out) = reads.out {
             match out.started_ms {
                 Some(started) if now_ms.saturating_sub(started) >= ASK_LOST_MS => reads.out = None,
                 _ => {
                     // One out at a time. What the person asked for meanwhile is asked once it is in.
-                    if matches!(moment, Moment::Forced | Moment::Changed) {
+                    if matches!(moment, Moment::Forced | Moment::Changed) || (moment == Moment::Hint && !backing_off) {
                         reads.again = true;
                         reads.wanted_after = serial;
                     }
@@ -237,12 +241,19 @@ impl Lists {
                 }
             }
         }
+        if moment == Moment::Hint && reads.changing > 0 {
+            if !backing_off {
+                reads.again = true;
+                reads.wanted_after = serial;
+            }
+            return None;
+        }
         let age = reads.read_at_ms.map(|read| now_ms.saturating_sub(read));
-        let backing_off = reads.backoff_until_ms.is_some_and(|until| now_ms < until);
         let due = match moment {
             Moment::Forced => true,
             Moment::Hover => seen.window_shown && age.is_none() && !backing_off,
             _ if backing_off => false,
+            Moment::Hint => true,
             // The side bar: when the window comes to the front or on the periodic check, at most
             // every 30 s, and after an own change to the playlists (one made while hidden is read
             // on coming back).
@@ -653,6 +664,57 @@ impl PendingRemovals {
     pub fn clear(&mut self) {
         self.waiting.clear();
     }
+}
+
+/// Coalesces and paces outgoing playlist hints after the music server confirms writes (C72).
+#[derive(Debug, Clone, Default)]
+pub struct PlaylistOutbox { pending: Option<crate::link::message::PlaylistHint>, since_ms: u64, sent: [Option<u64>; 2] }
+
+impl PlaylistOutbox {
+    pub fn note(&mut self, id: Option<&str>, now_ms: u64) {
+        let next = match id {
+            Some(id) if crate::link::command::id_ok(id) => crate::link::message::PlaylistHint::Ids(vec![id.to_string()]),
+            _ => crate::link::message::PlaylistHint::All,
+        };
+        self.pending = Some(match self.pending.take() {
+            None => { self.since_ms = now_ms; next }
+            Some(old) => old.merge(next),
+        });
+    }
+
+    fn ready_ms(&self) -> u64 {
+        let mut at = self.since_ms.saturating_add(crate::likes::LIKE_COALESCE_MS);
+        if let Some(last) = self.sent[1] { at = at.max(last.saturating_add(crate::likes::LIKE_PACE_MS)); }
+        if let Some(older) = self.sent[0] { at = at.max(older.saturating_add(1_000)); }
+        at
+    }
+
+    pub fn take(&mut self, now_ms: u64, peer_count: usize) -> Option<crate::link::message::PlaylistHint> {
+        self.pending.as_ref()?;
+        if peer_count == 0 || now_ms.saturating_sub(self.since_ms) > crate::likes::LIKE_EXPIRE_MS { self.pending = None; return None; }
+        if now_ms < self.ready_ms() { return None; }
+        self.sent = [self.sent[1], Some(now_ms)];
+        self.pending.take()
+    }
+
+    pub fn next_ms(&self, now_ms: u64) -> Option<u64> { self.pending.as_ref().map(|_| self.ready_ms().max(now_ms)) }
+    pub fn clear(&mut self) { self.pending = None; }
+}
+
+/// Keys to ask on a received playlist hint: always [`SIDEBAR`], plus the open and/or playing
+/// playlist if named by `hint`, capped at [`crate::likes::MAX_HINT_OUT`].
+pub fn playlist_hint_keys(hint: &crate::link::message::PlaylistHint, on_screen: Option<&str>, playing: Option<&str>) -> Vec<String> {
+    let matches = |key: &str| match (key.strip_prefix("playlist:"), hint) {
+        (Some(_), crate::link::message::PlaylistHint::All) => true,
+        (Some(id), crate::link::message::PlaylistHint::Ids(ids)) => ids.iter().any(|h| h == id),
+        _ => false,
+    };
+    let mut keys = vec![SIDEBAR.to_string()];
+    for candidate in [on_screen, playing].into_iter().flatten() {
+        if keys.len() >= crate::likes::MAX_HINT_OUT { break; }
+        if matches(candidate) && !keys.iter().any(|k| k == candidate) { keys.push(candidate.to_string()); }
+    }
+    keys
 }
 
 /// The order of every copy of a list written to memory or disk, keyed by what the copy belongs

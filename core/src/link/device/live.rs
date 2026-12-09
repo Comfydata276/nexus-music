@@ -10,7 +10,7 @@ use crate::{
         bind::{MarkedPeer, PeerPayload},
         command::{Adopt, Command, MOST_ADDED, MOST_STEP_NOTCHES, SourceList, id_ok},
         host::{Mode, Pressed as HostPress, Reply, Route},
-        message::{APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, At, Full, Handed, LikeHint, LiveAnswer, LiveAsk, LiveState, PlayerApplied, SPEAKS, SoundSample, SoundStatus, Want, Why},
+        message::{APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, At, Full, Handed, LikeHint, LiveAnswer, LiveAsk, LiveState, PlayerApplied, PlaylistHint, SPEAKS, SoundSample, SoundStatus, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
         steer::{MOST_PRESSED, Outcome, Wait},
@@ -161,6 +161,7 @@ pub enum LiveEffect {
     ScopedRefusal(ScopedRefusal),
     /// An authorised peer's hint that songs' likes changed on the music server (C70).
     LikeHint { peer: LivePeer, hint: LikeHint },
+    PlaylistHint { peer: LivePeer, hint: PlaylistHint },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1974,6 +1975,14 @@ impl LiveDevice {
         Some(send(target, nonce, PeerKind::State, None, hint.payload()?))
     }
 
+    /// Sends a playlist hint to an authorised peer on the current line (C72).
+    pub fn send_playlist_hint(&self, target: LivePeer, nonce: Nonce, hint: &PlaylistHint, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
+        if !self.authorized(target, turn) {
+            return None;
+        }
+        Some(send(target, nonce, PeerKind::State, None, hint.payload()?))
+    }
+
     pub fn receive(&mut self, marked: MarkedPeer, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let MarkedPeer { line, frame, decoded } = marked;
@@ -2018,6 +2027,7 @@ impl LiveDevice {
                 Vec::new()
             }
             (PeerPayload::Like(hint), None) => vec![LiveEffect::LikeHint { peer, hint }],
+            (PeerPayload::Playlist(hint), None) => vec![LiveEffect::PlaylistHint { peer, hint }],
             _ => Vec::new(),
         };
         self.resolve_dropped();
