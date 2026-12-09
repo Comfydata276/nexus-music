@@ -700,34 +700,168 @@ fn c70_outbox_coalesces_collapses_above_four_paces_and_expires_when_line_is_down
 }
 
 #[test]
-fn c70_inbox_bounds_inflight_follows_up_like_then_unlike_and_respects_pending_hidden_offline() {
+fn c70_outbox_invalid_id_in_batch_sends_one_all_frame() {
+    use crate::link::message::LikeHint;
+    // Hostile ordering (g): batch of three ids where one breaks id_ok -> one `all` frame.
+    let mut box_ = LikeOutbox::default();
+    box_.note("good-1", 100);
+    box_.note("bad id with spaces", 120);
+    box_.note("good-2", 140);
+    let hint = box_.take(250, 1);
+    assert_eq!(hint, Some(LikeHint::All));
+    assert_eq!(LikeHint::read(&hint.unwrap().payload().unwrap()), Some(LikeHint::All));
+}
+
+#[test]
+fn c70_inbox_caps_at_two_reads_queues_five_and_collapses_sixth() {
+    use crate::link::message::LikeHint;
+    // Hostile ordering (c): five single-song hints -> 2 out, 3 waiting; each return starts 1; no duplicates; 6th collapses.
+    let mut inbox = LikeInbox::default();
+    let none = |_: &str| false;
+    let drain = |inbox: &mut LikeInbox, now| inbox.drain(now, true, false, false, true, false, None, &none);
+
+    for id in ["s1", "s2", "s3", "s4", "s5"] {
+        inbox.receive(LikeHint::Songs(vec![id.into()]), true, false, &none);
+    }
+    // Duplicate of queued song does not add a duplicate read or push over 5.
+    inbox.receive(LikeHint::Songs(vec!["s4".into()]), true, false, &none);
+
+    assert_eq!(drain(&mut inbox, 100), vec![HintWork::ReadSong("s1".into()), HintWork::ReadSong("s2".into())]);
+    assert!(drain(&mut inbox, 100).is_empty(), "at most two hint reads out at once");
+    assert!(inbox.has_owed());
+
+    // Returning one starts exactly one, in order, with no song read twice.
+    inbox.song_done("s1", true);
+    assert_eq!(drain(&mut inbox, 110), vec![HintWork::ReadSong("s3".into())]);
+    inbox.song_done("s2", true);
+    assert_eq!(drain(&mut inbox, 120), vec![HintWork::ReadSong("s4".into())]);
+    inbox.song_done("s3", true);
+    assert_eq!(drain(&mut inbox, 130), vec![HintWork::ReadSong("s5".into())]);
+    inbox.song_done("s4", true);
+    assert!(drain(&mut inbox, 140).is_empty());
+    inbox.song_done("s5", true);
+    assert!(drain(&mut inbox, 150).is_empty());
+    assert!(!inbox.has_owed());
+
+    // Now test a 6th arriving while 2 are out and 3 are waiting -> collapses to bulk (ReadList + ReadBar under the same 2-read cap).
+    let drain_bar = |inbox: &mut LikeInbox, now| inbox.drain(now, true, false, false, true, false, Some("bar1"), &none);
+    for id in ["a1", "a2", "a3", "a4", "a5"] {
+        inbox.receive(LikeHint::Songs(vec![id.into()]), true, false, &none);
+    }
+    assert_eq!(drain_bar(&mut inbox, 200), vec![HintWork::ReadSong("a1".into()), HintWork::ReadSong("a2".into())]);
+    inbox.receive(LikeHint::Songs(vec!["a6".into()]), true, false, &none);
+    assert!(drain_bar(&mut inbox, 210).is_empty(), "2 reads still out so bulk waits for a free slot");
+    inbox.song_done("a1", true);
+    assert_eq!(drain_bar(&mut inbox, 220), vec![HintWork::ReadList], "bulk list starts once slot frees (a2 + ReadList = 2 out)");
+    inbox.song_done("a2", true);
+    assert_eq!(drain_bar(&mut inbox, 230), vec![HintWork::ReadBar], "bar read starts when 2nd slot frees");
+    inbox.list_done();
+    inbox.bar_done();
+    assert!(drain_bar(&mut inbox, 240).is_empty());
+}
+
+#[test]
+fn c70_inbox_trailing_bulk_refresh_runs_once_after_gate_and_clears_on_signout_offline_or_line_loss() {
+    use crate::link::message::LikeHint;
+    let none = |_: &str| false;
+
+    // Hostile ordering (d): bulk hint starts Liked read; 3 more inside 5 s gate; first returns partial -> exactly 1 more after gate opens.
+    let mut inbox = LikeInbox::default();
+    inbox.receive(LikeHint::All, true, false, &none);
+    assert_eq!(inbox.drain(1_000, true, false, false, true, false, None, &none), vec![HintWork::ReadList]);
+    for at in [1_500, 2_000, 2_500] {
+        inbox.receive(LikeHint::All, true, false, &none);
+        assert!(inbox.drain(at, true, false, true, true, false, None, &none).is_empty());
+    }
+    // First read returns partial inside the 5 s gate.
+    inbox.list_done();
+    assert!(inbox.drain(3_000, true, false, false, true, false, None, &none).is_empty(), "still inside 5 s gate");
+    assert!(inbox.has_owed());
+    assert!(inbox.drain(5_999, true, false, false, true, false, None, &none).is_empty());
+    // Gate opens at 1_000 + 5_000 = 6_000 -> exactly one trailing ReadList runs, none after.
+    assert_eq!(inbox.drain(6_000, true, false, false, true, false, None, &none), vec![HintWork::ReadList]);
+    inbox.list_done();
+    assert!(!inbox.has_owed());
+    assert!(inbox.drain(12_000, true, false, false, true, false, None, &none).is_empty(), "none after trailing read");
+
+    // Hostile ordering (e): sign-out / Offline / line loss before gate opens -> no read runs, next account starts clean.
+    for mode in ["line_loss", "offline", "sign_out"] {
+        let mut inbox = LikeInbox::default();
+        inbox.receive(LikeHint::All, true, false, &none);
+        assert_eq!(inbox.drain(1_000, true, false, false, true, false, None, &none), vec![HintWork::ReadList]);
+        inbox.receive(LikeHint::All, true, false, &none);
+        inbox.list_done();
+        assert!(inbox.has_owed(), "{mode}: trailing refresh owed before disruption");
+        match mode {
+            "line_loss" => inbox.clear_pending(),
+            "offline" => inbox.forget(),
+            "sign_out" => inbox.forget(),
+            _ => unreachable!(),
+        }
+        assert!(!inbox.has_owed(), "{mode}: mark cleared");
+        assert!(inbox.drain(6_000, true, false, false, true, false, None, &none).is_empty(), "{mode}: no read after gate opens");
+    }
+    // Next account after sign-out starts with no mark and no stale gate from prior account.
+    let mut inbox = LikeInbox::default();
+    inbox.receive(LikeHint::All, true, false, &none);
+    assert_eq!(inbox.drain(1_000, true, false, false, true, false, None, &none), vec![HintWork::ReadList]);
+    inbox.receive(LikeHint::All, true, false, &none);
+    inbox.forget();
+    assert!(inbox.drain(2_000, true, false, false, true, false, None, &none).is_empty(), "next account has no leftover mark");
+    inbox.receive(LikeHint::All, true, false, &none);
+    assert_eq!(inbox.drain(2_000, true, false, false, true, false, None, &none), vec![HintWork::ReadList], "next account has fresh gate");
+}
+
+#[test]
+fn c70_inbox_suppresses_followup_and_bulk_bar_wake_when_own_press_becomes_pending() {
+    use crate::link::message::LikeHint;
+    let none = |_: &str| false;
+
+    // Hostile ordering (f): second hint sets follow-up, user presses heart, first read returns -> no follow-up starts; own press untouched.
+    let mut likes = Likes::new();
+    likes.took_list(Vec::<String>::new());
+    let mut inbox = LikeInbox::default();
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), true, false, &|id| likes.pending(id));
+    assert_eq!(inbox.drain(100, true, false, false, true, false, None, &|id| likes.pending(id)), vec![HintWork::ReadSong("a".into())]);
+    // Second hint arrives while first read is out -> marks follow-up.
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), true, false, &|id| likes.pending(id));
+    // User presses "a"'s heart before first read returns.
+    let acts = likes.press("a", true, false);
+    assert!(matches!(acts.as_slice(), [Act::Send { id, liked: true, .. }] if id == "a"));
+    assert!(likes.pending("a"));
+    // First read returns -> pending("a") is true, so song_done gets can_follow=false -> no follow-up!
+    let can_follow = !likes.pending("a");
+    inbox.song_done("a", can_follow);
+    assert!(inbox.drain(200, true, false, false, true, false, None, &|id| likes.pending(id)).is_empty(), "no follow-up while press pending");
+    assert_eq!(likes.liked_known("a"), Some(true), "own press untouched");
+
+    // F4 second check: bulk bar wake also skips ReadBar if bar song has a pending press.
+    inbox.receive(LikeHint::All, true, false, &none);
+    assert_eq!(
+        inbox.drain(300, true, false, false, false, false, Some("a"), &|id| likes.pending(id)),
+        Vec::<HintWork>::new(),
+        "bulk bar wake must not read bar song with pending press"
+    );
+    assert!(!inbox.has_owed());
+}
+
+#[test]
+fn c70_inbox_respects_hidden_and_offline_and_follows_up_when_not_pending() {
     use crate::link::message::LikeHint;
     let mut inbox = LikeInbox::default();
     let none = |_: &str| false;
-    // Hidden or offline: zero requests.
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, false, false, &none), LikeInboxAct::Ignore);
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, true, true, &none), LikeInboxAct::Ignore);
-    // Pending own press (including dimmed heart): ignored.
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 100, true, false, &|id| id == "a"), LikeInboxAct::Ignore);
-    // One reading per song out at a time; a second hint while out triggers one follow-up on finish.
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 200, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 250, true, false, &none), LikeInboxAct::Ignore);
-    assert!(inbox.finished("a", true), "follow-up owed for second hint");
-    assert!(!inbox.finished("a", true), "done once follow-up completes");
-    // A second hint while hidden/offline does not leak the inflight slot when finished(can_follow=false).
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 260, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 270, true, false, &none), LikeInboxAct::Ignore);
-    assert!(!inbox.finished("a", false), "no follow-up and slot cleared when hidden/offline");
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 280, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
-    assert!(!inbox.finished("a", true));
-    // Cap of 4 in-flight: 5th song escalates to ReadList, paced by BULK_HINT_PACE_MS.
-    assert_eq!(
-        inbox.receive(LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()]), 1_000, true, false, &none),
-        LikeInboxAct::ReadSongs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()])
-    );
-    assert_eq!(inbox.receive(LikeHint::Songs(vec!["s5".into()]), 1_100, true, false, &none), LikeInboxAct::ReadList);
-    assert_eq!(inbox.receive(LikeHint::All, 1_200, true, false, &none), LikeInboxAct::Ignore, "throttled inside bulk pace");
-    assert_eq!(inbox.receive(LikeHint::All, 1_100 + BULK_HINT_PACE_MS, true, false, &none), LikeInboxAct::ReadList);
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), false, false, &none);
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), true, true, &none);
+    assert!(inbox.drain(100, true, false, false, true, false, None, &none).is_empty());
+
+    // Normal like-then-unlike follow-up when NOT pending:
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), true, false, &none);
+    assert_eq!(inbox.drain(200, true, false, false, true, false, None, &none), vec![HintWork::ReadSong("a".into())]);
+    inbox.receive(LikeHint::Songs(vec!["a".into()]), true, false, &none);
+    inbox.song_done("a", true);
+    assert_eq!(inbox.drain(250, true, false, false, true, false, None, &none), vec![HintWork::ReadSong("a".into())]);
+    inbox.song_done("a", true);
+    assert!(inbox.drain(300, true, false, false, true, false, None, &none).is_empty());
 }
 
 #[test]

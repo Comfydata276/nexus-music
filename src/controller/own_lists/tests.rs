@@ -2948,18 +2948,66 @@ fn c70_bulk_all_hint_reads_open_liked_list_and_wakes_bar_heart() {
     on_bar(ctl, "birch");
     ctl.bar_heart_look();
     rig.until("initial bar read", |_| rig.asked("/rest/getSong") == 1);
+    rig.settle();
     rig.open_read(Route::Liked, &[]);
     let lists_before = rig.asked("/rest/getStarred2");
     let songs_before = rig.asked("/rest/getSong");
 
-    // 2 s later (< 30 s periodic pace): All hint reads Liked songs AND wakes bar heart.
+    // 2 s later (< 30 s periodic pace): All hint reads Liked songs AND wakes bar heart (both counted in MAX_HINT_OUT=2).
     rig.later(2_000);
     rig.lib().liked = ids(&["birch", "cedar"]);
     ctl.like_hint_received(LikeHint::All);
-    ctl.bar_heart_look();
     rig.until("liked list and bar heart updated", |_| {
-        rig.shown() == ids(&["birch", "cedar"]) && ctl.ui.global::<ui::Player>().get_track().starred
+        rig.shown() == ids(&["birch", "cedar"])
+            && ctl.ui.global::<ui::Player>().get_track().starred
+            && rig.asked("/rest/getSong") > songs_before
     });
+    rig.settle();
     assert!(rig.asked("/rest/getStarred2") > lists_before);
     assert!(rig.asked("/rest/getSong") > songs_before, "BarHeart woken inside 30 s pace");
+
+    // F3: second bulk hint arrives inside the 5 s gate -> owed trailing read runs once after gate opens.
+    let lists_after_first = rig.asked("/rest/getStarred2");
+    rig.later(1_000);
+    rig.lib().liked = ids(&["birch", "cedar", "elm"]);
+    ctl.like_hint_received(LikeHint::All);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getStarred2"), lists_after_first, "still inside 5 s gate");
+    assert!(ctl.like_hint_has_owed(), "trailing bulk refresh marked owed");
+    rig.later(4_000);
+    ctl.drain_like_inbox();
+    rig.until("trailing bulk refresh completes", |_| rig.shown() == ids(&["birch", "cedar", "elm"]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getStarred2"), lists_after_first + 1, "exactly one trailing Liked read");
+    assert!(!ctl.like_hint_has_owed());
+}
+
+#[test]
+fn c70_pending_press_cancels_queued_followup_on_controller() {
+    use nexus_core::link::message::LikeHint;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder", "birch"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch"]);
+
+    // First hint starts getSong; hold it; second hint queues follow-up; user presses heart; release first read.
+    rig.hold("/rest/getSong", 1);
+    ctl.like_hint_received(LikeHint::Songs(vec!["birch".into()]));
+    let first = rig.held("/rest/getSong");
+    ctl.like_hint_received(LikeHint::Songs(vec!["birch".into()]));
+
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song("birch"));
+    let write = rig.held("/rest/star");
+    assert!(ctl.like_pending("birch"));
+
+    let songs_before = rig.asked("/rest/getSong");
+    rig.release(first, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), songs_before, "no follow-up read while own press pending");
+    assert!(ctl.like_pending("birch") && row_heart(&rig, "birch"));
+
+    rig.release(write, Release::Answer);
+    rig.until("own press settles untouched", |_| !ctl.like_pending("birch"));
+    assert!(row_heart(&rig, "birch"));
 }

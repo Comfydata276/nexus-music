@@ -28,12 +28,17 @@ impl LikeHint {
     }
 
     pub fn payload(&self) -> Option<Payload> {
-        let value = match self {
-            Self::Songs(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => json!({"t": "like", "v": 1, "ids": ids}),
-            Self::All => json!({"t": "like", "v": 1, "all": true}),
+        let all = || Payload::read(json!({"t": "like", "v": 1, "all": true}).to_string().as_bytes()).ok();
+        let payload = match self {
+            Self::Songs(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => {
+                Payload::read(json!({"t": "like", "v": 1, "ids": ids}).to_string().as_bytes()).ok()
+                    .filter(|p| Self::read(p).is_some())
+                    .or_else(all)?
+            }
+            Self::Songs(ids) if !ids.is_empty() => all()?,
+            Self::All => all()?,
             _ => return None,
         };
-        let payload = Payload::read(value.to_string().as_bytes()).ok()?;
         Self::read(&payload).map(|_| payload)
     }
 
@@ -576,6 +581,9 @@ mod steer_is_unchanged {
                 assert_eq!(LikeHint::read(&payload), None, "must reject {}", String::from_utf8_lossy(bad));
             }
         }
-        assert!(LikeHint::Songs(vec!["x".repeat(MOST_LIKE_HINT)]).payload().is_none());
+        // F5: an id that breaks id_ok (or exceeds MOST_LIKE_HINT) falls back to `all` instead of dropping the batch.
+        assert_eq!(LikeHint::read(&LikeHint::Songs(vec!["x".repeat(MOST_LIKE_HINT)]).payload().unwrap()), Some(LikeHint::All));
+        assert_eq!(LikeHint::read(&LikeHint::Songs(vec!["a".into(), "bad id".into(), "c".into()]).payload().unwrap()), Some(LikeHint::All));
+        assert!(LikeHint::Songs(Vec::new()).payload().is_none());
     }
 }

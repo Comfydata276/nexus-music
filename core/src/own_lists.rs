@@ -284,6 +284,10 @@ impl Lists {
         ticket
     }
 
+    pub fn reading(&self, key: &str, now_ms: u64) -> bool {
+        self.reads.get(key).and_then(|r| r.out).is_some_and(|o| o.started_ms.is_none_or(|s| now_ms.saturating_sub(s) < ASK_LOST_MS))
+    }
+
     /// Whether a reading of `key` is owed now (the person, or an own change, asked for one while
     /// one was out, or an answer was passed over) and nothing stands in its way: none is out and
     /// no own change is on its way. The app asks for it at once (A2-5).

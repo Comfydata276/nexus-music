@@ -1364,9 +1364,32 @@ fn c49_the_ask_grant_preserves_the_frame_and_its_local_write_deadline() {
     assert_eq!(json["write_by_ms"], 5);
 }
 
+fn real_state_payload(queue_number: u64, title: &str) -> line::Payload {
+    use crate::link::message::{Against, At, LiveState, SPEAKS};
+    let state = LiveState {
+        speaks: SPEAKS,
+        against: Against { at: At { generation: 1, minute: 0 }, queue_number },
+        busy: false,
+        playing: true,
+        title: title.into(),
+        artist: "Artist".into(),
+        steering: String::new(),
+        can_set_volume: true,
+        full: None,
+        queue: None,
+        can_start: None,
+        intends: None,
+        applied: None,
+        player_applied: None,
+    };
+    let payload = state.payload().expect("valid LiveState");
+    assert!(LiveState::read(&payload).is_some(), "must be a real decodable LiveState notice");
+    payload
+}
+
 #[test]
-fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merge() {
-    use crate::link::message::LikeHint;
+fn c70_like_hint_and_real_playback_state_notice_both_go_with_state_first() {
+    use crate::link::message::{LikeHint, LiveState};
     use line::{Nonce, PeerKind};
 
     let mut client = Client::default();
@@ -1383,21 +1406,25 @@ fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merg
         client.waits_for_line(permit, 1_100).unwrap();
     }
 
-    let state = |nonce: u8| {
+    let state = |nonce: u8, queue_number: u64, title: &str| {
         let mut f = ask.clone();
         f.kind = PeerKind::State;
         f.number = None;
         f.nonce = Nonce::from_bytes([nonce; 16]);
+        f.payload = real_state_payload(queue_number, title);
         f
     };
     let like = |nonce: u8, hint: LikeHint| {
-        let mut f = state(nonce);
+        let mut f = ask.clone();
+        f.kind = PeerKind::State;
+        f.number = None;
+        f.nonce = Nonce::from_bytes([nonce; 16]);
         f.payload = hint.payload().unwrap();
         f
     };
 
-    // 1. Playback notice followed by two like hints -> playback notice kept, two like hints merged into one; both go in order.
-    let playback = state(10);
+    // Order 1: real playback State notice first, then two Like hints -> State written first, merged Like second.
+    let playback = state(10, 1, "Track One");
     let hint1 = like(11, LikeHint::Songs(vec!["a".into(), "b".into()]));
     let hint2 = like(12, LikeHint::Songs(vec!["b".into(), "c".into()]));
     for f in [playback.clone(), hint1, hint2] {
@@ -1412,11 +1439,12 @@ fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merg
         sent.push(frame);
     }
     assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].nonce, playback.nonce, "playback notice went first, never replaced by like hint");
-    assert_eq!(LikeHint::read(&sent[1].payload), Some(LikeHint::Songs(vec!["a".into(), "b".into(), "c".into()])), "unsent like hints merged");
+    assert_eq!(sent[0].nonce, playback.nonce, "real LiveState written first");
+    assert_eq!(LiveState::read(&sent[0].payload).unwrap().title, "Track One");
+    assert_eq!(LikeHint::read(&sent[1].payload), Some(LikeHint::Songs(vec!["a".into(), "b".into(), "c".into()])));
     assert!(drive(&mut client, 2_400, LineEvent::Tick { scope }).effects.is_empty());
 
-    // 2. Opposite order: like hint (>4 merged -> All) followed by playback notice -> both go in order, neither lost.
+    // Order 2 (hostile ordering b): Like staged FIRST, then real playback State before writer's next turn -> State written FIRST.
     for _ in 0..5 {
         let effects = input(&mut client, 2_400, ask.clone());
         let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("fill window") };
@@ -1424,7 +1452,7 @@ fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merg
     }
     let h_a = like(21, LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into()]));
     let h_b = like(22, LikeHint::Songs(vec!["s4".into(), "s5".into()]));
-    let playback2 = state(23);
+    let playback2 = state(23, 2, "Track Two");
     for f in [h_a, h_b, playback2.clone()] {
         assert!(input(&mut client, 2_401, f).effects.is_empty());
     }
@@ -1436,6 +1464,79 @@ fn c70_like_hint_and_playback_notice_both_go_in_order_and_unsent_like_hints_merg
         let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
         sent2.push(frame);
     }
-    assert_eq!(LikeHint::read(&sent2[0].payload), Some(LikeHint::All), "like hint >4 merged to All and went first");
-    assert_eq!(sent2[1].nonce, playback2.nonce, "playback notice went second, never replaced");
+    assert_eq!(sent2[0].nonce, playback2.nonce, "State must beat earlier-staged Like");
+    assert_eq!(LiveState::read(&sent2[0].payload).unwrap().title, "Track Two");
+    assert_eq!(LikeHint::read(&sent2[1].payload), Some(LikeHint::All), "merged Like written strictly after State");
+}
+
+#[test]
+fn c70_staging_half_full_of_state_notices_drops_like_quietly_and_writes_states_in_order() {
+    use crate::link::message::{LikeHint, LiveState};
+    use line::{Nonce, PeerKind, PlaceId};
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    // Ready frame with self (1) plus 9 distinct peers (2..=10) so State notices to distinct peers do not coalesce.
+    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [1, 1]})];
+    for p in 2u8..=10 {
+        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [1, 1]}));
+    }
+    let ready_json = json!({"ready": {"place": "01010101010101010101010101010101", "places": places, "revisions": {"record": 4, "queue": 2, "recent": 8}}});
+    upgrade(&mut client, open, 1);
+    text(&mut client, open.line, 1, ready_json.to_string().as_bytes());
+
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame, until_ms: None });
+
+    // Fill the 7-frame window so subsequent frames enter staging.
+    for _ in 0..7 {
+        let effects = input(&mut client, 1_100, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("fill window") };
+        client.waits_for_line(permit, 1_100).unwrap();
+    }
+
+    let make_state = |peer: u8, queue_number: u64| {
+        let mut f = ask.clone();
+        f.to = PlaceId::from_bytes([peer; 16]);
+        f.kind = PeerKind::State;
+        f.number = None;
+        f.nonce = Nonce::from_bytes([peer; 16]);
+        f.payload = real_state_payload(queue_number, &format!("State {peer}"));
+        f
+    };
+
+    // Stage 7 real State notices (half of the 15-slot ordinary staging budget).
+    for peer in 2u8..=8 {
+        assert!(input(&mut client, 1_101, make_state(peer, u64::from(peer))).effects.is_empty());
+    }
+    // Hostile ordering (a): Like arrives at half full -> dropped quietly (no Delivery::NotDelivered).
+    let mut like_frame = ask.clone();
+    like_frame.to = PlaceId::from_bytes([9; 16]);
+    like_frame.kind = PeerKind::State;
+    like_frame.number = None;
+    like_frame.nonce = Nonce::from_bytes([99; 16]);
+    like_frame.payload = LikeHint::Songs(vec!["s1".into()]).payload().unwrap();
+    let dropped = input(&mut client, 1_101, like_frame);
+    assert!(dropped.effects.is_empty(), "dropped Like must be quiet (no NotDelivered)");
+
+    // One more real State notice arrives -> still admitted (staging is under full cap).
+    assert!(input(&mut client, 1_101, make_state(9, 9)).effects.is_empty());
+
+    // Drain every staged frame: all 8 State notices written in order, zero Like frames.
+    let mut titles = Vec::new();
+    let mut at = 2_100;
+    for _ in 0..10 {
+        let released = drive(&mut client, at, LineEvent::Tick { scope });
+        for effect in released.effects {
+            if let LineEffect::Send { permit } = effect {
+                let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("text") };
+                let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+                assert_eq!(LikeHint::read(&frame.payload), None, "Like must have been dropped");
+                titles.push(LiveState::read(&frame.payload).unwrap().title);
+            }
+        }
+        at += 200;
+    }
+    assert_eq!(titles, (2..=9).map(|p| format!("State {p}")).collect::<Vec<_>>());
 }

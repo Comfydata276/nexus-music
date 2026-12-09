@@ -554,11 +554,15 @@ impl Controller {
         if self.link.like_outbox.borrow().next_ms(0).is_some() {
             self.link_flush_likes();
         }
+        if self.like_hint_has_owed() {
+            self.drain_like_inbox();
+        }
     }
 
     pub(crate) fn link_clear_likes(&self) {
         self.link.like_outbox.borrow_mut().clear();
         self.link.like_timer.stop();
+        self.like_hint_line_lost();
     }
 
     pub(crate) fn link_like_settled(self: &Rc<Self>, id: &str) {

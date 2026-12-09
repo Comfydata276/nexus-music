@@ -525,7 +525,8 @@ impl FrameKind {
             Self::Peer(_, _, PeerSend::Reply) => 0,
             Self::Heartbeat => 1,
             Self::Peer(_, _, PeerSend::Ask) => 2,
-            Self::Peer(_, _, PeerSend::State { .. } | PeerSend::Like) => 3,
+            Self::Peer(_, _, PeerSend::State { .. }) => 3,
+            Self::Peer(_, _, PeerSend::Like) => 4,
         }
     }
 
@@ -763,7 +764,7 @@ impl LiveLine {
         };
         for _ in 0..places.min(waiting) {
             let frame = self.frames.iter_mut().filter(|frame| !frame.offered)
-                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { 0 })
+                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { u8::from(matches!(frame.kind, FrameKind::Peer(_, _, PeerSend::Like))) })
                 .expect("there is a waiting frame for each place offered");
             frame.offered = true;
             effects.push(LineEffect::Send { permit: frame.permit });
@@ -1713,6 +1714,8 @@ impl Client {
                 self.line.offer_ordinary(effects);
             }
             return;
+        } else if matches!(kind, PeerSend::Like) {
+            return;
         } else {
             line::Delivery::NotDelivered
         };
@@ -1726,20 +1729,20 @@ impl Client {
         }
         let Some(conn) = &self.line.connection else { return false };
         let id = conn.id;
-        if let FrameKind::Peer(to, _, PeerSend::Like) = kind
-            && let Some(old) = self.line.frames.iter().position(|queued|
+        let old_like = if let FrameKind::Peer(to, _, PeerSend::Like) = kind {
+            self.line.frames.iter().position(|queued|
                 !queued.offered && matches!(queued.kind, FrameKind::Peer(place, _, PeerSend::Like) if place == to))
-        {
-            if let ClientFrame::Peer(mut next) = frame {
-                if let Ok(ClientFrame::Peer(prior)) = ClientFrame::read(self.line.frames[old].body.expose().as_bytes())
-                    && let (Some(a), Some(b)) = (LikeHint::read(&prior.payload), LikeHint::read(&next.payload))
-                    && let Some(merged) = a.merge(b).payload()
-                {
-                    next.payload = merged;
-                }
-                frame = ClientFrame::Peer(next);
+        } else {
+            None
+        };
+        if let Some(old) = old_like && let ClientFrame::Peer(mut next) = frame {
+            if let Ok(ClientFrame::Peer(prior)) = ClientFrame::read(self.line.frames[old].body.expose().as_bytes())
+                && let (Some(a), Some(b)) = (LikeHint::read(&prior.payload), LikeHint::read(&next.payload))
+                && let Some(merged) = a.merge(b).payload()
+            {
+                next.payload = merged;
             }
-            self.line.frames.remove(old);
+            frame = ClientFrame::Peer(next);
         }
         let Ok(body) = frame.encode() else { return false };
         if let FrameKind::Peer(to, _, state @ PeerSend::State { .. }) = kind
@@ -1756,11 +1759,22 @@ impl Client {
             let other = self.line.frames.iter().filter(|frame| !frame.kind.is_reply());
             let staged_bytes: usize = other.clone().map(|frame| frame.body.expose().len()).sum();
             let host_slot = usize::from(conn.host.is_some());
-            if other.count() >= line::MAX_WAITING_MESSAGES - 1 - host_slot
-                || staged_bytes + body.bytes().len() > line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES - host_slot * REPORT_TEXT_BYTES
+            let max_count = line::MAX_WAITING_MESSAGES - 1 - host_slot;
+            let max_bytes = line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES - host_slot * REPORT_TEXT_BYTES;
+            let (cap_count, cap_bytes) = if matches!(kind, FrameKind::Peer(_, _, PeerSend::Like)) {
+                (max_count / 2, max_bytes / 2)
+            } else {
+                (max_count, max_bytes)
+            };
+            let old_len = old_like.map_or(0, |i| self.line.frames[i].body.expose().len());
+            if other.count().saturating_sub(usize::from(old_like.is_some())) >= cap_count
+                || staged_bytes.saturating_sub(old_len) + body.bytes().len() > cap_bytes
             {
                 return false;
             }
+        }
+        if let Some(old) = old_like {
+            self.line.frames.remove(old);
         }
         let Ok(text) = std::str::from_utf8(body.bytes()) else { return false };
         let Some(serial) = self.line.serial() else { return false };

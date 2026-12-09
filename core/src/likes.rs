@@ -641,6 +641,10 @@ impl BarHeart {
     /// A peer bulk hint says likes changed: let the next [`BarHeart::look`] read the bar's song at once.
     pub fn wake(&mut self) { self.asked_ms = None; }
 
+    pub fn reading(&self, now_ms: u64) -> bool {
+        self.out.as_ref().is_some_and(|(_, _, at, _)| now_ms.saturating_sub(*at) < crate::own_lists::ASK_LOST_MS)
+    }
+
     /// Another account's turn (a sign-out): nothing asked under the last one is taken.
     pub fn forget(&mut self) {
         let serial = self.serial;
@@ -652,6 +656,8 @@ pub const LIKE_COALESCE_MS: u64 = 150;
 pub const LIKE_PACE_MS: u64 = 500;
 pub const LIKE_EXPIRE_MS: u64 = 3_000;
 pub const BULK_HINT_PACE_MS: u64 = crate::own_lists::FRESH_MS;
+pub const MAX_HINT_OUT: usize = 2;
+pub const MAX_HINT_TRACKED: usize = 5;
 
 /// Coalesces and paces outgoing like hints after the music server confirms writes (C70).
 #[derive(Debug, Clone, Default)]
@@ -659,8 +665,7 @@ pub struct LikeOutbox { pending: Option<crate::link::message::LikeHint>, since_m
 
 impl LikeOutbox {
     pub fn note(&mut self, id: &str, now_ms: u64) {
-        if id.is_empty() { return; }
-        let next = crate::link::message::LikeHint::Songs(vec![id.to_string()]);
+        let next = if crate::link::command::id_ok(id) { crate::link::message::LikeHint::Songs(vec![id.to_string()]) } else { crate::link::message::LikeHint::All };
         self.pending = Some(match self.pending.take() {
             None => { self.since_ms = now_ms; next }
             Some(old) => old.merge(next),
@@ -687,44 +692,80 @@ impl LikeOutbox {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LikeInboxAct { Ignore, ReadSongs(Vec<String>), ReadList }
+pub enum HintWork { ReadSong(String), ReadList, ReadBar }
 
-/// Deduplicates and bounds music-server reads triggered by peer like hints (C70).
+/// Deduplicates, caps (at [`MAX_HINT_OUT`]), and paces music-server reads triggered by peer like hints (C70).
 #[derive(Debug, Clone, Default)]
-pub struct LikeInbox { inflight: HashMap<String, bool>, last_list_ms: Option<u64> }
+pub struct LikeInbox {
+    inflight: HashMap<String, bool>,
+    waiting: std::collections::VecDeque<String>,
+    list_out: bool, list_owed: bool, last_list_ms: Option<u64>,
+    bar_out: bool, bar_owed: bool,
+}
 
 impl LikeInbox {
-    pub fn receive(
-        &mut self, hint: crate::link::message::LikeHint, now_ms: u64, shown: bool, offline: bool, pending: &dyn Fn(&str) -> bool,
-    ) -> LikeInboxAct {
-        use crate::link::message::{LikeHint, MAX_HINT_IDS};
-        if offline || !shown { return LikeInboxAct::Ignore; }
-        let bulk = |last: &mut Option<u64>| if last.is_some_and(|at| now_ms.saturating_sub(at) < BULK_HINT_PACE_MS) {
-            LikeInboxAct::Ignore
-        } else {
-            *last = Some(now_ms);
-            LikeInboxAct::ReadList
+    fn active_out(&self) -> usize { self.inflight.len() + usize::from(self.list_out) + usize::from(self.bar_out) }
+
+    pub fn receive(&mut self, hint: crate::link::message::LikeHint, shown: bool, offline: bool, pending: &dyn Fn(&str) -> bool) {
+        if offline || !shown { return; }
+        let crate::link::message::LikeHint::Songs(ids) = hint else {
+            self.clear_pending(); self.list_owed = true; self.bar_owed = true; return;
         };
-        let LikeHint::Songs(ids) = hint else { return bulk(&mut self.last_list_ms) };
-        let mut start = Vec::new();
+        let mut add = Vec::new();
         for id in ids {
             if pending(&id) { continue; }
             if let Some(again) = self.inflight.get_mut(&id) { *again = true; }
-            else if !start.contains(&id) { start.push(id); }
+            else if !self.waiting.iter().any(|w| w == &id) && !add.contains(&id) { add.push(id); }
         }
-        if self.inflight.len() + start.len() > MAX_HINT_IDS { return bulk(&mut self.last_list_ms); }
-        if start.is_empty() { return LikeInboxAct::Ignore; }
-        for id in &start { self.inflight.insert(id.clone(), false); }
-        LikeInboxAct::ReadSongs(start)
+        if self.inflight.len() + self.waiting.len() + add.len() > MAX_HINT_TRACKED {
+            self.clear_pending(); self.list_owed = true; self.bar_owed = true;
+        } else {
+            self.waiting.extend(add);
+        }
     }
 
-    pub fn finished(&mut self, id: &str, can_follow: bool) -> bool {
-        if can_follow && self.inflight.get(id) == Some(&true) { self.inflight.insert(id.to_string(), false); return true; }
-        self.inflight.remove(id);
-        false
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain(
+        &mut self, now_ms: u64, shown: bool, offline: bool, list_busy: bool, list_wanted: bool,
+        bar_busy: bool, bar_song: Option<&str>, pending: &dyn Fn(&str) -> bool,
+    ) -> Vec<HintWork> {
+        if offline || !shown { self.clear_pending(); return Vec::new(); }
+        if !list_wanted { self.list_owed = false; }
+        if bar_song.is_none_or(pending) { self.bar_owed = false; }
+        let mut work = Vec::new();
+        if self.active_out() < MAX_HINT_OUT && self.list_owed && !self.list_out && !list_busy
+            && self.last_list_ms.is_none_or(|at| now_ms.saturating_sub(at) >= BULK_HINT_PACE_MS)
+        {
+            self.list_owed = false; self.list_out = true; self.last_list_ms = Some(now_ms);
+            work.push(HintWork::ReadList);
+        }
+        if self.active_out() < MAX_HINT_OUT && self.bar_owed && !self.bar_out && !bar_busy {
+            self.bar_owed = false; self.bar_out = true;
+            work.push(HintWork::ReadBar);
+        }
+        while self.active_out() < MAX_HINT_OUT {
+            let Some(id) = self.waiting.pop_front() else { break };
+            if pending(&id) || self.inflight.contains_key(&id) { continue; }
+            self.inflight.insert(id.clone(), false);
+            work.push(HintWork::ReadSong(id));
+        }
+        work
     }
 
-    pub fn forget(&mut self) { self.inflight.clear(); self.last_list_ms = None; }
+    pub fn song_done(&mut self, id: &str, can_follow: bool) {
+        if self.inflight.remove(id).unwrap_or(false) && can_follow && !self.waiting.iter().any(|w| w == id) {
+            self.waiting.push_front(id.to_string());
+        }
+    }
+
+    pub fn list_done(&mut self) { self.list_out = false; }
+    pub fn bar_done(&mut self) { self.bar_out = false; }
+    pub fn has_owed(&self) -> bool { self.list_owed || self.bar_owed || !self.waiting.is_empty() }
+    pub fn clear_pending(&mut self) {
+        self.waiting.clear(); self.list_owed = false; self.bar_owed = false;
+        for again in self.inflight.values_mut() { *again = false; }
+    }
+    pub fn forget(&mut self) { *self = Self::default(); }
 }
 
 #[cfg(test)]

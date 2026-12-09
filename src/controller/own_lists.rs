@@ -681,13 +681,17 @@ impl Controller {
         }
     }
 
-    pub(crate) fn like_hint_read_list(self: &Rc<Self>, list_known: bool) {
-        let on_screen = self.on_screen_key().as_deref() == Some(LIKED);
-        if !on_screen && !list_known && !self.cache.borrow().contains_key(LIKED) { return; }
-        let moment = if on_screen { Moment::Changed } else { Moment::Playing };
-        if let Some(ticket) = self.list_ask(LIKED, moment) {
-            self.read_list(Route::Liked, LIKED.to_string(), ticket, Stage::of(ticket, Stage::List));
-        }
+    pub(crate) fn like_hint_list_state(&self, now: u64, list_known: bool) -> (bool, bool) {
+        let busy = self.own_lists.lists.borrow().reading(LIKED, now);
+        let wanted = self.on_screen_key().as_deref() == Some(LIKED) || list_known || self.cache.borrow().contains_key(LIKED);
+        (busy, wanted)
+    }
+
+    pub(crate) fn like_hint_read_list(self: &Rc<Self>) -> bool {
+        let moment = if self.on_screen_key().as_deref() == Some(LIKED) { Moment::Changed } else { Moment::Playing };
+        let Some(ticket) = self.list_ask(LIKED, moment) else { return false };
+        self.read_list(Route::Liked, LIKED.to_string(), ticket, Stage::of(ticket, Stage::List));
+        true
     }
 
     /// The page on screen is not an own list: nothing is checked.
@@ -1039,6 +1043,9 @@ impl Controller {
         }
         self.ask_owed(key);
         self.arm_list_check();
+        if key == LIKED {
+            self.like_hint_list_done();
+        }
     }
 
     /// A later part of a whole reading: drawn (and, the last, kept) only if its first part was

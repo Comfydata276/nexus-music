@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nexus_core::likes::{Act, BarHeart, LikeInbox, LikeInboxAct, Likes, Outcome, ReadSong, SongAsk};
+use nexus_core::likes::{Act, BarHeart, HintWork, LikeInbox, Likes, Outcome, ReadSong, SongAsk};
 
 use super::Controller;
 use super::own_lists::LIKED;
@@ -233,6 +233,7 @@ impl Controller {
                         ctl.bar_heart_heard(&id, liked, song.as_ref());
                     }
                 }
+                ctl.like_hint_bar_done();
                 ctl.bar_heart_look();
             },
         );
@@ -251,20 +252,48 @@ impl Controller {
 
     pub(crate) fn like_hint_received(self: &Rc<Self>, hint: nexus_core::link::message::LikeHint) {
         if self.client().is_none() { return; }
-        let act = {
+        {
             let likes = self.likes.likes.borrow();
-            self.likes.inbox.borrow_mut().receive(hint, self.list_now_ms(), self.window_shown(), self.is_offline(), &|id| likes.pending(id))
+            self.likes.inbox.borrow_mut().receive(hint, self.window_shown(), self.is_offline(), &|id| likes.pending(id));
+        }
+        self.drain_like_inbox();
+    }
+
+    pub(crate) fn drain_like_inbox(self: &Rc<Self>) {
+        if self.client().is_none() { return; }
+        let (now, shown, offline, bar_song) = (self.list_now_ms(), self.window_shown(), self.is_offline(), self.bar_song());
+        let (list_busy, list_wanted) = self.like_hint_list_state(now, self.likes.likes.borrow().list_known());
+        let bar_busy = self.likes.bar.borrow().reading(now);
+        let work = {
+            let likes = self.likes.likes.borrow();
+            self.likes.inbox.borrow_mut().drain(now, shown, offline, list_busy, list_wanted, bar_busy, bar_song.as_deref(), &|id| likes.pending(id))
         };
-        match act {
-            LikeInboxAct::Ignore => {}
-            LikeInboxAct::ReadSongs(ids) => for id in ids { self.read_hint_song(id, false); },
-            LikeInboxAct::ReadList => {
-                self.like_hint_read_list(self.likes.likes.borrow().list_known());
-                self.likes.bar.borrow_mut().wake();
-                self.bar_heart_soon();
+        for item in work {
+            match item {
+                HintWork::ReadSong(id) => self.read_hint_song(id, false),
+                HintWork::ReadList => if !self.like_hint_read_list() { self.likes.inbox.borrow_mut().list_done(); },
+                HintWork::ReadBar => {
+                    let reading = { let mut bar = self.likes.bar.borrow_mut(); bar.wake(); bar.look(now, bar_song.as_deref(), shown, offline) };
+                    if let Some(r) = reading {
+                        self.read_bar_song(r);
+                    } else {
+                        self.likes.inbox.borrow_mut().bar_done();
+                    }
+                }
             }
         }
     }
+
+    pub(crate) fn like_hint_list_done(self: &Rc<Self>) {
+        self.likes.inbox.borrow_mut().list_done();
+        self.drain_like_inbox();
+    }
+    fn like_hint_bar_done(self: &Rc<Self>) {
+        self.likes.inbox.borrow_mut().bar_done();
+        self.drain_like_inbox();
+    }
+    pub(crate) fn like_hint_line_lost(&self) { self.likes.inbox.borrow_mut().clear_pending(); }
+    pub(crate) fn like_hint_has_owed(&self) -> bool { self.likes.inbox.borrow().has_owed() }
 
     fn read_hint_song(self: &Rc<Self>, id: String, retried: bool) {
         let (mark, asked) = (self.likes.likes.borrow().mark(), id.clone());
@@ -279,12 +308,13 @@ impl Controller {
                 let out = ctl.likes.likes.borrow_mut().read_song_outcome(&id, liked, mark);
                 match out {
                     ReadSong::Turned => ctl.bar_heart_heard(&id, liked, song.as_ref()),
-                    ReadSong::Stale if !retried && can_follow => return ctl.read_hint_song(id, true),
+                    ReadSong::Stale if !retried && can_follow && !ctl.like_pending(&id) => return ctl.read_hint_song(id, true),
                     ReadSong::Same | ReadSong::Stale => {}
                 }
             }
-            let again = ctl.likes.inbox.borrow_mut().finished(&id, can_follow);
-            if again { ctl.read_hint_song(id, false); }
+            let can_follow = can_follow && !ctl.like_pending(&id);
+            ctl.likes.inbox.borrow_mut().song_done(&id, can_follow);
+            ctl.drain_like_inbox();
         });
     }
 
