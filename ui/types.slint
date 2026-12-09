@@ -345,9 +345,10 @@ export global View {
     // What the songs that could be asked for are headed; "Songs" if it's empty.
     in property <string> offers-heading;
     in property <string> offers-note;
-    // Where "Show all" leads for the songs, and for the songs that aren't in the library;
-    // empty when the whole list is already shown.
+    // Where the control beside the songs heading leads ("Show all" unless tracks-action names it),
+    // and the same for the songs that aren't in the library; empty when there is no such link.
     in property <string> tracks-route;
+    in property <string> tracks-action;
     in property <string> offers-route;
     // On a search: the kinds it can be narrowed to, and which is chosen.
     in property <[string]> kinds;
