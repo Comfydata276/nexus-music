@@ -1,7 +1,7 @@
 """walks/line: the full set on the line itself, not only on delivered files. See walks/README.md.
 
     walks/line [--windows <commit or ref>] [--phone <commit or ref>]
-               [--set everything|all|local|linking|presses|recap|car] [--slot-wait <minutes>] [--own-kit]
+               [--set everything|all|local|linking|presses|recap|car|backend] [--slot-wait <minutes>] [--own-kit]
 
 For the heads of both lines (or the two commits given): builds the Windows app and the phone
 APK the way a beta is built, with one-host linking on (`scripts/package-windows --one-host`;
@@ -12,8 +12,8 @@ was already made for the same commit; the car probe (the phone repository's `too
 is built beside the APK from the phone kit's own sources. Then runs the set with the kit of the
 commits under test (their `walks/`), writes the page to `<line dir>/<windows8>-<phone8>.md` and
 adds one line to the board. The default set, `everything`, is `all`, `presses`, `car`,
-`car-record` and `recap`, one after another on one emulator (kept from set to set, stopped
-before `recap`, which is Windows only). `car-record` is the car set's C8 alone, on the car record
+`car-record`, `recap` and `backend`, one after another on one emulator (kept from set to set,
+stopped before `recap`; `recap` and `backend` are Windows only). `car-record` is the car set's C8 alone, on the car record
 build (the debug type with the release's R8 renaming, -PnexusMinifiedDebug=true, which keeps
 the rig's car stand-in); `car` leaves C8 out. The page's first line gives the counts and the
 exit, and why when it is not 0; the board line gives the counts of each set and in total, and
@@ -303,7 +303,7 @@ def other_emulators():
 
 
 # car-record: the car set's C8 alone, on the car record build (K1); the car set leaves C8 out.
-SETS = {"everything": ["all", "presses", "car", "car-record", "recap"]}
+SETS = {"everything": ["all", "presses", "car", "car-record", "recap", "backend"]}
 PHONE_SETS = {"local", "linking", "all", "presses", "car", "car-record"}
 
 
@@ -448,12 +448,12 @@ def main(argv=None):
     parser.add_argument("--phone", default=LINES["phone"], help="phone commit or branch (default: the line)")
     parser.add_argument("--set", default="everything", dest="which",
                         help="which set, or several with commas (default everything: all, presses, car, car-record "
-                             "and recap; others: local, linking)")
+                             "recap and backend; others: local, linking)")
     parser.add_argument("--slot-wait", type=int, default=90, help="minutes to wait for an emulator slot")
     parser.add_argument("--own-kit", action="store_true",
                         help="run this checkout's walks/ (and NEXUS_PHONE_REPO's), not the commits' own")
     args = parser.parse_args(argv)
-    known = {"everything", "all", "local", "linking", "presses", "recap", "car", "car-record"}
+    known = {"everything", "all", "local", "linking", "presses", "recap", "car", "car-record", "backend"}
     if not set(args.which.split(",")) <= known:
         parser.error(f"--set: {args.which!r} is not among {', '.join(sorted(known))}")
 
