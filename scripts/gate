@@ -53,10 +53,53 @@ root="${NEXUS_GATE_ROOT:-$(cd "$here/.." && pwd)}"
 cd "$root" || exit 2
 cache="$HOME/.cache/nexus-music-android"
 gates="${NEXUS_GATE_DIR:-$cache/gates}"
+one_gate="$gates/one-gate.lock"
+unit_lock="$gates/one-gate.unit.lock"
+holder_file="$gates/one-gate.holder"
+board="${NEXUS_GATE_BOARD:-$cache/briefs/nexus-build-bulletin.md}"
 turn="${NEXUS_BUILD_TURN:-$cache/bin/build-turn}"
 me="scripts/gate"
 refuse() { echo "$me: $*" >&2; exit 2; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+holder_desc() { local h=""; [ -f "$holder_file" ] && h="$(head -1 "$holder_file" 2>/dev/null)"; printf '%s' "${h:-another gate}"; }
+board_line() { mkdir -p "$(dirname "$board")" 2>/dev/null || return 0; printf '%s %s (gate, windows): %s\n' "$(date '+%Y-%m-%d %H:%M')" "$NEXUS_SLICE" "$1" >> "$board" 2>/dev/null || true; }
+caller_holds_one_gate() {
+  [ -e "$one_gate" ] || return 1
+  python3 -I - "$one_gate" "$$" <<'PY'
+import os, sys
+path, pid = sys.argv[1], int(sys.argv[2])
+try:
+    st = os.stat(path)
+except OSError:
+    sys.exit(1)
+want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+ancestors = set()
+p = pid
+while p > 1 and p not in ancestors:
+    ancestors.add(p)
+    try:
+        s = open(f"/proc/{p}/stat").read()
+        p = int(s[s.rfind(")") + 2:].split()[1])
+    except Exception:
+        break
+try:
+    for line in open("/proc/locks"):
+        parts = line.split()
+        if len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE" and parts[5] == want and int(parts[4]) in ancestors:
+            sys.exit(0)
+except OSError:
+    pass
+try:
+    for fd in os.listdir("/proc/self/fdinfo"):
+        for line in open(f"/proc/self/fdinfo/{fd}"):
+            parts = line.split()
+            if len(parts) >= 7 and parts[0] == "lock:" and parts[2] == "FLOCK" and parts[4] == "WRITE" and parts[6] == want:
+                sys.exit(0)
+except OSError:
+    pass
+sys.exit(1)
+PY
+}
 
 mode=full filters="" detach="" wait="" wait_for=""
 while [ $# -gt 0 ]; do
@@ -178,21 +221,42 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   exit 0
 fi
 
-# --- the detached gate: takes the turn, then writes the verdict -------------------------
+# --- the detached gate: takes the one-gate lock and turn, then writes the verdict -------
 if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   run="$NEXUS_GATE_RUN"
+  commit="$(cat "$run/commit")"
   exec 8>"$run/lock"
   flock 8
   echo $$ > "$run/started"
+  mkdir -p "$gates"
+  # Strict lock order: one-gate.lock (FD 6, skipped when a legacy flock wrapper already holds it)
+  # before one-gate.unit.lock (FD 7, held only by detached units). Never deadlocks, never overlaps.
+  if [ "${GATE_CALLER_WRAPPED:-0}" != 1 ]; then
+    exec 6>>"$one_gate"
+    if ! flock -n 6; then
+      echo "$me: waiting for the one-gate lock (held by $(holder_desc))" >&2
+      flock 6
+    fi
+  fi
+  exec 7>>"$unit_lock"
+  if ! flock -n 7; then
+    echo "$me: waiting for the one-gate lock (held by $(holder_desc))" >&2
+    flock 7
+  fi
+  my_holder="$NEXUS_SLICE (windows $mode ${commit:0:8}, pid $$)"
+  printf '%s\n' "$my_holder" > "$holder_file"
+  trap 'if [ "$(head -1 "$holder_file" 2>/dev/null)" = "$my_holder" ]; then : > "$holder_file"; fi' EXIT
+  board_line "GATE STARTED  $mode gate, windows, ${commit:0:12} (slice $NEXUS_SLICE)"
   started=$(date +%s)
   rc=0
-  # (The lock is not handed down: it is held by this shell alone, so it is free the moment the
-  # gate is over. BUILD_LANE: this is the rust lane wherever it runs from.)
-  BUILD_LANE=rust NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 8>&- || rc=$?
+  # (The locks are not handed down: they are held by this shell alone, so they are free the
+  # moment the gate is over. BUILD_LANE: this is the rust lane wherever it runs from.)
+  BUILD_LANE=rust NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 6>&- 7>&- 8>&- || rc=$?
   python3 -I "$here/gate_results.py" verdict "$run" "$rc" "$(( $(date +%s) - started ))" "$gates/receipts" > "$run/verdict.txt.new"
   status=$?
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
+  board_line "$(head -1 "$run/verdict.txt")"
   exit "$status"
 fi
 
@@ -232,12 +296,22 @@ date +%s > "$run/asked"
 } > "$run/meta"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$run/bin/"
+wrapped=0
+if caller_holds_one_gate; then
+  wrapped=1
+  if [ -e "$unit_lock" ] && ! flock -n "$unit_lock" true 2>/dev/null; then
+    echo "$me: waiting for the one-gate lock (held by $(holder_desc))" >&2
+  fi
+  echo "$me: note: flock around $me is no longer needed; $me takes the one-gate lock itself" >&2
+elif { [ -e "$one_gate" ] && ! flock -n "$one_gate" true 2>/dev/null; } || { [ -e "$unit_lock" ] && ! flock -n "$unit_lock" true 2>/dev/null; }; then
+  echo "$me: waiting for the one-gate lock (held by $(holder_desc))" >&2
+fi
 env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
-  "GATE_MODE=$mode" "GATE_FILTERS=$filters")
-for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR; do
+  "GATE_MODE=$mode" "GATE_FILTERS=$filters" "GATE_CALLER_WRAPPED=$wrapped")
+for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
   [ -n "${!v:-}" ] && env_for+=("$v=${!v}")
 done
-unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)"
+unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)-$$"
 started=""
 if [ "${NEXUS_GATE_SYSTEMD:-1}" != 0 ] && command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
   setenv=(); for e in "${env_for[@]}"; do setenv+=("--setenv=$e"); done
@@ -248,7 +322,8 @@ if [ "${NEXUS_GATE_SYSTEMD:-1}" != 0 ] && command -v systemd-run >/dev/null && s
   fi
 fi
 if [ -z "$started" ]; then
-  env "${env_for[@]}" setsid nohup bash "$run/bin/gate" </dev/null >>"$run/gate.log" 2>&1 &
+  env "${env_for[@]}" python3 -I -c 'import os, sys; os.setsid(); os.closerange(3, 1024); os.execvp("bash", ["bash", sys.argv[1]])' \
+    "$run/bin/gate" </dev/null >>"$run/gate.log" 2>&1 &
   started="its own session (pid $!)"
 fi
 echo "$started" > "$run/how"

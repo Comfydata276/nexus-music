@@ -400,6 +400,154 @@ if [ "$1" = cargo ]; then mkdir -p target/x86_64-pc-windows-msvc/release && : > 
                 self.assertTrue(all(c.startswith("NEXUS_SCCACHE=0 ") for c in calls), calls)
 
 
+class OneGateLock(Gate):
+    """The one-gate lock inside scripts/gate: bare/wrapped combinations, killed caller, --wait, board lines."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = os.path.join(self.tmp, "events.log")
+        self.lock_file = os.path.join(self.gates, "one-gate.lock")
+        self.board = os.path.join(self.home, ".cache", "nexus-music-android", "briefs", "nexus-build-bulletin.md")
+        self.write(self.turn, f"""#!/usr/bin/env bash
+echo "enter $NEXUS_SLICE" >> "{self.events}"
+if [ -f "{self.tmp}/hold.$NEXUS_SLICE" ]; then
+  while [ -f "{self.tmp}/hold.$NEXUS_SLICE" ]; do sleep 0.05; done
+fi
+"$@"; rc=$?
+echo "leave $NEXUS_SLICE" >> "{self.events}"
+exit $rc
+""")
+
+    def hold(self, slice_name):
+        p = os.path.join(self.tmp, f"hold.{slice_name}")
+        open(p, "w").close()
+        return p
+
+    def read_lines(self, path):
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().splitlines()
+
+    def wait_for_event(self, want, timeout=15):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if want in self.read_lines(self.events):
+                return
+            time.sleep(0.05)
+        self.fail(f"never saw event {want!r}; got {self.read_lines(self.events)!r}")
+
+    def launch(self, slice_name, wrapped=False, extra=()):
+        gate_cmd = ["bash", os.path.join(self.tree, "scripts", "gate"), *extra]
+        cmd = ["flock", self.lock_file, *gate_cmd] if wrapped else gate_cmd
+        if wrapped:
+            os.makedirs(self.gates, exist_ok=True)
+        return subprocess.Popen(cmd, cwd=self.tree, env=self.env(NEXUS_SLICE=slice_name),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+
+    def assertNoOverlap(self, first, second):
+        lines = self.read_lines(self.events)
+        self.assertEqual(lines, [f"enter {first}", f"leave {first}", f"enter {second}", f"leave {second}"], lines)
+
+    def run_pair(self, first_wrapped, second_wrapped):
+        h = self.hold("first")
+        p1 = self.launch("first", wrapped=first_wrapped)
+        self.wait_for_event("enter first")
+        p2 = self.launch("second", wrapped=second_wrapped)
+        time.sleep(0.6)
+        self.assertEqual(self.read_lines(self.events), ["enter first"], "second must wait while first holds lock")
+        os.remove(h)
+        out1, err1 = p1.communicate(timeout=30)
+        out2, err2 = p2.communicate(timeout=30)
+        self.assertEqual(p1.returncode, 0, out1 + err1)
+        self.assertEqual(p2.returncode, 0, out2 + err2)
+        self.assertNoOverlap("first", "second")
+        return err1, err2
+
+    def test_bare_and_bare_second_waits_and_names_holder_on_first_line(self):
+        err1, err2 = self.run_pair(False, False)
+        self.assertNotIn("no longer needed", err1 + err2)
+        first_line = err2.splitlines()[0]
+        self.assertIn("waiting for the one-gate lock", first_line)
+        self.assertIn("first", first_line)
+
+    def test_wrapped_and_bare(self):
+        err1, err2 = self.run_pair(True, False)
+        self.assertIn("flock around scripts/gate is no longer needed", err1)
+        first_line = err2.splitlines()[0]
+        self.assertIn("waiting for the one-gate lock", first_line)
+        self.assertIn("first", first_line)
+
+    def test_bare_and_wrapped(self):
+        err1, err2 = self.run_pair(False, True)
+        self.assertNotIn("no longer needed", err1)
+        self.assertIn("flock around scripts/gate is no longer needed", err2)
+
+    def test_wrapped_and_wrapped(self):
+        err1, err2 = self.run_pair(True, True)
+        self.assertIn("flock around scripts/gate is no longer needed", err1)
+        self.assertIn("flock around scripts/gate is no longer needed", err2)
+
+    def test_killed_wrapped_caller_keeps_lock_until_unit_ends_and_wait_from_third_shell_works(self):
+        h1 = self.hold("first")
+        p1 = self.launch("first", wrapped=True)
+        self.wait_for_event("enter first")
+        # Kill the wrapped caller (and its flock process): one-gate.lock is released,
+        # but the detached unit still holds one-gate.unit.lock.
+        os.killpg(p1.pid, signal.SIGKILL)
+        p1.communicate()
+        p2 = self.launch("second", wrapped=True)
+        time.sleep(0.6)
+        self.assertEqual(self.read_lines(self.events), ["enter first"],
+                         "lock must stay held by the first unit after its wrapped caller is killed")
+        # Third shell uses --wait while second is queued behind first.
+        p3 = subprocess.Popen(["bash", os.path.join(self.tree, "scripts", "gate"), "--wait", self.commit[:12]],
+                              cwd=self.tree, env=self.env(NEXUS_SLICE="third"),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        os.remove(h1)
+        out2, err2 = p2.communicate(timeout=30)
+        out3, err3 = p3.communicate(timeout=30)
+        self.assertEqual(p2.returncode, 0, out2 + err2)
+        self.assertEqual(p3.returncode, 0, out3 + err3)
+        self.assertTrue(out3.startswith("GATE PASSED"), out3)
+        self.assertNoOverlap("first", "second")
+        first_line = err2.splitlines()[0]
+        self.assertIn("waiting for the one-gate lock", first_line)
+        self.assertIn("first", first_line)
+        self.assertIn("flock around scripts/gate is no longer needed", err2)
+
+    def test_killed_bare_caller_keeps_lock_until_unit_ends(self):
+        h1 = self.hold("first")
+        p1 = self.launch("first", wrapped=False)
+        self.wait_for_event("enter first")
+        os.killpg(p1.pid, signal.SIGKILL)
+        p1.communicate()
+        p2 = self.launch("second", wrapped=False)
+        time.sleep(0.6)
+        self.assertEqual(self.read_lines(self.events), ["enter first"],
+                         "lock must stay held by the first unit after its bare caller is killed")
+        os.remove(h1)
+        out2, err2 = p2.communicate(timeout=30)
+        self.assertEqual(p2.returncode, 0, out2 + err2)
+        self.assertNoOverlap("first", "second")
+        self.assertIn("waiting for the one-gate lock", err2.splitlines()[0])
+
+    def test_board_lines_are_written_for_pass_and_fail(self):
+        rc, out, err = self.gate(NEXUS_SLICE="s1")
+        self.assertEqual(rc, 0, out + err)
+        self.scenario(msvc="fail")
+        rc2, out2, err2 = self.gate(NEXUS_SLICE="s2")
+        self.assertEqual(rc2, 1, out2 + err2)
+        lines = self.read_lines(self.board)
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("s1 (gate, windows): GATE STARTED", lines[0])
+        self.assertIn(self.commit[:12], lines[0])
+        self.assertIn("s1 (gate, windows): GATE PASSED", lines[1])
+        self.assertIn("s2 (gate, windows): GATE STARTED", lines[2])
+        self.assertIn("s2 (gate, windows): GATE FAILED", lines[3])
+
+
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0, "no user systemd here")
 class InASystemdUnit(Gate):

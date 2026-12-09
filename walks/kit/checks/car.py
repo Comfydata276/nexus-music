@@ -442,21 +442,61 @@ def car_checks(w):
             return (f"PC {'sounding ' + str(pc.song()) if pc.sounding(1) else 'quiet'}; phone player "
                     f"{s['title']!r} {s['state']}, {'sounding' if ph.sounding() else 'silent'}")
 
+        def live_ready():
+            if not trace.exists():
+                return False
+            rows = [json.loads(x) for x in trace.read_text().splitlines() if x.strip()]
+            phone = [r for r in rows if r.get("lane") == "phone" and r["event"] == "ready" and PC_NAME in (r.get("places") or [])]
+            closed = {r["line"] for r in rows if r["event"] == "close"}
+            return any(r["line"] not in closed for r in phone)
+
+        setup = []
         ph.launch()
+        ph.home()
+        if not live_ready():
+            if not until(live_ready, 45, 1):
+                raise NotRun(f"the phone's live line did not come up listing {PC_NAME} within 45 s")
+            setup.append("waited for phone live line")
+        if ph.sounding():
+            try:
+                ph.play_on(PC_NAME)
+            except Exception:  # noqa: BLE001 - judged below
+                pass
+            until(lambda: not ph.sounding(), 12, .5)
+            setup.append(f"handed active phone playback to {PC_NAME}")
         if not (pc.sounding(1) and pc.song() in ("Hour One", "Hour Two", "Hour Three")):
             pc.open_album("Long Hours")
             pc.play_row("Hour One")
+            setup.append("started Hour One on PC")
             if not until(lambda: pc.song() == "Hour One", 10):
                 # The phone is the host (it played last, in C3 to C5): the PC's play went to it
                 # ("Playing on <phone>"). Taken to the PC with Connect's This computer.
                 pc.connect("This computer")
                 time.sleep(1)
                 pc.close_connect()
+                setup.append("took host on PC via Connect")
                 if not until(lambda: pc.sounding(1) and pc.song() in ("Hour One", "Hour Two"), 15):
                     raise NotRun(f"could not start Long Hours on the PC ({pc.song() or 'quiet'}; the phone "
                                  f"{ph.session()})")
-        if not until(lambda: ph.now_playing()["line"] == f"Playing on {PC_NAME}", 30, 1):
-            raise NotRun(f"the phone does not show 'Playing on {PC_NAME}' ({ph.now_playing()})")
+        else:
+            setup.append(f"PC already playing {pc.song()}")
+        if not until(lambda: ph.now_playing()["line"] == f"Playing on {PC_NAME}", 12, 1):
+            # Phone stayed on its own local session (e.g. after C5's offline play): explicitly
+            # follow the PC from the phone's Devices list, then ensure Long Hours plays on the PC.
+            try:
+                ph.play_on(PC_NAME)
+                setup.append(f"picked {PC_NAME} on phone Devices")
+            except Exception:  # noqa: BLE001 - judged below
+                pass
+            if not until(lambda: ph.now_playing()["line"] == f"Playing on {PC_NAME}", 20, 1):
+                raise NotRun(f"the phone does not show 'Playing on {PC_NAME}' ({ph.now_playing()})")
+            if not (pc.sounding(1) and pc.song() in ("Hour One", "Hour Two", "Hour Three")):
+                pc.open_album("Long Hours")
+                pc.play_row("Hour One")
+                if not until(lambda: pc.sounding(1) and pc.song() in ("Hour One", "Hour Two"), 15):
+                    raise NotRun(f"could not start Long Hours on the PC after phone Devices switch ({pc.song() or 'quiet'})")
+                setup.append("restarted Hour One on PC")
+        setup.append(f"phone following {PC_NAME}")
         ph.home()
         screen_off()
         before = state()
@@ -472,7 +512,7 @@ def car_checks(w):
         t2 = trip(["next", "wait:4000"])
         after_next = state()
         next_sent = sent(m)
-        record = (f"before: {before}; {shown}; car Play -> {after_play}; the phone's live line meanwhile: "
+        record = (f"setup: {', '.join(setup)}; before: {before}; {shown}; car Play -> {after_play}; the phone's live line meanwhile: "
                   f"{', '.join(play_sent) or 'nothing'}; car Next (PC was on {was or 'nothing'}) -> {after_next}; live "
                   f"line: {', '.join(next_sent) or 'nothing'}; the car saw after Next: {t2.steps[-1][2] if t2.steps else '-'}")
         try:
@@ -540,7 +580,12 @@ def car_checks(w):
         try:
             return car_record_seen()
         finally:
+            # Unplug while the stand-in is still trusted so CarPresence reads NOT_CONNECTED
+            # before the stand-in is cleared; then restore the rig's car-connection provider.
+            car.connected(False)
+            time.sleep(1)
             stand_in(" ")
+            car.connected(True)
 
     def car_record_seen():
         car.connected(False)
@@ -561,10 +606,7 @@ def car_checks(w):
         time.sleep(SILENT_FOR)
         car.connected(False)
         time.sleep(3)
-        try:
-            text = car_section()
-        finally:
-            car.connected(True)
+        text = car_section()
         if not text:
             raise Fail("no 'Car (kept on this phone ...' section on the Diagnostics page")
         found = sessions(text)
@@ -611,6 +653,6 @@ def car_checks(w):
         ("C4", "The order row in the car changes the order played", NEEDS, order_row),
         ("C5", "Offline: the car shows the downloads and plays one", NEEDS, offline_downloads),
         ("C7", "The car's search: online, and from the phone when offline", NEEDS, search),
-        ("C8", "The car record on the Diagnostics page: a session with the car app, and one where it never binds", NEEDS, car_record),
         ("C6", "Record: the car while the phone follows the PC (one-host linking)", NEEDS + ["pc", "linked"], following),
+        ("C8", "The car record on the Diagnostics page: a session with the car app, and one where it never binds", NEEDS, car_record),
     ]
