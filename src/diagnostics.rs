@@ -290,7 +290,7 @@ impl ReportStore {
 
 fn clear_report_leftovers(paths: &config::Paths) {
     if let Some(folder) = paths.crash_log.parent() {
-        config::clear_leftovers(folder, |name| matches!(name, RECORD_FILE | "diagnostics.txt"), &[]);
+        config::clear_leftovers(folder, |name| matches!(name, RECORD_FILE | "diagnostics.txt" | "title-bar.log"), &[]);
     }
 }
 
@@ -373,19 +373,35 @@ fn preview_text(paths: &config::Paths, session: Session) -> String {
 
 /// C54: the last three crash places outside the app's listed files, after how this build
 /// links, in the part of the page and the saved file that is never sent.
+/// C68: and the title bar's last five lines (`title_bar`).
 fn with_places(linking: String, crash_log: &Path) -> String {
-    let text = recent_crash_text(&places_path(crash_log)).unwrap_or_default();
-    let places = text.lines().filter_map(|line| {
-        let (at, said) = line.split_once('\t')?;
-        let at = chrono::DateTime::from_timestamp_millis(at.parse().ok()?)?;
-        Some(format!("Crash {said} ({} UTC)", at.format("%Y-%m-%d %H:%M:%S")))
-    }).collect::<Vec<_>>();
-    let places = places[places.len().saturating_sub(3)..].join("\n");
-    match (linking.is_empty(), places.is_empty()) {
-        (_, true) => linking,
-        (true, false) => places,
-        (false, false) => format!("{linking}\n{places}"),
-    }
+    let lines = |path: &Path, what: &str, keep: usize| {
+        let text = recent_crash_text(path).unwrap_or_default();
+        let lines = text.lines().filter_map(|line| {
+            let (at, said) = line.split_once('\t')?;
+            let at = chrono::DateTime::from_timestamp_millis(at.parse().ok()?)?;
+            Some(format!("{what} {said} ({} UTC)", at.format("%Y-%m-%d %H:%M:%S")))
+        }).collect::<Vec<_>>();
+        lines[lines.len().saturating_sub(keep)..].join("\n")
+    };
+    let parts = [linking, lines(&places_path(crash_log), "Crash", 3), lines(&title_bar_path(crash_log), "Title bar", 5)];
+    parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+/// C68 R2: the title bar's takeover at each start, beside the crash log; on the page and in
+/// the saved file, never sent (the server reads a sent report back exactly).
+fn title_bar_path(log: &Path) -> std::path::PathBuf {
+    log.with_file_name("title-bar.log")
+}
+
+/// Writes one of `nexus_core::title_bar`'s fixed lines, with the time; the last 20 are kept.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn title_bar(paths: &config::Paths, words: &str) {
+    let path = title_bar_path(&paths.crash_log);
+    let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_owned).collect();
+    lines.push(format!("{}\t{words}", chrono::Utc::now().timestamp_millis()));
+    let kept = lines.split_off(lines.len().saturating_sub(20));
+    let _ = config::write_surely(&path, format!("{}\n", kept.join("\n")).as_bytes());
 }
 
 /// The report, then how this build links. That line is the page's and the saved file's

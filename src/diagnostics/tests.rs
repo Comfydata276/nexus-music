@@ -228,6 +228,27 @@ fn a_panic_outside_the_apps_files_is_placed_by_crate_version_path_and_line() -> 
     Ok(())
 }
 
+/// C68 R2: the title bar's lines are kept (the last 20) beside the crash log and shown, the
+/// last five, after "not sent" on the page and in the saved file; never in the sent report.
+#[test]
+fn title_bar_lines_are_kept_and_shown_on_this_pc_only() -> std::io::Result<()> {
+    let dir = TestFolder::new()?;
+    let paths = dir.paths();
+    fs::create_dir_all(paths.crash_log.parent().unwrap())?;
+    for start in 1..=25 {
+        title_bar(&paths, &format!("taken over at this start after {start} tries, 60 ms after the first; the window was in front; frame the app's own"));
+    }
+    let kept = fs::read_to_string(title_bar_path(&paths.crash_log))?;
+    assert_eq!(kept.lines().count(), 20, "{kept}");
+    assert!(kept.lines().next().unwrap().contains("after 6 tries") && kept.ends_with("frame the app's own\n"));
+    let page = with_linking("REPORT".into(), &with_places("Linking: one host".into(), &paths.crash_log));
+    let shown = page.strip_prefix("REPORT\n\nOn this PC only, not sent:\nLinking: one host\n").expect(&page);
+    assert_eq!(shown.lines().count(), 5, "{shown}");
+    assert!(shown.lines().all(|line| line.starts_with("Title bar taken over at this start after 2") && line.ends_with(" UTC)")), "{shown}");
+    assert!(shown.contains("after 21 tries") && shown.contains("after 25 tries"));
+    Ok(())
+}
+
 #[test]
 fn crash_tail_and_rendered_entries_are_bounded() -> std::io::Result<()> {
     let dir = TestFolder::new()?;

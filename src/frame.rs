@@ -4,18 +4,21 @@
 //! all still come from Windows), but the title bar Windows would draw is taken out and the
 //! top of the app's interface is treated as one: its empty parts drag the window.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+
+use nexus_core::title_bar::{CameBack, Moment, Refusal, Takeover, Tried, caption_shown};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::ComponentHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
-    SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, WM_NCCALCSIZE, WM_NCHITTEST,
+    GetClientRect, GetForegroundWindow, GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
+    IsZoomed, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_SHOWWINDOW, WM_SIZE,
 };
 
 /// Where things are in the top bar, in the interface's own units.
@@ -39,6 +42,38 @@ thread_local! {
         enabled: false, height: 0.0, nav_right: 0.0, search_left: 0.0, search_right: 0.0, controls_left: 0.0, scale: 1.0,
     }) };
     static WINDOW: Cell<isize> = const { Cell::new(0) };
+    /// C68: the takeover at this start, and what was said of Windows' caption found back.
+    static TAKEOVER: RefCell<Takeover> = RefCell::default();
+    static CAME_BACK: RefCell<CameBack> = RefCell::default();
+    static REFRAMING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether Windows' caption is on the window (`None` while it is minimised, when there's
+/// nothing to measure): the client area's top against the window's (C68).
+fn caption(hwnd: HWND) -> Option<bool> {
+    let (mut window, mut top) = (RECT::default(), POINT::default());
+    unsafe {
+        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut window).is_err() || !ClientToScreen(hwnd, &mut top).as_bool() {
+            return None;
+        }
+        Some(caption_shown(top.y - window.top, border(hwnd)))
+    }
+}
+
+/// At a moment Windows works the frame out anew: if its caption is back on the window, the
+/// frame is worked out again, and that is written down (once a moment and outcome). A moment
+/// where that didn't help isn't tried again (C68 R1).
+fn check_frame(hwnd: HWND, moment: Moment) {
+    if REFRAMING.get() || CAME_BACK.with_borrow(|came| came.gave_up(moment)) || caption(hwnd) != Some(true) {
+        return;
+    }
+    REFRAMING.set(true);
+    reframe();
+    REFRAMING.set(false);
+    let still = caption(hwnd) == Some(true);
+    if let Some(line) = CAME_BACK.with_borrow_mut(|came| came.line(moment, still)) {
+        crate::controller::post(move |ctl| crate::diagnostics::title_bar(&ctl.paths, &line));
+    }
 }
 
 /// Thickness of the window's resize border, in screen pixels.
@@ -57,7 +92,6 @@ unsafe extern "system" fn on_message(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
     if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 {
         if crate::nexus::shared_state_enabled() {
             crate::controller::post(|ctl| ctl.refresh_shared());
@@ -113,6 +147,20 @@ unsafe extern "system" fn on_message(
                     || x >= layout.controls_left;
                 LRESULT(if y < layout.height && !on_control { HTCAPTION } else { HTCLIENT } as isize)
             }
+            // Moments the frame is worked out anew: checked after Windows and winit have had them.
+            WM_ACTIVATE | WM_SHOWWINDOW | WM_SIZE => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                let moment = match message {
+                    WM_ACTIVATE if wparam.0 & 0xffff != 0 => Some(Moment::Activated),
+                    WM_SHOWWINDOW if wparam.0 != 0 => Some(Moment::Shown),
+                    WM_SIZE if matches!(wparam.0 as u32, SIZE_RESTORED | SIZE_MAXIMIZED) => Some(Moment::Restored),
+                    _ => None,
+                };
+                if let Some(moment) = moment {
+                    check_frame(hwnd, moment);
+                }
+                result
+            }
             _ => DefSubclassProc(hwnd, message, wparam, lparam),
         }
     }
@@ -140,19 +188,38 @@ pub fn uninstall() -> bool {
     !hwnd.is_invalid() && unsafe { RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS) }.as_bool()
 }
 
-/// Starts watching the window's messages. Returns false if that wasn't possible, in which
-/// case Windows' own title bar stays.
-pub fn install(ui: &crate::ui::MainWindow, enabled: bool) -> bool {
+/// Starts watching the window's messages, and says whether Windows' caption is still on the
+/// window after. While it can't (no window yet, or refused), Windows' own title bar stays.
+fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Tried {
     let window = ui.window().window_handle();
-    let Ok(handle) = window.window_handle() else { return false };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else { return false };
+    let Ok(handle) = window.window_handle() else { return Err(Refusal::NoWindow) };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else { return Err(Refusal::NoWindow) };
     let hwnd = HWND(win32.hwnd.get() as *mut _);
     if !unsafe { SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0) }.as_bool() {
-        return false;
+        return Err(Refusal::Refused);
     }
     WINDOW.set(hwnd.0 as isize);
     set_enabled(enabled);
-    true
+    Ok(caption(hwnd) == Some(true))
+}
+
+/// Tries to take the title bar over, unless it was at this start (C68 R1: for as long as the
+/// window is open, not only at the start). `own`: the setting asks for the app's. The line for
+/// the PC's log, when there is one (R2).
+pub fn take_over(ui: &crate::ui::MainWindow, own: bool) -> Option<String> {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if taken() {
+        return None;
+    }
+    let at_ms = FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let tried = install(ui, own);
+    let in_front = unsafe { GetForegroundWindow() }.0 as isize == WINDOW.get();
+    TAKEOVER.with_borrow_mut(|takeover| takeover.tried(at_ms, own, tried, in_front))
+}
+
+/// Whether the title bar's watcher is on the window at this start.
+pub fn taken() -> bool {
+    !TAKEOVER.with_borrow(|takeover| takeover.wanted())
 }
 
 /// Switches between the app's title bar and Windows' own.
@@ -196,6 +263,32 @@ mod end_tests {
             assert_eq!(WINDOW.get(), 0, "the window is forgotten");
             assert!(!RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS).as_bool(), "and it is not on any more");
             assert!(!uninstall(), "a second end finds nothing");
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// C68, on Windows itself: Windows' caption is measured on a real window, gone once the
+    /// title bar is taken over, and when it is back while the app's is asked for (worked out
+    /// before the watcher could take the top), the next moment finds it and works it out again.
+    #[test]
+    fn the_caption_is_measured_taken_off_and_found_back() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert_eq!(caption(hwnd), Some(true), "Windows' own title bar");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            set_enabled(true);
+            assert_eq!(caption(hwnd), Some(false), "taken over");
+            // Windows' caption back, with the app's title bar still asked for.
+            set_enabled(false);
+            LAYOUT.set(Layout { enabled: true, ..LAYOUT.get() });
+            assert_eq!(caption(hwnd), Some(true));
+            check_frame(hwnd, Moment::Activated);
+            assert_eq!(caption(hwnd), Some(false), "found back and worked out again");
+            assert!(CAME_BACK.with_borrow(|came| !came.gave_up(Moment::Activated)), "it helped");
+            set_enabled(false);
+            uninstall();
             let _ = DestroyWindow(hwnd);
         }
     }
