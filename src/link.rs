@@ -2925,6 +2925,8 @@ mod tests {
     }
 
     fn with_player_window(run: impl FnOnce(&Rc<Controller>)) {
+        // (What its controller posts must not reach a test holding the window's loop.)
+        let _apart = crate::controller::test_loop::apart();
         slint::platform::set_platform(Box::new(WindowTestPlatform)).unwrap();
         let dir = std::env::temp_dir().join(format!("nexus-player-window-{}", fastrand::u64(..)));
         let paths = config::Paths::in_dir(&dir);

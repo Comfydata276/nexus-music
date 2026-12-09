@@ -159,6 +159,14 @@ pub(crate) mod test_loop {
         *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
         Loop { jobs, _turn: turn }
     }
+
+    /// For a test whose code posts to the window without holding the loop (the sign-in
+    /// machine's, a player window of its own): it waits its turn as `take` does, so what it
+    /// posts is refused, as with no window, and never runs on another test's controller (K3:
+    /// a sign-in test's "not kept" set aside the music login of an album page test's).
+    pub(crate) fn apart() -> MutexGuard<'static, ()> {
+        ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// A change to a playlist or to this player's queue that can be taken back.

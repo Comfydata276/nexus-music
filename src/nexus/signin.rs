@@ -2317,9 +2317,9 @@ mod tests {
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
     /// store is the user's own: the tests are run one at a time there).
     fn profile(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf, config::Paths) {
-        // One at a time: they share the driver's view of what is kept.
-        static ONE: Mutex<()> = Mutex::new(());
-        let one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // One at a time: they share the driver's view of what is kept. Apart from the tests
+        // that hold the window's loop, too: what the machine posts must not reach theirs.
+        let one = crate::controller::test_loop::apart();
         *view() = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
         NOT_KEPT.store(false, Ordering::SeqCst);
         *legacy_now() = None;
