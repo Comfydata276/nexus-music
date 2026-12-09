@@ -1693,7 +1693,7 @@ impl Controller {
         }
         #[cfg(windows)]
         crate::frame::set_scale(self.ui.window().scale_factor());
-        // The window's watchers, while one isn't on yet (C68 R1): nothing once both are.
+        // The title bar's takeover, while it isn't done (C68 R1, F2): nothing once it is.
         #[cfg(windows)]
         self.watch_once();
         let position = self.engine.position();

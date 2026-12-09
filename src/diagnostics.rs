@@ -395,13 +395,18 @@ fn title_bar_path(log: &Path) -> std::path::PathBuf {
 }
 
 /// Writes one of `nexus_core::title_bar`'s fixed lines, with the time; the last 20 are kept.
+/// Written by the Diagnostics worker, in order with its clean-up and export, never on the
+/// window's thread (C68 F3); the folder is made if a first start hasn't yet.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn title_bar(paths: &config::Paths, words: &str) {
-    let path = title_bar_path(&paths.crash_log);
-    let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_owned).collect();
-    lines.push(format!("{}\t{words}", chrono::Utc::now().timestamp_millis()));
-    let kept = lines.split_off(lines.len().saturating_sub(20));
-    let _ = config::write_surely(&path, format!("{}\n", kept.join("\n")).as_bytes());
+    let (path, line) = (title_bar_path(&paths.crash_log), format!("{}\t{words}", chrono::Utc::now().timestamp_millis()));
+    worker().spawn(move || {
+        let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines().map(str::to_owned).collect();
+        lines.push(line);
+        let kept = lines.split_off(lines.len().saturating_sub(20));
+        let _ = path.parent().map(fs::create_dir_all);
+        let _ = config::write_surely(&path, format!("{}\n", kept.join("\n")).as_bytes());
+    });
 }
 
 /// The report, then how this build links. That line is the page's and the saved file's

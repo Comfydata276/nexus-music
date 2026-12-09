@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetForegroundWindow, GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic,
-    IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, RegisterWindowMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER,
+    GUI_INMOVESIZE, GUITHREADINFO, GetClientRect, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, HTCAPTION, HTCLIENT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, RegisterWindowMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
 };
@@ -50,28 +50,43 @@ thread_local! {
     /// sizing the window (a drag, a snap): nothing is checked until they let go.
     static CHECK_QUEUED: Cell<bool> = const { Cell::new(false) };
     static SIZING: Cell<bool> = const { Cell::new(false) };
+    /// The registered id of `check_message`, once asked for (0 if Windows refused it).
+    static CHECK_MESSAGE: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
-/// The message the watcher sends itself to check the frame once the moment's messages are over.
-fn check_message() -> u32 {
-    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(windows::core::w!("NexusMusic.CheckFrame")) })
+/// The message the watcher sends itself to check the frame once the moment's messages are
+/// over. None if Windows refused to register it: then nothing is posted, and no message (not
+/// WM_NULL, 0) is taken for it (C68 F4).
+fn check_message() -> Option<u32> {
+    let id = CHECK_MESSAGE.get().unwrap_or_else(|| unsafe { RegisterWindowMessageW(windows::core::w!("NexusMusic.CheckFrame")) });
+    CHECK_MESSAGE.set(Some(id));
+    (id != 0).then_some(id)
+}
+
+/// Whether Windows' move or size loop is running (a drag, a resize, a drag-snap): seen by the
+/// watcher, or by Windows itself for a loop that began before the watcher was on (C68 F1).
+fn moving() -> bool {
+    let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    SIZING.get()
+        || (unsafe { GetGUIThreadInfo(windows::Win32::System::Threading::GetCurrentThreadId(), &mut info) }.is_ok()
+            && info.flags.contains(GUI_INMOVESIZE))
 }
 
 /// Queues a frame check for after `moment`, unless one is queued or the person is moving or
 /// sizing the window.
 fn queue_check(hwnd: HWND, moment: Moment) {
-    if !CHECK_QUEUED.get() && !SIZING.get() && unsafe { PostMessageW(Some(hwnd), check_message(), WPARAM(moment as usize), LPARAM(0)) }.is_ok() {
+    let Some(message) = check_message() else { return };
+    if !CHECK_QUEUED.get() && !moving() && unsafe { PostMessageW(Some(hwnd), message, WPARAM(moment as usize), LPARAM(0)) }.is_ok() {
         CHECK_QUEUED.set(true);
     }
 }
 
-/// Whether Windows' caption is on the window (`None` while it is minimised, when there's
-/// nothing to measure): the client area's top against the window's (C68).
+/// Whether Windows' caption is on the window (`None` while it is minimised or hidden, when
+/// there's nothing to measure): the client area's top against the window's (C68).
 fn caption(hwnd: HWND) -> Option<bool> {
     let (mut window, mut top) = (RECT::default(), POINT::default());
     unsafe {
-        if IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut window).is_err() || !ClientToScreen(hwnd, &mut top).as_bool() {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || GetWindowRect(hwnd, &mut window).is_err() || !ClientToScreen(hwnd, &mut top).as_bool() {
             return None;
         }
         Some(caption_shown(top.y - window.top, border(hwnd)))
@@ -124,8 +139,10 @@ unsafe extern "system" fn on_message(
     let layout = LAYOUT.get();
     // The queued check (C68 R1): only while the app's title bar is asked for; the next can be
     // queued only once this one, and what it set off, is over.
-    if message == check_message() {
-        if layout.enabled {
+    if check_message() == Some(message) {
+        // Not inside a drag that began after it was posted: that drag's check comes when the
+        // person lets go (C68 F1).
+        if layout.enabled && !moving() {
             let moment = match wparam.0 { 0 => Moment::Shown, 1 => Moment::Activated, _ => Moment::Restored };
             check_frame(hwnd, moment);
         }
@@ -200,14 +217,15 @@ unsafe extern "system" fn on_message(
 }
 
 /// Has Windows work out the window's frame again, after the title bar is taken out or put back.
-fn reframe() {
+/// Never while Windows' move or size loop runs (C68 F1): false then, and the work waits for the
+/// next moment (the drag's end) or try.
+fn reframe() -> bool {
     let hwnd = HWND(WINDOW.get() as *mut _);
-    if !hwnd.is_invalid() {
-        unsafe {
-            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
-        }
+    if hwnd.is_invalid() || moving() {
+        return false;
     }
+    let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe { SetWindowPos(hwnd, None, 0, 0, 0, 0, flags) }.is_ok()
 }
 
 /// The id `on_message` watches the window under.
@@ -221,9 +239,9 @@ pub fn uninstall() -> bool {
     !hwnd.is_invalid() && unsafe { RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS) }.as_bool()
 }
 
-/// Starts watching the window's messages, and says whether Windows' caption is still on the
-/// window after. While it can't (no window yet, or refused), Windows' own title bar stays.
-fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Tried {
+/// Starts watching the window's messages (again: Windows keeps one watcher per id). While it
+/// can't (no window yet, or refused), Windows' own title bar stays.
+fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Result<HWND, Refusal> {
     let window = ui.window().window_handle();
     let Ok(handle) = window.window_handle() else { return Err(Refusal::NoWindow) };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else { return Err(Refusal::NoWindow) };
@@ -233,11 +251,7 @@ fn install(ui: &crate::ui::MainWindow, enabled: bool) -> Tried {
     }
     WINDOW.set(hwnd.0 as isize);
     set_enabled(enabled);
-    let still = caption(hwnd) == Some(true);
-    if still && enabled {
-        queue_check(hwnd, Moment::Shown);
-    }
-    Ok(still)
+    Ok(hwnd)
 }
 
 /// Tries to take the title bar over, unless it was at this start (C68 R1: for as long as the
@@ -249,14 +263,34 @@ pub fn take_over(ui: &crate::ui::MainWindow, own: bool) -> Option<String> {
         return None;
     }
     let at_ms = FIRST.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
-    let tried = install(ui, own);
+    // C68 F2: taken only when a measurement shows Windows' caption gone. While it is still on,
+    // each try may work the frame out again, at most once a second (`REFRAME_EVERY_MS`): one
+    // SetWindowPos and two measurements at most, never in a drag. With Windows' own title bar
+    // asked for, the frame isn't touched.
+    let first = !LAYOUT.get().enabled && own;
+    let tried: Tried = install(ui, own).map(|hwnd| {
+        let mut shown = if own { caption(hwnd) } else { None };
+        if first {
+            TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms));
+        } else if own && shown == Some(true) && TAKEOVER.with_borrow(|takeover| takeover.reframe_due(at_ms)) && reframe() {
+            TAKEOVER.with_borrow_mut(|takeover| takeover.reframed(at_ms));
+            shown = caption(hwnd);
+        }
+        shown
+    });
     let in_front = unsafe { GetForegroundWindow() }.0 as isize == WINDOW.get();
     TAKEOVER.with_borrow_mut(|takeover| takeover.tried(at_ms, own, tried, in_front))
 }
 
-/// Whether the title bar's watcher is on the window at this start.
+/// Whether the title bar was taken over at this start: measured, not merely watched (C68 F2).
 pub fn taken() -> bool {
     !TAKEOVER.with_borrow(|takeover| takeover.wanted())
+}
+
+/// Whether the title bar's watcher is on the window: the app's title bar is drawn while it is
+/// asked for.
+pub fn watching() -> bool {
+    WINDOW.get() != 0
 }
 
 /// Switches between the app's title bar and Windows' own.
@@ -285,15 +319,16 @@ pub fn set_scale(scale: f32) {
 mod end_tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WINDOW_EX_STYLE,
-        WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SC_MOVE,
+        SW_HIDE, SendMessageW, SetTimer, ShowWindow, WINDOW_EX_STYLE, WM_KEYDOWN, WM_NULL, WM_SYSCOMMAND, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
     };
     use windows::core::w;
 
     /// Runs the queued frame checks; how many there were.
     unsafe fn run_checks(hwnd: HWND) -> u32 {
-        let (mut msg, mut count) = (MSG::default(), 0);
-        while unsafe { PeekMessageW(&mut msg, Some(hwnd), check_message(), check_message(), PM_REMOVE) }.as_bool() {
+        let (mut msg, mut count, id) = (MSG::default(), 0, check_message().unwrap());
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), id, id, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&msg) };
             count += 1;
         }
@@ -323,7 +358,7 @@ mod end_tests {
     #[test]
     fn the_caption_is_measured_taken_off_and_found_back() {
         unsafe {
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 0, 0, 400, 300, None, None, None, None).expect("a window");
             assert_eq!(caption(hwnd), Some(true), "Windows' own title bar");
             assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
@@ -337,6 +372,9 @@ mod end_tests {
             check_frame(hwnd, Moment::Activated);
             assert_eq!(caption(hwnd), Some(false), "found back and worked out again");
             assert!(CAME_BACK.with_borrow(|came| !came.gave_up(Moment::Activated)), "it helped");
+            // Hidden (to the tray): nothing to measure (C68 F2).
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            assert_eq!(caption(hwnd), None);
             set_enabled(false);
             uninstall();
             let _ = DestroyWindow(hwnd);
@@ -349,7 +387,7 @@ mod end_tests {
     #[test]
     fn the_frame_check_waits_and_cannot_loop() {
         unsafe {
-            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 0, 0, 400, 300, None, None, None, None).expect("a window");
             assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
             WINDOW.set(hwnd.0 as isize);
@@ -375,6 +413,89 @@ mod end_tests {
             assert_eq!(run_checks(hwnd), 1);
             assert_eq!(caption(hwnd), Some(true), "Windows' own left alone");
             assert!(!CHECK_QUEUED.get());
+            uninstall();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// C68 F1, on Windows itself: a check posted before a drag (an activation as the drag
+    /// begins) and dispatched inside Windows' move loop does no frame work; nor does any other
+    /// working out then; the drag's check comes when the person lets go.
+    #[test]
+    fn a_check_posted_before_a_drag_does_nothing_inside_it() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            LAYOUT.set(Layout { enabled: true, ..LAYOUT.get() });
+            assert_eq!(caption(hwnd), Some(true));
+            let send = |message, wparam| SendMessageW(hwnd, message, Some(WPARAM(wparam)), Some(LPARAM(0)));
+            send(WM_ACTIVATE, 1);
+            send(WM_ENTERSIZEMOVE, 0);
+            assert_eq!(run_checks(hwnd), 1, "the activation's check, dispatched inside the loop");
+            assert_eq!(caption(hwnd), Some(true), "no frame work inside the drag");
+            assert!(!CHECK_QUEUED.get(), "and it is let go");
+            assert!(!reframe(), "nor any other working out (the late takeover's)");
+            assert_eq!(caption(hwnd), Some(true));
+            send(WM_EXITSIZEMOVE, 0);
+            assert_eq!(run_checks(hwnd), 1, "the drag's check, once let go");
+            assert_eq!(caption(hwnd), Some(false));
+            set_enabled(false);
+            uninstall();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    thread_local! { static SEEN_MOVING: Cell<Option<bool>> = const { Cell::new(None) }; }
+
+    unsafe extern "system" fn in_loop(hwnd: HWND, _message: u32, id: usize, _time: u32) {
+        if SEEN_MOVING.get().is_none() {
+            SEEN_MOVING.set(Some(moving()));
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(0x1b), LPARAM(0)) };
+        } else {
+            let _ = unsafe { KillTimer(Some(hwnd), id) };
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+
+    /// C68 F1, on Windows itself: a move loop that began before the watcher was on (its enter
+    /// message missed) is told by Windows' own state.
+    #[test]
+    fn a_move_loop_the_watcher_missed_is_told_by_windows() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert!(!moving());
+            SetTimer(Some(hwnd), 1, 100, Some(in_loop));
+            SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_MOVE as usize)), Some(LPARAM(0)));
+            assert_eq!(SEEN_MOVING.get(), Some(true), "inside Windows' move loop");
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    /// C68 F4, on Windows itself: with the check's message refused (id 0), nothing is posted
+    /// and WM_NULL is not taken for a check.
+    #[test]
+    fn a_refused_message_id_is_never_taken_for_wm_null() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                0, 0, 400, 300, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            LAYOUT.set(Layout { enabled: true, ..LAYOUT.get() });
+            CHECK_MESSAGE.set(Some(0));
+            CHECK_QUEUED.set(true);
+            SendMessageW(hwnd, WM_NULL, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(CHECK_QUEUED.get(), "WM_NULL is not a check");
+            assert_eq!(caption(hwnd), Some(true));
+            CHECK_QUEUED.set(false);
+            SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+            assert!(!CHECK_QUEUED.get(), "nothing posted");
+            let mut msg = MSG::default();
+            assert!(!PeekMessageW(&mut msg, Some(hwnd), WM_NULL, WM_NULL, PM_REMOVE).as_bool() || msg.message != WM_NULL);
+            LAYOUT.set(Layout { enabled: false, ..LAYOUT.get() });
             uninstall();
             let _ = DestroyWindow(hwnd);
         }

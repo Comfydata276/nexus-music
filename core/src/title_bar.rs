@@ -11,32 +11,50 @@ pub enum Refusal {
     Refused,
 }
 
-/// One try: the watcher is on, with whether Windows' caption is still on the window once the
-/// frame was worked out again; or why it isn't on.
-pub type Tried = Result<bool, Refusal>;
+/// One try: the watcher is on, with what a measurement of the window then said (Windows'
+/// caption still on it, or `None` when there was nothing to measure: minimised or hidden); or
+/// why it isn't on.
+pub type Tried = Result<Option<bool>, Refusal>;
 
 /// A takeover not done by then is said, once: where C57-2's retry stopped trying.
 pub const SAY_NOT_YET_MS: u64 = 10_000;
+
+/// While the watcher is on and Windows' caption is still measured on the window, the frame is
+/// worked out again (one SetWindowPos) at most this often (C68 F2).
+pub const REFRAME_EVERY_MS: u64 = 1_000;
 
 /// The takeover at this start.
 #[derive(Debug, Default)]
 pub struct Takeover {
     tries: u32,
     first_ms: Option<u64>,
+    reframed_ms: Option<u64>,
     taken: bool,
     said_not_yet: bool,
 }
 
 impl Takeover {
-    /// Whether to try again: until the watcher is on, for as long as the window is open.
+    /// Whether to try again: until a measurement shows Windows' caption gone (or, with
+    /// Windows' own title bar asked for, the watcher is on), for as long as the window is open.
     pub fn wanted(&self) -> bool {
         !self.taken
     }
 
+    /// Whether this try may work the frame out again: not within [`REFRAME_EVERY_MS`] of the
+    /// last time.
+    pub fn reframe_due(&self, at_ms: u64) -> bool {
+        self.reframed_ms.is_none_or(|last| at_ms.saturating_sub(last) >= REFRAME_EVERY_MS)
+    }
+
+    /// Notes that the frame was worked out again at `at_ms`.
+    pub fn reframed(&mut self, at_ms: u64) {
+        self.reframed_ms = Some(at_ms);
+    }
+
     /// Counts a try made at `at_ms` (milliseconds on any steady clock). `own`: the setting asks
     /// for the app's title bar (nothing is said when it doesn't); `in_front`: the window had
-    /// the foreground. The line to write, if any: once when taken over, once if not by
-    /// [`SAY_NOT_YET_MS`] after the first try.
+    /// the foreground. Taken only when a measurement shows Windows' caption gone. The line to
+    /// write, if any: once when taken over, once if not by [`SAY_NOT_YET_MS`] after the first try.
     pub fn tried(&mut self, at_ms: u64, own: bool, tried: Tried, in_front: bool) -> Option<String> {
         if self.taken {
             return None;
@@ -44,27 +62,22 @@ impl Takeover {
         let ms = at_ms.saturating_sub(*self.first_ms.get_or_insert(at_ms));
         self.tries += 1;
         let tries = if self.tries == 1 { "1 try".to_string() } else { format!("{} tries", self.tries) };
-        match tried {
-            Ok(caption) => {
-                self.taken = true;
-                own.then(|| {
-                    format!(
-                        "taken over at this start after {tries}, {ms} ms after the first; the window {} in front; frame {}",
-                        if in_front { "was" } else { "was not" },
-                        if caption { "still Windows' own" } else { "the app's own" }
-                    )
-                })
-            }
-            Err(why) if own && !self.said_not_yet && ms >= SAY_NOT_YET_MS => {
-                self.said_not_yet = true;
-                let why = match why {
-                    Refusal::NoWindow => "there was no window yet",
-                    Refusal::Refused => "Windows refused the watcher",
-                };
-                Some(format!("not taken over yet after {tries}, {ms} ms: {why}; still tried while the window is open"))
-            }
-            Err(_) => None,
+        if matches!(tried, Ok(Some(false))) || (tried.is_ok() && !own) {
+            self.taken = true;
+            let front = if in_front { "was" } else { "was not" };
+            return own.then(|| format!("taken over at this start after {tries}, {ms} ms after the first; the window {front} in front; frame the app's own"));
         }
+        if !own || self.said_not_yet || ms < SAY_NOT_YET_MS {
+            return None;
+        }
+        self.said_not_yet = true;
+        let why = match tried {
+            Err(Refusal::NoWindow) => "there was no window yet",
+            Err(Refusal::Refused) => "Windows refused the watcher",
+            Ok(None) => "nothing to measure (minimised or hidden)",
+            Ok(_) => "Windows' caption still on the window",
+        };
+        Some(format!("not taken over yet after {tries}, {ms} ms: {why}; still tried while the window is open"))
     }
 }
 
@@ -126,16 +139,41 @@ mod tests {
         assert!(takeover.wanted());
         assert_eq!(takeover.tried(1_000, true, Err(Refusal::NoWindow), false), None);
         assert_eq!(takeover.tried(1_060, true, Err(Refusal::NoWindow), false), None);
-        let said = takeover.tried(1_120, true, Ok(false), true).unwrap();
+        let said = takeover.tried(1_120, true, Ok(Some(false)), true).unwrap();
         assert_eq!(said, "taken over at this start after 3 tries, 120 ms after the first; the window was in front; frame the app's own");
         assert!(!takeover.wanted());
-        assert_eq!(takeover.tried(1_180, true, Ok(false), true), None, "said once");
-        // Taken at the first try, not in front (an update's relaunch), and the caption still there.
-        let mut first = Takeover::default();
-        assert_eq!(
-            first.tried(5, true, Ok(true), false).unwrap(),
-            "taken over at this start after 1 try, 0 ms after the first; the window was not in front; frame still Windows' own"
-        );
+        assert_eq!(takeover.tried(1_180, true, Ok(Some(false)), true), None, "said once");
+    }
+
+    /// C68 F2: the watcher on is not "taken": Windows' caption still measured, or nothing to
+    /// measure (minimised, hidden to the tray), keeps it tried and says nothing of success;
+    /// the line comes when a measurement finally shows the caption gone.
+    #[test]
+    fn taken_only_when_a_measurement_shows_the_caption_gone() {
+        let mut takeover = Takeover::default();
+        assert_eq!(takeover.tried(0, true, Ok(Some(true)), false), None);
+        assert!(takeover.wanted(), "caption still there: still tried");
+        assert_eq!(takeover.tried(500, true, Ok(None), false), None);
+        assert!(takeover.wanted(), "nothing to measure: still tried");
+        let said: Vec<_> = (1..=40).filter_map(|n| takeover.tried(500 + n * 250, true, Ok(None), false)).collect();
+        assert_eq!(said, ["not taken over yet after 40 tries, 10000 ms: nothing to measure (minimised or hidden); still tried while the window is open"]);
+        let late = takeover.tried(60_000, true, Ok(Some(false)), true).unwrap();
+        assert!(late.starts_with("taken over at this start after 43 tries, 60000 ms") && late.ends_with("frame the app's own"), "{late}");
+        let mut still = Takeover::default();
+        still.tried(0, true, Ok(Some(true)), false);
+        assert!(still.tried(10_000, true, Ok(Some(true)), false).unwrap().contains(": Windows' caption still on the window;"));
+    }
+
+    /// C68 F2: the frame is worked out again at most once a second, whatever the tries.
+    #[test]
+    fn the_frame_is_worked_out_again_at_most_once_a_second() {
+        let mut takeover = Takeover::default();
+        assert!(takeover.reframe_due(0));
+        takeover.reframed(0);
+        assert!(!takeover.reframe_due(60) && !takeover.reframe_due(999));
+        assert!(takeover.reframe_due(1_000));
+        takeover.reframed(1_250);
+        assert!(!takeover.reframe_due(2_000) && takeover.reframe_due(2_250));
     }
 
     /// R1: past C57-2's 10 s it is still wanted; "not yet" is said once, then the late takeover.
@@ -148,19 +186,20 @@ mod tests {
             assert!(takeover.wanted(), "still tried at {at} ms");
         }
         assert_eq!(said, ["not taken over yet after 41 tries, 10000 ms: there was no window yet; still tried while the window is open"]);
-        assert!(takeover.tried(31_000, true, Ok(false), false).unwrap().starts_with("taken over at this start after 122 tries, 31000 ms"));
+        assert!(takeover.tried(31_000, true, Ok(Some(false)), false).unwrap().starts_with("taken over at this start after 122 tries, 31000 ms"));
         let mut refused = Takeover::default();
         refused.tried(0, true, Err(Refusal::Refused), false);
         assert!(refused.tried(10_000, true, Err(Refusal::Refused), false).unwrap().contains("Windows refused the watcher"));
     }
 
-    /// Windows' own title bar by the setting: tried and taken as before, nothing said.
+    /// Windows' own title bar by the setting: taken once the watcher is on, whatever is
+    /// measured (the frame isn't touched), and nothing said.
     #[test]
     fn nothing_is_said_when_the_setting_asks_for_windows_title_bar() {
         let mut takeover = Takeover::default();
         assert_eq!(takeover.tried(0, false, Err(Refusal::NoWindow), false), None);
         assert_eq!(takeover.tried(20_000, false, Err(Refusal::NoWindow), false), None);
-        assert_eq!(takeover.tried(20_060, false, Ok(true), true), None);
+        assert_eq!(takeover.tried(20_060, false, Ok(None), true), None);
         assert!(!takeover.wanted());
     }
 
