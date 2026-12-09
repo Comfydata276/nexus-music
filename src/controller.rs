@@ -155,6 +155,14 @@ pub(crate) mod test_loop {
         *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
         Loop { jobs, _turn: turn }
     }
+
+    /// For a test whose code posts to the window without holding the loop (the sign-in
+    /// machine's, a player window of its own): it waits its turn as `take` does, so what it
+    /// posts is refused, as with no window, and never runs on another test's controller (K3:
+    /// a sign-in test's "not kept" set aside the music login of an album page test's).
+    pub(crate) fn apart() -> MutexGuard<'static, ()> {
+        ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 /// A change to a playlist or to this player's queue that can be taken back.
@@ -183,6 +191,8 @@ pub enum Route {
     Search(String),
     Album(String),
     Artist(String),
+    /// Every song in the library credited to an artist, ordered by title A to Z.
+    ArtistSongs(String),
     Playlist(String),
     Liked,
     /// Every song in the library, newest first.
@@ -224,6 +234,7 @@ impl Route {
             "search" => Route::Search(rest.to_string()),
             "album" => Route::Album(rest.to_string()),
             "artist" => Route::Artist(rest.to_string()),
+            "artist-songs" => Route::ArtistSongs(rest.to_string()),
             "playlist" => Route::Playlist(rest.to_string()),
             "liked" => Route::Liked,
             "songs" => Route::Songs,
@@ -253,6 +264,7 @@ impl Route {
             Route::Search(_) => "search".into(),
             Route::Album(id) => format!("album:{id}"),
             Route::Artist(id) => format!("artist:{id}"),
+            Route::ArtistSongs(id) => format!("artist-songs:{id}"),
             Route::Playlist(id) => format!("playlist:{id}"),
             Route::Liked => "liked".into(),
             Route::Songs => "songs".into(),
@@ -289,7 +301,7 @@ impl Route {
         match self {
             Route::Home => ui::Page::Home,
             Route::Search(_) | Route::Import | Route::Requests | Route::Stats(_) => ui::Page::Search,
-            Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::Downloads | Route::Radio | Route::Mix(_) => {
+            Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::ArtistSongs(_) | Route::Downloads | Route::Radio | Route::Mix(_) => {
                 ui::Page::Tracklist
             }
             Route::Artist(_) | Route::OutsideArtist(_) | Route::OutsideAlbum(_) => ui::Page::Artist,
@@ -3706,6 +3718,7 @@ impl Controller {
             view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
         }
         view.set_tracks_route(data.tracks_route.as_str().into());
+        view.set_tracks_action(data.tracks_action.as_str().into());
         view.set_offers_route(data.offers_route.as_str().into());
         view.set_label(data.label.as_str().into());
         view.set_title(data.title.as_str().into());
@@ -4152,7 +4165,9 @@ impl Controller {
     /// Playlists, Liked songs and Downloads: lists of the user's own making, which can be
     /// filtered, show when each song was added, and remember how they were sorted.
     fn is_own_list(&self, page: &PageData) -> bool {
-        page.playlist.is_some() || page.liked_songs || matches!(self.current_route(), Some(Route::Downloads | Route::Songs))
+        page.playlist.is_some()
+            || page.liked_songs
+            || matches!(self.current_route(), Some(Route::Downloads | Route::Songs | Route::ArtistSongs(_)))
     }
 
     /// When each of the page's songs was added to it; empty if the page has no such date.
@@ -4165,7 +4180,7 @@ impl Controller {
         } else if matches!(self.current_route(), Some(Route::Downloads)) {
             let downloads = self.downloads.borrow();
             page.songs.iter().map(|song| downloads.added_at(&song.id)).collect()
-        } else if matches!(self.current_route(), Some(Route::Songs)) {
+        } else if matches!(self.current_route(), Some(Route::Songs | Route::ArtistSongs(_))) {
             // When each came into the library.
             page.songs.iter().map(|song| crate::added::day_start(parse_time(&song.created))).collect()
         } else {
@@ -4177,7 +4192,7 @@ impl Controller {
     /// `old_added`): the songs that stayed keep theirs, and only the rest are worked out (B6).
     fn added_dates_after(&self, page: &PageData, before: Before, old_added: &[i64]) -> Vec<i64> {
         let liked = |song: &Song| song.starred.as_deref().map(crate::added::parse_time).unwrap_or(0);
-        if !page.liked_songs || page.playlist.is_some() || matches!(self.current_route(), Some(Route::Downloads | Route::Songs)) {
+        if !page.liked_songs || page.playlist.is_some() || matches!(self.current_route(), Some(Route::Downloads | Route::Songs | Route::ArtistSongs(_))) {
             return self.added_dates(page);
         }
         match before {
@@ -4873,7 +4888,24 @@ impl Controller {
                     return ctl.set_search_filter(filter);
                 }
                 if let Some(route) = Route::parse(&route) {
-                    ctl.navigate(route);
+                    let hint = match (&route, ctl.current_route()) {
+                        (Route::ArtistSongs(id), Some(Route::Artist(current))) if *id == current => {
+                            let page = ctl.page.borrow();
+                            Some(PageData {
+                                label: "All songs".into(),
+                                title: page.title.clone(),
+                                cover: page.cover.clone(),
+                                cover_round: true,
+                                show_album: true,
+                                show_cover: true,
+                                show_number: true,
+                                pending: true,
+                                ..Default::default()
+                            })
+                        }
+                        _ => None,
+                    };
+                    ctl.navigate_with(route, hint);
                 }
             });
         });

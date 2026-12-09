@@ -929,8 +929,9 @@ impl Client {
         self.call("getArtist", &[("id", id)], Some("artist"))
     }
 
+    /// Artist biography and MusicBrainz id; asks for no similar artists.
     pub fn artist_info(&self, id: &str) -> ApiResult<ArtistInfo> {
-        self.call("getArtistInfo2", &[("id", id), ("count", "12")], Some("artistInfo2"))
+        self.call("getArtistInfo2", &[("id", id), ("count", "0")], Some("artistInfo2"))
     }
 
     /// The names of artists like this one that the library doesn't have. The server asks

@@ -50,6 +50,8 @@ class Run:
     def github(self): return self.base + 24         # a refusal where GitHub's API would be
     @property
     def deeds(self): return self.base + 25          # the deeds set's stand-in before the backend (C61)
+    @property
+    def breaker(self): return self.base + 26        # the backend set's stand-in before every Nexus call (K2)
 
     # -- names and folders ---------------------------------------------------------------
     def name(self, part): return f"nexus-{self.slice}-{part}"

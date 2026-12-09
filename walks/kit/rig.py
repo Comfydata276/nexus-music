@@ -26,7 +26,7 @@ from config import KIT, PEOPLE, Run
 NAVIDROME_IMAGE = library.NAVIDROME_IMAGE
 NGINX_IMAGE = "nginx:alpine"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-UNITS = ("tap", "gate", "pacer", "deeds")   # deeds: the deeds set's own, started by its checks
+UNITS = ("tap", "gate", "pacer", "deeds", "breaker")   # deeds: the deeds set's own; breaker: the backend set's
 CONTAINERS = ("front", "backend", "nav")
 
 
@@ -153,14 +153,14 @@ def front_status(run: Run, path="/nexus/api/hello"):
     return head.split(b"\r\n")[0].decode(errors="replace"), body[:60]
 
 
-def up(run: Run, say=print):
+def up(run: Run, say=print, breaker=False):
     for folder in (run.state, run.controls, run.evidence, run.homes, run.cache):
         folder.mkdir(parents=True, exist_ok=True)
     image = server_image(run)
     pem = front.certificate(run)
     music = library.make(run.library)
     (run.state / "nav").mkdir(exist_ok=True)
-    (run.state / "front.conf").write_text(front.config(run))
+    (run.state / "front.conf").write_text(front.config(run, breaker=breaker))
     say(f"servers: backend image {image}, library {sum(1 for _ in library.songs())} songs")
 
     # Navidrome, scanning the walk library once at its start.
@@ -183,9 +183,12 @@ def up(run: Run, say=print):
     start_backend(run, image)
 
     # The stand-ins on the music and live paths, then the front.
-    for unit, script, args in (("gate", "gate.py", (run.state, run.gate, run.navidrome)),
-                               ("pacer", "pacer.py", (run.state, PACER, run.nexus_front, run.music_front)),
-                               ("tap", "tap.py", (run.state, run.tap, run.backend))):
+    units = [("gate", "gate.py", (run.state, run.gate, run.navidrome)),
+             ("pacer", "pacer.py", (run.state, PACER, run.nexus_front, run.music_front)),
+             ("tap", "tap.py", (run.state, run.tap, run.backend))]
+    if breaker:
+        units.append(("breaker", "breaker.py", (run.state, run.breaker, run.backend, run.tap)))
+    for unit, script, args in units:
         start_unit(run, unit, KIT / "standins" / script, *args)
     sh("docker", "run", "-d", "--rm", "--memory", "128m", "--name", run.name("front"), "--network", "host",
        "--user", uid(), "-v", f"{run.tls}:/tls:ro", "-v", f"{run.state}:/state",
@@ -270,23 +273,30 @@ def accounts(run, setup_output):
     post(base + "signin", {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": wren["password"]}},
                            "device_secret": secrets.token_hex(32), "device_name": "Walk kit",
                            "device_kind": "pc", "app_version": "0.41.1", "speaks": [1, 1], "restore": None}, page)
-    owner = post(base + "signin", {"credential": {"password": {"email": wren["email"], "password": wren["password"]}},
-                                   "device_secret": secrets.token_hex(32), "device_name": "Walk kit",
-                                   "device_kind": "pc", "app_version": "0.41.1", "speaks": [1, 1], "restore": None},
-                 page)["done"]["result"]
-    head = {"speaks": [1, 1], "restore": owner["restore"]}
-    signed = {**page, "Authorization": "Bearer " + owner["session"]}
+    owner, *session = on_backend(run)
+    admin_change(run, session, "set-music-server", {"set_music_server": run.music_origin}, {"public": run.music_origin})
+    number, (user, password) = owner["person"]["id"], wren["music"]
+    admin_change(run, session, "set-music-login", {"set_music_login": number},
+                 {"account": number, "name": user, "password": password})
 
-    def apply(path, action, change):
-        rid = secrets.randbits(62) + 1
-        grant = post(base + "admin/grant", {"head": head, "change": {"request_id": rid, "action": action},
-                                            "password": wren["password"]}, signed)["done"]["grant"]
-        return post(base + "admin/" + path, {"head": head, "request_id": rid, "change": change, "grant": grant}, signed)
 
-    apply("set-music-server", {"set_music_server": run.music_origin}, {"public": run.music_origin})
-    number = owner["person"]["id"]
-    user, password = wren["music"]
-    apply("set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
+def on_backend(run, name="Walk kit", kind="pc", admin=True):
+    """Wren signed in on the backend directly, as the admin's page (or another device): result, head, headers."""
+    page = {**HEADERS, **({"X-Nexus-Admin": "1", "Origin": run.nexus_origin} if admin else {})}
+    wren = PEOPLE["wren"]
+    done = post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
+                {"credential": {"password": {"email": wren["email"], "password": wren["password"]}},
+                 "device_secret": secrets.token_hex(32), "device_name": name, "device_kind": kind,
+                 "app_version": "0.41.1", "speaks": [1, 1], "restore": None}, page)["done"]["result"]
+    return done, {"speaks": [1, 1], "restore": done["restore"]}, {**page, "Authorization": "Bearer " + done["session"]}
+
+
+def admin_change(run, session, path, action, change):
+    """One admin change, with the grant for it, in an admin session from on_backend."""
+    (head, signed), base, rid = session, f"http://127.0.0.1:{run.backend}/nexus/api/admin/", secrets.randbits(62) + 1
+    grant = post(base + "grant", {"head": head, "change": {"request_id": rid, "action": action},
+                                  "password": PEOPLE["wren"]["password"]}, signed)["done"]["grant"]
+    return post(base + path, {"head": head, "request_id": rid, "change": change, "grant": grant}, signed)
 
 
 def start_unit(run, unit, script, *args):

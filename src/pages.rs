@@ -248,9 +248,11 @@ pub struct PageData {
     pub offers_heading: String,
     /// That section goes at the top of the page, not the foot.
     pub offers_first: bool,
-    /// Where "Show all" beside the songs leads, for a list that's been cut short; and the
+    /// Where "Show all" (or `tracks_action`, if set) beside the songs leads, and the
     /// same for the songs that aren't in the library.
     pub tracks_route: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tracks_action: String,
     pub offers_route: String,
     pub offers: Vec<OfferData>,
     pub tail: Vec<ShelfData>,
@@ -304,6 +306,7 @@ pub fn load(client: &Client, route: &Route) -> ApiResult<PageData> {
         Route::Search(query) => search(client, query),
         Route::Album(id) => album(client, id),
         Route::Artist(id) => artist(client, id),
+        Route::ArtistSongs(id) => Ok(artist_songs(client, id)),
         Route::Playlist(id) => playlist(client, id),
         Route::Liked => liked(client),
         Route::Songs => Ok(all_songs()),
@@ -1254,6 +1257,70 @@ fn all_songs() -> PageData {
     }
 }
 
+/// Every song in the library credited to an artist, ordered by title A to Z. Made from the
+/// copy of the library kept on this PC, so it works offline and without blocking the window.
+fn artist_songs(client: &Client, id: &str) -> PageData {
+    artist_songs_from(crate::search::current().as_deref(), client, id)
+}
+
+fn artist_songs_from(index: Option<&crate::search::Index>, client: &Client, id: &str) -> PageData {
+    let library_loaded = index.is_some();
+    let (mut songs, mut name, mut cover) = match index {
+        Some(index) => {
+            let songs = nexus_core::model::artist_songs(&index.library.songs, id);
+            let card = index.library.artists.iter().find(|artist| artist.id == id);
+            let name = card.map(|artist| artist.title.clone()).unwrap_or_default();
+            let cover = card.map(|artist| artist.cover.clone()).unwrap_or_default();
+            (songs, name, cover)
+        }
+        None => (Vec::new(), String::new(), String::new()),
+    };
+    if name.is_empty() {
+        name = songs
+            .iter()
+            .flat_map(|song| song.artists.iter().chain(&song.album_artists))
+            .find(|credit| credit.id == id && !credit.name.is_empty())
+            .map(|credit| credit.name.clone())
+            .or_else(|| songs.iter().find(|song| song.artist_id == id && !song.artist.is_empty()).map(|song| song.artist.clone()))
+            .unwrap_or_default();
+    }
+    if name.is_empty() {
+        if let Ok(artist) = client.artist(id) {
+            name = artist.name;
+            if cover.is_empty() {
+                cover = artist.cover_art;
+            }
+        }
+    }
+    if name.is_empty() {
+        name = "Artist".into();
+    }
+    for song in &mut songs {
+        // Whether it's liked may have changed since the copy of the library was made.
+        song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+    }
+    PageData {
+        label: "All songs".into(),
+        title: name.clone(),
+        meta: playlist_meta(&songs),
+        cover,
+        cover_round: true,
+        can_play: !songs.is_empty(),
+        show_album: true,
+        show_cover: true,
+        show_number: true,
+        local: true,
+        empty: if library_loaded {
+            "No songs by this artist in your library.".into()
+        } else {
+            "Your library is still being fetched. It'll be here in a moment.".into()
+        },
+        context: name,
+        songs,
+        ..Default::default()
+    }
+}
+
 fn liked(client: &Client) -> ApiResult<PageData> {
     Ok(liked_page(client.starred()?.songs))
 }
@@ -1333,7 +1400,9 @@ fn artist(client: &Client, id: &str) -> ApiResult<PageData> {
         cover: artist.cover_art.clone(),
         cover_round: true,
         can_play: !artist.albums.is_empty(),
-        tracks_title: "Popular".into(),
+        tracks_title: "Songs".into(),
+        tracks_route: format!("artist-songs:{id}"),
+        tracks_action: "All songs".into(),
         show_album: true,
         show_cover: true,
         show_number: true,
@@ -1344,8 +1413,9 @@ fn artist(client: &Client, id: &str) -> ApiResult<PageData> {
     })
 }
 
-/// Popular songs, biography and similar artists. The server gets these from Last.fm, which
-/// can take seconds, so the artist's own albums are on screen long before.
+/// Popular songs, biography and (with requests on) missing albums. The server gets popular
+/// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
+/// on screen long before.
 /// The studio albums by an artist that the library doesn't have, as a shelf to ask for them
 /// from. `mbid` is MusicBrainz's name for the artist if the server knows it; otherwise Lidarr
 /// is asked who goes by `name`.
@@ -1420,23 +1490,37 @@ fn library_top(name: &str, mbid: &str) -> Vec<Song> {
 }
 
 fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
+    artist_extras_with(client, id, page, crate::requests::current().is_some(), publish)
+}
+
+fn artist_extras_with(
+    client: &Client, id: &str, page: &PageData, asking: bool, publish: &mut dyn FnMut(PageData),
+) -> Option<PageData> {
     let name = page.title.clone();
     let (info, top) = std::thread::scope(|scope| {
         let info = scope.spawn(|| client.artist_info(id).unwrap_or_default());
         let top = scope.spawn(|| client.top_songs(&name, 5).unwrap_or_default());
         (info.join().unwrap_or_default(), top.join().unwrap_or_default())
     });
-    let similar: Vec<CardData> =
-        info.similar.iter().filter(|a| !a.id.is_empty()).map(CardData::artist).collect();
     let about = plain_text(&info.biography);
-    let asking = crate::requests::current().is_some();
     // The server can only say what's popular if it has somewhere to ask. With requests
     // switched on there's ListenBrainz, whose list is matched to the songs that are here.
     let top = if top.is_empty() && asking && !info.music_brainz_id.is_empty() { library_top(&name, &info.music_brainz_id) } else { top };
-    if top.is_empty() && similar.is_empty() && about.is_empty() && !asking {
+    let tracks_title = if top.is_empty() { "Songs" } else { "Popular" };
+    let tracks_route = format!("artist-songs:{id}");
+    if top.is_empty() && about.is_empty() && !asking
+        && page.songs.is_empty() && page.about.is_empty()
+        && page.tracks_title == tracks_title
+        && page.tracks_route == tracks_route
+        && page.tracks_action == "All songs"
+        && !page.shelves.iter().any(|s| s.title == "Fans also like")
+    {
         return None;
     }
     let mut page = page.clone();
+    page.tracks_title = tracks_title.into();
+    page.tracks_route = tracks_route;
+    page.tracks_action = "All songs".into();
     page.songs = top;
     for song in &mut page.songs {
         for credit in song.artists.iter_mut().chain(&mut song.album_artists) {
@@ -1447,18 +1531,13 @@ fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn F
     }
     page.about = about;
     page.shelves.retain(|s| s.title != "Fans also like" && s.title != "Not in your library");
-    let fans = (!similar.is_empty()).then(|| ShelfData { title: "Fans also like".into(), route: String::new(), wrap: false, cards: similar });
     if !asking {
-        page.shelves.extend(fans);
         return Some(page);
     }
     // With requests switched on: what they've made that isn't here, which takes a moment
     // longer to find, so the rest is shown meanwhile.
-    let mut shown = page.clone();
-    shown.shelves.extend(fans.clone());
-    publish(shown);
+    publish(page.clone());
     page.shelves.extend(missing_albums(&name, &info.music_brainz_id, &page));
-    page.shelves.extend(fans);
     Some(page)
 }
 
@@ -1646,5 +1725,180 @@ mod tests {
         };
         let json = serde_json::to_string(&page).unwrap();
         assert_eq!(serde_json::from_str::<PageData>(&json).unwrap(), page);
+    }
+
+    #[test]
+    fn artist_page_with_popular_shows_all_songs_control_and_never_builds_or_requests_fans_also_like() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let server = crate::subsonic::fake::server(move |path, _, stream| {
+            seen.lock().unwrap().push(path.to_string());
+            if path.starts_with("/rest/getArtist?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artist":{"id":"art-1","name":"Alder","coverArt":"ar-1","album":[{"id":"al-1","name":"First Light","artist":"Alder","artistId":"art-1","year":2022}]}"#,
+                );
+            } else if path.starts_with("/rest/getArtistInfo2?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artistInfo2":{"biography":"Formed in Leeds.","musicBrainzId":"mbid-alder","similarArtist":[{"id":"art-sim","name":"Should Not Show"}]}"#,
+                );
+            } else if path.starts_with("/rest/getTopSongs?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""topSongs":{"song":[{"id":"s1","title":"Beacon","artist":"Alder","artistId":"art-1","artists":[{"id":"art-1","name":"Alder"}]},{"id":"s2","title":"Lantern","artist":"Alder","artistId":"art-1"}]}"#,
+                );
+            } else {
+                crate::subsonic::fake::ok(stream, "");
+            }
+            let _ = stream.flush();
+        });
+        let client = Client::new(&server, "tester", "secret");
+
+        let base = artist(&client, "art-1").unwrap();
+        assert_eq!((base.tracks_title.as_str(), base.tracks_route.as_str(), base.tracks_action.as_str()), ("Songs", "artist-songs:art-1", "All songs"));
+        assert!(base.songs.is_empty());
+        assert!(!base.shelves.iter().any(|s| s.title == "Fans also like"));
+
+        let enriched = artist_extras_with(&client, "art-1", &base, false, &mut |_| {}).unwrap();
+        assert_eq!((enriched.tracks_title.as_str(), enriched.tracks_route.as_str(), enriched.tracks_action.as_str()), ("Popular", "artist-songs:art-1", "All songs"));
+        assert_eq!(enriched.songs.len(), 2);
+        assert_eq!(enriched.about, "Formed in Leeds.");
+        assert_eq!(enriched.songs[0].artists[0].music_brainz_id, "mbid-alder");
+        assert!(!enriched.shelves.iter().any(|s| s.title == "Fans also like"));
+
+        let requests = asked.lock().unwrap();
+        let info_calls: Vec<&String> = requests.iter().filter(|p| p.starts_with("/rest/getArtistInfo2?")).collect();
+        assert_eq!(info_calls.len(), 1);
+        assert!(info_calls[0].contains("count=0"), "artist info must ask for 0 similar artists: {}", info_calls[0]);
+        assert!(!requests.iter().any(|p| p.contains("includeNotPresent=true") || p.starts_with("/rest/getSimilarSongs2")));
+    }
+
+    #[test]
+    fn artist_page_without_popular_uses_songs_heading_and_keeps_all_songs_control() {
+        use std::io::Write;
+
+        let server = crate::subsonic::fake::server(move |path, _, stream| {
+            if path.starts_with("/rest/getArtist?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artist":{"id":"art-2","name":"Quiet Cove","coverArt":"ar-2","album":[{"id":"al-2","name":"Low Tide","artist":"Quiet Cove","artistId":"art-2","year":2021}]}"#,
+                );
+            } else if path.starts_with("/rest/getArtistInfo2?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artistInfo2":{"biography":"","musicBrainzId":"","similarArtist":[{"id":"art-sim","name":"Ignored"}]}"#,
+                );
+            } else if path.starts_with("/rest/getTopSongs?") {
+                crate::subsonic::fake::ok(stream, r#""topSongs":{"song":[]}"#);
+            } else {
+                crate::subsonic::fake::ok(stream, "");
+            }
+            let _ = stream.flush();
+        });
+        let client = Client::new(&server, "tester", "secret");
+
+        let base = artist(&client, "art-2").unwrap();
+        let final_page = artist_extras_with(&client, "art-2", &base, false, &mut |_| {}).unwrap_or(base.clone());
+        assert_eq!((final_page.tracks_title.as_str(), final_page.tracks_route.as_str(), final_page.tracks_action.as_str()), ("Songs", "artist-songs:art-2", "All songs"));
+        assert!(final_page.songs.is_empty());
+        assert!(!final_page.shelves.iter().any(|s| s.title == "Fans also like"));
+
+        // Even a stale cached page carrying old Popular rows and "Fans also like" is cleaned up.
+        let stale = PageData {
+            tracks_title: "Popular".into(),
+            songs: vec![Song { id: "old".into(), title: "Old".into(), ..Default::default() }],
+            shelves: vec![ShelfData { title: "Fans also like".into(), ..Default::default() }],
+            ..base
+        };
+        let cleaned = artist_extras_with(&client, "art-2", &stale, false, &mut |_| {}).unwrap();
+        assert_eq!((cleaned.tracks_title.as_str(), cleaned.tracks_route.as_str(), cleaned.tracks_action.as_str()), ("Songs", "artist-songs:art-2", "All songs"));
+        assert!(cleaned.songs.is_empty());
+        assert!(!cleaned.shelves.iter().any(|s| s.title == "Fans also like"));
+    }
+
+    #[test]
+    fn artist_page_with_requests_on_keeps_not_in_your_library_and_omits_fans_also_like() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let server = crate::subsonic::fake::server(move |path, _, stream| {
+            seen.lock().unwrap().push(path.to_string());
+            if path.starts_with("/rest/getArtist?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artist":{"id":"art-req","name":"Alder","coverArt":"ar-req","album":[{"id":"al-1","name":"Owned Record","artist":"Alder","artistId":"art-req","year":2020}]}"#,
+                );
+            } else if path.starts_with("/rest/getArtistInfo2?") {
+                crate::subsonic::fake::ok(
+                    stream,
+                    r#""artistInfo2":{"biography":"Bio.","musicBrainzId":"mbid-alder","similarArtist":[{"id":"art-sim","name":"No Shelf"}]}"#,
+                );
+            } else if path.starts_with("/rest/getTopSongs?") {
+                crate::subsonic::fake::ok(stream, r#""topSongs":{"song":[]}"#);
+            } else {
+                crate::subsonic::fake::ok(stream, "");
+            }
+            let _ = stream.flush();
+        });
+
+        let _scene = crate::pins::Scene::new()
+            .answer("GET lidarr.test/api/v1/artist", "[]")
+            .answer(
+                "GET musicbrainz.org/ws/2/release-group?artist=mbid-alder",
+                r#"{"release-groups":[{"id":"rg-miss","title":"Missing Record","primary-type":"Album","first-release-date":"2024-05-01"}]}"#,
+            )
+            .answer("GET api.listenbrainz.org/1/popularity/top-recordings-for-artist/mbid-alder", "[]")
+            .enter();
+
+        let client = Client::new(&server, "tester", "secret");
+        let base = artist(&client, "art-req").unwrap();
+        let page = artist_extras(&client, "art-req", &base, &mut |_| {}).unwrap();
+        let missing = page.shelves.iter().find(|s| s.title == "Not in your library").expect("Requests shelf must remain");
+        assert_eq!(missing.cards.len(), 1);
+        assert_eq!(missing.cards[0].title, "Missing Record");
+        assert!(!page.shelves.iter().any(|s| s.title == "Fans also like"));
+        assert!(asked.lock().unwrap().iter().any(|p| p.starts_with("/rest/getArtistInfo2?") && p.contains("count=0")));
+    }
+
+    #[test]
+    fn artist_all_songs_page_works_offline_from_library_copy_in_a_to_z_order() {
+        use nexus_core::model::Credit;
+
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), music_brainz_id: String::new() };
+        let library = crate::search::Library {
+            artists: vec![CardData { kind: Kind::Artist, id: "art-1".into(), title: "Alder".into(), cover: "ar-1".into(), ..Default::default() }],
+            songs: vec![
+                Song { id: "s2".into(), title: "Pinecone".into(), album: "Own".into(), artist: "Alder".into(), artist_id: "art-1".into(), duration: 200, ..Default::default() },
+                Song {
+                    id: "s1".into(),
+                    title: "Acorn".into(),
+                    album: "Guest Record".into(),
+                    artist: "Birch feat. Alder".into(),
+                    artist_id: "art-2".into(),
+                    artists: vec![credit("art-2", "Birch"), credit("art-1", "Alder")],
+                    duration: 180,
+                    ..Default::default()
+                },
+                Song { id: "s3".into(), title: "Other Alder".into(), album: "Different".into(), artist: "Alder".into(), artist_id: "art-other".into(), duration: 150, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let index = crate::search::Index::new(library);
+        let offline = Client::new("http://127.0.0.1:9", "tester", "secret");
+        offline.set_offline(true);
+
+        let page = artist_songs_from(Some(&index), &offline, "art-1");
+        assert_eq!((page.label.as_str(), page.title.as_str(), page.cover.as_str()), ("All songs", "Alder", "ar-1"));
+        assert!(page.local && page.can_play && page.show_album && page.show_cover && page.show_number && page.cover_round);
+        let titles: Vec<&str> = page.songs.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Acorn", "Pinecone"]);
+        assert_eq!(Route::parse("artist-songs:art-1"), Some(Route::ArtistSongs("art-1".into())));
+        assert_eq!(Route::ArtistSongs("art-1".into()).cache_key(), "artist-songs:art-1");
     }
 }

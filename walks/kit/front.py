@@ -28,13 +28,16 @@ def certificate(run: Run):
     return pem
 
 
-def config(run: Run, whole_frames: bool = False, deeds: bool = False) -> str:
+def config(run: Run, whole_frames: bool = False, deeds: bool = False, breaker: bool = False) -> str:
     """`whole_frames`: the live line's frames reach Wine as whole TLS records, as before F16
     (the `wine-whole-frames` break): a frame over about 1 KB is then held by Wine's Schannel
     until more data comes. `deeds`: the Nexus calls (not sign-in, not the live line) go through
-    the deeds stand-in (`standins/deeds.py`, the deeds set) on their way to the backend."""
+    the deeds stand-in (`standins/deeds.py`, the deeds set) on their way to the backend.
+    `breaker`: every Nexus call, sign-in and the live line too, goes through the breaker
+    (`standins/breaker.py`, the backend set)."""
     b = run
-    nexus_upstream = b.deeds if deeds else b.backend
+    nexus_upstream = b.breaker if breaker else b.deeds if deeds else b.backend
+    signin, live = (b.breaker, b.breaker) if breaker else (b.backend, b.tap)
     # nginx writes an upgraded (websocket) connection's bytes as it reads them from upstream,
     # one TLS record per read: ssl_buffer_size does not apply there. Reading at most 512 bytes
     # at a time keeps every live-line record small enough for any read the Wine copy makes;
@@ -75,7 +78,7 @@ http {{
         ssl_buffer_size 512;
         client_max_body_size 1m;
         location = /nexus/api/signin {{{nexus}
-            proxy_pass http://127.0.0.1:{b.backend};
+            proxy_pass http://127.0.0.1:{signin};
             proxy_set_header Connection close;
             proxy_buffering on;
             proxy_read_timeout 150s;
@@ -83,7 +86,7 @@ http {{
             keepalive_timeout 0;
         }}
         location = /nexus/api/live {{
-            proxy_pass http://127.0.0.1:{b.tap};
+            proxy_pass http://127.0.0.1:{live};
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;

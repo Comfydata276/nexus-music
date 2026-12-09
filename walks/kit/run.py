@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -26,6 +26,7 @@ from checks.local import phone_checks, windows_checks
 from checks.recap import recap_checks
 from checks.deeds import deeds_checks
 from checks.car import car_checks
+from checks.backend import backend_checks
 from image import HELD, Held, ImageLock, emulator_cache
 import home
 from config import PC_NAME, PEOPLE, Run
@@ -40,7 +41,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car", "deeds"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
@@ -137,6 +138,8 @@ def main(argv=None):
             sets.append(deeds_checks(w))
         if args.which == "car":
             sets.append(car_checks(w))
+        if args.which == "backend":
+            sets.append(backend_checks(w))
         for checks in sets:
             checks = [c for c in checks if (not only or c[0] in only) and c[0] not in skip]
             for turn in range(1, max(1, args.repeat) + 1):
@@ -245,7 +248,7 @@ def car_probe(args):
 
 def bring_up(w, run, args, use_phone, out):
     rig.down(run, say=lambda *_: None)          # whatever an interrupted run left
-    w.gate("servers", lambda: rig.up(run, say=say) and None)
+    w.gate("servers", lambda: rig.up(run, say=say, breaker=args.which == "backend") and None)
     if w.gates["servers"] is not None:
         return
     w.song_ids = rig.song_ids(run)

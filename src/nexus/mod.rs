@@ -567,8 +567,8 @@ fn probe_mode_with(mut args: impl Iterator<Item = OsString>, on: bool) -> Option
         if !cfg!(debug_assertions) {
             return Some(2);
         }
-        // For the tests of each phase (tests/e13a/phases.py): one look, supervised as the
-        // component supervises it, and how long it took.
+        // For timing each phase by hand (tests/e13a/phases.py did, until K2 retired it): one
+        // look, supervised as the component supervises it, and how long it took.
         OWN.get_or_init(own_file);
         let began = Instant::now();
         let outcome = supervise(&url, 0, deadline());
@@ -618,8 +618,9 @@ fn look(url: &str) -> Option<proto::Found> {
     let mut response = agent.get(url).call().ok()?;
     let status = response.status().as_u16();
     if test_var("NEXUS_TEST_PROBE_BODY_FIRST").is_some() {
-        // A deliberate fault, to show that tests/e13a/phases.py catches it: the body's reader
-        // opened before the status is looked at, as W1's first version did.
+        // A deliberate fault, for a phase timing to catch (tests/e13a/phases.py did, until K2
+        // retired it): the body's reader opened before the status is looked at, as W1's first
+        // version did.
         return Some(proto::classify(status, response.body_mut().as_reader()));
     }
     if status != 200 {

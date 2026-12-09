@@ -386,9 +386,10 @@ it is whole).
   app is started with `NEXUS_MUSIC_NEXUS=1`, which no one is told to do; switched off, the
   app is as released (`--nexus-probe` is not obeyed either). It stays off until someone has
   run these checks on a real Windows PC, with the **release** build (the installer's), and
-  each has passed. They need a test server set up as `tests/e13a/README.md` describes (a
-  music server at an `https://` address of its own, and a stand-in for the Nexus server
-  under `/nexus/` that can be made to hold every request without answering).
+  each has passed. They need a test server like the one the walk kit's `backend` set brings
+  up (`walks/README.md`): a music server at an `https://` address of its own, and a stand-in
+  before the Nexus server (`walks/kit/standins/breaker.py`) whose `stalled` mode holds every
+  request without answering.
 
   1. **A held look ends quietly.** Set `NEXUS_MUSIC_NEXUS=1` for your user, start the app,
      sign in to the test server, and make the stand-in hold every request. Open Task

@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/line [--windows <commit>] [--phone <commit>] [--set everything|...]   # build both heads, run every set
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
@@ -56,7 +56,7 @@ and starts nothing.
 |---|---|
 | `--windows <exe>` | the portable exe to walk (required) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|presses\|all\|recap\|car\|deeds` | which checks (default `all`; `presses`, `recap` and `deeds` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs them all) |
+| `--set local\|linking\|presses\|all\|recap\|car\|deeds\|backend` | which checks (default `all`; `presses`, `recap`, `deeds` and `backend` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs all but `deeds`) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
@@ -142,6 +142,21 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   at "Deleting…". Every check after the first also needs listening rows on the
   server within 60 s of a song starting after the previous delete (NOT RUN otherwise).
 
+- **backend** (Windows only; K2, in place of the old `tests/e13a` suite): the breaker
+  (`kit/standins/breaker.py`, port base+26) sits before every Nexus call from bring-up, the
+  live line and sign-in too. B1 to B6 break the backend's side one way each: the proxy's 502,
+  another site's 404, a 401 for every call, a 503 after 10 s with a slow body, a body cut short,
+  calls never answered (a black hole is the same to the app). In each, Next is pressed and the
+  next song must sound, Settings, Account must say "Nexus server: not reachable since …", the
+  PC must stay signed in, and "connected" must come back within 90 s of the backend's return.
+  B7: the music login changes (on the music server and the backend) while the backend can't be
+  reached: the row says the music sign-in needs renewing, still signed in; once back, the login
+  is asked for exactly once and a song never played before sounds. B8 (last; it ends signed
+  out): Offline mode on, another device signs this PC out: for 30 s no Nexus call and no music
+  call, nothing changes; Offline off: "This PC was signed out of Nexus Music…", downloads kept.
+  Verdicts: the breaker's `evidence/breaker.log` of the calls it met in each mode, the music
+  log, the backend's data and the sound.
+
 - **car** (the phone as Android Auto sees it; C1 to C8): the phone repository's car probe
   (`tools/carprobe`, driven by its `walks/car.py`), a separate app that connects to the phone
   app's media service as Android Auto does, trusted as it is, with the car-connection provider
@@ -207,8 +222,8 @@ builds the backend image from the Windows commit, and the car probe from the pho
 `tools/carprobe` (kept per digest of its sources), runs the sets with each commit's own kit
 (`--own-kit` uses this checkout's and `NEXUS_PHONE_REPO`'s), writes `<windows8>-<phone8>.md` there
 and appends one line to the build board. `--set` takes `local`, `linking`, `all`, `presses`,
-`recap`, `car` or `everything` (the default: `all`, `presses`, `car`, `recap`, one after another,
-the emulator kept from set to set and stopped before `recap`); the page has a table of each
+`recap`, `car`, `backend` or `everything` (the default: `all`, `presses`, `car`, `car-record`,
+`recap`, `backend`, one after another, the emulator kept from set to set and stopped before `recap`); the page has a table of each
 set's counts and the total, each set's own page under it, and a set that could not run says why
 in one line (as does the board line). `everything` takes about an hour with the builds reused. Builds go through `build-turn` (slice `walks`) and are kept per commit; a
 second run on the same commits builds nothing. Safe with no one watching: one run at a time (a
@@ -267,6 +282,7 @@ walks/kit/
   checks/linking_more.py   L11-L31
   checks/recap.py          R1-R3 (the recap notice's Accept: backend stopped, 502; hanging; Later)
   checks/deeds.py          D1-D6 (a delete while answers around it are spoiled; network cut)
+  checks/backend.py        B1-B8 (the backend's side broken six ways; music login; Offline sign-out)
   breaks.py                the faults --break can put in
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults
@@ -277,6 +293,7 @@ walks/kit/
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
+  standins/breaker.py      every Nexus call broken one way at a time (the backend set; e13a's modes)
 ```
 
 The phone driver, the car driver (`walks/car.py`) and the emulator bring-up live in the phone

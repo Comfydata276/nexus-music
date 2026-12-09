@@ -102,6 +102,18 @@ impl Song {
     pub fn artist_label(&self) -> &str {
         if self.display_artist.is_empty() { &self.artist } else { &self.display_artist }
     }
+
+    /// Whether `artist_id` is credited on this song: as its primary artist, among its
+    /// track artists (e.g. a feature or compilation), or among its album artists.
+    /// Matched strictly by id so two artists with the same name are never mixed.
+    pub fn credited_to(&self, artist_id: &str) -> bool {
+        if artist_id.is_empty() {
+            return false;
+        }
+        self.artist_id == artist_id
+            || self.artists.iter().any(|credit| credit.id == artist_id)
+            || self.album_artists.iter().any(|credit| credit.id == artist_id)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -268,9 +280,37 @@ pub fn shifted(mut lines: Vec<LyricLine>, offset: i64) -> Vec<LyricLine> {
     lines
 }
 
+/// Every song in `songs` credited to `artist_id`, with no song twice, ordered by title A to Z.
+pub fn artist_songs(songs: &[Song], artist_id: &str) -> Vec<Song> {
+    if artist_id.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut matched: Vec<Song> = songs
+        .iter()
+        .filter(|song| song.credited_to(artist_id))
+        .filter(|song| song.id.is_empty() || seen.insert(song.id.as_str()))
+        .cloned()
+        .collect();
+    matched.sort_by_cached_key(|song| {
+        (
+            song.title.to_lowercase(),
+            song.album.to_lowercase(),
+            song.disc_number,
+            song.track,
+            song.id.clone(),
+        )
+    });
+    matched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn credit(id: &str, name: &str) -> Credit {
+        Credit { id: id.into(), name: name.into(), music_brainz_id: String::new() }
+    }
 
     #[test]
     fn takes_a_lyrics_file_s_offset_off_its_times() {
@@ -280,5 +320,96 @@ mod tests {
         assert_eq!(sooner.iter().map(|line| line.start).collect::<Vec<_>>(), [Some(0), Some(1000), None]);
         let later = shifted(vec![line(Some(200))], -300);
         assert_eq!(later[0].start, Some(500));
+    }
+
+    #[test]
+    fn artist_songs_gathers_own_featured_and_compilation_credits_once_a_to_z() {
+        let library = vec![
+            // Own album (credited via primary artist_id, artists, and album_artists all at once).
+            Song {
+                id: "s-own".into(),
+                title: "Zebra".into(),
+                album: "Own Album".into(),
+                artist: "Alder".into(),
+                artist_id: "art-1".into(),
+                artists: vec![credit("art-1", "Alder")],
+                album_artists: vec![credit("art-1", "Alder")],
+                ..Default::default()
+            },
+            // Own album interlude where another artist performs on Alder's album (album_artists only).
+            Song {
+                id: "s-album-guest".into(),
+                title: "Interlude".into(),
+                album: "Own Album".into(),
+                artist: "Bramble".into(),
+                artist_id: "art-2".into(),
+                artists: vec![credit("art-2", "Bramble")],
+                album_artists: vec![credit("art-1", "Alder")],
+                ..Default::default()
+            },
+            // Featured credit on another artist's album (artists only).
+            Song {
+                id: "s-feature".into(),
+                title: "amber Sky".into(),
+                album: "Other Record".into(),
+                artist: "Bramble feat. Alder".into(),
+                artist_id: "art-2".into(),
+                artists: vec![credit("art-2", "Bramble"), credit("art-1", "Alder")],
+                album_artists: vec![credit("art-2", "Bramble")],
+                ..Default::default()
+            },
+            // Compilation album (album_artists is Various Artists; artist credited on track).
+            Song {
+                id: "s-comp".into(),
+                title: "Midday".into(),
+                album: "Summer Sampler".into(),
+                artist: "Alder".into(),
+                artist_id: "art-1".into(),
+                artists: vec![credit("art-1", "Alder")],
+                album_artists: vec![credit("art-va", "Various Artists")],
+                ..Default::default()
+            },
+            // Duplicate of s-own appearing a second time in the snapshot (e.g. page shift).
+            Song {
+                id: "s-own".into(),
+                title: "Zebra".into(),
+                album: "Own Album".into(),
+                artist: "Alder".into(),
+                artist_id: "art-1".into(),
+                artists: vec![credit("art-1", "Alder")],
+                album_artists: vec![credit("art-1", "Alder")],
+                ..Default::default()
+            },
+            // Different artist who happens to have the exact same name ("Alder") but a different id.
+            Song {
+                id: "s-namesake".into(),
+                title: "Confusable".into(),
+                album: "Namesake EP".into(),
+                artist: "Alder".into(),
+                artist_id: "art-other".into(),
+                artists: vec![credit("art-other", "Alder")],
+                album_artists: vec![credit("art-other", "Alder")],
+                ..Default::default()
+            },
+            // Unrelated song with empty ids.
+            Song {
+                id: "s-empty".into(),
+                title: "Blank".into(),
+                ..Default::default()
+            },
+        ];
+
+        let got = artist_songs(&library, "art-1");
+        let ids: Vec<&str> = got.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids, ["s-feature", "s-album-guest", "s-comp", "s-own"]);
+
+        // The namesake with a different id gets only its own song.
+        let other = artist_songs(&library, "art-other");
+        let other_ids: Vec<&str> = other.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(other_ids, ["s-namesake"]);
+
+        // An artist with no songs, and an empty artist id, both return nothing.
+        assert!(artist_songs(&library, "art-none").is_empty());
+        assert!(artist_songs(&library, "").is_empty());
     }
 }
