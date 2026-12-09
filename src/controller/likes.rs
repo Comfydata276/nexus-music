@@ -26,7 +26,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nexus_core::likes::{Act, BarHeart, Likes, Outcome, SongAsk};
+use nexus_core::likes::{Act, BarHeart, LikeInbox, LikeInboxAct, Likes, Outcome, ReadSong, SongAsk};
 
 use super::Controller;
 use super::own_lists::LIKED;
@@ -48,6 +48,7 @@ pub struct LikeLedger {
     /// When to read the song on the player bar for its heart (C65), and the timer for it.
     bar: RefCell<BarHeart>,
     bar_timer: slint::Timer,
+    inbox: RefCell<LikeInbox>,
 }
 
 #[derive(Clone)]
@@ -162,6 +163,8 @@ impl Controller {
         // (A reading of the bar's song still out is not taken for the next account.)
         self.likes.bar.borrow_mut().forget();
         self.likes.bar_timer.stop();
+        self.likes.inbox.borrow_mut().forget();
+        self.link_clear_likes();
     }
 
     /// The song on the player bar, the window or the connection may have changed: the bar's
@@ -176,6 +179,8 @@ impl Controller {
     pub(crate) fn bar_heart_offline(&self) {
         let (now, song) = (self.list_now_ms(), self.bar_song());
         self.likes.bar.borrow_mut().look(now, song.as_deref(), false, true);
+        self.likes.inbox.borrow_mut().forget();
+        self.link_clear_likes();
         self.bar_heart_soon();
     }
 
@@ -242,6 +247,45 @@ impl Controller {
         self.list_changing(LIKED);
         self.liked_here(id, liked, song);
         self.list_changed(LIKED);
+    }
+
+    pub(crate) fn like_hint_received(self: &Rc<Self>, hint: nexus_core::link::message::LikeHint) {
+        if self.client().is_none() { return; }
+        let act = {
+            let likes = self.likes.likes.borrow();
+            self.likes.inbox.borrow_mut().receive(hint, self.list_now_ms(), self.window_shown(), self.is_offline(), &|id| likes.pending(id))
+        };
+        match act {
+            LikeInboxAct::Ignore => {}
+            LikeInboxAct::ReadSongs(ids) => for id in ids { self.read_hint_song(id, false); },
+            LikeInboxAct::ReadList => {
+                self.like_hint_read_list(self.likes.likes.borrow().list_known());
+                self.likes.bar.borrow_mut().wake();
+                self.bar_heart_soon();
+            }
+        }
+    }
+
+    fn read_hint_song(self: &Rc<Self>, id: String, retried: bool) {
+        let (mark, asked) = (self.likes.likes.borrow().mark(), id.clone());
+        self.request(move |client| client.song(&asked), move |ctl, result| {
+            let (liked, song) = match result {
+                Ok(song) => (Some(song.starred.is_some()), Some(song)),
+                Err(ApiError::Server { code: 70, .. }) => (Some(false), None),
+                Err(_) => (None, None),
+            };
+            let can_follow = !ctl.is_offline() && ctl.window_shown();
+            if !ctl.is_offline() && let Some(liked) = liked {
+                let out = ctl.likes.likes.borrow_mut().read_song_outcome(&id, liked, mark);
+                match out {
+                    ReadSong::Turned => ctl.bar_heart_heard(&id, liked, song.as_ref()),
+                    ReadSong::Stale if !retried && can_follow => return ctl.read_hint_song(id, true),
+                    ReadSong::Same | ReadSong::Stale => {}
+                }
+            }
+            let again = ctl.likes.inbox.borrow_mut().finished(&id, can_follow);
+            if again { ctl.read_hint_song(id, false); }
+        });
     }
 
     /// The heart of the song `id` where it is known without the song (B1): the person's own
@@ -444,6 +488,9 @@ impl Controller {
                 };
                 let acts = ctl.likes.likes.borrow_mut().result(&id, write, outcome);
                 ctl.like_acts(acts);
+                if outcome == Outcome::Done {
+                    ctl.link_like_settled(&id);
+                }
             },
         );
     }

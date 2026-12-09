@@ -2822,3 +2822,144 @@ fn c66_an_edit_waiting_at_sign_out_says_nothing_after() {
     rig.settle();
     assert_eq!(rig.toast(), "");
 }
+
+#[test]
+fn c70_only_settled_likes_enter_outbox_and_bulk_collapses_to_all() {
+    use nexus_core::link::message::LikeHint;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let take = |after_ms: u64| ctl.link.like_outbox.borrow_mut().take(crate::nexus::link_now_ms() + after_ms, 1);
+
+    // Offline press: nothing enters outbox.
+    ctl.settings.borrow_mut().offline = true;
+    ctl.toggle_song_star(&song("alder"));
+    rig.settle();
+    assert_eq!(take(200), None, "offline must not queue a hint");
+    ctl.settings.borrow_mut().offline = false;
+    ctl.likes_reconnected();
+    rig.until("reconnected press settled", |_| rig.lib().liked == ids(&["alder"]));
+    rig.settle();
+    assert_eq!(take(200), Some(LikeHint::Songs(vec!["alder".into()])), "settled online write queues hint");
+
+    // Server refusal: nothing enters outbox.
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song("birch"));
+    assert_eq!(take(200), None, "never sent at the press before server answers");
+    let refused = rig.held("/rest/star");
+    rig.release(refused, Release::Refuse(50));
+    rig.settle();
+    assert_eq!(take(200), None, "refused write must not queue a hint");
+
+    // Unknown outcome (garbage/network error): nothing enters outbox before the check + retry settles.
+    rig.hold("/rest/star", 1);
+    rig.hold("/rest/getSong", 1);
+    ctl.toggle_song_star(&song("cedar"));
+    let dropped = rig.held("/rest/star");
+    rig.release(dropped, Release::Garbage);
+    let check = rig.held("/rest/getSong");
+    assert_eq!(take(200), None, "unknown outcome must not queue a hint");
+    rig.release(check, Release::Answer);
+    rig.until("cedar retry settled", |_| !ctl.like_pending("cedar"));
+    rig.settle();
+    assert_eq!(take(1_500), Some(LikeHint::Songs(vec!["cedar".into()])), "retry Done queues hint");
+
+    // 5+ settled songs collapse to All.
+    let batch: Vec<Song> = (0..6).map(|n| song(&format!("s{n}"))).collect();
+    ctl.press_likes(&batch, true);
+    rig.until("all 6 settled", |_| batch.iter().all(|s| !ctl.like_pending(&s.id)));
+    rig.settle();
+    assert_eq!(take(2_500), Some(LikeHint::All), ">4 settled songs collapse to All");
+}
+
+#[test]
+fn c70_received_hint_updates_bar_open_album_and_liked_page_without_loop_or_disturbing_pending() {
+    use nexus_core::link::message::LikeHint;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let outbox_empty = || ctl.link.like_outbox.borrow().next_ms(0).is_none();
+    rig.lib().album = ids(&["alder", "birch", "cedar"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch", "cedar"]);
+    on_bar(ctl, "birch");
+    let player = ctl.ui.global::<ui::Player>();
+    assert!(!player.get_track().starred && !row_heart(&rig, "birch"));
+
+    // Peer likes birch -> 1 getSong updates bar heart + album row heart, zero outgoing hints (R5).
+    rig.lib().liked = ids(&["birch"]);
+    let before = rig.asked("/rest/getSong");
+    ctl.like_hint_received(LikeHint::Songs(vec!["birch".into()]));
+    rig.until("bar and album row follow like hint", |_| player.get_track().starred && row_heart(&rig, "birch"));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), before + 1);
+    assert!(outbox_empty(), "receiving a hint must never send a hint");
+
+    // Open Liked songs page -> peer unlikes birch -> row disappears and bar heart clears.
+    rig.open_read(Route::Liked, &["birch"]);
+    rig.lib().liked.clear();
+    ctl.like_hint_received(LikeHint::Songs(vec!["birch".into()]));
+    rig.until("liked page and bar follow unlike hint", |_| rig.shown().is_empty() && !player.get_track().starred);
+    rig.settle();
+    assert!(outbox_empty(), "receiving unlike hint must never send a hint");
+
+    // Pending own press (including dimmed heart): hint is ignored, zero getSong calls.
+    rig.open_read(Route::Album("a".into()), &["alder", "birch", "cedar"]);
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song("cedar"));
+    let write = rig.held("/rest/star");
+    assert!(ctl.like_pending("cedar") && row_heart(&rig, "cedar"));
+    let asked = rig.asked("/rest/getSong");
+    ctl.like_hint_received(LikeHint::Songs(vec!["cedar".into()]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), asked, "pending own press ignores peer hint");
+    assert!(row_heart(&rig, "cedar"));
+    rig.release(write, Release::Answer);
+    rig.until("cedar settled", |_| !ctl.like_pending("cedar"));
+}
+
+#[test]
+fn c70_hint_reading_beaten_by_concurrent_reading_retries_once_and_settles() {
+    use nexus_core::link::message::LikeHint;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder", "birch"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch"]);
+    rig.open_read(Route::Liked, &[]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch"]);
+
+    // Hold the hint's getSong; meanwhile a concurrent reading completes with the old state,
+    // advancing Likes's mark so the hint's first getSong comes back Stale -> retries once.
+    rig.hold("/rest/getSong", 1);
+    rig.lib().liked = ids(&["birch"]);
+    ctl.like_hint_received(LikeHint::Songs(vec!["birch".into()]));
+    let first = rig.held("/rest/getSong");
+    // Simulate a concurrent reading of Liked songs completing while the hint read is out.
+    ctl.took_liked(&[], false);
+    let before = rig.asked("/rest/getSong");
+    rig.release(first, Release::Answer);
+    rig.until("retry updates album row heart", |_| row_heart(&rig, "birch"));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), before + 1, "retried exactly once on Stale");
+}
+
+#[test]
+fn c70_bulk_all_hint_reads_open_liked_list_and_wakes_bar_heart() {
+    use nexus_core::link::message::LikeHint;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    on_bar(ctl, "birch");
+    ctl.bar_heart_look();
+    rig.until("initial bar read", |_| rig.asked("/rest/getSong") == 1);
+    rig.open_read(Route::Liked, &[]);
+    let lists_before = rig.asked("/rest/getStarred2");
+    let songs_before = rig.asked("/rest/getSong");
+
+    // 2 s later (< 30 s periodic pace): All hint reads Liked songs AND wakes bar heart.
+    rig.later(2_000);
+    rig.lib().liked = ids(&["birch", "cedar"]);
+    ctl.like_hint_received(LikeHint::All);
+    ctl.bar_heart_look();
+    rig.until("liked list and bar heart updated", |_| {
+        rig.shown() == ids(&["birch", "cedar"]) && ctl.ui.global::<ui::Player>().get_track().starred
+    });
+    assert!(rig.asked("/rest/getStarred2") > lists_before);
+    assert!(rig.asked("/rest/getSong") > songs_before, "BarHeart woken inside 30 s pace");
+}

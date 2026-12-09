@@ -655,11 +655,7 @@ pub const BULK_HINT_PACE_MS: u64 = crate::own_lists::FRESH_MS;
 
 /// Coalesces and paces outgoing like hints after the music server confirms writes (C70).
 #[derive(Debug, Clone, Default)]
-pub struct LikeOutbox {
-    pending: Option<crate::link::message::LikeHint>,
-    since_ms: u64,
-    sent: [Option<u64>; 2],
-}
+pub struct LikeOutbox { pending: Option<crate::link::message::LikeHint>, since_ms: u64, sent: [Option<u64>; 2] }
 
 impl LikeOutbox {
     pub fn note(&mut self, id: &str, now_ms: u64) {
@@ -680,19 +676,13 @@ impl LikeOutbox {
 
     pub fn take(&mut self, now_ms: u64, peer_count: usize) -> Option<crate::link::message::LikeHint> {
         self.pending.as_ref()?;
-        if peer_count == 0 || now_ms.saturating_sub(self.since_ms) > LIKE_EXPIRE_MS {
-            self.pending = None;
-            return None;
-        }
+        if peer_count == 0 || now_ms.saturating_sub(self.since_ms) > LIKE_EXPIRE_MS { self.pending = None; return None; }
         if now_ms < self.ready_ms() { return None; }
         self.sent = [self.sent[1], Some(now_ms)];
         self.pending.take()
     }
 
-    pub fn next_ms(&self, now_ms: u64) -> Option<u64> {
-        self.pending.as_ref().map(|_| self.ready_ms().max(now_ms))
-    }
-
+    pub fn next_ms(&self, now_ms: u64) -> Option<u64> { self.pending.as_ref().map(|_| self.ready_ms().max(now_ms)) }
     pub fn clear(&mut self) { self.pending = None; }
 }
 
@@ -701,25 +691,19 @@ pub enum LikeInboxAct { Ignore, ReadSongs(Vec<String>), ReadList }
 
 /// Deduplicates and bounds music-server reads triggered by peer like hints (C70).
 #[derive(Debug, Clone, Default)]
-pub struct LikeInbox {
-    inflight: HashMap<String, bool>,
-    last_list_ms: Option<u64>,
-}
+pub struct LikeInbox { inflight: HashMap<String, bool>, last_list_ms: Option<u64> }
 
 impl LikeInbox {
     pub fn receive(
-        &mut self, hint: crate::link::message::LikeHint, now_ms: u64, shown: bool, offline: bool,
-        pending: &dyn Fn(&str) -> bool,
+        &mut self, hint: crate::link::message::LikeHint, now_ms: u64, shown: bool, offline: bool, pending: &dyn Fn(&str) -> bool,
     ) -> LikeInboxAct {
         use crate::link::message::{LikeHint, MAX_HINT_IDS};
         if offline || !shown { return LikeInboxAct::Ignore; }
-        let bulk = |last: &mut Option<u64>| {
-            if last.is_some_and(|at| now_ms.saturating_sub(at) < BULK_HINT_PACE_MS) {
-                LikeInboxAct::Ignore
-            } else {
-                *last = Some(now_ms);
-                LikeInboxAct::ReadList
-            }
+        let bulk = |last: &mut Option<u64>| if last.is_some_and(|at| now_ms.saturating_sub(at) < BULK_HINT_PACE_MS) {
+            LikeInboxAct::Ignore
+        } else {
+            *last = Some(now_ms);
+            LikeInboxAct::ReadList
         };
         let LikeHint::Songs(ids) = hint else { return bulk(&mut self.last_list_ms) };
         let mut start = Vec::new();
@@ -734,19 +718,13 @@ impl LikeInbox {
         LikeInboxAct::ReadSongs(start)
     }
 
-    pub fn finished(&mut self, id: &str) -> bool {
-        if self.inflight.get(id) == Some(&true) {
-            self.inflight.insert(id.to_string(), false);
-            return true;
-        }
+    pub fn finished(&mut self, id: &str, can_follow: bool) -> bool {
+        if can_follow && self.inflight.get(id) == Some(&true) { self.inflight.insert(id.to_string(), false); return true; }
         self.inflight.remove(id);
         false
     }
 
-    pub fn forget(&mut self) {
-        self.inflight.clear();
-        self.last_list_ms = None;
-    }
+    pub fn forget(&mut self) { self.inflight.clear(); self.last_list_ms = None; }
 }
 
 #[cfg(test)]

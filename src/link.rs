@@ -198,6 +198,8 @@ pub(crate) struct Link {
     refusals_file: RefCell<Option<std::path::PathBuf>>,
     /// C37 R5: the serial of the line refusal last recorded.
     line_refusal_seen: Cell<Option<nexus_core::nexus::client::LineRefusal>>,
+    pub(crate) like_outbox: RefCell<nexus_core::likes::LikeOutbox>,
+    like_timer: slint::Timer,
 }
 
 /// C37 R5: a refusal of the line's opening, as a line of the refusals record: when, the
@@ -295,6 +297,8 @@ impl Link {
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
             line_refusal_seen: Cell::new(None),
+            like_outbox: RefCell::default(),
+            like_timer: slint::Timer::default(),
         }
     }
 
@@ -319,6 +323,7 @@ pub(crate) fn ingress(effect: LineEffect) {
                 ctl.remember_link_kinds(&ready.places);
                 ctl.link.news.borrow_mut().forget();
                 ctl.link.telling.borrow_mut().clear();
+                ctl.link_clear_likes();
                 ctl.link_turn(|device, turn| device.ready(line, ready, turn.now_ms));
                 ctl.link_host_step();
             });
@@ -332,6 +337,7 @@ pub(crate) fn ingress(effect: LineEffect) {
         LineEffect::Cancel { line } => {
             let at_ms = crate::nexus::link_now_ms();
             post(move |ctl| {
+                ctl.link_clear_likes();
                 ctl.link_turn(|device, _| device.close(line, at_ms));
                 ctl.link_host_step();
             });
@@ -545,6 +551,39 @@ impl Controller {
             self.link_host_control();
         }
         self.link_host_step();
+        if self.link.like_outbox.borrow().next_ms(0).is_some() {
+            self.link_flush_likes();
+        }
+    }
+
+    pub(crate) fn link_clear_likes(&self) {
+        self.link.like_outbox.borrow_mut().clear();
+        self.link.like_timer.stop();
+    }
+
+    pub(crate) fn link_like_settled(self: &Rc<Self>, id: &str) {
+        if !enabled() || self.is_offline() || self.link.device.is_none() { return; }
+        let now = crate::nexus::link_now_ms();
+        self.link.like_outbox.borrow_mut().note(id, now);
+        self.link_arm_like_flush(now);
+    }
+
+    fn link_arm_like_flush(&self, now: u64) {
+        let Some(at) = self.link.like_outbox.borrow().next_ms(now) else { return self.link.like_timer.stop() };
+        let wait = std::time::Duration::from_millis(at.saturating_sub(now).max(1));
+        self.link.like_timer.start(slint::TimerMode::SingleShot, wait, || { crate::controller::with(|ctl| ctl.link_flush_likes()); });
+    }
+
+    pub(crate) fn link_flush_likes(self: &Rc<Self>) {
+        if self.is_offline() { return self.link_clear_likes(); }
+        let now = crate::nexus::link_now_ms();
+        let effects = self.link_with(&Songs::default(), |device, turn| {
+            let peers = device.rows(turn.now_ms, &authorized);
+            let Some(hint) = self.link.like_outbox.borrow_mut().take(turn.now_ms, peers.len()) else { return Vec::new() };
+            peers.into_iter().filter_map(|row| device.send_like_hint(row.peer, nonce()?, &hint, turn)).collect()
+        }).unwrap_or_default();
+        if !effects.is_empty() { self.link_effects(effects); }
+        self.link_arm_like_flush(now);
     }
 
     fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, can_publish: bool)
@@ -642,6 +681,7 @@ impl Controller {
                         self.link_press_notice(&refusal.said);
                     }
                 }
+                LiveEffect::LikeHint { hint, .. } => self.like_hint_received(hint),
                 LiveEffect::Answered { .. } | LiveEffect::VolumeApplied { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
                 | LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => {}
             }
@@ -1192,6 +1232,7 @@ impl Controller {
             self.link.kept.borrow_mut().clear();
             self.link.after_undo.take();
             self.hide_press_notice();
+            self.link_clear_likes();
             self.link_let_go();
         }
         // Another account's refusals go with it (review M1): this account's are read. Followed

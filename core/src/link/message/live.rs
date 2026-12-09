@@ -23,17 +23,13 @@ pub enum LikeHint { Songs(Vec<String>), All }
 impl LikeHint {
     pub fn merge(self, other: Self) -> Self {
         let (Self::Songs(mut a), Self::Songs(b)) = (self, other) else { return Self::All };
-        for id in b {
-            if !a.contains(&id) { a.push(id); }
-        }
+        for id in b { if !a.contains(&id) { a.push(id); } }
         if a.len() > MAX_HINT_IDS { Self::All } else { Self::Songs(a) }
     }
 
     pub fn payload(&self) -> Option<Payload> {
         let value = match self {
-            Self::Songs(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => {
-                json!({"t": "like", "v": 1, "ids": ids})
-            }
+            Self::Songs(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => json!({"t": "like", "v": 1, "ids": ids}),
             Self::All => json!({"t": "like", "v": 1, "all": true}),
             _ => return None,
         };
@@ -43,8 +39,7 @@ impl LikeHint {
 
     pub fn read(payload: &Payload) -> Option<Self> {
         let bytes = payload.bytes();
-        if bytes.len() > MOST_LIKE_HINT { return None; }
-        let fields = fields(bytes)?;
+        let fields = (bytes.len() <= MOST_LIKE_HINT).then(|| fields(bytes))??;
         if fields.get("t")?.as_str()? != "like" || fields.get("v")?.as_u64()? != 1 { return None; }
         match (fields.get("ids"), fields.get("all")) {
             (Some(Value::Array(raw)), None) if !raw.is_empty() && raw.len() <= MAX_HINT_IDS => {

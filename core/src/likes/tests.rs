@@ -712,8 +712,14 @@ fn c70_inbox_bounds_inflight_follows_up_like_then_unlike_and_respects_pending_hi
     // One reading per song out at a time; a second hint while out triggers one follow-up on finish.
     assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 200, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
     assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 250, true, false, &none), LikeInboxAct::Ignore);
-    assert!(inbox.finished("a"), "follow-up owed for second hint");
-    assert!(!inbox.finished("a"), "done once follow-up completes");
+    assert!(inbox.finished("a", true), "follow-up owed for second hint");
+    assert!(!inbox.finished("a", true), "done once follow-up completes");
+    // A second hint while hidden/offline does not leak the inflight slot when finished(can_follow=false).
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 260, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 270, true, false, &none), LikeInboxAct::Ignore);
+    assert!(!inbox.finished("a", false), "no follow-up and slot cleared when hidden/offline");
+    assert_eq!(inbox.receive(LikeHint::Songs(vec!["a".into()]), 280, true, false, &none), LikeInboxAct::ReadSongs(vec!["a".into()]));
+    assert!(!inbox.finished("a", true));
     // Cap of 4 in-flight: 5th song escalates to ReadList, paced by BULK_HINT_PACE_MS.
     assert_eq!(
         inbox.receive(LikeHint::Songs(vec!["s1".into(), "s2".into(), "s3".into(), "s4".into()]), 1_000, true, false, &none),

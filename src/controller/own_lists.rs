@@ -681,6 +681,15 @@ impl Controller {
         }
     }
 
+    pub(crate) fn like_hint_read_list(self: &Rc<Self>, list_known: bool) {
+        let on_screen = self.on_screen_key().as_deref() == Some(LIKED);
+        if !on_screen && !list_known && !self.cache.borrow().contains_key(LIKED) { return; }
+        let moment = if on_screen { Moment::Changed } else { Moment::Playing };
+        if let Some(ticket) = self.list_ask(LIKED, moment) {
+            self.read_list(Route::Liked, LIKED.to_string(), ticket, Stage::of(ticket, Stage::List));
+        }
+    }
+
     /// The page on screen is not an own list: nothing is checked.
     pub(super) fn left_own_lists(&self) {
         *self.own_lists.shown.borrow_mut() = None;
