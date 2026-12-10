@@ -46,6 +46,10 @@ pub const RESOLUTION_WAIT_SECONDS: u64 = 5 * 60;
 pub const RUNNING_PER_ACCOUNT: usize = 1;
 pub const RUNNING_MAX: usize = 4;
 pub const WAITING_MAX: usize = 16;
+pub const QUEUE_PER_ACCOUNT: usize = 500;
+pub const QUEUE_MAX: usize = 2_000;
+pub const QUEUE_FAILED_MAX: usize = 50;
+pub const QUEUE_FAILED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const KEPT_ALBUMS: usize = 500;
 pub const KEPT_ARTISTS: usize = 200;
 pub const OFFER_LIFETIME_SECONDS: i64 = 3600;
@@ -274,6 +278,8 @@ pub enum Call {
     ResolveBatchLine { job: JobId, index: u16, release: Option<MusicBrainzId> },
     Begin { request_id: RequestId, change: Change },
     After { job: JobId },
+    Queue { after: Option<PageCursor> },
+    CancelQueued { job: JobId },
 }
 
 impl Value for Call {
@@ -305,6 +311,8 @@ impl Value for Call {
             },
             "begin" => Self::Begin { request_id: fields.get("request_id")?, change: object_json(raw_member(&fields, "change")?)? },
             "after" => Self::After { job: member(&fields, "job")? },
+            "queue" => Self::Queue { after: after()? },
+            "cancel_queued" => Self::CancelQueued { job: member(&fields, "job")? },
             _ => return Err(BadMessage::Form),
         };
         call.check().map_err(BadMessage::from)?;
@@ -833,6 +841,13 @@ pub enum Answer {
         #[serde(deserialize_with = "Deserialize::deserialize")]
         next: Option<PageCursor>,
     },
+    Queue {
+        #[serde(deserialize_with = "objects")]
+        items: Vec<QueuedItem>,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        next: Option<PageCursor>,
+    },
+    QueueCancelled,
     BatchLines {
         #[serde(deserialize_with = "objects")]
         lines: Vec<BatchLineView>,
@@ -931,6 +946,46 @@ pub struct AskedRelease {
 }
 
 impl AskedRelease {
+    fn valid(&self) -> bool {
+        safe_text(&self.title, NAME_MAX_BYTES)
+            && safe_text(&self.artist, NAME_MAX_BYTES)
+            && safe_text(&self.cover, COVER_MAX_BYTES)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedKind {
+    Album,
+    Artist,
+    Cancel,
+    Releases,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum QueueState {
+    Working,
+    Queued,
+    Failed { reason: Refusal },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedItem {
+    pub job: JobId,
+    pub kind: QueuedKind,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub release: Option<MusicBrainzId>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub artist_id: Option<MusicBrainzId>,
+    pub title: String,
+    pub artist: String,
+    pub cover: String,
+    #[serde(deserialize_with = "object")]
+    pub state: QueueState,
+}
+
+impl QueuedItem {
     fn valid(&self) -> bool {
         safe_text(&self.title, NAME_MAX_BYTES)
             && safe_text(&self.artist, NAME_MAX_BYTES)
@@ -1143,7 +1198,7 @@ macro_rules! redact_debug {
     };
 }
 
-redact_debug!(Search, BatchLine, Answer, AlbumView, ArtistView, SingleView, PendingView, BatchAlbum, AskedRelease);
+redact_debug!(Search, BatchLine, Answer, AlbumView, ArtistView, SingleView, PendingView, BatchAlbum, AskedRelease, QueuedItem);
 
 fn safe_text(text: &str, max_bytes: usize) -> bool {
     text.len() <= max_bytes && !text.chars().any(char::is_control)
@@ -1258,6 +1313,11 @@ impl Answer {
                 require(rows.iter().all(AskedRelease::valid))?;
                 check_items(rows)
             }
+            Self::Queue { items, next } => {
+                check_page(items.len(), PAGE_MAX_ITEMS, *next)?;
+                require(items.iter().all(QueuedItem::valid))?;
+                check_items(items)
+            }
             Self::BatchLines { lines, next } => {
                 check_page(lines.len(), PAGE_MAX_ITEMS, *next)?;
                 require(lines.iter().all(BatchLineView::valid)
@@ -1279,6 +1339,7 @@ impl Answer {
             Self::ReleasesOf { .. } | Self::Listed { .. } => &["releases"],
             Self::BatchLines { .. } => &["lines"],
             Self::AskedHistory { .. } => &["rows"],
+            Self::Queue { .. } => &["items"],
             _ => &[],
         }
     }
@@ -1962,7 +2023,7 @@ impl<'a> BackendLidarr<'a> {
     }
 
     fn ask_in_mode<T>(&self, call: Call, mode: CallMode, turn: Turn, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
-        let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
+        let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. } | Call::CancelQueued { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
         let first = (self.clock)();
@@ -2119,6 +2180,25 @@ impl<'a> BackendLidarr<'a> {
         self.pages(|after| Call::AskedHistory { after }, |answer| match answer {
             Answer::AskedHistory { rows, next } => Some((rows, next)),
             _ => None,
+        })
+    }
+
+    /// Server-queued, working, and recent failed single jobs for this account.
+    /// An older server that does not know `queue` answers Malformed: treat as empty.
+    pub fn queue(&self) -> Result<Vec<QueuedItem>, RequestError> {
+        match self.pages(|after| Call::Queue { after }, |answer| match answer {
+            Answer::Queue { items, next } => Some((items, next)),
+            _ => None,
+        }) {
+            Err(RequestError::Refused(Refusal::Malformed)) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    /// Cancel a single job still waiting in the server queue (SQLite only, no Lidarr).
+    pub fn cancel_queued(&self, job: JobId) -> Result<(), RequestError> {
+        self.ask(Call::CancelQueued { job }, |answer| {
+            matches!(answer, Answer::QueueCancelled).then_some(())
         })
     }
 
@@ -2424,6 +2504,46 @@ mod tests {
         let history = reply(Answer::AskedHistory { rows: vec![asked.clone()], next: None });
         assert_eq!(read_reply(200, write_reply(&history).unwrap().bytes()), Ok(history));
 
+        let queued = QueuedItem {
+            job: job(), kind: QueuedKind::Album, release: Some(id(2)), artist_id: Some(id(1)),
+            title: "Glass Orchard".into(), artist: "Quillon Vane".into(), cover: String::new(),
+            state: QueueState::Queued,
+        };
+        assert!(!format!("{queued:?}").contains("Glass Orchard") && !format!("{queued:?}").contains("Quillon Vane"));
+        let mut bad = queued.clone();
+        bad.title = "bad\ntitle".into();
+        assert_eq!(write_reply(&reply(Answer::Queue { items: vec![bad], next: None })).map(drop), Err(WireError::Bounds));
+        let mut huge = queued.clone();
+        huge.cover = "a".repeat(ITEM_MAX_BYTES);
+        assert_eq!(write_reply(&reply(Answer::Queue { items: vec![huge], next: None })).map(drop), Err(WireError::TooLarge));
+        assert_eq!(write_reply(&reply(Answer::Queue { items: vec![queued.clone(); PAGE_MAX_ITEMS + 1], next: None })).map(drop), Err(WireError::Bounds));
+
+        let old_server = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| transport(Answer::Refused { reason: Refusal::Malformed }),
+            |_| Ok(()), |_, _| Ok(()), || Ok(request_id()),
+        );
+        assert_eq!(old_server.queue(), Ok(Vec::new()));
+
+        let page_item = queued.clone();
+        let new_server = BackendLidarr::new(
+            message(Call::Status).head,
+            move |_, body, _| match read_call(body).unwrap().call {
+                Call::Queue { after: None } => transport(Answer::Queue { items: vec![page_item.clone()], next: cursor(1) }),
+                Call::Queue { after: Some(_) } => transport(Answer::Queue {
+                    items: vec![QueuedItem { state: QueueState::Failed { reason: Refusal::LidarrUnavailable }, ..page_item.clone() }],
+                    next: None,
+                }),
+                Call::CancelQueued { job: j } if j == job() => transport(Answer::QueueCancelled),
+                Call::CancelQueued { .. } => transport(Answer::Refused { reason: Refusal::NoLongerListed }),
+                _ => panic!("unexpected call"),
+            },
+            |_| Ok(()), |_, _| Ok(()), || Ok(request_id()),
+        );
+        assert_eq!(new_server.queue().unwrap().len(), 2);
+        assert_eq!(new_server.cancel_queued(job()), Ok(()));
+        assert_eq!(new_server.cancel_queued(JobId(NonZeroU64::new(99).unwrap())), Err(RequestError::Refused(Refusal::NoLongerListed)));
+
         let read = AttributionRead { head: message(Call::Status).head, after: None };
         let body = write_attribution(&read).unwrap();
         assert_eq!(read_attribution(body.bytes()), Ok(read));
@@ -2495,6 +2615,7 @@ mod tests {
             Call::BatchLines { job: job(), after: cursor(8) },
             Call::ResolveBatchLine { job: job(), index: 1, release: Some(id(8)) },
             Call::ResolveBatchLine { job: job(), index: 2, release: None },
+            Call::Queue { after: None }, Call::Queue { after: cursor(9) }, Call::CancelQueued { job: job() },
         ];
         for call in calls.into_iter().chain(changes.into_iter().map(|change| Call::Begin { request_id: request_id(), change })) {
             let sent = message(call);
@@ -2538,6 +2659,15 @@ mod tests {
                 next: None,
             },
             Answer::BatchResolutionAccepted, Answer::Begun { job: job() }, Answer::Working,
+            Answer::Queue {
+                items: vec![
+                    QueuedItem { job: job(), kind: QueuedKind::Album, release: Some(id(2)), artist_id: Some(id(1)), title: "At Dawn".into(), artist: "Marrow Lake".into(), cover: String::new(), state: QueueState::Working },
+                    QueuedItem { job: job(), kind: QueuedKind::Artist, release: None, artist_id: Some(id(1)), title: String::new(), artist: "Marrow Lake".into(), cover: String::new(), state: QueueState::Queued },
+                    QueuedItem { job: job(), kind: QueuedKind::Album, release: Some(id(3)), artist_id: Some(id(1)), title: "Salt".into(), artist: "Marrow Lake".into(), cover: String::new(), state: QueueState::Failed { reason: Refusal::LidarrUnavailable } },
+                ],
+                next: cursor(3),
+            },
+            Answer::QueueCancelled,
             Answer::Failed { reason: Refusal::LidarrRefused }, Answer::Refused { reason: Refusal::SwitchedOff },
         ];
         let replies = answers.into_iter().chain(done.into_iter().map(|result| Answer::Done { result })).map(reply)

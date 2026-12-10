@@ -266,6 +266,10 @@ struct LidarrState {
     second_artist: bool,
     other_monitored: bool,
     dirty_names: bool,
+    fail_artist_list: bool,
+    extra_albums: Vec<(i64, String, String, bool)>,
+    new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
+    monitored_order: Vec<i64>,
     calls: Vec<String>,
 }
 
@@ -309,6 +313,10 @@ impl MockLidarr {
                             }
                         }
                         assert!(incoming.headers.get("x-api-key").is_some_and(|key| key == TEST_KEY));
+                        if incoming.method == "GET" && incoming.target == "/api/v1/artist" && lock(&available).fail_artist_list {
+                            lock(&available).calls.push("GET artist".into());
+                            continue;
+                        }
                         let body = mock(&incoming, &mut lock(&available));
                         let matches = |held| held == Some((incoming.method.as_str(), incoming.target.as_str()));
                         if matches(*lock(&blocked.0)) {
@@ -395,8 +403,50 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
     other_album["title"] = json!("Quiet Coast");
     other_album["artist"] = other_artist.clone();
     other_album["foreignAlbumId"] = json!("10000000-0000-0000-0000-000000000222");
+    let extra_record = |id: i64, mbid: &str, title: &str, monitored: bool, artist_id: i64, artist_obj: &Value| {
+        let mut r = album(monitored);
+        r["id"] = json!(id);
+        r["title"] = json!(title);
+        r["foreignAlbumId"] = json!(mbid);
+        r["artistId"] = json!(artist_id);
+        r["artist"] = artist_obj.clone();
+        r
+    };
+    let cinder_artist = |added: bool| json!({
+        "id": if added { 7 } else { 0 }, "monitored": added, "artistName": "Cinder Harbor",
+        "foreignArtistId": "30000000-0000-0000-0000-000000000007", "monitorNewItems": "all", "metadataProfileId": 1
+    });
     match (request.method.as_str(), target) {
         ("GET", "system/status") => json!({"version":"2.0.0"}),
+        ("GET", "rootfolder") => json!([{"id":1,"path":"/music","defaultQualityProfileId":1,"defaultMetadataProfileId":1,"defaultMonitorOption":"all","defaultNewItemMonitorOption":"all"}]),
+        ("GET", "metadataprofile") if !state.single_mode => json!([{"id":1,"name":"Standard","primaryAlbumTypes":[{"allowed":true,"albumType":{"name":"Album"}}]}]),
+        ("GET", "album/lookup?term=Extra") => json!(state.extra_albums.iter().map(|(id, mbid, title, m)| extra_record(*id, mbid, title, *m, 5, &artist)).collect::<Vec<_>>()),
+        ("GET", "album/lookup?term=Cinder") => {
+            let Some((added, albums)) = &state.new_artist_albums else { return json!([]) };
+            let ca = cinder_artist(*added);
+            json!(albums.iter().map(|(id, mbid, title, m)| extra_record(if *added { *id } else { 0 }, mbid, title, *m, if *added { 7 } else { 0 }, &ca)).collect::<Vec<_>>())
+        }
+        ("POST", "artist") => {
+            let input: Value = serde_json::from_slice(&request.body).unwrap();
+            if let Some((added, albums)) = &mut state.new_artist_albums {
+                *added = true;
+                let wanted: Vec<_> = input["addOptions"]["albumsToMonitor"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).collect();
+                for (id, mbid, _, monitored) in albums.iter_mut() {
+                    if wanted.contains(&mbid.as_str()) {
+                        *monitored = true;
+                        state.monitored_order.push(*id);
+                    }
+                }
+            }
+            cinder_artist(true)
+        }
+        ("GET", "artist/7") => cinder_artist(true),
+        ("GET", "album?artistId=7") => {
+            let Some((added, albums)) = &state.new_artist_albums else { return json!([]) };
+            let ca = cinder_artist(*added);
+            json!(albums.iter().map(|(id, mbid, title, m)| extra_record(*id, mbid, title, *m, 7, &ca)).collect::<Vec<_>>())
+        }
         ("GET", "album") => {
             let mut current = release(state.monitored);
             current["statistics"]["trackFileCount"] = json!(u8::from(state.arrived));
@@ -414,7 +464,13 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             json!({"fixture":"artist lookup failed during settling"}),
         ("GET", "artist") if state.second_artist => json!([artist, other_artist]),
         ("GET", "album?artistId=6") if state.second_artist => json!([other_album]),
-        ("GET", "artist") => json!([artist]),
+        ("GET", "artist") => {
+            let mut list = vec![artist];
+            if state.new_artist_albums.as_ref().is_some_and(|(added, _)| *added) {
+                list.push(cinder_artist(true));
+            }
+            json!(list)
+        }
         ("GET", "artist/5") => artist,
         ("GET", "artist/6") if state.second_artist => other_artist,
         ("GET", "command") => json!([]),
@@ -433,10 +489,29 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             }
             json!([offer])
         }
-        ("GET", "album?artistId=5") => json!([release(state.monitored)]),
+        ("GET", "album?artistId=5") => {
+            let mut list = vec![release(state.monitored)];
+            list.extend(state.extra_albums.iter().map(|(id, mbid, title, m)| extra_record(*id, mbid, title, *m, 5, &artist)));
+            json!(list)
+        }
         ("GET", "album/9") => release(state.monitored),
+        ("GET", album_path) if album_path.starts_with("album/") => {
+            let wanted: i64 = album_path.strip_prefix("album/").unwrap().parse().unwrap();
+            if let Some((id, mbid, title, m)) = state.extra_albums.iter().find(|(id, ..)| *id == wanted) {
+                extra_record(*id, mbid, title, *m, 5, &artist)
+            } else if let Some((added, albums)) = &state.new_artist_albums
+                && let Some((id, mbid, title, m)) = albums.iter().find(|(id, ..)| *id == wanted)
+            {
+                extra_record(*id, mbid, title, *m, 7, &cinder_artist(*added))
+            } else {
+                panic!("unexpected album id {wanted}");
+            }
+        }
         ("GET", "wanted/missing?includeArtist=true&page=1&pageSize=500") => {
             let mut found: Vec<_> = (state.monitored && !state.arrived).then(|| release(true)).into_iter().collect();
+            for (id, mbid, title, m) in &state.extra_albums {
+                if *m { found.push(extra_record(*id, mbid, title, true, 5, &artist)); }
+            }
             if state.ambiguous_pending_number {
                 let mut competing = album(true);
                 competing["foreignAlbumId"] = json!("10000000-0000-0000-0000-000000000999");
@@ -454,19 +529,32 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
         ("PUT", "album/monitor") => {
             let input: Value = serde_json::from_slice(&request.body).unwrap();
             let monitored = input["monitored"].as_bool().unwrap();
-            if state.second_artist && input["albumIds"] == json!([10]) {
+            let ids: Vec<i64> = input["albumIds"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            if state.second_artist && ids == [10] {
                 state.other_monitored = monitored;
+            } else if ids.len() == 1 && let Some(row) = state.extra_albums.iter_mut().find(|(id, ..)| *id == ids[0]) {
+                row.3 = monitored;
+                if monitored { state.monitored_order.push(ids[0]); }
+            } else if ids.len() == 1 && let Some((_, albums)) = &mut state.new_artist_albums
+                && let Some(row) = albums.iter_mut().find(|(id, ..)| *id == ids[0])
+            {
+                row.3 = monitored;
+                if monitored { state.monitored_order.push(ids[0]); }
             } else {
-                assert_eq!(input["albumIds"], json!([9]));
+                assert_eq!(ids, [9]);
                 state.monitored = monitored;
+                if monitored { state.monitored_order.push(9); }
             }
             json!({})
         }
         ("POST", "command") => {
             let input: Value = serde_json::from_slice(&request.body).unwrap();
-            if !state.second_artist || input["albumIds"] != json!([10]) {
-                assert_eq!(input["albumIds"], json!([9]));
-            }
+            let ids: Vec<i64> = input["albumIds"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+            let known = ids == [9]
+                || (state.second_artist && ids == [10])
+                || (ids.len() == 1 && state.extra_albums.iter().any(|(id, ..)| *id == ids[0]))
+                || (ids.len() == 1 && state.new_artist_albums.as_ref().is_some_and(|(_, a)| a.iter().any(|(id, ..)| *id == ids[0])));
+            assert!(known, "unexpected albumIds in command: {ids:?}");
             assert_eq!(input["name"], "AlbumSearch");
             json!({"id":100})
         }
@@ -876,7 +964,7 @@ fn a_finished_job_releases_its_worker_before_reporting_completion() {
     let change = cancelled();
     let plan = Plan::resolve(&change, &Books::default(), actor, [0; 32], 0).unwrap();
     let job = enqueue(
-        &mut keeper, actor, wire::RequestId::new(1).unwrap(), &encode(&change).unwrap(), &plan, false, &rooms,
+        &mut keeper, actor, wire::RequestId::new(1).unwrap(), &change, &encode(&change).unwrap(), &plan, &rooms,
     ).unwrap();
     let row = row_id(job).unwrap();
     let reservation = JobReservation::take(rooms.clone(), row, actor.account.get(), false).unwrap();
@@ -2587,4 +2675,478 @@ fn walk_core_client_against_a_running_server() {
             }
         }
     });
+}
+
+fn extra_mbid(n: u32) -> String {
+    format!("10000000-0000-0000-0000-00000000{:04}", 200 + n)
+}
+
+fn seed_extra(lidarr: &MockLidarr, count: u32) {
+    let mut state = lock(&lidarr.state);
+    state.extra_albums = (1..=count).map(|n| (100 + n as i64, extra_mbid(n), format!("Album {n}"), false)).collect();
+}
+
+fn offers_extra(server: &TestServer, who: &Person) -> Vec<wire::OfferName> {
+    let Answer::FoundAny { albums, next: None } = server.call(who, Call::FindAny { search: Search::new("Extra").unwrap(), after: None }) else {
+        panic!("extra offer search failed");
+    };
+    albums.into_iter().map(|album| album.album).collect()
+}
+
+fn queue_of(server: &TestServer, who: &Person) -> Vec<QueuedItem> {
+    let Answer::Queue { items, next: None } = server.call(who, Call::Queue { after: None }) else {
+        panic!("queue read failed");
+    };
+    items
+}
+
+fn probe_now(server: &TestServer) {
+    let requests = requests_of(server);
+    runtime().block_on(requests.probe_health());
+}
+
+#[test]
+fn rapid_requests_and_second_device_enqueue_and_drain_fifo() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 5);
+    let (server, [admin, member, _]) = TestServer::start("c75-fifo", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let device1 = server.redeem(member, 2, "");
+    let device2 = server.sign_in(SignInCredential::Password {
+        email: device1.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    let offers1 = offers_extra(&server, &device1);
+    let offers2 = offers_extra(&server, &device2);
+
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j1 = begun(server.call(&device1, begin(1, Change::Request { offer: offers1[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    let j2 = begun(server.call(&device1, begin(2, Change::Request { offer: offers1[1].clone() })));
+    let j3 = begun(server.call(&device1, begin(3, Change::Request { offer: offers1[2].clone() })));
+    let j4 = begun(server.call(&device2, begin(4, Change::Request { offer: offers2[3].clone() })));
+    let j5 = begun(server.call(&device2, begin(5, Change::Request { offer: offers2[4].clone() })));
+
+    let shown = queue_of(&server, &device2);
+    assert_eq!(shown.len(), 5);
+    assert_eq!(shown[0].job, j1);
+    assert_eq!(shown[0].state, QueueState::Working);
+    assert_eq!(shown[1..].iter().map(|i| (i.job, i.state)).collect::<Vec<_>>(), [
+        (j2, QueueState::Queued), (j3, QueueState::Queued), (j4, QueueState::Queued), (j5, QueueState::Queued),
+    ]);
+
+    lidarr.hold_response(None);
+    for (who, job) in [(&device1, j1), (&device1, j2), (&device1, j3), (&device2, j4), (&device2, j5)] {
+        assert_eq!(server.done(who, job), Completed::Requested { placed: true });
+    }
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102, 103, 104, 105]);
+    assert!(queue_of(&server, &device1).is_empty());
+}
+
+#[test]
+fn duplicate_press_collapses_across_devices_and_cancel_never_collapses_with_request() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 3);
+    let (server, [admin, member, _]) = TestServer::start("c75-r4", Some(endpoint(lidarr.address)));
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let admin_app = server.admin_app(&page);
+    let device2 = server.sign_in(SignInCredential::Password {
+        email: admin_app.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 6, "");
+    let _ = member;
+    let offers1 = offers_extra(&server, &admin_app);
+    let offers2 = offers_extra(&server, &device2);
+    // First place album 3 so a Cancel for album 3 is valid when it runs.
+    let seed = begun(server.call(&admin_app, begin(100, Change::Request { offer: offers1[2].clone() })));
+    assert_eq!(server.done(&admin_app, seed), Completed::Requested { placed: true });
+    lock(&lidarr.state).monitored_order.clear();
+
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j1 = begun(server.call(&admin_app, begin(1, Change::Request { offer: offers1[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    // Duplicate Request from same device and second device collapses to j2.
+    let j2 = begun(server.call(&admin_app, begin(2, Change::Request { offer: offers1[1].clone() })));
+    assert_eq!(begun(server.call(&admin_app, begin(3, Change::Request { offer: offers1[1].clone() }))), j2);
+    assert_eq!(begun(server.call(&device2, begin(4, Change::Request { offer: offers2[1].clone() }))), j2);
+    assert!(matches!(server.call(&device2, Call::After { job: j2 }), Answer::Working));
+    // R4 direction 1: Cancel for album 2 must NOT collapse into queued Request(album 2).
+    let cancel_after_req = begun(server.call(&page, begin(5, Change::Cancel {
+        album: LidarrNumber::new(102).unwrap(), release: offers1[1].0.clone(),
+    })));
+    assert_ne!(cancel_after_req, j2);
+    // R4 direction 2: Request for album 3 must NOT collapse into queued Cancel(album 3).
+    let cancel_first = begun(server.call(&page, begin(6, Change::Cancel {
+        album: LidarrNumber::new(103).unwrap(), release: offers1[2].0.clone(),
+    })));
+    let req_after_cancel = begun(server.call(&admin_app, begin(7, Change::Request { offer: offers1[2].clone() })));
+    assert_ne!(req_after_cancel, cancel_first);
+
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&admin_app, j1), Completed::Requested { placed: true });
+    assert_eq!(server.done(&device2, j2), Completed::Requested { placed: true });
+    assert_eq!(server.done(&page, cancel_after_req), Completed::Cancelled);
+    assert_eq!(server.done(&page, cancel_first), Completed::Cancelled);
+    assert_eq!(server.done(&admin_app, req_after_cancel), Completed::Requested { placed: true });
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102, 103]);
+}
+
+#[test]
+fn two_accounts_drain_round_robin_without_starvation() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 6);
+    let (server, [admin, one, two]) = TestServer::start("c75-rr", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let one = server.redeem(one, 2, "");
+    let two = server.redeem(two, 3, "");
+    let offers_one = offers_extra(&server, &one);
+    let offers_two = offers_extra(&server, &two);
+
+    // Pause claiming via health so all 6 jobs are queued before any runs.
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let jobs_one: Vec<_> = (0..3).map(|i| begun(server.call(&one, begin(i as u64 + 1, Change::Request { offer: offers_one[i].clone() })))).collect();
+    let jobs_two: Vec<_> = (3..6).map(|i| begun(server.call(&two, begin(i as u64 + 1, Change::Request { offer: offers_two[i].clone() })))).collect();
+    assert_eq!(queue_of(&server, &one).len(), 3);
+    assert_eq!(queue_of(&server, &two).len(), 3);
+
+    lock(&lidarr.state).status_down = false;
+    probe_now(&server);
+    for job in jobs_one { assert_eq!(server.done(&one, job), Completed::Requested { placed: true }); }
+    for job in jobs_two { assert_eq!(server.done(&two, job), Completed::Requested { placed: true }); }
+    // Strict alternation: account one (101,102,103) and account two (104,105,106).
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 104, 102, 105, 103, 106]);
+}
+
+#[test]
+fn waiting_read_of_account_runs_between_two_queued_jobs_while_held_alone_holds() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 3);
+    let (server, [admin, member, _]) = TestServer::start("c75-r5", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let requests = requests_of(&server);
+    let offers = offers_extra(&server, &member);
+    lidarr.take_calls();
+
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j1 = begun(server.call(&member, begin(1, Change::Request { offer: offers[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    let j2 = begun(server.call(&member, begin(2, Change::Request { offer: offers[1].clone() })));
+    let j3 = begun(server.call(&member, begin(3, Change::Request { offer: offers[2].clone() })));
+
+    // Read arrives while Job 1 holds Held::Alone: blocked behind Job 1 in rooms.line.
+    let waiting_read = server.send(&member, find_any());
+    waiting_for("read waiting behind Held::Alone", || requests.reads() == (1, 0));
+
+    // Releasing Job 1 lets the waiting read run BEFORE Job 2 (delayed by 1 job, not 3).
+    lidarr.hold_response(None);
+    found_one(answered(waiting_read));
+    for job in [j1, j2, j3] {
+        assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+    }
+    let calls = lidarr.take_calls();
+    let job1_cmd = calls.iter().position(|c| c == "POST command").unwrap();
+    let read_lookup = calls.iter().position(|c| c == LOOKUP_CALL).unwrap();
+    let job2_monitor = calls.iter().enumerate().filter(|(_, c)| *c == "PUT album/monitor").nth(1).unwrap().0;
+    assert!(job1_cmd < read_lookup && read_lookup < job2_monitor, "calls were: {calls:?}");
+}
+
+#[test]
+fn lidarr_outage_pauses_single_queue_and_health_ok_failure_caps_at_three_returns() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("c75-r6", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+    lidarr.take_calls();
+
+    // Part A: Lidarr down pauses single queue; recovery drains all 3 FIFO.
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let jobs: Vec<_> = (0..3).map(|i| begun(server.call(&member, begin(i as u64 + 1, Change::Request { offer: offers[i].clone() })))).collect();
+    thread::sleep(Duration::from_millis(120));
+    assert!(lock(&lidarr.state).monitored_order.is_empty());
+    assert!(queue_of(&server, &member).iter().all(|item| item.state == QueueState::Queued));
+    lock(&lidarr.state).status_down = false;
+    probe_now(&server);
+    for job in jobs { assert_eq!(server.done(&member, job), Completed::Requested { placed: true }); }
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102, 103]);
+
+    // Part B: /system/status stays 200 OK while GET /artist drops -> 3 bounded returns without hot loop, then fails on 4th.
+    lidarr.take_calls();
+    lock(&lidarr.state).fail_artist_list = true;
+    let failing = begun(server.call(&member, begin(4, Change::Request { offer: offers[3].clone() })));
+    for attempt in 1..=3usize {
+        lidarr.wait_for_calls("GET artist", attempt);
+        waiting_for("returned to QUEUED with health false", || {
+            let shown = queue_of(&server, &member);
+            shown.len() == 1 && shown[0].job == failing && shown[0].state == QueueState::Queued
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(lock(&lidarr.state).calls.iter().filter(|c| *c == "GET artist").count(), attempt, "hot loop detected");
+        probe_now(&server);
+    }
+    assert_eq!(server.outcome(&member, failing), Err(Refusal::LidarrUnavailable));
+    assert_eq!(lock(&lidarr.state).calls.iter().filter(|c| *c == "GET artist").count(), 4);
+    let shown = queue_of(&server, &member);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].state, QueueState::Failed { reason: Refusal::LidarrUnavailable });
+}
+
+#[test]
+fn queue_ceiling_accepts_500_per_account_and_2000_server_wide_then_refuses_busy() {
+    let (root, mut keeper, _) = fixture::<6>("c75-ceiling");
+    let rooms = Arc::new(Mutex::new(Rooms::default()));
+    let make_actor = |acct: u64, restore: u64| Actor {
+        account: AccountId::new(acct).unwrap(),
+        session: SessionId::new(acct).unwrap(),
+        admin_page: false,
+        restore,
+        now: now(),
+    };
+    let restore = keeper.restore();
+    let mut req = 1u64;
+    let mut push = |keeper: &mut Keeper, acct: u64, mbid_n: u64| -> Result<JobId, Refusal> {
+        let id = MusicBrainzId::new(&format!("10000000-0000-0000-0000-{mbid_n:012}")).unwrap();
+        let change = Change::Request { offer: wire::OfferName(id) };
+        let plan = Plan { binding: [0; 32], revision: 0, artist: None, offers: Vec::new(), listed: Vec::new(), added_artist: None, placements: Vec::new(), prepared_batch: None, returns: 0 };
+        req += 1;
+        enqueue(keeper, make_actor(acct, restore), wire::RequestId::new(req).unwrap(), &change, &encode(&change).unwrap(), &plan, &rooms)
+    };
+    let mut last_job = None;
+    for i in 1..=wire::QUEUE_PER_ACCOUNT as u64 {
+        last_job = Some(push(&mut keeper, 1, i).unwrap());
+    }
+    // Duplicate of queued item #500 collapses cleanly even at the ceiling.
+    assert_eq!(push(&mut keeper, 1, wire::QUEUE_PER_ACCOUNT as u64).unwrap(), last_job.unwrap());
+    // 501st distinct job for account 1 answers Refusal::Busy.
+    assert_eq!(push(&mut keeper, 1, 9999), Err(Refusal::Busy));
+    // Fill accounts 2, 3, 4 up to 2,000 server-wide.
+    for acct in 2..=4u64 {
+        for i in 1..=wire::QUEUE_PER_ACCOUNT as u64 {
+            push(&mut keeper, acct, acct * 10_000 + i).unwrap();
+        }
+    }
+    // 2,001st server-wide job (even for a fresh account 5) answers Refusal::Busy.
+    assert_eq!(push(&mut keeper, 5, 50_001), Err(Refusal::Busy));
+    keeper.close();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn session_sign_out_and_admin_switch_off_fail_unstarted_jobs_even_during_outage() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 2);
+    let (server, [admin, one, two]) = TestServer::start("c75-revoke", Some(endpoint(lidarr.address)));
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let one = server.redeem(one, 2, "");
+    let one_other = server.sign_in(SignInCredential::Password {
+        email: one.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 4, "");
+    let two = server.redeem(two, 3, "");
+    let offers_one = offers_extra(&server, &one);
+    let offers_two = offers_extra(&server, &two);
+
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let j_one = [
+        begun(server.call(&one, begin(1, Change::Request { offer: offers_one[0].clone() }))),
+        begun(server.call(&one, begin(2, Change::Request { offer: offers_one[1].clone() }))),
+    ];
+    let j_two = [
+        begun(server.call(&two, begin(1, Change::Request { offer: offers_two[0].clone() }))),
+        begun(server.call(&two, begin(2, Change::Request { offer: offers_two[1].clone() }))),
+    ];
+
+    // Sign out session of `one` while Lidarr is down -> both unstarted jobs fail with NotSignedIn.
+    let sign_out = account::encode(&account::SignOut {
+        head: RequestHead { speaks: SPEAKS, restore: one.restore },
+        request_id: account::RequestId::new(1).unwrap(),
+        revoke: None,
+    }).unwrap();
+    assert_eq!(server.post(account::SIGN_OUT, Some(&one.signed_in), "", sign_out.bytes()).0, 200);
+    // Switch off `two` while Lidarr is down -> both unstarted jobs fail with SwitchedOff.
+    server.set_switch(&page, &two, false);
+    requests_of(&server).wake.notify_one();
+
+    for job in j_one {
+        assert_eq!(server.outcome(&one_other, job), Err(Refusal::NotSignedIn));
+    }
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    waiting_for("switched-off jobs failed during outage", || {
+        j_two.iter().all(|job| {
+            let row: Option<(i64, Option<String>)> = db.query_row(
+                "SELECT stage, result FROM requests_jobs WHERE id = ?1", [row_id(*job).unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().unwrap();
+            matches!(row, Some((FINISHED, Some(text))) if matches!(read_job_result(&text), Ok(JobResult::Failed(Refusal::SwitchedOff))))
+        })
+    });
+    assert!(lock(&lidarr.state).monitored_order.is_empty());
+}
+
+#[test]
+fn restart_mid_queue_resumes_queued_and_recovers_may_have_changed() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 3);
+    let (mut server, [admin, member, _]) = TestServer::start_child("c75-restart", lidarr.address);
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+
+    lidarr.hold_response(Some(("POST", "/api/v1/command")));
+    let j1 = begun(server.call(&member, begin(1, Change::Request { offer: offers[0].clone() })));
+    lidarr.wait_for_call("POST command");
+    let j2 = begun(server.call(&member, begin(2, Change::Request { offer: offers[1].clone() })));
+    let j3 = begun(server.call(&member, begin(3, Change::Request { offer: offers[2].clone() })));
+
+    server.kill_child();
+    lidarr.hold_response(None);
+    server.launch(lidarr.address);
+
+    for job in [j1, j2, j3] {
+        assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+    }
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102, 103]);
+    assert_eq!(lock(&lidarr.state).calls.iter().filter(|c| *c == "POST command").count(), 3);
+}
+
+#[test]
+fn cancel_queued_races_claim_so_exactly_one_wins() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 22);
+    let (server, [admin, member, _]) = TestServer::start("c75-cancel-race", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+
+    // Deterministic check: queued cancels cleanly (no Lidarr); started returns NoLongerListed.
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j1 = begun(server.call(&member, begin(1, Change::Request { offer: offers[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    let j2 = begun(server.call(&member, begin(2, Change::Request { offer: offers[1].clone() })));
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: j1 }), Answer::Refused { reason: Refusal::NoLongerListed }));
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: j2 }), Answer::QueueCancelled));
+    assert!(queue_of(&server, &member).iter().all(|item| item.job != j2));
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, j1), Completed::Requested { placed: true });
+    assert_eq!(lock(&lidarr.state).monitored_order, [101]);
+
+    // Race CancelQueued vs claim() 20 times: exactly one of cancelled/started wins each time.
+    for i in 2..22usize {
+        lock(&lidarr.state).status_down = true;
+        probe_now(&server);
+        let before = lock(&lidarr.state).monitored_order.len();
+        let job = begun(server.call(&member, begin(100 + i as u64, Change::Request { offer: offers[i].clone() })));
+        let answer = thread::scope(|scope| {
+            let wake = scope.spawn(|| {
+                lock(&lidarr.state).status_down = false;
+                probe_now(&server);
+            });
+            let cancel = server.call(&member, Call::CancelQueued { job });
+            wake.join().unwrap();
+            cancel
+        });
+        match answer {
+            Answer::QueueCancelled => {
+                assert_eq!(server.done(&member, job), Completed::Cancelled);
+                assert_eq!(lock(&lidarr.state).monitored_order.len(), before);
+            }
+            Answer::Refused { reason: Refusal::NoLongerListed } => {
+                assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+                assert_eq!(lock(&lidarr.state).monitored_order.len(), before + 1);
+            }
+            other => panic!("unexpected race answer: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn receipt_survives_reconnect_and_failed_rows_cap_at_50_supersede_and_expire_at_24h() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 60);
+    let offset = Arc::new(AtomicU64::new(0));
+    let clock = {
+        let offset = offset.clone();
+        Arc::new(move || now() + offset.load(Ordering::Relaxed))
+    };
+    let (server, [admin, member, _]) = TestServer::start_with_clock("c75-failed", Some(endpoint(lidarr.address)), clock);
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+
+    // Seed 55 failed jobs directly via server's desk (fast, exact schema).
+    let accounts = server.accounts.as_ref().unwrap().clone();
+    let actor_id = member.signed_in.person.id;
+    let restore = member.restore;
+    let first_mbid = offers[0].0.clone();
+    runtime().block_on(accounts.desk.ask(move |keeper| {
+        let at = keeper.clock(now()).effective();
+        let text = serde_json::to_string(&FinishedJob { finished_ms: at, result: JobResult::Failed(Refusal::LidarrUnavailable) }).unwrap();
+        let plan = encode(&Plan { binding: [0; 32], revision: 0, artist: None, offers: Vec::new(), listed: Vec::new(), added_artist: None, placements: Vec::new(), prepared_batch: None, returns: 3 }).unwrap();
+        keeper.write_data(now(), |tx| {
+            for i in 0..55u64 {
+                let change = encode(&Change::Request { offer: wire::OfferName(MusicBrainzId::new(&extra_mbid(i as u32 + 1)).unwrap()) }).unwrap();
+                tx.execute(
+                    "INSERT INTO requests_jobs (restore, account, session, request, change, work, stage, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![sql(restore).unwrap(), sql(actor_id.get()).unwrap(), 1i64, (i + 1000).to_be_bytes().as_slice(), change, plan, FINISHED, text],
+                )?;
+            }
+            Ok(((), true))
+        }).unwrap();
+    })).unwrap();
+
+    // Capped at 50 newest failed rows (releases 6..=55, newest first).
+    let shown = queue_of(&server, &member);
+    assert_eq!(shown.len(), wire::QUEUE_FAILED_MAX);
+    assert_eq!(shown[0].release.as_ref().map(|r| r.as_str()), Some(extra_mbid(55).as_str()));
+    assert!(!shown.iter().any(|item| item.release.as_ref() == Some(&first_mbid)));
+
+    // A newer job for release 55 supersedes its old failed row immediately; receipt stays readable across connections.
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let newer = begun(server.call(&member, begin(777, Change::Request { offer: offers[54].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    let shown = queue_of(&server, &member);
+    assert_eq!(shown[0].job, newer);
+    assert_eq!(shown[0].state, QueueState::Working);
+    assert!(!shown.iter().any(|item| item.release.as_ref() == Some(&offers[54].0) && matches!(item.state, QueueState::Failed { .. })));
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, newer), Completed::Requested { placed: true });
+    assert!(!queue_of(&server, &member).iter().any(|item| item.release.as_ref() == Some(&offers[54].0)));
+
+    // Advance clock past 24 hours (+ 61 s keeper allowance): all old failed rows expire.
+    offset.store(wire::QUEUE_FAILED_RETENTION_MS + 61_000, Ordering::Relaxed);
+    assert!(queue_of(&server, &member).is_empty());
+}
+
+#[test]
+fn two_new_artist_albums_queued_back_to_back_find_artist_added_by_first() {
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).new_artist_albums = Some((false, vec![
+        (201, "30000000-0000-0000-0000-000000000201".into(), "Harbor One".into(), false),
+        (202, "30000000-0000-0000-0000-000000000202".into(), "Harbor Two".into(), false),
+    ]));
+    let (server, [admin, member, _]) = TestServer::start("c75-new-artist", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let Answer::FoundAny { albums, next: None } = server.call(&member, Call::FindAny { search: Search::new("Cinder").unwrap(), after: None }) else {
+        panic!("cinder lookup failed");
+    };
+    assert_eq!(albums.len(), 2);
+
+    lidarr.hold_response(Some(("POST", "/api/v1/artist")));
+    let j1 = begun(server.call(&member, begin(1, Change::Request { offer: albums[0].album.clone() })));
+    lidarr.wait_for_call("POST artist");
+    let j2 = begun(server.call(&member, begin(2, Change::Request { offer: albums[1].album.clone() })));
+    lidarr.hold_response(None);
+
+    assert_eq!(server.done(&member, j1), Completed::Requested { placed: true });
+    assert_eq!(server.done(&member, j2), Completed::Requested { placed: true });
+    assert_eq!(lock(&lidarr.state).calls.iter().filter(|c| *c == "POST artist").count(), 1);
+    assert_eq!(lock(&lidarr.state).monitored_order, [201, 202]);
 }
