@@ -1540,3 +1540,119 @@ fn c70_staging_half_full_of_state_notices_drops_like_quietly_and_writes_states_i
     }
     assert_eq!(titles, (2..=9).map(|p| format!("State {p}")).collect::<Vec<_>>());
 }
+
+#[test]
+fn staging_keeps_playlist_hint_strictly_after_state_and_independent_of_like_hint() {
+    use crate::link::message::{LikeHint, LiveState, PlaylistHint};
+    use line::{Nonce, PeerKind};
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    upgrade(&mut client, open, 1);
+    text(&mut client, open.line, 1, fixture!("ready.json"));
+
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame, until_ms: None });
+
+    for _ in 0..7 {
+        let effects = input(&mut client, 1_100, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("fill window") };
+        client.waits_for_line(permit, 1_100).unwrap();
+    }
+
+    let make = |nonce: u8, payload| {
+        let mut f = ask.clone();
+        f.kind = PeerKind::State;
+        f.number = None;
+        f.nonce = Nonce::from_bytes([nonce; 16]);
+        f.payload = payload;
+        f
+    };
+
+    // Stage two playlist hints (should coalesce), one like hint (must stay separate), then a real State notice.
+    assert!(input(&mut client, 1_101, make(11, PlaylistHint::Ids(vec!["p1".into(), "p2".into()]).payload().unwrap())).effects.is_empty());
+    assert!(input(&mut client, 1_101, make(12, LikeHint::Songs(vec!["s1".into()]).payload().unwrap())).effects.is_empty());
+    assert!(input(&mut client, 1_101, make(13, PlaylistHint::Ids(vec!["p2".into(), "p3".into()]).payload().unwrap())).effects.is_empty());
+    assert!(input(&mut client, 1_101, make(14, real_state_payload(4, "Playing"))).effects.is_empty());
+
+    let mut sent = Vec::new();
+    for step in 0..5 {
+        let at = 2_100 + step * 200;
+        for effect in drive(&mut client, at, LineEvent::Tick { scope }).effects {
+            if let LineEffect::Send { permit } = effect {
+                let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("text") };
+                let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+                sent.push(frame);
+            }
+        }
+    }
+    assert_eq!(sent.len(), 3, "State + LikeHint + coalesced PlaylistHint must all survive independently");
+    assert_eq!(LiveState::read(&sent[0].payload).map(|s| s.title), Some("Playing".into()), "State written strictly first");
+    assert_eq!(LikeHint::read(&sent[1].payload), Some(LikeHint::Songs(vec!["s1".into()])), "LikeHint strictly before PlaylistHint");
+    assert_eq!(
+        PlaylistHint::read(&sent[2].payload),
+        Some(PlaylistHint::Ids(vec!["p1".into(), "p2".into(), "p3".into()])),
+        "coalesced PlaylistHint strictly last"
+    );
+}
+
+#[test]
+fn staging_drops_playlist_hint_silently_when_half_full() {
+    use crate::link::message::{LiveState, PlaylistHint};
+    use line::{Nonce, PeerKind, PlaceId};
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [1, 1]})];
+    for p in 2u8..=10 {
+        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [1, 1]}));
+    }
+    let ready_json = json!({"ready": {"place": "01010101010101010101010101010101", "places": places, "revisions": {"record": 4, "queue": 2, "recent": 8}}});
+    upgrade(&mut client, open, 1);
+    text(&mut client, open.line, 1, ready_json.to_string().as_bytes());
+
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame, until_ms: None });
+
+    for _ in 0..7 {
+        let effects = input(&mut client, 1_100, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("fill window") };
+        client.waits_for_line(permit, 1_100).unwrap();
+    }
+    let make_state = |peer: u8| {
+        let mut f = ask.clone();
+        f.to = PlaceId::from_bytes([peer; 16]);
+        f.kind = PeerKind::State;
+        f.number = None;
+        f.nonce = Nonce::from_bytes([peer; 16]);
+        f.payload = real_state_payload(u64::from(peer), &format!("State {peer}"));
+        f
+    };
+    for peer in 2u8..=8 {
+        assert!(input(&mut client, 1_101, make_state(peer)).effects.is_empty());
+    }
+    let mut pl_frame = ask.clone();
+    pl_frame.to = PlaceId::from_bytes([9; 16]);
+    pl_frame.kind = PeerKind::State;
+    pl_frame.number = None;
+    pl_frame.nonce = Nonce::from_bytes([88; 16]);
+    pl_frame.payload = PlaylistHint::Ids(vec!["p1".into()]).payload().unwrap();
+    assert!(input(&mut client, 1_101, pl_frame).effects.is_empty(), "dropped PlaylistHint must be quiet");
+    assert!(input(&mut client, 1_101, make_state(9)).effects.is_empty());
+
+    let mut titles = Vec::new();
+    for step in 0..10 {
+        let at = 2_100 + step * 200;
+        for effect in drive(&mut client, at, LineEvent::Tick { scope }).effects {
+            if let LineEffect::Send { permit } = effect {
+                let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("text") };
+                let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+                assert_eq!(PlaylistHint::read(&frame.payload), None, "PlaylistHint must have been dropped");
+                titles.push(LiveState::read(&frame.payload).unwrap().title);
+            }
+        }
+    }
+    assert_eq!(titles, (2..=9).map(|p| format!("State {p}")).collect::<Vec<_>>());
+}

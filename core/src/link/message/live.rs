@@ -61,6 +61,47 @@ impl LikeHint {
     }
 }
 
+/// A hint that playlists changed on the music server (C72), sent as `PeerKind::State` (`number: None`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum PlaylistHint { Ids(Vec<String>), All }
+
+impl PlaylistHint {
+    pub fn merge(self, other: Self) -> Self {
+        let (Self::Ids(mut a), Self::Ids(b)) = (self, other) else { return Self::All };
+        for id in b { if !a.contains(&id) { a.push(id); } }
+        if a.len() > MAX_HINT_IDS { Self::All } else { Self::Ids(a) }
+    }
+    pub fn payload(&self) -> Option<Payload> {
+        let all = || Payload::read(json!({"t": "playlist", "v": 1, "all": true}).to_string().as_bytes()).ok();
+        let payload = match self {
+            Self::Ids(ids) if !ids.is_empty() && ids.len() <= MAX_HINT_IDS && ids.iter().all(|id| id_ok(id)) => {
+                Payload::read(json!({"t": "playlist", "v": 1, "ids": ids}).to_string().as_bytes()).ok()
+                    .filter(|p| Self::read(p).is_some()).or_else(all)?
+            }
+            Self::Ids(ids) if !ids.is_empty() => all()?,
+            Self::All => all()?,
+            _ => return None,
+        };
+        Self::read(&payload).map(|_| payload)
+    }
+    pub fn read(payload: &Payload) -> Option<Self> {
+        let fields = (payload.bytes().len() <= MOST_LIKE_HINT).then(|| fields(payload.bytes()))??;
+        if fields.get("t")?.as_str()? != "playlist" || fields.get("v")?.as_u64()? != 1 { return None; }
+        match (fields.get("ids"), fields.get("all")) {
+            (Some(Value::Array(raw)), None) if !raw.is_empty() && raw.len() <= MAX_HINT_IDS => {
+                let mut ids = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let id = item.as_str().filter(|id| id_ok(id))?;
+                    if !ids.iter().any(|seen| seen == id) { ids.push(id.to_string()); }
+                }
+                Some(Self::Ids(ids))
+            }
+            (None, Some(Value::Bool(true))) => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Against {
     pub at: At,
@@ -585,5 +626,40 @@ mod steer_is_unchanged {
         assert_eq!(LikeHint::read(&LikeHint::Songs(vec!["x".repeat(MOST_LIKE_HINT)]).payload().unwrap()), Some(LikeHint::All));
         assert_eq!(LikeHint::read(&LikeHint::Songs(vec!["a".into(), "bad id".into(), "c".into()]).payload().unwrap()), Some(LikeHint::All));
         assert!(LikeHint::Songs(Vec::new()).payload().is_none());
+    }
+
+    #[test]
+    fn playlist_hint_round_trips_merges_and_collapses_over_four_or_bad_id_to_all() {
+        let one = PlaylistHint::Ids(vec!["p1".into(), "p2".into()]);
+        let payload = one.payload().unwrap();
+        assert_eq!(PlaylistHint::read(&payload), Some(one.clone()));
+        assert_eq!(LikeHint::read(&payload), None, "must never parse as LikeHint");
+        assert_eq!(LiveState::read(&payload), None, "old builds must ignore as LiveState");
+        assert_eq!(LiveState::read_notice(&payload), None, "old builds must ignore as LiveState notice");
+
+        let all_payload = PlaylistHint::All.payload().unwrap();
+        assert_eq!(PlaylistHint::read(&all_payload), Some(PlaylistHint::All));
+        assert_eq!(LiveState::read_notice(&all_payload), None);
+
+        let joined = one.merge(PlaylistHint::Ids(vec!["p2".into(), "p3".into(), "p4".into()]));
+        assert_eq!(joined, PlaylistHint::Ids(vec!["p1".into(), "p2".into(), "p3".into(), "p4".into()]));
+        assert_eq!(joined.merge(PlaylistHint::Ids(vec!["p5".into()])), PlaylistHint::All);
+
+        for bad in [
+            br#"{"t":"playlist","v":1,"ids":[]}"#.as_slice(),
+            br#"{"t":"playlist","v":1,"ids":["a","b","c","d","e"]}"#,
+            br#"{"t":"playlist","v":1,"ids":[""]}"#,
+            br#"{"t":"playlist","v":1,"ids":["a"],"all":true}"#,
+            br#"{"t":"playlist","v":1,"all":false}"#,
+            br#"{"t":"playlist","v":2,"all":true}"#,
+            br#"{"t":"playlist","v":1,"all":true,"all":true}"#,
+        ] {
+            if let Ok(payload) = Payload::read(bad) {
+                assert_eq!(PlaylistHint::read(&payload), None, "must reject {}", String::from_utf8_lossy(bad));
+            }
+        }
+        assert_eq!(PlaylistHint::read(&PlaylistHint::Ids(vec!["x".repeat(MOST_LIKE_HINT)]).payload().unwrap()), Some(PlaylistHint::All));
+        assert_eq!(PlaylistHint::read(&PlaylistHint::Ids(vec!["p1".into(), "bad id".into()]).payload().unwrap()), Some(PlaylistHint::All));
+        assert!(PlaylistHint::Ids(Vec::new()).payload().is_none());
     }
 }

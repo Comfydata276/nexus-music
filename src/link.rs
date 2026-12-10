@@ -200,6 +200,8 @@ pub(crate) struct Link {
     line_refusal_seen: Cell<Option<nexus_core::nexus::client::LineRefusal>>,
     pub(crate) like_outbox: RefCell<nexus_core::likes::LikeOutbox>,
     like_timer: slint::Timer,
+    pub(crate) playlist_outbox: RefCell<nexus_core::own_lists::PlaylistOutbox>,
+    playlist_timer: slint::Timer,
 }
 
 /// C37 R5: a refusal of the line's opening, as a line of the refusals record: when, the
@@ -299,6 +301,8 @@ impl Link {
             line_refusal_seen: Cell::new(None),
             like_outbox: RefCell::default(),
             like_timer: slint::Timer::default(),
+            playlist_outbox: RefCell::default(),
+            playlist_timer: slint::Timer::default(),
         }
     }
 
@@ -554,6 +558,9 @@ impl Controller {
         if self.link.like_outbox.borrow().next_ms(0).is_some() {
             self.link_flush_likes();
         }
+        if self.link.playlist_outbox.borrow().next_ms(0).is_some() {
+            self.link_flush_playlists();
+        }
         if self.like_hint_has_owed() {
             self.drain_like_inbox();
         }
@@ -562,6 +569,8 @@ impl Controller {
     pub(crate) fn link_clear_likes(&self) {
         self.link.like_outbox.borrow_mut().clear();
         self.link.like_timer.stop();
+        self.link.playlist_outbox.borrow_mut().clear();
+        self.link.playlist_timer.stop();
         self.like_hint_line_lost();
     }
 
@@ -588,6 +597,29 @@ impl Controller {
         }).unwrap_or_default();
         if !effects.is_empty() { self.link_effects(effects); }
         self.link_arm_like_flush(now);
+    }
+
+    pub(crate) fn link_playlist_settled(self: &Rc<Self>, id: Option<&str>) {
+        if !enabled() || self.is_offline() || self.link.device.is_none() { return; }
+        if id.is_some_and(|id| self.page.borrow().playlist.as_ref().is_some_and(|p| p.id == id && !nexus_core::playlists::page_may_be_kept(&p.name, &p.comment))) { return; }
+        let now = crate::nexus::link_now_ms();
+        self.link.playlist_outbox.borrow_mut().note(id, now);
+        self.link_arm_playlist_flush(now);
+    }
+    fn link_arm_playlist_flush(&self, now: u64) {
+        let Some(at) = self.link.playlist_outbox.borrow().next_ms(now) else { return self.link.playlist_timer.stop() };
+        self.link.playlist_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(at.saturating_sub(now).max(1)), || { crate::controller::with(|ctl| ctl.link_flush_playlists()); });
+    }
+    pub(crate) fn link_flush_playlists(self: &Rc<Self>) {
+        if self.is_offline() { return self.link_clear_likes(); }
+        let now = crate::nexus::link_now_ms();
+        let effects = self.link_with(&Songs::default(), |device, turn| {
+            let peers = device.rows(turn.now_ms, &authorized);
+            let Some(hint) = self.link.playlist_outbox.borrow_mut().take(turn.now_ms, peers.len()) else { return Vec::new() };
+            peers.into_iter().filter_map(|row| device.send_playlist_hint(row.peer, nonce()?, &hint, turn)).collect()
+        }).unwrap_or_default();
+        if !effects.is_empty() { self.link_effects(effects); }
+        self.link_arm_playlist_flush(now);
     }
 
     fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, can_publish: bool)
@@ -686,6 +718,7 @@ impl Controller {
                     }
                 }
                 LiveEffect::LikeHint { hint, .. } => self.like_hint_received(hint),
+                LiveEffect::PlaylistHint { hint, .. } => self.playlist_hint_received(hint),
                 LiveEffect::Answered { .. } | LiveEffect::VolumeApplied { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
                 | LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => {}
             }

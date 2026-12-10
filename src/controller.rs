@@ -1143,6 +1143,7 @@ impl Controller {
                     ctl.list_changed(&key);
                 }
                 if let Ok(Outcome::Done { before, changed: true, .. }) = &result {
+                    ctl.link_playlist_settled(Some(&id));
                     let (id, before, at) = (id.clone(), before.clone(), chrono::Utc::now().timestamp());
                     ctl.change_added(move |added| match dates {
                         Some(dates) => added.restored(&id, &before, &edit, &dates, at),
@@ -2671,6 +2672,7 @@ impl Controller {
                 if songs == 0 {
                     return;
                 }
+                ctl.link_playlist_settled(None);
                 let added = match names.as_slice() {
                     [one] => format!("Added {} to “{one}”.", count(songs as u32, "song")),
                     _ => format!("Added {} to {} playlists.", count(songs as u32, "song"), names.len()),
@@ -2801,6 +2803,9 @@ impl Controller {
         self.share_soon();
         self.invalidate("playlist:");
         self.sidebar_changed();
+        if reports.iter().any(|report| report.added > 0) {
+            self.link_playlist_settled(None);
+        }
 
         let (total, found): (usize, usize) =
             reports.iter().fold((0, 0), |(total, found), report| (total + report.total, found + report.found));

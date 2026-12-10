@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::link::host::{ClaimHold, RivalRetirements, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
-use crate::link::message::{LikeHint, LiveState};
+use crate::link::message::{LikeHint, LiveState, PlaylistHint};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -511,6 +511,7 @@ enum PeerSend {
     Reply,
     State { sound: bool },
     Like,
+    Playlist,
 }
 
 #[derive(Clone, Copy)]
@@ -527,7 +528,16 @@ impl FrameKind {
             Self::Peer(_, _, PeerSend::Ask) => 2,
             Self::Peer(_, _, PeerSend::State { .. }) => 3,
             Self::Peer(_, _, PeerSend::Like) => 4,
+            Self::Peer(_, _, PeerSend::Playlist) => 5,
         }
+    }
+
+    fn hint_order(self) -> u8 {
+        match self { Self::Peer(_, _, PeerSend::Like) => 1, Self::Peer(_, _, PeerSend::Playlist) => 2, _ => 0 }
+    }
+
+    fn is_hint(self) -> bool {
+        self.hint_order() > 0
     }
 
     fn is_reply(self) -> bool {
@@ -764,7 +774,7 @@ impl LiveLine {
         };
         for _ in 0..places.min(waiting) {
             let frame = self.frames.iter_mut().filter(|frame| !frame.offered)
-                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { u8::from(matches!(frame.kind, FrameKind::Peer(_, _, PeerSend::Like))) })
+                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { frame.kind.hint_order() })
                 .expect("there is a waiting frame for each place offered");
             frame.offered = true;
             effects.push(LineEffect::Send { permit: frame.permit });
@@ -1703,6 +1713,7 @@ impl Client {
             PeerKind::Ask => PeerSend::Ask,
             PeerKind::Answer => PeerSend::Reply,
             PeerKind::State if LikeHint::read(&peer.payload).is_some() => PeerSend::Like,
+            PeerKind::State if PlaylistHint::read(&peer.payload).is_some() => PeerSend::Playlist,
             PeerKind::State => PeerSend::State {
                 sound: LiveState::read(&peer.payload).is_some_and(|state| state.is_sound_notice()),
             },
@@ -1714,7 +1725,7 @@ impl Client {
                 self.line.offer_ordinary(effects);
             }
             return;
-        } else if matches!(kind, PeerSend::Like) {
+        } else if matches!(kind, PeerSend::Like | PeerSend::Playlist) {
             return;
         } else {
             line::Delivery::NotDelivered
@@ -1729,18 +1740,26 @@ impl Client {
         }
         let Some(conn) = &self.line.connection else { return false };
         let id = conn.id;
-        let old_like = if let FrameKind::Peer(to, _, PeerSend::Like) = kind {
+        let old_hint = if let FrameKind::Peer(to, _, hint @ (PeerSend::Like | PeerSend::Playlist)) = kind {
             self.line.frames.iter().position(|queued|
-                !queued.offered && matches!(queued.kind, FrameKind::Peer(place, _, PeerSend::Like) if place == to))
+                !queued.offered && matches!(queued.kind, FrameKind::Peer(place, _, prior) if place == to && prior == hint))
         } else {
             None
         };
-        if let Some(old) = old_like && let ClientFrame::Peer(mut next) = frame {
-            if let Ok(ClientFrame::Peer(prior)) = ClientFrame::read(self.line.frames[old].body.expose().as_bytes())
-                && let (Some(a), Some(b)) = (LikeHint::read(&prior.payload), LikeHint::read(&next.payload))
-                && let Some(merged) = a.merge(b).payload()
-            {
-                next.payload = merged;
+        if let Some(old) = old_hint && let ClientFrame::Peer(mut next) = frame {
+            if let Ok(ClientFrame::Peer(prior)) = ClientFrame::read(self.line.frames[old].body.expose().as_bytes()) {
+                let merged = match kind {
+                    FrameKind::Peer(_, _, PeerSend::Like) => LikeHint::read(&prior.payload)
+                        .zip(LikeHint::read(&next.payload))
+                        .and_then(|(a, b)| a.merge(b).payload()),
+                    FrameKind::Peer(_, _, PeerSend::Playlist) => PlaylistHint::read(&prior.payload)
+                        .zip(PlaylistHint::read(&next.payload))
+                        .and_then(|(a, b)| a.merge(b).payload()),
+                    _ => None,
+                };
+                if let Some(merged) = merged {
+                    next.payload = merged;
+                }
             }
             frame = ClientFrame::Peer(next);
         }
@@ -1761,19 +1780,19 @@ impl Client {
             let host_slot = usize::from(conn.host.is_some());
             let max_count = line::MAX_WAITING_MESSAGES - 1 - host_slot;
             let max_bytes = line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES - host_slot * REPORT_TEXT_BYTES;
-            let (cap_count, cap_bytes) = if matches!(kind, FrameKind::Peer(_, _, PeerSend::Like)) {
+            let (cap_count, cap_bytes) = if kind.is_hint() {
                 (max_count / 2, max_bytes / 2)
             } else {
                 (max_count, max_bytes)
             };
-            let old_len = old_like.map_or(0, |i| self.line.frames[i].body.expose().len());
-            if other.count().saturating_sub(usize::from(old_like.is_some())) >= cap_count
+            let old_len = old_hint.map_or(0, |i| self.line.frames[i].body.expose().len());
+            if other.count().saturating_sub(usize::from(old_hint.is_some())) >= cap_count
                 || staged_bytes.saturating_sub(old_len) + body.bytes().len() > cap_bytes
             {
                 return false;
             }
         }
-        if let Some(old) = old_like {
+        if let Some(old) = old_hint {
             self.line.frames.remove(old);
         }
         let Ok(text) = std::str::from_utf8(body.bytes()) else { return false };
