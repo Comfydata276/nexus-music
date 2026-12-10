@@ -3,7 +3,7 @@
 //! A change's request ID belongs to the action and must be reused if its begin is retried.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::time::Duration;
@@ -1030,29 +1030,15 @@ impl QueuedItem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CardRequestState { Failed, Queued, AddingNow }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueRow { pub job: JobId, pub title: String, pub detail: String, pub can_cancel: bool }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueueProjection {
-    pub in_progress: Vec<QueueRow>,
-    pub failed: Vec<QueueRow>,
-    pub sidebar: String,
-    pub card_states: HashMap<MusicBrainzId, CardRequestState>,
-    pub artist_states: HashMap<MusicBrainzId, CardRequestState>,
-    pub failure_toasts: Vec<(JobId, String)>,
-}
+pub struct QueueProjection { pub in_progress: Vec<QueueRow>, pub failed: Vec<QueueRow>, pub sidebar: String }
 
-/// Project server `Call::Queue` rows into Requests page sections, sidebar label,
-/// card/artist states, and once-per-session failure toasts.
-pub fn project_queue(items: &[QueuedItem], seen_live: &HashSet<JobId>) -> QueueProjection {
+/// Project server `Call::Queue` rows into Requests page sections and sidebar label.
+pub fn project_queue(items: &[QueuedItem]) -> QueueProjection {
     let mut out = QueueProjection::default();
-    let put = |map: &mut HashMap<MusicBrainzId, CardRequestState>, id: &Option<MusicBrainzId>, s| {
-        if let Some(id) = id { map.entry(id.clone()).and_modify(|c| *c = (*c).max(s)).or_insert(s); }
-    };
     for item in items {
         let title = if item.kind == QueuedKind::Batch { "List of albums" }
             else if !item.title.is_empty() { &item.title }
@@ -1061,27 +1047,17 @@ pub fn project_queue(items: &[QueuedItem], seen_live: &HashSet<JobId>) -> QueueP
         let label = |s: String| if !item.artist.is_empty() && !matches!(item.kind, QueuedKind::Artist | QueuedKind::Batch) {
             format!("{} · {s}", item.artist)
         } else { s };
-        let cs = match item.state {
-            QueueState::Working => Some(CardRequestState::AddingNow),
-            QueueState::Queued => Some(CardRequestState::Queued),
-            QueueState::Failed { .. } => Some(CardRequestState::Failed),
-            _ => None,
-        };
-        if let Some(cs) = cs {
-            if item.kind == QueuedKind::Artist { put(&mut out.artist_states, &item.artist_id, cs); }
-            else if item.kind != QueuedKind::Cancel { put(&mut out.card_states, &item.release, cs); }
-        }
+        let cancel = item.kind == QueuedKind::Cancel;
         let (list, detail, can_cancel) = match item.state {
-            QueueState::Working => (&mut out.in_progress, label("Adding now".into()), false),
-            QueueState::Queued => (&mut out.in_progress, label("Queued".into()), true),
+            QueueState::Working => (&mut out.in_progress, label(if cancel { "Taking off the list now" } else { "Adding now" }.into()), false),
+            QueueState::Queued => (&mut out.in_progress, label(if cancel { "Queued to take off the list" } else { "Queued" }.into()), true),
             QueueState::BatchWorking { added, total } => (&mut out.in_progress, format!("{added} of {total} added"), false),
             QueueState::BatchQueued { total } => (&mut out.in_progress, format!("Queued · {total} to add"), true),
             QueueState::WaitingForYou { pending, can_resolve: true, .. } => (&mut out.in_progress, format!("Looking up releases · {pending} left"), false),
             QueueState::WaitingForYou { can_resolve: false, .. } => (&mut out.in_progress, "Waiting for the device that started it. Open Nexus Music there to carry on.".into(), false),
             QueueState::Failed { reason } => {
-                let s = reason.app_sentence();
-                if seen_live.contains(&item.job) { out.failure_toasts.push((item.job, format!("{title}: {s}"))); }
-                (&mut out.failed, label(format!("Couldn't be added — {s}")), false)
+                let prefix = if cancel { "Couldn't be taken off" } else { "Couldn't be added" };
+                (&mut out.failed, label(format!("{prefix} — {}", reason.app_sentence())), false)
             }
         };
         list.push(QueueRow { job: item.job, title, detail, can_cancel });
@@ -2342,27 +2318,21 @@ impl<'a> BackendLidarr<'a> {
         })
     }
 
-    /// Start a change and return its job ID immediately. Refreshes an expired
-    /// offer once before giving up.
-    pub fn begin_change(&self, request_id: RequestId, change: Change) -> Result<JobId, RequestError> {
-        match self.begin(request_id, change.clone()) {
+    /// Run an action through to its answer. A refused offer is refreshed once
+    /// before any job begins. Transport loss while polling never resends a begin.
+    /// A long-running batch can use begin/after and batch_lines directly.
+    pub fn change(&self, request_id: RequestId, change: Change) -> Result<Completed, RequestError> {
+        let job = match self.begin(request_id, change.clone()) {
             Err(RequestError::Refused(Refusal::SearchAgain)) => {
                 self.refresh_offer(&change)?;
                 let retry_id = (self.new_id)()?;
                 if retry_id == request_id {
                     return Err(RequestError::UnexpectedAnswer);
                 }
-                self.begin(retry_id, change)
+                self.begin(retry_id, change.clone())?
             }
-            result => result,
-        }
-    }
-
-    /// Run an action through to its answer. A refused offer is refreshed once
-    /// before any job begins. Transport loss while polling never resends a begin.
-    /// A long-running batch can use begin/after and batch_lines directly.
-    pub fn change(&self, request_id: RequestId, change: Change) -> Result<Completed, RequestError> {
-        let job = self.begin_change(request_id, change.clone())?;
+            result => result?,
+        };
         self.finish_change(job, &change, MAX_POLLS)
     }
 
@@ -3924,10 +3894,9 @@ mod app_policy_tests {
         let alb1 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000001").unwrap();
         let alb2 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000002").unwrap();
         let art1 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000010").unwrap();
-        let empty = project_queue(&[], &HashSet::new());
+        let empty = project_queue(&[]);
         assert!(empty.in_progress.is_empty() && empty.failed.is_empty());
         assert_eq!(empty.sidebar, "Requests");
-        assert!(empty.card_states.is_empty() && empty.failure_toasts.is_empty());
 
         let item = |n, kind, release, artist_id, title: &str, artist: &str, state| QueuedItem {
             job: job(n), kind, release, artist_id, title: title.into(), artist: artist.into(), cover: String::new(), state,
@@ -3940,15 +3909,12 @@ mod app_policy_tests {
             item(5, QueuedKind::Album, Some(alb1.clone()), None, "Glass Orchard", "Quillon Vane", QueueState::Queued),
             item(6, QueuedKind::Batch, None, None, "", "", QueueState::BatchQueued { total: 14 }),
             item(7, QueuedKind::Artist, None, Some(art1.clone()), "", "Paper Tides", QueueState::Queued),
-            // Failed row from BEFORE this session (not in seen_live -> NO toast).
             item(8, QueuedKind::Album, Some(alb2.clone()), None, "Cinder Pier", "Quillon Vane", QueueState::Failed { reason: Refusal::NotAmongReleases }),
-            // Failed row seen live in this session -> ONE toast.
             item(9, QueuedKind::Batch, None, None, "", "", QueueState::Failed { reason: Refusal::NotDealtWith }),
         ];
-        let seen_live: HashSet<_> = [job(1), job(3), job(4), job(9)].into_iter().collect();
-        let proj = project_queue(&items, &seen_live);
+        let proj = project_queue(&items);
         assert_eq!(proj.sidebar, "Requests (7)");
-        assert_eq!(proj.in_progress.len(), 7, "two rows for alb1 stay unfolded (C2)");
+        assert_eq!(proj.in_progress.len(), 7, "duplicate rows for alb1 stay unfolded (C2)");
         assert_eq!(proj.in_progress[0], QueueRow { job: job(1), title: "List of albums".into(), detail: "Looking up releases · 2 left".into(), can_cancel: false });
         assert_eq!(proj.in_progress[1], QueueRow { job: job(2), title: "List of albums".into(), detail: "Waiting for the device that started it. Open Nexus Music there to carry on.".into(), can_cancel: false });
         assert_eq!(proj.in_progress[2], QueueRow { job: job(3), title: "List of albums".into(), detail: "7 of 20 added".into(), can_cancel: false });
@@ -3961,14 +3927,37 @@ mod app_policy_tests {
         assert_eq!(proj.failed[1].title, "List of albums");
         assert_eq!(proj.failed[1].detail, format!("Couldn't be added — {}", Refusal::NotDealtWith.app_sentence()));
         assert!(!proj.failed[0].can_cancel && !proj.failed[1].can_cancel);
-        // Card takes most active state across duplicate rows (AddingNow > Queued > Failed).
-        assert_eq!(proj.card_states.get(&alb1), Some(&CardRequestState::AddingNow));
-        assert_eq!(proj.card_states.get(&alb2), Some(&CardRequestState::Failed));
-        assert_eq!(proj.artist_states.get(&art1), Some(&CardRequestState::Queued));
-        // Only job 9 (in seen_live) toasts; job 8 (from before this session) does NOT toast!
-        assert_eq!(proj.failure_toasts, vec![(job(9), format!("List of albums: {}", Refusal::NotDealtWith.app_sentence()))]);
         // Sidebar stays "Requests" when only failed rows exist.
-        let only_failed = project_queue(&items[7..], &HashSet::new());
-        assert_eq!(only_failed.sidebar, "Requests");
+        assert_eq!(project_queue(&items[7..]).sidebar, "Requests");
+
+        // Extended table (D8/D9): Cancel kinds, Queued vs Failed in both orders, prior failure interleaved
+        // among live rows, empty artist, and multi-release kinds.
+        let alb3 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000003").unwrap();
+        let alb4 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000004").unwrap();
+        let alb5 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000005").unwrap();
+        let ext = project_queue(&[
+            item(10, QueuedKind::Cancel, Some(alb3.clone()), None, "", "", QueueState::Working),
+            item(11, QueuedKind::Cancel, Some(alb3.clone()), None, "Glass Orchard", "Quillon Vane", QueueState::Queued),
+            // Prior failure interleaved among live rows, plus Queued vs Failed in both orders.
+            item(12, QueuedKind::Album, Some(alb4.clone()), None, "Salt Harbor", "", QueueState::Failed { reason: Refusal::LidarrRefused }),
+            item(13, QueuedKind::Album, Some(alb4.clone()), None, "Salt Harbor", "", QueueState::Queued),
+            item(14, QueuedKind::Album, Some(alb5.clone()), None, "Drift Lantern", "", QueueState::Queued),
+            item(15, QueuedKind::Album, Some(alb5.clone()), None, "Drift Lantern", "", QueueState::Failed { reason: Refusal::LidarrRefused }),
+            item(16, QueuedKind::Cancel, Some(alb3.clone()), None, "Glass Orchard", "Quillon Vane", QueueState::Failed { reason: Refusal::AskedByOthers }),
+            item(17, QueuedKind::Releases, Some(alb1.clone()), None, "", "", QueueState::Queued),
+            item(18, QueuedKind::Releases, Some(alb1.clone()), None, "Harbor Mist", "Harbor Bells", QueueState::Working),
+        ]);
+        assert_eq!(ext.sidebar, "Requests (6)");
+        assert_eq!(ext.in_progress[0], QueueRow { job: job(10), title: "Request".into(), detail: "Taking off the list now".into(), can_cancel: false });
+        assert_eq!(ext.in_progress[1], QueueRow { job: job(11), title: "Glass Orchard".into(), detail: "Quillon Vane · Queued to take off the list".into(), can_cancel: true });
+        assert_eq!(ext.in_progress[2], QueueRow { job: job(13), title: "Salt Harbor".into(), detail: "Queued".into(), can_cancel: true });
+        assert_eq!(ext.in_progress[3], QueueRow { job: job(14), title: "Drift Lantern".into(), detail: "Queued".into(), can_cancel: true });
+        assert_eq!(ext.in_progress[4], QueueRow { job: job(17), title: "Request".into(), detail: "Queued".into(), can_cancel: true });
+        assert_eq!(ext.in_progress[5], QueueRow { job: job(18), title: "Harbor Mist".into(), detail: "Harbor Bells · Adding now".into(), can_cancel: false });
+        assert_eq!(ext.failed.len(), 3);
+        assert_eq!(ext.failed[0].title, "Salt Harbor");
+        assert_eq!(ext.failed[0].detail, format!("Couldn't be added — {}", Refusal::LidarrRefused.app_sentence()));
+        assert_eq!(ext.failed[1].title, "Drift Lantern");
+        assert_eq!(ext.failed[2].detail, format!("Quillon Vane · Couldn't be taken off — {}", Refusal::AskedByOthers.app_sentence()));
     }
 }

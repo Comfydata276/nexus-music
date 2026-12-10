@@ -475,6 +475,20 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
     page
 }
 
+/// Update the search rows that represent an album whose request just changed.
+pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, card: Option<&CardData>) {
+    for offer in page.offers.iter_mut().filter(|offer| offer.album == album) {
+        offer.requested = requested;
+    }
+    if let Some(card) = card {
+        for old in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards)
+            .filter(|old| old.kind == Kind::Request && old.id == album)
+        {
+            old.subtitle.clone_from(&card.subtitle);
+        }
+    }
+}
+
 /// Search enrichment may finish after a request was changed on the window.
 pub fn reconcile_search_requests(page: &mut PageData, known: &nexus_core::lidarr::Offers) {
     for row in &mut page.offers {
@@ -490,15 +504,6 @@ pub fn reconcile_search_requests(page: &mut PageData, known: &nexus_core::lidarr
 }
 
 /// A song that could be asked for, as a row on a page.
-fn queue_label(state: Option<nexus_core::nexus::requests::CardRequestState>) -> Option<&'static str> {
-    use nexus_core::nexus::requests::CardRequestState;
-    match state {
-        Some(CardRequestState::AddingNow) => Some("Adding now"),
-        Some(CardRequestState::Queued) => Some("Queued"),
-        _ => None,
-    }
-}
-
 fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferData {
     // An album or EP by its name; a single is named after the song, so it's just called
     // what it is.
@@ -507,9 +512,6 @@ fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferDat
         "EP" => format!("{} (EP)", song.album_title),
         _ => song.album_title.clone(),
     };
-    let queued = queue_label(crate::requests::queue::card_state(&song.album));
-    let mut about = if song.year.is_empty() { on } else { format!("{on} • {}", song.year) };
-    if let Some(word) = queued { about = format!("{about} • {word}"); }
     OfferData {
         album: song.album.clone(),
         album_title: song.album_title.clone(),
@@ -517,11 +519,11 @@ fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferDat
         artist: song.artist.clone(),
         artist_id: song.artist_id.clone(),
         artist_name: song.artist_name.clone(),
-        about,
+        about: if song.year.is_empty() { on } else { format!("{on} • {}", song.year) },
         kind: song.kind.clone(),
         cover: crate::musicbrainz::cover(&song.album),
         seconds: song.seconds,
-        requested: requested || queued.is_some(),
+        requested,
         song: String::new(),
     }
 }
@@ -639,27 +641,18 @@ fn outside_artist(id: &str) -> PageData {
     let card = |release: &nexus_core::requests::Release| -> CardData {
         match &release.library {
             Some(mine) => CardData { kind: Kind::Album, id: mine.id.clone(), title: mine.title.clone(), subtitle: release.caption.clone(), cover: mine.cover.clone() },
-            None => {
-                let mut subtitle = release.caption.clone();
-                if let Some(word) = queue_label(crate::requests::queue::card_state(&release.offer.album)) {
-                    subtitle = if subtitle.is_empty() { word.into() } else { format!("{subtitle} • {word}") };
-                }
-                CardData { subtitle, ..request_card(&release.offer) }
-            }
+            None => CardData { subtitle: release.caption.clone(), ..request_card(&release.offer) },
         }
     };
     let cards: Vec<CardData> = found.albums.iter().map(card).collect();
     let smaller: Vec<CardData> = found.smaller.iter().map(card).collect();
-    let action = queue_label(crate::requests::queue::artist_state(id))
-        .map(str::to_owned)
-        .unwrap_or_else(|| if found.open > 0 { "Add artist".into() } else { String::new() });
     PageData {
         label: "Artist".into(),
         title: found.name,
         meta: found.about,
         cover: found.cover,
         cover_round: true,
-        action,
+        action: if found.open > 0 { "Add artist".into() } else { String::new() },
         empty: found.empty,
         // Beneath the songs they're most played for, which arrive after (see
         // `outside_artist_extras`); that's where the page puts `tail`.
@@ -717,7 +710,7 @@ fn outside_album(id: &str) -> PageData {
         subtitle_route: if offer.artist_id.is_empty() { String::new() } else { format!("outside-artist:{}", offer.artist_id) },
         meta: found.about,
         cover: found.cover,
-        action: queue_label(crate::requests::queue::card_state(id)).map_or(found.action, str::to_owned),
+        action: found.action,
         songs: found
             .tracks
             .into_iter()
@@ -741,16 +734,17 @@ fn outside_album(id: &str) -> PageData {
 }
 
 pub fn request_card(offer: &nexus_core::offer::Offer) -> CardData {
-    let subtitle = if let Some(word) = queue_label(crate::requests::queue::card_state(&offer.album)) {
-        format!("{} • {word}", offer.artist)
-    } else {
-        match (offer.requested, offer.year.is_empty()) {
+    CardData {
+        kind: Kind::Request,
+        id: offer.album.clone(),
+        title: offer.title.clone(),
+        subtitle: match (offer.requested, offer.year.is_empty()) {
             (true, _) => format!("{} • Requested", offer.artist),
             (false, true) => offer.artist.clone(),
             (false, false) => format!("{} • {}", offer.artist, offer.year),
-        }
-    };
-    CardData { kind: Kind::Request, id: offer.album.clone(), title: offer.title.clone(), subtitle, cover: offer.cover.clone() }
+        },
+        cover: offer.cover.clone(),
+    }
 }
 
 /// What the Requests page says at its top: what was found wrong with the files what's asked

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nexus_core::lidarr::{Offers, RequestLidarr};
 pub(crate) use nexus_core::nexus::requests as wire;
-use wire::{AppRoute, BackendLidarr, PendingView, Refusal, RequestError, TransportError};
+use wire::{AppRoute, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
 
 use crate::app_nexus_calls::{self as calls, Context};
 
@@ -13,8 +13,6 @@ pub(crate) mod batch;
 pub(crate) mod fill;
 pub(crate) mod queue;
 pub(crate) mod upgrade;
-
-pub(crate) const REQUESTS_POOL_WORKERS: usize = 8;
 
 static SINGLES: AtomicBool = AtomicBool::new(true);
 
@@ -159,6 +157,13 @@ pub(crate) fn search_pause(wanted: Wanted) -> impl Fn(std::time::Duration, wire:
 
 pub(crate) fn removal_id(row: &PendingView) -> i64 {
     if row.removable { row.id.get() } else { 0 }
+}
+
+pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result<(), RequestError> {
+    let (Some(id), Some(release)) = (LidarrNumber::new(id), MusicBrainzId::new(album)) else {
+        return Err(RequestError::Refused(Refusal::NoLongerListed));
+    };
+    client.cancel_release(id, release)
 }
 
 pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
@@ -342,7 +347,6 @@ pub(crate) fn unreachable(context: Context) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire::{LidarrNumber, MusicBrainzId};
 
     #[test]
     fn unavailable_checks_do_not_restore_or_revoke_access() {

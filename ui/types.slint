@@ -299,6 +299,7 @@ export global View {
     in property <[BatchRequestLine]> server-batch-lines;
     in property <[RequestQueueRow]> queue-rows;
     in property <[RequestQueueRow]> failed-queue-rows;
+    in property <string> queue-error;
     callback cancel-queued(string);
     in property <bool> loading;
     in property <string> error;
