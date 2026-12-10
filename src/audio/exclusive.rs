@@ -19,7 +19,6 @@ use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::core::{HSTRING, PCWSTR};
 
-use super::dsp::Effects;
 use super::engine::{CallbackState, Shared, fill};
 
 /// How samples are laid out in the device's buffer.
@@ -261,13 +260,7 @@ pub fn open(shared: Arc<Shared>, device_id: String, rate: u32, bits: u32) -> Res
             let Opened { client, render, frames, rate, layout } = opened;
             let _ = ready_tx.send(Ok((rate, layout.bits().1 as u32)));
 
-            let mut state = CallbackState {
-                effects: Effects::new(rate),
-                scratch: Vec::with_capacity(frames as usize * 2),
-                fade: 0.0,
-                volume: 1.0,
-                level: 0.0,
-            };
+            let mut state = CallbackState::new(rate, &shared, frames as usize * 2);
             let fade_step = 1.0 / (rate as f32 * 0.012);
             let mut mix = vec![0f32; frames as usize * 2];
             let mut started = false;
