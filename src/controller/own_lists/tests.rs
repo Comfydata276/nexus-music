@@ -3672,11 +3672,19 @@ fn c72_hint_while_own_edit_waits_asks_nothing_and_settlement_reads_once() {
     assert_eq!(rig.asked("/rest/getPlaylists"), sb_before, "hint must ask no sidebar read while remove waits");
 
     // Another device added dogwood; our remove confirms -> settlement reads each key exactly once.
+    // Hold getPlaylists until getPlaylist finishes so pre-existing reload_changed_playlist (which
+    // checks listed song_count against the local page when getPlaylists arrives first on api_pool)
+    // does not race ahead of list_outdated's concurrent getPlaylist.
     rig.lib().playlist.push("dogwood".into());
+    rig.hold("/rest/getPlaylists", 1);
     rig.release(write, Release::Answer);
     rig.until("merged truth shown after own edit settles", |_| {
         rig.shown() == ids(&["alder", "cedar", "dogwood"])
-            && ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.song_count == 3)
+    });
+    let sb_read = rig.held("/rest/getPlaylists");
+    rig.release(sb_read, Release::Answer);
+    rig.until("side bar updated after settlement", |_| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.song_count == 3)
     });
     rig.settle();
     assert_eq!(rig.asked("/rest/getPlaylist"), pl_before + 1, "exactly one fresh playlist read at settlement");
