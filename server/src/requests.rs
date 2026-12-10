@@ -1418,6 +1418,19 @@ fn failed_key(item: &QueuedItem) -> Option<(QueuedKind, MusicBrainzId)> {
     }
 }
 
+fn fit_queued_item(mut item: QueuedItem) -> QueuedItem {
+    let fits = |it: &QueuedItem| serde_json::to_vec(it).is_ok_and(|b| b.len() <= wire::ITEM_MAX_BYTES);
+    if fits(&item) { return item; }
+    item.cover.clear();
+    while !fits(&item) && (!item.title.is_empty() || !item.artist.is_empty()) {
+        let field = if item.title.len() >= item.artist.len() { &mut item.title } else { &mut item.artist };
+        let mut cut = field.len() / 2;
+        while !field.is_char_boundary(cut) { cut -= 1; }
+        field.truncate(cut);
+    }
+    item
+}
+
 fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>) -> Result<Vec<QueuedItem>, Refusal> {
     let cutoff = sql(now_ms.saturating_sub(wire::QUEUE_FAILED_RETENTION_MS))?;
     let actor_session = sql(actor.session.get())?;
@@ -1461,7 +1474,7 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
         let item = queued_item(job_id(id)?, &change, &plan, state.unwrap_or(QueueState::Queued));
         if let Some(key) = failed_key(&item) { newest.insert(key, id); }
         let Some(state) = state else { continue };
-        if !serde_json::to_vec(&item).is_ok_and(|b| b.len() <= wire::ITEM_MAX_BYTES) { continue; }
+        let item = fit_queued_item(item);
         match state {
             QueueState::WaitingForYou { .. } => waiting.push(item),
             QueueState::Working | QueueState::BatchWorking { .. } => working.push(item),
@@ -2073,11 +2086,14 @@ impl Requests {
         let candidates = {
             let db = keeper.data().connection();
             let mut query = db.prepare(
-                "WITH head AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage < ?2 GROUP BY account),
+                "WITH active AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage IN (?4, ?5) GROUP BY account),
+                 head AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage < ?2 AND account NOT IN (SELECT account FROM active) GROUP BY account),
                  parked AS (SELECT head.account FROM head JOIN requests_jobs j ON j.id = head.id
                     WHERE j.stage = ?3 AND EXISTS (SELECT 1 FROM requests_lines WHERE job = j.id
                       AND json_extract(progress, '$.progress.state') = 'needs_resolution' AND json_type(progress, '$.resolution') = 'null'))
                  SELECT id, account, session, change, work, stage FROM requests_jobs WHERE id IN (
+                    SELECT id FROM active
+                    UNION ALL
                     SELECT id FROM head WHERE account NOT IN (SELECT account FROM parked)
                     UNION ALL
                     SELECT MIN(id) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
@@ -2085,7 +2101,7 @@ impl Requests {
                     GROUP BY account
                  ) ORDER BY account",
             ).map_err(sql_error)?;
-            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED], |row| Ok((
+            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, STARTED, MAY_HAVE_CHANGED], |row| Ok((
                 row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                 row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
             ))).map_err(sql_error)?;
@@ -2285,12 +2301,19 @@ impl Requests {
             }
         }
         let account = job.account;
+        let session = job.session;
         let binding = job.plan.binding;
+        let fresh_only = !ready.load(Ordering::Relaxed);
         let (result, adds, removed) = match result {
             Ok((done, releases, removed)) => (JobResult::Done(done), releases, removed),
             Err(reason) => (JobResult::Failed(reason), Vec::new(), None),
         };
         let _ = journal.ask(move |keeper, now, row| {
+            if fresh_only && matches!(result, JobResult::Done(_)) {
+                if let Err(reason) = check_job_actor(keeper, account.get(), session, false, now) {
+                    return finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None);
+                }
+            }
             finish_job(keeper, now, row, &result, &adds, Some((binding, account, removed)))
         });
     }
@@ -2866,7 +2889,7 @@ impl Requests {
                     if indexed.iter().any(|line| line.before_effect && line.placement.is_some()) {
                         let _turn = control.turn()?;
                         journal.restore_pending(&recovery)?;
-                        control.publish(None, indexed, Some(reason))?;
+                        control.publish(None, indexed, Some(reason), false)?;
                     }
                 }
                 return journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None));
@@ -2900,7 +2923,7 @@ impl Requests {
                     }
                 }
                 let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
-                control.publish(None, indexed, None)?;
+                control.publish(None, indexed, None, false)?;
             }
         }
 
@@ -2917,7 +2940,7 @@ impl Requests {
         // ownership was already published and may have been cancelled meanwhile.
         let _turn = control.turn()?;
         let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
-        control.publish(None, indexed, refusal)?;
+        control.publish(None, indexed, refusal, true)?;
         journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &result, &[], None))
     }
 }
@@ -2941,7 +2964,7 @@ impl BatchControl<'_> {
         Ok(Some(if protected { PlacementRecovery::Listed { placed: false } } else { observed }))
     }
 
-    fn publish(&self, saved: Option<Vec<u8>>, lines: Vec<bulk::IndexedLine>, close: Option<Refusal>) -> Result<(), Refusal> {
+    fn publish(&self, saved: Option<Vec<u8>>, lines: Vec<bulk::IndexedLine>, close: Option<Refusal>, gate_fresh: bool) -> Result<(), Refusal> {
         require_batch_connection(self.outage)?;
         let account = self.job.account;
         let binding = self.journal.binding;
@@ -2976,7 +2999,7 @@ impl BatchControl<'_> {
         }
         require_batch_connection(self.outage)?;
         self.journal.ask(move |keeper, now, row| {
-            checkpoint_batch(keeper, now, row, binding, account, saved, changes)
+            checkpoint_batch(keeper, now, row, binding, account, saved, changes, gate_fresh, close)
         })
     }
 }
@@ -2997,7 +3020,7 @@ impl PreparedBatch for BatchControl<'_> {
 
     fn checkpoint(&self, checkpoint: bulk::PreparedCheckpoint) -> Result<(), Refusal> {
         let close = *lock(self.denied);
-        self.publish(Some(checkpoint.saved), checkpoint.lines, close)
+        self.publish(Some(checkpoint.saved), checkpoint.lines, close, true)
     }
 
     fn protected_releases(&self, artist: &str) -> Result<HashSet<String>, Refusal> {
@@ -3034,8 +3057,14 @@ enum LineEnding {
 
 fn checkpoint_batch(
     keeper: &mut Keeper, now: u64, row: i64, binding: [u8; 32], account: AccountId,
-    saved: Option<Vec<u8>>, changes: Vec<(u16, LineEnding)>,
+    saved: Option<Vec<u8>>, changes: Vec<(u16, LineEnding)>, gate_fresh: bool, close: Option<Refusal>,
 ) -> Result<(), Refusal> {
+    let fresh_denied = if gate_fresh && changes.iter().any(|(_, e)| matches!(e, LineEnding::Confirmed { ask, .. } if !ask.placed)) {
+        close.or_else(|| check_job_actor(keeper, account.get(), 0, true, now).err())
+    } else {
+        None
+    };
+    let checkpointing = saved.is_some();
     let work = saved.map(|saved| {
         let mut plan = read_work(keeper.data().connection(), row)?;
         plan.prepared_batch = Some(saved);
@@ -3051,6 +3080,9 @@ fn checkpoint_batch(
             continue;
         }
         match ending {
+            LineEnding::Confirmed { ask, .. } if !ask.placed && fresh_denied.is_some() => {
+                line.progress = Some(BatchLineProgress::Failed { reason: fresh_denied.unwrap(), album: line.offer.as_ref().map(batch_album) });
+            }
             LineEnding::Confirmed { album, ask } => {
                 line.progress = Some(BatchLineProgress::Done { album });
                 line.confirmed_placement = Some(ask.placed);
@@ -3065,22 +3097,22 @@ fn checkpoint_batch(
         }
         updates.push((index, serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?));
     }
-    if work.is_none() && updates.is_empty() {
-        return Ok(());
+    if work.is_some() || !updates.is_empty() {
+        let at = keeper.clock(now).effective();
+        keeper.write_data(now, |tx| {
+            if let Some(work) = &work {
+                tx.execute("UPDATE requests_jobs SET work = ?1 WHERE id = ?2", params![work, row])?;
+            }
+            for (index, text) in &updates {
+                keep_line(tx, row, *index, text)?;
+            }
+            for ask in asked.values() {
+                keep_owner(tx, &binding, account, ask, at)?;
+            }
+            Ok(((), true))
+        }).map_err(|_| Refusal::NotDealtWith)?;
     }
-    let at = keeper.clock(now).effective();
-    keeper.write_data(now, |tx| {
-        if let Some(work) = &work {
-            tx.execute("UPDATE requests_jobs SET work = ?1 WHERE id = ?2", params![work, row])?;
-        }
-        for (index, text) in &updates {
-            keep_line(tx, row, *index, text)?;
-        }
-        for ask in asked.values() {
-            keep_owner(tx, &binding, account, ask, at)?;
-        }
-        Ok(((), true))
-    }).map_err(|_| Refusal::NotDealtWith)
+    fresh_denied.filter(|_| checkpointing).map_or(Ok(()), Err)
 }
 
 fn confirmed_placement(

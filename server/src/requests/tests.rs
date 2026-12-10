@@ -267,8 +267,11 @@ struct LidarrState {
     other_monitored: bool,
     dirty_names: bool,
     fail_artist_list: bool,
+    fail_artist_list_count: usize,
     fail_album_lookup: bool,
     fail_album_list: bool,
+    fail_album_list_count: usize,
+    long_artist_cover: Option<(String, String)>,
     mutation_delay_ms: u64,
     extra_albums: Vec<(i64, String, String, bool)>,
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
@@ -325,19 +328,27 @@ impl MockLidarr {
                                 }
                             }
                             assert!(incoming.headers.get("x-api-key").is_some_and(|key| key == TEST_KEY));
-                            if incoming.method == "GET" && incoming.target == "/api/v1/artist" && lock(&available).fail_artist_list {
-                                lock(&available).calls.push("GET artist".into());
-                                return;
+                            if incoming.method == "GET" && incoming.target == "/api/v1/artist" {
+                                let mut s = lock(&available);
+                                if s.fail_artist_list || s.fail_artist_list_count > 0 {
+                                    if s.fail_artist_list_count > 0 { s.fail_artist_list_count -= 1; }
+                                    s.calls.push("GET artist".into());
+                                    return;
+                                }
                             }
                             if incoming.method == "GET" && incoming.target.starts_with("/api/v1/album/lookup") && lock(&available).fail_album_lookup {
                                 lock(&available).calls.push(format!("GET {}", incoming.target.strip_prefix("/api/v1/").unwrap()));
                                 let _ = response(&mut socket, "504 Gateway Timeout", "", b"");
                                 return;
                             }
-                            if incoming.method == "GET" && incoming.target.starts_with("/api/v1/album?artistId=") && lock(&available).fail_album_list {
-                                lock(&available).calls.push(format!("GET {}", incoming.target.strip_prefix("/api/v1/").unwrap()));
-                                let _ = response(&mut socket, "504 Gateway Timeout", "", b"");
-                                return;
+                            if incoming.method == "GET" && incoming.target.starts_with("/api/v1/album?artistId=") {
+                                let mut s = lock(&available);
+                                if s.fail_album_list || s.fail_album_list_count > 0 {
+                                    if s.fail_album_list_count > 0 { s.fail_album_list_count -= 1; }
+                                    s.calls.push(format!("GET {}", incoming.target.strip_prefix("/api/v1/").unwrap()));
+                                    let _ = response(&mut socket, "504 Gateway Timeout", "", b"");
+                                    return;
+                                }
                             }
                             let is_write = incoming.method != "GET";
                             if is_write && in_flight.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -415,8 +426,12 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
     state.calls.push(format!("{} {target}", request.method));
     let dirty = state.dirty_names;
     let name = if dirty { "فرقة\u{200f}\u{2029}  الوادي\u{0085}" } else { "Quillon Vane" };
-    let artist = json!({"id":5,"monitored":true,"artistName":name,"foreignArtistId":ARTIST,
+    let mut artist = json!({"id":5,"monitored":true,"artistName":name,"foreignArtistId":ARTIST,
         "monitorNewItems":state.new_releases.as_deref().unwrap_or("all"),"metadataProfileId":1});
+    if let Some((long_name, long_cover)) = &state.long_artist_cover {
+        artist["artistName"] = json!(long_name);
+        artist["images"] = json!([{"coverType":"poster","remoteUrl":long_cover}]);
+    }
     let release = |monitored| {
         let mut record = album(monitored);
         if dirty {
@@ -3653,4 +3668,288 @@ fn batch_ceilings_are_10_per_account_40_server_wide_independent_of_singles() {
     assert!(enqueue(&mut keeper, make_actor(5, restore), wire::RequestId::new(9002).unwrap(), &single, &encode(&single).unwrap(), &plan).is_ok());
     keeper.close();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn parked_batch_expired_after_restart_does_not_overtake_in_work_cancel() {
+    // S3 (replay 3): Account owns Glass Orchard; Batch A parks (line 0 found Glass Orchard,
+    // line 1 needs resolution); single B cancels Glass Orchard, Lidarr applies unmonitor,
+    // server dies before committing B (MAY_HAVE_CHANGED); A's parked choice expires; restart:
+    // B (already in work) MUST claim and recover BEFORE A resumes.
+    let lidarr = MockLidarr::start();
+    let (mut server, [admin, member, _]) = TestServer::start_child("c75-s3-parked-restart", lidarr.address);
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    let initial = begun(server.call(&member, begin(1, Change::Request { offer })));
+    assert_eq!(server.done(&member, initial), Completed::Requested { placed: true });
+    assert!(lock(&lidarr.state).monitored);
+
+    // Park Batch A with found Glass Orchard + an unresolved second line.
+    let batch_a = begun(server.call(&member, begin(2, Change::Batch {
+        singles: false,
+        lines: vec![
+            BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() },
+            BatchLine { artist: "Quillon Vane".into(), album: String::new(), song: "First Light".into() },
+        ],
+    })));
+    waiting_for("batch A parked", || {
+        queue_of(&server, &member).iter().any(|i| i.job == batch_a && matches!(i.state, QueueState::WaitingForYou { pending: 1, total: 2, can_resolve: true }))
+    });
+
+    // While A is parked, start single Cancel B of Glass Orchard; cut server right after Lidarr unmonitors.
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let cancel_b = begun(server.call(&member, begin(3, cancelled())));
+    lidarr.wait_for_call("PUT album/monitor");
+    assert!(!lock(&lidarr.state).monitored, "Lidarr must have applied unmonitor before crash");
+    server.kill_child();
+    lidarr.hold_response(None);
+
+    // Expire A's parked choice on disk so A is immediately eligible on restart, while B is MAY_HAVE_CHANGED.
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    let b_stage: i64 = db.query_row("SELECT stage FROM requests_jobs WHERE id = ?1", [row_id(cancel_b).unwrap()], |r| r.get(0)).unwrap();
+    assert_eq!(b_stage, MAY_HAVE_CHANGED);
+    let raw: String = db.query_row("SELECT progress FROM requests_lines WHERE job = ?1 AND line = 1", [row_id(batch_a).unwrap()], |r| r.get(0)).unwrap();
+    let mut saved: SavedLine = serde_json::from_str(&raw).unwrap();
+    saved.awaiting_ms = Some(1);
+    db.execute("UPDATE requests_lines SET progress = ?1 WHERE job = ?2 AND line = 1",
+        params![serde_json::to_string(&saved).unwrap(), row_id(batch_a).unwrap()]).unwrap();
+    drop(db);
+
+    lidarr.take_calls();
+    server.launch(lidarr.address);
+    // B MUST recover FIRST and succeed (Cancelled), before A resumes and re-monitors Glass Orchard!
+    assert_eq!(server.done(&member, cancel_b), Completed::Cancelled);
+    assert_eq!(server.done(&member, batch_a), Completed::Batch);
+    let calls = lidarr.take_calls();
+    let b_observe = calls.iter().position(|c| c.starts_with("GET wanted/missing")).expect("B recovery read");
+    let a_monitor = calls.iter().position(|c| c == "PUT album/monitor").expect("A monitor write");
+    assert!(b_observe < a_monitor, "B recovery ({b_observe}) must run before A monitor ({a_monitor}): {calls:?}");
+}
+
+#[test]
+fn revoked_fresh_request_and_batch_without_write_add_no_owner_and_keep_first_cancel() {
+    // S4 (replay 4): fresh ownership with no applied Lidarr effect (placed=false) must NOT
+    // be recorded when access or submitting session is gone by SQLite commit.
+    // Part 1: single Request by member 2 signs out while waiting on self.mutation.
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 2);
+    let (server, [admin, first, second]) = TestServer::start("c75-s4-revoked", Some(endpoint(lidarr.address)));
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let first = server.redeem(first, 2, "");
+    let second = server.redeem(second, 3, "");
+    let second_other = server.sign_in(SignInCredential::Password {
+        email: second.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 4, "");
+    let offers1 = offers_extra(&server, &first);
+    let offers2 = offers_extra(&server, &second);
+    let p1 = begun(server.call(&first, begin(1, Change::Request { offer: offers1[0].clone() })));
+    assert_eq!(server.done(&first, p1), Completed::Requested { placed: true });
+
+    // Hold first's write on album 102 so second's Request for already-wanted 101 blocks on self.mutation.
+    let backend = server.accounts.as_ref().unwrap().backend;
+    let (waiting, waited) = std::sync::mpsc::channel();
+    lock(&MUTATION_WAITS).insert(backend, waiting);
+    let _watch = MutationsObserved(backend);
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let hold_job = begun(server.call(&first, begin(2, Change::Request { offer: offers1[1].clone() })));
+    lidarr.wait_for_calls("PUT album/monitor", 2);
+    let s2_job = begun(server.call(&second, begin(1, Change::Request { offer: offers2[0].clone() })));
+    assert_eq!(waited.recv_timeout(Duration::from_secs(4)).unwrap(), row_id(s2_job).unwrap());
+
+    // Sign second's submitting session out while waiting on mutation mutex!
+    let sign_out = account::encode(&account::SignOut {
+        head: RequestHead { speaks: SPEAKS, restore: second.restore },
+        request_id: account::RequestId::new(1).unwrap(),
+        revoke: None,
+    }).unwrap();
+    assert_eq!(server.post(account::SIGN_OUT, Some(&second.signed_in), "", sign_out.bytes()).0, 200);
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&first, hold_job), Completed::Requested { placed: true });
+    assert_eq!(server.outcome(&second_other, s2_job), Err(Refusal::NotSignedIn));
+    assert!(matches!(server.call(&second_other, Call::AskedHistory { after: None }),
+        Answer::AskedHistory { rows, .. } if rows.is_empty()));
+    // First member can STILL cancel album 101 (NOT AskedByOthers)!
+    let c1 = begun(server.call(&first, begin(3, Change::Cancel { album: LidarrNumber::new(101).unwrap(), release: offers1[0].0.clone() })));
+    assert_eq!(server.done(&first, c1), Completed::Cancelled);
+
+    // Part 2: fresh batch line Done for already-wanted Glass Orchard switched off before checkpoint.
+    let offer_glass = server.offer(&first);
+    let g1 = begun(server.call(&first, begin(4, Change::Request { offer: offer_glass })));
+    assert_eq!(server.done(&first, g1), Completed::Requested { placed: true });
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=5")));
+    let b2 = begun(server.call(&second_other, begin(2, Change::Batch {
+        singles: false,
+        lines: vec![BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() }],
+    })));
+    lidarr.wait_for_call("GET album?artistId=5");
+    // Group check_access() already passed; now switch Requests OFF for second before checkpoint!
+    server.set_switch(&page, &second_other, false);
+    lidarr.hold_response(None);
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    waiting_for("batch b2 failed SwitchedOff without recording owner", || {
+        let row: (i64, Option<String>) = db.query_row(
+            "SELECT stage, result FROM requests_jobs WHERE id = ?1", [row_id(b2).unwrap()],
+            |r| Ok((r.get(0).unwrap(), r.get(1).unwrap())),
+        ).unwrap();
+        row.0 == FINISHED && matches!(row.1.as_deref().and_then(|t| read_job_result(t).ok()), Some(JobResult::Failed(Refusal::SwitchedOff)))
+    });
+    server.set_switch(&page, &second_other, true);
+    assert!(matches!(server.call(&second_other, Call::BatchLines { job: b2, after: None }),
+        Answer::BatchLines { lines, .. } if matches!(lines[0].progress, BatchLineProgress::Failed { reason: Refusal::SwitchedOff, .. })));
+    assert!(matches!(server.call(&second_other, Call::AskedHistory { after: None }),
+        Answer::AskedHistory { rows, .. } if rows.is_empty()));
+    let c_glass = begun(server.call(&first, begin(5, cancelled())));
+    assert_eq!(server.done(&first, c_glass), Completed::Cancelled);
+}
+
+#[test]
+fn oversized_artist_queue_row_shrinks_cover_then_text_instead_of_dropping() {
+    // S6 (replay 6): 36-byte ID, 40-byte name, 900-byte cover URL fits ArtistView (<=1024)
+    // but pushes QueuedItem past 1024 bytes. Queue MUST shrink (drop cover first, then shorten
+    // text) and NEVER skip an accepted job.
+    let lidarr = MockLidarr::start();
+    let long_name = "A".repeat(40);
+    let long_cover = format!("https://covers.invalid/{}", "x".repeat(900 - "https://covers.invalid/".len()));
+    assert_eq!(ARTIST.len(), 36);
+    assert_eq!(long_name.len(), 40);
+    assert_eq!(long_cover.len(), 900);
+    lock(&lidarr.state).long_artist_cover = Some((long_name.clone(), long_cover.clone()));
+    let (server, [admin, member, _]) = TestServer::start("c75-s6-queue-row", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+
+    assert!(matches!(server.call(&member, Call::FindArtists { search: Search::new("Quillon Vane").unwrap(), after: None }),
+        Answer::FoundArtists { artists, .. } if artists.len() == 1 && artists[0].cover.len() == 900));
+    // Pause Lidarr so AddArtist stays QUEUED and visible in Call::Queue.
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let job = begun(server.call(&member, begin(1, Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() })));
+    let items = queue_of(&server, &member);
+    assert_eq!(items.len(), 1, "accepted artist job must never be dropped from Queue");
+    assert_eq!(items[0].job, job);
+    assert_eq!(items[0].kind, QueuedKind::Artist);
+    assert_eq!(items[0].artist_id.as_ref().map(|a| a.as_str()), Some(ARTIST));
+    assert_eq!(items[0].artist, long_name, "name preserved when dropping cover is enough");
+    assert!(items[0].cover.is_empty(), "cover dropped first to fit row limit");
+    assert!(serde_json::to_vec(&items[0]).unwrap().len() <= wire::ITEM_MAX_BYTES);
+
+    // Also verify text shortening on valid UTF-8 boundary when title + artist alone exceed 1024 bytes.
+    let huge = QueuedItem {
+        job,
+        kind: QueuedKind::Album,
+        release: Some(MusicBrainzId::new(ALBUM).unwrap()),
+        artist_id: Some(MusicBrainzId::new(ARTIST).unwrap()),
+        title: "é".repeat(500),
+        artist: "Ω".repeat(400),
+        cover: long_cover,
+        state: QueueState::Queued,
+    };
+    let fitted = fit_queued_item(huge);
+    assert!(fitted.cover.is_empty());
+    assert!(!fitted.title.is_empty() && !fitted.artist.is_empty());
+    assert!(serde_json::to_vec(&fitted).unwrap().len() <= wire::ITEM_MAX_BYTES);
+}
+
+#[test]
+fn replay1_characterization_real_outage_mid_batch_attempt() {
+    // Part B (replay 1): 3 isolated 504 returns while status=200, then on 4th attempt
+    // Lidarr actually goes down (status_down=true) mid-attempt -> present branch spends
+    // the 4th attempt and fails the batch with LidarrUnavailable instead of pausing.
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).fail_album_lookup = true;
+    let (server, [admin, member, _]) = TestServer::start("c75-b-replay1", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line] })));
+    for attempt in 1..=3usize {
+        lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", attempt);
+        waiting_for("returned to queued", || {
+            queue_of(&server, &member).iter().any(|i| i.job == b1 && i.state == QueueState::BatchQueued { total: 1 })
+        });
+        probe_now(&server);
+    }
+    // 4th attempt starts while health was good; Lidarr dies right after claim (status_down=true too).
+    lock(&lidarr.state).status_down = true;
+    let outcome = server.outcome(&member, b1);
+    let progress = match server.call(&member, Call::BatchLines { job: b1, after: None }) {
+        Answer::BatchLines { lines, .. } => lines.into_iter().map(|l| l.progress).collect::<Vec<_>>(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    eprintln!("REPLAY1_BRANCH: outcome={outcome:?} app_sentence={:?} lines={progress:?}",
+        outcome.as_ref().err().map(|r| r.app_sentence()));
+    assert_eq!(outcome, Err(Refusal::LidarrUnavailable));
+}
+
+#[test]
+fn replay2_characterization_single_504_on_album_list_before_mutation() {
+    // Part B (replay 2): fresh batch prepares & saves before_effect, then ONE 504 hits
+    // GET album?artistId=5 before any mutation. Branch returns row to QUEUED; on retry
+    // recovery reconciles the marked slot, sees it unmonitored, and marks the line Failed
+    // while finishing the batch Done.
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).fail_album_list_count = 1;
+    let (server, [admin, member, _]) = TestServer::start("c75-b-replay2", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line] })));
+    lidarr.wait_for_call("GET album?artistId=5");
+    waiting_for("returned to queued after single 504", || {
+        queue_of(&server, &member).iter().any(|i| i.job == b1 && i.state == QueueState::BatchQueued { total: 1 })
+    });
+    probe_now(&server);
+    let outcome = server.done(&member, b1);
+    let progress = match server.call(&member, Call::BatchLines { job: b1, after: None }) {
+        Answer::BatchLines { lines, .. } => lines.into_iter().map(|l| l.progress).collect::<Vec<_>>(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let line_sentence = match &progress[0] {
+        BatchLineProgress::Failed { reason, .. } => Some(reason.app_sentence()),
+        _ => None,
+    };
+    let monitored_after = lock(&lidarr.state).monitored;
+    // Verify the album can simply be requested again afterwards.
+    let offer = server.offer(&member);
+    let retry_req = begun(server.call(&member, begin(2, Change::Request { offer })));
+    let retry_outcome = server.done(&member, retry_req);
+    eprintln!("REPLAY2_BRANCH: outcome={outcome:?} monitored_after={monitored_after} lines={progress:?} line_sentence={line_sentence:?} retry_req={retry_outcome:?}");
+    assert_eq!(outcome, Completed::Batch);
+    assert!(!monitored_after);
+    assert_eq!(retry_outcome, Completed::Requested { placed: true });
+}
+
+#[test]
+fn replay5_characterization_failed_recovery_read_on_cut_single() {
+    // Part B (replay 5): single monitors Glass Orchard, server dies before commit
+    // (MAY_HAVE_CHANGED), restarts with status=200, and ONE recovery GET artist fails ->
+    // worker finishes row as Failed(LidarrUnavailable) with NO owner recorded.
+    let lidarr = MockLidarr::start();
+    let (mut server, [admin, member, _]) = TestServer::start_child("c75-b-replay5", lidarr.address);
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    lidarr.wait_for_call("PUT album/monitor");
+    assert!(lock(&lidarr.state).monitored);
+    server.kill_child();
+    lidarr.hold_response(None);
+    lock(&lidarr.state).fail_artist_list_count = 1;
+    server.launch(lidarr.address);
+    let outcome = server.outcome(&member, job);
+    let owner_count = match server.call(&member, Call::AskedHistory { after: None }) {
+        Answer::AskedHistory { rows, .. } => rows.len(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    eprintln!("REPLAY5_BRANCH: outcome={outcome:?} app_sentence={:?} monitored={} owner_count={owner_count}",
+        outcome.as_ref().err().map(|r| r.app_sentence()), lock(&lidarr.state).monitored);
+    assert_eq!(outcome, Err(Refusal::LidarrUnavailable));
+    assert!(lock(&lidarr.state).monitored);
+    assert_eq!(owner_count, 0);
 }
