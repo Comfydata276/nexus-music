@@ -1223,6 +1223,7 @@ const STARTED: i64 = 1;
 const MAY_HAVE_CHANGED: i64 = 2;
 const FINISHED: i64 = 3;
 const LIDARR_OUTAGE_RETURNS_MAX: u8 = 3;
+const BATCH_OUTAGE_RETURNS_MAX: u8 = 30;
 
 #[derive(Clone, Serialize, Deserialize)]
 enum JobResult {
@@ -1568,10 +1569,21 @@ fn saved_line(db: &Connection, row: i64, index: u16) -> Result<SavedLine, Refusa
     text.map(|text| decode(text.as_bytes())).transpose().map(Option::unwrap_or_default)
 }
 
+fn line_ended(p: Option<&BatchLineProgress>) -> bool {
+    matches!(p, Some(BatchLineProgress::Done { .. } | BatchLineProgress::NotFound | BatchLineProgress::Failed { .. }))
+}
+
 fn save_line(keeper: &mut Keeper, now: u64, row: i64, index: u16, line: &SavedLine) -> Result<(), Refusal> {
     let text = serde_json::to_string(line).map_err(|_| Refusal::NotDealtWith)?;
-    keeper.write_data(now, |tx| keep_line(tx, row, index, &text).map(|count| ((), count != 0)))
-        .map_err(|_| Refusal::NotDealtWith)
+    let work = if line_ended(line.progress.as_ref()) {
+        let mut plan = read_work(keeper.data().connection(), row)?;
+        (plan.returns != 0).then(|| { plan.returns = 0; encode(&plan) }).transpose()?
+    } else { None };
+    keeper.write_data(now, |tx| {
+        let changed = keep_line(tx, row, index, &text)? != 0;
+        if let Some(work) = &work { tx.execute("UPDATE requests_jobs SET work = ?1 WHERE id = ?2", params![work, row])?; }
+        Ok(((), changed))
+    }).map_err(|_| Refusal::NotDealtWith)
 }
 
 fn keep_line(db: &Connection, row: i64, index: u16, text: &str) -> rusqlite::Result<usize> {
@@ -2251,17 +2263,16 @@ impl Requests {
             let result = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied, &outage);
             if outage.load(Ordering::Relaxed) {
                 let wrote = ready.load(Ordering::Relaxed);
-                if job.plan.returns < LIDARR_OUTAGE_RETURNS_MAX {
-                    remember_health(&self.health, &credential, false);
-                    let _ = journal.ask(move |keeper, now, row| return_job(keeper, now, row, wrote));
-                } else {
-                    let reason = if wrote { Refusal::NotDealtWith } else { Refusal::LidarrUnavailable };
-                    let count = lines.len().min(wire::BATCH_MAX_LINES) as u16;
-                    let _ = journal.ask(move |keeper, now, row| {
-                        fail_unworked_batch_lines(keeper, now, row, count, reason)?;
-                        finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
-                    });
-                }
+                let count = lines.len().min(wire::BATCH_MAX_LINES) as u16;
+                let returned = journal.ask(move |keeper, now, row| {
+                    if read_work(keeper.data().connection(), row)?.returns < BATCH_OUTAGE_RETURNS_MAX {
+                        return return_job(keeper, now, row, wrote);
+                    }
+                    fail_unworked_batch_lines(keeper, now, row, count, Refusal::NotDealtWith)?;
+                    finish_job(keeper, now, row, &JobResult::Failed(Refusal::NotDealtWith), &[], None)?;
+                    Ok(false)
+                });
+                if matches!(returned, Ok(true)) { remember_health(&self.health, &credential, false); }
             } else if let Err(reason) = result {
                 let _ = journal.ask(move |keeper, now, row| {
                     finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
@@ -2347,7 +2358,7 @@ fn fail_unworked_batch_lines(keeper: &mut Keeper, now: u64, row: i64, total: u16
     let mut updates = Vec::new();
     for index in 0..total {
         let mut line = saved_line(keeper.data().connection(), row, index)?;
-        if !matches!(line.progress, Some(BatchLineProgress::Done { .. } | BatchLineProgress::NotFound | BatchLineProgress::Failed { .. })) {
+        if !line_ended(line.progress.as_ref()) {
             line.progress = Some(BatchLineProgress::Failed { reason, album: line.offer.as_ref().map(batch_album) });
             updates.push((index, serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?));
         }
@@ -3065,13 +3076,9 @@ fn checkpoint_batch(
         None
     };
     let checkpointing = saved.is_some();
-    let work = saved.map(|saved| {
-        let mut plan = read_work(keeper.data().connection(), row)?;
-        plan.prepared_batch = Some(saved);
-        encode(&plan)
-    }).transpose()?;
     let mut updates = Vec::new();
     let mut asked = HashMap::new();
+    let mut ended = false;
     for (index, ending) in changes {
         let mut line = saved_line(keeper.data().connection(), row, index)?;
         // A confirmed line and its ownership were committed together. Never
@@ -3095,8 +3102,15 @@ fn checkpoint_batch(
                 line.progress = Some(BatchLineProgress::Failed { reason, album: line.offer.as_ref().map(batch_album) });
             }
         }
+        ended |= line_ended(line.progress.as_ref());
         updates.push((index, serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?));
     }
+    let work = if saved.is_some() || ended {
+        let mut plan = read_work(keeper.data().connection(), row)?;
+        if let Some(saved) = saved { plan.prepared_batch = Some(saved); }
+        if ended { plan.returns = 0; }
+        Some(encode(&plan)?)
+    } else { None };
     if work.is_some() || !updates.is_empty() {
         let at = keeper.clock(now).effective();
         keeper.write_data(now, |tx| {

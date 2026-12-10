@@ -268,12 +268,14 @@ struct LidarrState {
     dirty_names: bool,
     fail_artist_list: bool,
     fail_artist_list_count: usize,
+    fail_artist_after_monitor: bool,
     fail_album_lookup: bool,
     fail_album_list: bool,
     fail_album_list_count: usize,
     long_artist_cover: Option<(String, String)>,
     mutation_delay_ms: u64,
     extra_albums: Vec<(i64, String, String, bool)>,
+    many_artists: Vec<(i64, String, String, i64, String, String, bool)>,
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
     monitored_order: Vec<i64>,
     calls: Vec<String>,
@@ -512,6 +514,32 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
         ("GET", "album/lookup?term=Quiet%20Coast%20Paper%20Tides") if state.second_artist => json!([other_album]),
         ("GET", "artist") if state.fail_batch_settle && state.new_releases.as_deref() == Some("none") =>
             json!({"fixture":"artist lookup failed during settling"}),
+        ("GET", lookup) if lookup.starts_with("album/lookup?term=BatchAlbum") && !state.many_artists.is_empty() => {
+            let found: Vec<_> = state.many_artists.iter()
+                .filter(|(_, _, aname, _, _, atitle, _)| lookup.contains(&atitle.replace(' ', "%20")) && lookup.contains(&aname.replace(' ', "%20")))
+                .map(|(aid, ambid, aname, id, mbid, title, m)| {
+                    let a = json!({"id":aid,"artistName":aname,"monitored":true,"foreignArtistId":ambid,"monitorNewItems":"all","metadataProfileId":1});
+                    extra_record(*id, mbid, title, *m, *aid, &a)
+                }).collect();
+            json!(found)
+        }
+        ("GET", path) if path.starts_with("album?artistId=") && !state.many_artists.is_empty() => {
+            let aid: i64 = path.strip_prefix("album?artistId=").unwrap().parse().unwrap_or(0);
+            let found: Vec<_> = state.many_artists.iter()
+                .filter(|(a, ..)| *a == aid)
+                .map(|(aid, ambid, aname, id, mbid, title, m)| {
+                    let a = json!({"id":aid,"artistName":aname,"monitored":true,"foreignArtistId":ambid,"monitorNewItems":"all","metadataProfileId":1});
+                    extra_record(*id, mbid, title, *m, *aid, &a)
+                }).collect();
+            json!(found)
+        }
+        ("GET", "artist") if !state.many_artists.is_empty() => {
+            let mut list: Vec<_> = state.many_artists.iter()
+                .map(|(aid, ambid, aname, ..)| json!({"id":aid,"artistName":aname,"monitored":true,"foreignArtistId":ambid,"monitorNewItems":"all","metadataProfileId":1}))
+                .collect();
+            list.push(artist);
+            json!(list)
+        }
         ("GET", "artist") if state.second_artist => json!([artist, other_artist]),
         ("GET", "album?artistId=6") if state.second_artist => json!([other_album]),
         ("GET", "artist") => {
@@ -520,6 +548,14 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
                 list.push(cinder_artist(true));
             }
             json!(list)
+        }
+        ("GET", path) if path.starts_with("artist/") && !path.contains("lookup") && !state.many_artists.is_empty() => {
+            let aid: i64 = path.strip_prefix("artist/").unwrap().parse().unwrap_or(0);
+            if let Some((aid, ambid, aname, ..)) = state.many_artists.iter().find(|(a, ..)| *a == aid) {
+                json!({"id":aid,"artistName":aname,"monitored":true,"foreignArtistId":ambid,"monitorNewItems":"all","metadataProfileId":1})
+            } else {
+                artist
+            }
         }
         ("GET", "artist/5") => artist,
         ("GET", "artist/6") if state.second_artist => other_artist,
@@ -553,6 +589,9 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
                 && let Some((id, mbid, title, m)) = albums.iter().find(|(id, ..)| *id == wanted)
             {
                 extra_record(*id, mbid, title, *m, 7, &cinder_artist(*added))
+            } else if let Some((aid, ambid, aname, id, mbid, title, m)) = state.many_artists.iter().find(|(_, _, _, id, ..)| *id == wanted) {
+                let a = json!({"id":aid,"artistName":aname,"monitored":true,"foreignArtistId":ambid,"monitorNewItems":"all","metadataProfileId":1});
+                extra_record(*id, mbid, title, *m, *aid, &a)
             } else {
                 panic!("unexpected album id {wanted}");
             }
@@ -590,6 +629,14 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             {
                 row.3 = monitored;
                 if monitored { state.monitored_order.push(ids[0]); }
+            } else if ids.len() == 1 && let Some(row) = state.many_artists.iter_mut().find(|(_, _, _, id, ..)| *id == ids[0]) {
+                row.6 = monitored;
+                if monitored {
+                    state.monitored_order.push(ids[0]);
+                    if state.fail_artist_after_monitor {
+                        state.fail_artist_list_count = 1;
+                    }
+                }
             } else {
                 assert_eq!(ids, [9]);
                 state.monitored = monitored;
@@ -604,6 +651,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
                 let known = ids == [9]
                     || (state.second_artist && ids == [10])
                     || (ids.len() == 1 && state.extra_albums.iter().any(|(id, ..)| *id == ids[0]))
+                    || (ids.len() == 1 && state.many_artists.iter().any(|(_, _, _, id, ..)| *id == ids[0]))
                     || (ids.len() == 1 && state.new_artist_albums.as_ref().is_some_and(|(_, a)| a.iter().any(|(id, ..)| *id == ids[0])));
                 assert!(known, "unexpected albumIds in command: {ids:?}");
             }
@@ -3350,33 +3398,50 @@ fn parked_batch_allows_single_holds_next_batch_and_distinguishes_device_in_queue
 }
 
 #[test]
-fn batch_outage_while_health_ok_bounds_at_three_returns_pre_and_post_write_and_across_restart() {
-    // Part A: pre-write batch failure (album/lookup 504 while /system/status is 200) -> 3 returns then fails & unblocks Batch 2.
+fn batch_outage_while_health_ok_bounds_at_thirty_returns_pre_and_post_write_and_unblocks_next_job() {
+    // Oracle 2 (E2 & E3): persistent 504 while /system/status=200 with zero progress ends on
+    // attempt 31 (and NOT before), unworked lines carry NotDealtWith (never LidarrUnavailable),
+    // and the account's next queued job then starts.
     let lidarr = MockLidarr::start();
     lock(&lidarr.state).fail_album_lookup = true;
-    let (server, [admin, member, _]) = TestServer::start("c75-f3-batch", Some(endpoint(lidarr.address)));
+    let (server, [admin, member, _]) = TestServer::start("c75-e2-oracle2", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
     let member = server.redeem(member, 2, "");
     let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
 
     let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line.clone()] })));
     let b2 = begun(server.call(&member, begin(2, Change::Batch { singles: false, lines: vec![line.clone()] })));
-    for attempt in 1..=3usize {
+    for attempt in 1..=30usize {
         lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", attempt);
         waiting_for("batch returned to QUEUED", || {
             queue_of(&server, &member).iter().any(|i| i.job == b1 && i.state == QueueState::BatchQueued { total: 1 })
         });
+        let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b1).unwrap()], |r| r.get(0)).unwrap();
+        assert_eq!(decode::<Plan>(&work).unwrap().returns as usize, attempt, "returns after attempt {attempt}");
+        assert!(matches!(server.call(&member, Call::After { job: b1 }), Answer::Working), "must not end before attempt 31 (at {attempt})");
         probe_now(&server);
     }
-    assert_eq!(server.outcome(&member, b1), Err(Refusal::LidarrUnavailable));
-    assert!(matches!(server.call(&member, Call::BatchLines { job: b1, after: None }),
-        Answer::BatchLines { lines, .. } if matches!(lines[0].progress, BatchLineProgress::Failed { reason: Refusal::LidarrUnavailable, .. })));
+    lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", 31);
+    let pre_outcome = server.outcome(&member, b1);
+    let pre_lines = match server.call(&member, Call::BatchLines { job: b1, after: None }) {
+        Answer::BatchLines { lines, .. } => lines.into_iter().map(|l| l.progress).collect::<Vec<_>>(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let pre_sentence = match &pre_lines[0] {
+        BatchLineProgress::Failed { reason, .. } => Some(reason.app_sentence()),
+        _ => None,
+    };
+    assert_eq!(pre_outcome, Err(Refusal::NotDealtWith));
+    assert_eq!(pre_sentence.as_deref(), Some("The Nexus server couldn't deal with the request."));
     // Lift the 504 fault -> Batch 2 (which waited behind b1) immediately runs and finishes!
     lock(&lidarr.state).fail_album_lookup = false;
     probe_now(&server);
-    assert_eq!(server.done(&member, b2), Completed::Batch);
+    let b2_outcome = server.done(&member, b2);
+    assert_eq!(b2_outcome, Completed::Batch);
+    eprintln!("ORACLE2_PREWRITE: ended_on_attempt=31 outcome={pre_outcome:?} line_sentence={pre_sentence:?} next_job={b2_outcome:?}");
 
-    // Part B: post-write MAY_HAVE_CHANGED recovery failure while health is 200 -> 3 recovery returns then NotDealtWith.
+    // Part B: post-write MAY_HAVE_CHANGED recovery failure while health is 200 -> 30 recovery returns then NotDealtWith on attempt 31.
     lock(&lidarr.state).second_artist = true;
     lock(&lidarr.state).monitored = false;
     lock(&lidarr.state).other_monitored = false;
@@ -3388,19 +3453,19 @@ fn batch_outage_while_health_ok_bounds_at_three_returns_pre_and_post_write_and_a
         lines: vec![line.clone(), coast],
     })));
     lidarr.wait_for_call("PUT album/monitor");
-    // Group 1 wrote (stage == MAY_HAVE_CHANGED); fail group 2's GET album?artistId=6 with 504 on all 4 attempts while health stays 200.
+    // Group 1 wrote (stage == MAY_HAVE_CHANGED); fail group 2's GET album?artistId=6 with 504 on all 31 attempts while health stays 200.
     lock(&lidarr.state).fail_album_list = true;
     lidarr.hold_response(None);
-    for attempt in 1..=3usize {
+    for attempt in 1..=30usize {
         waiting_for("post-write return count incremented", || {
-            let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
             let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b3).unwrap()], |r| r.get(0)).unwrap();
             decode::<Plan>(&work).unwrap().returns as usize >= attempt
         });
+        assert!(matches!(server.call(&member, Call::After { job: b3 }), Answer::Working), "post-write must not end at {attempt}");
         probe_now(&server);
     }
-    assert_eq!(server.outcome(&member, b3), Err(Refusal::NotDealtWith));
-    // Line 0 was already confirmed Done (ownership preserved); unworked line 1 failed with NotDealtWith.
+    let post_outcome = server.outcome(&member, b3);
+    assert_eq!(post_outcome, Err(Refusal::NotDealtWith));
     assert!(matches!(server.call(&member, Call::BatchLines { job: b3, after: None }),
         Answer::BatchLines { lines, .. }
             if matches!(lines[0].progress, BatchLineProgress::Done { .. })
@@ -3408,6 +3473,72 @@ fn batch_outage_while_health_ok_bounds_at_three_returns_pre_and_post_write_and_a
     lock(&lidarr.state).fail_album_list = false;
     let b5 = begun(server.call(&member, begin(5, Change::Batch { singles: false, lines: vec![line] })));
     assert_eq!(server.done(&member, b5), Completed::Batch);
+    eprintln!("ORACLE2_POSTWRITE: ended_on_attempt=31 outcome={post_outcome:?} line0=Done line1=Failed(NotDealtWith) next_job=Batch");
+}
+
+#[test]
+fn batch_20_lines_with_one_timeout_per_attempt_completes_all_done_and_returns_never_exceeds_one() {
+    // Oracle 1 (E1): 20-line batch across 20 artists where GET /api/v1/artist times out once
+    // in every attempt (status=200 throughout) after 1 line completes -> every line ends Done,
+    // no line fails for the outage, the batch completes, and Plan.returns never passes 1.
+    let lidarr = MockLidarr::start();
+    {
+        let mut s = lock(&lidarr.state);
+        for i in 1..=20i64 {
+            let aid = 100 + i;
+            let ambid = format!("40000000-0000-4000-8000-{i:012}");
+            let aname = format!("BatchArtist{i:02}");
+            let id = 200 + i;
+            let mbid = format!("50000000-0000-4000-8000-{i:012}");
+            let title = format!("BatchAlbum{i:02}");
+            s.many_artists.push((aid, ambid, aname, id, mbid, title, false));
+        }
+        s.fail_artist_after_monitor = true;
+    }
+    let (server, [admin, member, _]) = TestServer::start("c75-e1-oracle1", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let lines: Vec<_> = (1..=20).map(|i| BatchLine {
+        artist: format!("BatchArtist{i:02}"),
+        album: format!("BatchAlbum{i:02}"),
+        song: format!("Track {i:02}"),
+    }).collect();
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines })));
+    let mut max_returns = 0u8;
+    let mut returns_woken = 0usize;
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (stage, work): (i64, Vec<u8>) = db.query_row(
+            "SELECT stage, work FROM requests_jobs WHERE id = ?1", [row_id(b1).unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        let ret = decode::<Plan>(&work).unwrap().returns;
+        max_returns = max_returns.max(ret);
+        if stage == FINISHED {
+            break;
+        }
+        if lock(&server.shell.as_ref().unwrap().upgrade().unwrap().requests().unwrap().rooms).jobs.is_empty() && ret > 0 {
+            returns_woken += 1;
+            probe_now(&server);
+        }
+        assert!(Instant::now() < until, "20-line batch did not finish (max_returns={max_returns}, woken={returns_woken})");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let outcome = server.done(&member, b1);
+    let line_states = match server.call(&member, Call::BatchLines { job: b1, after: None }) {
+        Answer::BatchLines { lines, .. } => lines.into_iter().map(|l| l.progress).collect::<Vec<_>>(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    let done_count = line_states.iter().filter(|p| matches!(p, BatchLineProgress::Done { .. })).count();
+    let failed_count = line_states.iter().filter(|p| matches!(p, BatchLineProgress::Failed { .. })).count();
+    eprintln!("ORACLE1: outcome={outcome:?} done_lines={done_count}/20 failed_lines={failed_count} max_returns_seen={max_returns} returns_woken={returns_woken}");
+    assert_eq!(outcome, Completed::Batch);
+    assert_eq!(done_count, 20);
+    assert_eq!(failed_count, 0);
+    assert!(returns_woken >= 19, "expected one timeout per attempt across 20 lines, got {returns_woken}");
+    assert!(max_returns <= 1, "Plan.returns must never exceed 1 when each attempt completes a line, saw {max_returns}");
 }
 
 #[test]
@@ -3441,6 +3572,12 @@ fn restart_between_f3_returns_persists_count_and_started_pre_write_resumes() {
     server.kill_child();
     server.launch(lidarr.address);
     assert_eq!(server.done(&member, b1), Completed::Batch);
+    let final_returns: u8 = {
+        let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b1).unwrap()], |r| r.get(0)).unwrap();
+        decode::<Plan>(&work).unwrap().returns
+    };
+    eprintln!("ORACLE3_RESTART: persisted_before=1 persisted_after_restart=2 final_after_done={final_returns}");
+    assert_eq!(final_returns, 0, "completing line must reset Plan.returns back to 0");
 
     // Cut a single job after claim (STARTED) and BEFORE its first write (held on GET artist).
     let offer = server.offer(&member);
@@ -3857,9 +3994,9 @@ fn oversized_artist_queue_row_shrinks_cover_then_text_instead_of_dropping() {
 
 #[test]
 fn replay1_characterization_real_outage_mid_batch_attempt() {
-    // Part B (replay 1): 3 isolated 504 returns while status=200, then on 4th attempt
-    // Lidarr actually goes down (status_down=true) mid-attempt -> present branch spends
-    // the 4th attempt and fails the batch with LidarrUnavailable instead of pausing.
+    // Oracle 4 (E2): 3 isolated 504 returns while status=200, then on 4th attempt
+    // Lidarr actually goes down (status_down=true) mid-attempt -> branch stays Working
+    // during the outage and finishes Batch once Lidarr returns (matching base 79ef8cde).
     let lidarr = MockLidarr::start();
     lock(&lidarr.state).fail_album_lookup = true;
     let (server, [admin, member, _]) = TestServer::start("c75-b-replay1", Some(endpoint(lidarr.address)));
@@ -3875,15 +4012,25 @@ fn replay1_characterization_real_outage_mid_batch_attempt() {
         probe_now(&server);
     }
     // 4th attempt starts while health was good; Lidarr dies right after claim (status_down=true too).
+    lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", 4);
     lock(&lidarr.state).status_down = true;
-    let outcome = server.outcome(&member, b1);
-    let progress = match server.call(&member, Call::BatchLines { job: b1, after: None }) {
-        Answer::BatchLines { lines, .. } => lines.into_iter().map(|l| l.progress).collect::<Vec<_>>(),
-        other => panic!("unexpected: {other:?}"),
+    waiting_for("returned to queued on 4th", || {
+        queue_of(&server, &member).iter().any(|i| i.job == b1 && i.state == QueueState::BatchQueued { total: 1 })
+    });
+    let during_outage = server.call(&member, Call::After { job: b1 });
+    let during_label = match &during_outage {
+        Answer::Working => "Working",
+        Answer::Done { .. } => "Done",
+        Answer::Failed { .. } => "Failed",
+        _ => "Other",
     };
-    eprintln!("REPLAY1_BRANCH: outcome={outcome:?} app_sentence={:?} lines={progress:?}",
-        outcome.as_ref().err().map(|r| r.app_sentence()));
-    assert_eq!(outcome, Err(Refusal::LidarrUnavailable));
+    lock(&lidarr.state).fail_album_lookup = false;
+    lock(&lidarr.state).status_down = false;
+    probe_now(&server);
+    let final_outcome = server.done(&member, b1);
+    eprintln!("ORACLE4_REPLAY1: during_outage_after_4th={during_label} final_after_recovery={final_outcome:?}");
+    assert!(matches!(during_outage, Answer::Working));
+    assert_eq!(final_outcome, Completed::Batch);
 }
 
 #[test]
