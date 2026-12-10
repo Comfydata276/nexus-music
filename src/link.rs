@@ -1596,19 +1596,14 @@ impl Controller {
         let mut playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_else(|| ui::HostDevice {
             name: view.host_name.as_deref().unwrap_or_default().into(), ..Default::default()
         });
-        let reported = summary.map(|brief| (brief.title.as_str(), brief.playing))
+        let reported = summary.map(|brief| (brief.playing, (brief.title.as_str(), brief.artist.as_str())))
             .or_else(|| view.host_player.as_ref().filter(|full| !full.stale)
-                .map(|full| (full.player.full.now.as_ref().map_or("", |song| song.title.as_str()), full.confirmed_playing)));
-        playing_on.about = if !view.dim && view.press_waiting.show_words {
-            words::WAITING_FOR_DEVICE.into()
-        } else {
-            match reported.filter(|_| !view.dim) {
-                Some(("", _)) => "No song reported".into(),
-                Some((title, true)) => format!("Playing {title}").into(),
-                Some((title, false)) => format!("Selected {title}").into(),
-                None => "".into(),
-            }
-        };
+                .map(|full| (
+                    full.confirmed_playing,
+                    full.player.full.now.as_ref().map_or(("", ""), |song| (song.title.as_str(), song.artist.as_str())),
+                )));
+        let (playing, song) = reported.map_or((false, None), |(playing, song)| (playing, Some(song)));
+        playing_on.about = host_row_about(true, view.dim, view.press_waiting.show_words, playing, song).into();
         let at_top = |id| matches!(view.shown, Shown::There { device, .. } | Shown::Held { device } if device.get() == id);
         let play_on: Vec<_> = view.play_on.iter().filter(|row| !at_top(row.peer.device.get())).map(&mut row).collect();
         let mut not_here: Vec<_> = view.not_here.iter().filter(|row| !at_top(row.peer.device.get()))
@@ -1890,14 +1885,32 @@ pub(crate) enum LinkChoice {
     Remote(LivePeer),
 }
 
+/// The one-host device list's second line for a row (C74): only the host carries a song
+/// line, in one format whichever device it is (`Title — Artist`, or `Paused · Title — Artist`).
+fn host_row_about(
+    is_host: bool, dimmed: bool, waiting: bool, playing: bool, song: Option<(&str, &str)>,
+) -> String {
+    if !is_host || dimmed {
+        return String::new();
+    }
+    if waiting {
+        return words::WAITING_FOR_DEVICE.into();
+    }
+    let Some((title, artist)) = song.filter(|(title, _)| !title.is_empty()) else {
+        return String::new();
+    };
+    let track = if artist.is_empty() { title.to_owned() } else { format!("{title} — {artist}") };
+    if playing { track } else { format!("Paused · {track}") }
+}
+
 /// One of core's rows as W21's screens draw it: the duplicate detail and the icon are the
-/// app's; everything else is core's.
+/// app's; non-host rows carry no song line (C74).
 fn host_device(row: &HostRow, extra: &str, phone: bool) -> ui::HostDevice {
     ui::HostDevice {
         place: row.peer.place.to_hex().into(),
         name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
-        about: row.about.as_str().into(), phone, tappable: row.tappable, moving: row.moving,
-        update: row.update.as_str().into(),
+        about: host_row_about(false, false, false, false, None).into(), phone, tappable: row.tappable,
+        moving: row.moving, update: row.update.as_str().into(),
     }
 }
 
@@ -4550,6 +4563,195 @@ mod tests {
             ctl.replace_queue_at(vec![song], 0, 0.0, 0, "");
             rail.pointer(false);
             assert!(rail.seeks.borrow().is_empty(), "the same song on a replacement queue is a new entry");
+        });
+    }
+
+    #[test]
+    fn c74_host_row_about_table() {
+        let cases: &[(&str, bool, bool, bool, bool, Option<(&str, &str)>, &str)] = &[
+            ("host playing, title + artist", true, false, false, true, Some(("North Arcade", "Pine Atlas")), "North Arcade — Pine Atlas"),
+            ("host playing, title only", true, false, false, true, Some(("North Arcade", "")), "North Arcade"),
+            ("host paused, title + artist", true, false, false, false, Some(("North Arcade", "Pine Atlas")), "Paused · North Arcade — Pine Atlas"),
+            ("host paused, title only", true, false, false, false, Some(("North Arcade", "")), "Paused · North Arcade"),
+            ("host known, song not yet known (None)", true, false, false, false, None, ""),
+            ("host known, empty title", true, false, false, true, Some(("", "Pine Atlas")), ""),
+            ("host held/dimmed", true, true, false, true, Some(("North Arcade", "Pine Atlas")), ""),
+            ("host waiting on press", true, false, true, true, Some(("North Arcade", "Pine Atlas")), words::WAITING_FOR_DEVICE),
+            ("host dimmed overrides waiting", true, true, true, true, Some(("North Arcade", "Pine Atlas")), ""),
+            ("non-host playing", false, false, false, true, Some(("North Arcade", "Pine Atlas")), ""),
+            ("non-host paused", false, false, false, false, Some(("North Arcade", "Pine Atlas")), ""),
+            ("non-host waiting", false, false, true, false, Some(("North Arcade", "Pine Atlas")), ""),
+        ];
+        for &(label, is_host, dimmed, waiting, playing, song, want) in cases {
+            assert_eq!(host_row_about(is_host, dimmed, waiting, playing, song), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn c74_device_list_rows_across_all_states() {
+        use nexus_core::link::{message::{At, Entry, Full}, view::{RemoteView, View}};
+        use nexus_core::nexus::{client::LineId, line::PlaceId};
+
+        let make_row = |name: &str, id: u64, core_about: &str| {
+            let line = LineId { account_generation: 1, line_generation: 1 };
+            let peer = LivePeer { line, place: PlaceId::from_bytes([id as u8; 16]), device: DeviceId::new(id).unwrap() };
+            HostRow { peer, name: name.into(), about: core_about.into(), tappable: true, moving: false, update: String::new() }
+        };
+        let make_summary = |row: &HostRow, title: &str, artist: &str, playing: bool| SteeringSummary {
+            peer: row.peer,
+            against: Against { at: At { generation: 1, minute: 0 }, queue_number: 1 },
+            title: title.into(),
+            artist: artist.into(),
+            playing,
+            entry: None,
+        };
+        let make_full = |row: &HostRow, song: Option<(&str, &str)>, playing: bool| RemoteView {
+            peer: row.peer,
+            against: Against { at: At { generation: 1, minute: 0 }, queue_number: 1 },
+            can_set_volume: true,
+            stale: false,
+            confirmed_playing: playing,
+            pending: false,
+            player: View {
+                full: Full {
+                    now: song.map(|(title, artist)| Entry {
+                        id: "s1".into(), title: title.into(), artist: artist.into(),
+                        album: String::new(), duration: 180, queued: false,
+                    }),
+                    position: 10.0, queue: Vec::new(), more: 0, context: String::new(),
+                    shuffle: false, repeat: 0, volume: 0.8,
+                },
+                playing,
+                heard_ms: 100,
+            },
+        };
+        let mut kinds = HashMap::new();
+        kinds.insert(2, DeviceKind::Phone);
+        kinds.insert(3, DeviceKind::Pc);
+        kinds.insert(4, DeviceKind::Phone);
+        let make_roster = |id: u64, name: &str, kind: DeviceKind, this_one: bool| DeviceRow {
+            id, name: name.into(), kind, this_one, session: Some(id), seen: String::new(),
+            can_force_out: false, working: false,
+        };
+        let roster = vec![
+            make_roster(1, "Porch", DeviceKind::Pc, true),
+            make_roster(2, "Pocket", DeviceKind::Phone, false),
+            make_roster(3, "Study PC", DeviceKind::Pc, false),
+            make_roster(4, "Away Phone", DeviceKind::Phone, false),
+        ];
+        let no_detail = |_: u64, _: &str| String::new();
+        let play_on_abouts = |linked: &ui::Linked| -> Vec<(String, String)> {
+            linked.get_play_on().iter().map(|d| (d.name.to_string(), d.about.to_string())).collect()
+        };
+        let not_here_abouts = |linked: &ui::Linked| -> Vec<(String, String, bool)> {
+            linked.get_not_here().iter().map(|d| (d.name.to_string(), d.about.to_string(), d.tappable)).collect()
+        };
+
+        with_player_window(|ctl| {
+            let linked = ctl.ui.global::<ui::Linked>();
+            let phone = make_row("Pocket", 2, "Paused on Harbour Lights");
+            let other_pc = make_row("Study PC", 3, "Paused on Old Song");
+            let away_live = make_row("Spare Phone", 5, "Paused on Gone Song");
+
+            let base_view = |shown: Shown, host_name: Option<&str>, dim: bool| HostView {
+                judging: nexus_core::link::host::Judging::Yes,
+                shown,
+                host_name: host_name.map(str::to_owned),
+                line: host_name.map(words::playing_on).unwrap_or_default(),
+                dim,
+                playing_on: None,
+                nothing_playing: if shown == Shown::Nobody { words::NOTHING_PLAYING.into() } else { String::new() },
+                plays_here: if shown == Shown::Nobody { words::music_you_start_plays(Here::Pc) } else { String::new() },
+                play_on: Vec::new(),
+                not_here: Vec::new(),
+                trouble: String::new(),
+                offer: String::new(),
+                offer_play: None,
+                settings: String::new(),
+                host_player: None,
+                press_waiting: Default::default(),
+            };
+
+            // 1. PC host playing and paused: "This computer" is top (Slint formats Player.track),
+            //    while idle phone and second PC carry NO song line even when core says "Paused on ...".
+            let mut v = base_view(Shown::Here, None, false);
+            v.play_on = vec![phone.clone(), other_pc.clone()];
+            v.not_here = vec![away_live.clone()];
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert!(linked.get_host_here() && linked.get_host_name().is_empty());
+            assert_eq!(play_on_abouts(&linked), vec![("Pocket".into(), String::new()), ("Study PC".into(), String::new())]);
+            assert_eq!(not_here_abouts(&linked), vec![
+                ("Spare Phone".into(), String::new(), false),
+                ("Away Phone".into(), String::new(), false),
+            ]);
+
+            // 2. Phone host playing / paused (both summary and Full, with and without artist),
+            //    and second PC host playing / paused.
+            let host_cases: &[(&str, &HostRow, bool, bool, bool, &str, &str, &str)] = &[
+                ("phone host playing (summary, artist)", &phone, true, true, true, "North Arcade", "Pine Atlas", "North Arcade — Pine Atlas"),
+                ("phone host playing (summary, no artist)", &phone, true, true, true, "North Arcade", "", "North Arcade"),
+                ("phone host paused (summary, artist)", &phone, true, true, false, "North Arcade", "Pine Atlas", "Paused · North Arcade — Pine Atlas"),
+                ("phone host paused (summary, no artist)", &phone, true, true, false, "North Arcade", "", "Paused · North Arcade"),
+                ("phone host playing (full, artist)", &phone, true, false, true, "Harbour Lights", "Sea Glass", "Harbour Lights — Sea Glass"),
+                ("phone host paused (full, artist)", &phone, true, false, false, "Harbour Lights", "Sea Glass", "Paused · Harbour Lights — Sea Glass"),
+                ("phone host paused (full, no artist)", &phone, true, false, false, "Harbour Lights", "", "Paused · Harbour Lights"),
+                ("second PC host playing (full, artist)", &other_pc, false, false, true, "Lantern", "Cove", "Lantern — Cove"),
+                ("second PC host paused (full, artist)", &other_pc, false, false, false, "Lantern", "Cove", "Paused · Lantern — Cove"),
+            ];
+            for &(label, host_row, expect_phone, use_summary, playing, title, artist, want) in host_cases {
+                let peer_other = if host_row.peer.device == phone.peer.device { other_pc.clone() } else { phone.clone() };
+                let mut v = base_view(Shown::There { device: host_row.peer.device, car: false }, Some(&host_row.name), false);
+                v.playing_on = Some(host_row.clone());
+                v.play_on = vec![peer_other.clone()];
+                let summary = if use_summary { Some(make_summary(host_row, title, artist, playing)) } else { None };
+                if !use_summary {
+                    v.host_player = Some(make_full(host_row, Some((title, artist)), playing));
+                }
+                ctl.show_host(Some(&v), summary.as_ref(), false, &roster, &kinds, &no_detail);
+                assert_eq!(linked.get_playing_on().about.as_str(), want, "{label}");
+                assert_eq!(linked.get_playing_on().phone, expect_phone, "{label}");
+                assert_eq!(play_on_abouts(&linked), vec![(peer_other.name.clone(), String::new())], "{label}: non-host bare");
+            }
+
+            // 3. A device that held music a moment ago (phone was host, PC becomes host):
+            //    phone enters play_on with core's "Paused on ..." and loses its song line at once.
+            let mut v = base_view(Shown::Here, None, false);
+            v.play_on = vec![make_row("Pocket", 2, "Paused on North Arcade")];
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert!(linked.get_host_here());
+            assert_eq!(play_on_abouts(&linked), vec![("Pocket".into(), String::new())]);
+
+            // 4. Nobody holds music: all rows bare, top shows Nothing is playing.
+            let mut v = base_view(Shown::Nobody, None, false);
+            v.play_on = vec![phone.clone(), other_pc.clone()];
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert!(!linked.get_host_here() && linked.get_host_name().is_empty());
+            assert_eq!(linked.get_nothing_playing().as_str(), words::NOTHING_PLAYING);
+            assert_eq!(play_on_abouts(&linked), vec![("Pocket".into(), String::new()), ("Study PC".into(), String::new())]);
+
+            // 5. Host known, song not yet known (no summary/full, or empty title): bare, never "No song reported".
+            let mut v = base_view(Shown::There { device: phone.peer.device, car: false }, Some("Pocket"), false);
+            v.playing_on = Some(phone.clone());
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert_eq!(linked.get_playing_on().about.as_str(), "");
+            let empty_summary = make_summary(&phone, "", "", false);
+            ctl.show_host(Some(&v), Some(&empty_summary), false, &roster, &kinds, &no_detail);
+            assert_eq!(linked.get_playing_on().about.as_str(), "");
+
+            // 6. Held / dimmed host: song line cleared.
+            let mut v = base_view(Shown::Held { device: phone.peer.device }, Some("Pocket"), true);
+            v.playing_on = Some(phone.clone());
+            v.host_player = Some(make_full(&phone, Some(("North Arcade", "Pine Atlas")), true));
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert!(linked.get_dimmed() && linked.get_playing_on().about.is_empty());
+
+            // 7. One-host linking OFF (steer mode): untouched, peer rows still carry core's "Paused on ...".
+            let steer = C50Window::new(ctl, false);
+            let ask = steer.pause(101);
+            steer.answer_pause(ask, 150);
+            let devices: Vec<_> = linked.get_devices().iter().collect();
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].about.as_str(), "Paused on North Arcade");
         });
     }
 }

@@ -1760,7 +1760,10 @@ export component HostConnectPanel inherits Rectangle {
                         if Linked.host-name == "" && Linked.host-here: HostRowView {
                             device: {
                                 name: "This computer",
-                                about: Player.has-track ? Player.track.title + " — " + Player.track.artist : "",
+                                about: Player.has-track && Player.track.title != ""
+                                    ? (Player.playing ? "" : "Paused · ") + Player.track.title
+                                      + (Player.track.artist != "" ? " — " + Player.track.artist : "")
+                                    : "",
                             };
                             top: true;
                         }
