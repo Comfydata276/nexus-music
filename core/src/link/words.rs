@@ -505,3 +505,19 @@ pub fn nothing_to_play_on(name: &str) -> String {
 pub const SERVER_DOES_NOT_JUDGE: &str = "Your Nexus server needs an update before your devices can be linked. Each device plays by itself.";
 /// Settings, when the server has linking switched off.
 pub const SERVER_LINKING_OFF: &str = "Your Nexus server has device linking switched off. Each device plays by itself.";
+
+/// Pressing a grey row under "Not here just now" in the device list.
+pub fn unlock_first(name: &str) -> String {
+    format!("Unlock {name} first, then choose it here.")
+}
+
+#[cfg(test)]
+mod unlock_tests {
+    use super::*;
+
+    #[test]
+    fn unlock_first_uses_same_words_for_any_device() {
+        assert_eq!(unlock_first("Pocket Phone"), "Unlock Pocket Phone first, then choose it here.");
+        assert_eq!(unlock_first("Study PC"), "Unlock Study PC first, then choose it here.");
+    }
+}

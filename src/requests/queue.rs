@@ -90,11 +90,12 @@ impl Drop for QueueWorker {
         if let Some(h) = self.thread.take() { let _ = h.join(); }
     }
 }
+#[cfg(test)]
 pub(crate) fn should_poll(visible: bool, has_scope: bool, has_live: bool, has_error: bool, local_busy: bool, batch_running: bool, on_requests: bool, ticks: u32) -> bool {
-    let active = has_live || local_busy || batch_running;
-    if !visible || !has_scope || !(active || has_error) || ticks == 0 { return false; }
-    let every = if active && !has_error && on_requests { 12 } else { 40 };
-    ticks.is_multiple_of(every)
+    nexus_core::nexus::requests::requests_page_poll(nexus_core::nexus::requests::RequestsPoll {
+        window_shown: visible, was_shown: true, offline: false, signed_in: true,
+        has_connection: has_scope, on_requests, has_live, has_error, local_busy, batch_running, ticks,
+    }).poll_queue
 }
 pub(crate) static WORKER: LazyLock<QueueWorker> = LazyLock::new(|| QueueWorker::new(
     Arc::new(|ctx| super::backend(ctx).queue().map_err(|r| if r.temporarily_unreachable() { APP_UNAVAILABLE.into() } else { r.to_string() })),

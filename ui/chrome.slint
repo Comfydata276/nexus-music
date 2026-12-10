@@ -1589,7 +1589,7 @@ component HostRowView inherits Rectangle {
     in property <bool> away;
     callback clicked;
 
-    property <bool> can-click: root.device.tappable && !root.device.moving && !root.top;
+    property <bool> can-click: (root.device.tappable || root.away) && !root.device.moving && !root.top;
     height: root.device.update == "" && root.device.about == "" ? 44px : root.device.update == "" ? 54px : 78px;
     background: (row.has-hover || keys.has-focus) && root.can-click ? Theme.hover : transparent;
     border-radius: 7px;
@@ -1828,6 +1828,7 @@ export component HostConnectPanel inherits Rectangle {
                 for device in Linked.not-here: HostRowView {
                     device: device;
                     away: true;
+                    clicked => { Linked.pick-away(device.name); }
                 }
             }
         }

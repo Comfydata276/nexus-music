@@ -1344,8 +1344,13 @@ impl Controller {
             // host); "This computer": the music is taken here; the offer: a start here.
             linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
             linked.on_pick_here(|| { crate::controller::with(Controller::link_host_pick_here); });
+            linked.on_pick_away(|name| { crate::controller::with(|ctl| ctl.link_pick_away(name.as_str())); });
             linked.on_take_offer(|| { crate::controller::with(Controller::link_host_take_offer); });
         }
+    }
+
+    pub(crate) fn link_pick_away(&self, name: &str) {
+        self.toast(words::unlock_first(name));
     }
 
     fn show_link(self: &Rc<Self>) {
@@ -4309,7 +4314,9 @@ mod tests {
     #[test]
     fn c58c_the_mini_player_shows_the_status_alone_where_the_whole_line_does_not_fit() {
         with_player_window(|ctl| {
+            ctl.install_test_window();
             let linked = ctl.ui.global::<ui::Linked>();
+            linked.on_pick_away(|name| { crate::controller::with(|ctl| ctl.link_pick_away(name.as_str())); });
             ctl.link.steering.set(true);
             linked.set_one_host(true);
             linked.set_following_host(true);
@@ -4681,7 +4688,9 @@ mod tests {
         };
 
         with_player_window(|ctl| {
+            ctl.install_test_window();
             let linked = ctl.ui.global::<ui::Linked>();
+            linked.on_pick_away(|name| { crate::controller::with(|ctl| ctl.link_pick_away(name.as_str())); });
             let phone = make_row("Pocket", 2, "Paused on Harbour Lights");
             let other_pc = make_row("Study PC", 3, "Paused on Old Song");
             let away_live = make_row("Spare Phone", 5, "Paused on Gone Song");
@@ -4785,6 +4794,95 @@ mod tests {
             let devices: Vec<_> = linked.get_devices().iter().collect();
             assert_eq!(devices.len(), 1);
             assert_eq!(devices[0].about.as_str(), "Paused on North Arcade");
+        });
+    }
+
+    /// C76 Part B: pressing a grey row under "Not here just now" shows the ordinary toast
+    /// `Unlock <device name> first, then choose it here.`, works identically for phone and PC,
+    /// keeps the row unplayable (`tappable == false`), and sends nothing over the link.
+    #[test]
+    fn c76_pressing_not_here_row_shows_unlock_toast_and_sends_nothing() {
+        use nexus_core::nexus::{client::LineId, line::PlaceId};
+
+        with_player_window(|ctl| {
+            ctl.install_test_window();
+            let linked = ctl.ui.global::<ui::Linked>();
+            linked.on_pick_away(|name| { crate::controller::with(|ctl| ctl.link_pick_away(name.as_str())); });
+            let toast = ctl.ui.global::<ui::Toast>();
+            linked.set_one_host(true);
+            linked.set_open(true);
+            let line = LineId { account_generation: 1, line_generation: 1 };
+            let phone = HostRow {
+                peer: LivePeer { line, place: PlaceId::from_bytes([2; 16]), device: DeviceId::new(2).unwrap() },
+                name: "Pocket Phone".into(),
+                about: String::new(),
+                update: String::new(),
+                tappable: false,
+                moving: false,
+            };
+            let pc = HostRow {
+                peer: LivePeer { line, place: PlaceId::from_bytes([3; 16]), device: DeviceId::new(3).unwrap() },
+                name: "Study PC".into(),
+                about: String::new(),
+                update: String::new(),
+                tappable: false,
+                moving: false,
+            };
+            let make_roster = |id: u64, name: &str, kind: DeviceKind, this_one: bool| DeviceRow {
+                id, name: name.into(), kind, this_one, session: Some(id), seen: String::new(),
+                can_force_out: false, working: false,
+            };
+            let roster = vec![
+                make_roster(1, "Porch", DeviceKind::Pc, true),
+                make_roster(2, "Pocket Phone", DeviceKind::Phone, false),
+                make_roster(3, "Study PC", DeviceKind::Pc, false),
+            ];
+            let kinds: HashMap<u64, DeviceKind> = [(2, DeviceKind::Phone), (3, DeviceKind::Pc)].into_iter().collect();
+            let view = HostView {
+                judging: nexus_core::link::host::Judging::Yes,
+                shown: Shown::Here,
+                host_name: None,
+                line: String::new(),
+                dim: false,
+                playing_on: None,
+                nothing_playing: String::new(),
+                plays_here: String::new(),
+                play_on: Vec::new(),
+                not_here: vec![phone, pc],
+                trouble: String::new(),
+                offer: String::new(),
+                offer_play: None,
+                settings: String::new(),
+                host_player: None,
+                press_waiting: Default::default(),
+            };
+
+            for (width, height) in [(1143u32, 746u32), (820u32, 560u32)] {
+                ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                ctl.show_host(Some(&view), None, false, &roster, &kinds, &|_, _| String::new());
+                let x = width as f32 - 140.0;
+
+                // Click phone row under "Not here just now".
+                toast.set_text("".into());
+                toast.set_visible(false);
+                c58_click(ctl, x, 296.0, slint::platform::PointerEventButton::Left, 1);
+                assert!(toast.get_visible(), "{width}x{height}: toast must appear on phone away row");
+                assert_eq!(toast.get_text().as_str(), "Unlock Pocket Phone first, then choose it here.");
+
+                // Click PC row under "Not here just now" (same words).
+                toast.set_text("".into());
+                toast.set_visible(false);
+                c58_click(ctl, x, 344.0, slint::platform::PointerEventButton::Left, 1);
+                assert!(toast.get_visible(), "{width}x{height}: toast must appear on PC away row");
+                assert_eq!(toast.get_text().as_str(), "Unlock Study PC first, then choose it here.");
+
+                // Rows stay unplayable (`tappable == false`) and nothing was sent over the link.
+                let rows: Vec<_> = linked.get_not_here().iter().collect();
+                assert_eq!(rows.len(), 2);
+                assert!(rows.iter().all(|r| !r.tappable), "away rows must never become tappable");
+                assert!(ctl.link.device.as_ref().unwrap().borrow_mut().take_press_outcomes().is_empty());
+            }
+            ctl.release_test_window();
         });
     }
 }

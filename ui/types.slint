@@ -580,6 +580,8 @@ export global Linked {
     callback pick(place: string);
     // "This computer" was clicked: take the music here.
     callback pick-here();
+    // A grey row under "Not here just now" was clicked (its device name).
+    callback pick-away(name: string);
     // The offer was taken (it belongs to the press that did not get through).
     callback take-offer();
 }

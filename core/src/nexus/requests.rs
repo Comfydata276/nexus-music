@@ -1071,6 +1071,53 @@ pub fn project_queue(items: &[QueuedItem]) -> QueueProjection {
     out
 }
 
+/// Whether the Requests page may ask the server for a read right now.
+pub fn may_poll_requests_page(window_shown: bool, offline: bool, signed_in: bool) -> bool {
+    window_shown && !offline && signed_in
+}
+
+/// Inputs to one 250 ms tick of the Requests page's periodic reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestsPoll {
+    pub window_shown: bool,
+    pub was_shown: bool,
+    pub offline: bool,
+    pub signed_in: bool,
+    pub has_connection: bool,
+    pub on_requests: bool,
+    pub has_live: bool,
+    pub has_error: bool,
+    pub local_busy: bool,
+    pub batch_running: bool,
+    pub ticks: u32,
+}
+
+/// What one tick of the Requests page should ask the server for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestsPollAction {
+    pub refresh_status: bool,
+    pub poll_queue: bool,
+    pub reset_ticks: bool,
+}
+
+/// Pure decision for the Requests page's periodic polling (ticks are 250 ms).
+/// Hidden/minimised, offline, or signed-out windows never poll; showing the window
+/// asks once at once. While shown, status polls every 30 s on Requests (5 min elsewhere),
+/// and queue polls every 3 s while active on Requests (10 s elsewhere or on read error).
+pub fn requests_page_poll(state: RequestsPoll) -> RequestsPollAction {
+    if !may_poll_requests_page(state.window_shown, state.offline, state.signed_in) {
+        return RequestsPollAction { reset_ticks: true, ..RequestsPollAction::default() };
+    }
+    let just_shown = !state.was_shown;
+    let status_every = if state.on_requests { 120 } else { 1_200 };
+    let refresh_status = just_shown || state.ticks >= status_every;
+    let active = state.has_live || state.local_busy || state.batch_running;
+    let queue_every = if active && !state.has_error && state.on_requests { 12 } else { 40 };
+    let poll_queue = state.has_connection
+        && (just_shown || ((active || state.has_error) && state.ticks > 0 && state.ticks.is_multiple_of(queue_every)));
+    RequestsPollAction { refresh_status, poll_queue, reset_ticks: refresh_status }
+}
+
 /// POST to [`ADMIN_ATTRIBUTION`] only after the browser marker, exact Origin,
 /// live AdminPage session and current admin authority pass the shared admin gate.
 /// The snapshot is bound to that page session, including on continuations.
@@ -3971,5 +4018,65 @@ mod app_policy_tests {
         assert_eq!(ext.failed[5], QueueRow { job: job(21), title: "Taking an album off the list".into(), detail: "Couldn't be taken off the list · Requests couldn't be reached in time. Request it again.".into() });
         // app_sentence itself stays unchanged for live outages elsewhere (F2).
         assert_eq!(Refusal::LidarrUnavailable.app_sentence(), APP_UNAVAILABLE);
+    }
+
+    #[test]
+    fn requests_page_poll_stays_quiet_when_hidden_offline_or_signed_out_and_reads_once_on_show() {
+        let base = RequestsPoll {
+            window_shown: true,
+            was_shown: true,
+            offline: false,
+            signed_in: true,
+            has_connection: true,
+            on_requests: true,
+            has_live: false,
+            has_error: false,
+            local_busy: false,
+            batch_running: false,
+            ticks: 120,
+        };
+        assert!(may_poll_requests_page(true, false, true));
+        for (shown, offline, signed_in) in [
+            (false, false, true), (true, true, true), (true, false, false),
+            (false, true, true), (false, false, false), (true, true, false), (false, true, false),
+        ] {
+            assert!(!may_poll_requests_page(shown, offline, signed_in));
+            for ticks in [0, 1, 12, 40, 120, 1_200] {
+                let got = requests_page_poll(RequestsPoll {
+                    window_shown: shown, was_shown: false, offline, signed_in,
+                    has_live: true, has_error: true, local_busy: true, batch_running: true, ticks, ..base
+                });
+                assert_eq!(got, RequestsPollAction { refresh_status: false, poll_queue: false, reset_ticks: true });
+            }
+        }
+
+        // Showing a hidden/minimised window triggers one read at once (and no queue wake without connection).
+        assert_eq!(
+            requests_page_poll(RequestsPoll { was_shown: false, ticks: 1, ..base }),
+            RequestsPollAction { refresh_status: true, poll_queue: true, reset_ticks: true },
+        );
+        assert_eq!(
+            requests_page_poll(RequestsPoll { was_shown: false, has_connection: false, ticks: 1, ..base }),
+            RequestsPollAction { refresh_status: true, poll_queue: false, reset_ticks: true },
+        );
+
+        // Idle on Requests: status every 30 s (120 ticks), zero queue reads.
+        assert_eq!(requests_page_poll(RequestsPoll { ticks: 119, ..base }), RequestsPollAction::default());
+        assert_eq!(
+            requests_page_poll(RequestsPoll { ticks: 120, ..base }),
+            RequestsPollAction { refresh_status: true, poll_queue: false, reset_ticks: true },
+        );
+        // Idle elsewhere: status every 5 min (1200 ticks), zero queue reads.
+        assert_eq!(requests_page_poll(RequestsPoll { on_requests: false, ticks: 120, ..base }), RequestsPollAction::default());
+        assert_eq!(
+            requests_page_poll(RequestsPoll { on_requests: false, ticks: 1_200, ..base }),
+            RequestsPollAction { refresh_status: true, poll_queue: false, reset_ticks: true },
+        );
+        // Active on Requests: queue every 3 s (12 ticks); elsewhere or on error: every 10 s (40 ticks).
+        assert!(requests_page_poll(RequestsPoll { has_live: true, ticks: 12, ..base }).poll_queue);
+        assert!(!requests_page_poll(RequestsPoll { has_live: true, on_requests: false, ticks: 12, ..base }).poll_queue);
+        assert!(requests_page_poll(RequestsPoll { has_live: true, on_requests: false, ticks: 40, ..base }).poll_queue);
+        assert!(!requests_page_poll(RequestsPoll { has_error: true, ticks: 12, ..base }).poll_queue);
+        assert!(requests_page_poll(RequestsPoll { has_error: true, ticks: 40, ..base }).poll_queue);
     }
 }

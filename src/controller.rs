@@ -943,6 +943,11 @@ impl Controller {
     }
 
     #[cfg(test)]
+    pub(crate) fn install_test_window(self: &Rc<Self>) {
+        CONTROLLER.with(|slot| slot.replace(Some(self.clone())));
+    }
+
+    #[cfg(test)]
     pub(crate) fn release_test_window(&self) {
         CONTROLLER.with(|slot| slot.take());
     }
@@ -1723,11 +1728,13 @@ impl Controller {
         }
         #[cfg(windows)]
         crate::instance::focus(&self.ui);
-        if !was_visible && self.requests_window_visible() {
+        if !was_visible && self.requests_may_poll() {
             self.requests_was_visible.set(true);
             self.requests_ticks.set(0);
             crate::requests::refresh();
-            crate::requests::queue::WORKER.wake();
+            if crate::requests::queue::current_scope().is_some() {
+                crate::requests::queue::WORKER.wake();
+            }
         }
         // Coming back to the app: see what's happened on other devices meanwhile.
         self.look_elsewhere();
@@ -2621,6 +2628,9 @@ impl Controller {
     fn reload_requests(self: &Rc<Self>) {
         self.invalidate("requests");
         if self.current_route() == Some(Route::Requests) {
+            if !self.requests_window_visible() || (crate::requests::current().is_some() && !self.requests_may_poll()) {
+                return;
+            }
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
             self.show(Route::Requests, scroll, true, None);
         }
@@ -2732,11 +2742,21 @@ impl Controller {
         window.is_visible() && !window.is_minimized()
     }
 
-    /// Called four times a second. A hidden window never checks availability.
+    pub(crate) fn requests_may_poll(&self) -> bool {
+        let session = crate::app_nexus_calls::current();
+        let offline = self.settings.borrow().offline || session.is_some_and(|s| s.offline);
+        let signed_in = session.is_some_and(|s| s.verified);
+        crate::requests::wire::may_poll_requests_page(self.requests_window_visible(), offline, signed_in)
+    }
+
+    /// Called four times a second. A hidden, minimised, offline, or signed-out window never polls.
     pub fn tick_requests(self: &Rc<Self>) {
         let visible = self.requests_window_visible();
         let was_visible = self.requests_was_visible.replace(visible);
-        if !visible {
+        let session = crate::app_nexus_calls::current();
+        let offline = self.settings.borrow().offline || session.is_some_and(|s| s.offline);
+        let signed_in = session.is_some_and(|s| s.verified);
+        if !crate::requests::wire::may_poll_requests_page(visible, offline, signed_in) {
             self.requests_ticks.set(0);
             self.requests_check_ticks.set(0);
             return;
@@ -2745,12 +2765,27 @@ impl Controller {
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
         let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
-        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
+        let poll = crate::requests::wire::requests_page_poll(crate::requests::wire::RequestsPoll {
+            window_shown: visible,
+            was_shown: was_visible,
+            offline,
+            signed_in,
+            has_connection: scope.is_some(),
+            on_requests,
+            has_live,
+            has_error,
+            local_busy: self.requests_pool.busy(),
+            batch_running: crate::requests::batch::active(),
+            ticks,
+        });
+        if poll.poll_queue {
             crate::requests::queue::WORKER.wake();
         }
-        if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
+        if poll.refresh_status {
             self.requests_ticks.set(0);
             crate::requests::refresh();
+        } else if poll.reset_ticks {
+            self.requests_ticks.set(0);
         } else {
             self.requests_ticks.set(ticks);
         }
@@ -6199,6 +6234,47 @@ mod delete_in_hand_tests {
                 crate::plays::release();
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn c76_requests_stays_quiet_when_hidden_or_offline() {
+        std::thread::spawn(|| {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            struct Software;
+            impl slint::platform::Platform for Software {
+                fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+                    Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+                }
+            }
+            let _ = slint::platform::set_platform(Box::new(Software));
+            let dir = std::env::temp_dir().join(format!("nexus-c76-req-{}", fastrand::u64(..)));
+            let ctl = Controller::test_window(Paths::in_dir(&dir));
+            ctl.ui.show().unwrap();
+            {
+                let mut nav = ctl.nav.borrow_mut();
+                nav.history = vec![HistoryEntry { route: Route::Requests, scroll: 0.0 }];
+                nav.index = 0;
+            }
+
+            // 1. Offline mode on: tick_requests must not advance polling counters.
+            ctl.settings.borrow_mut().offline = true;
+            ctl.requests_ticks.set(0);
+            ctl.requests_check_ticks.set(0);
+            ctl.tick_requests();
+            assert_eq!(ctl.requests_ticks.get(), 0, "offline mode must keep requests_ticks reset");
+            assert_eq!(ctl.requests_check_ticks.get(), 0, "offline mode must keep requests_check_ticks reset");
+
+            // 2. Minimised/hidden window: reload_requests must invalidate cache without starting a page load.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.ui.window().set_minimized(true);
+            let gen_before = ctl.nav.borrow().generation;
+            ctl.reload_requests();
+            assert_eq!(ctl.nav.borrow().generation, gen_before, "minimised window must not trigger a Requests page reload");
+
+            ctl.release_test_window();
+            drop(ctl);
+            let _ = std::fs::remove_dir_all(&dir);
         }).join().unwrap();
     }
 }

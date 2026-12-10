@@ -280,7 +280,8 @@ pub(crate) fn refresh() {
         }
         return;
     };
-    if !crate::controller::with(|controller| controller.requests_window_visible()).unwrap_or(false) { return; }
+    let visible = crate::controller::with(|controller| controller.requests_window_visible()).unwrap_or(false);
+    if !wire::may_poll_requests_page(visible, session.offline, session.verified) { return; }
     let now = std::time::Instant::now();
     let Ok(mut out) = PROBE_OUT.lock() else { return };
     let has_selection = SELECTED.lock().ok().is_some_and(|state| state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)));
