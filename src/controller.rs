@@ -2330,9 +2330,8 @@ impl Controller {
                 self.invalidate(key);
             }
         }
-        if let Some(connection) = connection {
-            crate::requests::batch::run(connection, self.requests_folder(), None);
-        } else if self.current_route() == Some(Route::Requests) && !kept {
+        crate::requests::batch::set_scope(connection.as_ref().and_then(|c| c.server().map(|(ctx, _, _)| ctx)), self.requests_folder());
+        if connection.is_none() && self.current_route() == Some(Route::Requests) && !kept {
             return self.leave_requests();
         }
         self.server_batch_changed();
@@ -2397,6 +2396,12 @@ impl Controller {
             detail: line.detail.into(),
         }).collect::<Vec<_>>();
         view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
+    }
+
+    pub(crate) fn batch_error(self: &Rc<Self>, scope: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
+        if crate::requests::queue::same_scope(crate::requests::queue::current_scope(), Some(scope)) {
+            self.request_error(scope, reason);
+        }
     }
 
     fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
@@ -2593,9 +2598,6 @@ impl Controller {
     fn prompt_request_missing(self: &Rc<Self>) {
         let albums = self.missing_wants().len();
         let Some(connection) = crate::requests::current().filter(|_| albums > 0) else { return };
-        if let Some(message) = crate::requests::batch::busy_message() {
-            return self.toast(message);
-        }
         let (heading, text) = crate::requests::wire::app_batch_prompt(
             self.import_missing.borrow().len(), albums, crate::requests::singles(),
         );
@@ -2608,12 +2610,9 @@ impl Controller {
     pub(crate) fn request_missing(self: &Rc<Self>, connection: crate::requests::Connection) {
         let wants = self.missing_wants();
         if wants.is_empty() { return; }
-        if let Some(message) = crate::requests::batch::busy_message() {
-            return self.toast(message);
-        }
-        if !connection.still_selected() { return; }
+        let Some((context, _, _)) = connection.server().filter(|_| connection.still_selected()) else { return };
         self.toast(crate::requests::wire::app_batch_starting(wants.len()));
-        crate::requests::batch::run(connection, self.requests_folder(), Some((wants, crate::requests::singles())));
+        crate::requests::batch::submit(context, self.requests_folder(), wants, crate::requests::singles());
         self.invalidate("requests");
         self.navigate(Route::Requests);
     }
@@ -2746,7 +2745,7 @@ impl Controller {
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
         let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
-        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::busy_message().is_some(), on_requests, ticks) {
+        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
             crate::requests::queue::WORKER.wake();
         }
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
