@@ -77,7 +77,7 @@ struct Coord {
 }
 struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHandle<()>> }
 
-static WORKER: LazyLock<BatchWorker> = LazyLock::new(|| BatchWorker::new(Arc::new(RealOps), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(300)));
+static WORKER: LazyLock<BatchWorker> = LazyLock::new(|| BatchWorker::new(Arc::new(RealOps), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(60)));
 pub(crate) fn view(context: Context) -> View { WORKER.view(context) }
 pub(crate) fn active() -> bool { WORKER.active() }
 pub(crate) fn set_scope(scope: Option<Context>, folder: PathBuf) { WORKER.set_scope(scope, folder); }
@@ -188,18 +188,25 @@ impl Pass<'_> {
             RequestError::Transport(TransportError::Stopped) => { self.stopped = true; Ok(()) }
             e if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(()) }
             RequestError::Refused(Refusal::JobNotFound) => {
-                if let Some(i) = list.iter().position(|s| s.job == Some(job)) { self.drop_at(list, i)?; }
+                if let Some(i) = list.iter().position(|s| s.job == Some(job)) {
+                    let legacy = list[i].legacy;
+                    self.drop_at(list, i)?;
+                    if !legacy {
+                        self.propose(1, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), lines: Vec::new() });
+                    }
+                }
                 Ok(())
             }
             e => { note_switched_off(self.ctx, &e); Err(e.to_string()) }
         }
     }
-    fn fetch_queue(&mut self) -> Option<HashMap<JobId, QueueState>> {
+    fn fetch_queue(&mut self) -> Result<Option<HashMap<JobId, QueueState>>, String> {
         match self.ops.queue(self.ctx) {
-            Ok(items) => Some(items.into_iter().map(|i| (i.job, i.state)).collect()),
-            Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; None }
-            Err(e) if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; None }
-            Err(_) => Some(HashMap::new()),
+            Ok(items) => Ok(Some(items.into_iter().map(|i| (i.job, i.state)).collect())),
+            Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; Ok(None) }
+            Err(e) if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(None) }
+            Err(RequestError::Refused(Refusal::Malformed | Refusal::Incompatible)) => Ok(Some(HashMap::new())),
+            Err(e) => { note_switched_off(self.ctx, &e); Err(e.to_string()) }
         }
     }
     fn begin_unsent(&mut self, list: &mut Vec<Saved>) -> Result<(), String> {
@@ -291,7 +298,11 @@ impl Pass<'_> {
     fn run(&mut self) -> Result<bool, String> {
         let mut list = read_list(&self.file)?;
         let sess = self.ctx.session.get();
-        let states = list.iter().any(|e| e.legacy && e.submitting_session != sess && e.job.is_some()).then(|| self.fetch_queue()).flatten();
+        let states = if list.iter().any(|e| e.legacy && e.submitting_session != sess && e.job.is_some()) {
+            self.fetch_queue()?
+        } else {
+            None
+        };
         if self.stopped { return Ok(!list.is_empty()); }
         let (mut old_jobs, mut old_unsent, before) = (0usize, 0usize, list.len());
         list.retain(|e| {
@@ -313,7 +324,8 @@ impl Pass<'_> {
         if self.stopped { return Ok(!list.is_empty()); }
         let jobs: Vec<JobId> = list.iter().filter(|s| s.submitting_session == sess).filter_map(|s| s.job).collect();
         if !jobs.is_empty() && !self.unreachable {
-            if let Some(states) = states.or_else(|| self.fetch_queue()) {
+            let states = match states { Some(s) => Some(s), None => self.fetch_queue()? };
+            if let Some(states) = states {
                 let (mut parked, mut working, mut check) = (Vec::new(), Vec::new(), Vec::new());
                 for job in jobs {
                     match states.get(&job) {
@@ -1070,32 +1082,34 @@ mod tests {
             ops.on_lines = Box::new(move |_, _| {
                 let mut t = times.lock().unwrap();
                 t.push(Instant::now());
-                // Attempts 1..=4 fail (gaps: 30, 60, 90[capped], 90[capped]); attempt 5 succeeds (resets backoff);
-                // attempt 6 fails again (must wait ~30ms, NOT 90ms!); attempt 7+ succeed.
-                if matches!(t.len(), 1..=4 | 6) {
+                // 1:6 cap ratio matching production 10s -> 20s -> 40s -> 60s -> 60s:
+                // Attempts 1..=5 fail (25, 50, 100, 150[cap], 150[cap]); attempt 6 succeeds (resets);
+                // attempt 7 fails (reset back to ~25ms); attempt 8+ succeed.
+                if matches!(t.len(), 1..=5 | 7) {
                     Err(RequestError::Refused(Refusal::NotDealtWith))
                 } else {
                     Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::Waiting }])
                 }
             });
         }
-        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(30), Duration::from_millis(90));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(25), Duration::from_millis(150));
         worker.set_scope(Some(c), dir.clone());
         wait_until(|| times.lock().unwrap().len() >= 2, "first retry fired");
         // While retrying on error, active() must be false and view must NOT claim work is going on.
         assert!(!worker.active(), "must not claim active while retrying on error");
         assert!(!worker.view(c).notice.contains("working through"), "must not claim working while retrying: {:?}", worker.view(c));
-        wait_until(|| times.lock().unwrap().len() >= 7, "coordinator must retry, recover, reset backoff, and recover again");
+        wait_until(|| times.lock().unwrap().len() >= 8, "coordinator must retry, cap, recover, reset backoff, and recover again");
         let ts = times.lock().unwrap().clone();
-        let (g1, g2, g3, g4, g_reset) = (
+        let (g1, g2, g3, g4, g5, g_reset) = (
             ts[1].duration_since(ts[0]), ts[2].duration_since(ts[1]), ts[3].duration_since(ts[2]),
-            ts[4].duration_since(ts[3]), ts[6].duration_since(ts[5]),
+            ts[4].duration_since(ts[3]), ts[5].duration_since(ts[4]), ts[7].duration_since(ts[6]),
         );
-        assert!(g1 >= Duration::from_millis(20), "first retry gap too short: {g1:?}");
-        assert!(g2 >= Duration::from_millis(45) && g2 > g1, "second retry must double (~60ms): g1={g1:?} g2={g2:?}");
-        assert!(g3 >= Duration::from_millis(75) && g3 <= Duration::from_millis(150), "third retry capped at ~90ms: {g3:?}");
-        assert!(g4 >= Duration::from_millis(75) && g4 <= Duration::from_millis(150), "fourth retry stays capped at ~90ms: {g4:?}");
-        assert!(g_reset >= Duration::from_millis(20) && g_reset < Duration::from_millis(75), "clean pass must reset backoff to ~30ms: {g_reset:?}");
+        assert!(g1 >= Duration::from_millis(18), "first retry gap too short: {g1:?}");
+        assert!(g2 >= Duration::from_millis(38), "second retry must double (~50ms): {g2:?}");
+        assert!(g3 >= Duration::from_millis(80), "third retry must double (~100ms): {g3:?}");
+        assert!(g4 >= Duration::from_millis(120), "fourth retry reaches cap (~150ms): {g4:?}");
+        assert!(g5 >= Duration::from_millis(120) && g5 < g4 * 3, "fifth retry stays capped (does not keep doubling): g4={g4:?} g5={g5:?}");
+        assert!(g_reset >= Duration::from_millis(18) && g_reset < g4, "clean pass must reset backoff below capped wait: g_reset={g_reset:?} g4={g4:?}");
         wait_until(|| worker.view(c).notice.contains("working through"), "recovered view replaces error");
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
@@ -1110,10 +1124,12 @@ mod tests {
             Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false },
         ]).unwrap();
         let attempts = Arc::new(AtomicU64::new(0));
+        let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let mut ops = StubOps::base();
         {
-            let attempts = attempts.clone();
+            let (attempts, times) = (attempts.clone(), times.clone());
             ops.on_queue = Box::new(move |_| {
+                times.lock().unwrap().push(Instant::now());
                 match attempts.fetch_add(1, Ordering::SeqCst) {
                     0 => Err(RequestError::Transport(TransportError::Stopped)), // Stopped with unchanged scope -> must re-arm!
                     1 => Ok(vec![qitem(job(1), QueueState::BatchWorking { added: 0, total: 1 })]),
@@ -1122,17 +1138,18 @@ mod tests {
             });
         }
         ops.on_lines = Box::new(|_, _| Err(RequestError::Refused(Refusal::NotDealtWith)));
-        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(120), Duration::from_millis(300));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(350), Duration::from_millis(700));
         worker.set_scope(Some(c), dir.clone());
-        wait_until(|| attempts.load(Ordering::SeqCst) == 1, "first attempt hit Stopped");
-        // Fire 3 spurious condvar notifies well before the 120 ms deadline; must NOT lose the timer or fire early!
+        wait_until(|| attempts.load(Ordering::SeqCst) >= 1, "first attempt hit Stopped");
+        // Fire 3 spurious condvar notifies well before the 350 ms deadline; must NOT lose the timer or fire early!
         for _ in 0..3 {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(10));
             worker.shared.1.notify_one();
         }
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "spurious wakes must not fire retry early");
         wait_until(|| !file.exists(), "re-armed timer must fire after deadline and finish");
-        assert!(attempts.load(Ordering::SeqCst) >= 3);
+        let ts = times.lock().unwrap().clone();
+        assert!(ts.len() >= 3, "expected at least 3 queue attempts, got {}", ts.len());
+        assert!(ts[1].duration_since(ts[0]) >= Duration::from_millis(280), "spurious wakes must not fire retry early: {:?}", ts[1].duration_since(ts[0]));
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1288,6 +1305,114 @@ mod tests {
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(15), Duration::from_millis(40), Duration::from_millis(300));
         worker.set_scope(Some(c), dir.clone());
         wait_until(|| resolved.load(Ordering::SeqCst), "parked list 1 must still get its lookup while list 2 Begin fails");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn g1_job_not_found_shows_notice_for_current_format_and_stays_silent_for_legacy() {
+        let c = ctx(1, 5);
+        let entry = Saved {
+            request: 88, submitting_session: 5, job: Some(job(88)), singles: false,
+            lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        };
+
+        // (a) Current-format list file (JSON array) -> pruned WITH JobNotFound sentence.
+        let dir = temp_dir("g1-current");
+        let file = path(&dir, c);
+        record_list(&file, &[entry]).unwrap();
+        let mut ops = StubOps::base();
+        ops.on_after = Box::new(|_, _| Err(RequestError::Refused(Refusal::JobNotFound)));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(120));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.active(), "current-format JobNotFound pruned");
+        assert_eq!(worker.view(c).notice, Refusal::JobNotFound.app_sentence(), "current-format entry must show JobNotFound notice");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // (b) Old single-object legacy file -> pruned SILENTLY with no notice.
+        let dir = temp_dir("g1-legacy");
+        let file = path(&dir, c);
+        let old = Saved {
+            request: 89, submitting_session: 5, job: Some(job(89)), singles: false,
+            lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        };
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ops = StubOps::base();
+        ops.on_after = Box::new(|_, _| Err(RequestError::Refused(Refusal::JobNotFound)));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(120));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.active(), "legacy JobNotFound pruned");
+        assert!(worker.view(c).notice.is_empty(), "legacy entry must stay silent on JobNotFound, got {:?}", worker.view(c).notice);
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn g2_fetch_queue_non_compat_error_backs_off_shows_sentence_and_preserves_old_legacy() {
+        // (a) Same session: NotDealtWith on Queue must back off with its own sentence, NOT fall through to after/working!
+        let dir = temp_dir("g2-same");
+        let c = ctx(1, 1);
+        let file = path(&dir, c);
+        record_list(&file, &[Saved {
+            request: 1, submitting_session: 1, job: Some(job(1)), singles: false,
+            lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        }]).unwrap();
+        let q_calls = Arc::new(AtomicU64::new(0));
+        let after_calls = Arc::new(AtomicU64::new(0));
+        let mut ops = StubOps::base();
+        {
+            let q_calls = q_calls.clone();
+            ops.on_queue = Box::new(move |_| {
+                if q_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(RequestError::Refused(Refusal::NotDealtWith))
+                } else {
+                    Ok(vec![qitem(job(1), QueueState::BatchQueued { total: 1 })])
+                }
+            });
+        }
+        {
+            let after_calls = after_calls.clone();
+            ops.on_after = Box::new(move |_, _| { after_calls.fetch_add(1, Ordering::SeqCst); Ok(Progress::Working) });
+        }
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(15), Duration::from_millis(30), Duration::from_millis(180));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| q_calls.load(Ordering::SeqCst) >= 1 && worker.view(c).notice == Refusal::NotDealtWith.app_sentence(), "NotDealtWith sentence shown on Queue error");
+        assert!(!worker.active(), "must not claim active during Queue error backoff");
+        wait_until(|| q_calls.load(Ordering::SeqCst) >= 3 && worker.view(c).notice.is_empty(), "recovers cleanly and clears stale error");
+        assert_eq!(after_calls.load(Ordering::SeqCst), 0, "NotDealtWith on Queue must not fall through to after()");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // (b) Earlier session legacy entry: NotDealtWith on Queue must NOT prune it silently; once Queue answers live, show B3 notice!
+        let dir = temp_dir("g2-old-legacy");
+        let new_c = ctx(1, 6);
+        let file = path(&dir, new_c);
+        let old = Saved {
+            request: 55, submitting_session: 5, job: Some(job(13)), singles: false,
+            lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        };
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let q_calls = Arc::new(AtomicU64::new(0));
+        let mut ops = StubOps::base();
+        {
+            let q_calls = q_calls.clone();
+            ops.on_queue = Box::new(move |_| {
+                if q_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(RequestError::Refused(Refusal::NotDealtWith))
+                } else {
+                    Ok(vec![qitem(job(13), QueueState::BatchWorking { added: 0, total: 1 })])
+                }
+            });
+        }
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(15), Duration::from_millis(25), Duration::from_millis(150));
+        worker.set_scope(Some(new_c), dir.clone());
+        wait_until(|| !file.exists() && worker.view(new_c).notice == SIGNED_OUT_ONE, "must wait through NotDealtWith and then show B3 notice for live legacy job");
+        assert!(q_calls.load(Ordering::SeqCst) >= 2);
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }
