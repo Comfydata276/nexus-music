@@ -741,7 +741,7 @@ impl Controller {
         Self {
             covers: Covers::new(paths.covers.clone()),
             api_pool: Pool::new("api", 4, false),
-            requests_pool: Pool::new("requests", 2, false),
+            requests_pool: Pool::new("requests", crate::requests::REQUESTS_POOL_WORKERS, false),
             playlist_pool: Pool::new("playlists", 1, false),
             undo: RefCell::default(),
             quick_pool: Pool::new("quick", 1, true),
@@ -2329,8 +2329,13 @@ impl Controller {
         }
         if let Some(connection) = connection {
             crate::requests::batch::run(connection, self.requests_folder(), None);
-        } else if self.current_route() == Some(Route::Requests) && !kept {
-            return self.leave_requests();
+            crate::requests::queue::poll_async(true);
+        } else {
+            crate::requests::queue::clear();
+            self.apply_queue_ui();
+            if self.current_route() == Some(Route::Requests) && !kept {
+                return self.leave_requests();
+            }
         }
         self.server_batch_changed();
         if changed && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
@@ -2375,6 +2380,56 @@ impl Controller {
         view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
     }
 
+    fn apply_queue_ui(&self) -> crate::requests::wire::QueueProjection {
+        let proj = crate::requests::queue::projection();
+        let map_rows = |rows: &[crate::requests::wire::QueueRow]| ModelRc::new(VecModel::from(rows.iter().map(|r| ui::RequestQueueRow {
+            job: r.job.0.get().to_string().into(), title: r.title.as_str().into(), detail: r.detail.as_str().into(), can_cancel: r.can_cancel,
+        }).collect::<Vec<_>>()));
+        let view = self.ui.global::<ui::View>();
+        view.set_queue_rows(map_rows(&proj.in_progress));
+        view.set_failed_queue_rows(map_rows(&proj.failed));
+        self.ui.global::<ui::App>().set_requests_status(if proj.in_progress.is_empty() { "".into() } else { proj.sidebar.as_str().into() });
+        proj
+    }
+
+    pub(crate) fn queue_changed(self: &Rc<Self>, toasts: Vec<(crate::requests::wire::JobId, String)>, settled: bool) {
+        let proj = self.apply_queue_ui();
+        for (_, text) in toasts { self.toast(text); }
+        if settled {
+            self.refresh_outside();
+            self.reload_requests();
+            return;
+        }
+        let view = self.ui.global::<ui::View>();
+        match self.current_route() {
+            Some(Route::OutsideAlbum(id)) => if let Some(word) = proj.card_states.iter().find(|(k, _)| k.as_str() == id).map(|(_, s)| *s) {
+                view.set_action(match word {
+                    crate::requests::wire::CardRequestState::AddingNow => "Adding now".into(),
+                    crate::requests::wire::CardRequestState::Queued => "Queued".into(),
+                    crate::requests::wire::CardRequestState::Failed => "Request album".into(),
+                });
+            },
+            Some(Route::OutsideArtist(id)) => if let Some(word) = proj.artist_states.iter().find(|(k, _)| k.as_str() == id).map(|(_, s)| *s) {
+                view.set_action(match word {
+                    crate::requests::wire::CardRequestState::AddingNow => "Adding now".into(),
+                    crate::requests::wire::CardRequestState::Queued => "Queued".into(),
+                    crate::requests::wire::CardRequestState::Failed => "Add artist".into(),
+                });
+            },
+            Some(Route::Search(_)) => if let Some(conn) = crate::requests::current() {
+                for shelf in view.get_tail().iter() {
+                    for (idx, mut row) in shelf.cards.iter().enumerate() {
+                        if row.kind == ui::CardKind::Request && let Some(offer) = conn.offers().offered(row.id.as_str()) {
+                            let next = pages::request_card(&offer).subtitle;
+                            if row.subtitle.as_str() != next { row.subtitle = next.into(); shelf.cards.set_row_data(idx, row); }
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
     fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
         use crate::requests::wire::{Refusal, RequestError};
         if reason == RequestError::Refused(Refusal::SwitchedOff) {
@@ -2408,61 +2463,18 @@ impl Controller {
         }
     }
 
-    fn album_request_changed(self: &Rc<Self>, offers: &nexus_core::lidarr::Offers, album: &str, requested: bool) {
-        offers.mark(album, requested);
-        if !matches!(self.current_route(), Some(Route::Search(_))) {
-            self.refresh_outside();
-            return;
-        }
-
-        self.invalidate("search:");
-        self.invalidate("outside-");
-        let card = offers.offered(album).as_ref().map(pages::request_card);
-        if let Some(whole) = self.search_whole.borrow_mut().as_mut() {
-            pages::mark_search_album(whole, album, requested, card.as_ref());
-        }
-        pages::mark_search_album(&mut self.page.borrow_mut(), album, requested, card.as_ref());
-
-        let view = self.ui.global::<ui::View>();
-        let rows = view.get_offers();
-        for (index, mut row) in rows.iter().enumerate() {
-            if row.album == album && row.requested != requested {
-                row.requested = requested;
-                rows.set_row_data(index, row);
-            }
-        }
-        if let Some(card) = card {
-            for shelf in view.get_tail().iter() {
-                for (index, mut row) in shelf.cards.iter().enumerate() {
-                    if row.kind == ui::CardKind::Request && row.id == album {
-                        row.subtitle = card.subtitle.as_str().into();
-                        shelf.cards.set_row_data(index, row);
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
+    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, _title: String) {
         use crate::requests::wire::{Change, MusicBrainzId, OfferName};
         if !connection.still_selected() { return; }
         let Some(release) = MusicBrainzId::new(&album) else { return; };
-        self.toast(nexus_core::requests::asking_for(&title));
         self.requests_pool.spawn(move || {
             let Some((context, client, _)) = connection.server() else { return };
             let result = crate::app_nexus_calls::new_id().map_err(Into::into)
-                .and_then(|request| client.change(request, Change::Request { offer: OfferName(release) }));
-            post(move |ctl| {
-                if !connection.still_selected() { return; }
-                match result {
-                    Ok(_) => {
-                        ctl.album_request_changed(connection.offers(), &album, true);
-                        ctl.reload_requests();
-                        ctl.toast(nexus_core::requests::asked_sentence(&title));
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
-                }
-            });
+                .and_then(|request| client.begin_change(request, Change::Request { offer: OfferName(release) }));
+            match result {
+                Ok(job) => crate::requests::queue::poll_now(&connection, Some(job)),
+                Err(reason) => post(move |ctl| if connection.still_selected() { ctl.request_error(context, reason); }),
+            }
         });
     }
 
@@ -2516,26 +2528,21 @@ impl Controller {
         self.open_prompt(&heading, &text, "Add artist", None, false);
     }
 
-    pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, name: String) {
+    pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, _name: String) {
         if !connection.still_selected() { return; }
         use crate::requests::wire::{Change, MusicBrainzId};
         let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
-        self.toast(nexus_core::requests::adding_now(&name));
         self.requests_pool.spawn(move || {
             let Some((context, client, _)) = connection.server() else { return };
             let result = crate::app_nexus_calls::new_id().map_err(Into::into)
-                .and_then(|request| client.change(request, Change::AddArtist { artist: artist_id }));
-            post(move |ctl| {
-                if !connection.still_selected() { return; }
-                match result {
-                    Ok(_) => {
-                        ctl.refresh_outside();
-                        crate::discover::forget(&artist);
-                        ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
+                .and_then(|request| client.begin_change(request, Change::AddArtist { artist: artist_id }));
+            match result {
+                Ok(job) => {
+                    crate::discover::forget(&artist);
+                    crate::requests::queue::poll_now(&connection, Some(job));
                 }
-            });
+                Err(reason) => post(move |ctl| if connection.still_selected() { ctl.request_error(context, reason); }),
+            }
         });
     }
 
@@ -2682,25 +2689,44 @@ impl Controller {
         );
     }
 
-    /// Remove an album that was drawn as removable under the current session.
-    pub fn cancel_request(self: &Rc<Self>, connection: u64, id: i64, album: String, title: String, artist: String) {
+    /// Take a queued request or import off the server queue before it starts.
+    pub(crate) fn cancel_queued(self: &Rc<Self>, job_text: String) {
+        use crate::requests::wire::{JobId, Refusal, RequestError};
+        let Some(job) = job_text.parse::<u64>().ok().and_then(std::num::NonZeroU64::new).map(JobId) else { return };
         let Some(active) = crate::requests::current() else { return };
-        if !active.server().is_some_and(|(_, _, number)| number == connection) { return; }
         self.requests_pool.spawn(move || {
             let Some((context, client, _)) = active.server() else { return };
-            let result = crate::requests::cancel(client, id, &album);
-            post(move |ctl| {
-                if !active.still_selected() { return; }
-                match result {
-                    Ok(()) => {
-                        ctl.album_request_changed(active.offers(), &album, false);
-                        crate::requests::fill::cancel(ctl.requests_folder(), context, album, title.clone(), artist);
-                        ctl.reload_requests();
-                        ctl.toast(nexus_core::requests::off_the_list(&title));
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
+            match client.cancel_queued(job) {
+                Ok(()) => crate::requests::queue::poll_now(&active, None),
+                Err(RequestError::Refused(Refusal::NoLongerListed)) => {
+                    crate::requests::queue::poll_now(&active, None);
+                    post(|ctl| ctl.toast("Already being added"));
                 }
-            });
+                Err(reason) => post(move |ctl| if active.still_selected() { ctl.request_error(context, reason); }),
+            }
+        });
+    }
+
+    /// Remove an album that was drawn as removable under the current session.
+    pub fn cancel_request(self: &Rc<Self>, connection: u64, id: i64, album: String, title: String, artist: String) {
+        use crate::requests::wire::{Change, LidarrNumber, MusicBrainzId, Refusal, RequestError};
+        let Some(active) = crate::requests::current() else { return };
+        if !active.server().is_some_and(|(_, _, number)| number == connection) { return; }
+        let folder = self.requests_folder();
+        self.requests_pool.spawn(move || {
+            let Some((context, client, _)) = active.server() else { return };
+            let result = match (LidarrNumber::new(id), MusicBrainzId::new(&album)) {
+                (Some(num), Some(release)) => crate::app_nexus_calls::new_id().map_err(Into::into)
+                    .and_then(|req| client.begin_change(req, Change::Cancel { album: num, release })),
+                _ => Err(RequestError::Refused(Refusal::NoLongerListed)),
+            };
+            match result {
+                Ok(job) => {
+                    crate::requests::fill::cancel(folder, context, album, title, artist);
+                    crate::requests::queue::poll_now(&active, Some(job));
+                }
+                Err(reason) => post(move |ctl| if active.still_selected() { ctl.request_error(context, reason); }),
+            }
         });
     }
 
@@ -2723,8 +2749,12 @@ impl Controller {
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
             self.requests_ticks.set(0);
             crate::requests::refresh();
+            if !was_visible { crate::requests::queue::poll_async(true); }
         } else {
             self.requests_ticks.set(ticks);
+            if crate::requests::queue::has_live() && ticks % if on_requests { 12 } else { 40 } == 0 {
+                crate::requests::queue::poll_async(false);
+            }
         }
         // Keep the existing library refresh for playlist fills while visible.
         let waited = self.requests_check_ticks.get() + 1;
@@ -3453,6 +3483,7 @@ impl Controller {
         if route == Route::Requests && crate::requests::current().is_none() && !self.requests_kept() {
             return self.leave_requests();
         }
+        if route == Route::Requests { crate::requests::queue::poll_async(true); }
         if !matches!(route, Route::Stats(_)) {
             crate::listening::leave();
         }
@@ -5348,18 +5379,22 @@ impl Controller {
             });
         });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
+        view.on_cancel_queued(|job| { with(|ctl| ctl.cancel_queued(job.to_string())); });
         view.on_action_clicked(|| {
-            with(|ctl| match ctl.current_route() {
-                Some(Route::Import) => ctl.prompt_request_missing(),
-                Some(Route::OutsideAlbum(album)) => {
-                    let (title, by) = {
-                        let page = ctl.page.borrow();
-                        (page.title.clone(), page.subtitle.clone())
-                    };
-                    ctl.prompt_request(&album, &title, &by, "", "");
+            with(|ctl| {
+                if matches!(ctl.ui.global::<ui::View>().get_action().as_str(), "Queued" | "Adding now") { return; }
+                match ctl.current_route() {
+                    Some(Route::Import) => ctl.prompt_request_missing(),
+                    Some(Route::OutsideAlbum(album)) => {
+                        let (title, by) = {
+                            let page = ctl.page.borrow();
+                            (page.title.clone(), page.subtitle.clone())
+                        };
+                        ctl.prompt_request(&album, &title, &by, "", "");
+                    }
+                    Some(Route::OutsideArtist(artist)) => ctl.prompt_add_artist(artist),
+                    _ => {}
                 }
-                Some(Route::OutsideArtist(artist)) => ctl.prompt_add_artist(artist),
-                _ => {}
             });
         });
         view.on_set_kind(|index| {

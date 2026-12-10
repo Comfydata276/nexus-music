@@ -930,6 +930,23 @@ export component StackPage inherits Rectangle {
                 }
             }
 
+            if App.route == "requests" && View.queue-rows.length > 0: VerticalLayout {
+                padding-left: Theme.page-pad; padding-right: Theme.page-pad; padding-bottom: 10px; spacing: 8px;
+                Text { text: "In progress"; color: Theme.text; font-family: Theme.display; font-size: 21px; font-weight: 700; }
+                for row in View.queue-rows: HorizontalLayout {
+                    spacing: 12px; alignment: space-between;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 2px;
+                        Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                        Text { text: row.detail; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                    }
+                    if row.can-cancel: VerticalLayout {
+                        alignment: center;
+                        TextButton { text: "Take off the list"; clicked => { View.cancel-queued(row.job); } }
+                    }
+                }
+            }
+
             if App.route == "requests" && View.server-batch-notice != "": VerticalLayout {
                 padding-left: Theme.page-pad;
                 padding-right: Theme.page-pad;
@@ -1049,7 +1066,7 @@ export component StackPage inherits Rectangle {
                 rows: 4;
             }
 
-            if View.empty != "": VerticalLayout {
+            if View.empty != "" && !(App.route == "requests" && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0)): VerticalLayout {
                 padding: Theme.page-pad;
                 padding-top: 48px;
                 Text {
@@ -1118,6 +1135,16 @@ export component StackPage inherits Rectangle {
 
             for shelf in View.tail: ShelfView {
                 shelf: shelf;
+            }
+
+            if App.route == "requests" && View.failed-queue-rows.length > 0: VerticalLayout {
+                padding-left: Theme.page-pad; padding-right: Theme.page-pad; padding-top: 16px; padding-bottom: 10px; spacing: 8px;
+                Text { text: "Couldn't be added"; color: Theme.text; font-family: Theme.display; font-size: 21px; font-weight: 700; }
+                for row in View.failed-queue-rows: VerticalLayout {
+                    spacing: 2px;
+                    Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                    Text { text: row.detail; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                }
             }
 
             if View.about != "": VerticalLayout {

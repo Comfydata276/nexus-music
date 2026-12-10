@@ -327,7 +327,7 @@ export component Sidebar inherits Rectangle {
 
                     if App.requests: NavItem {
                         icon: Icons.circle-arrow-down;
-                        text: "Requests";
+                        text: App.requests-status == "" ? "Requests" : App.requests-status;
                         selected: App.route == "requests";
                         clicked => { App.navigate("requests"); }
                     }
