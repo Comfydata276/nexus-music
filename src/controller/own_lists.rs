@@ -383,8 +383,7 @@ impl Controller {
         if !owed {
             return;
         }
-        let playing = !self.playback.borrow().source_list.is_empty() && self.playback.borrow().source == key;
-        let moment = if forced { Moment::Forced } else if playing && self.on_screen_key().as_deref() != Some(key) { Moment::Playing } else { Moment::Changed };
+        let moment = if forced { Moment::Forced } else { Moment::Changed };
         if key == SIDEBAR {
             match self.list_ask(SIDEBAR, moment) {
                 Some(ticket) => self.read_sidebar(ticket),

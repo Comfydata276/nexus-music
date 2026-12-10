@@ -527,12 +527,17 @@ impl FrameKind {
             Self::Heartbeat => 1,
             Self::Peer(_, _, PeerSend::Ask) => 2,
             Self::Peer(_, _, PeerSend::State { .. }) => 3,
-            Self::Peer(_, _, PeerSend::Like | PeerSend::Playlist) => 4,
+            Self::Peer(_, _, PeerSend::Like) => 4,
+            Self::Peer(_, _, PeerSend::Playlist) => 5,
         }
     }
 
+    fn hint_order(self) -> u8 {
+        match self { Self::Peer(_, _, PeerSend::Like) => 1, Self::Peer(_, _, PeerSend::Playlist) => 2, _ => 0 }
+    }
+
     fn is_hint(self) -> bool {
-        matches!(self, Self::Peer(_, _, PeerSend::Like | PeerSend::Playlist))
+        self.hint_order() > 0
     }
 
     fn is_reply(self) -> bool {
@@ -769,7 +774,7 @@ impl LiveLine {
         };
         for _ in 0..places.min(waiting) {
             let frame = self.frames.iter_mut().filter(|frame| !frame.offered)
-                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { u8::from(frame.kind.is_hint()) })
+                .min_by_key(|frame| if prioritize { frame.kind.priority() } else { frame.kind.hint_order() })
                 .expect("there is a waiting frame for each place offered");
             frame.offered = true;
             effects.push(LineEffect::Send { permit: frame.permit });

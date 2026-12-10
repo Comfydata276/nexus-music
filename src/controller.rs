@@ -2803,7 +2803,7 @@ impl Controller {
         self.share_soon();
         self.invalidate("playlist:");
         self.sidebar_changed();
-        if reports.iter().any(|report| !report.existed || report.added > 0) {
+        if reports.iter().any(|report| report.added > 0) {
             self.link_playlist_settled(None);
         }
 

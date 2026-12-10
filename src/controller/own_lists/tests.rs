@@ -51,6 +51,8 @@ struct Library {
     /// Another account's ("other") liked songs.
     other_liked: Vec<String>,
     playlist: Vec<String>,
+    /// Optional second playlist ("q") for multi-playlist hint tests (C72 F4).
+    second_playlist: Option<(String, Vec<String>)>,
     /// The songs of the album "a".
     album: Vec<String>,
     /// Popular songs returned by `/rest/getTopSongs`.
@@ -97,6 +99,14 @@ impl Library {
                 let liked = if other { &self.other_liked } else { &self.liked };
                 Reply::Ok(format!(r#""starred2":{{"song":[{}]}}"#, entries(liked, true)))
             }
+            "/rest/getPlaylist" if id == "q" && self.second_playlist.is_some() => {
+                let (name, songs) = self.second_playlist.as_ref().unwrap();
+                Reply::Ok(format!(
+                    r#""playlist":{{"id":"q","name":"{name}","songCount":{},"entry":[{}]}}"#,
+                    songs.len(),
+                    songs.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
+                ))
+            }
             "/rest/getPlaylist" if self.deleted => Reply::Fail(70),
             "/rest/getPlaylist" => Reply::Ok(format!(
                 r#""playlist":{{"id":"p","name":"{}","songCount":{},"entry":[{}]}}"#,
@@ -104,9 +114,13 @@ impl Library {
                 self.playlist.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
-            "/rest/getPlaylists" => Reply::Ok(format!(
-                r#""playlists":{{"playlist":[{{"id":"p","name":"{}","songCount":{}}}]}}"#, self.name, self.playlist.len()
-            )),
+            "/rest/getPlaylists" => {
+                let mut rows = vec![format!(r#"{{"id":"p","name":"{}","songCount":{}}}"#, self.name, self.playlist.len())];
+                if let Some((name, songs)) = &self.second_playlist {
+                    rows.push(format!(r#"{{"id":"q","name":"{name}","songCount":{}}}"#, songs.len()));
+                }
+                Reply::Ok(format!(r#""playlists":{{"playlist":[{}]}}"#, rows.join(",")))
+            }
             "/rest/getAlbum" => Reply::Ok(format!(
                 r#""album":{{"id":"a","name":"Field","songCount":{},"song":[{}]}}"#,
                 self.album.len(),
@@ -3629,32 +3643,44 @@ fn c72_received_hint_updates_sidebar_open_playlist_and_playing_queue_without_ech
     assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "off-screen hint read must never echo");
 }
 
-/// C72: a playlist hint arriving while an own edit is waiting defers until the edit settles
-/// and then reads once, taking the server's merged truth.
+/// C72 F3: a playlist hint arriving while an own edit waits asks nothing and remembers nothing;
+/// settlement reads each fenced key once and shows the other device's change.
 #[test]
-fn c72_hint_while_own_edit_waits_defers_until_settlement_and_reads_once() {
+fn c72_hint_while_own_edit_waits_asks_nothing_and_settlement_reads_once() {
     use nexus_core::link::message::PlaylistHint;
     let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
     let ctl = &rig.ctl;
     rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    ctl.reload_playlists();
+    rig.until("side bar loaded", |_| ctl.playlists.borrow().len() == 1);
 
     rig.hold("/rest/updatePlaylist", 1);
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
     let write = rig.held("/rest/updatePlaylist");
 
-    // Hint arrives while remove waits (reads.changing > 0): must NOT fire a racing getPlaylist now.
-    let gets_before = rig.asked("/rest/getPlaylist");
+    // Hint arrives while remove waits (reads.changing > 0): asks nothing, remembers nothing, and
+    // a periodic check tick before 30 s must not fire a read either.
+    let pl_before = rig.asked("/rest/getPlaylist");
+    let sb_before = rig.asked("/rest/getPlaylists");
     ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
     rig.settle();
-    assert_eq!(rig.asked("/rest/getPlaylist"), gets_before, "hint must defer while own edit waits");
+    rig.later(5_000);
+    ctl.own_list_tick();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before, "hint must ask nothing while own edit waits");
+    assert_eq!(rig.asked("/rest/getPlaylists"), sb_before, "hint must ask no sidebar read while remove waits");
 
-    // Another device added dogwood; our remove confirms -> settles and reads merged truth once.
+    // Another device added dogwood; our remove confirms -> settlement reads each key exactly once.
     rig.lib().playlist.push("dogwood".into());
     rig.release(write, Release::Answer);
     rig.until("merged truth shown after own edit settles", |_| {
         rig.shown() == ids(&["alder", "cedar", "dogwood"])
+            && ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.song_count == 3)
     });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before + 1, "exactly one fresh playlist read at settlement");
+    assert_eq!(rig.asked("/rest/getPlaylists"), sb_before + 1, "exactly one fresh sidebar read at settlement");
 }
 
 /// C72: a playlist hint arriving while a read is already in flight triggers one trailing read
@@ -3777,4 +3803,75 @@ fn c72_only_confirmed_writes_send_hints_never_refusals_zero_writes_or_polls() {
     rig.until("cedar removed", |_| rig.shown() == ids(&["alder"]));
     let hint = ctl.link.playlist_outbox.borrow_mut().take(crate::nexus::link_now_ms() + 200, 1);
     assert_eq!(hint, Some(PlaylistHint::Ids(vec!["p".into()])));
+}
+
+/// C72 F4: a hint naming both the open playlist and the followed (playing) playlist reads both
+/// (along with the side bar) without dropping the followed playlist behind a two-key cap.
+#[test]
+fn c72_hint_naming_both_open_and_followed_playlist_reads_both() {
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.lib().second_playlist = Some(("Harbour".into(), ids(&["elm", "fir"])));
+
+    // Start playing from playlist:q, then open playlist:p on screen.
+    rig.open_read(Route::Playlist("q".into()), &["elm", "fir"]);
+    ctl.play_page(true);
+    rig.until("playing from playlist:q", |_| {
+        ctl.playback.borrow().source == "playlist:q" && ctl.playback.borrow().queue.len() == 2
+    });
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    ctl.reload_playlists();
+    rig.until("side bar lists both playlists", |_| ctl.playlists.borrow().len() == 2);
+
+    // Another device changes both playlists; one hint naming both updates open page, playing queue, and sidebar.
+    {
+        let mut lib = rig.lib();
+        lib.playlist = ids(&["alder", "birch", "cedar"]);
+        lib.second_playlist = Some(("Harbour".into(), ids(&["elm", "fir", "gorse"])));
+    }
+    ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into(), "q".into()]));
+    rig.until("open page, playing queue, and sidebar all updated", |_| {
+        rig.shown() == ids(&["alder", "birch", "cedar"])
+            && ctl.playback.borrow().queue.iter().any(|s| s.id == "gorse")
+            && ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.song_count == 3)
+            && ctl.playlists.borrow().iter().any(|p| p.id == "q" && p.song_count == 3)
+    });
+}
+
+/// C72 F2: an import that matched/added zero songs sends no playlist hint; one that added songs
+/// sends a bulk All hint.
+#[test]
+fn c72_import_with_zero_added_sends_no_hint_while_added_sends_all() {
+    use crate::import::ListReport;
+    use nexus_core::link::message::PlaylistHint;
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+
+    let empty = ListReport {
+        name: "Unmatched".into(),
+        playlist: String::new(),
+        total: 3,
+        found: 0,
+        added: 0,
+        existed: false,
+        missing: Vec::new(),
+        dated: Vec::new(),
+    };
+    ctl.import_finished(Ok(vec![empty]), None);
+    assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "zero-added import must queue no hint");
+
+    let written = ListReport {
+        name: "Matched".into(),
+        playlist: "p".into(),
+        total: 2,
+        found: 1,
+        added: 1,
+        existed: false,
+        missing: Vec::new(),
+        dated: Vec::new(),
+    };
+    ctl.import_finished(Ok(vec![written]), None);
+    let hint = ctl.link.playlist_outbox.borrow_mut().take(crate::nexus::link_now_ms() + 200, 1);
+    assert_eq!(hint, Some(PlaylistHint::All), "import with added > 0 must queue All hint");
 }

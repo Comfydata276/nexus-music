@@ -76,7 +76,8 @@ pub enum Moment {
     /// screen.
     Hearts,
     /// A peer sent a live playlist hint over the link (C72): read at once in a shown online
-    /// window, or defer to one trailing read while an ask or own edit is already out.
+    /// window, defer to one trailing read while a read is already out, or ignore while an own
+    /// edit is on its way (settlement reads afresh).
     Hint,
 }
 
@@ -242,10 +243,6 @@ impl Lists {
             }
         }
         if moment == Moment::Hint && reads.changing > 0 {
-            if !backing_off {
-                reads.again = true;
-                reads.wanted_after = serial;
-            }
             return None;
         }
         let age = reads.read_at_ms.map(|read| now_ms.saturating_sub(read));
@@ -668,7 +665,7 @@ impl PendingRemovals {
 
 /// Coalesces and paces outgoing playlist hints after the music server confirms writes (C72).
 #[derive(Debug, Clone, Default)]
-pub struct PlaylistOutbox { pending: Option<crate::link::message::PlaylistHint>, since_ms: u64, sent: [Option<u64>; 2] }
+pub struct PlaylistOutbox { pending: Option<crate::link::message::PlaylistHint>, since_ms: u64, last_sent: Option<u64> }
 
 impl PlaylistOutbox {
     pub fn note(&mut self, id: Option<&str>, now_ms: u64) {
@@ -683,17 +680,15 @@ impl PlaylistOutbox {
     }
 
     fn ready_ms(&self) -> u64 {
-        let mut at = self.since_ms.saturating_add(crate::likes::LIKE_COALESCE_MS);
-        if let Some(last) = self.sent[1] { at = at.max(last.saturating_add(crate::likes::LIKE_PACE_MS)); }
-        if let Some(older) = self.sent[0] { at = at.max(older.saturating_add(1_000)); }
-        at
+        let at = self.since_ms.saturating_add(crate::likes::LIKE_COALESCE_MS);
+        self.last_sent.map_or(at, |last| at.max(last.saturating_add(1_000)))
     }
 
     pub fn take(&mut self, now_ms: u64, peer_count: usize) -> Option<crate::link::message::PlaylistHint> {
         self.pending.as_ref()?;
         if peer_count == 0 || now_ms.saturating_sub(self.since_ms) > crate::likes::LIKE_EXPIRE_MS { self.pending = None; return None; }
         if now_ms < self.ready_ms() { return None; }
-        self.sent = [self.sent[1], Some(now_ms)];
+        self.last_sent = Some(now_ms);
         self.pending.take()
     }
 
@@ -702,7 +697,7 @@ impl PlaylistOutbox {
 }
 
 /// Keys to ask on a received playlist hint: always [`SIDEBAR`], plus the open and/or playing
-/// playlist if named by `hint`, capped at [`crate::likes::MAX_HINT_OUT`].
+/// playlist if named by `hint` (at most three keys).
 pub fn playlist_hint_keys(hint: &crate::link::message::PlaylistHint, on_screen: Option<&str>, playing: Option<&str>) -> Vec<String> {
     let matches = |key: &str| match (key.strip_prefix("playlist:"), hint) {
         (Some(_), crate::link::message::PlaylistHint::All) => true,
@@ -711,7 +706,6 @@ pub fn playlist_hint_keys(hint: &crate::link::message::PlaylistHint, on_screen: 
     };
     let mut keys = vec![SIDEBAR.to_string()];
     for candidate in [on_screen, playing].into_iter().flatten() {
-        if keys.len() >= crate::likes::MAX_HINT_OUT { break; }
         if matches(candidate) && !keys.iter().any(|k| k == candidate) { keys.push(candidate.to_string()); }
     }
     keys

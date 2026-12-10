@@ -1589,10 +1589,12 @@ fn staging_keeps_playlist_hint_strictly_after_state_and_independent_of_like_hint
     }
     assert_eq!(sent.len(), 3, "State + LikeHint + coalesced PlaylistHint must all survive independently");
     assert_eq!(LiveState::read(&sent[0].payload).map(|s| s.title), Some("Playing".into()), "State written strictly first");
-    let likes: Vec<_> = sent[1..].iter().filter_map(|f| LikeHint::read(&f.payload)).collect();
-    let playlists: Vec<_> = sent[1..].iter().filter_map(|f| PlaylistHint::read(&f.payload)).collect();
-    assert_eq!(likes, vec![LikeHint::Songs(vec!["s1".into()])]);
-    assert_eq!(playlists, vec![PlaylistHint::Ids(vec!["p1".into(), "p2".into(), "p3".into()])]);
+    assert_eq!(LikeHint::read(&sent[1].payload), Some(LikeHint::Songs(vec!["s1".into()])), "LikeHint strictly before PlaylistHint");
+    assert_eq!(
+        PlaylistHint::read(&sent[2].payload),
+        Some(PlaylistHint::Ids(vec!["p1".into(), "p2".into(), "p3".into()])),
+        "coalesced PlaylistHint strictly last"
+    );
 }
 
 #[test]

@@ -613,7 +613,7 @@ fn c66_sign_out_forgets_the_edits_waiting() {
 }
 
 #[test]
-fn playlist_outbox_coalesces_paces_at_two_per_second_expires_at_three_seconds_and_clears() {
+fn playlist_outbox_coalesces_paces_at_one_per_second_expires_at_three_seconds_and_clears() {
     use crate::link::message::PlaylistHint;
     let mut out = PlaylistOutbox::default();
     out.note(Some("p1"), 100);
@@ -622,57 +622,72 @@ fn playlist_outbox_coalesces_paces_at_two_per_second_expires_at_three_seconds_an
     assert_eq!(out.take(249, 1), None, "waits 150 ms coalesce window");
     assert_eq!(out.take(250, 1), Some(PlaylistHint::Ids(vec!["p1".into(), "p2".into()])));
 
-    // Pacing: at most 2 frames per second (500 ms spacing).
+    // Pacing: at most 1 take per second (1,000 ms spacing on bursts).
     out.note(Some("p3"), 300);
-    assert_eq!(out.take(749, 1), None);
-    assert_eq!(out.take(750, 1), Some(PlaylistHint::Ids(vec!["p3".into()])));
-    out.note(Some("p4"), 800);
+    assert_eq!(out.next_ms(300), Some(1_250));
     assert_eq!(out.take(1_249, 1), None);
-    assert_eq!(out.take(1_250, 1), Some(PlaylistHint::Ids(vec!["p4".into()])));
+    assert_eq!(out.take(1_250, 1), Some(PlaylistHint::Ids(vec!["p3".into()])));
+    out.note(Some("p4"), 1_300);
+    assert_eq!(out.take(2_249, 1), None);
+    assert_eq!(out.take(2_250, 1), Some(PlaylistHint::Ids(vec!["p4".into()])));
+
+    // Single edit after quiet gap still leaves after 150 ms coalesce.
+    out.note(Some("p4b"), 5_000);
+    assert_eq!(out.next_ms(5_000), Some(5_150));
+    assert_eq!(out.take(5_150, 1), Some(PlaylistHint::Ids(vec!["p4b".into()])));
 
     // None (import) or bad id or >4 collapses to All.
-    out.note(Some("bad id"), 2_000);
-    assert_eq!(out.take(2_200, 1), Some(PlaylistHint::All));
-    out.note(None, 3_000);
-    assert_eq!(out.take(3_200, 1), Some(PlaylistHint::All));
+    out.note(Some("bad id"), 7_000);
+    assert_eq!(out.take(7_200, 1), Some(PlaylistHint::All));
+    out.note(None, 9_000);
+    assert_eq!(out.take(9_200, 1), Some(PlaylistHint::All));
 
     // Expiry past 3 s drops without sending; peer_count == 0 or clear() drops too.
-    out.note(Some("p5"), 4_000);
-    assert_eq!(out.take(7_001, 1), None, "expired past 3 s");
-    out.note(Some("p6"), 8_000);
-    assert_eq!(out.take(8_200, 0), None, "no peers drops");
-    out.note(Some("p7"), 9_000);
+    out.note(Some("p5"), 11_000);
+    assert_eq!(out.take(14_001, 1), None, "expired past 3 s");
+    out.note(Some("p6"), 15_000);
+    assert_eq!(out.take(15_200, 0), None, "no peers drops");
+    out.note(Some("p7"), 16_000);
     out.clear();
-    assert_eq!(out.next_ms(9_000), None);
+    assert_eq!(out.next_ms(16_000), None);
 }
 
 #[test]
-fn playlist_hint_moment_asks_sidebar_open_and_playing_but_defers_while_changing_or_busy() {
+fn playlist_hint_moment_keeps_one_trailing_read_while_busy_and_remembers_nothing_while_changing() {
     use crate::link::message::PlaylistHint;
     let h = PlaylistHint::Ids(vec!["p1".into()]);
     assert_eq!(playlist_hint_keys(&h, None, None), vec![SIDEBAR]);
     assert_eq!(playlist_hint_keys(&h, Some("playlist:p1"), None), vec![SIDEBAR, "playlist:p1"]);
     assert_eq!(playlist_hint_keys(&h, Some("playlist:p2"), Some("playlist:p1")), vec![SIDEBAR, "playlist:p1"]);
-    assert_eq!(playlist_hint_keys(&PlaylistHint::All, Some("playlist:p2"), Some("playlist:p1")), vec![SIDEBAR, "playlist:p2"]);
+    assert_eq!(playlist_hint_keys(&h, Some("playlist:p1"), Some("playlist:p1")), vec![SIDEBAR, "playlist:p1"]);
+    // F4: no two-key cap — both open and playing playlists are returned when named.
+    assert_eq!(
+        playlist_hint_keys(&PlaylistHint::Ids(vec!["p1".into(), "p2".into()]), Some("playlist:p2"), Some("playlist:p1")),
+        vec![SIDEBAR, "playlist:p2", "playlist:p1"]
+    );
+    assert_eq!(
+        playlist_hint_keys(&PlaylistHint::All, Some("playlist:p2"), Some("playlist:p1")),
+        vec![SIDEBAR, "playlist:p2", "playlist:p1"]
+    );
 
     let mut lists = Lists::new();
     // Idle shown online: asks sidebar and open/playing playlist immediately.
     let sb = lists.ask(SIDEBAR, Moment::Hint, 1_000, IN_VIEW).expect("sidebar asked");
     let pl = lists.ask("playlist:p1", Moment::Hint, 1_000, Seen { on_screen: false, ..IN_VIEW }).expect("playing playlist asked");
-    // While in flight: defers to one trailing read (`again`).
+    // While in flight: keeps one trailing read (`again`).
     assert!(lists.ask("playlist:p1", Moment::Hint, 1_100, IN_VIEW).is_none());
     assert!(lists.answered("playlist:p1", pl));
     assert!(lists.owed_now("playlist:p1"), "trailing read owed after in-flight finishes");
     assert!(lists.answered(SIDEBAR, sb));
 
-    // While an own edit is waiting (`changing > 0`): defers until `changed`.
+    // F3: while an own edit is waiting (`changing > 0`), asks nothing and remembers nothing.
     let t2 = lists.ask("playlist:p1", Moment::Changed, 1_200, IN_VIEW).unwrap();
     assert!(lists.answered("playlist:p1", t2));
     lists.changing("playlist:p1");
     assert!(lists.ask("playlist:p1", Moment::Hint, 1_300, IN_VIEW).is_none());
     assert!(!lists.owed_now("playlist:p1"), "not owed while own edit waits");
     lists.changed("playlist:p1");
-    assert!(lists.owed_now("playlist:p1"), "owed once own edit settles");
+    assert!(!lists.owed_now("playlist:p1"), "nothing remembered from hint under fence");
 }
 
 #[test]
