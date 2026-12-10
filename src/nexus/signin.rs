@@ -1413,7 +1413,7 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                 dispatch(ask);
                 true
             }
-            Do::AppResult { .. } => true,
+            Do::AppResult { .. } | Do::CheckMusic { .. } => true,
             Do::Hand(hand) => {
                 let cause = cause.clone();
                 let sharing = matches!(&hand, Hand::Login { .. }).then(|| shared_entry(paths)).flatten();
