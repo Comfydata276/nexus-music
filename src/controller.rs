@@ -2346,7 +2346,7 @@ impl Controller {
     fn apply_queue_ui(&self) {
         let (proj, err) = crate::requests::queue::WORKER.snapshot(crate::requests::queue::current_scope());
         let rows = |list: Vec<crate::requests::wire::QueueRow>| ModelRc::new(VecModel::from(
-            list.into_iter().map(|r| ui::RequestQueueRow { job: r.job.0.get().to_string().into(), title: r.title.into(), detail: r.detail.into(), can_cancel: r.can_cancel }).collect::<Vec<_>>()
+            list.into_iter().map(|r| ui::RequestQueueRow { title: r.title.into(), detail: r.detail.into() }).collect::<Vec<_>>()
         ));
         let view = self.ui.global::<ui::View>();
         view.set_queue_rows(rows(proj.in_progress));
@@ -2356,29 +2356,12 @@ impl Controller {
     }
     pub(crate) fn queue_changed(
         self: &Rc<Self>, scope: Option<crate::app_nexus_calls::Context>, live_changed: bool, recovered: bool,
-        notice: Option<crate::requests::queue::QueueNotice>,
     ) {
-        use crate::requests::queue::{self, QueueNotice};
-        let cur = queue::current_scope();
-        if !queue::same_scope(cur, scope) { return; }
+        let cur = crate::requests::queue::current_scope();
+        if !crate::requests::queue::same_scope(cur, scope) { return; }
         self.apply_queue_ui();
-        match (cur, notice) {
-            (Some(_), Some(QueueNotice::AlreadyBeingAdded)) => self.toast("Already being added"),
-            (Some(ctx), Some(QueueNotice::Error(r))) => self.request_error(ctx, r),
-            _ => {}
-        }
         if live_changed && cur.is_some() { self.reload_requests(); }
         if recovered && cur.is_some() { crate::requests::refresh(); }
-    }
-    fn cancel_queued(self: &Rc<Self>, job_text: &str) {
-        let Some(job) = job_text.parse::<u64>().ok().and_then(std::num::NonZeroU64::new).map(crate::requests::wire::JobId) else { return };
-        let Some(ctx) = crate::requests::queue::current_scope() else { return };
-        let rows = self.ui.global::<ui::View>().get_queue_rows();
-        if let Some((i, mut r)) = (0..rows.row_count()).filter_map(|i| rows.row_data(i).map(|r| (i, r))).find(|(_, r)| r.job.as_str() == job_text && r.can_cancel) {
-            r.can_cancel = false;
-            rows.set_row_data(i, r);
-            crate::requests::queue::WORKER.cancel(ctx, job);
-        }
     }
 
     fn leave_requests(self: &Rc<Self>) {
@@ -2762,7 +2745,8 @@ impl Controller {
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
-        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), crate::requests::queue::WORKER.has_live(scope), self.requests_pool.busy(), crate::requests::batch::busy_message().is_some(), on_requests, ticks) {
+        let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
+        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::busy_message().is_some(), on_requests, ticks) {
             crate::requests::queue::WORKER.wake();
         }
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
@@ -5394,7 +5378,6 @@ impl Controller {
             });
         });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
-        view.on_cancel_queued(|job| { with(|ctl| ctl.cancel_queued(job.as_str())); });
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),
