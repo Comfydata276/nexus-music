@@ -48,6 +48,8 @@ pub const RUNNING_MAX: usize = 4;
 pub const WAITING_MAX: usize = 16;
 pub const QUEUE_PER_ACCOUNT: usize = 500;
 pub const QUEUE_MAX: usize = 2_000;
+pub const BATCH_QUEUE_PER_ACCOUNT: usize = 10;
+pub const BATCH_QUEUE_MAX: usize = 40;
 pub const QUEUE_FAILED_MAX: usize = 50;
 pub const QUEUE_FAILED_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 pub const KEPT_ALBUMS: usize = 500;
@@ -960,6 +962,7 @@ pub enum QueuedKind {
     Artist,
     Cancel,
     Releases,
+    Batch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -967,7 +970,22 @@ pub enum QueuedKind {
 pub enum QueueState {
     Working,
     Queued,
+    BatchWorking { added: u16, total: u16 },
+    BatchQueued { total: u16 },
+    WaitingForYou { pending: u16, total: u16 },
     Failed { reason: Refusal },
+}
+
+impl QueueState {
+    /// Short summary for batch rows shown in the Requests queue.
+    pub fn batch_summary(self) -> Option<String> {
+        match self {
+            Self::BatchWorking { added, total } => Some(format!("{added} of {total} added")),
+            Self::BatchQueued { total } => Some(format!("queued: {total} to add")),
+            Self::WaitingForYou { pending, .. } => Some(format!("waiting for you: {pending} to choose")),
+            Self::Working | Self::Queued | Self::Failed { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,7 +1005,21 @@ pub struct QueuedItem {
 
 impl QueuedItem {
     fn valid(&self) -> bool {
-        safe_text(&self.title, NAME_MAX_BYTES)
+        let state_ok = match self.state {
+            QueueState::BatchWorking { added, total } => {
+                self.kind == QueuedKind::Batch && total > 0 && usize::from(total) <= BATCH_MAX_LINES && added <= total
+            }
+            QueueState::BatchQueued { total } => {
+                self.kind == QueuedKind::Batch && total > 0 && usize::from(total) <= BATCH_MAX_LINES
+            }
+            QueueState::WaitingForYou { pending, total } => {
+                self.kind == QueuedKind::Batch && pending > 0 && pending <= total && usize::from(total) <= BATCH_MAX_LINES
+            }
+            QueueState::Working | QueueState::Queued => self.kind != QueuedKind::Batch,
+            QueueState::Failed { .. } => true,
+        };
+        state_ok
+            && safe_text(&self.title, NAME_MAX_BYTES)
             && safe_text(&self.artist, NAME_MAX_BYTES)
             && safe_text(&self.cover, COVER_MAX_BYTES)
     }
@@ -2517,6 +2549,33 @@ mod tests {
         huge.cover = "a".repeat(ITEM_MAX_BYTES);
         assert_eq!(write_reply(&reply(Answer::Queue { items: vec![huge], next: None })).map(drop), Err(WireError::TooLarge));
         assert_eq!(write_reply(&reply(Answer::Queue { items: vec![queued.clone(); PAGE_MAX_ITEMS + 1], next: None })).map(drop), Err(WireError::Bounds));
+        for (state, text) in [
+            (QueueState::BatchWorking { added: 7, total: 20 }, Some("7 of 20 added")),
+            (QueueState::BatchQueued { total: 20 }, Some("queued: 20 to add")),
+            (QueueState::WaitingForYou { pending: 3, total: 20 }, Some("waiting for you: 3 to choose")),
+        ] {
+            assert_eq!(state.batch_summary().as_deref(), text);
+            let row = QueuedItem {
+                job: job(), kind: QueuedKind::Batch, release: None, artist_id: None,
+                title: String::new(), artist: String::new(), cover: String::new(), state,
+            };
+            let msg = reply(Answer::Queue { items: vec![row], next: None });
+            assert_eq!(read_reply(200, write_reply(&msg).unwrap().bytes()), Ok(msg));
+        }
+        for bad_state in [
+            QueueState::BatchWorking { added: 21, total: 20 },
+            QueueState::BatchWorking { added: 0, total: 0 },
+            QueueState::BatchQueued { total: BATCH_MAX_LINES as u16 + 1 },
+            QueueState::WaitingForYou { pending: 0, total: 5 },
+            QueueState::WaitingForYou { pending: 6, total: 5 },
+            QueueState::Working,
+        ] {
+            let bad = QueuedItem {
+                job: job(), kind: QueuedKind::Batch, release: None, artist_id: None,
+                title: String::new(), artist: String::new(), cover: String::new(), state: bad_state,
+            };
+            assert_eq!(write_reply(&reply(Answer::Queue { items: vec![bad], next: None })).map(drop), Err(WireError::Bounds));
+        }
 
         let old_server = BackendLidarr::new(
             message(Call::Status).head,

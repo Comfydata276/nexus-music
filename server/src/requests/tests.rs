@@ -218,7 +218,7 @@ fn claimed_jobs_wait_without_taking_upstream_places() {
     let jobs: Vec<_> = (1..=wire::RUNNING_MAX as u64)
         .map(|account| JobReservation::take(rooms.clone(), account as i64, account, false).unwrap())
         .collect();
-    assert!(JobReservation::take(rooms.clone(), 20, 20, false).is_err());
+    assert!(JobReservation::take(rooms.clone(), 20, 20, false).is_none());
     let upstream: Vec<_> = (1..=wire::RUNNING_MAX as u64)
         .map(|account| Place::upstream(rooms.clone(), account).unwrap())
         .collect();
@@ -964,7 +964,7 @@ fn a_finished_job_releases_its_worker_before_reporting_completion() {
     let change = cancelled();
     let plan = Plan::resolve(&change, &Books::default(), actor, [0; 32], 0).unwrap();
     let job = enqueue(
-        &mut keeper, actor, wire::RequestId::new(1).unwrap(), &change, &encode(&change).unwrap(), &plan, &rooms,
+        &mut keeper, actor, wire::RequestId::new(1).unwrap(), &change, &encode(&change).unwrap(), &plan,
     ).unwrap();
     let row = row_id(job).unwrap();
     let reservation = JobReservation::take(rooms.clone(), row, actor.account.get(), false).unwrap();
@@ -1881,8 +1881,11 @@ fn three_batches_leave_a_worker_for_a_fifth_accounts_single_request() {
     lidarr.hold_response(Some(("GET", lookup)));
     let active: Vec<_> = members[..3].iter().map(|member| begun(server.call(member, begin(1, batch())))).collect();
     lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", 3);
-    let refused = begun(server.call(&members[3], begin(1, batch())));
-    assert_eq!(server.outcome(&members[3], refused), Err(Refusal::Busy));
+    // R8': the 4th server-wide batch waits in queue instead of failing Busy.
+    let fourth = begun(server.call(&members[3], begin(1, batch())));
+    assert!(matches!(server.call(&members[3], Call::After { job: fourth }), Answer::Working));
+    assert_eq!(queue_of(&server, &members[3]).iter().map(|i| (i.job, i.kind, i.state)).collect::<Vec<_>>(),
+        vec![(fourth, QueuedKind::Batch, QueueState::BatchQueued { total: 1 })]);
 
     let single = &members[4];
     let offer = server.offer(single);
@@ -1896,8 +1899,8 @@ fn three_batches_leave_a_worker_for_a_fifth_accounts_single_request() {
     for (member, job) in members.iter().zip(active) {
         assert_eq!(server.done(member, job), Completed::Batch);
     }
-    let retry = begun(server.call(&members[3], begin(2, batch())));
-    assert_eq!(server.done(&members[3], retry), Completed::Batch);
+    // The waiting 4th batch drains automatically once a batch slot opens.
+    assert_eq!(server.done(&members[3], fourth), Completed::Batch);
     assert_eq!(lidarr.take_calls().iter().filter(|&call| call == "POST command").count(), 1);
 }
 
@@ -2899,7 +2902,6 @@ fn lidarr_outage_pauses_single_queue_and_health_ok_failure_caps_at_three_returns
 #[test]
 fn queue_ceiling_accepts_500_per_account_and_2000_server_wide_then_refuses_busy() {
     let (root, mut keeper, _) = fixture::<6>("c75-ceiling");
-    let rooms = Arc::new(Mutex::new(Rooms::default()));
     let make_actor = |acct: u64, restore: u64| Actor {
         account: AccountId::new(acct).unwrap(),
         session: SessionId::new(acct).unwrap(),
@@ -2914,7 +2916,7 @@ fn queue_ceiling_accepts_500_per_account_and_2000_server_wide_then_refuses_busy(
         let change = Change::Request { offer: wire::OfferName(id) };
         let plan = Plan { binding: [0; 32], revision: 0, artist: None, offers: Vec::new(), listed: Vec::new(), added_artist: None, placements: Vec::new(), prepared_batch: None, returns: 0 };
         req += 1;
-        enqueue(keeper, make_actor(acct, restore), wire::RequestId::new(req).unwrap(), &change, &encode(&change).unwrap(), &plan, &rooms)
+        enqueue(keeper, make_actor(acct, restore), wire::RequestId::new(req).unwrap(), &change, &encode(&change).unwrap(), &plan)
     };
     let mut last_job = None;
     for i in 1..=wire::QUEUE_PER_ACCOUNT as u64 {
@@ -3149,4 +3151,188 @@ fn two_new_artist_albums_queued_back_to_back_find_artist_added_by_first() {
     assert_eq!(server.done(&member, j2), Completed::Requested { placed: true });
     assert_eq!(lock(&lidarr.state).calls.iter().filter(|c| *c == "POST artist").count(), 1);
     assert_eq!(lock(&lidarr.state).monitored_order, [201, 202]);
+}
+
+#[test]
+fn same_account_second_batch_queues_and_same_account_single_runs_between_artist_groups() {
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).second_artist = true;
+    let (server, [admin, member, _]) = TestServer::start("c75-r8-interleave", Some(endpoint(lidarr.address)));
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let dev1 = server.redeem(member, 2, "");
+    let dev2 = server.sign_in(SignInCredential::Password {
+        email: dev1.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    let offer = server.offer(&dev2);
+    let backend = server.accounts.as_ref().unwrap().backend;
+    let (waiting, waited) = std::sync::mpsc::channel();
+    lock(&MUTATION_WAITS).insert(backend, waiting);
+    let _watch = MutationsObserved(backend);
+
+    let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let b1 = begun(server.call(&dev1, begin(1, Change::Batch { singles: false, lines: vec![glass.clone(), coast.clone()] })));
+    lidarr.wait_for_call("PUT album/monitor");
+
+    // 2nd batch of the SAME account is accepted (not Busy) and waits behind Batch 1.
+    let b2 = begun(server.call(&dev1, begin(2, Change::Batch { singles: false, lines: vec![glass] })));
+    // Single Request of the SAME account (from Device 2) is accepted and joins the mutation wait line.
+    let single = begun(server.call(&dev2, begin(1, Change::Request { offer })));
+    assert_eq!(waited.recv_timeout(Duration::from_secs(4)).unwrap(), row_id(single).unwrap());
+
+    // Device 2 sees Batch 1 (working), Single (working), and Batch 2 (queued) in Call::Queue!
+    let q = queue_of(&server, &dev2);
+    assert!(q.iter().any(|i| i.job == b1 && i.kind == QueuedKind::Batch && i.state == QueueState::BatchWorking { added: 0, total: 2 }));
+    assert!(q.iter().any(|i| i.job == b2 && i.kind == QueuedKind::Batch && i.state == QueueState::BatchQueued { total: 1 }));
+    assert!(q.iter().any(|i| i.job == single && i.kind == QueuedKind::Album && i.state == QueueState::Working));
+
+    // Hold Batch 1's 2nd artist group; release group 1 -> same-account single finishes BEFORE Batch 1 group 2!
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=6")));
+    lidarr.wait_for_call("GET album?artistId=6");
+    assert_eq!(server.done(&dev2, single), Completed::Requested { placed: false });
+    assert!(matches!(server.call(&dev1, Call::After { job: b1 }), Answer::Working));
+    // Progress updated to "1 of 2 added" on Device 2 while Batch 1 is still mid-flight!
+    let q_mid = queue_of(&server, &dev2);
+    assert!(q_mid.iter().any(|i| i.job == b1 && i.state == QueueState::BatchWorking { added: 1, total: 2 }));
+
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&dev1, b1), Completed::Batch);
+    assert_eq!(server.done(&dev1, b2), Completed::Batch);
+    assert!(queue_of(&server, &dev2).is_empty());
+}
+
+#[test]
+fn second_batch_writes_to_lidarr_while_first_batch_is_still_settling() {
+    let lidarr = MockLidarr::start();
+    {
+        let mut state = lock(&lidarr.state);
+        state.single_mode = true;
+        state.second_artist = true;
+    }
+    let (server, [admin, member, _]) = TestServer::start("c75-r8-settle-overlap", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
+
+    // Batch 1 uses singles=true -> PUT artist/5, then enters settle() (~10 s QUIET wait) after Event::Asked.
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines: vec![glass] })));
+    let b1_row = row_id(b1).unwrap();
+    waiting_for("batch 1 entered settling state after Event::Asked", || {
+        lock(&requests_of(&server).rooms).jobs.get(&b1_row).is_some_and(|job| job.settling)
+    });
+    assert!(matches!(server.call(&member, Call::After { job: b1 }), Answer::Working));
+
+    // Submit Batch 2 for the SAME account while Batch 1 is still unfinished and settling!
+    let b2 = begun(server.call(&member, begin(2, Change::Batch { singles: false, lines: vec![coast] })));
+    // Batch 2 performs its Lidarr write and completes WHILE Batch 1 is STILL unfinished in settle()!
+    assert_eq!(server.done(&member, b2), Completed::Batch);
+    assert!(matches!(server.call(&member, Call::After { job: b1 }), Answer::Working));
+    assert!(lock(&lidarr.state).calls.iter().any(|c| c == "PUT album/monitor"));
+
+    // Batch 1 completes cleanly once its settle() QUIET (10 s) + POLL (5 s) period finishes.
+    let until = Instant::now() + Duration::from_secs(22);
+    loop {
+        match server.call(&member, Call::After { job: b1 }) {
+            Answer::Working => {}
+            Answer::Done { result: Completed::Batch } => break,
+            other => panic!("unexpected batch 1 settlement result: {other:?}"),
+        }
+        assert!(Instant::now() < until, "batch 1 did not finish settling");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn parked_batch_never_blocks_same_accounts_next_batch_or_single_and_shows_waiting_for_you() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("c75-r8-parked", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let dev1 = server.redeem(member, 2, "");
+    let dev2 = server.sign_in(SignInCredential::Password {
+        email: dev1.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    let offer = server.offer(&dev2);
+
+    // Batch 1 has an ambiguous/unresolved line -> parks at stage = PARKED.
+    let b1 = begun(server.call(&dev1, begin(1, Change::Batch {
+        singles: false,
+        lines: vec![BatchLine { artist: "Quillon Vane".into(), album: String::new(), song: "First Light".into() }],
+    })));
+    waiting_for("device 2 sees WaitingForYou for parked batch", || {
+        queue_of(&server, &dev2).iter().any(|i| {
+            i.job == b1 && i.kind == QueuedKind::Batch && i.state == QueueState::WaitingForYou { pending: 1, total: 1 }
+        })
+    });
+
+    // While Batch 1 sits PARKED, BOTH a 2nd batch and a single Request of the same account run immediately!
+    let b2 = begun(server.call(&dev1, begin(2, Change::Batch {
+        singles: false,
+        lines: vec![BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() }],
+    })));
+    let single = begun(server.call(&dev2, begin(1, Change::Request { offer })));
+    assert_eq!(server.done(&dev1, b2), Completed::Batch);
+    assert!(matches!(server.done(&dev2, single), Completed::Requested { .. }));
+    // Batch 1 is still parked and visible to Device 2.
+    assert!(queue_of(&server, &dev2).iter().any(|i| {
+        i.job == b1 && i.state == QueueState::WaitingForYou { pending: 1, total: 1 }
+    }));
+
+    // Resolving Batch 1 resumes and finishes it cleanly.
+    assert!(matches!(server.call(&dev1, Call::ResolveBatchLine { job: b1, index: 0, release: None }), Answer::BatchResolutionAccepted));
+    assert_eq!(server.done(&dev1, b1), Completed::Batch);
+    assert!(queue_of(&server, &dev2).is_empty());
+}
+
+#[test]
+fn batch_ceilings_are_10_per_account_40_server_wide_independent_of_singles() {
+    let (root, mut keeper, _) = fixture::<6>("c75-r8-batch-ceilings");
+    let make_actor = |acct: u64, restore: u64| Actor {
+        account: AccountId::new(acct).unwrap(),
+        session: SessionId::new(acct).unwrap(),
+        admin_page: false,
+        restore,
+        now: now(),
+    };
+    let restore = keeper.restore();
+    let plan = Plan { binding: [0; 32], revision: 0, artist: None, offers: Vec::new(), listed: Vec::new(), added_artist: None, placements: Vec::new(), prepared_batch: None, returns: 0 };
+    let batch = Change::Batch {
+        singles: false,
+        lines: vec![BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() }],
+    };
+    let batch_bytes = encode(&batch).unwrap();
+    let mut req = 1u64;
+    let mut push_batch = |keeper: &mut Keeper, acct: u64| -> Result<JobId, Refusal> {
+        req += 1;
+        enqueue(keeper, make_actor(acct, restore), wire::RequestId::new(req).unwrap(), &batch, &batch_bytes, &plan)
+    };
+
+    // Account 1: 10 batches accepted, 11th -> Busy; singles remain independent and accepted.
+    let mut acct1_jobs = Vec::new();
+    for _ in 0..wire::BATCH_QUEUE_PER_ACCOUNT {
+        acct1_jobs.push(push_batch(&mut keeper, 1).unwrap());
+    }
+    assert_eq!(push_batch(&mut keeper, 1), Err(Refusal::Busy));
+    let single = Change::Request { offer: wire::OfferName(MusicBrainzId::new(ALBUM).unwrap()) };
+    assert!(enqueue(&mut keeper, make_actor(1, restore), wire::RequestId::new(9001).unwrap(), &single, &encode(&single).unwrap(), &plan).is_ok());
+
+    // Cancelling one queued batch frees a slot for account 1.
+    assert_eq!(cancel_queued(&mut keeper, make_actor(1, restore), acct1_jobs[0]), Ok(()));
+    assert!(push_batch(&mut keeper, 1).is_ok());
+    assert_eq!(push_batch(&mut keeper, 1), Err(Refusal::Busy));
+
+    // Accounts 2, 3, 4 fill up to 40 server-wide; 41st (account 5) -> Busy; account 5 single still accepted.
+    for acct in 2..=4u64 {
+        for _ in 0..wire::BATCH_QUEUE_PER_ACCOUNT {
+            push_batch(&mut keeper, acct).unwrap();
+        }
+    }
+    assert_eq!(push_batch(&mut keeper, 5), Err(Refusal::Busy));
+    assert!(enqueue(&mut keeper, make_actor(5, restore), wire::RequestId::new(9002).unwrap(), &single, &encode(&single).unwrap(), &plan).is_ok());
+    keeper.close();
+    std::fs::remove_dir_all(root).unwrap();
 }

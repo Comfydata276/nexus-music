@@ -705,34 +705,39 @@ struct JobReservation {
     row: i64,
 }
 
+const SETTLING_MAX: usize = 8;
+
 struct ClaimedJob {
     account: u64,
     batch: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ClaimBlocked {
-    Waiting,
-    BatchesFull,
+    settling: bool,
 }
 
 impl JobReservation {
-    fn take(rooms: Arc<Mutex<Rooms>>, row: i64, account: u64, batch: bool) -> Result<Self, ClaimBlocked> {
+    fn take(rooms: Arc<Mutex<Rooms>>, row: i64, account: u64, batch: bool) -> Option<Self> {
         let mut held = lock(&rooms);
-        if held.jobs.values().any(|job| job.account == account) {
-            return Err(ClaimBlocked::Waiting);
+        if held.jobs.contains_key(&row) {
+            return None;
         }
-        // Batches keep their reservation even when a group gives back its
-        // mutation turn. Leave a worker for a single change during those gaps.
-        if batch && held.jobs.values().filter(|job| job.batch).count() >= wire::RUNNING_MAX - 1 {
-            return Err(ClaimBlocked::BatchesFull);
+        if batch {
+            if held.jobs.values().any(|job| job.account == account && job.batch && !job.settling) {
+                return None;
+            }
+            // Leave a worker for single changes during batch gaps; cap settling batch tasks too.
+            let active_batches = held.jobs.values().filter(|job| job.batch && !job.settling).count();
+            let total_batches = held.jobs.values().filter(|job| job.batch).count();
+            if active_batches >= wire::RUNNING_MAX - 1 || total_batches >= wire::RUNNING_MAX - 1 + SETTLING_MAX {
+                return None;
+            }
+        } else if held.jobs.values().any(|job| job.account == account && !job.batch) {
+            return None;
         }
-        if held.jobs.len() >= wire::RUNNING_MAX {
-            return Err(ClaimBlocked::Waiting);
+        if held.jobs.values().filter(|job| !job.settling).count() >= wire::RUNNING_MAX {
+            return None;
         }
-        held.jobs.insert(row, ClaimedJob { account, batch });
+        held.jobs.insert(row, ClaimedJob { account, batch, settling: false });
         drop(held);
-        Ok(Self { rooms, row })
+        Some(Self { rooms, row })
     }
 }
 
@@ -1334,30 +1339,24 @@ fn enqueue(
     change: &Change,
     change_bytes: &[u8],
     plan: &Plan,
-    rooms: &Mutex<Rooms>,
 ) -> Result<JobId, Refusal> {
     let plan = encode(plan)?;
     let (restore, account, session) = (sql(actor.restore)?, sql(actor.account.get())?, sql(actor.session.get())?);
     let batch = matches!(change, Change::Batch { .. });
     let db = keeper.data().connection();
     if batch {
-        let occupied: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM requests_jobs WHERE restore = ?1 AND account = ?2 AND stage < ?3
-                           AND json_extract(CAST(change AS TEXT), '$.change') = 'batch')",
+        let mine: i64 = db.query_row(
+            "SELECT COUNT(*) FROM requests_jobs WHERE restore = ?1 AND account = ?2 AND stage < ?3
+             AND json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
             params![restore, account, FINISHED], |row| row.get(0),
         ).map_err(sql_error)?;
-        if occupied { return Err(Refusal::Busy); }
-        let mut active = db.prepare(
-            "SELECT id FROM requests_jobs WHERE restore = ?1 AND stage < ?2
+        let total: i64 = db.query_row(
+            "SELECT COUNT(*) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
              AND json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
+            params![restore, FINISHED], |row| row.get(0),
         ).map_err(sql_error)?;
-        let rooms = lock(rooms);
-        let mut waiting = 0;
-        for job in active.query_map(params![restore, FINISHED], |row| row.get::<_, i64>(0)).map_err(sql_error)? {
-            if !rooms.working_jobs.contains(&job.map_err(sql_error)?) {
-                waiting += 1;
-                if waiting == wire::WAITING_MAX { return Err(Refusal::Busy); }
-            }
+        if mine as usize >= wire::BATCH_QUEUE_PER_ACCOUNT || total as usize >= wire::BATCH_QUEUE_MAX {
+            return Err(Refusal::Busy);
         }
     } else {
         let target = single_target(change);
@@ -1420,8 +1419,7 @@ fn cancel_queued(keeper: &mut Keeper, actor: Actor, job: JobId) -> Result<(), Re
     let changed = keeper.write_data(actor.now, |tx| {
         tx.execute(
             "UPDATE requests_jobs SET stage = ?1, result = ?2
-             WHERE id = ?3 AND restore = ?4 AND account = ?5 AND stage = ?6
-               AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch'",
+             WHERE id = ?3 AND restore = ?4 AND account = ?5 AND stage = ?6",
             params![FINISHED, text, row, restore, account, QUEUED],
         ).map(|count| (count != 0, count != 0))
     }).map_err(|_| Refusal::NotDealtWith)?;
@@ -1450,9 +1448,20 @@ fn queued_item(job: JobId, change: &Change, plan: &Plan, state: QueueState) -> Q
         Change::Want { albums, .. } => (
             QueuedKind::Releases, albums.first().map(|a| a.release.clone()), (None, String::new(), String::new(), String::new()),
         ),
-        Change::Batch { .. } => unreachable!("batches are excluded from queue_items"),
+        Change::Batch { .. } => (QueuedKind::Batch, None, (None, String::new(), String::new(), String::new())),
     };
     QueuedItem { job, kind, release, artist_id, title, artist, cover, state }
+}
+
+fn batch_counts(db: &Connection, row: i64) -> Result<(u16, u16), Refusal> {
+    let (added, pending): (i64, i64) = db.query_row(
+        "SELECT COALESCE(SUM(json_extract(progress, '$.progress.state') = 'done'), 0),
+                COALESCE(SUM(json_extract(progress, '$.progress.state') = 'needs_resolution'
+                             AND json_type(progress, '$.resolution') = 'null'), 0)
+         FROM requests_lines WHERE job = ?1",
+        [row], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).map_err(sql_error)?;
+    Ok((added.min(u16::MAX as i64) as u16, pending.min(u16::MAX as i64) as u16))
 }
 
 fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>) -> Result<Vec<QueuedItem>, Refusal> {
@@ -1460,19 +1469,35 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
     let claimed: HashSet<i64> = lock(rooms).jobs.keys().copied().collect();
     let mut query = db.prepare(
         "SELECT id, change, work, stage, result FROM requests_jobs
-         WHERE restore = ?1 AND account = ?2 AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch'
+         WHERE restore = ?1 AND account = ?2
            AND (stage < ?3 OR (stage = ?3 AND json_extract(result, '$.finished_ms') >= ?4)) ORDER BY id",
     ).map_err(sql_error)?;
     let rows = query.query_map(params![sql(actor.restore)?, sql(actor.account.get())?, FINISHED, cutoff], |r| Ok((
         r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?,
     ))).map_err(sql_error)?;
-    let (mut working, mut queued, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut waiting, mut working, mut queued, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut newest_release, mut newest_artist) = (HashMap::new(), HashMap::new());
     for row in rows {
         let (id, change_bytes, work_bytes, stage, result) = row.map_err(sql_error)?;
         let (change, plan): (Change, Plan) = (decode(&change_bytes)?, decode(&work_bytes)?);
         let state = if stage != FINISHED || claimed.contains(&id) {
-            Some(if stage == QUEUED && !claimed.contains(&id) { QueueState::Queued } else { QueueState::Working })
+            Some(if let Change::Batch { lines, .. } = &change {
+                let total = lines.len().min(wire::BATCH_MAX_LINES) as u16;
+                if stage == QUEUED && !claimed.contains(&id) {
+                    QueueState::BatchQueued { total }
+                } else {
+                    let (added, pending) = batch_counts(db, id)?;
+                    if stage == PARKED && !claimed.contains(&id) && pending > 0 {
+                        QueueState::WaitingForYou { pending: pending.min(total), total }
+                    } else {
+                        QueueState::BatchWorking { added: added.min(total), total }
+                    }
+                }
+            } else if stage == QUEUED && !claimed.contains(&id) {
+                QueueState::Queued
+            } else {
+                QueueState::Working
+            })
         } else if let Some(JobResult::Failed(reason)) = result.as_deref().and_then(|t| read_job_result(t).ok()) {
             Some(QueueState::Failed { reason })
         } else {
@@ -1484,8 +1509,9 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
         let Some(state) = state else { continue };
         if !serde_json::to_vec(&item).is_ok_and(|b| b.len() <= wire::ITEM_MAX_BYTES) { continue; }
         match state {
-            QueueState::Working => working.push(item),
-            QueueState::Queued => queued.push(item),
+            QueueState::WaitingForYou { .. } => waiting.push(item),
+            QueueState::Working | QueueState::BatchWorking { .. } => working.push(item),
+            QueueState::Queued | QueueState::BatchQueued { .. } => queued.push(item),
             QueueState::Failed { .. } => failed.push((id, item)),
         }
     }
@@ -1494,9 +1520,10 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
         (None, Some(artist)) => newest_artist.get(artist) == Some(id),
         (None, None) => true,
     }).take(wire::QUEUE_FAILED_MAX).map(|(_, item)| item);
-    working.extend(queued);
-    working.extend(failed);
-    Ok(working)
+    waiting.extend(working);
+    waiting.extend(queued);
+    waiting.extend(failed);
+    Ok(waiting)
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -1961,7 +1988,7 @@ impl Requests {
                         known.get(release.as_str()).map(Vec::as_slice).unwrap_or_default())?;
                 }
                 let work = Plan::resolve(&change, &lock(&self.books), actor, binding, credential.revision)?;
-                let job = enqueue(keeper, actor, request_id, &change, &change_bytes, &work, &self.rooms)?;
+                let job = enqueue(keeper, actor, request_id, &change, &change_bytes, &work)?;
                 self.wake.notify_one();
                 Answer::Begun { job }
             }
@@ -2091,21 +2118,25 @@ impl Requests {
     fn claim(&self, keeper: &mut Keeper, now: u64) -> Result<Option<(Job, JobReservation, Credential)>, Refusal> {
         let Some(endpoint) = &self.endpoint else { return Ok(None) };
         close_parked_lines(keeper, now)?;
+        let claimed = serde_json::to_string(&lock(&self.rooms).jobs.keys().copied().collect::<Vec<_>>())
+            .map_err(|_| Refusal::NotDealtWith)?;
         let candidates = {
             let db = keeper.data().connection();
             let mut query = db.prepare(
                 "SELECT id, account, session, change, work, stage FROM requests_jobs
                  WHERE id IN (
                     SELECT MIN(id) FROM requests_jobs
-                    WHERE restore = ?1 AND stage < ?2 AND (stage <> ?3 OR NOT EXISTS (
+                    WHERE restore = ?1 AND stage < ?2
+                      AND id NOT IN (SELECT value FROM json_each(?4))
+                      AND (stage <> ?3 OR NOT EXISTS (
                         SELECT 1 FROM requests_lines
                         WHERE job = requests_jobs.id
                          AND json_extract(progress, '$.progress.state') = 'needs_resolution'
                          AND json_type(progress, '$.resolution') = 'null'
-                    )) GROUP BY account
-                 ) ORDER BY account",
+                    )) GROUP BY account, json_extract(CAST(change AS TEXT), '$.change') = 'batch'
+                 ) ORDER BY account, json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
             ).map_err(sql_error)?;
-            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED], |row| Ok((
+            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, claimed], |row| Ok((
                 row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                 row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
             ))).map_err(sql_error)?;
@@ -2131,14 +2162,8 @@ impl Requests {
         endpoint: &Endpoint,
         &(row, account, session, ref change, ref plan, stage): &(i64, u64, i64, Change, Vec<u8>, i64),
     ) -> Result<Option<Option<(Job, JobReservation, Credential)>>, Refusal> {
-        let reservation = match JobReservation::take(self.rooms.clone(), row, account, matches!(change, Change::Batch { .. })) {
-            Ok(reservation) => reservation,
-            Err(ClaimBlocked::BatchesFull) if stage == QUEUED => {
-                finish_job(keeper, now, row, &JobResult::Failed(Refusal::Busy), &[], None)?;
-                self.wake.notify_one();
-                return Ok(Some(None));
-            }
-            Err(_) => return Ok(None),
+        let Some(reservation) = JobReservation::take(self.rooms.clone(), row, account, matches!(change, Change::Batch { .. })) else {
+            return Ok(None);
         };
         let plan: Plan = decode(plan)?;
         let restore = keeper.restore();
@@ -2878,7 +2903,16 @@ impl Requests {
         }
 
         let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied };
-        let worked = batch.work_prepared_in_turns(&upstream, &|_| {}, &control);
+        let (rooms, wake, row) = (self.rooms.clone(), self.wake.clone(), job.row);
+        let tell = move |event: bulk::Event| {
+            if matches!(event, bulk::Event::Asked) {
+                if let Some(claimed) = lock(&rooms).jobs.get_mut(&row) {
+                    claimed.settling = true;
+                }
+                wake.notify_one();
+            }
+        };
+        let worked = batch.work_prepared_in_turns(&upstream, &tell, &control);
         require_batch_connection(outage)?;
         let refusal = (*lock(denied)).or_else(|| match worked {
             Ok(()) => None,
