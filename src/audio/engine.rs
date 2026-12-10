@@ -1459,6 +1459,21 @@ pub(super) struct CallbackState {
     pub(super) level: f32,
 }
 
+impl CallbackState {
+    /// Initial callback state for a newly opened output stream: starts silent on both
+    /// envelopes and already at the current output volume, so the first buffer never
+    /// overshoots down from full scale when the player is turned down or muted.
+    pub(super) fn new(rate: u32, shared: &Shared, scratch_capacity: usize) -> CallbackState {
+        CallbackState {
+            effects: Effects::new(rate),
+            scratch: Vec::with_capacity(scratch_capacity),
+            fade: 0.0,
+            volume: f32::from_bits(shared.volume.load(Ordering::Relaxed)),
+            level: 0.0,
+        }
+    }
+}
+
 fn open_device(shared: &Arc<Shared>, device_id: &str) -> Result<(cpal::Stream, u32), String> {
     let host = cpal::default_host();
     // A chosen device that has since been unplugged falls back to the system default.
@@ -1494,13 +1509,7 @@ where
     let fade_step = 1.0 / (config.sample_rate as f32 * 0.012);
     let data_shared = shared.clone();
     let error_shared = shared.clone();
-    let mut state = CallbackState {
-        effects: Effects::new(config.sample_rate),
-        scratch: Vec::with_capacity(16_384),
-        fade: 0.0,
-        volume: 1.0,
-        level: 0.0,
-    };
+    let mut state = CallbackState::new(config.sample_rate, shared, 16_384);
     device
         .build_output_stream(
             config,
@@ -2015,6 +2024,118 @@ mod tests {
         });
         assert_plays_on_from(landed, frames.len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn drain_through_fresh_stream(src: &[[f32; 2]], buf_frames: usize, volume: f32) -> Vec<[f32; 2]> {
+        let shared = Shared::new();
+        shared.volume.store(volume.to_bits(), Ordering::Relaxed);
+        shared.playing.store(true, Ordering::Relaxed);
+        let take = src.len().min(48_000);
+        shared.ring.push(src[..take].iter().flat_map(|frame| [frame[0], frame[1]]));
+        let fade_step = 1.0 / (48_000.0 * 0.012);
+        let mut state = CallbackState::new(48_000, &shared, 16_384);
+        let mut heard = Vec::with_capacity(24_000);
+        while heard.len() < 24_000 {
+            let mut out = vec![0.0f32; buf_frames * 2];
+            fill(&mut out, 2, fade_step, &shared, &mut state);
+            heard.extend(out.chunks_exact(2).map(|pair| [pair[0], pair[1]]));
+        }
+        heard.truncate(24_000);
+        heard
+    }
+
+    #[test]
+    fn fresh_stream_starts_at_configured_volume_without_first_buffer_overshoot() {
+        // Steady 440 Hz cosine starting at peak amplitude +0.5: any uninitialised volume
+        // ramp from 1.0 down to `volume` spikes well above `0.5 * volume` in the first buffer.
+        let tone: Vec<[f32; 2]> = (0..48_000)
+            .map(|n| {
+                let s = 0.5 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 48_000.0).cos() as f32;
+                [s, s]
+            })
+            .collect();
+        for buf_frames in [480usize, 960, 1056, 1920, 4800] {
+            for volume in [0.64f32, 0.25, 0.09] {
+                let heard = drain_through_fresh_stream(&tone, buf_frames, volume);
+                let first_20ms = heard[..960].iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+                let steady = heard[9_600..10_560].iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+                assert!(
+                    first_20ms <= steady * 1.001,
+                    "buf={buf_frames} vol={volume}: first 20 ms peak {first_20ms} exceeded steady {steady}"
+                );
+                let max_step_50ms = heard[..2_400]
+                    .windows(2)
+                    .map(|pair| (pair[1][0] - pair[0][0]).abs())
+                    .fold(heard[0][0].abs(), f32::max);
+                let ordinary_step = heard[9_600..12_000]
+                    .windows(2)
+                    .map(|pair| (pair[1][0] - pair[0][0]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_step_50ms <= ordinary_step * 1.02,
+                    "buf={buf_frames} vol={volume}: first 50 ms step {max_step_50ms} exceeded ordinary {ordinary_step}"
+                );
+            }
+            // Muted start: a freshly opened stream must emit exact silence, never a burst.
+            let muted = drain_through_fresh_stream(&tone, buf_frames, 0.0);
+            let peak = muted.iter().map(|f| f[0].abs().max(f[1].abs())).fold(0.0f32, f32::max);
+            assert_eq!(peak, 0.0, "buf={buf_frames}: muted stream emitted peak {peak}");
+        }
+    }
+
+    #[test]
+    fn resumed_mid_song_through_fresh_stream_ramps_without_overshoot_or_step() {
+        // Record a real mid-song resume (0.75 s into the longer MP3, with ReplayGain 0.25)
+        // through the engine, then feed it into a freshly opened stream at 30% slider (0.09).
+        let song = longer_mp3();
+        let request = TrackRequest { duration_secs: 2.0, start_secs: 0.75, gain: 0.25, ..track(1, "mid.mp3", song) };
+        let decoded = played("fresh-stream-mid-resume", request, |_| {});
+        assert!(decoded.len() >= 24_000, "decoded {} frames", decoded.len());
+
+        for buf_frames in [960usize, 1920, 4800] {
+            let heard = drain_through_fresh_stream(&decoded, buf_frames, 0.09);
+            let nz = heard.iter().position(|f| f[0].abs() > 1e-7).expect("audio came out");
+            assert!(heard[nz][0].abs() < 1e-4, "buf={buf_frames}: first non-zero sample was {}", heard[nz][0]);
+            let peak_first_20ms = heard[nz..nz + 960].iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+            let peak_200ms = heard[nz + 9_600..nz + 10_560].iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
+            assert!(
+                peak_first_20ms <= peak_200ms * 1.05,
+                "buf={buf_frames}: first 20 ms peak {peak_first_20ms} exceeded steady {peak_200ms}"
+            );
+            let max_step_50ms = heard[nz..nz + 2_400]
+                .windows(2)
+                .map(|pair| (pair[1][0] - pair[0][0]).abs())
+                .fold(heard[nz][0].abs(), f32::max);
+            let ordinary_step = heard[nz + 9_600..nz + 12_000]
+                .windows(2)
+                .map(|pair| (pair[1][0] - pair[0][0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_step_50ms <= ordinary_step * 1.10,
+                "buf={buf_frames}: first 50 ms step {max_step_50ms} exceeded ordinary {ordinary_step}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_volume_change_still_ramps_smoothly_across_the_callback() {
+        let shared = Shared::new();
+        shared.volume.store(0.25f32.to_bits(), Ordering::Relaxed);
+        shared.playing.store(true, Ordering::Relaxed);
+        shared.ring.push((0..4_000).map(|_| 0.5));
+        let fade_step = 1.0 / (48_000.0 * 0.012);
+        let mut state = CallbackState::new(48_000, &shared, 16_384);
+        state.fade = 1.0;
+        state.level = 1.0;
+        // Change volume live from 0.25 to 0.75: the callback must ramp smoothly across 960 frames.
+        shared.volume.store(0.75f32.to_bits(), Ordering::Relaxed);
+        let mut out = [0.0f32; 960 * 2];
+        fill(&mut out, 2, fade_step, &shared, &mut state);
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        assert!((left[0] - 0.125).abs() < 0.001, "started at {}", left[0]);
+        assert!((left[959] - 0.375).abs() < 0.001, "ended at {}", left[959]);
+        let max_step = left.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 0.001, "volume ramp stepped by {max_step}");
     }
 }
 
