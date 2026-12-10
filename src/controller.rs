@@ -2345,7 +2345,7 @@ impl Controller {
 
     fn apply_queue_ui(&self) {
         let (proj, err) = crate::requests::queue::WORKER.snapshot(crate::requests::queue::current_scope());
-        let rows = |list: Vec<nexus_core::nexus::requests::QueueRow>| ModelRc::new(VecModel::from(
+        let rows = |list: Vec<crate::requests::wire::QueueRow>| ModelRc::new(VecModel::from(
             list.into_iter().map(|r| ui::RequestQueueRow { job: r.job.0.get().to_string().into(), title: r.title.into(), detail: r.detail.into(), can_cancel: r.can_cancel }).collect::<Vec<_>>()
         ));
         let view = self.ui.global::<ui::View>();
@@ -2371,7 +2371,7 @@ impl Controller {
         if recovered && cur.is_some() { crate::requests::refresh(); }
     }
     fn cancel_queued(self: &Rc<Self>, job_text: &str) {
-        let Some(job) = job_text.parse::<u64>().ok().and_then(std::num::NonZeroU64::new).map(nexus_core::nexus::requests::JobId) else { return };
+        let Some(job) = job_text.parse::<u64>().ok().and_then(std::num::NonZeroU64::new).map(crate::requests::wire::JobId) else { return };
         let Some(ctx) = crate::requests::queue::current_scope() else { return };
         let rows = self.ui.global::<ui::View>().get_queue_rows();
         if let Some((i, mut r)) = (0..rows.row_count()).filter_map(|i| rows.row_data(i).map(|r| (i, r))).find(|(_, r)| r.job.as_str() == job_text && r.can_cancel) {
