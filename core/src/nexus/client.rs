@@ -156,6 +156,8 @@ use confirmation::{DISPATCH_ROOM_MS, Ending, OriginState};
 pub use confirmation::{HELLO_FLOOR_MS, REHOLD_MAX};
 mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
+mod music_check;
+pub use music_check::{MUSIC_CHECK_FLOOR_MS, MusicCheckOutcome, music_check_delay_ms};
 mod sending;
 mod parked;
 mod reconcile;
@@ -168,6 +170,8 @@ pub mod words;
 mod tests;
 #[cfg(test)]
 mod line_tests;
+#[cfg(test)]
+mod music_check_tests;
 
 // ---------------------------------------------------------------------------------------
 // Numbers
@@ -555,6 +559,8 @@ pub enum Happened {
     /// ([`Hand`]). Only that: a network failure, a proxy error or a busy server is not this
     /// (6.3's table). A report under another generation is dropped.
     MusicRefused { count: u64, generation: u64 },
+    /// The platform's single re-check of a refused music login finished (P89).
+    MusicChecked { count: u64, generation: u64, outcome: MusicCheckOutcome },
     /// On the phone: where the address of the music login of this number, handed under this
     /// generation, leads on this network, and whether the permission is held (6.4; P7's
     /// note: judged apart from the backend's address). A look at another login is dropped.
@@ -600,6 +606,7 @@ impl fmt::Debug for Happened {
             Happened::Offline(on) => f.debug_tuple("Offline").field(on).finish(),
             Happened::Tick => f.write_str("Tick"),
             Happened::MusicRefused { count, generation } => f.debug_struct("MusicRefused").field("count", count).field("generation", generation).finish(),
+            Happened::MusicChecked { count, generation, outcome } => f.debug_struct("MusicChecked").field("count", count).field("generation", generation).field("outcome", outcome).finish(),
             Happened::MusicLooked { look, count, generation } => {
                 f.debug_struct("MusicLooked").field("look", look).field("count", count).field("generation", generation).finish()
             }
@@ -780,6 +787,8 @@ pub enum Do {
     /// Read this from the journal or the Diagnostics record, or change this in the journal
     /// (13, 14). **Never on a path that plays, and never by the journal's writer waiting.**
     Journal(JournalDo),
+    /// P89: probe the refused music login once with a single marked ping.
+    CheckMusic { count: u64, generation: u64 },
 }
 
 /// What the journal's reader reads, and what the journal changes, for the sending half.
@@ -1224,6 +1233,7 @@ struct Live {
     diagnostics: sending::Diagnostics,
     /// C29: the session's check asked again while it is unverified.
     recheck: recheck::Recheck,
+    music_check: music_check::MusicCheck,
     /// When the person's waiting last began a quick phase of the re-check (C32).
     person_quick_ms: Option<u64>,
     /// C63: an unreadable answer or a cut call at the active address cleared the server's
@@ -1786,6 +1796,7 @@ impl Client {
             recap: recap_recording::RecapSending::default(),
             diagnostics,
             recheck: recheck::Recheck::default(),
+            music_check: music_check::MusicCheck::default(),
             person_quick_ms: None,
             rows_check_owed: false,
             verify_asked_ms: None,
@@ -1901,6 +1912,7 @@ impl Client {
             Happened::Offline(on) => self.offline(on, given, &mut out),
             Happened::Tick => self.tick(given, &mut out),
             Happened::MusicRefused { count, generation } => self.music_refused(count, generation, &mut out),
+            Happened::MusicChecked { count, generation, outcome } => self.music_checked(count, generation, outcome, &mut out),
             Happened::MusicLooked { look, count, generation } => {
                 if let Some(live) = self.live.as_mut()
                     && generation == live.account_generation
@@ -1929,6 +1941,7 @@ impl Client {
         // Nothing held waits with no check out to release or fail it (C37, the review's M5).
         self.ask_for_held(&mut out);
         self.flush_checks(&mut out);
+        self.keep_music_check(self.line_clock(), &mut out);
         self.fence_line();
         // L3: no deed is left "working" with nothing behind it.
         self.settle_orphan_deeds(&mut out);

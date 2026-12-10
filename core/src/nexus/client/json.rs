@@ -415,6 +415,7 @@ enum EventIn {
         count: u64,
         generation: u64,
     },
+    MusicChecked { count: u64, generation: u64, outcome: MusicCheckOutcome },
     MusicLooked {
         look: Look,
         count: u64,
@@ -683,6 +684,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::Offline(on) => Happened::Offline(on),
         EventIn::Tick {} => Happened::Tick,
         EventIn::MusicRefused { count, generation } => Happened::MusicRefused { count, generation },
+        EventIn::MusicChecked { count, generation, outcome } => Happened::MusicChecked { count, generation, outcome },
         EventIn::MusicLooked { look, count, generation } => Happened::MusicLooked { look, count, generation },
         EventIn::EventsWaiting { account, life, pending, from_sequence } => {
             Happened::EventsWaiting { account: journal_account(account)?, life, pending, from_sequence }
