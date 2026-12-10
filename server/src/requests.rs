@@ -705,37 +705,26 @@ struct JobReservation {
     row: i64,
 }
 
-const SETTLING_MAX: usize = 8;
-
 struct ClaimedJob {
     account: u64,
     batch: bool,
-    settling: bool,
 }
 
 impl JobReservation {
     fn take(rooms: Arc<Mutex<Rooms>>, row: i64, account: u64, batch: bool) -> Option<Self> {
         let mut held = lock(&rooms);
-        if held.jobs.contains_key(&row) {
+        if held.jobs.values().any(|job| job.account == account) {
             return None;
         }
-        if batch {
-            if held.jobs.values().any(|job| job.account == account && job.batch && !job.settling) {
-                return None;
-            }
-            // Leave a worker for single changes during batch gaps; cap settling batch tasks too.
-            let active_batches = held.jobs.values().filter(|job| job.batch && !job.settling).count();
-            let total_batches = held.jobs.values().filter(|job| job.batch).count();
-            if active_batches >= wire::RUNNING_MAX - 1 || total_batches >= wire::RUNNING_MAX - 1 + SETTLING_MAX {
-                return None;
-            }
-        } else if held.jobs.values().any(|job| job.account == account && !job.batch) {
+        // Batches keep their reservation across artist-group gaps. Leave a worker
+        // for another account's single change while three batches are active.
+        if batch && held.jobs.values().filter(|job| job.batch).count() >= wire::RUNNING_MAX - 1 {
             return None;
         }
-        if held.jobs.values().filter(|job| !job.settling).count() >= wire::RUNNING_MAX {
+        if held.jobs.len() >= wire::RUNNING_MAX {
             return None;
         }
-        held.jobs.insert(row, ClaimedJob { account, batch, settling: false });
+        held.jobs.insert(row, ClaimedJob { account, batch });
         drop(held);
         Some(Self { rooms, row })
     }
@@ -1294,6 +1283,7 @@ fn sql(number: u64) -> Result<i64, Refusal> {
 struct Job {
     row: i64,
     account: AccountId,
+    session: i64,
     restore: u64,
     admin_page: bool,
     change: Change,
@@ -1314,24 +1304,6 @@ fn existing_job(db: &Connection, actor: Actor, request: wire::RequestId, change:
     }
 }
 
-fn single_target(change: &Change) -> Option<&str> {
-    match change {
-        Change::Request { offer } | Change::ListSingles { offer, .. } => Some(offer.0.as_str()),
-        Change::Cancel { release, .. } => Some(release.as_str()),
-        Change::AddArtist { artist } | Change::AddWanting { artist, .. } => Some(artist.as_str()),
-        Change::Want { albums, .. } => albums.first().map(|album| album.release.as_str()),
-        Change::Batch { .. } => None,
-    }
-}
-
-fn same_single_change(existing: &Change, incoming: &Change) -> bool {
-    std::mem::discriminant(existing) == std::mem::discriminant(incoming) && match (existing, incoming) {
-        (Change::Cancel { release: a, .. }, Change::Cancel { release: b, .. }) => a == b,
-        (Change::ListSingles { offer: a, .. }, Change::ListSingles { offer: b, .. }) => a == b,
-        _ => existing == incoming,
-    }
-}
-
 fn enqueue(
     keeper: &mut Keeper,
     actor: Actor,
@@ -1342,46 +1314,18 @@ fn enqueue(
 ) -> Result<JobId, Refusal> {
     let plan = encode(plan)?;
     let (restore, account, session) = (sql(actor.restore)?, sql(actor.account.get())?, sql(actor.session.get())?);
-    let batch = matches!(change, Change::Batch { .. });
-    let db = keeper.data().connection();
-    if batch {
-        let mine: i64 = db.query_row(
-            "SELECT COUNT(*) FROM requests_jobs WHERE restore = ?1 AND account = ?2 AND stage < ?3
-             AND json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
-            params![restore, account, FINISHED], |row| row.get(0),
-        ).map_err(sql_error)?;
-        let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
-             AND json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
-            params![restore, FINISHED], |row| row.get(0),
-        ).map_err(sql_error)?;
-        if mine as usize >= wire::BATCH_QUEUE_PER_ACCOUNT || total as usize >= wire::BATCH_QUEUE_MAX {
-            return Err(Refusal::Busy);
-        }
+    let (batch, per_account, server_max) = if matches!(change, Change::Batch { .. }) {
+        (true, wire::BATCH_QUEUE_PER_ACCOUNT, wire::BATCH_QUEUE_MAX)
     } else {
-        let target = single_target(change);
-        let (mut account_singles, mut last_for_target) = (0usize, None);
-        let mut active = db.prepare(
-            "SELECT id, change FROM requests_jobs WHERE restore = ?1 AND account = ?2 AND stage < ?3 ORDER BY id",
-        ).map_err(sql_error)?;
-        for row in active.query_map(params![restore, account, FINISHED], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(sql_error)? {
-            let (id, bytes) = row.map_err(sql_error)?;
-            let saved: Change = decode(&bytes)?;
-            if matches!(saved, Change::Batch { .. }) { continue; }
-            account_singles += 1;
-            if target.is_some() && single_target(&saved) == target { last_for_target = Some((id, saved)); }
-        }
-        if let Some((id, _)) = last_for_target.filter(|(_, saved)| same_single_change(saved, change)) {
-            return job_id(id);
-        }
-        let total: i64 = db.query_row(
-            "SELECT COUNT(*) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
-             AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch'",
-            params![restore, FINISHED], |row| row.get(0),
-        ).map_err(sql_error)?;
-        if account_singles >= wire::QUEUE_PER_ACCOUNT || total as usize >= wire::QUEUE_MAX {
-            return Err(Refusal::Busy);
-        }
+        (false, wire::QUEUE_PER_ACCOUNT, wire::QUEUE_MAX)
+    };
+    let (mine, total): (i64, i64) = keeper.data().connection().query_row(
+        "SELECT COALESCE(SUM(account = ?2), 0), COUNT(*) FROM requests_jobs
+         WHERE restore = ?1 AND stage < ?3 AND (json_extract(CAST(change AS TEXT), '$.change') = 'batch') = ?4",
+        params![restore, account, FINISHED, batch], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(sql_error)?;
+    if mine as usize >= per_account || total as usize >= server_max {
+        return Err(Refusal::Busy);
     }
     let row = keeper.write_data(actor.now, |tx| {
         tx.execute(
@@ -1411,9 +1355,11 @@ fn after_job(db: &Connection, actor: Actor, job: JobId, rooms: &Mutex<Rooms>) ->
 }
 
 fn cancel_queued(keeper: &mut Keeper, actor: Actor, job: JobId) -> Result<(), Refusal> {
+    // Finish with JobNotFound so any published app still polling this receipt sees a plain
+    // refusal ("The Nexus server no longer has that request.") rather than a mismatched Done.
     let text = serde_json::to_string(&FinishedJob {
         finished_ms: keeper.clock(actor.now).effective(),
-        result: JobResult::Done(Completed::Cancelled),
+        result: JobResult::Failed(Refusal::JobNotFound),
     }).map_err(|_| Refusal::NotDealtWith)?;
     let (row, restore, account) = (row_id(job)?, sql(actor.restore)?, sql(actor.account.get())?);
     let changed = keeper.write_data(actor.now, |tx| {
@@ -1464,48 +1410,56 @@ fn batch_counts(db: &Connection, row: i64) -> Result<(u16, u16), Refusal> {
     Ok((added.min(u16::MAX as i64) as u16, pending.min(u16::MAX as i64) as u16))
 }
 
+fn failed_key(item: &QueuedItem) -> Option<(QueuedKind, MusicBrainzId)> {
+    match item.kind {
+        QueuedKind::Artist => item.artist_id.clone().map(|id| (QueuedKind::Artist, id)),
+        QueuedKind::Batch => None,
+        kind => item.release.clone().map(|id| (kind, id)),
+    }
+}
+
 fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>) -> Result<Vec<QueuedItem>, Refusal> {
     let cutoff = sql(now_ms.saturating_sub(wire::QUEUE_FAILED_RETENTION_MS))?;
+    let actor_session = sql(actor.session.get())?;
     let claimed: HashSet<i64> = lock(rooms).jobs.keys().copied().collect();
     let mut query = db.prepare(
-        "SELECT id, change, work, stage, result FROM requests_jobs
+        "SELECT id, session, change, work, stage, result FROM requests_jobs
          WHERE restore = ?1 AND account = ?2
            AND (stage < ?3 OR (stage = ?3 AND json_extract(result, '$.finished_ms') >= ?4)) ORDER BY id",
     ).map_err(sql_error)?;
     let rows = query.query_map(params![sql(actor.restore)?, sql(actor.account.get())?, FINISHED, cutoff], |r| Ok((
-        r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?,
+        r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?, r.get::<_, Option<String>>(5)?,
     ))).map_err(sql_error)?;
     let (mut waiting, mut working, mut queued, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut newest_release, mut newest_artist) = (HashMap::new(), HashMap::new());
+    let mut newest = HashMap::new();
     for row in rows {
-        let (id, change_bytes, work_bytes, stage, result) = row.map_err(sql_error)?;
+        let (id, session, change_bytes, work_bytes, stage, result) = row.map_err(sql_error)?;
         let (change, plan): (Change, Plan) = (decode(&change_bytes)?, decode(&work_bytes)?);
         let state = if stage != FINISHED || claimed.contains(&id) {
-            Some(if let Change::Batch { lines, .. } = &change {
-                let total = lines.len().min(wire::BATCH_MAX_LINES) as u16;
-                if stage == QUEUED && !claimed.contains(&id) {
-                    QueueState::BatchQueued { total }
-                } else {
+            Some(match (&change, stage == QUEUED && !claimed.contains(&id)) {
+                (Change::Batch { lines, .. }, true) => QueueState::BatchQueued { total: lines.len().min(wire::BATCH_MAX_LINES) as u16 },
+                (Change::Batch { lines, .. }, false) => {
+                    let total = lines.len().min(wire::BATCH_MAX_LINES) as u16;
                     let (added, pending) = batch_counts(db, id)?;
                     if stage == PARKED && !claimed.contains(&id) && pending > 0 {
-                        QueueState::WaitingForYou { pending: pending.min(total), total }
+                        QueueState::WaitingForYou { pending: pending.min(total), total, can_resolve: session == actor_session }
                     } else {
                         QueueState::BatchWorking { added: added.min(total), total }
                     }
                 }
-            } else if stage == QUEUED && !claimed.contains(&id) {
-                QueueState::Queued
-            } else {
-                QueueState::Working
+                (_, true) => QueueState::Queued,
+                (_, false) => QueueState::Working,
             })
-        } else if let Some(JobResult::Failed(reason)) = result.as_deref().and_then(|t| read_job_result(t).ok()) {
+        } else if let Some(JobResult::Failed(reason)) = result.as_deref()
+            .and_then(|t| read_job_result(t).ok())
+            .filter(|r| !matches!(r, JobResult::Failed(Refusal::JobNotFound)))
+        {
             Some(QueueState::Failed { reason })
         } else {
             None
         };
         let item = queued_item(job_id(id)?, &change, &plan, state.unwrap_or(QueueState::Queued));
-        if let Some(release) = &item.release { newest_release.insert(release.clone(), id); }
-        if let Some(artist) = &item.artist_id { newest_artist.insert(artist.clone(), id); }
+        if let Some(key) = failed_key(&item) { newest.insert(key, id); }
         let Some(state) = state else { continue };
         if !serde_json::to_vec(&item).is_ok_and(|b| b.len() <= wire::ITEM_MAX_BYTES) { continue; }
         match state {
@@ -1515,11 +1469,9 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
             QueueState::Failed { .. } => failed.push((id, item)),
         }
     }
-    let failed = failed.into_iter().rev().filter(|(id, item)| match (&item.release, &item.artist_id) {
-        (Some(release), _) => newest_release.get(release) == Some(id),
-        (None, Some(artist)) => newest_artist.get(artist) == Some(id),
-        (None, None) => true,
-    }).take(wire::QUEUE_FAILED_MAX).map(|(_, item)| item);
+    let failed = failed.into_iter().rev()
+        .filter(|(id, item)| failed_key(item).is_none_or(|key| newest.get(&key) == Some(id)))
+        .take(wire::QUEUE_FAILED_MAX).map(|(_, item)| item);
     waiting.extend(working);
     waiting.extend(queued);
     waiting.extend(failed);
@@ -2118,25 +2070,22 @@ impl Requests {
     fn claim(&self, keeper: &mut Keeper, now: u64) -> Result<Option<(Job, JobReservation, Credential)>, Refusal> {
         let Some(endpoint) = &self.endpoint else { return Ok(None) };
         close_parked_lines(keeper, now)?;
-        let claimed = serde_json::to_string(&lock(&self.rooms).jobs.keys().copied().collect::<Vec<_>>())
-            .map_err(|_| Refusal::NotDealtWith)?;
         let candidates = {
             let db = keeper.data().connection();
             let mut query = db.prepare(
-                "SELECT id, account, session, change, work, stage FROM requests_jobs
-                 WHERE id IN (
-                    SELECT MIN(id) FROM requests_jobs
-                    WHERE restore = ?1 AND stage < ?2
-                      AND id NOT IN (SELECT value FROM json_each(?4))
-                      AND (stage <> ?3 OR NOT EXISTS (
-                        SELECT 1 FROM requests_lines
-                        WHERE job = requests_jobs.id
-                         AND json_extract(progress, '$.progress.state') = 'needs_resolution'
-                         AND json_type(progress, '$.resolution') = 'null'
-                    )) GROUP BY account, json_extract(CAST(change AS TEXT), '$.change') = 'batch'
-                 ) ORDER BY account, json_extract(CAST(change AS TEXT), '$.change') = 'batch'",
+                "WITH head AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage < ?2 GROUP BY account),
+                 parked AS (SELECT head.account FROM head JOIN requests_jobs j ON j.id = head.id
+                    WHERE j.stage = ?3 AND EXISTS (SELECT 1 FROM requests_lines WHERE job = j.id
+                      AND json_extract(progress, '$.progress.state') = 'needs_resolution' AND json_type(progress, '$.resolution') = 'null'))
+                 SELECT id, account, session, change, work, stage FROM requests_jobs WHERE id IN (
+                    SELECT id FROM head WHERE account NOT IN (SELECT account FROM parked)
+                    UNION ALL
+                    SELECT MIN(id) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
+                      AND account IN (SELECT account FROM parked) AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch'
+                    GROUP BY account
+                 ) ORDER BY account",
             ).map_err(sql_error)?;
-            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, claimed], |row| Ok((
+            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED], |row| Ok((
                 row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                 row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
             ))).map_err(sql_error)?;
@@ -2162,35 +2111,30 @@ impl Requests {
         endpoint: &Endpoint,
         &(row, account, session, ref change, ref plan, stage): &(i64, u64, i64, Change, Vec<u8>, i64),
     ) -> Result<Option<Option<(Job, JobReservation, Credential)>>, Refusal> {
-        let Some(reservation) = JobReservation::take(self.rooms.clone(), row, account, matches!(change, Change::Batch { .. })) else {
+        let batch = matches!(change, Change::Batch { .. });
+        let Some(reservation) = JobReservation::take(self.rooms.clone(), row, account, batch) else {
             return Ok(None);
         };
         let plan: Plan = decode(plan)?;
         let restore = keeper.restore();
-        if !rows::account_exists(keeper.data().connection(), account).map_err(sql_error)? {
-            finish_job(keeper, now, row, &JobResult::Failed(Refusal::NotSignedIn), &[], None)?;
-            self.wake.notify_one();
-            return Ok(Some(None));
-        }
-        let mut actor = keeper.load(account).map_err(|_| Refusal::NotDealtWith)?;
-        let account_id = actor.state().id;
         let allowed = (|| {
-            access(keeper, account_id)?.check()?;
-            if actor.state().status != Status::On {
+            if !rows::account_exists(keeper.data().connection(), account).map_err(sql_error)? {
                 return Err(Refusal::NotSignedIn);
             }
-            let kind = if matches!(change, Change::Batch { .. }) {
-                None
+            let account_id = AccountId::new(account).ok_or(Refusal::NotDealtWith)?;
+            // MAY_HAVE_CHANGED recovers applied ownership before access/session checks.
+            let admin_page = if stage == MAY_HAVE_CHANGED {
+                false
             } else {
-                Some(submitting_session_kind(keeper, &mut actor, session, now)?.ok_or(Refusal::NotSignedIn)?)
+                check_job_actor(keeper, account, session, batch, now)?
             };
             let key = credential(keeper, endpoint)?.ok_or(Refusal::LidarrNotSetUp)?;
             if plan.binding != binding(endpoint) || plan.revision != key.revision {
                 return Err(Refusal::LidarrNotSetUp);
             }
-            Ok((key, kind == Some(SessionKind::AdminPage) && actor.state().admin))
+            Ok((account_id, key, admin_page))
         })();
-        let (key, admin_page) = match allowed {
+        let (account_id, key, admin_page) = match allowed {
             Ok(allowed) => allowed,
             Err(reason) => {
                 finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)?;
@@ -2214,6 +2158,7 @@ impl Requests {
         Ok(Some(Some((Job {
             row,
             account: account_id,
+            session,
             restore,
             admin_page,
             change: change.clone(),
@@ -2247,13 +2192,13 @@ impl Requests {
         let ready = Arc::new(AtomicBool::new(job.recovering));
         let denied = Arc::new(Mutex::new(None));
         let batch = matches!(&job.change, Change::Batch { .. });
-        let account = job.account;
+        let (account, session) = (job.account, job.session);
         let pre_write = {
             let journal = journal.clone();
             let ready = ready.clone();
             let denied = denied.clone();
             Arc::new(move || {
-                if batch && lock(&denied).is_some() {
+                if lock(&denied).is_some() {
                     return false;
                 }
                 let marked = ready.load(Ordering::Relaxed);
@@ -2261,9 +2206,7 @@ impl Requests {
                     return true;
                 }
                 let accepted = journal.ask(move |keeper, now, row| {
-                    if batch {
-                        access(keeper, account)?.check()?;
-                    }
+                    check_job_actor(keeper, account.get(), session, batch, now)?;
                     if marked {
                         return Ok(true);
                     }
@@ -2279,9 +2222,7 @@ impl Requests {
                     }
                     Ok(false) => false,
                     Err(reason) => {
-                        if batch {
-                            *lock(&denied) = Some(reason);
-                        }
+                        *lock(&denied) = Some(reason);
                         false
                     }
                 }
@@ -2293,7 +2234,18 @@ impl Requests {
             let outage = outage.expect("batch has an outage guard");
             let result = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied, &outage);
             if outage.load(Ordering::Relaxed) {
-                remember_health(&self.health, &credential, false);
+                let wrote = ready.load(Ordering::Relaxed);
+                if job.plan.returns < LIDARR_OUTAGE_RETURNS_MAX {
+                    remember_health(&self.health, &credential, false);
+                    let _ = journal.ask(move |keeper, now, row| return_job(keeper, now, row, wrote));
+                } else {
+                    let reason = if wrote { Refusal::NotDealtWith } else { Refusal::LidarrUnavailable };
+                    let count = lines.len().min(wire::BATCH_MAX_LINES) as u16;
+                    let _ = journal.ask(move |keeper, now, row| {
+                        fail_unworked_batch_lines(keeper, now, row, count, reason)?;
+                        finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
+                    });
+                }
             } else if let Err(reason) = result {
                 let _ = journal.ask(move |keeper, now, row| {
                     finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
@@ -2303,7 +2255,7 @@ impl Requests {
         }
         let _turn = self.mutation_turn(&job, &runtime);
         let cleaned = journal.restore_pending(&endpoint.lidarr(runtime, credential.key.expose(), None));
-        let result = cleaned.and_then(|()| {
+        let mut result = cleaned.and_then(|()| {
             if job.recovering {
                 return job.recover(&lidarr);
             }
@@ -2320,21 +2272,15 @@ impl Requests {
             }
             result
         });
+        if let Some(reason) = *lock(&denied) {
+            result = Err(reason);
+        }
         if matches!(result, Err(Refusal::LidarrUnavailable))
             && !ready.load(Ordering::Relaxed)
             && job.plan.returns < LIDARR_OUTAGE_RETURNS_MAX
         {
             remember_health(&self.health, &credential, false);
-            let returned = journal.ask(move |keeper, now, row| {
-                let mut plan = read_work(keeper.data().connection(), row)?;
-                plan.returns = plan.returns.saturating_add(1);
-                let encoded = encode(&plan)?;
-                keeper.write_data(now, |tx| {
-                    tx.execute("UPDATE requests_jobs SET stage = ?1, work = ?2 WHERE id = ?3 AND stage = ?4",
-                        params![QUEUED, encoded, row, STARTED]).map(|count| (count != 0, count != 0))
-                }).map_err(|_| Refusal::NotDealtWith)
-            });
-            if matches!(returned, Ok(true)) {
+            if matches!(journal.ask(move |keeper, now, row| return_job(keeper, now, row, false)), Ok(true)) {
                 return;
             }
         }
@@ -2348,6 +2294,46 @@ impl Requests {
             finish_job(keeper, now, row, &result, &adds, Some((binding, account, removed)))
         });
     }
+}
+
+fn check_job_actor(keeper: &mut Keeper, account: u64, session: i64, batch: bool, now: u64) -> Result<bool, Refusal> {
+    if !rows::account_exists(keeper.data().connection(), account).map_err(sql_error)? { return Err(Refusal::NotSignedIn); }
+    let mut actor = keeper.load(account).map_err(|_| Refusal::NotDealtWith)?;
+    access(keeper, actor.state().id)?.check()?;
+    if actor.state().status != Status::On { return Err(Refusal::NotSignedIn); }
+    let kind = (!batch).then(|| submitting_session_kind(keeper, &mut actor, session, now)).transpose()?.flatten();
+    if !batch && kind.is_none() { return Err(Refusal::NotSignedIn); }
+    Ok(kind == Some(SessionKind::AdminPage) && actor.state().admin)
+}
+
+fn return_job(keeper: &mut Keeper, now: u64, row: i64, keep_stage: bool) -> Result<bool, Refusal> {
+    let mut plan = read_work(keeper.data().connection(), row)?;
+    plan.returns = plan.returns.saturating_add(1);
+    let encoded = encode(&plan)?;
+    keeper.write_data(now, |tx| {
+        let count = if keep_stage {
+            tx.execute("UPDATE requests_jobs SET work = ?1 WHERE id = ?2 AND stage = ?3", params![encoded, row, MAY_HAVE_CHANGED])?
+        } else {
+            tx.execute("UPDATE requests_jobs SET stage = ?1, work = ?2 WHERE id = ?3 AND stage = ?4", params![QUEUED, encoded, row, STARTED])?
+        };
+        Ok((count != 0, count != 0))
+    }).map_err(|_| Refusal::NotDealtWith)
+}
+
+fn fail_unworked_batch_lines(keeper: &mut Keeper, now: u64, row: i64, total: u16, reason: Refusal) -> Result<(), Refusal> {
+    let mut updates = Vec::new();
+    for index in 0..total {
+        let mut line = saved_line(keeper.data().connection(), row, index)?;
+        if !matches!(line.progress, Some(BatchLineProgress::Done { .. } | BatchLineProgress::NotFound | BatchLineProgress::Failed { .. })) {
+            line.progress = Some(BatchLineProgress::Failed { reason, album: line.offer.as_ref().map(batch_album) });
+            updates.push((index, serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?));
+        }
+    }
+    if updates.is_empty() { return Ok(()); }
+    keeper.write_data(now, |tx| {
+        for (index, text) in &updates { keep_line(tx, row, *index, text)?; }
+        Ok(((), true))
+    }).map_err(|_| Refusal::NotDealtWith)
 }
 
 fn finish_job(
@@ -2870,6 +2856,22 @@ impl Requests {
         };
 
         let control = BatchControl { job, journal, lidarr, denied, outage, checked: Default::default() };
+        if job.recovering {
+            let account = job.account.get();
+            if let Some(reason) = journal.ask(move |keeper, now, _| Ok(check_job_actor(keeper, account, 0, true, now).err()))? {
+                let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
+                let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()));
+                if job.plan.prepared_batch.is_some() {
+                    let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
+                    if indexed.iter().any(|line| line.before_effect && line.placement.is_some()) {
+                        let _turn = control.turn()?;
+                        journal.restore_pending(&recovery)?;
+                        control.publish(None, indexed, Some(reason))?;
+                    }
+                }
+                return journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None));
+            }
+        }
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
@@ -2903,16 +2905,7 @@ impl Requests {
         }
 
         let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied };
-        let (rooms, wake, row) = (self.rooms.clone(), self.wake.clone(), job.row);
-        let tell = move |event: bulk::Event| {
-            if matches!(event, bulk::Event::Asked) {
-                if let Some(claimed) = lock(&rooms).jobs.get_mut(&row) {
-                    claimed.settling = true;
-                }
-                wake.notify_one();
-            }
-        };
-        let worked = batch.work_prepared_in_turns(&upstream, &tell, &control);
+        let worked = batch.work_prepared_in_turns(&upstream, &|_| {}, &control);
         require_batch_connection(outage)?;
         let refusal = (*lock(denied)).or_else(|| match worked {
             Ok(()) => None,

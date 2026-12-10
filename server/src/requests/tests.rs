@@ -267,6 +267,9 @@ struct LidarrState {
     other_monitored: bool,
     dirty_names: bool,
     fail_artist_list: bool,
+    fail_album_lookup: bool,
+    fail_album_list: bool,
+    mutation_delay_ms: u64,
     extra_albums: Vec<(i64, String, String, bool)>,
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
     monitored_order: Vec<i64>,
@@ -280,6 +283,7 @@ struct MockLidarr {
     state: Arc<Mutex<LidarrState>>,
     stop: Arc<AtomicBool>,
     hold: Arc<HeldResponse>,
+    overlap_seen: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -294,53 +298,78 @@ impl MockLidarr {
         let stopped = stop.clone();
         let hold: Arc<HeldResponse> = Arc::default();
         let blocked = hold.clone();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let overlap_seen = Arc::new(AtomicBool::new(false));
+        let overlap = overlap_seen.clone();
         let thread = thread::spawn(move || {
-            let mut held = Vec::new();
+            let mut workers = Vec::new();
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
-                        let Some(incoming) = question(&mut socket) else { continue };
-                        if incoming.target == "/api/v1/system/status" {
-                            let mut state = lock(&available);
-                            if incoming.headers.get("x-api-key").is_some_and(|key| key == REFUSED_KEY) {
-                                state.calls.push("GET system/status".into());
-                                let _ = response(&mut socket, "403 Forbidden", "", REFUSED_KEY.as_bytes());
-                                continue;
+                        let available = available.clone();
+                        let blocked = blocked.clone();
+                        let in_flight = in_flight.clone();
+                        let overlap = overlap.clone();
+                        workers.push(thread::spawn(move || {
+                            let Some(incoming) = question(&mut socket) else { return };
+                            if incoming.target == "/api/v1/system/status" {
+                                let mut state = lock(&available);
+                                if incoming.headers.get("x-api-key").is_some_and(|key| key == REFUSED_KEY) {
+                                    state.calls.push("GET system/status".into());
+                                    let _ = response(&mut socket, "403 Forbidden", "", REFUSED_KEY.as_bytes());
+                                    return;
+                                }
+                                if state.status_down {
+                                    state.calls.push("GET system/status".into());
+                                    return;
+                                }
                             }
-                            if state.status_down {
-                                state.calls.push("GET system/status".into());
-                                continue;
+                            assert!(incoming.headers.get("x-api-key").is_some_and(|key| key == TEST_KEY));
+                            if incoming.method == "GET" && incoming.target == "/api/v1/artist" && lock(&available).fail_artist_list {
+                                lock(&available).calls.push("GET artist".into());
+                                return;
                             }
-                        }
-                        assert!(incoming.headers.get("x-api-key").is_some_and(|key| key == TEST_KEY));
-                        if incoming.method == "GET" && incoming.target == "/api/v1/artist" && lock(&available).fail_artist_list {
-                            lock(&available).calls.push("GET artist".into());
-                            continue;
-                        }
-                        let body = mock(&incoming, &mut lock(&available));
-                        let matches = |held| held == Some((incoming.method.as_str(), incoming.target.as_str()));
-                        if matches(*lock(&blocked.0)) {
-                            let blocked = blocked.clone();
-                            held.push(thread::spawn(move || {
+                            if incoming.method == "GET" && incoming.target.starts_with("/api/v1/album/lookup") && lock(&available).fail_album_lookup {
+                                lock(&available).calls.push(format!("GET {}", incoming.target.strip_prefix("/api/v1/").unwrap()));
+                                let _ = response(&mut socket, "504 Gateway Timeout", "", b"");
+                                return;
+                            }
+                            if incoming.method == "GET" && incoming.target.starts_with("/api/v1/album?artistId=") && lock(&available).fail_album_list {
+                                lock(&available).calls.push(format!("GET {}", incoming.target.strip_prefix("/api/v1/").unwrap()));
+                                let _ = response(&mut socket, "504 Gateway Timeout", "", b"");
+                                return;
+                            }
+                            let is_write = incoming.method != "GET";
+                            if is_write && in_flight.fetch_add(1, Ordering::SeqCst) > 0 {
+                                overlap.store(true, Ordering::SeqCst);
+                            }
+                            let delay = if is_write { lock(&available).mutation_delay_ms } else { 0 };
+                            if delay > 0 {
+                                thread::sleep(Duration::from_millis(delay));
+                            }
+                            let body = mock(&incoming, &mut lock(&available));
+                            let matches = |held| held == Some((incoming.method.as_str(), incoming.target.as_str()));
+                            if matches(*lock(&blocked.0)) {
                                 let gate = lock(&blocked.0);
                                 drop(blocked.1.wait_while(gate, |held| {
                                     *held == Some((incoming.method.as_str(), incoming.target.as_str()))
                                 }).unwrap());
-                                let _ = response(&mut socket, "200 OK", "Content-Type: application/json\r\n", body.to_string().as_bytes());
-                            }));
-                        } else {
+                            }
+                            if is_write {
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                            }
                             let _ = response(&mut socket, "200 OK", "Content-Type: application/json\r\n", body.to_string().as_bytes());
-                        }
+                        }));
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
                     Err(err) => panic!("stand-in accept failed: {err}"),
                 }
             }
-            for answer in held {
+            for answer in workers {
                 answer.join().unwrap();
             }
         });
-        Self { address, state, stop, hold, thread: Some(thread) }
+        Self { address, state, stop, hold, overlap_seen, thread: Some(thread) }
     }
 
     fn hold_response(&self, exchange: Option<(&'static str, &'static str)>) {
@@ -363,6 +392,10 @@ impl MockLidarr {
     fn take_calls(&self) -> Vec<String> {
         std::mem::take(&mut lock(&self.state).calls)
     }
+
+    fn assert_no_write_overlap(&self) {
+        assert!(!self.overlap_seen.load(Ordering::SeqCst), "concurrent mutating Lidarr calls overlapped");
+    }
 }
 
 impl Drop for MockLidarr {
@@ -372,6 +405,7 @@ impl Drop for MockLidarr {
         let finished = self.thread.take().unwrap().join();
         if !thread::panicking() {
             finished.unwrap();
+            self.assert_no_write_overlap();
         }
     }
 }
@@ -455,6 +489,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             }
             json!([current])
         }
+        ("GET", "artist/lookup?term=Quillon%20Vane") => json!([artist]),
         ("GET", "album/lookup?term=Glass%20Orchard" | "album/lookup?term=Glass%20Orchard%20Quillon%20Vane") =>
             json!([offer]),
         ("GET", lookup) if lookup == format!("album/lookup?term=lidarr%3A{ALBUM}") =>
@@ -549,13 +584,14 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
         }
         ("POST", "command") => {
             let input: Value = serde_json::from_slice(&request.body).unwrap();
-            let ids: Vec<i64> = input["albumIds"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
-            let known = ids == [9]
-                || (state.second_artist && ids == [10])
-                || (ids.len() == 1 && state.extra_albums.iter().any(|(id, ..)| *id == ids[0]))
-                || (ids.len() == 1 && state.new_artist_albums.as_ref().is_some_and(|(_, a)| a.iter().any(|(id, ..)| *id == ids[0])));
-            assert!(known, "unexpected albumIds in command: {ids:?}");
-            assert_eq!(input["name"], "AlbumSearch");
+            if input["name"] == "AlbumSearch" {
+                let ids: Vec<i64> = input["albumIds"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
+                let known = ids == [9]
+                    || (state.second_artist && ids == [10])
+                    || (ids.len() == 1 && state.extra_albums.iter().any(|(id, ..)| *id == ids[0]))
+                    || (ids.len() == 1 && state.new_artist_albums.as_ref().is_some_and(|(_, a)| a.iter().any(|(id, ..)| *id == ids[0])));
+                assert!(known, "unexpected albumIds in command: {ids:?}");
+            }
             json!({"id":100})
         }
         _ => panic!("unexpected stand-in call {} {target}", request.method),
@@ -1824,7 +1860,11 @@ impl Drop for MutationsObserved {
 #[test]
 fn a_second_account_completes_its_request_between_two_batch_artist_groups() {
     let lidarr = MockLidarr::start();
-    lock(&lidarr.state).second_artist = true;
+    {
+        let mut state = lock(&lidarr.state);
+        state.second_artist = true;
+        state.mutation_delay_ms = 20;
+    }
     let (server, [admin, first, other]) = TestServer::start("batch-turns", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
     let first = server.redeem(first, 2, "");
@@ -1868,6 +1908,7 @@ fn a_second_account_completes_its_request_between_two_batch_artist_groups() {
 #[test]
 fn three_batches_leave_a_worker_for_a_fifth_accounts_single_request() {
     let lidarr = MockLidarr::start();
+    lock(&lidarr.state).mutation_delay_ms = 20;
     let (server, [admin, members @ ..]) = TestServer::start_with_clock::<6>(
         "batch-worker-reserve", Some(endpoint(lidarr.address)), Arc::new(now),
     );
@@ -2711,6 +2752,7 @@ fn probe_now(server: &TestServer) {
 #[test]
 fn rapid_requests_and_second_device_enqueue_and_drain_fifo() {
     let lidarr = MockLidarr::start();
+    lock(&lidarr.state).mutation_delay_ms = 20;
     seed_extra(&lidarr, 5);
     let (server, [admin, member, _]) = TestServer::start("c75-fifo", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
@@ -2747,57 +2789,68 @@ fn rapid_requests_and_second_device_enqueue_and_drain_fifo() {
 }
 
 #[test]
-fn duplicate_press_collapses_across_devices_and_cancel_never_collapses_with_request() {
+fn second_request_for_same_album_gets_own_row_succeeds_without_second_search_and_keeps_ownership() {
     let lidarr = MockLidarr::start();
-    seed_extra(&lidarr, 3);
-    let (server, [admin, member, _]) = TestServer::start("c75-r4", Some(endpoint(lidarr.address)));
+    lock(&lidarr.state).mutation_delay_ms = 25;
+    seed_extra(&lidarr, 2);
+    let (server, [admin, member, _]) = TestServer::start("c75-w2", Some(endpoint(lidarr.address)));
     let page = server.redeem(admin, 1, TEST_PAGE);
     server.configure(&page);
-    let admin_app = server.admin_app(&page);
-    let device2 = server.sign_in(SignInCredential::Password {
-        email: admin_app.signed_in.person.email.clone(),
+    let dev1 = server.redeem(member, 2, "");
+    let dev2 = server.sign_in(SignInCredential::Password {
+        email: dev1.signed_in.person.email.clone(),
         password: Password::presented(PASSWORD).unwrap(),
     }, 6, "");
-    let _ = member;
-    let offers1 = offers_extra(&server, &admin_app);
-    let offers2 = offers_extra(&server, &device2);
-    // First place album 3 so a Cancel for album 3 is valid when it runs.
-    let seed = begun(server.call(&admin_app, begin(100, Change::Request { offer: offers1[2].clone() })));
-    assert_eq!(server.done(&admin_app, seed), Completed::Requested { placed: true });
-    lock(&lidarr.state).monitored_order.clear();
+    let offers1 = offers_extra(&server, &dev1);
+    let offers2 = offers_extra(&server, &dev2);
 
+    // Every Begin creates its own row under its own request_id (no duplicate collapse).
     lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
-    let j1 = begun(server.call(&admin_app, begin(1, Change::Request { offer: offers1[0].clone() })));
+    let j1 = begun(server.call(&dev1, begin(1, Change::Request { offer: offers1[0].clone() })));
     lidarr.wait_for_call("PUT album/monitor");
-    // Duplicate Request from same device and second device collapses to j2.
-    let j2 = begun(server.call(&admin_app, begin(2, Change::Request { offer: offers1[1].clone() })));
-    assert_eq!(begun(server.call(&admin_app, begin(3, Change::Request { offer: offers1[1].clone() }))), j2);
-    assert_eq!(begun(server.call(&device2, begin(4, Change::Request { offer: offers2[1].clone() }))), j2);
-    assert!(matches!(server.call(&device2, Call::After { job: j2 }), Answer::Working));
-    // R4 direction 1: Cancel for album 2 must NOT collapse into queued Request(album 2).
-    let cancel_after_req = begun(server.call(&page, begin(5, Change::Cancel {
-        album: LidarrNumber::new(102).unwrap(), release: offers1[1].0.clone(),
-    })));
-    assert_ne!(cancel_after_req, j2);
-    // R4 direction 2: Request for album 3 must NOT collapse into queued Cancel(album 3).
-    let cancel_first = begun(server.call(&page, begin(6, Change::Cancel {
-        album: LidarrNumber::new(103).unwrap(), release: offers1[2].0.clone(),
-    })));
-    let req_after_cancel = begun(server.call(&admin_app, begin(7, Change::Request { offer: offers1[2].clone() })));
-    assert_ne!(req_after_cancel, cancel_first);
+    let j2 = begun(server.call(&dev2, begin(2, Change::Request { offer: offers2[0].clone() })));
+    assert_ne!(j1, j2);
+    // Call::Queue lists both rows while in flight.
+    let q = queue_of(&server, &dev2);
+    assert_eq!(q.iter().map(|i| i.job).collect::<Vec<_>>(), vec![j1, j2]);
 
+    // Release: j1 places the album; j2 sees ownership + live monitoring, succeeds cleanly with
+    // placed=false, ZERO second monitor/AlbumSearch, and preserves dev1's right to cancel.
     lidarr.hold_response(None);
-    assert_eq!(server.done(&admin_app, j1), Completed::Requested { placed: true });
-    assert_eq!(server.done(&device2, j2), Completed::Requested { placed: true });
-    assert_eq!(server.done(&page, cancel_after_req), Completed::Cancelled);
-    assert_eq!(server.done(&page, cancel_first), Completed::Cancelled);
-    assert_eq!(server.done(&admin_app, req_after_cancel), Completed::Requested { placed: true });
-    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102, 103]);
+    assert_eq!(server.done(&dev1, j1), Completed::Requested { placed: true });
+    assert_eq!(server.done(&dev2, j2), Completed::Requested { placed: false });
+    let calls = lidarr.take_calls();
+    assert_eq!(calls.iter().filter(|c| c.as_str() == "PUT album/monitor").count(), 1);
+    assert_eq!(calls.iter().filter(|c| c.as_str() == "POST command").count(), 1);
+    // Ownership and right to cancel are unchanged: member can cancel their placed album.
+    let cancel = begun(server.call(&dev1, begin(3, Change::Cancel {
+        album: LidarrNumber::new(101).unwrap(), release: offers1[0].0.clone(),
+    })));
+    assert_eq!(server.done(&dev1, cancel), Completed::Cancelled);
+
+    // Finding 7: signing out dev1 does NOT break dev2's separate queued row for the same release.
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let a_job = begun(server.call(&dev1, begin(10, Change::Request { offer: offers1[1].clone() })));
+    let b_job = begun(server.call(&dev2, begin(11, Change::Request { offer: offers2[1].clone() })));
+    assert_ne!(a_job, b_job);
+    let sign_out = account::encode(&account::SignOut {
+        head: RequestHead { speaks: SPEAKS, restore: dev1.restore },
+        request_id: account::RequestId::new(1).unwrap(),
+        revoke: None,
+    }).unwrap();
+    assert_eq!(server.post(account::SIGN_OUT, Some(&dev1.signed_in), "", sign_out.bytes()).0, 200);
+    lock(&lidarr.state).status_down = false;
+    probe_now(&server);
+    assert_eq!(server.outcome(&dev2, a_job), Err(Refusal::NotSignedIn));
+    assert_eq!(server.done(&dev2, b_job), Completed::Requested { placed: true });
+    lidarr.assert_no_write_overlap();
 }
 
 #[test]
 fn two_accounts_drain_round_robin_without_starvation() {
     let lidarr = MockLidarr::start();
+    lock(&lidarr.state).mutation_delay_ms = 20;
     seed_extra(&lidarr, 6);
     let (server, [admin, one, two]) = TestServer::start("c75-rr", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
@@ -2918,13 +2971,11 @@ fn queue_ceiling_accepts_500_per_account_and_2000_server_wide_then_refuses_busy(
         req += 1;
         enqueue(keeper, make_actor(acct, restore), wire::RequestId::new(req).unwrap(), &change, &encode(&change).unwrap(), &plan)
     };
-    let mut last_job = None;
     for i in 1..=wire::QUEUE_PER_ACCOUNT as u64 {
-        last_job = Some(push(&mut keeper, 1, i).unwrap());
+        push(&mut keeper, 1, i).unwrap();
     }
-    // Duplicate of queued item #500 collapses cleanly even at the ceiling.
-    assert_eq!(push(&mut keeper, 1, wire::QUEUE_PER_ACCOUNT as u64).unwrap(), last_job.unwrap());
-    // 501st distinct job for account 1 answers Refusal::Busy.
+    // 501st job for account 1 answers Refusal::Busy (even for an already-queued target; W2).
+    assert_eq!(push(&mut keeper, 1, wire::QUEUE_PER_ACCOUNT as u64), Err(Refusal::Busy));
     assert_eq!(push(&mut keeper, 1, 9999), Err(Refusal::Busy));
     // Fill accounts 2, 3, 4 up to 2,000 server-wide.
     for acct in 2..=4u64 {
@@ -3027,17 +3078,31 @@ fn cancel_queued_races_claim_so_exactly_one_wins() {
     let member = server.redeem(member, 2, "");
     let offers = offers_extra(&server, &member);
 
-    // Deterministic check: queued cancels cleanly (no Lidarr); started returns NoLongerListed.
+    // Deterministic check: queued cancels cleanly (no Lidarr) and answers JobNotFound (F6)
+    // for both a cancelled Request and a cancelled Cancel, while vanishing from Queue.
     lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
     let j1 = begun(server.call(&member, begin(1, Change::Request { offer: offers[0].clone() })));
     lidarr.wait_for_call("PUT album/monitor");
     let j2 = begun(server.call(&member, begin(2, Change::Request { offer: offers[1].clone() })));
     assert!(matches!(server.call(&member, Call::CancelQueued { job: j1 }), Answer::Refused { reason: Refusal::NoLongerListed }));
     assert!(matches!(server.call(&member, Call::CancelQueued { job: j2 }), Answer::QueueCancelled));
+    assert_eq!(server.outcome(&member, j2), Err(Refusal::JobNotFound));
     assert!(queue_of(&server, &member).iter().all(|item| item.job != j2));
     lidarr.hold_response(None);
     assert_eq!(server.done(&member, j1), Completed::Requested { placed: true });
     assert_eq!(lock(&lidarr.state).monitored_order, [101]);
+
+    // Cancelling a queued Change::Cancel must also return JobNotFound (never Done(Cancelled)).
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    let q_cancel = begun(server.call(&member, begin(900, Change::Cancel {
+        album: LidarrNumber::new(101).unwrap(), release: offers[0].0.clone(),
+    })));
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: q_cancel }), Answer::QueueCancelled));
+    assert_eq!(server.outcome(&member, q_cancel), Err(Refusal::JobNotFound));
+    assert!(queue_of(&server, &member).is_empty());
+    lock(&lidarr.state).status_down = false;
+    probe_now(&server);
 
     // Race CancelQueued vs claim() 20 times: exactly one of cancelled/started wins each time.
     for i in 2..22usize {
@@ -3056,7 +3121,7 @@ fn cancel_queued_races_claim_so_exactly_one_wins() {
         });
         match answer {
             Answer::QueueCancelled => {
-                assert_eq!(server.done(&member, job), Completed::Cancelled);
+                assert_eq!(server.outcome(&member, job), Err(Refusal::JobNotFound));
                 assert_eq!(lock(&lidarr.state).monitored_order.len(), before);
             }
             Answer::Refused { reason: Refusal::NoLongerListed } => {
@@ -3154,102 +3219,80 @@ fn two_new_artist_albums_queued_back_to_back_find_artist_added_by_first() {
 }
 
 #[test]
-fn same_account_second_batch_queues_and_same_account_single_runs_between_artist_groups() {
-    let lidarr = MockLidarr::start();
-    lock(&lidarr.state).second_artist = true;
-    let (server, [admin, member, _]) = TestServer::start("c75-r8-interleave", Some(endpoint(lidarr.address)));
-    let page = server.redeem(admin, 1, TEST_PAGE);
-    server.configure(&page);
-    let dev1 = server.redeem(member, 2, "");
-    let dev2 = server.sign_in(SignInCredential::Password {
-        email: dev1.signed_in.person.email.clone(),
-        password: Password::presented(PASSWORD).unwrap(),
-    }, 3, "");
-    let offer = server.offer(&dev2);
-    let backend = server.accounts.as_ref().unwrap().backend;
-    let (waiting, waited) = std::sync::mpsc::channel();
-    lock(&MUTATION_WAITS).insert(backend, waiting);
-    let _watch = MutationsObserved(backend);
-
-    let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
-    let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
-    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
-    let b1 = begun(server.call(&dev1, begin(1, Change::Batch { singles: false, lines: vec![glass.clone(), coast.clone()] })));
-    lidarr.wait_for_call("PUT album/monitor");
-
-    // 2nd batch of the SAME account is accepted (not Busy) and waits behind Batch 1.
-    let b2 = begun(server.call(&dev1, begin(2, Change::Batch { singles: false, lines: vec![glass] })));
-    // Single Request of the SAME account (from Device 2) is accepted and joins the mutation wait line.
-    let single = begun(server.call(&dev2, begin(1, Change::Request { offer })));
-    assert_eq!(waited.recv_timeout(Duration::from_secs(4)).unwrap(), row_id(single).unwrap());
-
-    // Device 2 sees Batch 1 (working), Single (working), and Batch 2 (queued) in Call::Queue!
-    let q = queue_of(&server, &dev2);
-    assert!(q.iter().any(|i| i.job == b1 && i.kind == QueuedKind::Batch && i.state == QueueState::BatchWorking { added: 0, total: 2 }));
-    assert!(q.iter().any(|i| i.job == b2 && i.kind == QueuedKind::Batch && i.state == QueueState::BatchQueued { total: 1 }));
-    assert!(q.iter().any(|i| i.job == single && i.kind == QueuedKind::Album && i.state == QueueState::Working));
-
-    // Hold Batch 1's 2nd artist group; release group 1 -> same-account single finishes BEFORE Batch 1 group 2!
-    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=6")));
-    lidarr.wait_for_call("GET album?artistId=6");
-    assert_eq!(server.done(&dev2, single), Completed::Requested { placed: false });
-    assert!(matches!(server.call(&dev1, Call::After { job: b1 }), Answer::Working));
-    // Progress updated to "1 of 2 added" on Device 2 while Batch 1 is still mid-flight!
-    let q_mid = queue_of(&server, &dev2);
-    assert!(q_mid.iter().any(|i| i.job == b1 && i.state == QueueState::BatchWorking { added: 1, total: 2 }));
-
-    lidarr.hold_response(None);
-    assert_eq!(server.done(&dev1, b1), Completed::Batch);
-    assert_eq!(server.done(&dev1, b2), Completed::Batch);
-    assert!(queue_of(&server, &dev2).is_empty());
-}
-
-#[test]
-fn second_batch_writes_to_lidarr_while_first_batch_is_still_settling() {
+fn same_account_batch_and_single_run_strictly_fifo_preserving_artist_setting_and_ownership() {
+    // Finding 1 & Finding 2 under W1: a single AddArtist or a 2nd batch of the same account
+    // waits behind a settling singles batch until it is FINISHED, so monitorNewItems and
+    // placement/cancel ownership are never clobbered.
     let lidarr = MockLidarr::start();
     {
         let mut state = lock(&lidarr.state);
         state.single_mode = true;
         state.second_artist = true;
+        state.new_releases = Some("new".into());
+        state.mutation_delay_ms = 25;
     }
-    let (server, [admin, member, _]) = TestServer::start("c75-r8-settle-overlap", Some(endpoint(lidarr.address)));
+    let (server, [admin, member, _]) = TestServer::start("c75-w1-fifo", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
-    let member = server.redeem(member, 2, "");
+    let dev1 = server.redeem(member, 2, "");
+    let dev2 = server.sign_in(SignInCredential::Password {
+        email: dev1.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    // Populate dev2's offer book for Quillon Vane (artist) and Glass Orchard (album).
+    assert!(matches!(server.call(&dev2, Call::FindArtists { search: Search::new("Quillon Vane").unwrap(), after: None }), Answer::FoundArtists { .. }));
+    let offer = server.offer(&dev2);
     let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
     let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
 
-    // Batch 1 uses singles=true -> PUT artist/5, then enters settle() (~10 s QUIET wait) after Event::Asked.
-    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines: vec![glass] })));
-    let b1_row = row_id(b1).unwrap();
-    waiting_for("batch 1 entered settling state after Event::Asked", || {
-        lock(&requests_of(&server).rooms).jobs.get(&b1_row).is_some_and(|job| job.settling)
-    });
-    assert!(matches!(server.call(&member, Call::After { job: b1 }), Answer::Working));
+    // Batch 1 (singles=true) saves "new", sets "none", and enters settle() (~10 s QUIET).
+    let b1 = begun(server.call(&dev1, begin(1, Change::Batch { singles: true, lines: vec![glass.clone()] })));
+    lidarr.wait_for_call("PUT artist/5");
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("none"));
 
-    // Submit Batch 2 for the SAME account while Batch 1 is still unfinished and settling!
-    let b2 = begun(server.call(&member, begin(2, Change::Batch { singles: false, lines: vec![coast] })));
-    // Batch 2 performs its Lidarr write and completes WHILE Batch 1 is STILL unfinished in settle()!
-    assert_eq!(server.done(&member, b2), Completed::Batch);
-    assert!(matches!(server.call(&member, Call::After { job: b1 }), Answer::Working));
-    assert!(lock(&lidarr.state).calls.iter().any(|c| c == "PUT album/monitor"));
+    // While Batch 1 is working/settling, submit AddArtist (Finding 1), single Request (Finding 2), and Batch 2!
+    let add_artist = begun(server.call(&dev2, begin(1, Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() })));
+    let single_req = begun(server.call(&dev2, begin(2, Change::Request { offer })));
+    let b2 = begun(server.call(&dev1, begin(2, Change::Batch { singles: false, lines: vec![coast] })));
 
-    // Batch 1 completes cleanly once its settle() QUIET (10 s) + POLL (5 s) period finishes.
-    let until = Instant::now() + Duration::from_secs(22);
+    // All three are accepted and MUST wait in Queued/BatchQueued while Batch 1 settles.
+    let q = queue_of(&server, &dev2);
+    assert_eq!(q.iter().map(|i| (i.job, i.state)).collect::<Vec<_>>(), vec![
+        (b1, QueueState::BatchWorking { added: 0, total: 1 }),
+        (add_artist, QueueState::Queued),
+        (single_req, QueueState::Queued),
+        (b2, QueueState::BatchQueued { total: 1 }),
+    ]);
+
+    // Wait for Batch 1 to finish settling (restoring "new"), then AddArtist sets "all", then single_req & b2 run FIFO.
+    let until = Instant::now() + Duration::from_secs(24);
     loop {
-        match server.call(&member, Call::After { job: b1 }) {
-            Answer::Working => {}
+        match server.call(&dev1, Call::After { job: b1 }) {
+            Answer::Working => {
+                // While Batch 1 is unfinished, AddArtist has NOT overwritten artist/5 to "all".
+                assert_ne!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
+            }
             Answer::Done { result: Completed::Batch } => break,
-            other => panic!("unexpected batch 1 settlement result: {other:?}"),
+            other => panic!("unexpected b1 outcome: {other:?}"),
         }
         assert!(Instant::now() < until, "batch 1 did not finish settling");
         thread::sleep(Duration::from_millis(50));
     }
+    assert!(matches!(server.done(&dev2, add_artist), Completed::ArtistAdded { .. }));
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
+    assert_eq!(server.done(&dev2, single_req), Completed::Requested { placed: false });
+    assert_eq!(server.done(&dev1, b2), Completed::Batch);
+    assert!(queue_of(&server, &dev2).is_empty());
+    // Placement ownership from Batch 1 is intact: the requester can still cancel Glass Orchard.
+    let cancel = begun(server.call(&dev1, begin(9, cancelled())));
+    assert_eq!(server.done(&dev1, cancel), Completed::Cancelled);
+    lidarr.assert_no_write_overlap();
 }
 
 #[test]
-fn parked_batch_never_blocks_same_accounts_next_batch_or_single_and_shows_waiting_for_you() {
+fn parked_batch_allows_single_holds_next_batch_and_distinguishes_device_in_queue() {
     let lidarr = MockLidarr::start();
-    let (server, [admin, member, _]) = TestServer::start("c75-r8-parked", Some(endpoint(lidarr.address)));
+    lock(&lidarr.state).mutation_delay_ms = 20;
+    let (server, [admin, member, _]) = TestServer::start("c75-w1-f5-parked", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
     let dev1 = server.redeem(member, 2, "");
     let dev2 = server.sign_in(SignInCredential::Password {
@@ -3258,34 +3301,309 @@ fn parked_batch_never_blocks_same_accounts_next_batch_or_single_and_shows_waitin
     }, 3, "");
     let offer = server.offer(&dev2);
 
-    // Batch 1 has an ambiguous/unresolved line -> parks at stage = PARKED.
+    // Batch 1 parks at stage = PARKED.
     let b1 = begun(server.call(&dev1, begin(1, Change::Batch {
         singles: false,
         lines: vec![BatchLine { artist: "Quillon Vane".into(), album: String::new(), song: "First Light".into() }],
     })));
-    waiting_for("device 2 sees WaitingForYou for parked batch", || {
-        queue_of(&server, &dev2).iter().any(|i| {
-            i.job == b1 && i.kind == QueuedKind::Batch && i.state == QueueState::WaitingForYou { pending: 1, total: 1 }
+    // F5: dev1 (submitting session) gets can_resolve=true; dev2 (other device) gets can_resolve=false!
+    waiting_for("parked batch visible with per-device can_resolve", || {
+        queue_of(&server, &dev1).iter().any(|i| {
+            i.job == b1 && i.state == QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true }
+        }) && queue_of(&server, &dev2).iter().any(|i| {
+            i.job == b1 && i.state == QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: false }
         })
     });
 
-    // While Batch 1 sits PARKED, BOTH a 2nd batch and a single Request of the same account run immediately!
+    // W1: While Batch 1 sits PARKED, a 2nd batch WAITS behind it, while a single Request runs!
     let b2 = begun(server.call(&dev1, begin(2, Change::Batch {
         singles: false,
         lines: vec![BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() }],
     })));
     let single = begun(server.call(&dev2, begin(1, Change::Request { offer })));
-    assert_eq!(server.done(&dev1, b2), Completed::Batch);
-    assert!(matches!(server.done(&dev2, single), Completed::Requested { .. }));
-    // Batch 1 is still parked and visible to Device 2.
-    assert!(queue_of(&server, &dev2).iter().any(|i| {
-        i.job == b1 && i.state == QueueState::WaitingForYou { pending: 1, total: 1 }
-    }));
+    assert_eq!(server.done(&dev2, single), Completed::Requested { placed: true });
+    thread::sleep(Duration::from_millis(120));
+    assert!(matches!(server.call(&dev1, Call::After { job: b2 }), Answer::Working));
+    assert!(queue_of(&server, &dev2).iter().any(|i| i.job == b2 && i.state == QueueState::BatchQueued { total: 1 }));
 
-    // Resolving Batch 1 resumes and finishes it cleanly.
+    // Resolving Batch 1 lets Batch 1 finish and THEN Batch 2 run and finish.
     assert!(matches!(server.call(&dev1, Call::ResolveBatchLine { job: b1, index: 0, release: None }), Answer::BatchResolutionAccepted));
     assert_eq!(server.done(&dev1, b1), Completed::Batch);
+    assert_eq!(server.done(&dev1, b2), Completed::Batch);
     assert!(queue_of(&server, &dev2).is_empty());
+    lidarr.assert_no_write_overlap();
+}
+
+#[test]
+fn batch_outage_while_health_ok_bounds_at_three_returns_pre_and_post_write_and_across_restart() {
+    // Part A: pre-write batch failure (album/lookup 504 while /system/status is 200) -> 3 returns then fails & unblocks Batch 2.
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).fail_album_lookup = true;
+    let (server, [admin, member, _]) = TestServer::start("c75-f3-batch", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line.clone()] })));
+    let b2 = begun(server.call(&member, begin(2, Change::Batch { singles: false, lines: vec![line.clone()] })));
+    for attempt in 1..=3usize {
+        lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", attempt);
+        waiting_for("batch returned to QUEUED", || {
+            queue_of(&server, &member).iter().any(|i| i.job == b1 && i.state == QueueState::BatchQueued { total: 1 })
+        });
+        probe_now(&server);
+    }
+    assert_eq!(server.outcome(&member, b1), Err(Refusal::LidarrUnavailable));
+    assert!(matches!(server.call(&member, Call::BatchLines { job: b1, after: None }),
+        Answer::BatchLines { lines, .. } if matches!(lines[0].progress, BatchLineProgress::Failed { reason: Refusal::LidarrUnavailable, .. })));
+    // Lift the 504 fault -> Batch 2 (which waited behind b1) immediately runs and finishes!
+    lock(&lidarr.state).fail_album_lookup = false;
+    probe_now(&server);
+    assert_eq!(server.done(&member, b2), Completed::Batch);
+
+    // Part B: post-write MAY_HAVE_CHANGED recovery failure while health is 200 -> 3 recovery returns then NotDealtWith.
+    lock(&lidarr.state).second_artist = true;
+    lock(&lidarr.state).monitored = false;
+    lock(&lidarr.state).other_monitored = false;
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
+    let b3 = begun(server.call(&member, begin(3, Change::Batch {
+        singles: false,
+        lines: vec![line.clone(), coast],
+    })));
+    lidarr.wait_for_call("PUT album/monitor");
+    // Group 1 wrote (stage == MAY_HAVE_CHANGED); fail group 2's GET album?artistId=6 with 504 on all 4 attempts while health stays 200.
+    lock(&lidarr.state).fail_album_list = true;
+    lidarr.hold_response(None);
+    for attempt in 1..=3usize {
+        waiting_for("post-write return count incremented", || {
+            let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+            let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b3).unwrap()], |r| r.get(0)).unwrap();
+            decode::<Plan>(&work).unwrap().returns as usize >= attempt
+        });
+        probe_now(&server);
+    }
+    assert_eq!(server.outcome(&member, b3), Err(Refusal::NotDealtWith));
+    // Line 0 was already confirmed Done (ownership preserved); unworked line 1 failed with NotDealtWith.
+    assert!(matches!(server.call(&member, Call::BatchLines { job: b3, after: None }),
+        Answer::BatchLines { lines, .. }
+            if matches!(lines[0].progress, BatchLineProgress::Done { .. })
+            && matches!(lines[1].progress, BatchLineProgress::Failed { reason: Refusal::NotDealtWith, .. })));
+    lock(&lidarr.state).fail_album_list = false;
+    let b5 = begun(server.call(&member, begin(5, Change::Batch { singles: false, lines: vec![line] })));
+    assert_eq!(server.done(&member, b5), Completed::Batch);
+}
+
+#[test]
+fn restart_between_f3_returns_persists_count_and_started_pre_write_resumes() {
+    let lidarr = MockLidarr::start();
+    let (mut server, [admin, member, _]) = TestServer::start_child("c75-f3-restart", lidarr.address);
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    lock(&lidarr.state).fail_album_lookup = true;
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+
+    let b1 = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line] })));
+    lidarr.wait_for_call("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane");
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    waiting_for("returns persisted at 1 before restart", || {
+        let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b1).unwrap()], |r| r.get(0)).unwrap();
+        decode::<Plan>(&work).unwrap().returns == 1
+    });
+
+    // Restart server between return 1 and return 2: returns MUST increment to 2 (not reset to 1)!
+    server.kill_child();
+    server.launch(lidarr.address);
+    lidarr.wait_for_calls("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane", 2);
+    waiting_for("returns incremented to 2 after restart", || {
+        let work: Vec<u8> = db.query_row("SELECT work FROM requests_jobs WHERE id = ?1", [row_id(b1).unwrap()], |r| r.get(0)).unwrap();
+        decode::<Plan>(&work).unwrap().returns == 2
+    });
+
+    // Lift fault, restart once more -> b1 succeeds cleanly; also verify STARTED pre-write single resumes after cut.
+    lock(&lidarr.state).fail_album_lookup = false;
+    server.kill_child();
+    server.launch(lidarr.address);
+    assert_eq!(server.done(&member, b1), Completed::Batch);
+
+    // Cut a single job after claim (STARTED) and BEFORE its first write (held on GET artist).
+    let offer = server.offer(&member);
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", "/api/v1/artist")));
+    let s1 = begun(server.call(&member, begin(2, Change::Request { offer })));
+    lidarr.wait_for_call("GET artist");
+    let stage: i64 = db.query_row("SELECT stage FROM requests_jobs WHERE id = ?1", [row_id(s1).unwrap()], |r| r.get(0)).unwrap();
+    assert_eq!(stage, STARTED);
+    server.kill_child();
+    lidarr.hold_response(None);
+    server.launch(lidarr.address);
+    assert!(matches!(server.done(&member, s1), Completed::Requested { .. }));
+}
+
+#[test]
+fn may_have_changed_single_recovers_ownership_when_switched_off_or_signed_out() {
+    // F4(i): single wrote PUT album/monitor, server died before commit, then while Lidarr was down
+    // admin switched Requests off (case 1) or member signed out (case 2). Recovery MUST still
+    // run before access/session checks so ownership is committed.
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 2);
+    let (mut server, [admin, one, two]) = TestServer::start_child("c75-f4-recover", lidarr.address);
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let one = server.redeem(one, 2, "");
+    let two = server.redeem(two, 3, "");
+    let offers1 = offers_extra(&server, &one);
+
+    // Case 1: switch Requests off while `one`'s job is MAY_HAVE_CHANGED and Lidarr is down.
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j1 = begun(server.call(&one, begin(1, Change::Request { offer: offers1[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    server.kill_child();
+    lock(&lidarr.state).status_down = true;
+    lidarr.hold_response(None);
+    server.launch(lidarr.address);
+    server.set_switch(&page, &one, false);
+    lock(&lidarr.state).status_down = false;
+    server.kill_child();
+    server.launch(lidarr.address);
+    server.set_switch(&page, &one, true);
+    assert_eq!(server.done(&one, j1), Completed::Requested { placed: true });
+    assert!(matches!(server.call(&one, Call::AskedHistory { after: None }),
+        Answer::AskedHistory { rows, .. } if rows.len() == 1 && rows[0].release == offers1[0].0));
+    let c1 = begun(server.call(&one, begin(9, Change::Cancel { album: LidarrNumber::new(101).unwrap(), release: offers1[0].0.clone() })));
+    assert_eq!(server.done(&one, c1), Completed::Cancelled);
+
+    // Case 2: sign out `two`'s session while `two`'s job is MAY_HAVE_CHANGED and Lidarr is down.
+    let offers2 = offers_extra(&server, &two);
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let j2 = begun(server.call(&two, begin(1, Change::Request { offer: offers2[1].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    server.kill_child();
+    lock(&lidarr.state).status_down = true;
+    lidarr.hold_response(None);
+    server.launch(lidarr.address);
+    let sign_out = account::encode(&account::SignOut {
+        head: RequestHead { speaks: SPEAKS, restore: two.restore },
+        request_id: account::RequestId::new(1).unwrap(),
+        revoke: None,
+    }).unwrap();
+    assert_eq!(server.post(account::SIGN_OUT, Some(&two.signed_in), "", sign_out.bytes()).0, 200);
+    lock(&lidarr.state).status_down = false;
+    server.kill_child();
+    server.launch(lidarr.address);
+    let two_fresh = server.sign_in(SignInCredential::Password {
+        email: two.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 4, "");
+    assert_eq!(server.done(&two_fresh, j2), Completed::Requested { placed: true });
+    assert!(matches!(server.call(&two_fresh, Call::AskedHistory { after: None }),
+        Answer::AskedHistory { rows, .. } if rows.len() == 1 && rows[0].release == offers2[1].0));
+}
+
+#[test]
+fn claimed_single_rechecks_access_and_session_immediately_before_first_write() {
+    // F4(ii): single job is already claimed (STARTED) and waiting for self.mutation behind
+    // another account's job. Switching Requests off or signing out before its first write
+    // MUST abort before any Lidarr write and fail cleanly with SwitchedOff / NotSignedIn.
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 3);
+    let (server, [admin, blocker, victim]) = TestServer::start("c75-f4-prewrite", Some(endpoint(lidarr.address)));
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let blocker = server.redeem(blocker, 2, "");
+    let victim = server.redeem(victim, 3, "");
+    let offers_b = offers_extra(&server, &blocker);
+    let offers_v = offers_extra(&server, &victim);
+    let backend = server.accounts.as_ref().unwrap().backend;
+    let (waiting, waited) = std::sync::mpsc::channel();
+    lock(&MUTATION_WAITS).insert(backend, waiting);
+    let _watch = MutationsObserved(backend);
+
+    // Hold blocker's monitor write so victim's job gets claimed (STARTED) and blocks on self.mutation.
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let b_job = begun(server.call(&blocker, begin(1, Change::Request { offer: offers_b[0].clone() })));
+    lidarr.wait_for_call("PUT album/monitor");
+    let v_job = begun(server.call(&victim, begin(1, Change::Request { offer: offers_v[1].clone() })));
+    assert_eq!(waited.recv_timeout(Duration::from_secs(4)).unwrap(), row_id(v_job).unwrap());
+
+    // Switch Requests off for victim while v_job is already STARTED & waiting for mutation!
+    server.set_switch(&page, &victim, false);
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&blocker, b_job), Completed::Requested { placed: true });
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    waiting_for("v_job failed SwitchedOff before first write", || {
+        let row: (i64, Option<String>) = db.query_row(
+            "SELECT stage, result FROM requests_jobs WHERE id = ?1", [row_id(v_job).unwrap()],
+            |r| Ok((r.get(0).unwrap(), r.get(1).unwrap())),
+        ).unwrap();
+        row.0 == FINISHED && matches!(row.1.as_deref().and_then(|t| read_job_result(t).ok()), Some(JobResult::Failed(Refusal::SwitchedOff)))
+    });
+    // Victim's album (102) was NEVER written to Lidarr!
+    assert_eq!(lock(&lidarr.state).monitored_order, [101]);
+
+    // Same check for sign-out while STARTED & waiting for mutation!
+    server.set_switch(&page, &victim, true);
+    let victim_other = server.sign_in(SignInCredential::Password {
+        email: victim.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 5, "");
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let b2 = begun(server.call(&blocker, begin(2, Change::Request { offer: offers_b[1].clone() })));
+    lidarr.wait_for_calls("PUT album/monitor", 2);
+    let v2 = begun(server.call(&victim, begin(2, Change::Request { offer: offers_v[2].clone() })));
+    assert_eq!(waited.recv_timeout(Duration::from_secs(4)).unwrap(), row_id(v2).unwrap());
+    let sign_out = account::encode(&account::SignOut {
+        head: RequestHead { speaks: SPEAKS, restore: victim.restore },
+        request_id: account::RequestId::new(1).unwrap(),
+        revoke: None,
+    }).unwrap();
+    assert_eq!(server.post(account::SIGN_OUT, Some(&victim.signed_in), "", sign_out.bytes()).0, 200);
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&blocker, b2), Completed::Requested { placed: true });
+    assert_eq!(server.outcome(&victim_other, v2), Err(Refusal::NotSignedIn));
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102]);
+}
+
+#[test]
+fn failed_add_artist_is_not_hidden_by_newer_album_request_of_same_artist() {
+    // F8: a failed AddArtist row is keyed by (QueuedKind::Artist, artist_id) and MUST NOT be
+    // superseded by a newer album Request for the same artist.
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("c75-f8", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    let accounts = server.accounts.as_ref().unwrap().clone();
+    let actor_id = member.signed_in.person.id;
+    let restore = member.restore;
+    let failed_artist = runtime().block_on(accounts.desk.ask(move |keeper| {
+        let at = keeper.clock(now()).effective();
+        let text = serde_json::to_string(&FinishedJob { finished_ms: at, result: JobResult::Failed(Refusal::LidarrUnavailable) }).unwrap();
+        let change = encode(&Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() }).unwrap();
+        let plan = encode(&Plan { binding: [0; 32], revision: 0, artist: None, offers: Vec::new(), listed: Vec::new(), added_artist: None, placements: Vec::new(), prepared_batch: None, returns: 3 }).unwrap();
+        keeper.write_data(now(), |tx| {
+            tx.execute(
+                "INSERT INTO requests_jobs (restore, account, session, request, change, work, stage, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![sql(restore).unwrap(), sql(actor_id.get()).unwrap(), 1i64, 888u64.to_be_bytes().as_slice(), change, plan, FINISHED, text],
+            )?;
+            Ok((job_id(tx.last_insert_rowid()).unwrap(), true))
+        }).unwrap()
+    })).unwrap();
+
+    // Newer album Request for an album by the same ARTIST succeeds: failed AddArtist stays visible!
+    let album_job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    assert_eq!(server.done(&member, album_job), Completed::Requested { placed: true });
+    let shown = queue_of(&server, &member);
+    assert!(shown.iter().any(|i| i.job == failed_artist && i.kind == QueuedKind::Artist
+        && i.state == QueueState::Failed { reason: Refusal::LidarrUnavailable }));
+
+    // A newer AddArtist for the SAME artist DOES supersede the old failed AddArtist row!
+    assert!(matches!(server.call(&member, Call::FindArtists { search: Search::new("Quillon Vane").unwrap(), after: None }), Answer::FoundArtists { .. }));
+    let retry = begun(server.call(&member, begin(2, Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() })));
+    assert!(matches!(server.done(&member, retry), Completed::ArtistAdded { .. }));
+    assert!(!queue_of(&server, &member).iter().any(|i| i.job == failed_artist));
 }
 
 #[test]

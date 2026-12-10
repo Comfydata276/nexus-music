@@ -955,7 +955,7 @@ impl AskedRelease {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueuedKind {
     Album,
@@ -972,7 +972,7 @@ pub enum QueueState {
     Queued,
     BatchWorking { added: u16, total: u16 },
     BatchQueued { total: u16 },
-    WaitingForYou { pending: u16, total: u16 },
+    WaitingForYou { pending: u16, total: u16, can_resolve: bool },
     Failed { reason: Refusal },
 }
 
@@ -982,7 +982,12 @@ impl QueueState {
         match self {
             Self::BatchWorking { added, total } => Some(format!("{added} of {total} added")),
             Self::BatchQueued { total } => Some(format!("queued: {total} to add")),
-            Self::WaitingForYou { pending, .. } => Some(format!("waiting for you: {pending} to choose")),
+            Self::WaitingForYou { pending, can_resolve: true, .. } => {
+                Some(format!("waiting for you: {pending} to choose"))
+            }
+            Self::WaitingForYou { can_resolve: false, .. } => {
+                Some("waiting for a choice on another device".to_owned())
+            }
             Self::Working | Self::Queued | Self::Failed { .. } => None,
         }
     }
@@ -1012,7 +1017,7 @@ impl QueuedItem {
             QueueState::BatchQueued { total } => {
                 self.kind == QueuedKind::Batch && total > 0 && usize::from(total) <= BATCH_MAX_LINES
             }
-            QueueState::WaitingForYou { pending, total } => {
+            QueueState::WaitingForYou { pending, total, .. } => {
                 self.kind == QueuedKind::Batch && pending > 0 && pending <= total && usize::from(total) <= BATCH_MAX_LINES
             }
             QueueState::Working | QueueState::Queued => self.kind != QueuedKind::Batch,
@@ -2552,7 +2557,8 @@ mod tests {
         for (state, text) in [
             (QueueState::BatchWorking { added: 7, total: 20 }, Some("7 of 20 added")),
             (QueueState::BatchQueued { total: 20 }, Some("queued: 20 to add")),
-            (QueueState::WaitingForYou { pending: 3, total: 20 }, Some("waiting for you: 3 to choose")),
+            (QueueState::WaitingForYou { pending: 3, total: 20, can_resolve: true }, Some("waiting for you: 3 to choose")),
+            (QueueState::WaitingForYou { pending: 3, total: 20, can_resolve: false }, Some("waiting for a choice on another device")),
         ] {
             assert_eq!(state.batch_summary().as_deref(), text);
             let row = QueuedItem {
@@ -2566,8 +2572,8 @@ mod tests {
             QueueState::BatchWorking { added: 21, total: 20 },
             QueueState::BatchWorking { added: 0, total: 0 },
             QueueState::BatchQueued { total: BATCH_MAX_LINES as u16 + 1 },
-            QueueState::WaitingForYou { pending: 0, total: 5 },
-            QueueState::WaitingForYou { pending: 6, total: 5 },
+            QueueState::WaitingForYou { pending: 0, total: 5, can_resolve: true },
+            QueueState::WaitingForYou { pending: 6, total: 5, can_resolve: false },
             QueueState::Working,
         ] {
             let bad = QueuedItem {
