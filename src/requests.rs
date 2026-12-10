@@ -11,6 +11,7 @@ use crate::app_nexus_calls::{self as calls, Context};
 
 pub(crate) mod batch;
 pub(crate) mod fill;
+pub(crate) mod queue;
 pub(crate) mod upgrade;
 
 static SINGLES: AtomicBool = AtomicBool::new(true);

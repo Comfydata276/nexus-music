@@ -242,6 +242,7 @@ export global App {
     in property <string> playing-source;
     // Requests are switched on, so there's a page for them.
     in property <bool> requests;
+    in property <string> requests-status;
     in property <bool> queue-open;
     // The queue is open over the page, in a window too narrow to have it beside the page.
     // (Kept apart from `queue-open`, which is remembered: a queue left open in a wide
@@ -291,10 +292,14 @@ export global Search {
 
 // The page currently shown in the main panel.
 export struct BatchRequestLine { title: string, detail: string }
+export struct RequestQueueRow { title: string, detail: string }
 
 export global View {
     in property <string> server-batch-notice;
     in property <[BatchRequestLine]> server-batch-lines;
+    in property <[RequestQueueRow]> queue-rows;
+    in property <[RequestQueueRow]> failed-queue-rows;
+    in property <string> queue-error;
     in property <bool> loading;
     in property <string> error;
     // The header is drawn from what was clicked; the rest of the page is still loading.

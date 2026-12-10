@@ -1727,6 +1727,7 @@ impl Controller {
             self.requests_was_visible.set(true);
             self.requests_ticks.set(0);
             crate::requests::refresh();
+            crate::requests::queue::WORKER.wake();
         }
         // Coming back to the app: see what's happened on other devices meanwhile.
         self.look_elsewhere();
@@ -2317,6 +2318,8 @@ impl Controller {
 
     pub(crate) fn requests_source_changed(self: &Rc<Self>, changed: bool) {
         let connection = crate::requests::current();
+        crate::requests::queue::WORKER.set_scope(connection.as_ref().and_then(|c| c.server().map(|(ctx, _, _)| ctx)), changed && self.requests_window_visible());
+        self.apply_queue_ui();
         self.remember_requests(connection.is_some(), crate::requests::account_status() == crate::requests::wire::APP_DISABLED);
         let kept = self.requests_kept();
         let app = self.ui.global::<ui::App>();
@@ -2338,6 +2341,27 @@ impl Controller {
             self.show(route, scroll, true, None);
         }
         self.reload_requests();
+    }
+
+    fn apply_queue_ui(&self) {
+        let (proj, err) = crate::requests::queue::WORKER.snapshot(crate::requests::queue::current_scope());
+        let rows = |list: Vec<crate::requests::wire::QueueRow>| ModelRc::new(VecModel::from(
+            list.into_iter().map(|r| ui::RequestQueueRow { title: r.title.into(), detail: r.detail.into() }).collect::<Vec<_>>()
+        ));
+        let view = self.ui.global::<ui::View>();
+        view.set_queue_rows(rows(proj.in_progress));
+        view.set_failed_queue_rows(rows(proj.failed));
+        view.set_queue_error(err.unwrap_or_default().into());
+        self.ui.global::<ui::App>().set_requests_status(proj.sidebar.into());
+    }
+    pub(crate) fn queue_changed(
+        self: &Rc<Self>, scope: Option<crate::app_nexus_calls::Context>, live_changed: bool, recovered: bool,
+    ) {
+        let cur = crate::requests::queue::current_scope();
+        if !crate::requests::queue::same_scope(cur, scope) { return; }
+        self.apply_queue_ui();
+        if live_changed && cur.is_some() { self.reload_requests(); }
+        if recovered && cur.is_some() { crate::requests::refresh(); }
     }
 
     fn leave_requests(self: &Rc<Self>) {
@@ -2720,6 +2744,11 @@ impl Controller {
         }
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
+        let scope = crate::requests::queue::current_scope();
+        let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
+        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::busy_message().is_some(), on_requests, ticks) {
+            crate::requests::queue::WORKER.wake();
+        }
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
             self.requests_ticks.set(0);
             crate::requests::refresh();
@@ -3501,6 +3530,7 @@ impl Controller {
             // (Kept while unverified, with no connection: drawn at once with its words, C34.)
             Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
+                if self.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
                 view.set_error("".into());
                 view.set_loading(true);
                 crate::requests::refresh();

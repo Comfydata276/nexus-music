@@ -1030,6 +1030,47 @@ impl QueuedItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRow { pub job: JobId, pub title: String, pub detail: String }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueProjection { pub in_progress: Vec<QueueRow>, pub failed: Vec<QueueRow>, pub sidebar: String }
+
+/// Project server `Call::Queue` rows into Requests page sections and sidebar label.
+pub fn project_queue(items: &[QueuedItem]) -> QueueProjection {
+    let mut out = QueueProjection::default();
+    for item in items {
+        let cancel = item.kind == QueuedKind::Cancel;
+        let title = if item.kind == QueuedKind::Batch { "List of albums" }
+            else if !item.title.is_empty() { &item.title }
+            else if cancel { "Taking an album off the list" }
+            else if !item.artist.is_empty() { &item.artist }
+            else { "Request" }.to_owned();
+        let label = |s: String| if !item.artist.is_empty() && !matches!(item.kind, QueuedKind::Artist | QueuedKind::Batch) {
+            format!("{} · {s}", item.artist)
+        } else { s };
+        let (list, detail) = match item.state {
+            QueueState::Working => (&mut out.in_progress, label(if cancel { "Working on it now" } else { "Adding now" }.into())),
+            QueueState::Queued => (&mut out.in_progress, label("Queued".into())),
+            QueueState::BatchWorking { added, total } => (&mut out.in_progress, format!("{added} of {total} added")),
+            QueueState::BatchQueued { total } => (&mut out.in_progress, format!("Queued · {total} to add")),
+            QueueState::WaitingForYou { pending, can_resolve: true, .. } => (&mut out.in_progress, format!("Looking up releases · {pending} left")),
+            QueueState::WaitingForYou { can_resolve: false, .. } => (&mut out.in_progress, "Waiting for the device that started it. Open Nexus Music there to carry on.".into()),
+            QueueState::Failed { reason } => {
+                let why = if reason == Refusal::LidarrUnavailable {
+                    "Requests couldn't be reached in time. Request it again.".to_owned()
+                } else {
+                    reason.app_sentence().into_owned()
+                };
+                (&mut out.failed, if cancel { label(format!("Couldn't be taken off the list · {why}")) } else { label(why) })
+            }
+        };
+        list.push(QueueRow { job: item.job, title, detail });
+    }
+    out.sidebar = if out.in_progress.is_empty() { "Requests".into() } else { format!("Requests ({})", out.in_progress.len()) };
+    out
+}
+
 /// POST to [`ADMIN_ATTRIBUTION`] only after the browser marker, exact Origin,
 /// live AdminPage session and current admin authority pass the shared admin gate.
 /// The snapshot is bound to that page session, including on continuations.
@@ -3850,5 +3891,85 @@ mod app_policy_tests {
         let twice = AppBatchResolution::Ready { release: Some(mbid), sends: 2 };
         assert!(matches!(app_batch_step(Some(&twice)), AppBatchStep::Wait));
         assert!(matches!(app_batch_step(Some(&AppBatchResolution::Accepted)), AppBatchStep::Wait));
+    }
+
+    #[test]
+    fn queue_projection_covers_every_state_duplicates_prior_failures_and_empty() {
+        let job = |n| JobId(NonZeroU64::new(n).unwrap());
+        let alb1 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000001").unwrap();
+        let alb2 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000002").unwrap();
+        let art1 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000010").unwrap();
+        let empty = project_queue(&[]);
+        assert!(empty.in_progress.is_empty() && empty.failed.is_empty());
+        assert_eq!(empty.sidebar, "Requests");
+
+        let item = |n, kind, release, artist_id, title: &str, artist: &str, state| QueuedItem {
+            job: job(n), kind, release, artist_id, title: title.into(), artist: artist.into(), cover: String::new(), state,
+        };
+        let items = vec![
+            item(1, QueuedKind::Batch, None, None, "", "", QueueState::WaitingForYou { pending: 2, total: 20, can_resolve: true }),
+            item(2, QueuedKind::Batch, None, None, "", "", QueueState::WaitingForYou { pending: 1, total: 5, can_resolve: false }),
+            item(3, QueuedKind::Batch, None, None, "", "", QueueState::BatchWorking { added: 7, total: 20 }),
+            item(4, QueuedKind::Album, Some(alb1.clone()), None, "Glass Orchard", "Quillon Vane", QueueState::Working),
+            item(5, QueuedKind::Album, Some(alb1.clone()), None, "Glass Orchard", "Quillon Vane", QueueState::Queued),
+            item(6, QueuedKind::Batch, None, None, "", "", QueueState::BatchQueued { total: 14 }),
+            item(7, QueuedKind::Artist, None, Some(art1.clone()), "", "Paper Tides", QueueState::Queued),
+            item(8, QueuedKind::Album, Some(alb2.clone()), None, "Cinder Pier", "Quillon Vane", QueueState::Failed { reason: Refusal::NotAmongReleases }),
+            item(9, QueuedKind::Batch, None, None, "", "", QueueState::Failed { reason: Refusal::NotDealtWith }),
+        ];
+        let proj = project_queue(&items);
+        assert_eq!(proj.sidebar, "Requests (7)");
+        assert_eq!(proj.in_progress.len(), 7, "duplicate rows for alb1 stay unfolded (C2)");
+        assert_eq!(proj.in_progress[0], QueueRow { job: job(1), title: "List of albums".into(), detail: "Looking up releases · 2 left".into() });
+        assert_eq!(proj.in_progress[1], QueueRow { job: job(2), title: "List of albums".into(), detail: "Waiting for the device that started it. Open Nexus Music there to carry on.".into() });
+        assert_eq!(proj.in_progress[2], QueueRow { job: job(3), title: "List of albums".into(), detail: "7 of 20 added".into() });
+        assert_eq!(proj.in_progress[3], QueueRow { job: job(4), title: "Glass Orchard".into(), detail: "Quillon Vane · Adding now".into() });
+        assert_eq!(proj.in_progress[4], QueueRow { job: job(5), title: "Glass Orchard".into(), detail: "Quillon Vane · Queued".into() });
+        assert_eq!(proj.in_progress[5], QueueRow { job: job(6), title: "List of albums".into(), detail: "Queued · 14 to add".into() });
+        assert_eq!(proj.in_progress[6], QueueRow { job: job(7), title: "Paper Tides".into(), detail: "Queued".into() });
+        assert_eq!(proj.failed.len(), 2);
+        assert_eq!(proj.failed[0].detail, format!("Quillon Vane · {}", Refusal::NotAmongReleases.app_sentence()));
+        assert_eq!(proj.failed[1].title, "List of albums");
+        assert_eq!(proj.failed[1].detail, Refusal::NotDealtWith.app_sentence());
+        // Sidebar stays "Requests" when only failed rows exist.
+        assert_eq!(project_queue(&items[7..]).sidebar, "Requests");
+
+        // Extended table (F2/F3): untitled Cancel rows, LidarrUnavailable & LidarrCouldNotRestore
+        // terminal refusals, Queued vs Failed in both orders, prior failure interleaved among live
+        // rows, empty artist, and multi-release kinds.
+        let alb3 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000003").unwrap();
+        let alb4 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000004").unwrap();
+        let alb5 = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000005").unwrap();
+        let ext = project_queue(&[
+            item(10, QueuedKind::Cancel, Some(alb3.clone()), None, "", "", QueueState::Working),
+            item(11, QueuedKind::Cancel, Some(alb3.clone()), None, "", "", QueueState::Queued),
+            // Prior failure interleaved among live rows, plus Queued vs Failed in both orders.
+            item(12, QueuedKind::Album, Some(alb4.clone()), None, "Salt Harbor", "", QueueState::Failed { reason: Refusal::LidarrRefused }),
+            item(13, QueuedKind::Album, Some(alb4.clone()), None, "Salt Harbor", "", QueueState::Queued),
+            item(14, QueuedKind::Album, Some(alb5.clone()), None, "Drift Lantern", "", QueueState::Queued),
+            item(15, QueuedKind::Album, Some(alb5.clone()), None, "Drift Lantern", "", QueueState::Failed { reason: Refusal::LidarrUnavailable }),
+            item(16, QueuedKind::Cancel, Some(alb3.clone()), None, "", "", QueueState::Failed { reason: Refusal::AskedByOthers }),
+            item(17, QueuedKind::Releases, Some(alb1.clone()), None, "", "", QueueState::Queued),
+            item(18, QueuedKind::Releases, Some(alb1.clone()), None, "Harbor Mist", "Harbor Bells", QueueState::Working),
+            item(19, QueuedKind::Album, Some(alb2.clone()), None, "Linen Coast", "Quillon Vane", QueueState::Failed { reason: Refusal::LidarrCouldNotRestore }),
+            item(20, QueuedKind::Album, Some(alb3.clone()), None, "Iron Kite", "Alder Shore", QueueState::Failed { reason: Refusal::LidarrUnavailable }),
+            item(21, QueuedKind::Cancel, Some(alb3.clone()), None, "", "", QueueState::Failed { reason: Refusal::LidarrUnavailable }),
+        ]);
+        assert_eq!(ext.sidebar, "Requests (6)");
+        assert_eq!(ext.in_progress[0], QueueRow { job: job(10), title: "Taking an album off the list".into(), detail: "Working on it now".into() });
+        assert_eq!(ext.in_progress[1], QueueRow { job: job(11), title: "Taking an album off the list".into(), detail: "Queued".into() });
+        assert_eq!(ext.in_progress[2], QueueRow { job: job(13), title: "Salt Harbor".into(), detail: "Queued".into() });
+        assert_eq!(ext.in_progress[3], QueueRow { job: job(14), title: "Drift Lantern".into(), detail: "Queued".into() });
+        assert_eq!(ext.in_progress[4], QueueRow { job: job(17), title: "Request".into(), detail: "Queued".into() });
+        assert_eq!(ext.in_progress[5], QueueRow { job: job(18), title: "Harbor Mist".into(), detail: "Harbor Bells · Adding now".into() });
+        assert_eq!(ext.failed.len(), 6);
+        assert_eq!(ext.failed[0], QueueRow { job: job(12), title: "Salt Harbor".into(), detail: Refusal::LidarrRefused.app_sentence().into_owned() });
+        assert_eq!(ext.failed[1], QueueRow { job: job(15), title: "Drift Lantern".into(), detail: "Requests couldn't be reached in time. Request it again.".into() });
+        assert_eq!(ext.failed[2], QueueRow { job: job(16), title: "Taking an album off the list".into(), detail: format!("Couldn't be taken off the list · {}", Refusal::AskedByOthers.app_sentence()) });
+        assert_eq!(ext.failed[3], QueueRow { job: job(19), title: "Linen Coast".into(), detail: format!("Quillon Vane · {}", Refusal::LidarrCouldNotRestore.app_sentence()) });
+        assert_eq!(ext.failed[4], QueueRow { job: job(20), title: "Iron Kite".into(), detail: "Alder Shore · Requests couldn't be reached in time. Request it again.".into() });
+        assert_eq!(ext.failed[5], QueueRow { job: job(21), title: "Taking an album off the list".into(), detail: "Couldn't be taken off the list · Requests couldn't be reached in time. Request it again.".into() });
+        // app_sentence itself stays unchanged for live outages elsewhere (F2).
+        assert_eq!(Refusal::LidarrUnavailable.app_sentence(), APP_UNAVAILABLE);
     }
 }
