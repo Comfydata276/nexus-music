@@ -90,8 +90,13 @@ fn hand_logins(things: &[Do]) -> Vec<u64> {
 
 /// Start a verified signed-in Phone client at `t0`, optionally already in use.
 fn start_verified(count: u64, in_use: bool) -> (Client, u64, u64) {
+    start_verified_as(DeviceKind::Phone, count, in_use)
+}
+
+/// The same, as a device of this kind.
+fn start_verified_as(kind: DeviceKind, count: u64, in_use: bool) -> (Client, u64, u64) {
     let mut client = Client::default();
-    let app = App { version: Version { major: 0, minor: 41, patch: 0 }, kind: DeviceKind::Phone, device_name: Name::new("Phone").unwrap() };
+    let app = App { version: Version { major: 0, minor: 41, patch: 0 }, kind, device_name: Name::new("Phone").unwrap() };
     let u0 = client.start_with_line_at(app, kept_signed_in(count), START_MS, &given(START_MS));
     let generation = u0.things.iter().find_map(|t| match t { Do::Hand(Hand::Login { generation, .. }) => Some(*generation), _ => None }).unwrap();
     let hello_id = u0.things.iter().find_map(|t| match t { Do::Ask(a) if a.url.ends_with(proto::HELLO) => Some(a.id), _ => None }).unwrap();
@@ -517,4 +522,96 @@ fn c80_check_now_is_one_check_under_cores_limit() {
     };
     assert_eq!(press(&mut client, at - 1_000), 0);
     assert_eq!(press(&mut client, at), 1);
+}
+
+/// C82, the reader's second account in item 3 of 11 Dec: "after seeing the notice, lose Wi-Fi,
+/// let the first renewal after reconnection fail, then let a retry return the same count: the
+/// notice goes off and on again with the same words". On the phone it does: the network coming
+/// back (`Network { up }`) renews a login the backend had nothing newer for, once more (6.3 step
+/// 5). The Windows app never sends `Network`: a change of network path, or a wake from sleep, is
+/// `TransportChanged`, which never renews it, so with the backend unreachable and then back the
+/// notice stays on with the same words, and nothing could tell it twice.
+#[test]
+fn c82_only_the_network_coming_back_turns_the_no_newer_notice_off_and_on() {
+    /// How the backend answers: not at all, or as it does (a music login: the same count, or
+    /// for the first one asked, `fail_music`, not at all).
+    struct Backend { up: bool, fail_music: bool, music_asks: usize }
+    type Seen = Vec<(bool, Option<String>)>;
+    fn drive(client: &mut Client, things: Vec<Do>, now: u64, server: &mut Backend, seen: &mut Seen) {
+        let unreached = |ask| Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } };
+        let mut asks: Vec<Ask> = things.into_iter().filter_map(|t| match t { Do::Ask(a) => Some(a), _ => None }).collect();
+        while let Some(a) = asks.pop() {
+            let event = if !server.up {
+                unreached(a.id)
+            } else if a.url.ends_with(proto::HELLO) {
+                let body = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &["accounts"]).unwrap().to_json().into_bytes();
+                Happened::Answered { ask: a.id, status: 200, body: AnswerBody::new(body) }
+            } else if a.url.ends_with(account::LIST_DEVICES) {
+                Happened::Answered { ask: a.id, status: 200, body: AnswerBody::new(devices_reply(4)) }
+            } else if a.url.ends_with(account::MUSIC_LOGIN) {
+                server.music_asks += 1;
+                if std::mem::take(&mut server.fail_music) {
+                    unreached(a.id)
+                } else {
+                    Happened::Answered { ask: a.id, status: 200, body: AnswerBody::new(music_reply(4)) }
+                }
+            } else {
+                unreached(a.id)
+            };
+            let u = client.happened_with_line(event, now, &given(now));
+            seen.push((attention(client), music_words(client)));
+            asks.extend(u.things.into_iter().filter_map(|t| match t { Do::Ask(a) => Some(a), _ => None }));
+        }
+    }
+    fn raised(kind: DeviceKind) -> (Client, String, u64) {
+        let (mut client, generation, mut now) = start_verified_as(kind, 4, true);
+        let settled = refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+        now = settled.next_ms.unwrap();
+        client.happened_with_line(Happened::Wake, now, &given(now));
+        client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+        assert!(attention(&client), "core's own check refused: raised");
+        let words = music_words(&client).unwrap();
+        (client, words, now)
+    }
+    /// The network goes for five minutes (nothing reaches the backend), with `gone` and `back`
+    /// told as the device tells them, then comes back, the first renewal failing if one is
+    /// asked; five minutes more.
+    fn walk(kind: DeviceKind, gone: Happened, back: Happened) -> (String, Seen, usize) {
+        let (mut client, no_newer, mut now) = raised(kind);
+        let mut seen = vec![(attention(&client), music_words(&client))];
+        let mut backend = Backend { up: false, fail_music: true, music_asks: 0 };
+        let u = client.happened_with_line(gone, now, &given(now));
+        drive(&mut client, u.things, now, &mut backend, &mut seen);
+        for _ in 0..30 {
+            now += 10_000;
+            let u = client.happened_with_line(Happened::Tick, now, &given(now));
+            drive(&mut client, u.things, now, &mut backend, &mut seen);
+        }
+        backend.up = true;
+        now += 1_000;
+        let u = client.happened_with_line(back, now, &given(now));
+        drive(&mut client, u.things, now, &mut backend, &mut seen);
+        for _ in 0..30 {
+            now += 10_000;
+            let u = client.happened_with_line(Happened::Tick, now, &given(now));
+            drive(&mut client, u.things, now, &mut backend, &mut seen);
+            if backend.music_asks == 1 {
+                // The phone's retry: the network seen up again.
+                let u = client.happened_with_line(Happened::Network { up: true }, now, &given(now));
+                drive(&mut client, u.things, now, &mut backend, &mut seen);
+            }
+        }
+        (no_newer, seen, backend.music_asks)
+    }
+
+    // The phone: off with other words, then on again with the same ones.
+    let (no_newer, seen, asks) = walk(DeviceKind::Phone, Happened::Network { up: false }, Happened::Network { up: true });
+    assert_eq!(asks, 2, "renewed once more as the network came back, and once again after that failed");
+    let off = seen.iter().position(|(on, words)| !on && words.as_deref() != Some(no_newer.as_str())).expect("off, with other words");
+    assert!(seen[off..].iter().any(|(on, words)| *on && words.as_deref() == Some(no_newer.as_str())), "then on again, the same words: {seen:?}");
+
+    // Windows: the same network change is a change of path, then another.
+    let (no_newer, seen, asks) = walk(DeviceKind::Pc, Happened::TransportChanged, Happened::TransportChanged);
+    assert_eq!(asks, 0, "a login the backend had nothing newer for is not renewed again on Windows");
+    assert!(seen.iter().all(|(on, words)| *on && words.as_deref() == Some(no_newer.as_str())), "the notice stays on, with the same words: {seen:?}");
 }
