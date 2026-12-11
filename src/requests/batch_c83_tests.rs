@@ -9,7 +9,45 @@ fn line(song: &str) -> serde_json::Value { json!({ "artist": "Wren Hollow", "alb
 fn album(n: u64) -> BatchAlbum { BatchAlbum { offer: OfferName(mbid(n)), title: format!("Album {n}"), artist: "Wren Hollow".into() } }
 fn row(index: u16, progress: BatchLineProgress) -> BatchLineView { BatchLineView { index, placed: false, progress } }
 fn write(file: &Path, lists: serde_json::Value) { std::fs::write(file, serde_json::to_vec(&lists).unwrap()).unwrap(); }
+fn fill(song: &str, playlist: &str) -> serde_json::Value {
+    json!([{ "playlist": playlist, "playlist_name": playlist, "title": song, "artists": ["Wren Hollow"], "seconds": 180, "added": 1 }])
+}
 fn words(view: &View) -> Vec<String> { view.lines.iter().map(|l| format!("{}: {}", l.title, l.detail)).collect() }
+
+/// The decoder of 0.41.26 (`git show 2cdd513b:src/requests/batch.rs`, and its
+/// `AppBatchResolution` from `2cdd513b:core/src/nexus/requests.rs`), copied as it was. The leaf
+/// types it names (`JobId`, `MusicBrainzId`, `BatchLine`, `Fill`) have not changed since.
+mod v0_41_26 {
+    use std::collections::{BTreeMap, BTreeSet};
+    use nexus_core::nexus::requests::{BatchLine, JobId, MusicBrainzId};
+    use serde::Deserialize;
+
+    #[derive(Deserialize, Debug)]
+    #[allow(dead_code)]
+    pub enum Resolution {
+        Started,
+        Ready { release: Option<MusicBrainzId>, sends: u8 },
+        Accepted,
+    }
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    pub struct Saved {
+        pub request: u64,
+        pub submitting_session: u64,
+        pub job: Option<JobId>,
+        pub singles: bool,
+        pub lines: Vec<BatchLine>,
+        pub resolution: BTreeMap<u16, Resolution>,
+        #[serde(default)] pub fills: Vec<Vec<crate::asked::Fill>>,
+        #[serde(default)] pub exported_fills: BTreeSet<u16>,
+        #[serde(default)] pub legacy: bool,
+    }
+    /// Its `read_list`: the list, or the one-list shape before it; anything else is unreadable.
+    pub fn read_list(bytes: &[u8]) -> Result<Vec<Saved>, String> {
+        serde_json::from_slice(bytes).or_else(|list: serde_json::Error| serde_json::from_slice::<Saved>(bytes).map(|o| vec![o])
+            .map_err(|_| format!("0.41.26 can't read it: {list}")))
+    }
+}
 
 /// Part 1: the PC was closed while a line's look-up ran; it is opened again while the server
 /// still wants that line. The look-up is done again and its release sent, not an empty answer.
@@ -108,5 +146,78 @@ fn c83_an_answer_never_confirmed_reads_so_with_the_hint() {
     ]);
     assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed.");
     drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Part 3: a file this build writes with a late line, a line cut off once, a line given up
+/// and another live list (with its playlist fills) beside them is read whole by 0.41.26.
+#[test]
+fn c83_a_file_with_late_and_cut_off_lines_is_read_by_0_41_26() {
+    let dir = temp_dir("c83-old-reader");
+    let file = dir.join("batch.json");
+    write(&file, json!([
+        { "request": 9303, "submitting_session": 5, "job": 34, "singles": false,
+          "lines": [line("S0"), line("S1"), line("S2")], "resolution": {}, "fills": [], "exported_fills": [] },
+        { "request": 9304, "submitting_session": 5, "job": 35, "singles": true,
+          "lines": [line("T0")], "resolution": { "0": { "Ready": { "release": mbid(5), "sends": 1 } } },
+          "fills": [fill("T0", "Night Drive")], "exported_fills": [] },
+    ]));
+    // S0: the server refuses the answer as late.
+    let mut list = read_list(&file).unwrap();
+    settle(&file, &mut list, 0, 0, |_, _| None, |_| Err(RequestError::Refused(Refusal::NotAllowed))).unwrap();
+    // S1: cut off, met again and cut off again (the file as each look-up left it); S2 the same,
+    // then given up.
+    for (index, cuts) in [(1u16, 2), (2, 2)] {
+        for _ in 0..cuts {
+            let mut list = read_list(&file).unwrap();
+            let mut left = None;
+            settle(&file, &mut list, 0, index, |_, _| { left = Some(std::fs::read(&file).unwrap()); None }, |_| Ok(())).unwrap();
+            if let Some(left) = left { std::fs::write(&file, left).unwrap(); }
+        }
+    }
+    let mut list = read_list(&file).unwrap();
+    settle(&file, &mut list, 0, 2, |_, _| None, |_| Ok(())).unwrap();
+    let old = v0_41_26::read_list(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(old.len(), 2, "both lists read");
+    assert_eq!(old[1].job, Some(job(35)));
+    assert_eq!(old[1].fills[0][0].playlist, "Night Drive", "the other list's playlist fill is read");
+    assert!(matches!(old[1].resolution.get(&0), Some(v0_41_26::Resolution::Ready { sends: 1, .. })));
+    assert!(matches!(old[0].resolution.get(&0), Some(v0_41_26::Resolution::Accepted)), "late: {:?}", old[0].resolution);
+    assert!(matches!(old[0].resolution.get(&1), Some(v0_41_26::Resolution::Started)), "cut off: {:?}", old[0].resolution);
+    assert!(matches!(old[0].resolution.get(&2), Some(v0_41_26::Resolution::Accepted)), "given up: {:?}", old[0].resolution);
+    let here = read_list(&file).unwrap();
+    assert_eq!([0, 1, 2].map(|i| here[0].note(i)), [
+        Note { cut_off: 0, missed: true }, Note { cut_off: 1, missed: false }, Note { cut_off: 1, missed: true },
+    ], "what 0.41.26 passes over is kept here");
+    let rows: Vec<_> = (0..3).map(|i| row(i, BatchLineProgress::NotFound)).collect();
+    assert!(render_lines(&here[0], &rows).iter().all(|l| l.detail == "Wren Hollow · Missed while this PC was away"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Part 3: files written by 0.41.26 (three values) and by 4740096f (which may hold a bare
+/// "Late") load here; once this build has written such a file again, 0.41.26 reads it, and a
+/// late line still reads as missed here.
+#[test]
+fn c83_files_from_0_41_26_and_4740096f_load_and_are_written_back_readable() {
+    let dir = temp_dir("c83-old-files");
+    let file = dir.join("batch.json");
+    let old_resolution = json!({ "0": "Started", "1": { "Ready": { "release": mbid(6), "sends": 1 } }, "2": "Accepted" });
+    let written_by = [("0.41.26", old_resolution.clone()), ("4740096f", json!({ "0": "Late", "1": "Accepted" }))];
+    for (by, resolution) in written_by {
+        write(&file, json!([
+            { "request": 9305, "submitting_session": 5, "job": 36, "singles": false,
+              "lines": [line("S0"), line("S1"), line("S2")], "resolution": resolution, "fills": [], "exported_fills": [] },
+            { "request": 9306, "submitting_session": 5, "job": 37, "singles": false,
+              "lines": [line("T0")], "resolution": {}, "fills": [fill("T0", "Night Drive")], "exported_fills": [] },
+        ]));
+        let list = read_list(&file).unwrap_or_else(|e| panic!("written by {by}: {e}"));
+        assert_eq!(list.len(), 2, "{by}");
+        record_list(&file, &list).unwrap();
+        let old = v0_41_26::read_list(&std::fs::read(&file).unwrap()).unwrap_or_else(|e| panic!("written by {by}, then here: {e}"));
+        assert_eq!(old[1].fills[0][0].playlist, "Night Drive", "{by}");
+        let again = read_list(&file).unwrap();
+        let first = render_lines(&again[0], &[row(0, BatchLineProgress::NotFound)]);
+        assert_eq!(first[0].detail, "Wren Hollow · Missed while this PC was away", "{by}: line 0 (Started or Late)");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

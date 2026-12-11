@@ -13,8 +13,8 @@ use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
     BatchLine, BatchLineProgress, BatchLineView, Change, JobId, MusicBrainzId, Progress, QueueState,
-    QueuedItem, Refusal, RequestError, TransportError, app_batch_import_again, app_batch_next,
-    app_batch_not_found,
+    QueuedItem, Refusal, RequestError, TransportError, app_batch_import_again, app_batch_kept,
+    app_batch_next, app_batch_not_found,
 };
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +40,16 @@ struct Saved {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] notes: BTreeMap<u16, Note>,
 }
 impl Saved {
+    /// A bare "Late" (as 4740096f saved it) is kept as 0.41.26 reads it from the next write on.
+    fn keep_late_as_0_41_26_reads(&mut self) {
+        let late: Vec<u16> = self.resolution.iter().filter(|(_, r)| matches!(r, Resolution::Late)).map(|(&i, _)| i).collect();
+        for index in late { self.keep(index, Resolution::Late); }
+    }
+    fn keep(&mut self, index: u16, kept: Resolution) {
+        let (kept, note) = app_batch_kept(kept, self.note(index));
+        self.resolution.insert(index, kept);
+        self.set_note(index, note);
+    }
     fn note(&self, index: u16) -> Note { self.notes.get(&index).copied().unwrap_or_default() }
     fn set_note(&mut self, index: u16, note: Note) {
         if note.is_empty() { self.notes.remove(&index); } else { self.notes.insert(index, note); }
@@ -95,7 +105,9 @@ pub(crate) fn submit(context: Context, folder: PathBuf, wants: Vec<Want>, single
 fn path(folder: &Path, c: Context) -> PathBuf { folder.join(format!("requests-{}-{}-{}.json", c.backend.to_hex(), c.account.get(), c.restore)) }
 fn read_list(file: &Path) -> Result<Vec<Saved>, String> {
     match std::fs::read(file) {
-        Ok(b) => serde_json::from_slice(&b).or_else(|_| serde_json::from_slice::<Saved>(&b).map(|mut o| { o.legacy = true; vec![o] })).map_err(|_| "Couldn't read this PC's saved batch.".into()),
+        Ok(b) => serde_json::from_slice(&b).or_else(|_| serde_json::from_slice::<Saved>(&b).map(|mut o| { o.legacy = true; vec![o] }))
+            .map(|mut list: Vec<Saved>| { list.iter_mut().for_each(Saved::keep_late_as_0_41_26_reads); list })
+            .map_err(|_| "Couldn't read this PC's saved batch.".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(_) => Err("Couldn't read this PC's saved batch.".into()),
     }
@@ -161,7 +173,7 @@ fn settle(
     record_list(file, list)?;
     match send(release) {
         Ok(()) => { list[idx].resolution.insert(index, Resolution::Accepted); record_list(file, list) }
-        Err(RequestError::Refused(Refusal::NotAllowed)) => { list[idx].resolution.insert(index, Resolution::Late); record_list(file, list) }
+        Err(RequestError::Refused(Refusal::NotAllowed)) => { list[idx].keep(index, Resolution::Late); record_list(file, list) }
         Err(RequestError::Transport(_)) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
@@ -1540,7 +1552,8 @@ mod tests {
             ops.on_lines = Box::new(move |_, _| {
                 if closed.load(Ordering::SeqCst) {
                     let kept = read_list(&file).unwrap();
-                    after_refusal.lock().unwrap().get_or_insert(matches!(kept[0].resolution.get(&0), Some(Resolution::Accepted)));
+                    // C83: kept as 0.41.26 reads it (Accepted), with the note that it was missed.
+                    after_refusal.lock().unwrap().get_or_insert(matches!(kept[0].resolution.get(&0), Some(Resolution::Accepted)) && !kept[0].note(0).missed);
                     return Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NotFound }]);
                 }
                 Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NeedsResolution }])
@@ -1557,7 +1570,7 @@ mod tests {
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
         worker.set_scope(Some(c), dir.clone());
         wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
-        assert_eq!(*after_refusal.lock().unwrap(), Some(false), "a refused reply must not be kept as accepted");
+        assert_eq!(*after_refusal.lock().unwrap(), Some(false), "a refused reply must not be kept as plainly accepted");
         assert_eq!(sends.load(Ordering::SeqCst), 1, "a refused reply is never sent again");
         let view = worker.view(c);
         assert_eq!(c77_words(&view), ["S0: Wren Hollow · Missed while this PC was away"]);

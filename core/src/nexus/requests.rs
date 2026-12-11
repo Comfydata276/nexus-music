@@ -1939,7 +1939,8 @@ pub enum AppBatchResolution {
     Started,
     Ready { release: Option<MusicBrainzId>, sends: u8 },
     Accepted,
-    /// The server refused the answer: the line had closed before it arrived.
+    /// The server refused the answer: the line had closed before it arrived. 0.41.26 can't read
+    /// it: an app keeping notes saves it as [`app_batch_kept`] says.
     Late,
 }
 
@@ -1970,14 +1971,24 @@ pub struct AppBatchNote {
     /// was left, while one ran) and met again while the server still wanted the line.
     #[serde(default)]
     pub cut_off: u8,
-    /// The answer this app gave stands for no look-up (given up after a second cut-off), so a
-    /// line the server ends as not found was missed, not not found.
+    /// The answer this app gave stands for no look-up (given up after a second cut-off, or
+    /// refused as late), so a line the server ends as not found was missed, not not found.
     #[serde(default)]
     pub missed: bool,
 }
 
 impl AppBatchNote {
     pub fn is_empty(&self) -> bool { *self == Self::default() }
+}
+
+/// C83: a resolution and its note in the shape 0.41.26 reads: a reply refused as late is kept as
+/// answered (`Accepted`: never sent again, as `Late` was) with the note that it was missed.
+/// A bare `Late`, as 4740096f saved it, is read the same way.
+pub fn app_batch_kept(kept: AppBatchResolution, note: AppBatchNote) -> (AppBatchResolution, AppBatchNote) {
+    match kept {
+        AppBatchResolution::Late => (AppBatchResolution::Accepted, AppBatchNote { missed: true, ..note }),
+        other => (other, note),
+    }
 }
 
 /// C83: the next step for a line the server still wants, and the note to keep before taking it.
@@ -4084,6 +4095,24 @@ mod app_policy_tests {
         assert_eq!(app_batch_import_again([Truly, Missed]), Some("Import the playlist again to finish the albums that were missed."));
         assert_eq!(app_batch_import_again([Unconfirmed]), Some("Import the playlist again to finish the albums whose look-up couldn't be confirmed."));
         assert_eq!(app_batch_import_again([Missed, Truly, Unconfirmed]), Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."));
+    }
+
+    /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was
+    /// missed; it still reads as missed and is never sent again. Every other value is kept as is.
+    #[test]
+    fn a_late_reply_is_kept_as_0_41_26_reads_and_still_reads_missed() {
+        use AppBatchResolution::*;
+        let (kept, note) = app_batch_kept(Late, AppBatchNote::default());
+        assert!(matches!(kept, Accepted));
+        assert_eq!(note, AppBatchNote { cut_off: 0, missed: true });
+        assert_eq!(serde_json::to_string(&kept).unwrap(), r#""Accepted""#);
+        assert_eq!(app_batch_not_found(&BatchLineProgress::NotFound, Some(&kept), note), Some(AppBatchNotFound::Missed));
+        assert!(matches!(app_batch_next(Some(&kept), note).0, AppBatchStep::Wait), "never sent again");
+        let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000105").unwrap();
+        let once = AppBatchNote { cut_off: 1, missed: false };
+        assert_eq!(app_batch_kept(Started, once).1, once);
+        assert!(matches!(app_batch_kept(Ready { release: Some(mbid.clone()), sends: 1 }, once).0, Ready { release: Some(r), sends: 1 } if r == mbid));
+        assert!(matches!(app_batch_kept(Accepted, once), (Accepted, n) if n == once));
     }
 
     #[test]
