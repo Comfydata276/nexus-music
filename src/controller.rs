@@ -2748,6 +2748,10 @@ impl Controller {
             self.requests_check_ticks.set(0);
             return;
         }
+        // C80b: a music notice told while the window was hidden, and still on, is told now.
+        if crate::nexus::MUSIC_NOTICE_OWED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.toast_note(self.ui.global::<ui::Settings>().get_nexus_music());
+        }
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();

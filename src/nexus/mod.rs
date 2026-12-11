@@ -34,6 +34,7 @@ mod live;
 mod signin;
 pub(crate) use signin::stats_overview_supported;
 pub(crate) use signin::carried_over_to;
+pub(crate) use signin::MUSIC_NOTICE_OWED;
 pub mod vault;
 
 /// How the program is told it is a look, and at what.
@@ -833,7 +834,7 @@ mod tests {
         // machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
         // server told (C32: one step of the machine, as a refusal is; nothing waits on it), and
         // whether the folder had before the backend went to an account (C61 F1: a read of the
-        // decision, kept or this run's).
+        // decision, kept or this run's), and a music notice owed at the window's show (C80b).
         let seams = [
             "crate::nexus::vault::forget_legacy_passwords",
             "crate::nexus::trace",
@@ -842,6 +843,7 @@ mod tests {
             "crate::nexus::offline_is",
             "crate::nexus::person_waiting",
             "crate::nexus::carried_over_to",
+            "crate::nexus::MUSIC_NOTICE_OWED",
         ];
         for (name, text) in paths {
             let mut text = text.to_string();

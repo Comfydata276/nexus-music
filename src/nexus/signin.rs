@@ -355,6 +355,12 @@ static MUSIC_NOTICE_ON: AtomicBool = AtomicBool::new(false);
 fn music_notice_due(was_on: bool, on: bool, words_changed: bool) -> bool {
     on && (!was_on || words_changed)
 }
+/// C80b: the notice was told while the window was not shown, and is still on: the window's
+/// tick tells it once when the window is shown again (from the tray, or no longer minimised).
+pub(crate) static MUSIC_NOTICE_OWED: AtomicBool = AtomicBool::new(false);
+fn music_notice_owed(owed: bool, told_unseen: bool, on: bool) -> bool {
+    on && (owed || told_unseen)
+}
 /// The music login the player holds: its number and the generation it was handed under.
 /// A refusal carries back the pair of the login refused (`music_refused`), not this.
 static HANDED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
@@ -2176,9 +2182,9 @@ fn show(shown: Shown) {
     settings.set_nexus_signed_in_as(shown.signed_in_as.clone().unwrap_or_default().into());
     let music_message = shown.music.as_deref().unwrap_or_default();
     let was_on = MUSIC_NOTICE_ON.swap(shown.music_needs_attention, Ordering::SeqCst);
-    if music_notice_due(was_on, shown.music_needs_attention, settings.get_nexus_music() != music_message) && app.get_signed_in() {
-        crate::controller::with(|ctl| ctl.toast_note(music_message));
-    }
+    let told = music_notice_due(was_on, shown.music_needs_attention, settings.get_nexus_music() != music_message) && app.get_signed_in();
+    let unseen = told && crate::controller::with(|ctl| { ctl.toast_note(music_message); !ctl.window_shown() }).unwrap_or(false);
+    MUSIC_NOTICE_OWED.store(music_notice_owed(MUSIC_NOTICE_OWED.load(Ordering::SeqCst), unseen, shown.music_needs_attention), Ordering::SeqCst);
     settings.set_nexus_music(music_message.into());
     let rows: Vec<ui::DeviceRow> = shown
         .devices
@@ -3041,9 +3047,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// C78 (F4): every check core asks for is answered, whatever becomes of the rest of its
-    /// list: here the list stops at a keep that does not hold, and there is no window to find
-    /// the login on. Core is told "no answer" for it all the same, once.
     /// C80: the notice is told once when core raises it, even when its words were shown
     /// already (no newer one: Settings says so at once, the notice comes after core's check).
     #[test]
@@ -3055,6 +3058,25 @@ mod tests {
         assert!(!music_notice_due(false, false, true) && !music_notice_due(true, false, true), "never while off");
     }
 
+    /// C80b: a notice told while the window was hidden (music playing from the tray) is owed
+    /// at the window's next show while it stays on; not once it has gone off; told once only.
+    #[test]
+    fn a_notice_told_in_a_hidden_window_is_owed_at_the_next_show() {
+        assert!(music_notice_owed(false, true, true), "told unseen: owed");
+        assert!(!music_notice_owed(false, false, true), "told where it was seen, or not told: not owed");
+        assert!(music_notice_owed(true, false, true), "still on, no show yet: still owed");
+        assert!(!music_notice_owed(true, false, false), "gone off before the show: not owed");
+        assert!(!music_notice_owed(false, true, false), "never while off");
+        // At the show it is taken (`swap(false)`): told once, then nothing at the shows after.
+        let mut owed = music_notice_owed(false, true, true);
+        let told_at_shows: Vec<bool> = (0..3).map(|_| std::mem::replace(&mut owed, false)).collect();
+        assert_eq!(told_at_shows, [true, false, false]);
+        assert!(!music_notice_owed(owed, false, true), "and it stays taken while on");
+    }
+
+    /// C78 (F4): every check core asks for is answered, whatever becomes of the rest of its
+    /// list: here the list stops at a keep that does not hold, and there is no window to find
+    /// the login on. Core is told "no answer" for it all the same, once.
     #[test]
     fn every_check_core_asks_for_is_answered() {
         let (_one, dir, paths) = profile("check-music");
