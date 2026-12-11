@@ -1,7 +1,7 @@
 //! Single-writer server queue reader for the Requests page.
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
-use nexus_core::nexus::requests::{APP_UNAVAILABLE, JobId, QueueProjection, QueueState, QueuedItem, project_queue_shown};
+use nexus_core::nexus::requests::{APP_UNAVAILABLE, JobId, QueueProjection, QueueState, QueuedItem};
 use super::Context;
 
 #[derive(Default)]
@@ -75,10 +75,10 @@ impl QueueWorker {
     }
     pub(crate) fn snapshot(&self, scope: Option<Context>) -> (QueueProjection, Option<String>) {
         // The list this PC's own batch block shows is not also a row (C79). Read before the lock.
-        let shown = scope.and_then(|ctx| super::batch::view(ctx).job);
+        let shown = scope.map(super::batch::shown).unwrap_or_default();
         let st = self.shared.0.lock().unwrap();
         if scope.is_none() || !same_scope(st.cache.scope, scope) { return (QueueProjection::default(), None); }
-        (project_queue_shown(&st.cache.items, shown), st.cache.error.clone())
+        (super::batch::beside_block(&st.cache.items, &shown), st.cache.error.clone())
     }
     pub(crate) fn activity(&self, scope: Option<Context>) -> (bool, bool) {
         let st = self.shared.0.lock().unwrap();

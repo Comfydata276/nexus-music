@@ -288,3 +288,38 @@ fn c83b_a_late_answer_reads_too_late_when_the_app_was_running_and_missed_when_aw
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// Item 6: a list that failed and is shown in this PC's block, with its songs and why, is not
+/// also a row under "Didn't go through"; a failed list the block doesn't show still is.
+#[test]
+fn c83b_a_failed_list_in_the_block_is_not_also_under_didnt_go_through() {
+    let dir = temp_dir("c83b-one-place");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9326, "submitting_session": 5, "job": 71, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] },
+        { "request": 9327, "submitting_session": 5, "job": 72, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let items = vec![
+        qitem(job(71), QueueState::Failed { reason: Refusal::NotDealtWith }),
+        qitem(job(72), QueueState::BatchWorking { added: 0, total: 1 }),
+        qitem(job(99), QueueState::Failed { reason: Refusal::NotDealtWith }),
+    ];
+    let mut ops = StubOps::base();
+    {
+        let items = items.clone();
+        ops.on_queue = Box::new(move |_| Ok(items.clone()));
+    }
+    ops.on_after = Box::new(|_, j| Ok(if j == job(71) { Progress::Failed(Refusal::NotDealtWith) } else { Progress::Working }));
+    ops.on_lines = Box::new(|_, j| Ok(vec![row(0, if j == job(71) { BatchLineProgress::Done { album: album(16) } } else { BatchLineProgress::Waiting })]));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).lines.len() == 2, "list 71 failed beside 72");
+    let view = worker.view(c);
+    assert!(view.notice.contains(Refusal::NotDealtWith.app_sentence().as_ref()), "the block says why: {}", view.notice);
+    let page = beside_block(&items, &worker.shown(c));
+    assert_eq!(page.failed.iter().map(|r| r.job).collect::<Vec<_>>(), [job(99)], "71 is in the block, not a row too");
+    assert!(page.in_progress.is_empty(), "72 is in the block");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}

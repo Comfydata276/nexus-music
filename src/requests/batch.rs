@@ -17,7 +17,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, app_batch_kept_late};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_kept_late, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -111,6 +111,15 @@ pub(crate) fn view(context: Context) -> View { WORKER.view(context) }
 /// The Requests page showed `shown` (what `view` gave) in a window on screen.
 pub(crate) fn seen(context: Context, shown: &View) { WORKER.seen(context, shown); }
 pub(crate) fn active() -> bool { WORKER.active() }
+/// The list the block names (`view`'s job) and each list that ended in it.
+pub(crate) fn shown(context: Context) -> (Option<JobId>, Vec<JobId>) { WORKER.shown(context) }
+/// The queue for a page beside this PC's block, given what it `shown`. C83b: a list that failed
+/// reads in the block, with its songs and why, not also under "Didn't go through" while there.
+pub(crate) fn beside_block(items: &[QueuedItem], (live, ended): &(Option<JobId>, Vec<JobId>)) -> QueueProjection {
+    let mut page = project_queue_shown(items, *live);
+    page.failed.retain(|row| !ended.contains(&row.job));
+    page
+}
 pub(crate) fn set_scope(scope: Option<Context>, folder: PathBuf) { WORKER.set_scope(scope, folder); }
 pub(crate) fn submit(context: Context, folder: PathBuf, wants: Vec<Want>, singles: bool) { WORKER.submit(context, folder, wants, singles); }
 
@@ -528,6 +537,10 @@ impl BatchWorker {
         st.ended.iter_mut().filter(|(o, _, _)| o.same_session(context)).for_each(|(_, _, seen)| *seen = true);
     }
     fn active(&self) -> bool { self.shared.0.lock().unwrap().active }
+    fn shown(&self, context: Context) -> (Option<JobId>, Vec<JobId>) {
+        let st = self.shared.0.lock().unwrap();
+        (composed(&st, context).job, st.ended.iter().filter(|(o, _, _)| o.same_session(context)).filter_map(|(_, v, _)| v.job).collect())
+    }
 }
 /// The list being worked through, then each list that ended: their notices (each sentence once)
 /// and lines in that order, naming the working list, or else the last that ended.
