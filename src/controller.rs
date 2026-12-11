@@ -943,6 +943,11 @@ impl Controller {
     }
 
     #[cfg(test)]
+    pub(crate) fn install_test_window(self: &Rc<Self>) {
+        CONTROLLER.with(|slot| slot.replace(Some(self.clone())));
+    }
+
+    #[cfg(test)]
     pub(crate) fn release_test_window(&self) {
         CONTROLLER.with(|slot| slot.take());
     }
