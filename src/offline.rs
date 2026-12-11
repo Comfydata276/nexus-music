@@ -12,6 +12,14 @@ use crate::controller::{Controller, Route, with};
 use crate::subsonic::{ApiError, ApiResult, Client};
 use crate::ui;
 
+/// C81: whether the 15 s retry asks the music server now. Not with a refused sign-in: its ping
+/// goes unsent (design 6.3) and only notes the same fault again, which the Nexus server is sent
+/// and reads after, every 15 s. Core's check of it, or a newer one, asks again
+/// (`music_login_renewed`). A server out of reach is asked as ever.
+fn retry_due(refused: bool) -> bool {
+    !refused
+}
+
 /// Something to tell the server once it can be reached.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Pending {
@@ -323,7 +331,11 @@ impl Controller {
         if unreachable {
             // Keep trying quietly until it's back.
             self.reconnect_timer.start(slint::TimerMode::Repeated, Duration::from_secs(15), || {
-                with(|ctl| ctl.check_connection());
+                with(|ctl| {
+                    if retry_due(ctl.client().is_some_and(|client| client.refused())) {
+                        ctl.check_connection();
+                    }
+                });
             });
         } else {
             self.reconnect_timer.stop();
@@ -405,6 +417,18 @@ mod tests {
 
     fn ids(changes: &[Pending]) -> Vec<&str> {
         changes.iter().map(Pending::id).collect()
+    }
+
+    /// C81: a refused sign-in's ping goes unsent, so the 15 s retry does not ask again; it only
+    /// noted the same fault anew, and that note sent on to the Nexus server set off its reads
+    /// every 15 s without end. A server out of reach is still asked every 15 s.
+    #[test]
+    fn a_refused_sign_in_is_not_retried_every_15_seconds() {
+        let client = Client::new("http://127.0.0.1:1", "fixture", "fixture");
+        assert!(retry_due(client.refused()), "a server out of reach is asked again");
+        client.set_aside();
+        assert!(matches!(client.ping(), Err(ApiError::Network(text)) if text == crate::subsonic::REFUSED));
+        assert!(!retry_due(client.refused()), "a refused sign-in was asked again every 15 s");
     }
 
     #[test]
