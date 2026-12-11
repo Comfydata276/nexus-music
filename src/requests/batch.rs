@@ -495,8 +495,13 @@ mod tests {
         dir
     }
 
+    /// How long a test waits for something the worker is to do before failing with what it waited
+    /// for. Only a failure's limit: every wait ends as soon as its condition holds (milliseconds
+    /// on a quiet machine). 4 s ran out on 11 Dec beside a Wine walk (C81).
+    const PATIENCE: Duration = Duration::from_secs(30);
+
     fn wait_until(cond: impl Fn() -> bool, msg: &str) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + PATIENCE;
         while !cond() {
             assert!(Instant::now() < deadline, "{msg}");
             std::thread::sleep(Duration::from_millis(5));
@@ -634,11 +639,12 @@ mod tests {
         worker.submit(c, dir.clone(), vec![want("Quillon Vane", "Cinder Pier", "S3", "")], false);
         let file = path(&dir, c);
         wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 3 && l.iter().all(|s| s.job.is_some())), "all 3 lists begun");
+        // (The queue is woken just after each list is saved: waited for, not slept for.)
+        wait_until(|| ops.wakes.load(Ordering::SeqCst) >= 3, "the queue woken after each of the 3 Begins");
         std::thread::sleep(Duration::from_millis(60));
         // Queued jobs 2 and 3 MUST NOT have received batch_lines or after calls!
         assert!(lines_called.lock().unwrap().iter().all(|&j| j == job(1)), "queued lists got batch_lines: {:?}", *lines_called.lock().unwrap());
         assert!(after_called.lock().unwrap().is_empty(), "live lists got after: {:?}", *after_called.lock().unwrap());
-        assert!(ops.wakes.load(Ordering::SeqCst) >= 3);
         assert_eq!(ops.max_in_flight.load(Ordering::SeqCst), 1);
 
         // Complete all 3 -> file pruned & worker goes idle.
@@ -769,7 +775,7 @@ mod tests {
                 trace.lock().unwrap().push(format!("lookup:{}", line.song));
                 if line.song == "P0" {
                     let _ = l1_entered_tx.send(());
-                    let _ = l1_release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                    let _ = l1_release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 }
                 Some(mbid(7))
             });
@@ -784,7 +790,7 @@ mod tests {
         }
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(20), Duration::from_millis(30), Duration::from_millis(300));
         worker.set_scope(Some(c), dir.clone());
-        l1_entered_rx.recv_timeout(Duration::from_secs(2)).expect("parked lookup 0 started first");
+        l1_entered_rx.recv_timeout(PATIENCE).expect("parked lookup 0 started first");
         // Submit list 3 WHILE lookup 0 is in flight; release lookup 0 -> list 3 Begin MUST run before lookup 1!
         worker.submit(c, dir.clone(), vec![want("A", "Al3", "S3", "")], false);
         l1_release_tx.send(()).unwrap();
@@ -934,7 +940,7 @@ mod tests {
             let rel_rx = rel_rx.clone();
             ops.on_begin = Box::new(move |_, _, _| {
                 let _ = entered_tx.send(());
-                let _ = rel_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                let _ = rel_rx.lock().unwrap().recv_timeout(PATIENCE);
                 Err(RequestError::Refused(Refusal::Busy))
             });
         }
@@ -942,7 +948,7 @@ mod tests {
         let worker = BatchWorker::new(ops.clone(), Duration::from_millis(15), Duration::from_millis(30), Duration::from_millis(300));
         worker.set_scope(Some(a), dir.clone());
         worker.submit(a, dir.clone(), vec![want("A", "B", "S", "")], false);
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(PATIENCE).expect("A's Begin started");
         worker.set_scope(Some(b), dir.clone());
         rel_tx.send(()).unwrap();
         std::thread::sleep(Duration::from_millis(50));
