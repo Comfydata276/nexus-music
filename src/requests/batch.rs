@@ -13,7 +13,8 @@ use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
     BatchLine, BatchLineProgress, BatchLineView, Change, JobId, MusicBrainzId, Progress, QueueState,
-    QueuedItem, Refusal, RequestError, TransportError, app_batch_line_missed, app_batch_next,
+    QueuedItem, Refusal, RequestError, TransportError, app_batch_import_again, app_batch_next,
+    app_batch_not_found,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +24,6 @@ use super::{Context, calls};
 const SIGNED_OUT_ONE: &str = "You signed out during an import. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlist. Import the playlist again to finish it.";
 const SIGNED_OUT_MANY: &str = "You signed out during some imports. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlists. Import those playlists again to finish them.";
 const UNCONFIRMED_OLD: &str = "The previous sign-in ended before this PC could confirm the batch number.";
-const MISSED_HINT: &str = "Import the playlist again to finish the albums that were missed.";
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -115,15 +115,12 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
             Waiting => "Waiting".into(), NeedsResolution => "Finding the song's release".into(),
             Found { .. } => "Release found".into(), Asked { .. } => "Asked".into(),
             Done { .. } => "On the list".into(),
-            NotFound if line_missed(saved, row) => "Missed while this PC was away".into(),
-            NotFound => "Couldn't find a release".into(),
+            NotFound => app_batch_not_found(&row.progress, saved.resolution.get(&row.index), saved.note(row.index))
+                .map(|not_found| not_found.words("PC")).unwrap_or_default(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
         Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
     }).collect()
-}
-fn line_missed(saved: &Saved, row: &BatchLineView) -> bool {
-    row.progress == BatchLineProgress::NotFound && (saved.note(row.index).missed || app_batch_line_missed(&row.progress, saved.resolution.get(&row.index)))
 }
 fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows: &[BatchLineView]) -> Result<(), String> {
     let (mut exported, mut notes, now) = (Vec::new(), Vec::new(), chrono::Utc::now().timestamp());
@@ -309,8 +306,9 @@ impl Pass<'_> {
             Progress::Working => unreachable!(),
         };
         let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r));
-        if rows.iter().flatten().any(|r| line_missed(&list[idx], r)) {
-            notice = format!("{notice}\n{MISSED_HINT}");
+        let saved = &list[idx];
+        if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
+            notice = format!("{notice}\n{hint}");
         }
         self.drop_at(list, idx)?;
         if !legacy { self.propose(1, View { notice, lines, job: Some(job) }); }
@@ -1452,8 +1450,8 @@ mod tests {
 
     /// C77: a saved list written as today's app writes it (the old file shape) still loads.
     /// The server ended five lines as not found; the three this PC never got there read
-    /// "Missed while this PC was away", the answered one and the unknowable Ready one keep
-    /// today's words, and the finished list says to import the playlist again.
+    /// "Missed while this PC was away", the answered one keeps today's words, the Ready one
+    /// (never confirmed) reads so since C83, and the finished list says to import the playlist again.
     #[test]
     fn c77_lines_missed_while_away_read_so_and_the_finished_list_says_import_again() {
         let dir = temp_dir("c77-missed");
@@ -1483,10 +1481,10 @@ mod tests {
             "S0: Wren Hollow · Missed while this PC was away",
             "S1: Wren Hollow · Missed while this PC was away",
             "S2: Wren Hollow · Couldn't find a release",
-            "S3: Wren Hollow · Couldn't find a release",
+            "S3: Wren Hollow · Look-up couldn't be confirmed",
             "S4: Wren Hollow · On the list",
         ]);
-        assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed.");
+        assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed.");
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1992,9 +1992,66 @@ pub fn app_batch_next(kept: Option<&AppBatchResolution>, note: AppBatchNote) -> 
     }
 }
 
+/// C83: how a line the server ended as not found reads, from what this app kept of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppBatchNotFound {
+    /// This app looked, and its answer was taken: truly not found.
+    Truly,
+    /// Its look-up never reached the server from this app (closed or Offline past the server's
+    /// wait, refused as late, or given up after a second cut-off).
+    Missed,
+    /// An answer was made ready and never confirmed (its send failed, or the app ended before
+    /// the reply): whether the server had it before the line closed isn't known. Only the server
+    /// could tell, by saying for a not-found line whether it recorded an answer from the app.
+    Unconfirmed,
+}
+
+pub const APP_BATCH_NOT_FOUND: &str = "Couldn't find a release";
+pub const APP_BATCH_UNCONFIRMED: &str = "Look-up couldn't be confirmed";
+
+impl AppBatchNotFound {
+    /// The line's words. `device` names this device as its own words do ("PC", "phone").
+    pub fn words(self, device: &str) -> String {
+        match self {
+            Self::Truly => APP_BATCH_NOT_FOUND.into(),
+            Self::Missed => format!("Missed while this {device} was away"),
+            Self::Unconfirmed => APP_BATCH_UNCONFIRMED.into(),
+        }
+    }
+}
+
+/// C83: `None` for a line the server has not ended as not found.
+pub fn app_batch_not_found(progress: &BatchLineProgress, kept: Option<&AppBatchResolution>, note: AppBatchNote) -> Option<AppBatchNotFound> {
+    (*progress == BatchLineProgress::NotFound).then(|| {
+        if note.missed || app_batch_line_missed(progress, kept) {
+            AppBatchNotFound::Missed
+        } else if matches!(kept, Some(AppBatchResolution::Ready { .. })) {
+            AppBatchNotFound::Unconfirmed
+        } else {
+            AppBatchNotFound::Truly
+        }
+    })
+}
+
+/// C83: the line a finished import adds when any of its albums was missed or not confirmed.
+pub fn app_batch_import_again(lines: impl IntoIterator<Item = AppBatchNotFound>) -> Option<&'static str> {
+    let (mut missed, mut unconfirmed) = (false, false);
+    for line in lines {
+        missed |= line == AppBatchNotFound::Missed;
+        unconfirmed |= line == AppBatchNotFound::Unconfirmed;
+    }
+    match (missed, unconfirmed) {
+        (true, true) => Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."),
+        (true, false) => Some("Import the playlist again to finish the albums that were missed."),
+        (false, true) => Some("Import the playlist again to finish the albums whose look-up couldn't be confirmed."),
+        (false, false) => None,
+    }
+}
+
 /// A line the server ended as not found whose look-up never reached it from this app (closed
 /// or Offline past the server's wait, or refused as late) was missed, not truly not found.
-/// A sent answer never confirmed (Ready) cannot be told apart, so it keeps the not-found words.
+/// A sent answer never confirmed (Ready) cannot be told apart, so it keeps the not-found words
+/// (C83: [`app_batch_not_found`] reads it as not confirmed, and takes the note into account).
 pub fn app_batch_line_missed(progress: &BatchLineProgress, kept: Option<&AppBatchResolution>) -> bool {
     *progress == BatchLineProgress::NotFound
         && matches!(kept, None | Some(AppBatchResolution::Started | AppBatchResolution::Late))
@@ -3996,6 +4053,37 @@ mod app_policy_tests {
         assert!(matches!(app_batch_step(Some(&Started)), AppBatchStep::Send { release: None, sends: 1 }), "a client keeping no note: unchanged");
         assert_eq!(serde_json::to_string(&fresh).unwrap(), r#"{"cut_off":0,"missed":false}"#);
         assert_eq!(serde_json::from_str::<AppBatchNote>("{}").unwrap(), fresh, "every field may be left out");
+    }
+
+    /// C83: a not-found line reads from what this app kept of it: an answer never confirmed
+    /// (Ready) says so, a missed one says so (the note's "missed" too), and only an answer that
+    /// was taken reads "Couldn't find a release". The finished list's hint names what it covers.
+    #[test]
+    fn a_not_found_line_reads_from_what_this_app_kept_of_it() {
+        use AppBatchNotFound::*;
+        use AppBatchResolution::*;
+        let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000104").unwrap();
+        let (fresh, given_up) = (AppBatchNote::default(), AppBatchNote { cut_off: 1, missed: true });
+        let not_found = BatchLineProgress::NotFound;
+        let cases = [
+            (None, fresh, Missed), (Some(Started), fresh, Missed), (Some(Late), fresh, Missed),
+            (Some(Ready { release: None, sends: 1 }), fresh, Unconfirmed),
+            (Some(Ready { release: Some(mbid), sends: 2 }), fresh, Unconfirmed),
+            (Some(Ready { release: None, sends: 1 }), given_up, Missed),
+            (Some(Accepted), given_up, Missed),
+            (Some(Accepted), fresh, Truly),
+        ];
+        for (kept, note, reads) in cases {
+            assert_eq!(app_batch_not_found(&not_found, kept.as_ref(), note), Some(reads));
+        }
+        assert_eq!(app_batch_not_found(&BatchLineProgress::NeedsResolution, None, fresh), None);
+        assert_eq!(Truly.words("PC"), "Couldn't find a release");
+        assert_eq!(Missed.words("PC"), "Missed while this PC was away");
+        assert_eq!(Unconfirmed.words("PC"), "Look-up couldn't be confirmed");
+        assert_eq!(app_batch_import_again([Truly, Truly]), None);
+        assert_eq!(app_batch_import_again([Truly, Missed]), Some("Import the playlist again to finish the albums that were missed."));
+        assert_eq!(app_batch_import_again([Unconfirmed]), Some("Import the playlist again to finish the albums whose look-up couldn't be confirmed."));
+        assert_eq!(app_batch_import_again([Missed, Truly, Unconfirmed]), Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."));
     }
 
     #[test]

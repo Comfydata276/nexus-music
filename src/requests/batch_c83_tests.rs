@@ -81,3 +81,32 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     assert_eq!(lines[0].detail, "Wren Hollow · Missed while this PC was away");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Part 2: an answer saved as ready but never confirmed (its send failed, or the app ended
+/// before the reply) whose line the server then closed reads that its result couldn't be
+/// confirmed, with the hint; a missed line and a truly not-found one keep their own words.
+#[test]
+fn c83_an_answer_never_confirmed_reads_so_with_the_hint() {
+    let dir = temp_dir("c83-unconfirmed");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([{ "request": 9302, "submitting_session": 5, "job": 33, "singles": false,
+        "lines": [line("S0"), line("S1"), line("S2"), line("S3")],
+        "resolution": { "0": { "Ready": { "release": mbid(3), "sends": 2 } }, "1": { "Ready": { "release": null, "sends": 1 } }, "3": "Accepted" },
+        "fills": [], "exported_fills": [] }]));
+    let mut ops = StubOps::base();
+    ops.on_lines = Box::new(|_, _| Ok((0..4).map(|i| row(i, BatchLineProgress::NotFound)).collect()));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+    let view = worker.view(c);
+    assert_eq!(words(&view), [
+        "S0: Wren Hollow · Look-up couldn't be confirmed",
+        "S1: Wren Hollow · Look-up couldn't be confirmed",
+        "S2: Wren Hollow · Missed while this PC was away",
+        "S3: Wren Hollow · Couldn't find a release",
+    ]);
+    assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed or couldn't be confirmed.");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
