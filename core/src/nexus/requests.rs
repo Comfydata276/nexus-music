@@ -2042,6 +2042,8 @@ pub const APP_BATCH_NOT_FOUND: &str = "Couldn't find a release";
 pub const APP_BATCH_UNCONFIRMED: &str = "Look-up couldn't be confirmed";
 pub const APP_BATCH_LOOKUP_FAILED: &str = "Look-up failed";
 pub const APP_BATCH_TOO_LATE: &str = "Looked up too late";
+/// C83b: a finished list's sentence beside a list still worked through, so the two aren't taken for one.
+pub const APP_BATCH_ANOTHER_FINISHED: &str = "Another import has finished.";
 
 impl AppBatchNotFound {
     /// The line's words. `device` names this device as its own words do ("PC", "phone").

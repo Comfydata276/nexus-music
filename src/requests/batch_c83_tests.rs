@@ -264,7 +264,8 @@ fn c83_a_list_ending_beside_a_working_one_keeps_its_result() {
     wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).lines.len() == 2, "list 40 ended beside 41");
     let view = worker.view(c);
     assert_eq!(words(&view), ["T0: Wren Hollow · Waiting", "S0: Wren Hollow · Missed while this PC was away"]);
-    assert_eq!(view.notice, "Your Nexus server is working through this batch.\nThe request batch has finished.\nImport the playlist again to finish the albums that were missed.");
+    // C83b item 5: beside a list still worked through, the ended one is "another" import.
+    assert_eq!(view.notice, "Your Nexus server is working through this batch.\nAnother import has finished.\nImport the playlist again to finish the albums that were missed.");
     assert_eq!(view.job, Some(job(41)), "the working list is the one named for the page");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);

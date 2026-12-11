@@ -17,7 +17,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_WATCH_GAP_SECS, app_batch_kept_late};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, app_batch_kept_late};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -535,7 +535,9 @@ fn composed(st: &Coord, context: Context) -> View {
     let live = st.view.as_ref().filter(|(o, _)| o.same_session(context)).map(|(_, x)| x.clone());
     let mut view = live.clone().unwrap_or_default();
     for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
-        for sentence in ended.notice.lines().filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
+        // C83b: beside a list still worked through, one that ended is "another" import.
+        let words = ended.notice.lines().map(|s| if live.as_ref().is_some_and(|v| v.job.is_some()) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
+        for sentence in words.filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);
         }
