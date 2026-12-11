@@ -114,3 +114,128 @@ fn c83b_a_last_read_failing_for_half_an_hour_is_given_up() {
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Item 4a: a look-up that fails (MusicBrainz unreachable or turning callers away) is no answer:
+/// nothing is sent and the line is looked up again later. The failure neither counts as a
+/// cut-off nor clears one: a line cut off once, whose look-up then fails, is still given up
+/// at its next cut-off. While a look-up has failed in a pass (`down`), the others aren't tried.
+#[test]
+fn c83b_a_failed_look_up_is_not_answered_and_keeps_the_cut_off_cap() {
+    let dir = temp_dir("c83b-failed-settle");
+    let file = dir.join("batch.json");
+    let unreachable = || Err::<Option<MusicBrainzId>, String>("Couldn't reach MusicBrainz.".into());
+    for (cut_off_before, resolution) in [(0u8, json!({})), (1, json!({ "0": "Started" }))] {
+        write(&file, json!([{ "request": 9330, "submitting_session": 5, "job": 73, "singles": false,
+            "lines": [line("S0"), line("S1")], "resolution": resolution, "fills": [], "exported_fills": [] }]));
+        let mut list = read_list(&file).unwrap();
+        let mut down = false;
+        settle(&file, &mut list, 0, 0, &mut down, |_, _| unreachable(), |_| panic!("a failed look-up is answered")).unwrap();
+        assert!(down, "the pass's other look-ups wait");
+        settle(&file, &mut list, 0, 1, &mut down, |_, _| panic!("looked up while MusicBrainz is failing"), |_| panic!("answered")).unwrap();
+        let saved = read_list(&file).unwrap();
+        assert!(saved[0].resolution.is_empty(), "nothing kept as in flight or ready: {:?}", saved[0].resolution.keys());
+        assert_eq!([0, 1].map(|i| (saved[0].note(i).cut_off, saved[0].note(i).failed)), [(cut_off_before, true), (0, true)]);
+        let lines = render_lines(&saved[0], &[row(0, BatchLineProgress::NotFound), row(1, BatchLineProgress::NotFound)]);
+        assert!(lines.iter().all(|l| l.detail == "Wren Hollow · Look-up failed"), "{lines:?}");
+        // The next pass: cut off this time (the app ended inside the look-up) ...
+        let mut list = read_list(&file).unwrap();
+        let mut left = None;
+        settle(&file, &mut list, 0, 0, &mut false, |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(17))) }, |_| Err(RequestError::Transport(TransportError::Unreachable))).unwrap();
+        std::fs::write(&file, left.unwrap()).unwrap();
+        // ... and met again: a first cut-off is looked up again, a second given up.
+        let mut list = read_list(&file).unwrap();
+        let mut sent = Vec::new();
+        let mut looked = false;
+        settle(&file, &mut list, 0, 0, &mut false, |_, _| { looked = true; Ok(Some(mbid(18))) }, |release| { sent.push(release); Ok(()) }).unwrap();
+        assert_eq!((looked, sent), if cut_off_before == 0 { (true, vec![Some(mbid(18))]) } else { (false, vec![None]) }, "cut off {cut_off_before} time(s) before the failure");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 4a: MusicBrainz down for a while during a list, then up: nothing is answered while it
+/// is down, at most one look-up is tried a pass, and every song is then found and sent.
+#[test]
+fn c83b_musicbrainz_down_then_up_every_song_is_still_found() {
+    let dir = temp_dir("c83b-mb-back");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([{ "request": 9331, "submitting_session": 5, "job": 74, "singles": false,
+        "lines": [line("S0"), line("S1"), line("S2")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+    let (passes, lookups, mb_down) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(true)));
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let mut ops = StubOps::base();
+    {
+        let (passes, sent) = (passes.clone(), sent.clone());
+        ops.on_queue = Box::new(move |_| { passes.fetch_add(1, Ordering::SeqCst); Ok(if sent.lock().unwrap().len() < 3 {
+            vec![qitem(job(74), QueueState::WaitingForYou { pending: 3, total: 3, can_resolve: true })]
+        } else { vec![] }) });
+    }
+    {
+        let sent = sent.clone();
+        ops.on_lines = Box::new(move |_, _| {
+            let sent = sent.lock().unwrap();
+            Ok((0..3).map(|i| row(i, if sent.iter().any(|(j, _)| *j == i) { BatchLineProgress::Done { album: album(20 + u64::from(i)) } } else { BatchLineProgress::NeedsResolution })).collect())
+        });
+    }
+    {
+        let (lookups, mb_down) = (lookups.clone(), mb_down.clone());
+        ops.on_lookup = Box::new(move |l, _| {
+            lookups.fetch_add(1, Ordering::SeqCst);
+            if mb_down.load(Ordering::SeqCst) { Err("Couldn't reach MusicBrainz.".into()) } else { Ok(Some(mbid(if l.song == "S0" { 20 } else if l.song == "S1" { 21 } else { 22 }))) }
+        });
+    }
+    {
+        let sent = sent.clone();
+        ops.on_resolve = Box::new(move |_, _, index, release| { sent.lock().unwrap().push((index, release)); Ok(()) });
+    }
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| lookups.load(Ordering::SeqCst) >= 5, "five look-ups tried while MusicBrainz is down");
+    mb_down.store(false, Ordering::SeqCst);
+    let (tried_down, passes_down) = (lookups.load(Ordering::SeqCst), passes.load(Ordering::SeqCst));
+    assert!(tried_down <= passes_down, "at most one look-up a pass while down: {tried_down} in {passes_down} passes");
+    wait_until(|| !file.exists() && !worker.active(), "list ended");
+    let mut sent = sent.lock().unwrap().clone();
+    sent.sort_by_key(|(i, _)| *i);
+    assert_eq!(sent, [(0, Some(mbid(20))), (1, Some(mbid(21))), (2, Some(mbid(22)))], "nothing answered while down; every song found after");
+    assert!(words(&worker.view(c)).iter().all(|w| w.ends_with("On the list")));
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 4a: MusicBrainz down for the whole of the server's wait: the songs read "Look-up
+/// failed" (not "Couldn't find a release", as nothing was looked up), with the hint.
+#[test]
+fn c83b_musicbrainz_down_through_the_wait_reads_look_up_failed() {
+    let dir = temp_dir("c83b-mb-down");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([{ "request": 9332, "submitting_session": 5, "job": 75, "singles": false,
+        "lines": [line("S0"), line("S1")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+    let lookups = Arc::new(AtomicU64::new(0));
+    let mut ops = StubOps::base();
+    {
+        let lookups = lookups.clone();
+        ops.on_queue = Box::new(move |_| Ok(if lookups.load(Ordering::SeqCst) < 4 {
+            vec![qitem(job(75), QueueState::WaitingForYou { pending: 2, total: 2, can_resolve: true })]
+        } else { vec![] }));
+    }
+    {
+        let lookups = lookups.clone();
+        ops.on_lines = Box::new(move |_, _| { let waiting = lookups.load(Ordering::SeqCst) < 4;
+            Ok((0..2).map(|i| row(i, if waiting { BatchLineProgress::NeedsResolution } else { BatchLineProgress::NotFound })).collect()) });
+    }
+    {
+        let lookups = lookups.clone();
+        ops.on_lookup = Box::new(move |_, _| { lookups.fetch_add(1, Ordering::SeqCst); Err("MusicBrainz answered with an error (503).".into()) });
+    }
+    ops.on_resolve = Box::new(|_, _, index, release| panic!("answered {index} with {release:?} though nothing was looked up"));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| !file.exists() && !worker.active(), "list ended");
+    let view = worker.view(c);
+    assert_eq!(words(&view), ["S0: Wren Hollow · Look-up failed", "S1: Wren Hollow · Look-up failed"]);
+    assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums whose look-up failed.");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nexus_core::bulk::Want;
+use nexus_core::http::STOPPED;
 use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
@@ -66,7 +67,7 @@ trait BatchOps: Send + Sync {
     fn batch_lines(&self, ctx: Context, job: JobId) -> Result<Vec<BatchLineView>, RequestError>;
     fn after(&self, ctx: Context, job: JobId) -> Result<Progress, RequestError>;
     fn resolve(&self, ctx: Context, job: JobId, index: u16, release: Option<MusicBrainzId>) -> Result<(), RequestError>;
-    fn lookup(&self, line: &BatchLine, singles: bool) -> Option<MusicBrainzId>;
+    fn lookup(&self, line: &BatchLine, singles: bool) -> Result<Option<MusicBrainzId>, String>;
     fn wake_queue(&self);
     fn on_view(&self);
     fn on_error(&self, ctx: Context, err: RequestError);
@@ -78,7 +79,7 @@ impl BatchOps for RealOps {
     fn batch_lines(&self, ctx: Context, job: JobId) -> Result<Vec<BatchLineView>, RequestError> { super::backend(ctx).batch_lines(job) }
     fn after(&self, ctx: Context, job: JobId) -> Result<Progress, RequestError> { super::backend(ctx).after(job) }
     fn resolve(&self, ctx: Context, job: JobId, index: u16, release: Option<MusicBrainzId>) -> Result<(), RequestError> { super::backend(ctx).resolve_batch_line(job, index, release) }
-    fn lookup(&self, line: &BatchLine, singles: bool) -> Option<MusicBrainzId> { line.resolve_on_device(crate::musicbrainz::service(), singles).ok().flatten() }
+    fn lookup(&self, line: &BatchLine, singles: bool) -> Result<Option<MusicBrainzId>, String> { line.resolve_on_device(crate::musicbrainz::service(), singles) }
     fn wake_queue(&self) { super::queue::WORKER.wake(); }
     fn on_view(&self) { crate::controller::post(|ctl| ctl.server_batch_changed()); }
     fn on_error(&self, ctx: Context, err: RequestError) { crate::controller::post(move |ctl| ctl.batch_error(ctx, err)); }
@@ -158,22 +159,31 @@ fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows:
 }
 /// Save every irreversible step before starting it. A look-up cut off once is
 /// done again; twice, given up (core's `app_batch_next`). A lost response can
-/// replay that result once.
+/// replay that result once. C83b: a failed look-up is no answer: noted, the line is looked up
+/// again on a later pass, the pass's others waiting (`down`); it is not a cut-off and leaves
+/// their count as it was.
 fn settle(
-    file: &Path, list: &mut [Saved], idx: usize, index: u16,
-    lookup: impl FnOnce(&BatchLine, bool) -> Option<MusicBrainzId>,
+    file: &Path, list: &mut [Saved], idx: usize, index: u16, down: &mut bool,
+    lookup: impl FnOnce(&BatchLine, bool) -> Result<Option<MusicBrainzId>, String>,
     send: impl FnOnce(Option<MusicBrainzId>) -> Result<(), RequestError>,
 ) -> Result<(), String> {
     let (step, note) = app_batch_next(list[idx].resolution.get(&index), list[idx].note(index));
+    let was = list[idx].note(index);
+    if *down && matches!(step, AppBatchStep::Lookup) { return if was.failed { Ok(()) } else { list[idx].set_note(index, Note { failed: true, ..was }); record_list(file, list) }; }
     list[idx].set_note(index, note);
     let (release, sends) = match step {
         AppBatchStep::Wait => return Ok(()),
         AppBatchStep::Send { release, sends } => (release, sends),
         AppBatchStep::Lookup => {
             list[idx].resolution.insert(index, Resolution::Started);
+            list[idx].set_note(index, Note { failed: false, ..note });
             record_list(file, list)?;
             let line = list[idx].lines.get(usize::from(index)).ok_or_else(|| RequestError::UnexpectedAnswer.to_string())?.clone();
-            (lookup(&line, list[idx].singles), 1)
+            match lookup(&line, list[idx].singles) {
+                Ok(release) => (release, 1),
+                Err(stopped) if stopped == STOPPED => return Ok(()), // cut off, and met again as such
+                Err(_) => { *down = true; list[idx].resolution.remove(&index); list[idx].set_note(index, Note { failed: true, ..note }); return record_list(file, list); }
+            }
         }
     };
     list[idx].resolution.insert(index, Resolution::Ready { release: release.clone(), sends });
@@ -305,12 +315,13 @@ impl Pass<'_> {
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
         self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(true); }
+        let mut down = false; // C83b: after a look-up fails, the pass's others wait for the next
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
             self.drain_inbox(list)?;
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
             let mut deferred = None;
-            settle(&self.file, list, idx, row.index, |l, s| self.ops.lookup(l, s), |rel| {
+            settle(&self.file, list, idx, row.index, &mut down, |l, s| self.ops.lookup(l, s), |rel| {
                 match self.ops.resolve(self.ctx, job, row.index, rel) {
                     sent @ (Ok(()) | Err(RequestError::Refused(Refusal::NotAllowed))) => sent,
                     Err(e) => { deferred = Some(e); Err(RequestError::Transport(TransportError::Unreachable)) }
@@ -596,7 +607,7 @@ mod tests {
         on_lines: Box<dyn Fn(Context, JobId) -> Result<Vec<BatchLineView>, RequestError> + Send + Sync>,
         on_after: Box<dyn Fn(Context, JobId) -> Result<Progress, RequestError> + Send + Sync>,
         on_resolve: Box<dyn Fn(Context, JobId, u16, Option<MusicBrainzId>) -> Result<(), RequestError> + Send + Sync>,
-        on_lookup: Box<dyn Fn(&BatchLine, bool) -> Option<MusicBrainzId> + Send + Sync>,
+        on_lookup: Box<dyn Fn(&BatchLine, bool) -> Result<Option<MusicBrainzId>, String> + Send + Sync>,
         on_view_cb: Box<dyn Fn() + Send + Sync>,
         errors: Mutex<Vec<(Context, RequestError)>>,
         wakes: AtomicU64,
@@ -619,7 +630,7 @@ mod tests {
                 on_lines: Box::new(|_, _| Ok(Vec::new())),
                 on_after: Box::new(|_, _| Ok(Progress::Done(Completed::Batch))),
                 on_resolve: Box::new(|_, _, _, _| Ok(())),
-                on_lookup: Box::new(|_, _| Some(mbid(99))),
+                on_lookup: Box::new(|_, _| Ok(Some(mbid(99)))),
                 on_view_cb: Box::new(|| {}),
                 errors: Mutex::new(Vec::new()),
                 wakes: AtomicU64::new(0),
@@ -633,7 +644,7 @@ mod tests {
         fn batch_lines(&self, ctx: Context, j: JobId) -> Result<Vec<BatchLineView>, RequestError> { self.track_call(|| (self.on_lines)(ctx, j)) }
         fn after(&self, ctx: Context, j: JobId) -> Result<Progress, RequestError> { self.track_call(|| (self.on_after)(ctx, j)) }
         fn resolve(&self, ctx: Context, j: JobId, i: u16, r: Option<MusicBrainzId>) -> Result<(), RequestError> { self.track_call(|| (self.on_resolve)(ctx, j, i, r)) }
-        fn lookup(&self, line: &BatchLine, s: bool) -> Option<MusicBrainzId> { (self.on_lookup)(line, s) }
+        fn lookup(&self, line: &BatchLine, s: bool) -> Result<Option<MusicBrainzId>, String> { (self.on_lookup)(line, s) }
         fn wake_queue(&self) { self.wakes.fetch_add(1, Ordering::SeqCst); }
         fn on_view(&self) { (self.on_view_cb)(); }
         fn on_error(&self, ctx: Context, err: RequestError) { self.errors.lock().unwrap().push((ctx, err)); }
@@ -654,23 +665,23 @@ mod tests {
         }];
         record_list(&file, &list).unwrap();
         let expected = mbid(42);
-        settle(&file, &mut list, 0, 0, |line, singles| {
+        settle(&file, &mut list, 0, 0, &mut false, |line, singles| {
             assert_eq!(&line.song, "Song");
             assert!(singles);
             let disk = read_list(&file).unwrap();
             assert!(matches!(disk[0].resolution.get(&0), Some(Resolution::Started)));
-            Some(expected.clone())
+            Ok(Some(expected.clone()))
         }, |result| {
             assert_eq!(result, Some(expected.clone()));
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, |_, _| panic!("lookup repeated"), |result| {
+        settle(&file, &mut list, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |result| {
             assert_eq!(result, Some(expected));
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
+        settle(&file, &mut list, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -790,7 +801,7 @@ mod tests {
         ]));
         {
             let lookups = lookups.clone();
-            ops.on_lookup = Box::new(move |_, _| { lookups.fetch_add(1, Ordering::SeqCst); Some(mbid(999)) });
+            ops.on_lookup = Box::new(move |_, _| { lookups.fetch_add(1, Ordering::SeqCst); Ok(Some(mbid(999))) });
         }
         {
             let (resolved, done) = (resolved.clone(), done.clone());
@@ -859,7 +870,7 @@ mod tests {
                     let _ = l1_entered_tx.send(());
                     let _ = l1_release_rx.lock().unwrap().recv_timeout(PATIENCE);
                 }
-                Some(mbid(7))
+                Ok(Some(mbid(7)))
             });
         }
         {

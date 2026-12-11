@@ -1975,6 +1975,9 @@ pub struct AppBatchNote {
     /// refused as late), so a line the server ends as not found was missed, not not found.
     #[serde(default)]
     pub missed: bool,
+    /// C83b: its last look-up failed (MusicBrainz unreachable or busy): no answer went; it is retried.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 impl AppBatchNote {
@@ -2015,10 +2018,13 @@ pub enum AppBatchNotFound {
     /// the reply): whether the server had it before the line closed isn't known. Only the server
     /// could tell, by saying for a not-found line whether it recorded an answer from the app.
     Unconfirmed,
+    /// C83b: its last look-up failed, and none succeeded before the server stopped waiting.
+    Failed,
 }
 
 pub const APP_BATCH_NOT_FOUND: &str = "Couldn't find a release";
 pub const APP_BATCH_UNCONFIRMED: &str = "Look-up couldn't be confirmed";
+pub const APP_BATCH_LOOKUP_FAILED: &str = "Look-up failed";
 
 impl AppBatchNotFound {
     /// The line's words. `device` names this device as its own words do ("PC", "phone").
@@ -2027,6 +2033,7 @@ impl AppBatchNotFound {
             Self::Truly => APP_BATCH_NOT_FOUND.into(),
             Self::Missed => format!("Missed while this {device} was away"),
             Self::Unconfirmed => APP_BATCH_UNCONFIRMED.into(),
+            Self::Failed => APP_BATCH_LOOKUP_FAILED.into(),
         }
     }
 }
@@ -2034,7 +2041,9 @@ impl AppBatchNotFound {
 /// C83: `None` for a line the server has not ended as not found.
 pub fn app_batch_not_found(progress: &BatchLineProgress, kept: Option<&AppBatchResolution>, note: AppBatchNote) -> Option<AppBatchNotFound> {
     (*progress == BatchLineProgress::NotFound).then(|| {
-        if note.missed || app_batch_line_missed(progress, kept) {
+        if note.failed && matches!(kept, None | Some(AppBatchResolution::Started)) {
+            AppBatchNotFound::Failed
+        } else if note.missed || app_batch_line_missed(progress, kept) {
             AppBatchNotFound::Missed
         } else if matches!(kept, Some(AppBatchResolution::Ready { .. })) {
             AppBatchNotFound::Unconfirmed
@@ -2046,17 +2055,16 @@ pub fn app_batch_not_found(progress: &BatchLineProgress, kept: Option<&AppBatchR
 
 /// C83: the line a finished import adds when any of its albums was missed or not confirmed.
 pub fn app_batch_import_again(lines: impl IntoIterator<Item = AppBatchNotFound>) -> Option<&'static str> {
-    let (mut missed, mut unconfirmed) = (false, false);
-    for line in lines {
-        missed |= line == AppBatchNotFound::Missed;
-        unconfirmed |= line == AppBatchNotFound::Unconfirmed;
-    }
-    match (missed, unconfirmed) {
-        (true, true) => Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."),
-        (true, false) => Some("Import the playlist again to finish the albums that were missed."),
-        (false, true) => Some("Import the playlist again to finish the albums whose look-up couldn't be confirmed."),
-        (false, false) => None,
-    }
+    let mut found = [false; 4]; // by AppBatchNotFound, in its order
+    for line in lines { found[line as usize] = true; }
+    Some(match found {
+        [_, false, false, false] => return None,
+        [_, true, false, false] => "Import the playlist again to finish the albums that were missed.",
+        [_, false, true, false] => "Import the playlist again to finish the albums whose look-up couldn't be confirmed.",
+        [_, true, true, false] => "Import the playlist again to finish the albums that were missed or couldn't be confirmed.",
+        [_, false, false, true] => "Import the playlist again to finish the albums whose look-up failed.",
+        _ => "Import the playlist again to finish the albums that are still missing.",
+    })
 }
 
 /// A line the server ended as not found whose look-up never reached it from this app (closed
@@ -4044,10 +4052,10 @@ mod app_policy_tests {
         assert!(matches!(step, AppBatchStep::Lookup) && note == fresh, "a first look-up: nothing to note");
         let (step, once) = app_batch_next(Some(&Started), fresh);
         assert!(matches!(step, AppBatchStep::Lookup), "cut off once: looked up again");
-        assert_eq!(once, AppBatchNote { cut_off: 1, missed: false });
+        assert_eq!(once, AppBatchNote { cut_off: 1, missed: false, ..AppBatchNote::default() });
         let (step, twice) = app_batch_next(Some(&Started), once);
         assert!(matches!(step, AppBatchStep::Send { release: None, sends: 1 }), "cut off twice: given up, an empty answer");
-        assert_eq!(twice, AppBatchNote { cut_off: 1, missed: true });
+        assert_eq!(twice, AppBatchNote { cut_off: 1, missed: true, ..AppBatchNote::default() });
         let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000103").unwrap();
         for kept in [Ready { release: Some(mbid.clone()), sends: 1 }, Ready { release: None, sends: 2 }, Accepted, Late] {
             for note in [fresh, once, twice] {
@@ -4074,7 +4082,7 @@ mod app_policy_tests {
         use AppBatchNotFound::*;
         use AppBatchResolution::*;
         let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000104").unwrap();
-        let (fresh, given_up) = (AppBatchNote::default(), AppBatchNote { cut_off: 1, missed: true });
+        let (fresh, given_up) = (AppBatchNote::default(), AppBatchNote { cut_off: 1, missed: true, ..AppBatchNote::default() });
         let not_found = BatchLineProgress::NotFound;
         let cases = [
             (None, fresh, Missed), (Some(Started), fresh, Missed), (Some(Late), fresh, Missed),
@@ -4097,6 +4105,25 @@ mod app_policy_tests {
         assert_eq!(app_batch_import_again([Missed, Truly, Unconfirmed]), Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."));
     }
 
+    /// C83b: a line whose look-up failed, none succeeding before the server stopped waiting,
+    /// reads so with its own hint; a note that never failed is written as before.
+    #[test]
+    fn a_line_whose_look_up_failed_reads_so() {
+        use AppBatchNotFound::*;
+        let failed = AppBatchNote { failed: true, ..AppBatchNote::default() };
+        let not_found = BatchLineProgress::NotFound;
+        assert_eq!(app_batch_not_found(&not_found, None, failed), Some(Failed));
+        assert_eq!(app_batch_not_found(&not_found, Some(&AppBatchResolution::Started), failed), Some(Failed), "a cut-off line not tried again while look-ups failed");
+        assert_eq!(app_batch_not_found(&not_found, None, AppBatchNote::default()), Some(Missed), "never looked up: as before");
+        assert_eq!(Failed.words("PC"), "Look-up failed");
+        assert_eq!(app_batch_import_again([Truly, Failed]), Some("Import the playlist again to finish the albums whose look-up failed."));
+        assert_eq!(app_batch_import_again([Failed, Missed]), Some("Import the playlist again to finish the albums that are still missing."));
+        assert_eq!(app_batch_import_again([Missed, Unconfirmed]), Some("Import the playlist again to finish the albums that were missed or couldn't be confirmed."));
+        assert_eq!(serde_json::to_string(&AppBatchNote::default()).unwrap(), r#"{"cut_off":0,"missed":false}"#);
+        assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"cut_off":0,"missed":false,"failed":true}"#);
+        assert_eq!(serde_json::from_str::<AppBatchNote>(r#"{"cut_off":1,"missed":false}"#).unwrap().failed, false, "a C83 note reads");
+    }
+
     /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was
     /// missed; it still reads as missed and is never sent again. Every other value is kept as is.
     #[test]
@@ -4104,12 +4131,12 @@ mod app_policy_tests {
         use AppBatchResolution::*;
         let (kept, note) = app_batch_kept(Late, AppBatchNote::default());
         assert!(matches!(kept, Accepted));
-        assert_eq!(note, AppBatchNote { cut_off: 0, missed: true });
+        assert_eq!(note, AppBatchNote { cut_off: 0, missed: true, ..AppBatchNote::default() });
         assert_eq!(serde_json::to_string(&kept).unwrap(), r#""Accepted""#);
         assert_eq!(app_batch_not_found(&BatchLineProgress::NotFound, Some(&kept), note), Some(AppBatchNotFound::Missed));
         assert!(matches!(app_batch_next(Some(&kept), note).0, AppBatchStep::Wait), "never sent again");
         let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000105").unwrap();
-        let once = AppBatchNote { cut_off: 1, missed: false };
+        let once = AppBatchNote { cut_off: 1, missed: false, ..AppBatchNote::default() };
         assert_eq!(app_batch_kept(Started, once).1, once);
         assert!(matches!(app_batch_kept(Ready { release: Some(mbid.clone()), sends: 1 }, once).0, Ready { release: Some(r), sends: 1 } if r == mbid));
         assert!(matches!(app_batch_kept(Accepted, once), (Accepted, n) if n == once));

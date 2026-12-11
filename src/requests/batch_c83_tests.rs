@@ -72,7 +72,7 @@ fn c83_a_look_up_cut_off_once_is_done_again_and_its_release_sent() {
     }
     {
         let lookups = lookups.clone();
-        ops.on_lookup = Box::new(move |_, _| { lookups.fetch_add(1, Ordering::SeqCst); Some(mbid(7)) });
+        ops.on_lookup = Box::new(move |_, _| { lookups.fetch_add(1, Ordering::SeqCst); Ok(Some(mbid(7))) });
     }
     {
         let sent = sent.clone();
@@ -103,7 +103,7 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     for _cut_off in 0..2 {
         let mut list = read_list(&file).unwrap();
         let mut left = None;
-        settle(&file, &mut list, 0, 0, |_, _| { lookups.set(lookups.get() + 1); left = Some(std::fs::read(&file).unwrap()); Some(mbid(8)) }, |release| {
+        settle(&file, &mut list, 0, 0, &mut false, |_, _| { lookups.set(lookups.get() + 1); left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(8))) }, |release| {
             sent.push(release);
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
@@ -112,7 +112,7 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     }
     assert_eq!(lookups.get(), 2, "one fresh look-up after the first cut-off, none after the second");
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 0, |_, _| panic!("a third look-up"), |release| { sent.push(release); Ok(()) }).unwrap();
+    settle(&file, &mut list, 0, 0, &mut false, |_, _| panic!("a third look-up"), |release| { sent.push(release); Ok(()) }).unwrap();
     assert_eq!(sent, vec![None], "given up: an empty answer, once");
     let list = read_list(&file).unwrap();
     let lines = render_lines(&list[0], &[row(0, BatchLineProgress::NotFound)]);
@@ -164,19 +164,19 @@ fn c83_a_file_with_late_and_cut_off_lines_is_read_by_0_41_26() {
     ]));
     // S0: the server refuses the answer as late.
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 0, |_, _| None, |_| Err(RequestError::Refused(Refusal::NotAllowed))).unwrap();
+    settle(&file, &mut list, 0, 0, &mut false, |_, _| Ok(None), |_| Err(RequestError::Refused(Refusal::NotAllowed))).unwrap();
     // S1: cut off, met again and cut off again (the file as each look-up left it); S2 the same,
     // then given up.
     for (index, cuts) in [(1u16, 2), (2, 2)] {
         for _ in 0..cuts {
             let mut list = read_list(&file).unwrap();
             let mut left = None;
-            settle(&file, &mut list, 0, index, |_, _| { left = Some(std::fs::read(&file).unwrap()); None }, |_| Ok(())).unwrap();
+            settle(&file, &mut list, 0, index, &mut false, |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(None) }, |_| Ok(())).unwrap();
             if let Some(left) = left { std::fs::write(&file, left).unwrap(); }
         }
     }
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 2, |_, _| None, |_| Ok(())).unwrap();
+    settle(&file, &mut list, 0, 2, &mut false, |_, _| Ok(None), |_| Ok(())).unwrap();
     let old = v0_41_26::read_list(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(old.len(), 2, "both lists read");
     assert_eq!(old[1].job, Some(job(35)));
@@ -187,7 +187,7 @@ fn c83_a_file_with_late_and_cut_off_lines_is_read_by_0_41_26() {
     assert!(matches!(old[0].resolution.get(&2), Some(v0_41_26::Resolution::Accepted)), "given up: {:?}", old[0].resolution);
     let here = read_list(&file).unwrap();
     assert_eq!([0, 1, 2].map(|i| here[0].note(i)), [
-        Note { cut_off: 0, missed: true }, Note { cut_off: 1, missed: false }, Note { cut_off: 1, missed: true },
+        Note { cut_off: 0, missed: true, ..Note::default() }, Note { cut_off: 1, missed: false, ..Note::default() }, Note { cut_off: 1, missed: true, ..Note::default() },
     ], "what 0.41.26 passes over is kept here");
     let rows: Vec<_> = (0..3).map(|i| row(i, BatchLineProgress::NotFound)).collect();
     assert!(render_lines(&here[0], &rows).iter().all(|l| l.detail == "Wren Hollow · Missed while this PC was away"));
