@@ -323,3 +323,37 @@ fn c83b_a_failed_list_in_the_block_is_not_also_under_didnt_go_through() {
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// R5 of the 12 Dec by-eye walk: two lists ended while the PC was closed, and in the passes after
+/// it was opened the first ended one pass before the second. The first was shown on Requests (so
+/// seen), then taken out when the second ended: only the second's result was left. A result
+/// that was seen gives way to a new import, not to another list ending.
+#[test]
+fn c83b_a_seen_result_stays_when_another_list_ends() {
+    let dir = temp_dir("c83b-seen-stays");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9330, "submitting_session": 5, "job": 82, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] },
+        { "request": 9331, "submitting_session": 5, "job": 83, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let b_done = Arc::new(AtomicBool::new(false));
+    let mut ops = StubOps::base();
+    {
+        let b_done = b_done.clone();
+        ops.on_queue = Box::new(move |_| Ok(if b_done.load(Ordering::SeqCst) { vec![] } else { vec![qitem(job(83), QueueState::BatchWorking { added: 0, total: 1 })] }));
+    }
+    {
+        let b_done = b_done.clone();
+        ops.on_lines = Box::new(move |_, j| Ok(vec![row(0, if j == job(82) || b_done.load(Ordering::SeqCst) { BatchLineProgress::Done { album: album(17) } } else { BatchLineProgress::Waiting })]));
+    }
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).lines.len() == 2, "list 82 ended beside 83");
+    worker.seen(c, &worker.view(c));
+    b_done.store(true, Ordering::SeqCst);
+    wait_until(|| !file.exists() && !worker.active() && worker.view(c).job == Some(job(83)), "list 83 ended");
+    assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list", "T0: Wren Hollow · On the list"], "both results shown");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}

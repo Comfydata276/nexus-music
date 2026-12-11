@@ -245,7 +245,6 @@ impl Pass<'_> {
         if !self.ended.is_empty() {
             // C83b: a list that ended is shown by its result, not also by what it showed before.
             if st.view.as_ref().is_some_and(|(_, v)| v.job.is_some() && self.ended.iter().any(|e| e.job == v.job)) { st.view = None; }
-            st.ended.retain(|(_, _, seen)| !seen);
             st.ended.extend(self.ended.drain(..).map(|v| (self.ctx, v, false)));
         }
         // (A list worked through this pass that was already put in the block stays there.)
