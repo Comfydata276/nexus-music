@@ -1931,6 +1931,8 @@ pub enum AppBatchResolution {
     Started,
     Ready { release: Option<MusicBrainzId>, sends: u8 },
     Accepted,
+    /// The server refused the answer: the line had closed before it arrived.
+    Late,
 }
 
 pub enum AppBatchStep {
@@ -1946,8 +1948,16 @@ pub fn app_batch_step(kept: Option<&AppBatchResolution>) -> AppBatchStep {
         Some(AppBatchResolution::Ready { release, sends }) if *sends < 2 => {
             AppBatchStep::Send { release: release.clone(), sends: sends + 1 }
         }
-        Some(AppBatchResolution::Ready { .. } | AppBatchResolution::Accepted) => AppBatchStep::Wait,
+        Some(AppBatchResolution::Ready { .. } | AppBatchResolution::Accepted | AppBatchResolution::Late) => AppBatchStep::Wait,
     }
+}
+
+/// A line the server ended as not found whose look-up never reached it from this app (closed
+/// or Offline past the server's wait, or refused as late) was missed, not truly not found.
+/// A sent answer never confirmed (Ready) cannot be told apart, so it keeps the not-found words.
+pub fn app_batch_line_missed(progress: &BatchLineProgress, kept: Option<&AppBatchResolution>) -> bool {
+    *progress == BatchLineProgress::NotFound
+        && matches!(kept, None | Some(AppBatchResolution::Started | AppBatchResolution::Late))
 }
 
 impl From<TransportError> for RequestError {
@@ -3891,6 +3901,28 @@ mod app_policy_tests {
         let twice = AppBatchResolution::Ready { release: Some(mbid), sends: 2 };
         assert!(matches!(app_batch_step(Some(&twice)), AppBatchStep::Wait));
         assert!(matches!(app_batch_step(Some(&AppBatchResolution::Accepted)), AppBatchStep::Wait));
+    }
+
+    /// C77: a line the server closed as not found because this PC never got its look-up
+    /// there (closed or Offline past the server's five minutes, or a reply the server
+    /// refused as late) is told apart from an album that truly was not found. A sent reply
+    /// this PC never heard back about (Ready) cannot be told apart, so it keeps today's words.
+    #[test]
+    fn a_look_up_missed_while_away_is_told_apart_from_truly_not_found() {
+        use AppBatchResolution::*;
+        let not_found = BatchLineProgress::NotFound;
+        let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000102").unwrap();
+        assert!(app_batch_line_missed(&not_found, None), "never looked up: missed");
+        assert!(app_batch_line_missed(&not_found, Some(&Started)), "look-up cut off: missed");
+        assert!(app_batch_line_missed(&not_found, Some(&Late)), "reply refused as late: missed");
+        assert!(!app_batch_line_missed(&not_found, Some(&Accepted)), "answered: truly not found");
+        assert!(!app_batch_line_missed(&not_found, Some(&Ready { release: None, sends: 1 })), "Ready: today's words");
+        assert!(!app_batch_line_missed(&not_found, Some(&Ready { release: Some(mbid), sends: 2 })), "Ready: today's words");
+        for other in [BatchLineProgress::Waiting, BatchLineProgress::NeedsResolution,
+            BatchLineProgress::Failed { reason: Refusal::NotDealtWith, album: None }] {
+            assert!(!app_batch_line_missed(&other, None), "only a not-found line can be missed: {other:?}");
+        }
+        assert!(matches!(app_batch_step(Some(&Late)), AppBatchStep::Wait), "a refused reply is never sent again");
     }
 
     #[test]

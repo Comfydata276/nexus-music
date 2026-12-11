@@ -13,7 +13,7 @@ use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES, BatchLine,
     BatchLineProgress, BatchLineView, Change, JobId, MusicBrainzId, Progress, QueueState,
-    QueuedItem, Refusal, RequestError, TransportError, app_batch_step,
+    QueuedItem, Refusal, RequestError, TransportError, app_batch_line_missed, app_batch_step,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,7 @@ use super::{Context, calls};
 const SIGNED_OUT_ONE: &str = "You signed out during an import. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlist. Import the playlist again to finish it.";
 const SIGNED_OUT_MANY: &str = "You signed out during some imports. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlists. Import those playlists again to finish them.";
 const UNCONFIRMED_OLD: &str = "The previous sign-in ended before this PC could confirm the batch number.";
+const MISSED_HINT: &str = "Import the playlist again to finish the albums that were missed.";
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -105,7 +106,9 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
         let detail = match &row.progress {
             Waiting => "Waiting".into(), NeedsResolution => "Finding the song's release".into(),
             Found { .. } => "Release found".into(), Asked { .. } => "Asked".into(),
-            Done { .. } => "On the list".into(), NotFound => "Couldn't find a release".into(),
+            Done { .. } => "On the list".into(),
+            NotFound if app_batch_line_missed(&row.progress, saved.resolution.get(&row.index)) => "Missed while this PC was away".into(),
+            NotFound => "Couldn't find a release".into(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
         Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
@@ -147,6 +150,7 @@ fn settle(
     record_list(file, list)?;
     match send(release) {
         Ok(()) => { list[idx].resolution.insert(index, Resolution::Accepted); record_list(file, list) }
+        Err(RequestError::Refused(Refusal::NotAllowed)) => { list[idx].resolution.insert(index, Resolution::Late); record_list(file, list) }
         Err(RequestError::Transport(_)) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
@@ -265,7 +269,7 @@ impl Pass<'_> {
             let mut deferred = None;
             settle(&self.file, list, idx, row.index, |l, s| self.ops.lookup(l, s), |rel| {
                 match self.ops.resolve(self.ctx, job, row.index, rel) {
-                    Ok(()) | Err(RequestError::Refused(Refusal::NotAllowed)) => Ok(()),
+                    sent @ (Ok(()) | Err(RequestError::Refused(Refusal::NotAllowed))) => sent,
                     Err(e) => { deferred = Some(e); Err(RequestError::Transport(TransportError::Unreachable)) }
                 }
             })?;
@@ -285,12 +289,15 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
-        let notice = match &progress {
+        let mut notice: String = match &progress {
             Progress::Done(done) => done.sentence().into(),
             Progress::Failed(r) => { if *r == Refusal::SwitchedOff { super::switched_off(self.ctx); } r.app_sentence().into_owned() }
             Progress::Working => unreachable!(),
         };
         let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r));
+        if rows.iter().flatten().any(|r| app_batch_line_missed(&r.progress, list[idx].resolution.get(&r.index))) {
+            notice = format!("{notice}\n{MISSED_HINT}");
+        }
         self.drop_at(list, idx)?;
         if !legacy { self.propose(1, View { notice, lines }); }
         Ok(())
@@ -1413,6 +1420,127 @@ mod tests {
         worker.set_scope(Some(new_c), dir.clone());
         wait_until(|| !file.exists() && worker.view(new_c).notice == SIGNED_OUT_ONE, "must wait through NotDealtWith and then show B3 notice for live legacy job");
         assert!(q_calls.load(Ordering::SeqCst) >= 2);
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn c77_line(song: &str) -> BatchLine { BatchLine { artist: "Wren Hollow".into(), album: format!("{song} Album"), song: song.into() } }
+    fn c77_words(view: &View) -> Vec<String> { view.lines.iter().map(|l| format!("{}: {}", l.title, l.detail)).collect() }
+
+    /// C77: a saved list written as today's app writes it (the old file shape) still loads.
+    /// The server ended five lines as not found; the three this PC never got there read
+    /// "Missed while this PC was away", the answered one and the unknowable Ready one keep
+    /// today's words, and the finished list says to import the playlist again.
+    #[test]
+    fn c77_lines_missed_while_away_read_so_and_the_finished_list_says_import_again() {
+        let dir = temp_dir("c77-missed");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        let lines: Vec<_> = ["S0", "S1", "S2", "S3", "S4"].into_iter().map(c77_line).collect();
+        let old = serde_json::json!([{
+            "request": 9100, "submitting_session": 5, "job": 21, "singles": false,
+            "lines": lines,
+            "resolution": { "1": "Started", "2": "Accepted", "3": { "Ready": { "release": null, "sends": 1 } } },
+            "fills": [], "exported_fills": []
+        }]);
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let mut ops = StubOps::base();
+        ops.on_lines = Box::new(|_, _| Ok(vec![
+            BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NotFound },
+            BatchLineView { index: 1, placed: false, progress: BatchLineProgress::NotFound },
+            BatchLineView { index: 2, placed: false, progress: BatchLineProgress::NotFound },
+            BatchLineView { index: 3, placed: false, progress: BatchLineProgress::NotFound },
+            BatchLineView { index: 4, placed: true, progress: BatchLineProgress::Done { album: BatchAlbum { offer: OfferName(mbid(4)), title: "S4 Album".into(), artist: "Wren Hollow".into() } } },
+        ]));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+        let view = worker.view(c);
+        assert_eq!(c77_words(&view), [
+            "S0: Wren Hollow · Missed while this PC was away",
+            "S1: Wren Hollow · Missed while this PC was away",
+            "S2: Wren Hollow · Couldn't find a release",
+            "S3: Wren Hollow · Couldn't find a release",
+            "S4: Wren Hollow · On the list",
+        ]);
+        assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed.");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C77: albums truly not found (this PC answered) keep today's words and no hint.
+    #[test]
+    fn c77_truly_not_found_keeps_todays_words_and_no_hint() {
+        let dir = temp_dir("c77-notfound");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        let saved = vec![Saved {
+            request: 9101, submitting_session: 5, job: Some(job(22)), singles: false,
+            lines: vec![c77_line("S0")], resolution: BTreeMap::from([(0, Resolution::Accepted)]),
+            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        }];
+        record_list(&file, &saved).unwrap();
+        let mut ops = StubOps::base();
+        ops.on_lines = Box::new(|_, _| Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NotFound }]));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+        let view = worker.view(c);
+        assert_eq!(c77_words(&view), ["S0: Wren Hollow · Couldn't find a release"]);
+        assert_eq!(view.notice, "The request batch has finished.");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C77: a reply the server refused (NotAllowed: the line had already closed) is not
+    /// kept as accepted, is never sent again, and the line reads as missed.
+    #[test]
+    fn c77_a_reply_refused_as_late_is_not_kept_as_accepted() {
+        let dir = temp_dir("c77-late");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        let saved = vec![Saved {
+            request: 9102, submitting_session: 5, job: Some(job(23)), singles: false,
+            lines: vec![c77_line("S0")], resolution: BTreeMap::new(),
+            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false,
+        }];
+        record_list(&file, &saved).unwrap();
+        let (closed, sends) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let after_refusal = Arc::new(Mutex::new(None::<bool>));
+        let mut ops = StubOps::base();
+        {
+            let closed = closed.clone();
+            ops.on_queue = Box::new(move |_| Ok(if closed.load(Ordering::SeqCst) { vec![] } else {
+                vec![qitem(job(23), QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true })]
+            }));
+        }
+        {
+            let (closed, file, after_refusal) = (closed.clone(), file.clone(), after_refusal.clone());
+            ops.on_lines = Box::new(move |_, _| {
+                if closed.load(Ordering::SeqCst) {
+                    let kept = read_list(&file).unwrap();
+                    after_refusal.lock().unwrap().get_or_insert(matches!(kept[0].resolution.get(&0), Some(Resolution::Accepted)));
+                    return Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NotFound }]);
+                }
+                Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::NeedsResolution }])
+            });
+        }
+        {
+            let (closed, sends) = (closed.clone(), sends.clone());
+            ops.on_resolve = Box::new(move |_, _, _, _| {
+                sends.fetch_add(1, Ordering::SeqCst);
+                closed.store(true, Ordering::SeqCst);
+                Err(RequestError::Refused(Refusal::NotAllowed))
+            });
+        }
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+        assert_eq!(*after_refusal.lock().unwrap(), Some(false), "a refused reply must not be kept as accepted");
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "a refused reply is never sent again");
+        let view = worker.view(c);
+        assert_eq!(c77_words(&view), ["S0: Wren Hollow · Missed while this PC was away"]);
+        assert!(view.notice.ends_with("\nImport the playlist again to finish the albums that were missed."), "{:?}", view.notice);
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }
