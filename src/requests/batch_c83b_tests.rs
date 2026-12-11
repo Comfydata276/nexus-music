@@ -129,9 +129,9 @@ fn c83b_a_failed_look_up_is_not_answered_and_keeps_the_cut_off_cap() {
             "lines": [line("S0"), line("S1")], "resolution": resolution, "fills": [], "exported_fills": [] }]));
         let mut list = read_list(&file).unwrap();
         let mut down = false;
-        settle(&file, &mut list, 0, 0, &mut down, |_, _| unreachable(), |_| panic!("a failed look-up is answered")).unwrap();
+        settle(&file, &mut list, 0, 0, 0, &mut down, |_, _| unreachable(), |_| panic!("a failed look-up is answered")).unwrap();
         assert!(down, "the pass's other look-ups wait");
-        settle(&file, &mut list, 0, 1, &mut down, |_, _| panic!("looked up while MusicBrainz is failing"), |_| panic!("answered")).unwrap();
+        settle(&file, &mut list, 0, 1, 0, &mut down, |_, _| panic!("looked up while MusicBrainz is failing"), |_| panic!("answered")).unwrap();
         let saved = read_list(&file).unwrap();
         assert!(saved[0].resolution.is_empty(), "nothing kept as in flight or ready: {:?}", saved[0].resolution.keys());
         assert_eq!([0, 1].map(|i| (saved[0].note(i).cut_off, saved[0].note(i).failed)), [(cut_off_before, true), (0, true)]);
@@ -140,13 +140,13 @@ fn c83b_a_failed_look_up_is_not_answered_and_keeps_the_cut_off_cap() {
         // The next pass: cut off this time (the app ended inside the look-up) ...
         let mut list = read_list(&file).unwrap();
         let mut left = None;
-        settle(&file, &mut list, 0, 0, &mut false, |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(17))) }, |_| Err(RequestError::Transport(TransportError::Unreachable))).unwrap();
+        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(17))) }, |_| Err(RequestError::Transport(TransportError::Unreachable))).unwrap();
         std::fs::write(&file, left.unwrap()).unwrap();
         // ... and met again: a first cut-off is looked up again, a second given up.
         let mut list = read_list(&file).unwrap();
         let mut sent = Vec::new();
         let mut looked = false;
-        settle(&file, &mut list, 0, 0, &mut false, |_, _| { looked = true; Ok(Some(mbid(18))) }, |release| { sent.push(release); Ok(()) }).unwrap();
+        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| { looked = true; Ok(Some(mbid(18))) }, |release| { sent.push(release); Ok(()) }).unwrap();
         assert_eq!((looked, sent), if cut_off_before == 0 { (true, vec![Some(mbid(18))]) } else { (false, vec![None]) }, "cut off {cut_off_before} time(s) before the failure");
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -238,4 +238,53 @@ fn c83b_musicbrainz_down_through_the_wait_reads_look_up_failed() {
     assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums whose look-up failed.");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 4b: an answer refused as late reads "Looked up too late" when this app was running
+/// through the server's wait (it watched the line from early on, with no long break), and
+/// "Missed while this PC was away" only when a long break (asleep, Offline, closed) came first.
+#[test]
+fn c83b_a_late_answer_reads_too_late_when_the_app_was_running_and_missed_when_away() {
+    for (break_secs, reads, hint) in [
+        (5, "Looked up too late", "Import the playlist again to finish the albums that were looked up too late."),
+        (600, "Missed while this PC was away", "Import the playlist again to finish the albums that were missed."),
+    ] {
+        let dir = temp_dir("c83b-late");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([{ "request": 9333, "submitting_session": 5, "job": 76, "singles": false,
+            "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+        let refused = Arc::new(AtomicBool::new(false));
+        let mut ops = StubOps::base();
+        {
+            let refused = refused.clone();
+            ops.on_queue = Box::new(move |_| Ok(if refused.load(Ordering::SeqCst) { vec![] } else {
+                vec![qitem(job(76), QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true })]
+            }));
+        }
+        {
+            let refused = refused.clone();
+            ops.on_lines = Box::new(move |_, _| Ok(vec![row(0, if refused.load(Ordering::SeqCst) { BatchLineProgress::NotFound } else { BatchLineProgress::NeedsResolution })]));
+        }
+        {
+            let refused = refused.clone();
+            ops.on_resolve = Box::new(move |_, _, _, _| { refused.store(true, Ordering::SeqCst); Err(RequestError::Refused(Refusal::NotAllowed)) });
+        }
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+        {
+            // This app has watched the line for five minutes; it last looked `break_secs` ago.
+            let now = SystemTime::now();
+            let mut st = worker.shared.0.lock().unwrap();
+            st.watch.insert((job(76), 0), now - Duration::from_secs(300));
+            st.looked = Some(now - Duration::from_secs(break_secs));
+        }
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.active() && !worker.view(c).lines.is_empty(), "list ended");
+        let view = worker.view(c);
+        assert_eq!(words(&view), [format!("S0: Wren Hollow · {reads}")], "a break of {break_secs} s");
+        assert_eq!(view.notice, format!("The request batch has finished.\n{hint}"));
+        assert!(worker.shared.0.lock().unwrap().watch.is_empty(), "nothing kept of an ended list");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

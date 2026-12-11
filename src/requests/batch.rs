@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nexus_core::bulk::Want;
 use nexus_core::http::STOPPED;
@@ -17,6 +17,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
+use nexus_core::nexus::requests::{APP_BATCH_WATCH_GAP_SECS, app_batch_kept_late};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -97,8 +98,11 @@ struct Coord {
     active: bool,
     wake: bool,
     stop: bool,
-    /// C83b: since when each finished list's last read has failed.
+    /// C83b: since when each finished list's last read has failed; when this running app first
+    /// saw each line it is asked for, and when it last looked.
     held: HashMap<JobId, Instant>,
+    watch: HashMap<(JobId, u16), SystemTime>,
+    looked: Option<SystemTime>,
 }
 struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHandle<()>> }
 
@@ -159,11 +163,12 @@ fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows:
 }
 /// Save every irreversible step before starting it. A look-up cut off once is
 /// done again; twice, given up (core's `app_batch_next`). A lost response can
-/// replay that result once. C83b: a failed look-up is no answer: noted, the line is looked up
-/// again on a later pass, the pass's others waiting (`down`); it is not a cut-off and leaves
-/// their count as it was.
+/// replay that result once. C83b: a refusal as late is kept by how long the app watched the line.
+/// A failed look-up is no answer: noted, the line is looked up again on a later pass, the pass's
+/// others waiting (`down`); it is not a cut-off and leaves their count as it was.
+#[allow(clippy::too_many_arguments)]
 fn settle(
-    file: &Path, list: &mut [Saved], idx: usize, index: u16, down: &mut bool,
+    file: &Path, list: &mut [Saved], idx: usize, index: u16, watched_secs: u64, down: &mut bool,
     lookup: impl FnOnce(&BatchLine, bool) -> Result<Option<MusicBrainzId>, String>,
     send: impl FnOnce(Option<MusicBrainzId>) -> Result<(), RequestError>,
 ) -> Result<(), String> {
@@ -190,7 +195,7 @@ fn settle(
     record_list(file, list)?;
     match send(release) {
         Ok(()) => { list[idx].resolution.insert(index, Resolution::Accepted); record_list(file, list) }
-        Err(RequestError::Refused(Refusal::NotAllowed)) => { list[idx].keep(index, Resolution::Late); record_list(file, list) }
+        Err(RequestError::Refused(Refusal::NotAllowed)) => { let (kept, note) = app_batch_kept_late(list[idx].note(index), watched_secs); list[idx].resolution.insert(index, kept); list[idx].set_note(index, note); record_list(file, list) }
         Err(RequestError::Transport(_)) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
@@ -321,7 +326,8 @@ impl Pass<'_> {
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
             let mut deferred = None;
-            settle(&self.file, list, idx, row.index, &mut down, |l, s| self.ops.lookup(l, s), |rel| {
+            let watched = self.watched(job, &rows, row.index);
+            settle(&self.file, list, idx, row.index, watched, &mut down, |l, s| self.ops.lookup(l, s), |rel| {
                 match self.ops.resolve(self.ctx, job, row.index, rel) {
                     sent @ (Ok(()) | Err(RequestError::Refused(Refusal::NotAllowed))) => sent,
                     Err(e) => { deferred = Some(e); Err(RequestError::Transport(TransportError::Unreachable)) }
@@ -333,6 +339,15 @@ impl Pass<'_> {
             }
         }
         Ok(())
+    }
+    /// C83b: how long this running app has watched a line it is asked for, each counted from the
+    /// pass that first read it; a break longer than core's gap (asleep, Offline, closed) ends it.
+    fn watched(&self, job: JobId, rows: &[BatchLineView], index: u16) -> u64 {
+        let (mut st, now) = (self.shared.0.lock().unwrap(), SystemTime::now());
+        if st.looked.is_some_and(|t| now.duration_since(t).map_or(true, |gap| gap.as_secs() > APP_BATCH_WATCH_GAP_SECS)) { st.watch.clear(); }
+        st.looked = Some(now);
+        for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) { st.watch.entry((job, row.index)).or_insert(now); }
+        st.watch.get(&(job, index)).and_then(|t| now.duration_since(*t).ok()).map_or(0, |d| d.as_secs())
     }
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
@@ -351,7 +366,7 @@ impl Pass<'_> {
             }
             Err(_) => None,
         };
-        self.shared.0.lock().unwrap().held.remove(&job);
+        { let mut st = self.shared.0.lock().unwrap(); st.held.remove(&job); st.watch.retain(|(j, _), _| *j != job); }
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
@@ -665,7 +680,7 @@ mod tests {
         }];
         record_list(&file, &list).unwrap();
         let expected = mbid(42);
-        settle(&file, &mut list, 0, 0, &mut false, |line, singles| {
+        settle(&file, &mut list, 0, 0, 0, &mut false, |line, singles| {
             assert_eq!(&line.song, "Song");
             assert!(singles);
             let disk = read_list(&file).unwrap();
@@ -676,12 +691,12 @@ mod tests {
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |result| {
+        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |result| {
             assert_eq!(result, Some(expected));
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
+        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

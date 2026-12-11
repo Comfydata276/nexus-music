@@ -1978,6 +1978,9 @@ pub struct AppBatchNote {
     /// C83b: its last look-up failed (MusicBrainz unreachable or busy): no answer went; it is retried.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+    /// C83b: refused as late while this app ran through the wait ([`app_batch_kept_late`]): slow, not away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub late: bool,
 }
 
 impl AppBatchNote {
@@ -1994,6 +1997,17 @@ pub fn app_batch_kept(kept: AppBatchResolution, note: AppBatchNote) -> (AppBatch
     }
 }
 
+/// C83b: [`app_batch_kept`] for a reply refused as late, by how long this app had watched the
+/// line without a break (`watched_secs`). Through most of the server's wait, it was running and
+/// slow, and the line reads so; less, it was away (closed, asleep, Offline), as before.
+pub fn app_batch_kept_late(note: AppBatchNote, watched_secs: u64) -> (AppBatchResolution, AppBatchNote) {
+    if watched_secs < APP_BATCH_WATCHED_SECS { return app_batch_kept(AppBatchResolution::Late, note); }
+    (AppBatchResolution::Accepted, AppBatchNote { late: true, ..note })
+}
+/// The server's wait for a look-up (five minutes), less a minute for this app to first see it.
+pub const APP_BATCH_WATCHED_SECS: u64 = 240;
+/// A longer break between this app's looks at the lines it is asked for ends its watch of them.
+pub const APP_BATCH_WATCH_GAP_SECS: u64 = 120;
 /// C83: the next step for a line the server still wants, and the note to keep before taking it.
 /// A look-up cut off once is done again: it only reads, and the server still waits for it. Cut
 /// off again, it is given up (an empty answer, the line kept as missed): a look-up that ends the
@@ -2020,11 +2034,14 @@ pub enum AppBatchNotFound {
     Unconfirmed,
     /// C83b: its last look-up failed, and none succeeded before the server stopped waiting.
     Failed,
+    /// C83b: its answer was refused as late though this app was running through the wait.
+    TooLate,
 }
 
 pub const APP_BATCH_NOT_FOUND: &str = "Couldn't find a release";
 pub const APP_BATCH_UNCONFIRMED: &str = "Look-up couldn't be confirmed";
 pub const APP_BATCH_LOOKUP_FAILED: &str = "Look-up failed";
+pub const APP_BATCH_TOO_LATE: &str = "Looked up too late";
 
 impl AppBatchNotFound {
     /// The line's words. `device` names this device as its own words do ("PC", "phone").
@@ -2034,6 +2051,7 @@ impl AppBatchNotFound {
             Self::Missed => format!("Missed while this {device} was away"),
             Self::Unconfirmed => APP_BATCH_UNCONFIRMED.into(),
             Self::Failed => APP_BATCH_LOOKUP_FAILED.into(),
+            Self::TooLate => APP_BATCH_TOO_LATE.into(),
         }
     }
 }
@@ -2041,7 +2059,9 @@ impl AppBatchNotFound {
 /// C83: `None` for a line the server has not ended as not found.
 pub fn app_batch_not_found(progress: &BatchLineProgress, kept: Option<&AppBatchResolution>, note: AppBatchNote) -> Option<AppBatchNotFound> {
     (*progress == BatchLineProgress::NotFound).then(|| {
-        if note.failed && matches!(kept, None | Some(AppBatchResolution::Started)) {
+        if note.late {
+            AppBatchNotFound::TooLate
+        } else if note.failed && matches!(kept, None | Some(AppBatchResolution::Started)) {
             AppBatchNotFound::Failed
         } else if note.missed || app_batch_line_missed(progress, kept) {
             AppBatchNotFound::Missed
@@ -2055,14 +2075,15 @@ pub fn app_batch_not_found(progress: &BatchLineProgress, kept: Option<&AppBatchR
 
 /// C83: the line a finished import adds when any of its albums was missed or not confirmed.
 pub fn app_batch_import_again(lines: impl IntoIterator<Item = AppBatchNotFound>) -> Option<&'static str> {
-    let mut found = [false; 4]; // by AppBatchNotFound, in its order
+    let mut found = [false; 5]; // by AppBatchNotFound, in its order
     for line in lines { found[line as usize] = true; }
     Some(match found {
-        [_, false, false, false] => return None,
-        [_, true, false, false] => "Import the playlist again to finish the albums that were missed.",
-        [_, false, true, false] => "Import the playlist again to finish the albums whose look-up couldn't be confirmed.",
-        [_, true, true, false] => "Import the playlist again to finish the albums that were missed or couldn't be confirmed.",
-        [_, false, false, true] => "Import the playlist again to finish the albums whose look-up failed.",
+        [_, false, false, false, false] => return None,
+        [_, true, false, false, false] => "Import the playlist again to finish the albums that were missed.",
+        [_, false, true, false, false] => "Import the playlist again to finish the albums whose look-up couldn't be confirmed.",
+        [_, true, true, false, false] => "Import the playlist again to finish the albums that were missed or couldn't be confirmed.",
+        [_, false, false, true, false] => "Import the playlist again to finish the albums whose look-up failed.",
+        [_, false, false, false, true] => "Import the playlist again to finish the albums that were looked up too late.",
         _ => "Import the playlist again to finish the albums that are still missing.",
     })
 }
@@ -4122,6 +4143,26 @@ mod app_policy_tests {
         assert_eq!(serde_json::to_string(&AppBatchNote::default()).unwrap(), r#"{"cut_off":0,"missed":false}"#);
         assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"cut_off":0,"missed":false,"failed":true}"#);
         assert_eq!(serde_json::from_str::<AppBatchNote>(r#"{"cut_off":1,"missed":false}"#).unwrap().failed, false, "a C83 note reads");
+    }
+
+    /// C83b: a reply refused as late reads "Looked up too late" when this app watched the line
+    /// through most of the server's wait, and as missed while away when it didn't; both are kept
+    /// as 0.41.26 reads them and never sent again.
+    #[test]
+    fn a_late_reply_reads_too_late_when_watched_through_the_wait() {
+        let fresh = AppBatchNote::default();
+        let not_found = BatchLineProgress::NotFound;
+        for (watched, late, reads) in [(0, false, AppBatchNotFound::Missed), (APP_BATCH_WATCHED_SECS - 1, false, AppBatchNotFound::Missed), (APP_BATCH_WATCHED_SECS, true, AppBatchNotFound::TooLate), (330, true, AppBatchNotFound::TooLate)] {
+            let (kept, note) = app_batch_kept_late(fresh, watched);
+            assert!(matches!(kept, AppBatchResolution::Accepted), "{watched}");
+            assert_eq!((note.late, note.missed), (late, !late), "{watched}");
+            assert_eq!(app_batch_not_found(&not_found, Some(&kept), note), Some(reads), "{watched}");
+            assert!(matches!(app_batch_next(Some(&kept), note).0, AppBatchStep::Wait), "never sent again");
+        }
+        assert_eq!(AppBatchNotFound::TooLate.words("PC"), "Looked up too late");
+        assert_eq!(app_batch_import_again([AppBatchNotFound::TooLate, AppBatchNotFound::Truly]), Some("Import the playlist again to finish the albums that were looked up too late."));
+        assert_eq!(app_batch_import_again([AppBatchNotFound::TooLate, AppBatchNotFound::Missed]), Some("Import the playlist again to finish the albums that are still missing."));
+        assert_eq!(serde_json::to_string(&app_batch_kept_late(fresh, 300).1).unwrap(), r#"{"cut_off":0,"missed":false,"late":true}"#);
     }
 
     /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was
