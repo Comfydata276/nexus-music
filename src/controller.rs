@@ -2116,8 +2116,9 @@ impl Controller {
         let Some(current) = self.client() else { return };
         let client = Client::from_pair(&music.server, &music.username, &music.salt, &music.token);
         // The same pair is the same login: kept as it is (refused, it stays set aside, and is
-        // never sent again as it was), now under the number and generation handed.
-        if current.same_pair(&client) {
+        // never sent again as it was), now under the number and generation handed; unless
+        // core's check found it accepted again (C78): then it is made afresh, as a new one is.
+        if current.kept_for(&client) {
             current.handed_as(handed);
             return;
         }

@@ -12,6 +12,7 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use nexus_core::nexus::client::MusicCheckOutcome;
 
 const API_VERSION: &str = "1.16.1";
 const CLIENT_NAME: &str = "NexusMusic";
@@ -103,6 +104,8 @@ struct Gate {
     /// The login was replaced (another login, another account, signed out): **this client and
     /// every clone of it send nothing more**, checked where each send is granted (W7c item 3).
     retired: std::sync::atomic::AtomicBool,
+    /// Core's last check of this login was accepted (`check_login`, C78).
+    checked: std::sync::atomic::AtomicBool,
     /// The login's number and the generation it was handed under: what a refusal of it
     /// carries back to the machine (the review's MUST 5).
     handed: std::sync::Mutex<(u64, u64)>,
@@ -469,6 +472,20 @@ fn random_salt() -> String {
     (0..16).map(|_| fastrand::alphanumeric()).collect()
 }
 
+/// C78: what core's check of a set-aside login found. Only a whole Subsonic answer counts:
+/// "ok" is accepted, error 40 refused; anything else (another error, a status that is not
+/// 2xx, a proxy's page, a body cut short or with more after it) is no answer.
+pub(crate) fn check_answer(status: u16, body: &[u8]) -> MusicCheckOutcome {
+    let root: Option<serde_json::Value> = serde_json::from_slice(body).ok().filter(|_| (200..300).contains(&status));
+    let answer = root.as_ref().and_then(|root| root.get("subsonic-response"));
+    let code = answer.and_then(|answer| answer.get("error")).and_then(|error| error.get("code")).and_then(|code| code.as_i64());
+    match answer.and_then(|answer| answer.get("status")).and_then(|status| status.as_str()) {
+        Some("ok") => MusicCheckOutcome::Accepted,
+        Some("failed") if code == Some(WRONG_SIGN_IN) => MusicCheckOutcome::Refused,
+        _ => MusicCheckOutcome::NoAnswer,
+    }
+}
+
 pub use nexus_core::text::encode;
 pub(crate) use dns::far_away;
 
@@ -485,6 +502,7 @@ impl Client {
             offline: std::sync::atomic::AtomicBool::new(false),
             refused: std::sync::atomic::AtomicBool::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
+            checked: std::sync::atomic::AtomicBool::new(false),
             handed: std::sync::Mutex::new((0, 0)),
             proof,
             key,
@@ -513,6 +531,34 @@ impl Client {
         // are taken as proven. (The proof itself is tested with `from_pair`.)
         client.inner.gate.proof.state.lock().unwrap().proven = true;
         client
+    }
+
+    /// C78: core's check of this login, set aside or not (`Do::CheckMusic`): one ping, on a
+    /// connection of its own, never tried again or redirected, let go only while not in
+    /// Offline mode and not replaced, and judged by `check_answer` alone (it tells no refusal).
+    pub fn check_login(&self) -> MusicCheckOutcome {
+        use std::sync::atomic::Ordering::SeqCst;
+        use ureq::unversioned::transport::{Connector, DefaultConnector};
+        let gate = self.inner.gate.clone();
+        let allow: gated::Allow = Arc::new(move || !gate.offline.load(SeqCst) && !gate.retired.load(SeqCst));
+        if !allow() {
+            return MusicCheckOutcome::NoAnswer;
+        }
+        let agent = ureq::Agent::with_parts(config_following(0, API_TIMEOUT), DefaultConnector::new().chain(gated::GateConnector(allow)), dns::CachingResolver::default());
+        let answer = agent.get(&self.url("ping", &[])).config().timeout_global(Some(API_TIMEOUT)).build().call().ok().and_then(|response| {
+            let status = response.status().as_u16();
+            response.into_body().with_config().limit(1 << 16).read_to_vec().ok().map(|body| check_answer(status, &body))
+        });
+        let outcome = answer.unwrap_or(MusicCheckOutcome::NoAnswer);
+        self.inner.gate.checked.store(outcome == MusicCheckOutcome::Accepted, SeqCst);
+        outcome
+    }
+
+    /// Whether a hand-over of `other` keeps this login as it is: the same pair, and not one
+    /// set aside that core's check has found accepted since (C78), which is made afresh.
+    pub fn kept_for(&self, other: &Client) -> bool {
+        let checked = self.inner.gate.checked.swap(false, std::sync::atomic::Ordering::SeqCst);
+        self.same_pair(other) && !(checked && self.refused())
     }
 
     /// Whether this is the same sign-in as `other`: the same address, name, salt and token.
@@ -1807,5 +1853,115 @@ mod tests {
         reader.read_to_end(&mut audio).unwrap();
         assert_eq!(audio, b"AAAABBBBCC");
         assert_eq!(*title.lock().unwrap(), "Band - Song");
+    }
+
+    /// C78: how the stand-in answers core's check of a login: "ok", "40", a "503" asking to be
+    /// tried again at once, a "redirect" elsewhere, an ok "cut" short, or "silent" (closed).
+    fn answer_check(kind: &str, stream: &mut std::net::TcpStream) {
+        use std::io::Write;
+        let ok = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
+        let wrong = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+        let (head, body, length) = match kind {
+            "ok" => ("200 OK", ok, ok.len()),
+            "40" => ("200 OK", wrong, wrong.len()),
+            "503" => ("503 Service Unavailable\r\nRetry-After: 0", ok, ok.len()),
+            "redirect" => ("302 Found\r\nLocation: /elsewhere/rest/ping", "", 0),
+            "cut" => ("200 OK", &ok[..30], ok.len()),
+            _ => return,
+        };
+        let _ = write!(stream, "HTTP/1.1 {head}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+    }
+
+    /// C78 (F3): only a whole Subsonic answer counts for core's check: "ok" is accepted, error
+    /// 40 refused, and anything else no answer: another error, a proxy's page (even one holding
+    /// a 40's words), a status that is not 2xx, a body cut short or with more after it.
+    #[test]
+    fn a_check_is_judged_by_a_whole_subsonic_answer_alone() {
+        use MusicCheckOutcome::{Accepted, NoAnswer, Refused};
+        let ok: &[u8] = br#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
+        let wrong: &[u8] = br#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+        assert_eq!(check_answer(200, ok), Accepted);
+        assert_eq!(check_answer(200, wrong), Refused);
+        let ended = [ok, b"\r\n"].concat();
+        assert_eq!(check_answer(200, &ended), Accepted, "a line end after the answer leaves it whole");
+        let more = [ok, b"<html>"].concat();
+        let other: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":41,"message":"Token authentication not supported"}}}"#;
+        let barred: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"Not allowed"}}}"#;
+        let page: &[u8] = br#"<html><body>502 Bad Gateway {"error":{"code":40,"message":"Wrong username or password"}}</body></html>"#;
+        let bare: &[u8] = br#"{"status":"ok"}"#;
+        for (status, body, why) in [
+            (502, wrong, "a 40 behind a 502"),
+            (503, ok, "an ok behind a 503"),
+            (302, ok, "a redirect"),
+            (200, other, "another error"),
+            (200, barred, "not allowed"),
+            (200, page, "a proxy's page holding a 40's words"),
+            (200, &ok[..ok.len() - 3], "an ok cut short"),
+            (200, &wrong[..wrong.len() - 2], "a 40 cut short"),
+            (200, &more, "more after the answer"),
+            (200, bare, "no Subsonic envelope"),
+            (200, b"", "nothing"),
+        ] {
+            assert_eq!(check_answer(status, body), NoAnswer, "{why}");
+        }
+    }
+
+    /// C78 (F1, F2, F3): core's check of a set-aside login is one GET of /rest/ping with that
+    /// login: it goes although the login is set aside, is never tried again or redirected, never
+    /// goes in Offline mode or once the login is replaced, and its own 40 tells no refusal (the
+    /// general handling does not judge it). Core's hand of the same pair then makes the login
+    /// afresh only after an accepted check.
+    #[test]
+    fn a_check_is_one_ping_with_the_set_aside_login() {
+        use MusicCheckOutcome::{Accepted, NoAnswer, Refused};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let check = |kind: &'static str, user: &str| {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = asked.clone();
+            let address = fake::server(move |target, _, stream| {
+                seen.lock().unwrap().push(target.to_string());
+                answer_check(kind, stream);
+            });
+            let client = Client::from_pair(&address, user, "salt", "token");
+            client.set_aside();
+            let outcome = client.check_login();
+            let asked = asked.lock().unwrap().clone();
+            (outcome, asked, client)
+        };
+        for (kind, expected) in [("ok", Accepted), ("40", Refused), ("503", NoAnswer), ("redirect", NoAnswer), ("cut", NoAnswer), ("silent", NoAnswer)] {
+            let (outcome, asked, client) = check(kind, &format!("checked-{kind}"));
+            assert_eq!(outcome, expected, "{kind}");
+            assert_eq!(asked.len(), 1, "{kind}: one request on the wire, not {asked:?}");
+            assert!(asked[0].starts_with(&format!("/rest/ping?u=checked-{kind}&t=token&s=salt&")), "{kind}: {asked:?}");
+            assert!(client.refused(), "{kind}: the check lets nothing else go");
+        }
+        assert!(TOLD.lock().unwrap().iter().all(|(told, _)| !told.username().starts_with("checked-")), "a refusal was told from a check");
+
+        // Offline mode, or a login replaced: nothing goes, and that is no answer.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let address = fake::server(move |_, _, stream| {
+            counted.fetch_add(1, SeqCst);
+            answer_check("ok", stream);
+        });
+        let offline = Client::from_pair(&address, "checked-offline", "salt", "token");
+        offline.set_aside();
+        offline.set_offline(true);
+        assert_eq!(offline.check_login(), NoAnswer);
+        let replaced = Client::from_pair(&address, "checked-replaced", "salt", "token");
+        replaced.set_aside();
+        replaced.retire();
+        assert_eq!(replaced.check_login(), NoAnswer);
+        assert_eq!(asked.load(SeqCst), 0, "a check went in Offline mode or with a replaced login");
+
+        // Core's hand of the same pair keeps a set-aside login aside, unless a check found it
+        // accepted since: then (once) it is made afresh. A refused check changes nothing.
+        let (_, _, accepted) = check("ok", "checked-renewed");
+        let same = Client::from_pair(accepted.server(), "checked-renewed", "salt", "token");
+        assert!(!accepted.kept_for(&same), "accepted: made afresh");
+        assert!(accepted.kept_for(&same), "only once for one check");
+        let (_, _, refused) = check("40", "checked-still");
+        assert!(refused.kept_for(&Client::from_pair(refused.server(), "checked-still", "salt", "token")));
+        assert!(!same.kept_for(&Client::from_pair(same.server(), "checked-renewed", "salt", "other")), "another pair is never kept");
     }
 }

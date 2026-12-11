@@ -350,6 +350,9 @@ static NOT_KEPT: AtomicBool = AtomicBool::new(false);
 /// The music login the player holds: its number and the generation it was handed under.
 /// A refusal carries back the pair of the login refused (`music_refused`), not this.
 static HANDED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+/// For the tests: each check's outcome as core was told it (C78).
+#[cfg(test)]
+static CHECKED: Mutex<Vec<(u64, u64, core::MusicCheckOutcome)>> = Mutex::new(Vec::new());
 /// Counted for the tests: how many asks were refused at the send.
 static REFUSED_AT_SEND: AtomicU64 = AtomicU64::new(0);
 
@@ -1015,6 +1018,10 @@ fn run(paths: &config::Paths, batch: Batch) {
         Do::Ask(ask) => Some(ask.id),
         _ => None,
     }).collect();
+    let checks: Vec<_> = batch.dos.iter().filter_map(|effect| match effect {
+        Do::CheckMusic { count, generation } => Some(CheckMusic { count: *count, generation: *generation, outcome: std::cell::Cell::new(core::MusicCheckOutcome::NoAnswer) }),
+        _ => None,
+    }).collect();
     let epoch = batch.epoch;
     let done = if batch.epoch == epoch_now() { run_current(paths, batch) } else { Done::Stopped };
     if done == Done::Stopped {
@@ -1033,6 +1040,39 @@ fn run(paths: &config::Paths, batch: Batch) {
     for (request, result) in results {
         app_calls::finish(request, result);
     }
+    // C78 (F4): each check core asked for is begun, and answered, whatever became of the list.
+    checks.into_iter().for_each(check_music);
+}
+
+/// C78: core's one check of the music login it set aside (`Do::CheckMusic`). Core is told its
+/// outcome however it ends: dropped unsent (no window, no login handed so, no thread) it is
+/// "no answer".
+struct CheckMusic {
+    count: u64,
+    generation: u64,
+    outcome: std::cell::Cell<core::MusicCheckOutcome>,
+}
+
+impl Drop for CheckMusic {
+    fn drop(&mut self) {
+        let (count, generation, outcome) = (self.count, self.generation, self.outcome.get());
+        #[cfg(test)]
+        CHECKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((count, generation, outcome));
+        tell(Happened::MusicChecked { count, generation, outcome });
+    }
+}
+
+/// The check's one ping, off the window's thread, with the login handed under its number and
+/// generation (the one set aside); no other login is ever sent for it.
+fn check_music(check: CheckMusic) {
+    window_now(move || {
+        let client = crate::controller::with(|ctl| ctl.client()).flatten().filter(|client| client.handed() == (check.count, check.generation));
+        let _ = std::thread::Builder::new().name("music check".into()).spawn(move || {
+            if let Some(client) = client {
+                check.outcome.set(client.check_login());
+            }
+        });
+    });
 }
 
 fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
@@ -1413,6 +1453,7 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                 dispatch(ask);
                 true
             }
+            // A check is begun after the list (`run`).
             Do::AppResult { .. } | Do::CheckMusic { .. } => true,
             Do::Hand(hand) => {
                 let cause = cause.clone();
@@ -2976,6 +3017,38 @@ mod tests {
         // What the store holds is what the next start reads: nothing was kept.
         let (kept, _) = read_kept(&paths).unwrap();
         assert!(kept.saved.is_none());
+        NOT_KEPT.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C78 (F4): every check core asks for is answered, whatever becomes of the rest of its
+    /// list: here the list stops at a keep that does not hold, and there is no window to find
+    /// the login on. Core is told "no answer" for it all the same, once.
+    #[test]
+    fn every_check_core_asks_for_is_answered() {
+        let (_one, dir, paths) = profile("check-music");
+        let kept = Note {
+            request: 9,
+            revoke: SignOutNote { session: SessionId::new(3).unwrap(), secret: SignOutSecret::from_hex(&"ef".repeat(32)).unwrap() },
+            nexus: "https://nexus.example.org".into(),
+            backend_id: "5c".repeat(16),
+            restore: 1,
+            made_ms: 5,
+        };
+        vault::fail_writes(Some("nexus-note"));
+        run(&paths, Batch::of(epoch_now(), vec![Do::Keep(Keep::Note(kept)), Do::CheckMusic { count: 4, generation: 9 }], Cause::Other));
+        vault::fail_writes(None);
+        let until = Instant::now() + Duration::from_secs(5);
+        while CHECKED.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*CHECKED.lock().unwrap(), vec![(4, 9, core::MusicCheckOutcome::NoAnswer)]);
+        // A check that went is answered with what it found, once.
+        let found = CheckMusic { count: 5, generation: 9, outcome: std::cell::Cell::new(core::MusicCheckOutcome::NoAnswer) };
+        found.outcome.set(core::MusicCheckOutcome::Accepted);
+        drop(found);
+        assert_eq!(CHECKED.lock().unwrap()[1..], [(5, 9, core::MusicCheckOutcome::Accepted)]);
         NOT_KEPT.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
     }
