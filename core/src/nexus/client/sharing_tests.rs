@@ -78,16 +78,89 @@ fn four_slow_feature_calls_leave_room_for_music_login_renewal() {
     flights.push(only_ask(&out).id);
 
     let full = SAMPLES[3].post(&mut rig, scope, 5);
-    assert_eq!(app_result(&full, 5), Some(AppResult::Unreachable));
+    assert_eq!(app_result(&full, 5), Some(AppResult::NoRoom));
     assert!(asks(&full).is_empty());
     let full = feature_post(&mut rig, 6, scope, events::STATS_PATH, &stats);
-    assert_eq!(app_result(&full, 6), Some(AppResult::Unreachable));
+    assert_eq!(app_result(&full, 6), Some(AppResult::NoRoom));
     assert!(asks(&full).is_empty());
 
     let out = rig.refuse(1);
     let renewal = ask_to(&out, account::MUSIC_LOGIN);
     assert!(rig.client.waits_for(renewal.id));
     assert!(flights.into_iter().all(|ask| rig.client.waits_for(ask)));
+}
+
+/// Four calls out: every place for an app call is taken.
+fn full() -> (Rig, AppScope, Vec<u64>) {
+    let (mut rig, scope) = capable();
+    let out = (1..=4).map(|number| only_ask(&stats_post(&mut rig, scope, number)).id).collect();
+    (rig, scope, out)
+}
+
+fn stats_post(rig: &mut Rig, scope: AppScope, number: u64) -> Vec<Do> {
+    let stats = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
+    feature_post(rig, number, scope, events::STATS_PATH, &stats)
+}
+
+/// C86: a call with no room was never sent, and is told apart from a server that can't be
+/// reached. Asked again once a place comes free it is sent, once.
+#[test]
+fn a_call_with_no_room_says_so_and_is_sent_once_when_a_place_comes_free() {
+    let (mut rig, scope, out) = full();
+    let mut sent = 0;
+    for number in 5..8 {
+        let again = stats_post(&mut rig, scope, number);
+        sent += asks(&again).len();
+        assert_eq!(app_result(&again, number), Some(AppResult::NoRoom));
+        assert!(!rig.client.app_call_waiting(number), "core holds nothing of it: no line of calls grows");
+        rig.happen(Happened::AppTaken { request: number });
+    }
+    rig.reply(out[0], (500, Vec::new()));
+    let room = stats_post(&mut rig, scope, 8);
+    sent += asks(&room).iter().filter(|ask| ask.app_request.is_some()).count();
+    assert_eq!((app_result(&room, 8), sent), (None, 1));
+    // Today's phone reads the JSON: it sees what it saw before.
+    assert_eq!(serde_json::to_value(AppResult::NoRoom).unwrap(), serde_json::json!("unreachable"));
+}
+
+/// C86: with every place taken, a server that can't be reached is still said at once, and so
+/// is Offline, a server not checked, and an ended session: none is called "no room".
+#[test]
+fn a_server_out_of_reach_is_never_called_no_room() {
+    let (mut rig, scope, _) = full();
+    rig.happen(Happened::Network { up: false });
+    assert_eq!(app_result(&stats_post(&mut rig, scope, 5), 5), Some(AppResult::Unreachable), "the network is down");
+
+    // A call that could not connect: the server is to be checked again, and the place that
+    // came free is taken by a call held for that check.
+    let (mut rig, scope, out) = full();
+    rig.confirm = false;
+    rig.fail(out[0], How::Connect);
+    stats_post(&mut rig, scope, 5);
+    assert!(rig.client.app_call_waiting(5) && !rig.client.active_confirmed());
+    assert_eq!(app_result(&stats_post(&mut rig, scope, 6), 6), Some(AppResult::Unreachable), "the server did not answer");
+
+    let (mut rig, scope, _) = full();
+    rig.happen(Happened::Offline(true));
+    assert_eq!(app_result(&stats_post(&mut rig, scope, 5), 5), Some(AppResult::Stopped), "Offline is on");
+
+    let (mut rig, scope, _) = full();
+    rig.happen(Happened::Pressed(Press::SignOut));
+    assert_eq!(app_result(&stats_post(&mut rig, scope, 5), 5), Some(AppResult::Stopped), "signed out");
+}
+
+/// C86: the wait for room is short, never nothing, and ends.
+#[test]
+fn the_wait_for_room_is_short_and_ends() {
+    let (mut waited, mut tries) = (0, 0);
+    while let Some(wait) = app_room_wait_ms(waited) {
+        assert!((100..=500).contains(&wait), "neither a spin nor a long silence");
+        waited += wait;
+        tries += 1;
+    }
+    assert!((APP_ROOM_WITHIN_MS..=APP_ROOM_WITHIN_MS + 500).contains(&waited), "{waited}");
+    assert!((10..=50).contains(&tries), "{tries}");
+    assert_eq!(app_room_wait_ms(u64::MAX), None);
 }
 
 #[test]

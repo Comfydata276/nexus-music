@@ -2912,6 +2912,17 @@ mod tests {
             (asks, results)
         }
 
+        /// The same, waiting until something is given (a caller asks again in its own time).
+        fn take_next(&self) -> (Vec<Ask>, Vec<(u64, core::AppResult)>) {
+            let started = Instant::now();
+            loop {
+                let taken = self.take();
+                if !taken.0.is_empty() || !taken.1.is_empty() || started.elapsed() > Duration::from_secs(5) {
+                    return taken;
+                }
+            }
+        }
+
         fn answer_hello(&self, ask: u64) {
             let hello = proto::Hello::new(Version::parse("0.2.0").unwrap(), proto::BackendId::from_hex(&"5c".repeat(16)).unwrap(), proto::SPEAKS, &["accounts"]).unwrap();
             let reply = call::Reply { status: 200, body: Zeroizing::new(hello.to_json().into_bytes()), server_ms: None, backend: None };
@@ -2921,6 +2932,29 @@ mod tests {
 
         /// The caller's own thread, as a screen's call: its result, when it comes.
         fn call(&self) -> (Receiver<Result<u16, TransportError>>, Ask) {
+            let result = Self::caller();
+            let ask = self.take().0.into_iter().find(|ask| ask.app_request.is_some()).expect("the call's ask");
+            (result, ask)
+        }
+
+        /// The same with every place taken: nothing asked, and core's word for it, to hand on.
+        fn call_with_no_room(&self) -> (Receiver<Result<u16, TransportError>>, Vec<(u64, core::AppResult)>) {
+            let result = Self::caller();
+            let (asks, given) = self.take();
+            assert!(asks.is_empty() && matches!(given[..], [(_, core::AppResult::NoRoom)]), "{given:?}");
+            (result, given)
+        }
+
+        /// Ends the calls a test leaves out, and waits for each caller to be gone: one left to
+        /// its own 57 s would cancel its call in the middle of a later test.
+        fn end(calls: Vec<(Receiver<Result<u16, TransportError>>, Ask)>) {
+            for (result, ask) in calls {
+                app_calls::finish(ask.app_request.unwrap(), core::AppResult::Stopped);
+                assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Err(TransportError::Stopped));
+            }
+        }
+
+        fn caller() -> Receiver<Result<u16, TransportError>> {
             let context = app_nexus_calls::Context::from(machine().client.app_session().unwrap());
             let body = account::encode(&nexus_core::nexus::events::StatsRequest::summary(context.head())).unwrap();
             let (done, result) = mpsc::channel();
@@ -2928,8 +2962,7 @@ mod tests {
                 let answer = app_calls::post(context, nexus_core::nexus::events::STATS_PATH, body.bytes(), None);
                 let _ = done.send(answer.map(|timed| timed.reply.status));
             });
-            let ask = self.take().0.into_iter().find(|ask| ask.app_request.is_some()).expect("the call's ask");
-            (result, ask)
+            result
         }
 
         /// The worker hands on what core gave, as `run` does.
@@ -2990,6 +3023,60 @@ mod tests {
         given.extend(rig.take().1);
         CallsRig::deliver(&given);
         assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(status), "delivered as decided, for the account it was decided for");
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C86: with every place taken a caller waits and is not told "can't reach": its call is
+    /// asked again, goes out once when a place comes free, and its answer is its own.
+    #[test]
+    fn a_call_with_no_room_waits_and_goes_out_once_when_a_place_comes_free() {
+        let (_one, dir, _paths) = profile("calls-room");
+        let rig = CallsRig::start();
+        let calls: Vec<_> = (0..4).map(|_| rig.call()).collect();
+        let (result, given) = rig.call_with_no_room();
+        CallsRig::deliver(&given);
+        let (asks, given) = rig.take_next();
+        assert!(asks.is_empty() && matches!(given[..], [(_, core::AppResult::NoRoom)]), "asked again, still no room: {given:?}");
+        assert!(result.try_recv().is_err(), "the caller is told nothing yet");
+        // A place comes free before the next try.
+        tell(Happened::AppCancelled { request: calls[0].1.app_request.unwrap() });
+        rig.take();
+        CallsRig::deliver(&given);
+        let asks: Vec<_> = rig.take_next().0.into_iter().filter(|ask| ask.app_request.is_some()).collect();
+        let [ask] = &asks[..] else { panic!("sent once: {}", asks.len()) };
+        let request = ask.app_request.unwrap();
+        assert!(grant_then(ask.id, Some(request), &ask.url, &mut || {}));
+        let refused = account::Reply::<serde_json::Value>::Refused(account::Refusal::NotAllowed(account::NotAllowed::Denied));
+        let (status, body) = (refused.status(), serde_json::to_vec(&refused).unwrap());
+        let now = super::super::clock::Point::now();
+        ask_ended(ask.id, Some(request), ask.url.clone(), Ok(call::Reply { status, body: Zeroizing::new(body), server_ms: None, backend: None }), now, now);
+        let (asks, given) = rig.take();
+        assert!(!asks.iter().any(|ask| ask.app_request.is_some()), "and not again");
+        CallsRig::deliver(&given);
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(status));
+        CallsRig::end(calls);
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C86: the wait for room ends at once, as today, when the network goes or Offline comes on.
+    #[test]
+    fn a_wait_for_room_ends_when_the_server_goes_out_of_reach() {
+        let (_one, dir, _paths) = profile("calls-room-ends");
+        for (event, said) in [(Happened::Network { up: false }, TransportError::Unreachable), (Happened::Offline(true), TransportError::Stopped)] {
+            let rig = CallsRig::start();
+            let calls: Vec<_> = (0..4).map(|_| rig.call()).collect();
+            let (result, given) = rig.call_with_no_room();
+            tell(event);
+            rig.take();
+            CallsRig::deliver(&given);
+            let (_, given) = rig.take_next();
+            CallsRig::deliver(&given);
+            assert_eq!(result.recv_timeout(Duration::from_secs(2)).expect("no more waiting"), Err(said));
+            CallsRig::end(calls);
+        }
+        OFFLINE.store(false, Ordering::SeqCst);
         *WORKER.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

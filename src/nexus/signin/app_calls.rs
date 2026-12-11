@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Happened, Typed};
+use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Happened, Typed, app_room_wait_ms};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 use zeroize::Zeroizing;
 
@@ -218,7 +218,21 @@ fn delivered(result: AppResult, answer: Option<CheckedAnswer>) -> Result<Checked
     }
 }
 
+/// C86: a call core never sent, every place being taken, is not "can't reach": its caller goes
+/// on waiting here, and it is asked again as core says (`app_room_wait_ms`), each try a new
+/// request that checks the permit, the session and the server afresh.
 pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError> {
+    let began = Instant::now();
+    loop {
+        let mut no_room = false;
+        let answer = post_once(context, path, body, sharing.clone(), &mut no_room);
+        let wait = no_room.then(|| app_room_wait_ms(began.elapsed().as_millis() as u64)).flatten();
+        let Some(wait) = wait else { return answer };
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+}
+
+fn post_once(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>, no_room: &mut bool) -> Result<TimedReply, TransportError> {
     if !permitted(sharing.as_ref()) {
         return Err(TransportError::Stopped);
     }
@@ -251,6 +265,7 @@ pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Ar
         }
     }
     let answer = answer.unwrap_or_else(|_| given_up(request, &result));
+    *no_room = answer.is_err() && machine().client.app_call_result(request) == Some(AppResult::NoRoom);
     // L2: delivered; core may forget the call.
     tell(Happened::AppTaken { request });
     answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {

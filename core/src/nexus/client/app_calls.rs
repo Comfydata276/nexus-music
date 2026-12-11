@@ -54,6 +54,11 @@ pub enum AppResult {
     Invalid,
     Stopped,
     Unreachable,
+    /// C86: never sent: the server is checked and near, and every place for an app call is
+    /// taken. Asked again soon under a new number ([`app_room_wait_ms`]), it is sent once.
+    /// Told as "unreachable" to an app that reads the JSON, until that app asks again too.
+    #[serde(rename = "unreachable")]
+    NoRoom,
     /// The verified hello does not offer this feature.
     NotAvailable,
     /// This run has yet to verify the hello for the session's backend.
@@ -70,6 +75,12 @@ pub enum AppResult {
     /// limit still showed the life it was made under: the server shows nothing deleted yet.
     /// Said as what was seen, never as "nothing was deleted".
     NotYet,
+}
+
+/// How long a caller told [`AppResult::NoRoom`] waits before it asks again, `waited_ms` after
+/// its first try; `None` once it has waited [`APP_ROOM_WITHIN_MS`]: it then says "can't reach".
+pub fn app_room_wait_ms(waited_ms: u64) -> Option<u64> {
+    (waited_ms < APP_ROOM_WITHIN_MS).then_some(if waited_ms < 1_000 { 100 } else { 500 })
 }
 
 #[derive(Clone, Copy)]
@@ -287,6 +298,8 @@ impl Client {
         let what = Purpose::App { request, endpoint, scope, write };
         if secret.is_some() && self.ask(what, endpoint.path(), secret.as_ref(), Some(Hidden(body.0)), out) {
             AppResult::Checked
+        } else if now.verified && !self.line_network_down && self.active_confirmed() && self.live.as_ref().is_some_and(Live::app_full) {
+            AppResult::NoRoom
         } else {
             AppResult::Unreachable
         }

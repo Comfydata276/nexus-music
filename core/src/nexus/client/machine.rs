@@ -4,6 +4,11 @@ use super::words::{self, Row};
 use super::*;
 
 impl Live {
+    /// No place for another app call.
+    pub(super) fn app_full(&self) -> bool {
+        self.flight.len() >= FLIGHT_MAX || self.flight.iter().filter(|flight| matches!(flight.what, Purpose::App { .. })).count() >= APP_FLIGHT_MAX
+    }
+
     /// The session, when one is held.
     pub(super) fn session(&self) -> Option<&Session> {
         self.saved.as_ref()?.session.as_ref()
@@ -130,9 +135,7 @@ impl Client {
             }
             return true;
         }
-        if live.flight.len() >= FLIGHT_MAX || (matches!(what, Purpose::App { .. })
-            && live.flight.iter().filter(|flight| matches!(flight.what, Purpose::App { .. })).count() >= APP_FLIGHT_MAX)
-        {
+        if live.flight.len() >= FLIGHT_MAX || (matches!(what, Purpose::App { .. }) && live.app_full()) {
             return false;
         }
         if !is_hello && live.too_old.as_deref() == Some(at.as_str()) {

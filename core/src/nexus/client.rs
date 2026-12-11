@@ -144,7 +144,7 @@ use zeroize::Zeroizing;
 
 mod json;
 mod app_calls;
-pub use app_calls::{AppResult, AppScope, AppSession};
+pub use app_calls::{AppResult, AppScope, AppSession, app_room_wait_ms};
 mod live_line;
 pub use live_line::{
     HostLineEffect, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LineJudging, LineOpening, LinePage, LinePermit,
@@ -213,6 +213,8 @@ pub const HELLO_MAX_BYTES: usize = proto::HELLO_MAX_BYTES;
 const FLIGHT_MAX: usize = 8;
 /// Feature asks may use only half the slots so account work can proceed.
 const APP_FLIGHT_MAX: usize = 4;
+/// C86: how long a call with no room is asked again for: an ordinary call is over by then.
+const APP_ROOM_WITHIN_MS: u64 = CALL_WITHIN_MS;
 /// The most pages of the devices list read, one after another.
 // the design does not say. account allows 256 devices to a page.
 const DEVICE_PAGES_MAX: usize = 4;
