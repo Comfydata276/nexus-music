@@ -96,6 +96,8 @@ struct Coord {
     active: bool,
     wake: bool,
     stop: bool,
+    /// C83b: since when each finished list's last read has failed.
+    held: HashMap<JobId, Instant>,
 }
 struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHandle<()>> }
 
@@ -196,6 +198,7 @@ struct Pass<'a> {
     unreachable: bool,
     begin_unreachable: bool,
     stopped: bool,
+    held: bool,
     view_rank: u8, // 1=finished/dropped, 2=unreachable, 3=parked, 4=working
     best_view: Option<View>,
     ended: Vec<View>,
@@ -329,12 +332,15 @@ impl Pass<'_> {
             Ok(rows) => Some(rows),
             // C83: a read that may pass keeps the list (and its playlist fills) for the next pass.
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
-            Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy)) || e.temporarily_unreachable() => {
-                self.unreachable = true;
-                return Ok(());
+            // C83b: it holds only its own list, and is given up after half an hour (as before).
+            Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy | Refusal::NotDealtWith)) || e.temporarily_unreachable() => {
+                let since = *self.shared.0.lock().unwrap().held.entry(job).or_insert_with(Instant::now);
+                if since.elapsed() < Duration::from_secs(30 * 60) { self.held = true; return Ok(()); }
+                None
             }
             Err(_) => None,
         };
+        self.shared.0.lock().unwrap().held.remove(&job);
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
@@ -398,6 +404,7 @@ impl Pass<'_> {
                 for job in check { if self.stopped || self.unreachable { break; } self.check_job(&mut list, job)?; }
             }
         }
+        self.unreachable |= self.held;
         self.flush_view(!self.unreachable);
         Ok(!list.is_empty())
     }
@@ -436,7 +443,7 @@ impl BatchWorker {
                 };
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
-                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, view_rank: 0, best_view: None, ended: Vec::new() };
+                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, held: false, view_rank: 0, best_view: None, ended: Vec::new() };
                 let res = pass.run();
                 pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
@@ -1226,7 +1233,7 @@ mod tests {
                 }
             });
         }
-        ops.on_lines = Box::new(|_, _| Err(RequestError::Refused(Refusal::NotDealtWith)));
+        ops.on_lines = Box::new(|_, _| Err(RequestError::Refused(Refusal::Malformed)));
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(350), Duration::from_millis(700));
         worker.set_scope(Some(c), dir.clone());
         wait_until(|| attempts.load(Ordering::SeqCst) >= 1, "first attempt hit Stopped");
