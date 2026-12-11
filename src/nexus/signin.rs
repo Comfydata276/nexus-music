@@ -1069,7 +1069,11 @@ fn check_music(check: CheckMusic) {
         let client = crate::controller::with(|ctl| ctl.client()).flatten().filter(|client| client.handed() == (check.count, check.generation));
         let _ = std::thread::Builder::new().name("music check".into()).spawn(move || {
             if let Some(client) = client {
-                check.outcome.set(client.check_login());
+                check.outcome.set(match client.check_login() {
+                    Some(true) => core::MusicCheckOutcome::Accepted,
+                    Some(false) => core::MusicCheckOutcome::Refused,
+                    None => core::MusicCheckOutcome::NoAnswer,
+                });
             }
         });
     });

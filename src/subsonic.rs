@@ -12,7 +12,6 @@ use md5::Md5;
 use sha2::{Digest, Sha256};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use nexus_core::nexus::client::MusicCheckOutcome;
 
 const API_VERSION: &str = "1.16.1";
 const CLIENT_NAME: &str = "NexusMusic";
@@ -472,17 +471,18 @@ fn random_salt() -> String {
     (0..16).map(|_| fastrand::alphanumeric()).collect()
 }
 
-/// C78: what core's check of a set-aside login found. Only a whole Subsonic answer counts:
-/// "ok" is accepted, error 40 refused; anything else (another error, a status that is not
-/// 2xx, a proxy's page, a body cut short or with more after it) is no answer.
-pub(crate) fn check_answer(status: u16, body: &[u8]) -> MusicCheckOutcome {
+/// C78: what core's check of a set-aside login found: accepted (`Some(true)`), refused
+/// (`Some(false)`) or no answer (`None`). Only a whole Subsonic answer counts: "ok" is
+/// accepted, error 40 refused; anything else (another error, a status that is not 2xx, a
+/// proxy's page, a body cut short or with more after it) is no answer.
+pub(crate) fn check_answer(status: u16, body: &[u8]) -> Option<bool> {
     let root: Option<serde_json::Value> = serde_json::from_slice(body).ok().filter(|_| (200..300).contains(&status));
     let answer = root.as_ref().and_then(|root| root.get("subsonic-response"));
     let code = answer.and_then(|answer| answer.get("error")).and_then(|error| error.get("code")).and_then(|code| code.as_i64());
     match answer.and_then(|answer| answer.get("status")).and_then(|status| status.as_str()) {
-        Some("ok") => MusicCheckOutcome::Accepted,
-        Some("failed") if code == Some(WRONG_SIGN_IN) => MusicCheckOutcome::Refused,
-        _ => MusicCheckOutcome::NoAnswer,
+        Some("ok") => Some(true),
+        Some("failed") if code == Some(WRONG_SIGN_IN) => Some(false),
+        _ => None,
     }
 }
 
@@ -536,21 +536,20 @@ impl Client {
     /// C78: core's check of this login, set aside or not (`Do::CheckMusic`): one ping, on a
     /// connection of its own, never tried again or redirected, let go only while not in
     /// Offline mode and not replaced, and judged by `check_answer` alone (it tells no refusal).
-    pub fn check_login(&self) -> MusicCheckOutcome {
+    pub fn check_login(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::SeqCst;
         use ureq::unversioned::transport::{Connector, DefaultConnector};
         let gate = self.inner.gate.clone();
         let allow: gated::Allow = Arc::new(move || !gate.offline.load(SeqCst) && !gate.retired.load(SeqCst));
         if !allow() {
-            return MusicCheckOutcome::NoAnswer;
+            return None;
         }
         let agent = ureq::Agent::with_parts(config_following(0, API_TIMEOUT), DefaultConnector::new().chain(gated::GateConnector(allow)), dns::CachingResolver::default());
-        let answer = agent.get(&self.url("ping", &[])).config().timeout_global(Some(API_TIMEOUT)).build().call().ok().and_then(|response| {
+        let outcome = agent.get(&self.url("ping", &[])).config().timeout_global(Some(API_TIMEOUT)).build().call().ok().and_then(|response| {
             let status = response.status().as_u16();
-            response.into_body().with_config().limit(1 << 16).read_to_vec().ok().map(|body| check_answer(status, &body))
+            response.into_body().with_config().limit(1 << 16).read_to_vec().ok().and_then(|body| check_answer(status, &body))
         });
-        let outcome = answer.unwrap_or(MusicCheckOutcome::NoAnswer);
-        self.inner.gate.checked.store(outcome == MusicCheckOutcome::Accepted, SeqCst);
+        self.inner.gate.checked.store(outcome == Some(true), SeqCst);
         outcome
     }
 
@@ -1877,13 +1876,13 @@ mod tests {
     /// a 40's words), a status that is not 2xx, a body cut short or with more after it.
     #[test]
     fn a_check_is_judged_by_a_whole_subsonic_answer_alone() {
-        use MusicCheckOutcome::{Accepted, NoAnswer, Refused};
+        let (accepted, refused, no_answer) = (Some(true), Some(false), None);
         let ok: &[u8] = br#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
         let wrong: &[u8] = br#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
-        assert_eq!(check_answer(200, ok), Accepted);
-        assert_eq!(check_answer(200, wrong), Refused);
+        assert_eq!(check_answer(200, ok), accepted);
+        assert_eq!(check_answer(200, wrong), refused);
         let ended = [ok, b"\r\n"].concat();
-        assert_eq!(check_answer(200, &ended), Accepted, "a line end after the answer leaves it whole");
+        assert_eq!(check_answer(200, &ended), accepted, "a line end after the answer leaves it whole");
         let more = [ok, b"<html>"].concat();
         let other: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":41,"message":"Token authentication not supported"}}}"#;
         let barred: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"Not allowed"}}}"#;
@@ -1902,7 +1901,7 @@ mod tests {
             (200, bare, "no Subsonic envelope"),
             (200, b"", "nothing"),
         ] {
-            assert_eq!(check_answer(status, body), NoAnswer, "{why}");
+            assert_eq!(check_answer(status, body), no_answer, "{why}");
         }
     }
 
@@ -1913,7 +1912,7 @@ mod tests {
     /// afresh only after an accepted check.
     #[test]
     fn a_check_is_one_ping_with_the_set_aside_login() {
-        use MusicCheckOutcome::{Accepted, NoAnswer, Refused};
+        let (accepted, refused, no_answer) = (Some(true), Some(false), None);
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let check = |kind: &'static str, user: &str| {
             let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -1928,7 +1927,7 @@ mod tests {
             let asked = asked.lock().unwrap().clone();
             (outcome, asked, client)
         };
-        for (kind, expected) in [("ok", Accepted), ("40", Refused), ("503", NoAnswer), ("redirect", NoAnswer), ("cut", NoAnswer), ("silent", NoAnswer)] {
+        for (kind, expected) in [("ok", accepted), ("40", refused), ("503", no_answer), ("redirect", no_answer), ("cut", no_answer), ("silent", no_answer)] {
             let (outcome, asked, client) = check(kind, &format!("checked-{kind}"));
             assert_eq!(outcome, expected, "{kind}");
             assert_eq!(asked.len(), 1, "{kind}: one request on the wire, not {asked:?}");
@@ -1947,11 +1946,11 @@ mod tests {
         let offline = Client::from_pair(&address, "checked-offline", "salt", "token");
         offline.set_aside();
         offline.set_offline(true);
-        assert_eq!(offline.check_login(), NoAnswer);
+        assert_eq!(offline.check_login(), no_answer);
         let replaced = Client::from_pair(&address, "checked-replaced", "salt", "token");
         replaced.set_aside();
         replaced.retire();
-        assert_eq!(replaced.check_login(), NoAnswer);
+        assert_eq!(replaced.check_login(), no_answer);
         assert_eq!(asked.load(SeqCst), 0, "a check went in Offline mode or with a replaced login");
 
         // Core's hand of the same pair keeps a set-aside login aside, unless a check found it
