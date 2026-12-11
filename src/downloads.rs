@@ -42,9 +42,9 @@ struct Job {
     progress: Arc<AtomicU32>,
     /// Set to abandon the fetch.
     cancel: Arc<AtomicBool>,
-    /// The music login it was asked for under (number, generation): held under an older one
-    /// than the login in use when it reports, it is asked for again at once (W7c item 4).
-    login: (u64, u64),
+    /// The music login's gate it was asked for on (`Client::identity`): held on another one
+    /// than the login in use when it reports, it is asked for again at once (W7c item 4, C82).
+    asked_on: u64,
 }
 
 pub struct Downloads {
@@ -338,13 +338,13 @@ impl Downloads {
         self.held.clear();
     }
 
-    /// A song whose download a refusal stopped, under the login `login`: kept to be asked for
-    /// again once under a renewed login; or, if the login in use (`current`) is already
-    /// another one that may send (the download missed the renewal's edge), handed back to be
-    /// asked for again at once (W7c item 4).
-    fn hold(&mut self, song: Song, login: (u64, u64), current: Option<&Client>) -> Option<Song> {
+    /// A song whose download a refusal stopped, asked for on the login's gate `asked_on`: kept
+    /// to be asked for again once under a renewed login; or, if the login in use (`current`) is
+    /// already another one that may send (the download missed the renewal's edge, even a fresh
+    /// client for the same login: C82), handed back to be asked for again at once (W7c item 4).
+    fn hold(&mut self, song: Song, asked_on: u64, current: Option<&Client>) -> Option<Song> {
         self.held.retain(|held| held.id != song.id);
-        if current.is_some_and(|client| client.handed() != login && !client.refused() && !client.retired()) {
+        if current.is_some_and(|client| client.installed_since(asked_on)) {
             return Some(song);
         }
         self.held.push(song);
@@ -1009,7 +1009,7 @@ impl Controller {
                         attempt: downloads.next_attempt,
                         progress: Arc::new(AtomicU32::new(0)),
                         cancel: Arc::new(AtomicBool::new(false)),
-                        login: client.handed(),
+                        asked_on: client.identity(),
                     };
                     // Asked for again: it's no longer among the ones that failed.
                     downloads.failed.retain(|(failed, _)| failed.id != song.id);
@@ -1093,7 +1093,7 @@ impl Controller {
                     // Not failed: asked for again, once, when the login is renewed; at once if
                     // it already has been (it missed the renewal's edge: W7c item 4).
                     downloads.batch_total = downloads.batch_total.saturating_sub(1);
-                    again = downloads.hold(job.song, job.login, self.client().as_ref());
+                    again = downloads.hold(job.song, job.asked_on, self.client().as_ref());
                 }
                 (Err(failure), Some(job)) => {
                     let reason = match failure {
@@ -1959,7 +1959,7 @@ pub(crate) fn recap_test_complete_download(ctl: &Rc<Controller>) {
     });
     for attempt in [1, 2] {
         ctl.downloads.borrow_mut().jobs.push(Job {
-            song: song.clone(), attempt, progress: Arc::default(), cancel: Arc::default(), login: (0, 0),
+            song: song.clone(), attempt, progress: Arc::default(), cancel: Arc::default(), asked_on: 0,
         });
         ctl.download_finished(&song.id, attempt, fetched());
     }
@@ -2028,15 +2028,150 @@ mod tests {
         let dir = folder("held");
         let mut downloads = Downloads::load(dir.clone(), "a");
         let song = |id: &str| Song { id: id.into(), ..Song::default() };
+        let older = Client::new("http://127.0.0.1:9", "a", "p");
         let current = Client::new("http://127.0.0.1:9", "a", "p");
-        current.handed_as((2, 1));
-        assert_eq!(downloads.hold(song("old"), (1, 1), Some(&current)).map(|song| song.id), Some("old".into()));
-        assert!(downloads.hold(song("now"), (2, 1), Some(&current)).is_none());
+        assert_eq!(downloads.hold(song("old"), older.identity(), Some(&current)).map(|song| song.id), Some("old".into()));
+        assert!(downloads.hold(song("now"), current.identity(), Some(&current)).is_none());
         current.set_aside();
-        assert!(downloads.hold(song("aside"), (1, 1), Some(&current)).is_none(), "nothing newer that may send: it waits");
+        assert!(downloads.hold(song("aside"), older.identity(), Some(&current)).is_none(), "nothing newer that may send: it waits");
         downloads.forget_held(&["now".to_string()]);
         let held: Vec<String> = downloads.take_held().into_iter().map(|song| song.id).collect();
         assert_eq!(held, vec!["aside".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C82 part 1, on the app's own paths: core's check finds a refused login accepted again
+    /// and the app installs a fresh client for the SAME login (the same number and generation).
+    /// A download still out on the old client, and one still waiting behind it for a worker,
+    /// report their refusal only after the held list was drained: each is asked for again once,
+    /// under the new client, and arrives. A refusal of the new client itself is held, not asked
+    /// for again in a loop, and goes once the login is renewed again. No song is fetched more
+    /// than once under any one client.
+    #[test]
+    fn a_download_that_reports_late_after_the_same_login_recovers_is_asked_for_again_and_arrives() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        #[derive(Default)]
+        struct Server {
+            /// Stream calls by song id.
+            calls: HashMap<String, usize>,
+            /// Songs whose stream call waits here until `release`.
+            stall: Vec<String>,
+            waiting: usize,
+            /// Let go: what a stalled call is answered with (true: the login refused).
+            release: Option<bool>,
+        }
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("c82-late");
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let server = Arc::new(Mutex::new(Server::default()));
+        let served = server.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            if path != "/rest/stream" {
+                return crate::subsonic::fake::ok(stream, "");
+            }
+            let id = query.split('&').find_map(|pair| pair.strip_prefix("id=")).unwrap_or_default().to_string();
+            let mut state = served.lock().unwrap();
+            *state.calls.entry(id.clone()).or_default() += 1;
+            let mut refuse = false;
+            if state.stall.contains(&id) {
+                state.waiting += 1;
+                refuse = loop {
+                    if let Some(refuse) = state.release {
+                        break refuse;
+                    }
+                    drop(state);
+                    std::thread::sleep(Duration::from_millis(5));
+                    state = served.lock().unwrap();
+                };
+                state.waiting -= 1;
+                state.stall.retain(|stalled| *stalled != id);
+            }
+            drop(state);
+            if refuse {
+                let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            } else {
+                let audio = vec![7u8; 1000];
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len());
+                let _ = stream.write_all(&audio);
+            }
+        });
+        let login = crate::config::MusicLogin { server: address.clone(), username: "walker".into(), salt: "pinch".into(), token: "0123abcd".into(), count: 3 };
+        let first = Client::from_pair(&login.server, &login.username, &login.salt, &login.token);
+        first.handed_as((3, 1));
+        ctl.set_test_client(first.clone());
+        let song = |id: &str| Song { id: id.into(), title: id.to_uppercase(), suffix: "mp3".into(), size: 1000, duration: 10, ..Song::default() };
+        let run_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited 20 s for: {what}");
+                if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                    job();
+                }
+            }
+        };
+        let settle = || {
+            let deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < deadline {
+                if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                    job();
+                }
+            }
+        };
+        let calls = |id: &str| server.lock().unwrap().calls.get(id).copied().unwrap_or(0);
+        let held = |id: &str| ctl.downloads.borrow().held.iter().any(|song| song.id == id);
+
+        // Three songs, two workers: "one" and "two" are out on the first client, "three" waits
+        // for a worker, still holding it.
+        server.lock().unwrap().stall = vec!["one".into(), "two".into()];
+        ctl.download_songs(vec![song("one"), song("two"), song("three")]);
+        run_until("two stream calls out", &|| server.lock().unwrap().waiting == 2);
+        // The refusal is seen elsewhere, and core's check of the same login is accepted: the
+        // same pair, number and generation, made afresh.
+        first.set_aside();
+        assert_eq!(first.check_login(), Some(true));
+        ctl.music_login_renewed(&login, (3, 1));
+        let second = ctl.client().unwrap();
+        assert!(!second.is(&first) && second.handed() == (3, 1) && first.retired());
+        // Now the old client's calls report: refused.
+        server.lock().unwrap().release = Some(true);
+        run_until("the three songs downloaded or held", &|| {
+            ["one", "two", "three"].iter().all(|id| ctl.downloads.borrow().has(id) || held(id))
+        });
+        settle();
+        for id in ["one", "two", "three"] {
+            assert!(!held(id), "{id}: reported late, it was held under the same login, where nothing asks for it again");
+            assert!(ctl.downloads.borrow().has(id), "{id}: downloaded under the new client");
+        }
+        // Once each on the first client ("three" never went: the client was retired), once on
+        // the second.
+        assert_eq!((calls("one"), calls("two"), calls("three")), (2, 2, 1));
+
+        // A refusal of the new client itself is held (not asked for again in a loop) and goes
+        // once the login is renewed again.
+        {
+            let mut state = server.lock().unwrap();
+            state.stall = vec!["four".into()];
+            state.release = None;
+        }
+        ctl.download_songs(vec![song("four")]);
+        run_until("four out", &|| server.lock().unwrap().waiting == 1);
+        second.set_aside();
+        server.lock().unwrap().release = Some(true);
+        run_until("four held", &|| held("four"));
+        settle();
+        assert_eq!(calls("four"), 1, "a refusal under the login in use is not asked for again until it is renewed");
+        assert!(second.check_login() == Some(true));
+        ctl.music_login_renewed(&login, (3, 1));
+        run_until("four downloaded", &|| ctl.downloads.borrow().has("four"));
+        settle();
+        assert_eq!(calls("four"), 2);
+        assert_eq!((calls("one"), calls("two"), calls("three")), (2, 2, 1), "nothing downloaded twice");
+
+        ctl.release_test_window();
+        drop(ctl);
         let _ = fs::remove_dir_all(&dir);
     }
 

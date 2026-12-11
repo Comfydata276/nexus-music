@@ -81,10 +81,10 @@ pub struct Playback {
     /// connection failed, and whether it's now waiting for the server to come back.
     reconnects: u32,
     waiting_for_server: bool,
-    /// The music login the current song was asked for under (its number and generation): a
-    /// stream that stops under an older one than the login in use now is asked for again at
-    /// once under the current one (W7c item 4).
-    opened_with: (u64, u64),
+    /// The music login's gate the current song was asked for on (`Client::identity`): a stream
+    /// that stops on another one than the login in use now is asked for again at once under
+    /// the current one (W7c item 4, C82).
+    opened_with: u64,
     /// Where the song had got to when last looked at, and for how many looks in a row (four
     /// a second) it hasn't moved although it's meant to be playing.
     seen_at: Option<f64>,
@@ -141,7 +141,7 @@ impl Playback {
             failures: 0,
             reconnects: 0,
             waiting_for_server: false,
-            opened_with: (0, 0),
+            opened_with: 0,
             seen_at: None,
             stuck_ticks: 0,
             link_sound: SoundTracker::default(),
@@ -502,7 +502,7 @@ impl Controller {
             pb.last_tick = at;
             pb.scrobbled = false;
             pb.waiting_for_server = false;
-            pb.opened_with = client.handed();
+            pb.opened_with = client.identity();
             let request = self.request_for(&mut pb, &song, token, at);
             (request, pb.playing)
         };
@@ -1600,9 +1600,10 @@ impl Controller {
         self.ui.global::<ui::Player>().set_reconnecting(true);
     }
 
-    /// Whether the login in use now is another than the one handed as `then`, and may send.
-    pub fn renewed_since(&self, then: (u64, u64)) -> bool {
-        self.client().is_some_and(|client| client.handed() != then && !client.refused() && !client.retired())
+    /// Whether the login in use now is another than the gate `then` (`Client::identity`), and
+    /// may send.
+    pub fn renewed_since(&self, then: u64) -> bool {
+        self.client().is_some_and(|client| client.installed_since(then))
     }
 
     /// A renewed music login (design 6.3): the song that was waiting for the server, or
@@ -3211,6 +3212,37 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
+    }
+
+    /// C82 part 1, the stream's side: a song opened on a client that core's check then
+    /// replaced with a fresh one for the SAME login (the same number and generation) missed
+    /// the recovery, and a failure it reports late is asked for again at once; one opened on
+    /// the client in use is not, and nor is anything while that client is set aside.
+    #[test]
+    fn a_stream_opened_before_the_same_login_recovered_is_asked_for_again_at_once() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-c82-stream")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        let login = crate::config::MusicLogin { server: address, username: "walker".into(), salt: "pinch".into(), token: "0123abcd".into(), count: 3 };
+        let first = crate::subsonic::Client::from_pair(&login.server, &login.username, &login.salt, &login.token);
+        first.handed_as((3, 1));
+        ctl.set_test_client(first.clone());
+        // What `start` records as the song is asked for.
+        let opened = first.identity();
+        assert!(!ctl.renewed_since(opened), "opened on the client in use");
+        first.set_aside();
+        assert_eq!(first.check_login(), Some(true));
+        ctl.music_login_renewed(&login, (3, 1));
+        let second = ctl.client().unwrap();
+        assert!(!second.is(&first) && second.handed() == (3, 1));
+        assert!(ctl.renewed_since(opened), "opened on the replaced client: it missed the recovery");
+        assert!(!ctl.renewed_since(second.identity()), "opened on the client in use");
+        second.set_aside();
+        assert!(!ctl.renewed_since(opened), "nothing that may send");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

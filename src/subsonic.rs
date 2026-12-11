@@ -108,6 +108,9 @@ struct Gate {
     /// The login's number and the generation it was handed under: what a refusal of it
     /// carries back to the machine (the review's MUST 5).
     handed: std::sync::Mutex<(u64, u64)>,
+    /// This gate's own number, higher for each one made (C82): a fresh client for the same
+    /// login (core's check accepted it again) has the same number and generation, but not this.
+    identity: u64,
     proof: Proof,
     /// The pair, for the process's list of logins proven this run.
     key: [u8; 32],
@@ -498,12 +501,14 @@ impl Client {
         let key = pair_key(&base, username, salt, token);
         let proof = Proof::default();
         proof.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).proven = PROVEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains(&key);
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let gate = Arc::new(Gate {
             offline: std::sync::atomic::AtomicBool::new(false),
             refused: std::sync::atomic::AtomicBool::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
             checked: std::sync::atomic::AtomicBool::new(false),
             handed: std::sync::Mutex::new((0, 0)),
+            identity: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             proof,
             key,
         });
@@ -517,6 +522,18 @@ impl Client {
 
     pub fn handed(&self) -> (u64, u64) {
         *self.inner.gate.handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// This login's gate's own number (C82): what a download or a stream remembers it was
+    /// asked for on.
+    pub fn identity(&self) -> u64 {
+        self.inner.gate.identity
+    }
+
+    /// Whether what was asked for on the gate numbered `then` missed this login's install: this
+    /// is another gate, and may send (W7c item 4; C82: whatever number and generation each has).
+    pub fn installed_since(&self, then: u64) -> bool {
+        self.identity() != then && !self.refused() && !self.retired()
     }
 
     /// For the tests alone: a client whose token is made from a password, as a music server's
