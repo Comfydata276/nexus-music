@@ -2402,6 +2402,7 @@ impl Controller {
             detail: line.detail.into(),
         }).collect::<Vec<_>>();
         view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
+        self.apply_queue_ui();
     }
 
     pub(crate) fn batch_error(self: &Rc<Self>, scope: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {

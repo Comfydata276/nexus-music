@@ -40,7 +40,7 @@ struct Saved {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Line { pub title: String, pub detail: String }
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(crate) struct View { pub notice: String, pub lines: Vec<Line> }
+pub(crate) struct View { pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId> }
 
 trait BatchOps: Send + Sync {
     fn queue(&self, ctx: Context) -> Result<Vec<QueuedItem>, RequestError>;
@@ -196,7 +196,7 @@ impl Pass<'_> {
                     let legacy = list[i].legacy;
                     self.drop_at(list, i)?;
                     if !legacy {
-                        self.propose(1, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), lines: Vec::new() });
+                        self.propose(1, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), ..View::default() });
                     }
                 }
                 Ok(())
@@ -221,7 +221,7 @@ impl Pass<'_> {
             if !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(req) = RequestId::new(list[i].request) else {
                 self.drop_at(list, i)?;
-                self.propose(1, View { notice: "The saved batch number couldn't be read.".into(), lines: Vec::new() });
+                self.propose(1, View { notice: "The saved batch number couldn't be read.".into(), ..View::default() });
                 continue;
             };
             match self.ops.begin(self.ctx, req, Change::Batch { singles: list[i].singles, lines: list[i].lines.clone() }) {
@@ -260,7 +260,7 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
-        self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows) });
+        self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(); }
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
             self.drain_inbox(list)?;
@@ -299,7 +299,7 @@ impl Pass<'_> {
             notice = format!("{notice}\n{MISSED_HINT}");
         }
         self.drop_at(list, idx)?;
-        if !legacy { self.propose(1, View { notice, lines }); }
+        if !legacy { self.propose(1, View { notice, lines, job: Some(job) }); }
         Ok(())
     }
     fn run(&mut self) -> Result<bool, String> {
@@ -325,7 +325,7 @@ impl Pass<'_> {
         if list.len() != before { record_list(&self.file, &list)?; }
         if old_jobs > 0 || old_unsent > 0 {
             let notice = [(old_jobs == 1).then_some(SIGNED_OUT_ONE), (old_jobs > 1).then_some(SIGNED_OUT_MANY), (old_unsent > 0).then_some(UNCONFIRMED_OLD)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-            self.propose(1, View { notice, lines: Vec::new() });
+            self.propose(1, View { notice, ..View::default() });
         }
         self.drain_inbox(&mut list)?;
         if self.stopped { return Ok(!list.is_empty()); }
@@ -399,8 +399,9 @@ impl BatchWorker {
                 };
                 let mut changed = clear_stale;
                 if let Some(notice) = err_notice.as_ref().filter(|_| same) {
+                    let job = pass.best_view.as_ref().map_or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).and_then(|(_, x)| x.job), |v| v.job);
                     let lines = pass.best_view.map(|v| v.lines).or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).map(|(_, x)| x.lines.clone())).unwrap_or_default();
-                    let next = Some((ctx, View { notice: notice.clone(), lines }));
+                    let next = Some((ctx, View { notice: notice.clone(), lines, job }));
                     changed = st.view != next;
                     st.view = next;
                 }
@@ -1541,6 +1542,68 @@ mod tests {
         let view = worker.view(c);
         assert_eq!(c77_words(&view), ["S0: Wren Hollow · Missed while this PC was away"]);
         assert!(view.notice.ends_with("\nImport the playlist again to finish the albums that were missed."), "{:?}", view.notice);
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C79: the view names the list it shows (working, finished, or kept beside an
+    /// error), so the page can leave just that list out of "In progress".
+    #[test]
+    fn c79_the_view_names_the_list_it_shows_and_the_page_shows_each_list_once() {
+        use nexus_core::nexus::requests::project_queue_shown;
+        let dir = temp_dir("c79-shown");
+        let c = ctx(1, 1);
+        let file = path(&dir, c);
+        let saved = |n: u64, song: &str| Saved { request: n, submitting_session: 1, job: Some(job(n)), singles: false, lines: vec![BatchLine { artist: "Wren Hollow".into(), album: format!("Meadow Lark {n}"), song: song.into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false };
+        record_list(&file, &[saved(1, "Field Song 1"), saved(2, "Field Song 2")]).unwrap();
+        // 0: list 1 working, list 2 queued; 1: server unreachable; 2: list 1 done, list 2 queued;
+        // 3: list 2 working; 4: both done.
+        let mode = Arc::new(AtomicU64::new(0));
+        let queue = |m: u64| -> Vec<QueuedItem> { match m {
+            0 | 1 => vec![qitem(job(1), QueueState::BatchWorking { added: 0, total: 1 }), qitem(job(2), QueueState::BatchQueued { total: 1 })],
+            2 => vec![qitem(job(2), QueueState::BatchQueued { total: 1 })],
+            3 => vec![qitem(job(2), QueueState::BatchWorking { added: 0, total: 1 })],
+            _ => vec![],
+        } };
+        let mut ops = StubOps::base();
+        {
+            let mode = mode.clone();
+            ops.on_queue = Box::new(move |_| match mode.load(Ordering::SeqCst) {
+                1 => Err(RequestError::Transport(TransportError::Unreachable)),
+                m => Ok(queue(m)),
+            });
+        }
+        ops.on_lines = Box::new(|_, _| Ok(vec![BatchLineView { index: 0, placed: false, progress: BatchLineProgress::Waiting }]));
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(12), Duration::from_millis(20), Duration::from_millis(200));
+        worker.set_scope(Some(c), dir.clone());
+        let title = |v: &View| v.lines.first().map(|l| l.title.clone()).unwrap_or_default();
+        let rows = |m: u64, v: &View| { let p = project_queue_shown(&queue(m), v.job); (p.in_progress.into_iter().map(|r| r.detail).collect::<Vec<_>>(), p.sidebar) };
+
+        wait_until(|| title(&worker.view(c)) == "Field Song 1", "list 1 in the block");
+        let v = worker.view(c);
+        assert_eq!(v.job, Some(job(1)), "the working view names list 1: {v:?}");
+        assert_eq!(rows(0, &v), (vec!["Queued · 1 to add".to_owned()], "Requests (2)".to_owned()), "list 2 stays a row; both count");
+
+        mode.store(1, Ordering::SeqCst);
+        wait_until(|| worker.view(c).notice == APP_UNAVAILABLE, "unreachable notice");
+        let v = worker.view(c);
+        assert_eq!((title(&v), v.job), ("Field Song 1".into(), Some(job(1))), "the lines kept beside the error still name list 1");
+
+        mode.store(2, Ordering::SeqCst);
+        wait_until(|| worker.view(c).notice == "The request batch has finished.", "list 1 finished");
+        let v = worker.view(c);
+        assert_eq!((title(&v), v.job), ("Field Song 1".into(), Some(job(1))), "the finished view names list 1");
+        assert_eq!(rows(2, &v).0, ["Queued · 1 to add"]);
+
+        mode.store(3, Ordering::SeqCst);
+        wait_until(|| title(&worker.view(c)) == "Field Song 2", "list 2 in the block");
+        let v = worker.view(c);
+        assert_eq!(v.job, Some(job(2)));
+        assert_eq!(rows(3, &v), (Vec::<String>::new(), "Requests (1)".to_owned()), "shown once, still counted");
+
+        mode.store(4, Ordering::SeqCst);
+        wait_until(|| !file.exists() && !worker.active(), "both finished");
+        assert_eq!(worker.view(c).job, Some(job(2)));
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -1071,6 +1071,14 @@ pub fn project_queue(items: &[QueuedItem]) -> QueueProjection {
     out
 }
 
+/// [`project_queue`] for a device whose own progress block shows `shown`: that job
+/// is left out of "In progress" (the block shows it) but still counts in the sidebar.
+pub fn project_queue_shown(items: &[QueuedItem], shown: Option<JobId>) -> QueueProjection {
+    let mut out = project_queue(items);
+    out.in_progress.retain(|row| Some(row.job) != shown);
+    out
+}
+
 /// POST to [`ADMIN_ATTRIBUTION`] only after the browser marker, exact Origin,
 /// live AdminPage session and current admin authority pass the shared admin gate.
 /// The snapshot is bound to that page session, including on continuations.
@@ -4003,5 +4011,41 @@ mod app_policy_tests {
         assert_eq!(ext.failed[5], QueueRow { job: job(21), title: "Taking an album off the list".into(), detail: "Couldn't be taken off the list · Requests couldn't be reached in time. Request it again.".into() });
         // app_sentence itself stays unchanged for live outages elsewhere (F2).
         assert_eq!(Refusal::LidarrUnavailable.app_sentence(), APP_UNAVAILABLE);
+    }
+
+    #[test]
+    fn c79_the_list_in_this_devices_own_block_is_not_also_a_row_but_still_counts() {
+        let job = |n| JobId(NonZeroU64::new(n).unwrap());
+        let alb = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000001").unwrap();
+        let item = |n, kind, release, title: &str, state| QueuedItem {
+            job: job(n), kind, release, artist_id: None, title: title.into(), artist: if title.is_empty() { String::new() } else { "Quillon Vane".into() }, cover: String::new(), state,
+        };
+        let items = vec![
+            item(1, QueuedKind::Batch, None, "", QueueState::BatchWorking { added: 3, total: 6 }),
+            item(2, QueuedKind::Batch, None, "", QueueState::BatchQueued { total: 4 }),
+            item(3, QueuedKind::Album, Some(alb), "Glass Orchard", QueueState::Queued),
+            item(4, QueuedKind::Batch, None, "", QueueState::WaitingForYou { pending: 2, total: 5, can_resolve: false }),
+            item(5, QueuedKind::Batch, None, "", QueueState::Failed { reason: Refusal::NotDealtWith }),
+        ];
+        let jobs = |p: &QueueProjection| p.in_progress.iter().map(|r| r.job.0.get()).collect::<Vec<_>>();
+        // Nothing shown in this device's own block: every row, as project_queue gives.
+        let none = project_queue_shown(&items, None);
+        assert_eq!(none, project_queue(&items));
+        assert_eq!(jobs(&none), [1, 2, 3, 4]);
+        // The working list in the block: left out of the rows, still counted.
+        let shown = project_queue_shown(&items, Some(job(1)));
+        assert_eq!(jobs(&shown), [2, 3, 4], "this device's other list, the single and the other device's list stay");
+        assert_eq!(shown.in_progress[0].detail, "Queued · 4 to add");
+        assert_eq!(shown.sidebar, "Requests (4)", "the sidebar still counts the list in the block");
+        assert_eq!(shown.failed, none.failed, "Didn't go through is never trimmed");
+        // The block moved on to the second list: the first is a row again.
+        assert_eq!(jobs(&project_queue_shown(&items, Some(job(2)))), [1, 3, 4]);
+        // A shown job that failed, or that the queue no longer lists, hides nothing.
+        assert_eq!(project_queue_shown(&items, Some(job(5))), none);
+        assert_eq!(project_queue_shown(&items, Some(job(99))), none);
+        // Only the one list in the block is left out, even when it is the only row.
+        let only = project_queue_shown(&items[..1], Some(job(1)));
+        assert!(only.in_progress.is_empty());
+        assert_eq!(only.sidebar, "Requests (1)");
     }
 }

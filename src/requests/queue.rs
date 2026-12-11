@@ -1,7 +1,7 @@
 //! Single-writer server queue reader for the Requests page.
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
-use nexus_core::nexus::requests::{APP_UNAVAILABLE, JobId, QueueProjection, QueueState, QueuedItem, project_queue};
+use nexus_core::nexus::requests::{APP_UNAVAILABLE, JobId, QueueProjection, QueueState, QueuedItem, project_queue_shown};
 use super::Context;
 
 #[derive(Default)]
@@ -74,9 +74,11 @@ impl QueueWorker {
         if st.desired.is_some() { st.read_wanted = true; self.shared.1.notify_one(); }
     }
     pub(crate) fn snapshot(&self, scope: Option<Context>) -> (QueueProjection, Option<String>) {
+        // The list this PC's own batch block shows is not also a row (C79). Read before the lock.
+        let shown = scope.and_then(|ctx| super::batch::view(ctx).job);
         let st = self.shared.0.lock().unwrap();
         if scope.is_none() || !same_scope(st.cache.scope, scope) { return (QueueProjection::default(), None); }
-        (project_queue(&st.cache.items), st.cache.error.clone())
+        (project_queue_shown(&st.cache.items, shown), st.cache.error.clone())
     }
     pub(crate) fn activity(&self, scope: Option<Context>) -> (bool, bool) {
         let st = self.shared.0.lock().unwrap();
@@ -353,5 +355,40 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while pool.busy() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!((1..=1_200).filter(|&t| should_poll(true, true, false, false, pool.busy(), false, true, t)).count(), 0);
+    }
+
+    /// C79: with the list's own row left out, the page must still not say "You haven't asked
+    /// for any music yet" beside the list's progress block (the row used to hide that line).
+    #[test]
+    fn c79_no_havent_asked_line_beside_a_list_in_the_batch_block() {
+        use crate::ui;
+        use nexus_core::nexus::requests::APP_EMPTY;
+        use slint::{ComponentHandle, ModelRc, VecModel};
+        struct Plain;
+        impl slint::platform::Platform for Plain {
+            fn create_window_adapter(&self) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+                use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+            }
+        }
+        slint::platform::set_platform(Box::new(Plain)).unwrap();
+        let win = ui::MainWindow::new().unwrap();
+        win.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+        win.show().unwrap();
+        let app = win.global::<ui::App>();
+        app.set_signed_in(true);
+        app.set_page(ui::Page::Search);
+        app.set_route("requests".into());
+        let view = win.global::<ui::View>();
+        let shot = |empty: &str| { view.set_empty(empty.into()); win.window().take_snapshot().unwrap().as_bytes().to_vec() };
+        let block = |on: bool| {
+            view.set_server_batch_notice(if on { "Your Nexus server is working through this batch." } else { "" }.into());
+            let lines = if on { vec![ui::BatchRequestLine { title: "Field Song 01".into(), detail: "Meadow Lark 01 · Waiting".into() }] } else { Vec::new() };
+            view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
+        };
+        block(false);
+        assert!(shot(APP_EMPTY) != shot(""), "control: with nothing in progress the line is drawn");
+        block(true);
+        assert!(shot(APP_EMPTY) == shot(""), "the line is not drawn while the block shows a list");
     }
 }
