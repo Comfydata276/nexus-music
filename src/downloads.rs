@@ -965,6 +965,12 @@ impl Controller {
 
     /// `quiet` skips the messages: used when topping up in the background.
     fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool) {
+        self.ask_downloads(songs, quiet, false);
+    }
+
+    /// `in_batch`: asked for again within the batch under way, even as its last song, so its
+    /// counts are not started afresh (C82b).
+    fn ask_downloads(self: &Rc<Self>, songs: Vec<Song>, quiet: bool, in_batch: bool) {
         let Some(client) = self.client() else { return };
         if self.downloads_held(Asked::Download, quiet) {
             return;
@@ -994,7 +1000,7 @@ impl Controller {
                 }
                 return;
             }
-            if downloads.jobs.is_empty() {
+            if downloads.jobs.is_empty() && !in_batch {
                 downloads.batch_total = 0;
                 downloads.batch_done = 0;
                 downloads.batch_failed = 0;
@@ -1069,7 +1075,7 @@ impl Controller {
     fn download_finished(self: &Rc<Self>, id: &str, attempt: u64, result: Result<Fetched, FetchFailure>) {
         let mut again = None;
         let mut unwanted = None;
-        let finished = {
+        {
             let mut downloads = self.downloads.borrow_mut();
             // No longer listed means this go was cancelled while it was fetching. (The song
             // may have been asked for again since: that go is listed, and left alone.)
@@ -1091,7 +1097,8 @@ impl Controller {
                 (Ok(fetched), None) => unwanted = Some(fetched),
                 (Err(FetchFailure::Held), Some(job)) => {
                     // Not failed: asked for again, once, when the login is renewed; at once if
-                    // it already has been (it missed the renewal's edge: W7c item 4).
+                    // it already has been (it missed the renewal's edge: W7c item 4), and
+                    // then counted again in its batch (C82b).
                     downloads.batch_total = downloads.batch_total.saturating_sub(1);
                     again = downloads.hold(job.song, job.asked_on, self.client().as_ref());
                 }
@@ -1113,16 +1120,19 @@ impl Controller {
             // The last of a batch: the list of downloads goes to disk now.
             let over = downloads.jobs.is_empty();
             downloads.save_if_due(over);
-            (over && downloads.batch_total > 0).then_some((downloads.batch_done, downloads.batch_failed))
-        };
+        }
         if let Some(fetched) = unwanted {
             let dir = self.downloads.borrow().dir.clone();
             self.drop_unwanted(&dir, fetched);
         }
         self.mark_download(id);
         if let Some(song) = again {
-            self.download_songs_with(vec![song], true);
+            self.ask_downloads(vec![song], true, true);
         }
+        let finished = {
+            let downloads = self.downloads.borrow();
+            (downloads.jobs.is_empty() && downloads.batch_total > 0).then_some((downloads.batch_done, downloads.batch_failed))
+        };
         if let Some((done, failed)) = finished {
             self.downloads.borrow_mut().batch_total = 0;
             match (done, failed) {
@@ -2169,6 +2179,104 @@ mod tests {
         settle();
         assert_eq!(calls("four"), 2);
         assert_eq!((calls("one"), calls("two"), calls("three")), (2, 2, 1), "nothing downloaded twice");
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C82b: when the song that reports late is the last of its batch, it is not counted off
+    /// the batch nor starts a new one: the sidebar goes on counting it ("Downloading 3 of 3"),
+    /// and the batch's message comes once, when it has really landed, with every song counted.
+    #[test]
+    fn the_last_song_of_a_batch_asked_for_again_after_the_same_login_recovers_is_counted_in_its_batch() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("c82b-last");
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+        // Stream calls by song id; "three"'s first call waits until let go, then is refused.
+        let state: Arc<Mutex<(HashMap<String, usize>, bool, bool)>> = Arc::default();
+        let served = state.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            if path != "/rest/stream" {
+                return crate::subsonic::fake::ok(stream, "");
+            }
+            let id = query.split('&').find_map(|pair| pair.strip_prefix("id=")).unwrap_or_default().to_string();
+            let first = {
+                let mut state = served.lock().unwrap();
+                *state.0.entry(id.clone()).or_default() += 1;
+                state.0[&id] == 1
+            };
+            if id == "three" && first {
+                served.lock().unwrap().1 = true;
+                while !served.lock().unwrap().2 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":40,"message":"Wrong username or password"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                return;
+            }
+            let audio = vec![7u8; 1000];
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", audio.len());
+            let _ = stream.write_all(&audio);
+        });
+        let login = crate::config::MusicLogin { server: address.clone(), username: "walker".into(), salt: "pinch".into(), token: "0123abcd".into(), count: 3 };
+        let first = Client::from_pair(&login.server, &login.username, &login.salt, &login.token);
+        first.handed_as((3, 1));
+        ctl.set_test_client(first.clone());
+        let song = |id: &str| Song { id: id.into(), title: id.to_uppercase(), suffix: "mp3".into(), size: 1000, duration: 10, ..Song::default() };
+        let has = |id: &str| ctl.downloads.borrow().has(id);
+        // What the window says, each time it changes: the message, and the sidebar's line.
+        let seen: std::cell::RefCell<Vec<(String, String)>> = Default::default();
+        let look = || {
+            let said = (ctl.ui.global::<ui::Toast>().get_text().to_string(), ctl.ui.global::<ui::App>().get_download_status().to_string());
+            let mut seen = seen.borrow_mut();
+            if seen.last() != Some(&said) {
+                seen.push(said);
+            }
+        };
+        let run_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited 20 s for: {what}");
+                if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                    job();
+                    look();
+                }
+            }
+        };
+
+        // Two workers: "one" and "two" land, and "three", the last of the batch, is out on the
+        // first client when its login is refused elsewhere and core's check accepts it again.
+        ctl.download_songs(vec![song("one"), song("two"), song("three")]);
+        run_until("one and two landed, three out", &|| has("one") && has("two") && state.lock().unwrap().1);
+        first.set_aside();
+        assert_eq!(first.check_login(), Some(true));
+        ctl.music_login_renewed(&login, (3, 1));
+        seen.borrow_mut().clear();
+        look();
+        // Now it reports: refused, under a client that is no longer the one in use.
+        state.lock().unwrap().2 = true;
+        run_until("three landed", &|| has("three"));
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                job();
+                look();
+            }
+        }
+        assert_eq!(state.lock().unwrap().0["three"], 2);
+        let seen = seen.into_inner();
+        let messages: Vec<&str> = seen.iter().map(|(said, _)| said.as_str()).filter(|said| said.contains("downloaded")).collect();
+        assert_eq!(messages.first().copied(), Some("3 songs downloaded"), "the batch's one message, every song counted: {seen:?}");
+        assert!(messages.iter().all(|said| *said == "3 songs downloaded"), "{seen:?}");
+        for (said, sidebar) in &seen {
+            assert!(sidebar.is_empty() || sidebar == "Downloading 3 of 3", "the sidebar while three was on its way again: {seen:?}");
+            assert!(!said.contains("downloaded") || sidebar.is_empty(), "the batch's message came before its last song landed: {seen:?}");
+        }
+        assert_eq!(ctl.downloads.borrow().batch_total, 0, "the batch is over");
 
         ctl.release_test_window();
         drop(ctl);
