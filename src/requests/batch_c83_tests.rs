@@ -221,3 +221,139 @@ fn c83_files_from_0_41_26_and_4740096f_load_and_are_written_back_readable() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Part 4 (a): two lists end while the PC is away, the first with a missed song. Both
+/// results are shown, the first with its hint, in one pass.
+#[test]
+fn c83_two_lists_ending_while_away_both_keep_their_results() {
+    let dir = temp_dir("c83-two-ended");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9307, "submitting_session": 5, "job": 38, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] },
+        { "request": 9308, "submitting_session": 5, "job": 39, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let mut ops = StubOps::base();
+    ops.on_lines = Box::new(|_, j| Ok(vec![row(0, if j == job(38) { BatchLineProgress::NotFound } else { BatchLineProgress::Done { album: album(9) } })]));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| !file.exists() && !worker.active() && !worker.view(c).lines.is_empty(), "both lists ended");
+    let view = worker.view(c);
+    assert_eq!(words(&view), ["S0: Wren Hollow · Missed while this PC was away", "T0: Wren Hollow · On the list"]);
+    assert_eq!(view.notice, "The request batch has finished.\nImport the playlist again to finish the albums that were missed.");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Part 4 (a): a list that ends while another is still being worked through keeps its result
+/// beside the working one.
+#[test]
+fn c83_a_list_ending_beside_a_working_one_keeps_its_result() {
+    let dir = temp_dir("c83-ended-beside");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9309, "submitting_session": 5, "job": 40, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] },
+        { "request": 9310, "submitting_session": 5, "job": 41, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let mut ops = StubOps::base();
+    ops.on_queue = Box::new(|_| Ok(vec![qitem(job(41), QueueState::BatchWorking { added: 0, total: 1 })]));
+    ops.on_lines = Box::new(|_, j| Ok(vec![row(0, if j == job(40) { BatchLineProgress::NotFound } else { BatchLineProgress::Waiting })]));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).lines.len() == 2, "list 40 ended beside 41");
+    let view = worker.view(c);
+    assert_eq!(words(&view), ["T0: Wren Hollow · Waiting", "S0: Wren Hollow · Missed while this PC was away"]);
+    assert_eq!(view.notice, "Your Nexus server is working through this batch.\nThe request batch has finished.\nImport the playlist again to finish the albums that were missed.");
+    assert_eq!(view.job, Some(job(41)), "the working list is the one named for the page");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Part 4 (b): the last read of a finished list's lines fails once in a way that may pass
+/// (unreachable; an answer that can't be read, as a 502 from a proxy is): the list is kept,
+/// read again, and its playlist fill made.
+#[test]
+fn c83_a_failed_final_read_is_tried_again_and_the_playlist_filled() {
+    for failure in [RequestError::Transport(TransportError::Unreachable), RequestError::Wire(nexus_core::nexus::requests::WireError::Status)] {
+        let dir = temp_dir("c83-final-read");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([{ "request": 9311, "submitting_session": 5, "job": 42, "singles": false,
+            "lines": [line("S0")], "resolution": {}, "fills": [fill("S0", "Night Drive")], "exported_fills": [] }]));
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut ops = StubOps::base();
+        {
+            let reads = reads.clone();
+            ops.on_lines = Box::new(move |_, _| if reads.fetch_add(1, Ordering::SeqCst) == 0 { Err(failure) } else { Ok(vec![row(0, BatchLineProgress::Done { album: album(10) })]) });
+        }
+        let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.active() && reads.load(Ordering::SeqCst) >= 1, "list ended");
+        let fills = std::fs::read(crate::requests::fill::file(&dir, c)).ok().and_then(|raw| serde_json::from_slice::<Vec<crate::asked::Asked>>(&raw).ok()).unwrap_or_default();
+        assert_eq!(fills.iter().flat_map(|a| &a.fills).map(|f| f.playlist.as_str()).collect::<Vec<_>>(), ["Night Drive"], "{failure:?}: the playlist fill is made");
+        assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"], "{failure:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "{failure:?}: read once more, no more");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Part 4 (a): a list's result stays in the block until the Requests page has shown it: a new
+/// list and its end don't push out a result not yet seen; once seen, the next result replaces it.
+#[test]
+fn c83_an_ended_list_stays_until_seen_then_gives_way() {
+    let dir = temp_dir("c83-seen");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([{ "request": 9312, "submitting_session": 5, "job": 43, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+    let next = Arc::new(AtomicU64::new(44));
+    let mut ops = StubOps::base();
+    {
+        let next = next.clone();
+        ops.on_begin = Box::new(move |_, _, _| Ok(job(next.fetch_add(1, Ordering::SeqCst))));
+    }
+    ops.on_lines = Box::new(|_, j| Ok(vec![row(0, if j == job(43) { BatchLineProgress::NotFound } else { BatchLineProgress::Done { album: album(11) } })]));
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| words(&worker.view(c)) == ["S0: Wren Hollow · Missed while this PC was away"], "list 43 ended");
+    worker.submit(c, dir.clone(), vec![want("Wren Hollow", "T0 Album", "T0", "")], false);
+    wait_until(|| words(&worker.view(c)).len() == 2, "list 44 ended beside 43, not seen yet");
+    assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · Missed while this PC was away", "T0: Wren Hollow · On the list"]);
+    worker.seen(c, &View::default());
+    assert_eq!(worker.view(c).lines.len(), 2, "something else shown is not this block");
+    worker.seen(c, &worker.view(c));
+    worker.submit(c, dir.clone(), vec![want("Wren Hollow", "U0 Album", "U0", "")], false);
+    wait_until(|| next.load(Ordering::SeqCst) == 46 && !file.exists() && !worker.active(), "list 45 ended");
+    assert_eq!(words(&worker.view(c)), ["U0: Wren Hollow · On the list"], "seen results give way");
+    assert_eq!(worker.view(c).job, Some(job(45)));
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Part 4 (a): a list waiting on this PC's look-ups is put in the block early in a pass; a list
+/// that ends later in the same pass is shown after it, and does not take it out of the block.
+#[test]
+fn c83_a_list_ending_after_a_parked_one_is_shown_after_it() {
+    let dir = temp_dir("c83-parked-then-ended");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9313, "submitting_session": 5, "job": 46, "singles": false, "lines": [line("S0")], "resolution": { "0": "Accepted" }, "fills": [], "exported_fills": [] },
+        { "request": 9314, "submitting_session": 5, "job": 47, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let mut ops = StubOps::base();
+    ops.on_queue = Box::new(|_| Ok(vec![qitem(job(46), QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true })]));
+    ops.on_lines = Box::new(|_, j| Ok(vec![row(0, if j == job(46) { BatchLineProgress::NeedsResolution } else { BatchLineProgress::Done { album: album(12) } })]));
+    // The next pass is a minute away: what the block holds is what this one pass left in it.
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_secs(60), Duration::from_millis(20), Duration::from_millis(200));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| words(&worker.view(c)).iter().any(|w| w.starts_with("T0")), "list 47 ended in the first pass");
+    assert_eq!(read_list(&file).unwrap().len(), 1);
+    let view = worker.view(c);
+    assert_eq!(words(&view), ["S0: Wren Hollow · Finding the song's release", "T0: Wren Hollow · On the list"]);
+    assert_eq!(view.job, Some(job(46)));
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+

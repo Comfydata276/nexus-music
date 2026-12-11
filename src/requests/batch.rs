@@ -13,8 +13,8 @@ use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
     BatchLine, BatchLineProgress, BatchLineView, Change, JobId, MusicBrainzId, Progress, QueueState,
-    QueuedItem, Refusal, RequestError, TransportError, app_batch_import_again, app_batch_kept,
-    app_batch_next, app_batch_not_found,
+    QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
+    app_batch_kept, app_batch_next, app_batch_not_found,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +89,10 @@ struct Coord {
     desired: Option<Context>,
     folder: Option<PathBuf>,
     inbox: VecDeque<(Context, Vec<Want>, bool)>,
+    /// The list being worked through (or the error beside it).
     view: Option<(Context, View)>,
+    /// C83: lists that ended, shown after `view` until replaced once they have been on screen.
+    ended: Vec<(Context, View, bool)>,
     active: bool,
     wake: bool,
     stop: bool,
@@ -98,6 +101,8 @@ struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHa
 
 static WORKER: LazyLock<BatchWorker> = LazyLock::new(|| BatchWorker::new(Arc::new(RealOps), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(60)));
 pub(crate) fn view(context: Context) -> View { WORKER.view(context) }
+/// The Requests page showed `shown` (what `view` gave) in a window on screen.
+pub(crate) fn seen(context: Context, shown: &View) { WORKER.seen(context, shown); }
 pub(crate) fn active() -> bool { WORKER.active() }
 pub(crate) fn set_scope(scope: Option<Context>, folder: PathBuf) { WORKER.set_scope(scope, folder); }
 pub(crate) fn submit(context: Context, folder: PathBuf, wants: Vec<Want>, singles: bool) { WORKER.submit(context, folder, wants, singles); }
@@ -193,20 +198,30 @@ struct Pass<'a> {
     stopped: bool,
     view_rank: u8, // 1=finished/dropped, 2=unreachable, 3=parked, 4=working
     best_view: Option<View>,
+    ended: Vec<View>,
 }
 impl Pass<'_> {
     fn still_active(&self) -> bool { let st = self.shared.0.lock().unwrap(); !st.stop && same_scope(st.desired, Some(self.ctx)) }
     fn drop_at(&self, list: &mut Vec<Saved>, idx: usize) -> Result<(), String> { list.remove(idx); record_list(&self.file, list) }
     fn propose(&mut self, rank: u8, view: View) {
-        if rank > self.view_rank || (rank == 1 && self.view_rank <= 1) { (self.view_rank, self.best_view) = (rank, Some(view)); }
+        if rank > self.view_rank { (self.view_rank, self.best_view) = (rank, Some(view)); }
     }
-    fn flush_view(&mut self) {
-        let Some(view) = self.best_view.take() else { return };
+    /// A list that ended (or was dropped, with its notice): every one is shown, not just the last.
+    fn end(&mut self, view: View) { self.view_rank = self.view_rank.max(1); self.ended.push(view); }
+    /// `live`: also put the list being worked through in the block (none: lists only ended).
+    fn flush_view(&mut self, live: bool) {
+        let view = if live { self.best_view.take() } else { None };
+        if view.is_none() && self.ended.is_empty() { return; }
         let mut st = self.shared.0.lock().unwrap();
         if st.stop || !same_scope(st.desired, Some(self.ctx)) { return; }
-        let next = Some((self.ctx, view));
-        if st.view == next { return; }
-        st.view = next;
+        let before = (st.view.clone(), st.ended.clone());
+        if !self.ended.is_empty() {
+            st.ended.retain(|(_, _, seen)| !seen);
+            st.ended.extend(self.ended.drain(..).map(|v| (self.ctx, v, false)));
+        }
+        // (A list worked through this pass that was already put in the block stays there.)
+        if live && (view.is_some() || self.view_rank < 3) { st.view = view.map(|v| (self.ctx, v)); }
+        if (&st.view, &st.ended) == (&before.0, &before.1) { return; }
         drop(st);
         self.ops.on_view();
     }
@@ -219,7 +234,7 @@ impl Pass<'_> {
                     let legacy = list[i].legacy;
                     self.drop_at(list, i)?;
                     if !legacy {
-                        self.propose(1, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), ..View::default() });
+                        self.end(View { notice: Refusal::JobNotFound.app_sentence().into_owned(), ..View::default() });
                     }
                 }
                 Ok(())
@@ -244,7 +259,7 @@ impl Pass<'_> {
             if !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(req) = RequestId::new(list[i].request) else {
                 self.drop_at(list, i)?;
-                self.propose(1, View { notice: "The saved batch number couldn't be read.".into(), ..View::default() });
+                self.end(View { notice: "The saved batch number couldn't be read.".into(), ..View::default() });
                 continue;
             };
             match self.ops.begin(self.ctx, req, Change::Batch { singles: list[i].singles, lines: list[i].lines.clone() }) {
@@ -284,7 +299,7 @@ impl Pass<'_> {
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
         self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
-        if flush_now { self.flush_view(); }
+        if flush_now { self.flush_view(true); }
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
             self.drain_inbox(list)?;
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
@@ -308,7 +323,16 @@ impl Pass<'_> {
         if self.stopped { return Ok(()); }
         let progress = match self.ops.after(self.ctx, job) { Ok(p) => p, Err(e) => return self.handle_err(list, job, e) };
         if progress == Progress::Working { return self.attend_live(list, job, 4, true); }
-        let rows = self.ops.batch_lines(self.ctx, job).ok();
+        let rows = match self.ops.batch_lines(self.ctx, job) {
+            Ok(rows) => Some(rows),
+            // C83: a read that may pass keeps the list (and its playlist fills) for the next pass.
+            Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
+            Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy)) || e.temporarily_unreachable() => {
+                self.unreachable = true;
+                return Ok(());
+            }
+            Err(_) => None,
+        };
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
@@ -323,7 +347,7 @@ impl Pass<'_> {
             notice = format!("{notice}\n{hint}");
         }
         self.drop_at(list, idx)?;
-        if !legacy { self.propose(1, View { notice, lines, job: Some(job) }); }
+        if !legacy { self.end(View { notice, lines, job: Some(job) }); }
         Ok(())
     }
     fn run(&mut self) -> Result<bool, String> {
@@ -349,7 +373,7 @@ impl Pass<'_> {
         if list.len() != before { record_list(&self.file, &list)?; }
         if old_jobs > 0 || old_unsent > 0 {
             let notice = [(old_jobs == 1).then_some(SIGNED_OUT_ONE), (old_jobs > 1).then_some(SIGNED_OUT_MANY), (old_unsent > 0).then_some(UNCONFIRMED_OLD)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-            self.propose(1, View { notice, ..View::default() });
+            self.end(View { notice, ..View::default() });
         }
         self.drain_inbox(&mut list)?;
         if self.stopped { return Ok(!list.is_empty()); }
@@ -372,7 +396,7 @@ impl Pass<'_> {
                 for job in check { if self.stopped || self.unreachable { break; } self.check_job(&mut list, job)?; }
             }
         }
-        if !self.unreachable { self.flush_view(); }
+        self.flush_view(!self.unreachable);
         Ok(!list.is_empty())
     }
 }
@@ -397,10 +421,11 @@ impl BatchWorker {
                     if st.stop { return; }
                     st.wake = false;
                     let cleared = match st.desired {
-                        None => { st.active = false; st.view.take().is_some() }
+                        None => { st.active = false; st.ended.clear(); st.view.take().is_some() }
                         Some(c) if st.view.as_ref().is_some_and(|(o, _)| !o.same_session(c)) => { st.view = None; true }
                         _ => false,
                     };
+                    if let Some(c) = st.desired { st.ended.retain(|(o, _, _)| o.same_session(c)); }
                     if cleared { (backoff, in_err) = (error_wait, false); }
                     let target = st.desired.zip(st.folder.clone());
                     drop(st);
@@ -409,8 +434,9 @@ impl BatchWorker {
                 };
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
-                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, view_rank: 0, best_view: None };
+                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, view_rank: 0, best_view: None, ended: Vec::new() };
                 let res = pass.run();
+                pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
                 let same = !st.stop && same_scope(st.desired, Some(ctx));
                 let (err_notice, more, clear_stale) = match res {
@@ -453,14 +479,35 @@ impl BatchWorker {
         if !same_scope(st.desired, Some(context)) { return; }
         st.folder = Some(folder);
         st.inbox.push_back((context, wants, singles));
+        st.ended.retain(|(_, _, seen)| !seen);
         st.active = true;
         st.wake = true;
         self.shared.1.notify_one();
     }
-    fn view(&self, context: Context) -> View {
-        self.shared.0.lock().ok().and_then(|st| st.view.as_ref().filter(|(o, _)| o.same_session(context)).map(|(_, x)| x.clone())).unwrap_or_default()
+    /// The list being worked through, then each list that ended: their notices (each sentence
+    /// once) and lines in that order, naming the working list, or else the last that ended.
+    fn view(&self, context: Context) -> View { self.shared.0.lock().map(|st| composed(&st, context)).unwrap_or_default() }
+    fn seen(&self, context: Context, shown: &View) {
+        let mut st = self.shared.0.lock().unwrap();
+        if composed(&st, context) != *shown { return; }
+        st.ended.iter_mut().filter(|(o, _, _)| o.same_session(context)).for_each(|(_, _, seen)| *seen = true);
     }
     fn active(&self) -> bool { self.shared.0.lock().unwrap().active }
+}
+/// The list being worked through, then each list that ended: their notices (each sentence once)
+/// and lines in that order, naming the working list, or else the last that ended.
+fn composed(st: &Coord, context: Context) -> View {
+    let live = st.view.as_ref().filter(|(o, _)| o.same_session(context)).map(|(_, x)| x.clone());
+    let mut view = live.clone().unwrap_or_default();
+    for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
+        for sentence in ended.notice.lines().filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
+            if !view.notice.is_empty() { view.notice.push('\n'); }
+            view.notice.push_str(sentence);
+        }
+        view.lines.extend(ended.lines.iter().cloned());
+        if live.is_none() { view.job = ended.job.or(view.job); }
+    }
+    view
 }
 impl Drop for BatchWorker {
     fn drop(&mut self) {

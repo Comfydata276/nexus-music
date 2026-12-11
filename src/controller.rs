@@ -606,6 +606,8 @@ pub struct Controller {
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
     requests_check_ticks: Cell<u32>,
+    /// C83: the batch block last put on the Requests page, to say when it has been on screen.
+    batch_shown: RefCell<crate::requests::batch::View>,
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
@@ -820,6 +822,7 @@ impl Controller {
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),
+            batch_shown: RefCell::default(),
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
@@ -2396,6 +2399,7 @@ impl Controller {
         let batch = crate::requests::current()
             .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
             .unwrap_or_default();
+        *self.batch_shown.borrow_mut() = batch.clone();
         view.set_server_batch_notice(batch.notice.into());
         let lines = batch.lines.into_iter().map(|line| ui::BatchRequestLine {
             title: line.title.into(),
@@ -2755,6 +2759,9 @@ impl Controller {
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
+        if let Some(scope) = scope.filter(|_| on_requests) {
+            crate::requests::batch::seen(scope, &self.batch_shown.borrow());
+        }
         let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
         if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
             crate::requests::queue::WORKER.wake();
