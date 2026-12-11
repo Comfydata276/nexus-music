@@ -1463,7 +1463,8 @@ mod tests {
         ops.on_after = Box::new(|_, _| Err(RequestError::Refused(Refusal::JobNotFound)));
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(120));
         worker.set_scope(Some(c), dir.clone());
-        wait_until(|| !file.exists() && !worker.active(), "current-format JobNotFound pruned");
+        // The list leaves the file before the pass shows its notice, and `active` starts false.
+        wait_until(|| !file.exists() && !worker.active() && !worker.view(c).notice.is_empty(), "current-format JobNotFound pruned");
         assert_eq!(worker.view(c).notice, Refusal::JobNotFound.app_sentence(), "current-format entry must show JobNotFound notice");
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
