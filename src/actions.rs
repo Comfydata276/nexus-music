@@ -162,9 +162,9 @@ impl Controller {
             // A try is out: it is not asked again until it is answered.
             entry("offline-trying", "Trying again…", icons.get_refresh_cw())
         } else {
-            entry("offline-retry", "Try again", icons.get_refresh_cw())
+            entry(self.offline_chip().first, "Try again", icons.get_refresh_cw())
         };
-        let title = if manual { "Offline mode is on" } else { "Can't reach your server" };
+        let title = self.offline_chip().title;
         self.open_menu(Target::None, title, vec![first, entry("offline-downloads", "Downloads", icons.get_download())], x, y);
         // From the keyboard, the first choice is the one Enter takes.
         if keyboard {
@@ -211,7 +211,7 @@ impl Controller {
         } else if self.retrying.get() {
             first == "offline-trying"
         } else {
-            first == "offline-retry"
+            first == self.offline_chip().first
         };
         if !fits {
             self.close_menu();
@@ -741,6 +741,15 @@ impl Controller {
             "offline-retry" => {
                 self.close_menu();
                 return self.retry_connection();
+            }
+            "offline-check" => {
+                // C84: core's check of the refused sign-in, which core allows once in 30 s; said
+                // at once if none began, else by its answer (accepted: back online as ever).
+                self.close_menu();
+                if !crate::nexus::check_music_now() {
+                    self.toast(self.offline_chip().still);
+                }
+                return;
             }
             "offline-trying" => return self.close_menu(),
             "offline-downloads" => {

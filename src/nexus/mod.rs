@@ -34,7 +34,7 @@ mod live;
 mod signin;
 pub(crate) use signin::stats_overview_supported;
 pub(crate) use signin::carried_over_to;
-pub(crate) use signin::MUSIC_NOTICE_OWED;
+pub(crate) use signin::{MUSIC_NOTICE_OWED, check_music_now};
 pub mod vault;
 
 /// How the program is told it is a look, and at what.

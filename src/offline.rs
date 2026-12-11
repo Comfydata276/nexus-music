@@ -20,6 +20,26 @@ fn retry_due(refused: bool) -> bool {
     !refused
 }
 
+/// C84: core holds the music login as refused, as the sign-in last showed it (kept here: what plays names no Nexus code).
+pub(crate) static MUSIC_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// C84: the offline chip's words, its menu's title and first row (what Try again asks), and what
+/// a Try again that changed nothing says: while core holds the music sign-in as refused, about the
+/// sign-in, and Try again is core's check of it; a server out of reach keeps its words and ping.
+pub(crate) struct Chip { pub label: &'static str, pub title: &'static str, pub first: &'static str, pub still: &'static str }
+
+pub(crate) fn chip(manual: bool, retrying: bool, refused: bool) -> Chip {
+    let (label, title, first, still) = if refused {
+        ("Sign-in not accepted", "The music server didn't accept the sign-in", "offline-check", "Still not accepted. Checking again by itself.")
+    } else {
+        ("Can't reach server", "Can't reach your server", "offline-retry", "Still can't reach your server")
+    };
+    match (manual, retrying) {
+        (true, _) => Chip { label: "Offline mode", title: "Offline mode is on", first: "offline-off", still },
+        (false, true) => Chip { label: "Trying again…", title, first: "offline-trying", still },
+        (false, false) => Chip { label, title, first, still },
+    }
+}
+
 /// Something to tell the server once it can be reached.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Pending {
@@ -272,13 +292,11 @@ impl Controller {
 
     /// What the offline chip says.
     pub(crate) fn offline_label(&self) -> &'static str {
-        if self.settings.borrow().offline {
-            "Offline mode"
-        } else if self.retrying.get() {
-            "Trying again…"
-        } else {
-            "Can't reach server"
-        }
+        self.offline_chip().label
+    }
+
+    pub(crate) fn offline_chip(&self) -> Chip {
+        chip(self.settings.borrow().offline, self.retrying.get(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Turns offline mode on or off.
@@ -429,6 +447,24 @@ mod tests {
         client.set_aside();
         assert!(matches!(client.ping(), Err(ApiError::Network(text)) if text == crate::subsonic::REFUSED));
         assert!(!retry_due(client.refused()), "a refused sign-in was asked again every 15 s");
+    }
+
+    /// C84: while core holds the music sign-in as refused, the chip, its menu and Try again
+    /// are about the sign-in, and Try again is core's check, not a ping. A server out of reach,
+    /// Offline mode, and a try already out keep today's words.
+    #[test]
+    fn a_refused_sign_in_is_said_as_refused_and_try_again_checks_it() {
+        let refused = chip(false, false, true);
+        assert_eq!((refused.label, refused.title, refused.first), ("Sign-in not accepted", "The music server didn't accept the sign-in", "offline-check"));
+        assert_eq!(refused.still, "Still not accepted. Checking again by itself.");
+        let out_of_reach = chip(false, false, false);
+        assert_eq!((out_of_reach.label, out_of_reach.title, out_of_reach.first, out_of_reach.still),
+            ("Can't reach server", "Can't reach your server", "offline-retry", "Still can't reach your server"));
+        assert_eq!((chip(false, true, false).label, chip(false, true, false).first), ("Trying again…", "offline-trying"));
+        for refused in [false, true] {
+            let manual = chip(true, false, refused);
+            assert_eq!((manual.label, manual.title, manual.first), ("Offline mode", "Offline mode is on", "offline-off"));
+        }
     }
 
     #[test]

@@ -355,6 +355,19 @@ static MUSIC_NOTICE_ON: AtomicBool = AtomicBool::new(false);
 fn music_notice_due(was_on: bool, on: bool, words_changed: bool) -> bool {
     on && (!was_on || words_changed)
 }
+/// C84: whether the chip's Try again began core's check, and so is owed its answer.
+static CHECK_BEGAN: AtomicBool = AtomicBool::new(false);
+static CHECK_PRESSED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn check_music_now() -> bool {
+    CHECK_PRESSED.store(true, Ordering::SeqCst);
+    CHECK_BEGAN.store(false, Ordering::SeqCst);
+    if !NOT_KEPT.load(Ordering::SeqCst) {
+        tell(Happened::Pressed(Press::CheckMusicNow));
+    }
+    let began = CHECK_BEGAN.load(Ordering::SeqCst);
+    CHECK_PRESSED.fetch_and(began, Ordering::SeqCst);
+    began
+}
 /// C80b: the notice was told while the window was not shown, and is still on: the window's
 /// tick tells it once when the window is shown again (from the tray, or no longer minimised).
 pub(crate) static MUSIC_NOTICE_OWED: AtomicBool = AtomicBool::new(false);
@@ -456,8 +469,10 @@ fn told(event: Happened) -> Option<bool> {
             Happened::Answered { ask, .. } | Happened::Failed { ask, .. } => machine.client.waits_for(*ask),
             _ => true,
         });
+        let pressed = matches!(event, Happened::Pressed(Press::CheckMusicNow));
         let update = machine.client.happened_with_line(event, now, &given);
         let update = machine.drive_line(update, now, &given);
+        CHECK_BEGAN.fetch_or(pressed && update.things.iter().any(|thing| matches!(thing, Do::CheckMusic { .. })), Ordering::SeqCst);
         Some((update, cause))
     });
     current
@@ -1080,6 +1095,9 @@ impl Drop for CheckMusic {
         #[cfg(test)]
         CHECKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((count, generation, outcome));
         tell(Happened::MusicChecked { count, generation, outcome });
+        if CHECK_PRESSED.swap(false, Ordering::SeqCst) && outcome != core::MusicCheckOutcome::Accepted {
+            crate::controller::post(|ctl| ctl.toast(ctl.offline_chip().still));
+        }
     }
 }
 
@@ -2185,6 +2203,10 @@ fn show(shown: Shown) {
     let told = music_notice_due(was_on, shown.music_needs_attention, settings.get_nexus_music() != music_message) && app.get_signed_in();
     let unseen = told && crate::controller::with(|ctl| { ctl.toast_note(music_message); !ctl.window_shown() }).unwrap_or(false);
     MUSIC_NOTICE_OWED.store(music_notice_owed(MUSIC_NOTICE_OWED.load(Ordering::SeqCst), unseen, shown.music_needs_attention), Ordering::SeqCst);
+    let refused = shown.car.is_some();
+    if crate::offline::MUSIC_REFUSED.swap(refused, Ordering::SeqCst) != refused {
+        crate::controller::with(|ctl| ctl.sync_offline());
+    }
     settings.set_nexus_music(music_message.into());
     let rows: Vec<ui::DeviceRow> = shown
         .devices
