@@ -5,14 +5,14 @@
 
 use serde_json::json;
 
-fn line(song: &str) -> serde_json::Value { json!({ "artist": "Wren Hollow", "album": format!("{song} Album"), "song": song }) }
-fn album(n: u64) -> BatchAlbum { BatchAlbum { offer: OfferName(mbid(n)), title: format!("Album {n}"), artist: "Wren Hollow".into() } }
-fn row(index: u16, progress: BatchLineProgress) -> BatchLineView { BatchLineView { index, placed: false, progress } }
-fn write(file: &Path, lists: serde_json::Value) { std::fs::write(file, serde_json::to_vec(&lists).unwrap()).unwrap(); }
-fn fill(song: &str, playlist: &str) -> serde_json::Value {
+pub(super) fn line(song: &str) -> serde_json::Value { json!({ "artist": "Wren Hollow", "album": format!("{song} Album"), "song": song }) }
+pub(super) fn album(n: u64) -> BatchAlbum { BatchAlbum { offer: OfferName(mbid(n)), title: format!("Album {n}"), artist: "Wren Hollow".into() } }
+pub(super) fn row(index: u16, progress: BatchLineProgress) -> BatchLineView { BatchLineView { index, placed: false, progress } }
+pub(super) fn write(file: &Path, lists: serde_json::Value) { std::fs::write(file, serde_json::to_vec(&lists).unwrap()).unwrap(); }
+pub(super) fn fill(song: &str, playlist: &str) -> serde_json::Value {
     json!([{ "playlist": playlist, "playlist_name": playlist, "title": song, "artists": ["Wren Hollow"], "seconds": 180, "added": 1 }])
 }
-fn words(view: &View) -> Vec<String> { view.lines.iter().map(|l| format!("{}: {}", l.title, l.detail)).collect() }
+pub(super) fn words(view: &View) -> Vec<String> { view.lines.iter().map(|l| format!("{}: {}", l.title, l.detail)).collect() }
 
 /// The decoder of 0.41.26 (`git show 2cdd513b:src/requests/batch.rs`, and its
 /// `AppBatchResolution` from `2cdd513b:core/src/nexus/requests.rs`), copied as it was. The leaf

@@ -216,6 +216,8 @@ impl Pass<'_> {
         if st.stop || !same_scope(st.desired, Some(self.ctx)) { return; }
         let before = (st.view.clone(), st.ended.clone());
         if !self.ended.is_empty() {
+            // C83b: a list that ended is shown by its result, not also by what it showed before.
+            if st.view.as_ref().is_some_and(|(_, v)| v.job.is_some() && self.ended.iter().any(|e| e.job == v.job)) { st.view = None; }
             st.ended.retain(|(_, _, seen)| !seen);
             st.ended.extend(self.ended.drain(..).map(|v| (self.ctx, v, false)));
         }
@@ -1692,5 +1694,11 @@ mod tests {
     mod c83 {
         use super::*;
         include!("batch_c83_tests.rs");
+    }
+
+    /// C83b's tests (12 Dec), beside C83's, whose helpers they use.
+    mod c83b {
+        use super::*;
+        include!("batch_c83b_tests.rs");
     }
 }
