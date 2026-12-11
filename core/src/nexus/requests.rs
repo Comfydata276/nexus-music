@@ -1949,6 +1949,8 @@ pub enum AppBatchStep {
     Wait,
 }
 
+/// The step for a client that keeps no [`AppBatchNote`]: a look-up cut off before its result
+/// was kept is answered empty. A client keeping notes takes [`app_batch_next`] instead.
 pub fn app_batch_step(kept: Option<&AppBatchResolution>) -> AppBatchStep {
     match kept {
         None => AppBatchStep::Lookup,
@@ -1957,6 +1959,36 @@ pub fn app_batch_step(kept: Option<&AppBatchResolution>) -> AppBatchStep {
             AppBatchStep::Send { release: release.clone(), sends: sends + 1 }
         }
         Some(AppBatchResolution::Ready { .. } | AppBatchResolution::Accepted | AppBatchResolution::Late) => AppBatchStep::Wait,
+    }
+}
+
+/// C83: what an app keeps of a line beside its [`AppBatchResolution`], saved apart from it so a
+/// build that knows only the resolution (0.41.26) still reads the file and passes over this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppBatchNote {
+    /// Look-ups of this line cut off before their result was kept (the app closed, or the page
+    /// was left, while one ran) and met again while the server still wanted the line.
+    #[serde(default)]
+    pub cut_off: u8,
+    /// The answer this app gave stands for no look-up (given up after a second cut-off), so a
+    /// line the server ends as not found was missed, not not found.
+    #[serde(default)]
+    pub missed: bool,
+}
+
+impl AppBatchNote {
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
+}
+
+/// C83: the next step for a line the server still wants, and the note to keep before taking it.
+/// A look-up cut off once is done again: it only reads, and the server still waits for it. Cut
+/// off again, it is given up (an empty answer, the line kept as missed): a look-up that ends the
+/// app is tried once more, not for ever. Every other state steps as [`app_batch_step`].
+pub fn app_batch_next(kept: Option<&AppBatchResolution>, note: AppBatchNote) -> (AppBatchStep, AppBatchNote) {
+    match kept {
+        Some(AppBatchResolution::Started) if note.cut_off == 0 => (AppBatchStep::Lookup, AppBatchNote { cut_off: 1, ..note }),
+        Some(AppBatchResolution::Started) => (AppBatchStep::Send { release: None, sends: 1 }, AppBatchNote { missed: true, ..note }),
+        other => (app_batch_step(other), note),
     }
 }
 
@@ -3931,6 +3963,39 @@ mod app_policy_tests {
             assert!(!app_batch_line_missed(&other, None), "only a not-found line can be missed: {other:?}");
         }
         assert!(matches!(app_batch_step(Some(&Late)), AppBatchStep::Wait), "a refused reply is never sent again");
+    }
+
+    /// C83: a look-up cut off once (the app closed, or the page left, while it ran) is done
+    /// again; cut off a second time it is given up: an empty answer, the line kept as missed.
+    /// Nothing else steps differently from the rule for a client keeping no note.
+    #[test]
+    fn a_look_up_cut_off_once_is_done_again_and_a_second_time_given_up() {
+        use AppBatchResolution::*;
+        let fresh = AppBatchNote::default();
+        let (step, note) = app_batch_next(None, fresh);
+        assert!(matches!(step, AppBatchStep::Lookup) && note == fresh, "a first look-up: nothing to note");
+        let (step, once) = app_batch_next(Some(&Started), fresh);
+        assert!(matches!(step, AppBatchStep::Lookup), "cut off once: looked up again");
+        assert_eq!(once, AppBatchNote { cut_off: 1, missed: false });
+        let (step, twice) = app_batch_next(Some(&Started), once);
+        assert!(matches!(step, AppBatchStep::Send { release: None, sends: 1 }), "cut off twice: given up, an empty answer");
+        assert_eq!(twice, AppBatchNote { cut_off: 1, missed: true });
+        let mbid = MusicBrainzId::new("5e1f0000-0000-4000-8000-000000000103").unwrap();
+        for kept in [Ready { release: Some(mbid.clone()), sends: 1 }, Ready { release: None, sends: 2 }, Accepted, Late] {
+            for note in [fresh, once, twice] {
+                let (next, kept_note) = app_batch_next(Some(&kept), note);
+                assert_eq!(kept_note, note, "only a cut-off look-up changes the note");
+                let same = match (next, app_batch_step(Some(&kept))) {
+                    (AppBatchStep::Send { release: a, sends: x }, AppBatchStep::Send { release: b, sends: y }) => a == b && x == y,
+                    (AppBatchStep::Wait, AppBatchStep::Wait) | (AppBatchStep::Lookup, AppBatchStep::Lookup) => true,
+                    _ => false,
+                };
+                assert!(same, "only a cut-off look-up steps differently");
+            }
+        }
+        assert!(matches!(app_batch_step(Some(&Started)), AppBatchStep::Send { release: None, sends: 1 }), "a client keeping no note: unchanged");
+        assert_eq!(serde_json::to_string(&fresh).unwrap(), r#"{"cut_off":0,"missed":false}"#);
+        assert_eq!(serde_json::from_str::<AppBatchNote>("{}").unwrap(), fresh, "every field may be left out");
     }
 
     #[test]
