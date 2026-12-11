@@ -507,17 +507,17 @@ pub const SERVER_DOES_NOT_JUDGE: &str = "Your Nexus server needs an update befor
 pub const SERVER_LINKING_OFF: &str = "Your Nexus server has device linking switched off. Each device plays by itself.";
 
 /// Pressing a grey row under "Not here just now" in the device list.
-pub fn unlock_first(name: &str) -> String {
-    format!("Unlock {name} first, then choose it here.")
+pub fn open_first(name: &str) -> String {
+    format!("Open Nexus Music on {name}, then choose it here.")
 }
 
 #[cfg(test)]
-mod unlock_tests {
+mod open_first_tests {
     use super::*;
 
     #[test]
-    fn unlock_first_uses_same_words_for_any_device() {
-        assert_eq!(unlock_first("Pocket Phone"), "Unlock Pocket Phone first, then choose it here.");
-        assert_eq!(unlock_first("Study PC"), "Unlock Study PC first, then choose it here.");
+    fn open_first_uses_same_words_for_any_device() {
+        assert_eq!(open_first("Pocket Phone"), "Open Nexus Music on Pocket Phone, then choose it here.");
+        assert_eq!(open_first("Study PC"), "Open Nexus Music on Study PC, then choose it here.");
     }
 }

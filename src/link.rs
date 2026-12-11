@@ -1350,7 +1350,7 @@ impl Controller {
     }
 
     pub(crate) fn link_pick_away(&self, name: &str) {
-        self.toast(words::unlock_first(name));
+        self.toast(words::open_first(name));
     }
 
     fn show_link(self: &Rc<Self>) {
@@ -4798,10 +4798,10 @@ mod tests {
     }
 
     /// C76 Part B: pressing a grey row under "Not here just now" shows the ordinary toast
-    /// `Unlock <device name> first, then choose it here.`, works identically for phone and PC,
+    /// `Open Nexus Music on <device name>, then choose it here.`, works identically for phone and PC,
     /// keeps the row unplayable (`tappable == false`), and sends nothing over the link.
     #[test]
-    fn c76_pressing_not_here_row_shows_unlock_toast_and_sends_nothing() {
+    fn c76_pressing_not_here_row_shows_open_first_toast_and_sends_nothing() {
         use nexus_core::nexus::{client::LineId, line::PlaceId};
 
         with_player_window(|ctl| {
@@ -4867,14 +4867,14 @@ mod tests {
                 toast.set_visible(false);
                 c58_click(ctl, x, 296.0, slint::platform::PointerEventButton::Left, 1);
                 assert!(toast.get_visible(), "{width}x{height}: toast must appear on phone away row");
-                assert_eq!(toast.get_text().as_str(), "Unlock Pocket Phone first, then choose it here.");
+                assert_eq!(toast.get_text().as_str(), "Open Nexus Music on Pocket Phone, then choose it here.");
 
                 // Click PC row under "Not here just now" (same words).
                 toast.set_text("".into());
                 toast.set_visible(false);
                 c58_click(ctl, x, 344.0, slint::platform::PointerEventButton::Left, 1);
                 assert!(toast.get_visible(), "{width}x{height}: toast must appear on PC away row");
-                assert_eq!(toast.get_text().as_str(), "Unlock Study PC first, then choose it here.");
+                assert_eq!(toast.get_text().as_str(), "Open Nexus Music on Study PC, then choose it here.");
 
                 // Rows stay unplayable (`tappable == false`) and nothing was sent over the link.
                 let rows: Vec<_> = linked.get_not_here().iter().collect();
