@@ -381,3 +381,140 @@ fn p89_fences_old_generation_old_count_sign_out_second_40_newer_login_and_hostil
     let out2: serde_json::Value = serde_json::from_slice(&c4.call_json(checked_json.to_string().as_bytes())).unwrap();
     assert!(out2["do"].as_array().unwrap().iter().any(|d| d.get("hand").and_then(|h| h.get("login")).is_some()));
 }
+
+fn attention(client: &Client) -> bool { client.shown.as_ref().is_some_and(|s| s.music_needs_attention) }
+fn music_words(client: &Client) -> Option<String> { client.shown.as_ref().and_then(|s| s.music.clone()) }
+fn press_now(client: &mut Client, now: u64) -> Vec<(u64, u64)> {
+    check_music_effects(&client.happened_with_line(Happened::Pressed(Press::CheckMusicNow), now, &given(now)).things)
+}
+
+/// C80: "Ask whoever runs your server" is raised only once core's own check of that login
+/// came back refused: never for a false refusal that clears at the first check, never while
+/// no check can run. Settings -> Account's words come at once, as before.
+#[test]
+fn c80_no_newer_raises_the_notice_only_after_cores_own_check_is_refused() {
+    let (mut client, generation, mut now) = start_verified(4, true);
+    let settled = refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    let no_newer = music_words(&client).expect("the words come at once");
+    assert!(no_newer.contains("Ask whoever runs your server"), "{no_newer}");
+    assert!(!attention(&client), "not before core's own check");
+    now = settled.next_ms.unwrap();
+    client.happened_with_line(Happened::Wake, now, &given(now));
+    assert!(!attention(&client), "not while the check is out");
+    client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Accepted }, now + 200, &given(now + 200));
+    assert!(!attention(&client) && music_words(&client).is_none(), "a false refusal never raised it");
+
+    let (mut client, generation, mut now) = start_verified(4, true);
+    let settled = refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    now = settled.next_ms.unwrap();
+    client.happened_with_line(Happened::Wake, now, &given(now));
+    let na = client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::NoAnswer }, now, &given(now));
+    assert!(!attention(&client), "no answer is not a refusal");
+    now = na.next_ms.unwrap();
+    client.happened_with_line(Happened::Wake, now, &given(now));
+    let refused = client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+    assert!(attention(&client), "core's own check refused: raised");
+    assert_eq!(music_words(&client), Some(no_newer), "the same words");
+    now = refused.next_ms.unwrap();
+    client.happened_with_line(Happened::Wake, now, &given(now));
+    assert!(attention(&client), "stays on while the next check is out");
+    client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+    assert!(attention(&client), "and after it");
+
+    let (mut client, generation, mut now) = start_verified(4, false);
+    refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    for _ in 0..60 {
+        now += 60_000;
+        client.happened_with_line(Happened::Tick, now, &given(now));
+    }
+    assert!(!attention(&client) && music_words(&client).is_some(), "no check could run: not raised");
+
+    // The other states that raise it do so at once, as before: no music sign-in set yet.
+    let (mut client, generation, mut now) = start_verified(4, true);
+    let u = client.happened_with_line(Happened::MusicRefused { count: 4, generation }, now, &given(now));
+    let ask = u.things.iter().find_map(|t| match t { Do::Ask(a) if a.url.ends_with(account::MUSIC_LOGIN) => Some(a.id), _ => None }).unwrap();
+    let receipt = Receipt { stamp: Stamp { backend: backend(), restore: 1, account: account_id(), life: 1, change: 1, tag: StampTag::from_bytes([1; 32]) }, music_login_count: 4 };
+    let none_set = serde_json::to_vec(&Reply::Done { result: MusicLoginResult::NoneSetYet, receipt }).unwrap();
+    now += 50;
+    client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(none_set) }, now, &given(now));
+    assert!(attention(&client), "no sign-in set: at once");
+}
+
+/// C80: the flag reaches the phone with what core shows.
+#[test]
+fn c80_the_notice_flag_is_sent_to_the_phone() {
+    let (mut client, generation, mut now) = start_verified(4, true);
+    let settled = refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    now = settled.next_ms.unwrap();
+    client.happened_with_line(Happened::Wake, now, &given(now));
+    let input = serde_json::json!({"happened":{"event":{"music_checked":{"count":4,"generation":generation,"outcome":"refused"}},"given":{"now_ms":now,"local_offset_minutes":600},"at_ms":now}});
+    let out: serde_json::Value = serde_json::from_slice(&client.call_json(input.to_string().as_bytes())).unwrap();
+    let shown = out["do"].as_array().unwrap().iter().find_map(|d| d.get("show")).expect("shown again");
+    assert_eq!(shown["music_needs_attention"], serde_json::json!(true), "{shown}");
+}
+
+/// C80: "Try again" checks now, under core's own limit: never two checks of any kind within
+/// 30 s, only for a login set aside, never Offline, never with one out. A press that cannot
+/// check gives no `CheckMusic`; one that can is the schedule's next step.
+#[test]
+fn c80_check_now_is_one_check_under_cores_limit() {
+    let (mut client, generation, mut now) = start_verified(4, true);
+    assert!(press_now(&mut client, now).is_empty(), "nothing set aside");
+    let u = client.happened_with_line(Happened::MusicRefused { count: 4, generation }, now, &given(now));
+    assert!(press_now(&mut client, now + 10).is_empty(), "still asking the Nexus server for a newer one");
+    let ask = u.things.iter().find_map(|t| match t { Do::Ask(a) if a.url.ends_with(account::MUSIC_LOGIN) => Some(a.id), _ => None }).unwrap();
+    now += 50;
+    let settled = client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(music_reply(4)) }, now, &given(now));
+    let first = settled.next_ms.unwrap();
+    assert!(press_now(&mut client, first - 1).is_empty(), "within 30 s of the refusal");
+    assert_eq!(press_now(&mut client, first), vec![(4, generation)], "30 s on: checked now");
+    assert!(press_now(&mut client, first + 5).is_empty(), "one out already");
+    assert!(check_music_effects(&client.happened_with_line(Happened::Wake, first + 10, &given(first + 10)).things).is_empty(), "and no scheduled one beside it");
+    now = first + 300;
+    let r = client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+    assert!(attention(&client), "a pressed check refused is core's own check refused");
+    assert_eq!(r.next_ms, Some(now + 60_000), "the pressed check was the schedule's first step");
+    assert!(press_now(&mut client, now + 29_999).is_empty(), "within 30 s of the last answer");
+    now += 30_000;
+    assert_eq!(press_now(&mut client, now), vec![(4, generation)], "before the scheduled one");
+    now += 100;
+    let r = client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+    assert_eq!(r.next_ms, Some(now + 120_000), "the next step, from the pressed check's answer");
+    client.happened_with_line(Happened::Offline(true), now + 30_000, &given(now + 30_000));
+    assert!(press_now(&mut client, now + 31_000).is_empty(), "never Offline");
+    let back = client.happened_with_line(Happened::Offline(false), now + 32_000, &given(now + 32_000));
+    assert_eq!(check_music_effects(&back.things), vec![(4, generation)], "Offline off: the schedule's check at once, as before");
+    now += 32_000;
+    assert!(press_now(&mut client, now + 1_000).is_empty(), "one out already");
+    let done = client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Accepted }, now + 100, &given(now + 100));
+    assert_eq!(hand_logins(&done.things), vec![4]);
+    assert!(press_now(&mut client, now + 60_000).is_empty(), "taken back: nothing set aside");
+
+    // Pressed every second for ten minutes, the app in and out of use: never two checks within 30 s.
+    let (mut client, generation, mut now) = start_verified(4, true);
+    refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    let mut fired = Vec::new();
+    for step in 0..600u64 {
+        now += 1_000;
+        let mut out = client.happened_with_line(Happened::InUse(step % 7 != 0), now, &given(now)).things;
+        out.extend(client.happened_with_line(Happened::Pressed(Press::CheckMusicNow), now, &given(now)).things);
+        if !check_music_effects(&out).is_empty() {
+            fired.push(now);
+            client.happened_with_line(Happened::MusicChecked { count: 4, generation, outcome: MusicCheckOutcome::Refused }, now, &given(now));
+        }
+    }
+    assert!(fired.len() >= 15, "{fired:?}");
+    assert!(fired.windows(2).all(|pair| pair[1] - pair[0] >= MUSIC_CHECK_FLOOR_MS), "{fired:?}");
+
+    // The phone's press, by JSON: the answer holds the check when one went out.
+    let (mut client, generation, mut now) = start_verified(4, true);
+    let settled = refuse_and_settle_no_newer(&mut client, 4, generation, &mut now);
+    let at = settled.next_ms.unwrap();
+    let press = |client: &mut Client, at: u64| -> usize {
+        let input = serde_json::json!({"happened":{"event":{"pressed":{"check_music_now":{}}},"given":{"now_ms":at,"local_offset_minutes":600},"at_ms":at}});
+        let out: serde_json::Value = serde_json::from_slice(&client.call_json(input.to_string().as_bytes())).unwrap();
+        out["do"].as_array().unwrap().iter().filter(|d| d.get("check_music").is_some()).count()
+    };
+    assert_eq!(press(&mut client, at - 1_000), 0);
+    assert_eq!(press(&mut client, at), 1);
+}

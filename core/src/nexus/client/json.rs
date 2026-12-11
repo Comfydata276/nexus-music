@@ -59,7 +59,7 @@
 //!        {"sign_in_with_code":{"address":…,"code":…,"password":…,"again":…,"look":{…}}}
 //!        {"form_closed":{}}  {"sign_out":{}}  {"open_devices":{}}  {"force_out":{"device":12}}
 //!        {"change_password":{"current":…,"new":…,"again":…}}  {"notice_seen":{}}
-//!        {"waiting_for_server":{}}
+//!        {"waiting_for_server":{}}  {"check_music_now":{}}
 //! ```
 //!
 //! `saved`, each of `notes` and `diag_schedule` are what [`Do::Keep`] gave as
@@ -511,6 +511,7 @@ enum PressIn {
     },
     NoticeSeen {},
     WaitingForServer {},
+    CheckMusicNow {},
 }
 
 fn random(hex: Option<Hex>) -> Result<Option<Random>, ()> {
@@ -659,6 +660,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             PressIn::ChangePassword { current, new, again } => Press::ChangePassword { current, new, again },
             PressIn::NoticeSeen {} => Press::NoticeSeen,
             PressIn::WaitingForServer {} => Press::WaitingForServer,
+            PressIn::CheckMusicNow {} => Press::CheckMusicNow,
         }),
         EventIn::AppPost { request, scope, path, body } => Happened::AppPost {
             request, scope: scope.checked().ok_or(())?, path, body,

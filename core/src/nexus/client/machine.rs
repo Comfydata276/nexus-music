@@ -537,6 +537,7 @@ impl Client {
             Press::ForceOut { device } => self.press_force_out(device, given, out),
             Press::ChangePassword { current, new, again } => self.press_change(current, new, again, given, out),
             Press::WaitingForServer => self.person_waiting(out),
+            Press::CheckMusicNow => self.check_music_now(out),
             Press::NoticeSeen => {
                 if let Some(live) = self.live.as_mut()
                     && let Some(saved) = live.saved.as_mut()
@@ -2173,7 +2174,11 @@ impl Client {
             who: signed.map(|saved| format!("{} ({})", saved.name, saved.email)),
             signed_in_as: signed.map(|saved| signed_in_as(&saved.name, &saved.email)),
             music: live.music_state.or(live.music_blocked.then_some(words::Music::NeedsPermission)).map(words::music),
-            music_needs_attention: live.music_state.is_some_and(words::Music::needs_attention),
+            // C80: "no newer one, ask whoever runs your server" only once core's own check
+            // of that login was refused too: a false refusal clears at the first check.
+            music_needs_attention: live.music_state.is_some_and(|music| {
+                music.needs_attention() && (!matches!(music, words::Music::NoNewer) || live.music_check.refused_once())
+            }),
             music_ask_permission: live.music_blocked,
             ask_permission: live.backend_blocked,
             car: live.renewal.refused.map(|_| words::car()),

@@ -226,6 +226,8 @@ export global App {
     callback go-back();
     callback go-forward();
     callback refresh();
+    // "Try again" on a page: core checks a refused music sign-in now, if its limit allows (C80).
+    callback check-music-now();
     // Ctrl+Z: take back the last change to a playlist.
     callback undo();
 

@@ -347,6 +347,14 @@ static OFFLINE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// A keep or a forget did not hold this run: the machine is stopped until the app ends.
 static NOT_KEPT: AtomicBool = AtomicBool::new(false);
+/// Whether core's music notice was on at the last thing shown (C80).
+static MUSIC_NOTICE_ON: AtomicBool = AtomicBool::new(false);
+
+/// C80: core's music notice is told when it comes on, or when its words change while on. Core
+/// may show "no newer one" in Settings at once and raise the notice only after its own check.
+fn music_notice_due(was_on: bool, on: bool, words_changed: bool) -> bool {
+    on && (!was_on || words_changed)
+}
 /// The music login the player holds: its number and the generation it was handed under.
 /// A refusal carries back the pair of the login refused (`music_refused`), not this.
 static HANDED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
@@ -742,6 +750,13 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     app_global.on_form_closed(move || press_on(&weak, Press::FormClosed));
+    // C80: "Try again" on a page that could not load: core checks the music login it set aside
+    // now, if its own limit allows; otherwise the press does nothing.
+    app_global.on_check_music_now(|| {
+        if !NOT_KEPT.load(Ordering::SeqCst) {
+            tell(Happened::Pressed(Press::CheckMusicNow));
+        }
+    });
     // The notice of what the server records is seen when, and only when, the person presses
     // OK on it (W7c item 10).
     let weak = ui.as_weak();
@@ -2160,7 +2175,8 @@ fn show(shown: Shown) {
     settings.set_nexus_who(shown.who.clone().unwrap_or_default().into());
     settings.set_nexus_signed_in_as(shown.signed_in_as.clone().unwrap_or_default().into());
     let music_message = shown.music.as_deref().unwrap_or_default();
-    if shown.music_needs_attention && app.get_signed_in() && settings.get_nexus_music() != music_message {
+    let was_on = MUSIC_NOTICE_ON.swap(shown.music_needs_attention, Ordering::SeqCst);
+    if music_notice_due(was_on, shown.music_needs_attention, settings.get_nexus_music() != music_message) && app.get_signed_in() {
         crate::controller::with(|ctl| ctl.toast_note(music_message));
     }
     settings.set_nexus_music(music_message.into());
@@ -3028,6 +3044,17 @@ mod tests {
     /// C78 (F4): every check core asks for is answered, whatever becomes of the rest of its
     /// list: here the list stops at a keep that does not hold, and there is no window to find
     /// the login on. Core is told "no answer" for it all the same, once.
+    /// C80: the notice is told once when core raises it, even when its words were shown
+    /// already (no newer one: Settings says so at once, the notice comes after core's check).
+    #[test]
+    fn the_music_notice_is_told_when_core_raises_it() {
+        assert!(music_notice_due(false, true, false), "raised over words already shown");
+        assert!(music_notice_due(false, true, true), "raised with new words");
+        assert!(!music_notice_due(true, true, false), "not again while it stays on");
+        assert!(music_notice_due(true, true, true), "new words while on");
+        assert!(!music_notice_due(false, false, true) && !music_notice_due(true, false, true), "never while off");
+    }
+
     #[test]
     fn every_check_core_asks_for_is_answered() {
         let (_one, dir, paths) = profile("check-music");

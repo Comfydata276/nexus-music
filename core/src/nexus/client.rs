@@ -683,6 +683,12 @@ pub enum Press {
     /// Nothing else is taken as the person waiting: every call is automatic unless this was
     /// said. Verified, Offline, signed out, or another backend at the address: nothing.
     WaitingForServer,
+    /// C80: "Try again" where the refused music sign-in shows: core's one check of the login
+    /// it set aside ([`Do::CheckMusic`]), now, if its own limit allows: a login set aside,
+    /// not still asking the Nexus server for a newer one, not Offline, no check out, and 30 s
+    /// since the refusal or the last check's answer. The answer holds the `CheckMusic` when
+    /// one went out, and nothing of it when not. The check counts as the schedule's next.
+    CheckMusicNow,
 }
 
 /// Text a person typed that is secret: a password or a code. Its debug form shows nothing.
@@ -981,8 +987,8 @@ pub struct Shown {
     pub signed_in_as: Option<String>,
     /// A sentence about the music login, when there is something to say (6.3, 9.4).
     pub music: Option<String>,
-    /// A music sign-in problem the person can act on now.
-    #[serde(skip)]
+    /// A music sign-in problem the person can act on now: told once, as a notice, when it
+    /// comes on. For "no newer one" only once core's own check of that login was refused (C80).
     pub music_needs_attention: bool,
     /// The car's short line while a login is set aside (6.3): "Online music is unavailable
     /// until your sign-in is renewed".

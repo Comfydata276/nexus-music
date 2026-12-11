@@ -694,7 +694,10 @@ export component MainWindow inherits Window {
                     if View.loading || View.error != "": PageStatus {
                         loading: View.loading;
                         error: View.error;
-                        retry => { App.refresh(); }
+                        retry => {
+                            App.check-music-now();
+                            App.refresh();
+                        }
                     }
 
                     if !View.loading && View.error == "" && (App.page == Page.home || App.page == Page.search): StackPage { }
