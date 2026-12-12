@@ -930,9 +930,9 @@ export component StackPage inherits Rectangle {
                 }
             }
 
-            if App.route == "requests" && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || (View.queue-error != "" && View.queue-error != View.empty)): VerticalLayout {
+            if App.route == "requests" && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || (View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead)): VerticalLayout {
                 padding-left: Theme.page-pad; padding-right: Theme.page-pad; padding-bottom: 10px; spacing: 8px;
-                if View.queue-error != "" && View.queue-error != View.empty: Text { text: View.queue-error; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                if View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead: Text { text: View.queue-error; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
                 if View.queue-rows.length > 0: Text { text: "In progress"; color: Theme.text; font-family: Theme.display; font-size: 21px; font-weight: 700; }
                 for row in View.queue-rows: VerticalLayout {
                     spacing: 2px;
@@ -1078,7 +1078,7 @@ export component StackPage inherits Rectangle {
                 rows: 4;
             }
 
-            if View.empty != "" && !(App.route == "requests" && View.empty == "You haven't asked for any music yet. Search for something that isn't in your library to make a request." && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || View.server-batch-lines.length > 0)): VerticalLayout {
+            if View.empty != "" && !(App.route == "requests" && View.empty == View.server-batch-lead) && !(App.route == "requests" && View.empty == "You haven't asked for any music yet. Search for something that isn't in your library to make a request." && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || View.server-batch-lines.length > 0)): VerticalLayout {
                 padding: Theme.page-pad;
                 padding-top: 48px;
                 Text {

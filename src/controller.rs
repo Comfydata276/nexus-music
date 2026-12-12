@@ -2401,6 +2401,7 @@ impl Controller {
             .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
             .unwrap_or_default();
         *self.batch_shown.borrow_mut() = batch.clone();
+        view.set_server_batch_lead(batch.notice.lines().next().unwrap_or_default().into());
         view.set_server_batch_notice(batch.notice.into());
         let lines = batch.lines.into_iter().map(|line| ui::BatchRequestLine {
             title: line.title.into(),

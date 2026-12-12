@@ -390,5 +390,18 @@ mod tests {
         assert!(shot(APP_EMPTY) != shot(""), "control: with nothing in progress the line is drawn");
         block(true);
         assert!(shot(APP_EMPTY) == shot(""), "the line is not drawn while the block shows a list");
+
+        // C91: the page, its queue and the import can all report the same outage.
+        block(false);
+        view.set_queue_error(APP_UNAVAILABLE.into());
+        let queue_only = shot("");
+        view.set_queue_error("".into());
+        assert!(queue_only != shot(""), "queue error alone is drawn");
+        view.set_server_batch_notice(APP_UNAVAILABLE.into());
+        let batch_only = shot("");
+        assert!(batch_only == shot(APP_UNAVAILABLE), "page repeated the batch outage");
+        view.set_queue_error(APP_UNAVAILABLE.into());
+        assert!(batch_only == shot(""), "queue repeated the batch outage");
+        assert!(batch_only != shot("Another message"), "different page message stays");
     }
 }
