@@ -1574,6 +1574,7 @@ impl Controller {
         // have these songs (C59).
         self.list_changing(&key);
         self.sidebar_changing();
+        let keep = self.adding_to_kept(&playlist_id, &songs).then(|| songs.clone());
         self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Append(songs));
         let undo = (playlist_id.clone(), ids.clone());
         let at_limit: crate::controller::own_lists::AtLimit = {
@@ -1597,6 +1598,7 @@ impl Controller {
             },
             move |ctl, result| match result {
                 Ok((playlist_id, ids)) => {
+                    if let Some(songs) = keep { ctl.added_to_kept(&playlist_id, songs); }
                     let at = chrono::Utc::now().timestamp();
                     let hinted = playlist_id.clone();
                     ctl.change_added(move |added| {

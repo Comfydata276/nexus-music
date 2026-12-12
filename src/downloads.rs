@@ -1122,8 +1122,28 @@ impl Controller {
         true
     }
 
+    /// A new like or playlist addition here supersedes a previous cancellation.
+    /// Release it at the press so a later cancellation still wins over a late reply.
+    pub(crate) fn adding_to_kept(&self, list: &str, songs: &[Song]) -> bool {
+        let mut downloads = self.downloads.borrow_mut();
+        if !downloads.collections.iter().any(|id| id == list) { return false; }
+        self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+        true
+    }
+
+    pub(crate) fn added_to_kept(self: &Rc<Self>, list: &str, songs: Vec<Song>) {
+        if !self.is_offline() && self.downloads.borrow().collections.iter().any(|id| id == list) {
+            self.download_songs_with(songs, true);
+        }
+    }
+
     /// Downloads whatever has been added to the playlists that are kept downloaded.
     pub fn sync_collections(self: &Rc<Self>) {
+        self.read_collections(true);
+    }
+
+    // After a cancellation check membership only. Stopping a download must not start others.
+    fn read_collections(self: &Rc<Self>, top_up: bool) {
         if self.is_offline() {
             return;
         }
@@ -1150,7 +1170,7 @@ impl Controller {
                             _ => {}
                         }
                     }
-                    if let Ok(songs) = result { ctl.download_songs_with(songs, true); }
+                    if top_up && let Ok(songs) = result { ctl.download_songs_with(songs, true); }
                 },
             );
         }
@@ -1418,6 +1438,7 @@ impl Controller {
 
     /// Stops these songs' downloads, whether waiting or part-way through.
     pub fn cancel_downloads(self: &Rc<Self>, ids: &[String]) {
+        let mut check = false;
         {
             let mut downloads = self.downloads.borrow_mut();
             let before = downloads.jobs.len();
@@ -1429,6 +1450,7 @@ impl Controller {
                 cancelled.extend(jobs.iter().map(|job| &job.song).chain(held.iter())
                     .filter(|song| selected.contains(&song.id)).map(|song| song.id.clone()));
                 if count != cancelled.len() {
+                    check = true;
                     downloads.checked.clear();
                     downloads.collection_pass = Arc::default();
                     self.save_cancellations(&downloads);
@@ -1455,6 +1477,7 @@ impl Controller {
             }
         }
         self.keep_waiting();
+        if check { self.read_collections(false); }
         for id in ids {
             self.mark_download(id);
         }
@@ -2707,6 +2730,59 @@ mod tests {
             events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap()();
         }
         assert!(ctl.saver.flush());
+    }
+
+    #[test]
+    fn c94_a_cancel_outside_the_kept_playlist_expires_before_a_later_remote_add() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-later-add");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = reads.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let address = crate::subsonic::fake::server(move |path, _, stream| {
+            if path.starts_with("/rest/getPlaylist") {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                crate::subsonic::fake::ok(stream, if first { r#""playlist":{"id":"ferry","entry":[]}"# }
+                    else { r#""playlist":{"id":"ferry","entry":[{"id":"album","title":"Album","suffix":"flac"}]}"# });
+            } else if path.starts_with("/rest/stream") {
+                tx.send(()).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmusic");
+            } else { crate::subsonic::fake::ok(stream, ""); }
+        });
+        let ctl = waiting_playlist(&dir, &address, &["album"]);
+        ctl.cancel_downloads(&["album".into()]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ctl.downloads.borrow().cancelled.contains("album") {
+            events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("check after cancellation")();
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        ctl.sync_collections();
+        finish_playlist_jobs(&events, &ctl, "album");
+        assert_eq!(rx.try_iter().count(), 1);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_local_like_and_playlist_add_release_just_the_songs_added_to_kept_lists() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-like-add");
+        let (address, calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.keep_downloaded("liked", true);
+        ctl.keep_downloaded("ferry", true);
+        fs::write(cancellation_path(&ctl), br#"["album","extra","row"]"#).unwrap();
+        ctl.load_account();
+        ctl.press_likes(&[entry("extra", "", 0).song], true);
+        ctl.add_to_playlist("ferry".into(), vec![entry("album", "", 0).song]);
+        finish_playlist_jobs(&events, &ctl, "extra");
+        finish_playlist_jobs(&events, &ctl, "album");
+        let mut asked = calls.try_iter().collect::<Vec<_>>();
+        asked.sort();
+        assert_eq!(asked, ["album", "extra"]);
+        assert_eq!(fs::read_to_string(cancellation_path(&ctl)).unwrap(), r#"["row"]"#);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
