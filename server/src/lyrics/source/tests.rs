@@ -50,3 +50,17 @@ async fn no_credits_accumulate_during_an_idle_period() {
         assert!(Instant::now() - first >= Duration::from_millis(250));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn reader_secret_must_be_a_private_read_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let nonce = u128::from_ne_bytes(*random().unwrap());
+    let file = std::env::temp_dir().join(format!("lyrics-reader-{nonce:x}"));
+    drop(crate::store::private::create(&file).unwrap());
+    for mode in [0o600, 0o440, 0o404, 0o700, 0o400] {
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(private_reader(&fs::metadata(&file).unwrap()), mode == 0o400);
+    }
+    fs::remove_file(file).unwrap();
+}

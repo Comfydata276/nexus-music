@@ -109,6 +109,17 @@ fn text(reply: &Value) -> Result<Option<String>, Failure> {
     Ok(plain)
 }
 
+fn private_reader(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() || meta.len() > 4096 { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777 == 0o400
+    }
+    #[cfg(not(unix))]
+    meta.permissions().readonly()
+}
+
 impl Reader {
     pub fn load(path: &Path, accounts: &Accounts) -> Result<Option<Self>, ()> {
         #[derive(Deserialize)]
@@ -120,11 +131,11 @@ impl Reader {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(()),
         };
-        if !meta.is_file() || meta.len() > 4096 { return Err(()); }
-        #[cfg(unix)]
-        if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 != 0 { return Err(()); }
+        if !private_reader(&meta) { return Err(()); }
+        let file = fs::File::open(path).map_err(|_| ())?;
+        if !private_reader(&file.metadata().map_err(|_| ())?) { return Err(()); }
         let mut raw = Zeroizing::new(Vec::with_capacity(4097));
-        fs::File::open(path).map_err(|_| ())?.take(4097).read_to_end(&mut raw).map_err(|_| ())?;
+        file.take(4097).read_to_end(&mut raw).map_err(|_| ())?;
         if raw.len() > 4096 { return Err(()); }
         let File { internal, name, password } = serde_json::from_slice(&raw).map_err(|_| ())?;
         let password = Zeroizing::new(password);

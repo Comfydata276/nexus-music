@@ -39,7 +39,8 @@ fn disabled_by_default_and_only_the_admin_page_can_read_status() {
 #[test]
 fn missing_and_misbound_reader_files_do_not_enable_search() {
     let (bench, _) = Bench::new("lyrics-reader", &[]);
-    let file = std::env::temp_dir().join(format!("missing-lyrics-reader-{}", std::process::id()));
+    let nonce = u128::from_ne_bytes(*crate::accounts::setup::random().unwrap());
+    let file = std::env::temp_dir().join(format!("missing-lyrics-reader-{nonce:x}"));
     let dir = std::env::temp_dir();
     let missing = Lyrics::from_file(&bench.accounts, dir.clone(), &file);
     assert!(!missing.configured());
@@ -47,6 +48,11 @@ fn missing_and_misbound_reader_files_do_not_enable_search() {
     let mut output = crate::store::private::create(&file).unwrap();
     std::io::Write::write_all(&mut output, br#"{"internal":"http://wrong.example.test","name":"fixture","password":"unused"}"#).unwrap();
     drop(output);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
     let wrong = Lyrics::from_file(&bench.accounts, dir, &file);
     std::fs::remove_file(file).unwrap();
     assert!(!wrong.configured());
