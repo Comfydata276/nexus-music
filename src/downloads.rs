@@ -52,8 +52,6 @@ pub struct Downloads {
     /// Oldest first.
     entries: Vec<Entry>,
     files: HashMap<String, String>,
-    /// Names found cut short at load. Even for converted audio, don't take these as unlisted arrivals.
-    damaged: Arc<HashSet<String>>,
     /// Playlists downloaded as a whole (their ids, or "liked" for Liked songs), so songs
     /// added to them later are downloaded too.
     collections: Vec<String>,
@@ -179,21 +177,16 @@ impl Downloads {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(_) => (Vec::new(), true),
         };
-        // Trust the folder over the index: a file deleted by hand is simply not downloaded. (Or
-        // in a stopped move's other folder.)
+        // A listed copy was published whole. Retagging it can change its length.
+        let present = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
         let place = |entry: &Entry| -> Option<PathBuf> {
-            if dir.join(&entry.file).is_file() {
-                return Some(dir.join(&entry.file));
+            let here = dir.join(&entry.file);
+            if present(&here) {
+                return Some(here);
             }
-            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| there.is_file())
+            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| present(there))
         };
-        let mut damaged = HashSet::new();
-        entries.retain(|entry| {
-            let Some(path) = place(entry) else { return false };
-            let valid = path.metadata().is_ok_and(|meta| whole(meta.len(), entry.bytes));
-            if !valid { damaged.insert(entry.file.clone()); }
-            valid
-        });
+        entries.retain(|entry| place(entry).is_some());
         // Fetches that were cut short by the app closing: only of the shapes the app writes
         // (`<id>.<extension>.<attempt>.part`, since 0.29), or a bare `<file>.part` (before)
         // for a file the list names. A browser's unfinished `….part` there is the person's.
@@ -206,7 +199,7 @@ impl Downloads {
         // A name in the folder; the whole path of one in the other (`path_of` joins it whole).
         let files = entries
             .iter()
-            .map(|e| (e.song.id.clone(), if dir.join(&e.file).is_file() { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
+            .map(|e| (e.song.id.clone(), if present(&dir.join(&e.file)) { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
             .collect();
         let arrived = entries.iter().map(|e| (e.song.id.clone(), arrival(place(e).as_deref().and_then(Path::parent).unwrap_or(&dir), e))).collect();
         let collections = read_list(collections_file)
@@ -218,7 +211,6 @@ impl Downloads {
             dir,
             entries,
             files,
-            damaged: Arc::new(damaged),
             collections,
             jobs: Vec::new(),
             under_way: HashMap::new(),
@@ -876,7 +868,6 @@ fn fetch(
     dir: &Path,
     song: &Song,
     quality: u32,
-    damaged: &HashSet<String>,
     progress: &AtomicU32,
     cancel: &AtomicBool,
 ) -> Result<Fetched, FetchFailure> {
@@ -903,7 +894,7 @@ fn fetch(
     for candidate in [file.clone(), format!("{stem}.recovered.{extension}")] {
         file = candidate;
         let Ok(meta) = fs::metadata(dir.join(&file)) else { break };
-        if meta.is_file() && !damaged.contains(&file) && whole(meta.len(), known) {
+        if meta.is_file() && whole(meta.len(), known) {
             return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
         }
     }
@@ -1157,12 +1148,11 @@ impl Controller {
             // Show it as on its way straight off.
             self.mark_download(&song.id);
             let (client, dir, covers) = (client.clone(), dir.clone(), covers.clone());
-            let damaged = self.downloads.borrow().damaged.clone();
             self.download_pool.spawn(move || {
                 let result = if cancel.load(Ordering::Relaxed) {
                     Err(FetchFailure::Cancelled)
                 } else {
-                    fetch(&client, &dir, &song, quality, &damaged, &progress, &cancel)
+                    fetch(&client, &dir, &song, quality, &progress, &cancel)
                 };
                 if result.is_ok() && !song.cover_art.is_empty() {
                     // Have the artwork on disk too, for when the server can't be reached.
@@ -2689,7 +2679,7 @@ mod tests {
         let get = |id, size, quality| {
             let mut song = entry(id, "", size).song;
             song.size = size;
-            fetch(&client, &dir, &song, quality, &HashSet::new(), &AtomicU32::default(), &AtomicBool::default())
+            fetch(&client, &dir, &song, quality, &AtomicU32::default(), &AtomicBool::default())
         };
         for (id, short) in [("short", "ab"), ("empty", "")] {
             let name = dir.join(format!("{id}.flac"));
@@ -2710,16 +2700,20 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_download_cut_short_is_not_counted_on_start() {
-        let dir = folder("listed-short");
+    fn a_retagged_download_stays_listed_but_an_empty_file_does_not() {
+        let dir = folder("retagged");
         let mut good = entry("good", "good.mp3", 3);
         good.song.size = 50; // converted, so the server's original length doesn't apply
-        fs::write(index_file(&dir, "a"), list(&[good, entry("cut", "cut.flac", 5)])).unwrap();
+        fs::write(index_file(&dir, "a"), list(&[good, entry("tagged", "tagged.flac", 5), entry("empty", "empty.flac", 5)])).unwrap();
         fs::write(dir.join("good.mp3"), "abc").unwrap();
-        fs::write(dir.join("cut.flac"), "abc").unwrap();
-        let downloads = Downloads::load(dir.clone(), "a");
+        fs::write(dir.join("tagged.flac"), "tags and audio").unwrap();
+        fs::write(dir.join("empty.flac"), "").unwrap();
+        let mut downloads = Downloads::load(dir.clone(), "a");
         assert!(downloads.has("good"));
-        assert!(!downloads.has("cut"));
+        assert!(!downloads.has("empty"));
+        assert!(downloads.has("tagged"));
+        downloads.save(crate::config::Durable::Flushed);
+        assert_eq!(Downloads::load(dir.clone(), "a").path_of("tagged"), Some(dir.join("tagged.flac")));
         let _ = fs::remove_dir_all(dir);
     }
 
