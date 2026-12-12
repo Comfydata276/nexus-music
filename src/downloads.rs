@@ -1195,9 +1195,10 @@ impl Controller {
         downloads.cancelled = fs::read(cancelled_file(&self.paths.settings, &downloads.account)).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         downloads.checked.clear();
-        let Downloads { files, collections, cancelled, .. } = &mut *downloads;
+        let Downloads { files, cancelled, .. } = &mut *downloads;
         let count = cancelled.len();
-        cancelled.retain(|id| !collections.is_empty() && !files.contains_key(id));
+        // A missing drive also looks like an empty list of kept playlists.
+        cancelled.retain(|id| !files.contains_key(id));
         if count != cancelled.len() { self.save_cancellations(&downloads); }
         downloads.wait_for(kept);
         drop(downloads);
@@ -2781,6 +2782,21 @@ mod tests {
         asked.sort();
         assert_eq!(asked, ["album", "extra"]);
         assert_eq!(fs::read_to_string(cancellation_path(&ctl)).unwrap(), r#"["row"]"#);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_missing_collections_at_start_cannot_erase_cancellations() {
+        let _events = crate::controller::test_loop::take();
+        let dir = folder("c94-away-drive");
+        let (address, _) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        let path = cancellation_path(&ctl);
+        fs::write(&path, br#"["row"]"#).unwrap();
+        ctl.load_account();
+        assert!(ctl.saver.flush());
+        assert_eq!(fs::read_to_string(path).unwrap(), r#"["row"]"#);
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
