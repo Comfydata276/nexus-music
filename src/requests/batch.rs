@@ -18,7 +18,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread, project_queue_shown};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread_of, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -402,7 +402,7 @@ impl Pass<'_> {
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");
         }
-        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread(!saved.exported_fills.is_empty())); }
+        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_of(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
         self.drop_at(list, idx)?;
         if !legacy { self.end(View { notice, lines, job: Some(job) }); }
         Ok(())

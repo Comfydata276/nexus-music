@@ -2020,6 +2020,17 @@ pub fn app_batch_unread(some_handed_on: bool) -> &'static str {
     if some_handed_on { "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again." }
     else { "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again." }
 }
+/// C88: the same, naming the list's playlists (given for each song): the first, cut short past forty
+/// characters, and how many more there are.
+pub fn app_batch_unread_of<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
+    let mut playlists = Vec::new();
+    for name in of_songs { if !playlists.contains(&name) { playlists.push(name); } }
+    let Some(first) = playlists.first() else { return app_batch_unread(some_handed_on).into() };
+    let name = if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
+    let (more, its, again) = match playlists.len() - 1 { 0 => (String::new(), "its", "that playlist"), n => (format!(" and {n} more"), "their", "those playlists") };
+    let lacks = if some_handed_on { format!("some of {its} songs may still be missing") } else { format!("{its} missing songs weren't added") };
+    format!("Couldn't read the result of importing “{name}”{more}, so {lacks}. Import {again} again.")
+}
 /// C83: the next step for a line the server still wants, and the note to keep before taking it.
 /// A look-up cut off once is done again: it only reads, and the server still waits for it. Cut
 /// off again, it is given up (an empty answer, the line kept as missed): a look-up that ends the
@@ -4206,6 +4217,13 @@ mod app_policy_tests {
     fn a_list_that_ended_unread_says_what_its_playlist_lacks() {
         assert_eq!(app_batch_unread(false), "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again.");
         assert_eq!(app_batch_unread(true), "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again.");
+        // C88: named, where the list has playlists.
+        assert_eq!(app_batch_unread_of([], false), app_batch_unread(false));
+        assert_eq!(app_batch_unread_of(["Night Drive", "Night Drive"], false), "Couldn't read the result of importing “Night Drive”, so its missing songs weren't added. Import that playlist again.");
+        assert_eq!(app_batch_unread_of(["Night Drive", "Porch", "Night Drive"], true), "Couldn't read the result of importing “Night Drive” and 1 more, so some of their songs may still be missing. Import those playlists again.");
+        for (name, shown) in [("é".repeat(40), "é".repeat(40)), ("é".repeat(41), "é".repeat(39) + "…"), ("é".repeat(38) + " more", "é".repeat(38) + "…")] {
+            assert!(app_batch_unread_of([name.as_str()], true).contains(&format!("“{shown}”, so some of its songs")), "{name}");
+        }
     }
 
     /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was

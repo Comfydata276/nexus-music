@@ -89,8 +89,8 @@ fn c85_an_hour_asleep_does_not_spend_the_half_hour_a_last_read_may_fail() {
 #[test]
 fn c85_a_list_given_up_says_its_playlist_was_not_filled() {
     for (exported, says) in [
-        (json!([]), "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again."),
-        (json!([0]), "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again."),
+        (json!([]), "Couldn't read the result of importing “Night Drive”, so its missing songs weren't added. Import that playlist again."),
+        (json!([0]), "Couldn't read the result of importing “Night Drive”, so some of its songs may still be missing. Import that playlist again."),
     ] {
         let dir = temp_dir("c85-unread");
         let c = ctx(1, 5);

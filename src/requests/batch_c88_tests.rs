@@ -2,7 +2,7 @@
 // helpers of C83's and C83b's tests. Included into `batch::tests::c88`.
 
 use serde_json::json;
-use super::c83::{album, line, row, words, write};
+use super::c83::{album, fill, line, row, words, write};
 
 fn quick(ops: StubOps) -> BatchWorker {
     BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200))
@@ -123,4 +123,40 @@ fn c88_songs_that_fail_in_a_row_do_not_keep_the_rest_of_their_list_waiting() {
     assert_eq!(words(&worker.view(c)), (0..7).map(reads).collect::<Vec<_>>());
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 2: of two imports, one given up on its last read and one fine, the notice names the
+/// playlist to import again: a long name cut short, several by the first and how many more.
+#[test]
+fn c88_a_list_given_up_names_its_playlist() {
+    let forty = "Slow Songs For The Long Drive Home, Pt 2"; // 40 characters
+    let longer = "Slow Songs For The Long Drive Home, Part 2";
+    for (playlists, exported, says) in [
+        (vec![forty], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Pt 2”, so its missing songs weren't added. Import that playlist again."),
+        (vec![longer, longer], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Par…”, so its missing songs weren't added. Import that playlist again."),
+        (vec!["Night Drive"], json!([0]), "Couldn't read the result of importing “Night Drive”, so some of its songs may still be missing. Import that playlist again."),
+        (vec!["Night Drive", "Porch", "Night Drive", "Attic"], json!([]), "Couldn't read the result of importing “Night Drive” and 2 more, so their missing songs weren't added. Import those playlists again."),
+        (vec!["Night Drive", "Porch"], json!([0]), "Couldn't read the result of importing “Night Drive” and 1 more, so some of their songs may still be missing. Import those playlists again."),
+        (vec![], json!([]), "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again."),
+    ] {
+        let dir = temp_dir("c88-named");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        let songs = playlists.len().max(1);
+        write(&file, json!([
+            { "request": 9504, "submitting_session": 5, "job": 104, "singles": false, "lines": (0..songs).map(|i| line(&format!("U{i}"))).collect::<Vec<_>>(),
+              "resolution": {}, "fills": playlists.iter().enumerate().map(|(i, name)| fill(&format!("U{i}"), name)).collect::<Vec<_>>(), "exported_fills": exported },
+            { "request": 9505, "submitting_session": 5, "job": 105, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [fill("S0", "Kitchen")], "exported_fills": [] },
+        ]));
+        let mut ops = StubOps::base();
+        // A refusal that is never retried: the list ends at once, as one given up does.
+        ops.on_lines = Box::new(|_, j| if j == job(104) { Err(RequestError::Refused(Refusal::Malformed)) } else { Ok(vec![row(0, BatchLineProgress::Done { album: album(50) })]) });
+        let worker = quick(ops);
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| !file.exists() && !worker.active() && !worker.view(c).lines.is_empty(), "both ended");
+        let view = worker.view(c);
+        assert_eq!((view.notice.as_str(), words(&view)), (format!("The request batch has finished.\n{says}").as_str(), vec!["S0: Wren Hollow · On the list".to_owned()]));
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
