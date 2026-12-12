@@ -829,6 +829,10 @@ enum FetchFailure {
 }
 
 impl FetchFailure {
+    fn write(error: std::io::Error) -> Self {
+        Self::failed(FaultShape::Write, format!("Check the downloads folder and try again. {error}"))
+    }
+
     fn failed(shape: FaultShape, reason: impl ToString) -> Self {
         Self::Failed { shape, reason: reason.to_string() }
     }
@@ -869,9 +873,17 @@ fn fetch(
     if let Some(bytes) = fs::metadata(dir.join(&file)).ok().map(|meta| meta.len()).filter(|bytes| *bytes > 0) {
         return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created: false });
     }
-    let (mut body, length) = client.open_stream(&url, None).map_err(|e| if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) })?;
+    // Check the destination before asking for audio. An unplugged drive can affect a whole album.
+    let mut out = fs::File::create(&temp).map_err(FetchFailure::write)?;
+    let (mut body, length) = match client.open_stream(&url, None) {
+        Ok(stream) => stream,
+        Err(e) => {
+            drop(out);
+            let _ = fs::remove_file(&temp);
+            return Err(if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) });
+        }
+    };
     let expected = length.filter(|n| *n > 0).unwrap_or(expected).max(1);
-    let mut out = fs::File::create(&temp).map_err(|e| FetchFailure::failed(FaultShape::Write, e))?;
     let mut buf = vec![0u8; 128 * 1024];
     let mut bytes = 0u64;
     let copied = loop {
@@ -882,7 +894,7 @@ fn fetch(
             Ok(0) => break Ok(()),
             Ok(n) => {
                 if let Err(e) = out.write_all(&buf[..n]) {
-                    break Err(FetchFailure::failed(FaultShape::Write, e));
+                    break Err(FetchFailure::write(e));
                 }
                 bytes += n as u64;
                 // Held just short of full until the file is in place.
@@ -902,7 +914,7 @@ fn fetch(
         let _ = fs::remove_file(&temp);
         return Err(reason);
     }
-    let created = publish(&temp, &dir.join(&file)).map_err(|e| FetchFailure::failed(FaultShape::Write, e))?;
+    let created = publish(&temp, &dir.join(&file)).map_err(FetchFailure::write)?;
     Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created })
 }
 
@@ -1165,8 +1177,8 @@ impl Controller {
                         FetchFailure::Held => unreachable!(),
                         FetchFailure::Failed { shape, reason } => {
                             diagnostics::fault(FaultPlace::Downloads, shape);
-                            // Not reached, or cut off: it goes by itself once the server is back.
-                            if matches!(shape, FaultShape::Connection | FaultShape::Read) { downloads.held.push(job.song.clone()); }
+                            // A disk failure waits for the same retry or next start as a broken connection.
+                            if matches!(shape, FaultShape::Connection | FaultShape::Read | FaultShape::Write) { downloads.held.push(job.song.clone()); }
                             reason
                         }
                     };
@@ -2486,6 +2498,51 @@ mod tests {
         assert!(waits(&ctl).is_empty() && ctl.downloads.borrow().jobs.is_empty() && calls().is_empty());
         close(ctl);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_failure_waits_for_the_next_start_without_fetching_to_a_missing_drive() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("write-retry");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let start = || {
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(Client::new(&address, "walker", "p"));
+            ctl.load_account();
+            ctl
+        };
+        let finish = |ctl: &Rc<Controller>| {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+            assert!(ctl.saver.flush());
+        };
+        let ctl = start();
+        let songs = ctl.downloads.borrow().dir.clone();
+        fs::remove_dir(&songs).unwrap();
+        ctl.download_songs(vec![entry("one", "", 5).song]);
+        finish(&ctl);
+        assert!(ctl.downloads.borrow().to_come("one"), "a failed write left the waiting list");
+        assert!(ctl.downloads.borrow().trouble().contains("downloads folder"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        ctl.release_test_window();
+        drop(ctl);
+
+        fs::create_dir(&songs).unwrap();
+        let ctl = start();
+        ctl.came_online();
+        finish(&ctl);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(songs.join("one.flac")).unwrap(), b"audio");
+        assert!(ctl.downloads.borrow().waiting().is_empty());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// C87, on the app's own paths: songs of a batch that were cut off, asked for again while
