@@ -115,7 +115,7 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| panic!("a third look-up"), |release| { sent.push(release); Ok(()) }).unwrap();
     assert_eq!(sent, vec![None], "given up: an empty answer, once");
     let list = read_list(&file).unwrap();
-    let lines = render_lines(&list[0], &[row(0, BatchLineProgress::NotFound)]);
+    let lines = render_lines(&list[0], &[row(0, BatchLineProgress::NotFound)], |_| false);
     assert_eq!(lines[0].detail, "Wren Hollow · Missed while this PC was away");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -190,7 +190,7 @@ fn c83_a_file_with_late_and_cut_off_lines_is_read_by_0_41_26() {
         Note { cut_off: 0, missed: true, ..Note::default() }, Note { cut_off: 1, missed: false, ..Note::default() }, Note { cut_off: 1, missed: true, ..Note::default() },
     ], "what 0.41.26 passes over is kept here");
     let rows: Vec<_> = (0..3).map(|i| row(i, BatchLineProgress::NotFound)).collect();
-    assert!(render_lines(&here[0], &rows).iter().all(|l| l.detail == "Wren Hollow · Missed while this PC was away"));
+    assert!(render_lines(&here[0], &rows, |_| false).iter().all(|l| l.detail == "Wren Hollow · Missed while this PC was away"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -216,7 +216,7 @@ fn c83_files_from_0_41_26_and_4740096f_load_and_are_written_back_readable() {
         let old = v0_41_26::read_list(&std::fs::read(&file).unwrap()).unwrap_or_else(|e| panic!("written by {by}, then here: {e}"));
         assert_eq!(old[1].fills[0][0].playlist, "Night Drive", "{by}");
         let again = read_list(&file).unwrap();
-        let first = render_lines(&again[0], &[row(0, BatchLineProgress::NotFound)]);
+        let first = render_lines(&again[0], &[row(0, BatchLineProgress::NotFound)], |_| false);
         assert_eq!(first[0].detail, "Wren Hollow · Missed while this PC was away", "{by}: line 0 (Started or Late)");
     }
     let _ = std::fs::remove_dir_all(dir);

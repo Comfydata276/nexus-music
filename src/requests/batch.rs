@@ -174,7 +174,7 @@ fn record_list(file: &Path, saved: &[Saved]) -> Result<(), String> {
     let bytes = serde_json::to_vec(saved).map_err(|_| "Couldn't save the batch on this PC.".to_string())?;
     crate::config::write_surely(file, &bytes).map_err(|_| "Couldn't save the batch on this PC.".into())
 }
-fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
+fn render_lines(saved: &Saved, rows: &[BatchLineView], saw_wait: impl Fn(u16) -> bool) -> Vec<Line> {
     use BatchLineProgress::*;
     rows.iter().filter_map(|row| {
         let input = saved.lines.get(usize::from(row.index))?;
@@ -183,7 +183,7 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
             Found { .. } => "Release found".into(), Asked { .. } => "Asked".into(),
             Done { .. } => "On the list".into(),
             NotFound => app_batch_not_found(&row.progress, saved.resolution.get(&row.index), saved.note(row.index))
-                .map(|not_found| not_found.words("PC")).unwrap_or_default(),
+                .map(|not_found| not_found.words_when_waiting("PC", !saved.resolution.contains_key(&row.index) && saw_wait(row.index))).unwrap_or_default(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
         Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
@@ -216,8 +216,7 @@ fn settle(
     send: impl FnOnce(Option<MusicBrainzId>) -> Result<(), RequestError>,
 ) -> Result<(), String> {
     let (step, note) = app_batch_next(list[idx].resolution.get(&index), list[idx].note(index));
-    let was = list[idx].note(index);
-    if down.stopped() && matches!(step, AppBatchStep::Lookup) { return if was.failed { Ok(()) } else { list[idx].set_note(index, Note { failed: true, ..was }); record_list(file, list) }; }
+    if down.stopped() && matches!(step, AppBatchStep::Lookup) { return Ok(()); }
     list[idx].set_note(index, note);
     let (release, sends) = match step {
         AppBatchStep::Wait => return Ok(()),
@@ -383,7 +382,7 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
-        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
+        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows, |i| self.saw_wait(job, i)), job: Some(job) });
         if flush_now { self.flush_view(true); }
         // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
         let (mut down, last) = (LookUps::default(), self.shared.0.lock().unwrap().stopped_at.get(&job).copied());
@@ -404,9 +403,6 @@ impl Pass<'_> {
             })?;
             if down.stopped() && !before {
                 self.shared.0.lock().unwrap().stopped_at.insert(job, row.index);
-                // The rest, waiting too, are noted in one write: the next list's turn is not kept waiting.
-                for r in &wanted { if !list[idx].resolution.contains_key(&r.index) { let note = list[idx].note(r.index); list[idx].set_note(r.index, Note { failed: true, ..note }); } }
-                record_list(&self.file, list)?;
             }
             if let Some(err) = deferred {
                 if !never_sent(&err) { return self.handle_err(list, job, err); }
@@ -427,6 +423,9 @@ impl Pass<'_> {
         st.looked = Some(now);
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) { st.watch.entry((job, row.index)).or_insert(now); }
         st.watch.get(&(job, index)).and_then(|t| now.duration_since(*t).ok()).map_or(0, |d| d.as_secs())
+    }
+    fn saw_wait(&self, job: JobId, index: u16) -> bool {
+        self.shared.0.lock().unwrap().watch.contains_key(&(job, index))
     }
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
@@ -456,7 +455,7 @@ impl Pass<'_> {
             }
             Err(_) => None,
         };
-        { let mut st = self.shared.0.lock().unwrap(); st.held.remove(&job); st.watch.retain(|(j, _), _| *j != job); }
+        self.shared.0.lock().unwrap().held.remove(&job);
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
         let mut notice: String = match &progress {
@@ -464,7 +463,8 @@ impl Pass<'_> {
             Progress::Failed(r) => { if *r == Refusal::SwitchedOff { super::switched_off(self.ctx); } r.app_sentence().into_owned() }
             Progress::Working => unreachable!(),
         };
-        let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r));
+        let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r, |i| self.saw_wait(job, i)));
+        self.shared.0.lock().unwrap().watch.retain(|(j, _), _| *j != job);
         let saved = &list[idx];
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");

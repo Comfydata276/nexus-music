@@ -135,9 +135,9 @@ fn c83b_a_failed_look_up_is_not_answered_and_keeps_the_cut_off_cap() {
         settle(&file, &mut list, 0, 1, 0, &mut ups, |_, _| panic!("looked up while MusicBrainz is failing"), |_| panic!("answered")).unwrap();
         let saved = read_list(&file).unwrap();
         assert!(saved[0].resolution.is_empty(), "nothing kept as in flight or ready: {:?}", saved[0].resolution.keys());
-        assert_eq!([0, 1].map(|i| (saved[0].note(i).cut_off, saved[0].note(i).failed)), [(cut_off_before, true), (0, true)]);
-        let lines = render_lines(&saved[0], &[row(0, BatchLineProgress::NotFound), row(1, BatchLineProgress::NotFound)]);
-        assert!(lines.iter().all(|l| l.detail == "Wren Hollow · Look-up failed"), "{lines:?}");
+        assert_eq!([0, 1].map(|i| (saved[0].note(i).cut_off, saved[0].note(i).failed)), [(cut_off_before, true), (0, false)]);
+        let lines = render_lines(&saved[0], &[row(0, BatchLineProgress::NotFound), row(1, BatchLineProgress::NotFound)], |_| true);
+        assert_eq!(words(&View { lines, ..View::default() }), ["S0: Wren Hollow · Look-up failed", "S1: Wren Hollow · Look-up didn't finish in time"]);
         // The next pass: cut off this time (the app ended inside the look-up) ...
         let mut list = read_list(&file).unwrap();
         let mut left = None;

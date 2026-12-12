@@ -74,7 +74,11 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
     let words = words(&worker.view(c));
     let short: Vec<_> = words.iter().filter(|w| w.starts_with('S')).cloned().collect();
     assert_eq!(short, (0..3).map(|i| format!("S{i}: Wren Hollow · On the list")).collect::<Vec<_>>());
-    assert!(words.iter().filter(|w| w.starts_with('L')).all(|w| w.ends_with("Look-up failed")));
+    let tried: Vec<_> = looked.lock().unwrap().iter().flatten().cloned().collect();
+    for i in 0..60 {
+        let label = if tried.contains(&format!("L{i}")) { "Look-up failed" } else { "Look-up didn't finish in time" };
+        assert_eq!(words[i], format!("L{i}: Wren Hollow · {label}"));
+    }
     assert!(answered.lock().unwrap().1 < 400_000, "the short list's songs found after {} ms", answered.lock().unwrap().1);
     // Three different songs a pass, the next three on the next, and at today's pace.
     let looked = looked.lock().unwrap().clone();
