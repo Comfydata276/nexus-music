@@ -88,7 +88,8 @@ folder alone. Removing the reader mount stops lookups but leaves the cache on di
 The optional `lyrics_search` capability is independent of device linking and Requests.
 Only a signed-in app session with a current music login can ask `POST /nexus/api/lyrics-search`.
 The body carries the usual request head and search words. Fewer than two folded words or
-three alphanumeric characters gives no lyric results. The response holds up to 20 ranked
+three alphanumeric characters gives no lyric results. Longer lines use the first twelve
+folded words within the 200-character request limit. The response holds up to 20 ranked
 song IDs with optional matching lines. This route adds no search history or query logging.
 
 ## Requests through the backend

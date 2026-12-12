@@ -40,8 +40,9 @@ pub fn query_words(query: &str) -> Option<Vec<String>> {
     if query.chars().count() > MAX_CHARS {
         return None;
     }
-    let tokens = words(query);
-    ((MIN_WORDS..=MAX_WORDS).contains(&tokens.len())
+    let mut tokens = words(query);
+    tokens.truncate(MAX_WORDS);
+    (tokens.len() >= MIN_WORDS
         && tokens.iter().flat_map(|t| t.chars()).take(3).count() == 3)
         .then_some(tokens)
 }

@@ -9,7 +9,6 @@ fn two_folded_words_minimum_including_unspaced_scripts() {
     assert_eq!(query_words("Cafe\u{301} hinge").unwrap(), ["cafe", "hinge"]);
     assert_eq!(query_words("白い雲").unwrap(), ["白", "い", "雲"]);
     assert_eq!(query_words("Кедровый ветер").unwrap(), ["кедровый", "ветер"]);
-    assert!(query_words(&"ha ".repeat(13)).is_none());
     assert!(query_words(&format!("{} b", "x".repeat(199))).is_none());
 }
 
@@ -34,4 +33,15 @@ fn the_reader_and_writer_enforce_the_same_bounds() {
     for body in [r#"{"hits":[{"id":"x","line":"one\ntwo"}]}"#, r#"{"hits":[{"id":""}]}"#] {
         assert!(wire::read::<Answer>(body.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn long_lines_use_the_first_twelve_folded_words() {
+    let prefix = words("a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12");
+    for count in [12, 13, 40] {
+        let line = (1..=count).map(|i| format!("a{i}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(query_words(&line).unwrap(), prefix);
+    }
+    assert_eq!(query_words(&"ha ".repeat(13)).unwrap(), ["ha"; 12]);
+    assert_eq!(query_words("一二三四五六七八九十天地人").unwrap(), words("一二三四五六七八九十天地"));
 }
