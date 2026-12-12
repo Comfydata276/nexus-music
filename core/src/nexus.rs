@@ -18,6 +18,7 @@ pub mod events;
 pub mod host;
 pub mod kept;
 pub mod line;
+pub mod lyrics;
 pub mod music;
 pub mod proto;
 pub mod queue;
