@@ -964,11 +964,20 @@ export component StackPage inherits Rectangle {
                     font-weight: 700;
                 }
 
-                Text {
+                result := Text {
                     text: View.server-batch-notice;
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
+                }
+
+                Timer {
+                    interval: 250ms;
+                    running: result.height > 0px
+                        && result.absolute-position.y + result.height <= scroll.absolute-position.y + scroll.visible-height
+                        && result.absolute-position.y + result.height > scroll.absolute-position.y
+                        && (result.height > scroll.visible-height || result.absolute-position.y >= scroll.absolute-position.y);
+                    triggered => { View.server-batch-seen(); }
                 }
 
                 for line in View.server-batch-lines: VerticalLayout {
