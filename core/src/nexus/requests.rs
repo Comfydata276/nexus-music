@@ -2012,6 +2012,14 @@ pub const APP_BATCH_WATCH_GAP_SECS: u64 = 120;
 /// thirty failed reads. Awake, an app backing off to a minute has made those by then; the clock may
 /// count time asleep, which reads nothing, so a sleep alone never spends the allowance.
 pub fn app_batch_give_up(failing_secs: u64, failed_reads: u32) -> bool { failing_secs >= 30 * 60 && failed_reads >= 30 }
+/// C85: a finished list whose last read is failing while the server's other answers come.
+pub const APP_BATCH_STILL_READING: &str = "Still reading an import's result. Nexus Music keeps trying.";
+/// C85: what a list that ended without its songs read adds, by whether any of them had been
+/// handed on to its playlist while it was worked through.
+pub fn app_batch_unread(some_handed_on: bool) -> &'static str {
+    if some_handed_on { "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again." }
+    else { "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again." }
+}
 /// C83: the next step for a line the server still wants, and the note to keep before taking it.
 /// A look-up cut off once is done again: it only reads, and the server still waits for it. Cut
 /// off again, it is given up (an empty answer, the line kept as missed): a look-up that ends the
@@ -4191,6 +4199,13 @@ mod app_policy_tests {
         };
         assert_eq!(given_up(0, 0), 1810, "never asleep");
         for after in 1..33 { assert!(given_up(after, 3600) >= 27 * 60, "asleep after read {after}: {}", given_up(after, 3600)); }
+    }
+
+    /// C85: a list that ended unread says what its playlist is without, and how to get it.
+    #[test]
+    fn a_list_that_ended_unread_says_what_its_playlist_lacks() {
+        assert_eq!(app_batch_unread(false), "Couldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again.");
+        assert_eq!(app_batch_unread(true), "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again.");
     }
 
     /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was

@@ -18,12 +18,13 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, project_queue_shown};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
 use super::{Context, calls};
 
+const WORKING: &str = "Your Nexus server is working through this batch.";
 const SIGNED_OUT_ONE: &str = "You signed out during an import. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlist. Import the playlist again to finish it.";
 const SIGNED_OUT_MANY: &str = "You signed out during some imports. The server carries on adding the albums it found, but this PC can no longer look up the others or add the songs to your playlists. Import those playlists again to finish them.";
 const UNCONFIRMED_OLD: &str = "The previous sign-in ended before this PC could confirm the batch number.";
@@ -327,7 +328,7 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
-        self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
+        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(true); }
         let mut down = false; // C83b: once MusicBrainz is, the pass's other look-ups wait for the next
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
@@ -389,6 +390,7 @@ impl Pass<'_> {
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");
         }
+        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread(!saved.exported_fills.is_empty())); }
         self.drop_at(list, idx)?;
         if !legacy { self.end(View { notice, lines, job: Some(job) }); }
         Ok(())
@@ -439,8 +441,7 @@ impl Pass<'_> {
                 for job in check { if self.stopped || self.unreachable { break; } self.check_job(&mut list, job)?; }
             }
         }
-        self.unreachable |= self.held;
-        self.flush_view(!self.unreachable);
+        self.flush_view(!self.unreachable && !self.held);
         Ok(!list.is_empty())
     }
 }
@@ -486,8 +487,10 @@ impl BatchWorker {
                 let (err_notice, more, clear_stale) = match res {
                     Ok(more) => {
                         let retry = pass.unreachable || (pass.begin_unreachable && pass.view_rank < 3) || (pass.stopped && same);
-                        let clear = in_err && !retry && pass.view_rank == 0 && same && st.view.take().is_some();
-                        (retry.then(|| APP_UNAVAILABLE.into()), more || !st.inbox.is_empty(), clear)
+                        // C85: a held list says so of itself, at the same pace; the server was reached.
+                        let held = pass.held.then(|| if pass.view_rank < 3 { APP_BATCH_STILL_READING.into() } else { format!("{WORKING}\n{APP_BATCH_STILL_READING}") });
+                        let clear = in_err && !retry && held.is_none() && pass.view_rank == 0 && same && st.view.take().is_some();
+                        (if retry { Some(APP_UNAVAILABLE.into()) } else { held }, more || !st.inbox.is_empty(), clear)
                     }
                     Err(notice) => (Some(notice), !st.inbox.is_empty() || file.exists(), false),
                 };
@@ -549,7 +552,7 @@ fn composed(st: &Coord, context: Context) -> View {
     let mut view = live.clone().unwrap_or_default();
     for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
         // C83b: beside a list still worked through, one that ended is "another" import.
-        let words = ended.notice.lines().map(|s| if live.as_ref().is_some_and(|v| v.job.is_some()) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
+        let words = ended.notice.lines().map(|s| if live.as_ref().is_some_and(|v| v.job.is_some() || v.notice == APP_BATCH_STILL_READING) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
         for sentence in words.filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);

@@ -38,8 +38,9 @@ fn c83b_a_list_ending_as_the_server_stumbles_is_shown_once() {
     }
     let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
     worker.set_scope(Some(c), dir.clone());
-    wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).notice.starts_with(APP_UNAVAILABLE), "list 60 ended as 61's last read failed");
+    wait_until(|| read_list(&file).is_ok_and(|l| l.len() == 1) && worker.view(c).notice.starts_with(APP_BATCH_STILL_READING), "list 60 ended as 61's last read failed");
     assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"], "shown once, by its result");
+    assert_eq!(worker.view(c).notice, "Still reading an import's result. Nexus Music keeps trying.\nAnother import has finished.");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -93,7 +94,7 @@ fn c83b_a_database_error_on_the_last_read_is_tried_again() {
 }
 
 /// Item 2: a last read that has failed for half an hour is given up, as before: the list ends
-/// with its notice and nothing more; one failing for less is kept (above).
+/// with its notice and (C85) what that means for its playlist; one failing for less is kept (above).
 #[test]
 fn c83b_a_last_read_failing_for_half_an_hour_is_given_up() {
     let dir = temp_dir("c83b-give-up");
@@ -109,7 +110,7 @@ fn c83b_a_last_read_failing_for_half_an_hour_is_given_up() {
     worker.set_scope(Some(c), dir.clone());
     wait_until(|| !file.exists() && !worker.active(), "given up");
     let view = worker.view(c);
-    assert_eq!((view.notice.as_str(), view.lines.len()), ("The request batch has finished.", 0));
+    assert_eq!((view.notice.as_str(), view.lines.len()), ("The request batch has finished.\nCouldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again.", 0));
     assert!(worker.shared.0.lock().unwrap().held.is_empty(), "nothing kept of it");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
