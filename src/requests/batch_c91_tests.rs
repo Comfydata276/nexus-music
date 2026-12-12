@@ -223,3 +223,24 @@ fn c94_seen_result_retires_while_another_import_is_still_looking() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(retired, "the result would return at restart during the second lookup");
 }
+
+#[test]
+fn c94_an_import_closed_by_the_server_during_sleep_reads_away() {
+    let dir = temp_dir("slept");
+    let c = ctx(1, 5);
+    write(&path(&dir, c), json!([{"request":3,"submitting_session":5,"job":3,"singles":false,"lines":[line("West")],"resolution":{}}]));
+    let mut ops = StubOps::base();
+    ops.on_lines = Box::new(|_, _| Ok(vec![row(0, BatchLineProgress::NotFound)]));
+    let worker = start(ops);
+    {
+        let mut st = worker.shared.0.lock().unwrap();
+        let before = SystemTime::now() - Duration::from_secs(360);
+        st.watch.insert((job(3), 0), before);
+        st.looked = Some(before);
+    }
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| worker.view(c).notice.contains("finished"), "ended during sleep");
+    assert_eq!(super::c83::words(&worker.view(c)), ["West: Wren Hollow · Missed while this PC was away"]);
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+}

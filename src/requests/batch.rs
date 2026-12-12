@@ -427,7 +427,11 @@ impl Pass<'_> {
         st.watch.get(&(job, index)).and_then(|t| now.duration_since(*t).ok()).map_or(0, |d| d.as_secs())
     }
     fn saw_wait(&self, job: JobId, index: u16) -> bool {
-        self.shared.0.lock().unwrap().watch.contains_key(&(job, index))
+        // The server may have finished during sleep, with no new lookup
+        // here to reset the watch. A whole resolution window went by unseen.
+        let st = self.shared.0.lock().unwrap();
+        st.watch.contains_key(&(job, index)) && st.looked.is_some_and(|at|
+            at.elapsed().is_ok_and(|gap| gap.as_secs() < nexus_core::nexus::requests::RESOLUTION_WAIT_SECONDS))
     }
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
