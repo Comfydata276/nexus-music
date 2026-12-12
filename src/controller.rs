@@ -2760,9 +2760,6 @@ impl Controller {
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
-        if let Some(scope) = scope.filter(|_| on_requests) {
-            crate::requests::batch::seen(scope, &self.batch_shown.borrow());
-        }
         let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
         if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
             crate::requests::queue::WORKER.wake();
@@ -5398,6 +5395,15 @@ impl Controller {
             });
         });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
+        view.on_server_batch_seen(|| {
+            with(|ctl| {
+                if ctl.requests_window_visible() && ctl.current_route() == Some(Route::Requests)
+                    && let Some(scope) = crate::requests::queue::current_scope()
+                {
+                    crate::requests::batch::seen(scope, &ctl.batch_shown.borrow());
+                }
+            });
+        });
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),

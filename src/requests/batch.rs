@@ -59,9 +59,9 @@ impl Saved {
         if note.is_empty() { self.notes.remove(&index); } else { self.notes.insert(index, note); }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line { pub title: String, pub detail: String }
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View { pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId> }
 
 trait BatchOps: Send + Sync {
@@ -100,6 +100,7 @@ struct Coord {
     view: Option<(Context, View)>,
     /// C83: lists that ended, shown after `view` until replaced once they have been on screen.
     ended: Vec<(Context, View, bool)>,
+    retire: Vec<PathBuf>,
     active: bool,
     wake: bool,
     stop: bool,
@@ -135,6 +136,28 @@ pub(crate) fn set_scope(scope: Option<Context>, folder: PathBuf) { WORKER.set_sc
 pub(crate) fn submit(context: Context, folder: PathBuf, wants: Vec<Want>, singles: bool) { WORKER.submit(context, folder, wants, singles); }
 
 fn path(folder: &Path, c: Context) -> PathBuf { folder.join(format!("requests-{}-{}-{}.json", c.backend.to_hex(), c.account.get(), c.restore)) }
+fn results(file: &Path, c: Context) -> PathBuf { file.with_extension(format!("{}.results", c.session.get())) }
+fn result_file(dir: &Path, job: JobId) -> PathBuf { dir.join(format!("{}.json", job.0)) }
+
+fn unseen(dir: &Path) -> std::io::Result<Vec<View>> {
+    let mut views = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(views),
+        entries => entries?,
+    };
+    for entry in entries {
+        let file = entry?.path();
+        let Some(id) = file.file_stem().and_then(|s| s.to_str()?.parse().ok()).map(JobId) else { continue };
+        if file != result_file(dir, id) { continue; } // including interrupted writes
+        let view = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<View>(&b).ok());
+        views.push(view.filter(|v| v.job == Some(id)).unwrap_or_else(|| View {
+            notice: "Couldn't read an import's result on this PC.".into(), ..View::default()
+        }));
+    }
+    views.sort_by_key(|v| v.job.map(|j| j.0));
+    Ok(views)
+}
+
 fn read_list(file: &Path) -> Result<Vec<Saved>, String> {
     match std::fs::read(file) {
         Ok(b) => serde_json::from_slice(&b).or_else(|_| serde_json::from_slice::<Saved>(&b).map(|mut o| { o.legacy = true; vec![o] }))
@@ -252,6 +275,18 @@ impl Pass<'_> {
         if let Some(job) = list.remove(idx).job { self.shared.0.lock().unwrap().stopped_at.remove(&job); }
         record_list(&self.file, list)
     }
+    // Fills are already exported. Keep the result before retiring its only source.
+    fn finish(&mut self, list: &mut Vec<Saved>, idx: usize, view: View) -> Result<(), String> {
+        if list[idx].legacy { self.drop_at(list, idx)?; self.ops.on_view(); return Ok(()); }
+        let dir = results(&self.file, self.ctx);
+        let file = result_file(&dir, view.job.unwrap());
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| crate::config::write_surely(&file, &serde_json::to_vec(&view)?))
+            .map_err(|_| "Couldn't save the import's result on this PC.")?;
+        self.drop_at(list, idx)?;
+        self.end(view);
+        Ok(())
+    }
     fn propose(&mut self, rank: u8, view: View) {
         if rank > self.view_rank { (self.view_rank, self.best_view) = (rank, Some(view)); }
     }
@@ -282,13 +317,9 @@ impl Pass<'_> {
             e if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(()) }
             RequestError::Refused(Refusal::JobNotFound) => {
                 if let Some(i) = list.iter().position(|s| s.job == Some(job)) {
-                    let legacy = list[i].legacy;
                     if self.shared.0.lock().unwrap().held.remove(&job).is_some() { self.ops.on_view(); }
                     if self.best_view.as_ref().is_some_and(|v| v.job == Some(job)) { (self.view_rank, self.best_view) = (0, None); }
-                    self.drop_at(list, i)?;
-                    if !legacy {
-                        self.end(View { notice: Refusal::JobNotFound.app_sentence().into_owned(), job: Some(job), ..View::default() });
-                    }
+                    self.finish(list, i, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), job: Some(job), ..View::default() })?;
                 }
                 Ok(())
             }
@@ -427,7 +458,6 @@ impl Pass<'_> {
         };
         { let mut st = self.shared.0.lock().unwrap(); st.held.remove(&job); st.watch.retain(|(j, _), _| *j != job); }
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
-        let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
         let mut notice: String = match &progress {
             Progress::Done(done) => done.sentence().into(),
@@ -440,13 +470,22 @@ impl Pass<'_> {
             notice = format!("{notice}\n{hint}");
         }
         if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_of(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
-        self.drop_at(list, idx)?;
-        if legacy { self.ops.on_view(); } else { self.end(View { notice, lines, job: Some(job) }); }
-        Ok(())
+        self.finish(list, idx, View { notice, lines, job: Some(job) })
     }
-    fn run(&mut self) -> Result<bool, String> {
+    fn run(&mut self, loaded: &mut Option<PathBuf>) -> Result<bool, String> {
         let mut list = read_list(&self.file)?;
         let sess = self.ctx.session.get();
+        let dir = results(&self.file, self.ctx);
+        if loaded.as_ref() != Some(&dir) {
+            let views = unseen(&dir).map_err(|_| "Couldn't read an import's result on this PC.")?;
+            // Interrupted between the result write and work removal.
+            let before = list.len();
+            list.retain(|e| e.submitting_session != sess || !views.iter().any(|v| v.job.is_some() && v.job == e.job));
+            if before != list.len() { record_list(&self.file, &list)?; }
+            self.ended = views;
+            self.flush_view(false);
+            *loaded = Some(dir);
+        }
         let states = if list.iter().any(|e| e.legacy && e.submitting_session != sess && e.job.is_some()) {
             self.fetch_queue()?
         } else {
@@ -502,11 +541,12 @@ impl BatchWorker {
         let shared = Arc::new((Mutex::new(Coord::default()), Condvar::new()));
         let s = shared.clone();
         let thread = std::thread::Builder::new().name("requests-batch".into()).spawn(move || {
+            let mut loaded = None;
             let (mut deadline, mut backoff, mut in_err): (Option<Instant>, Duration, bool) = (None, error_wait, false);
             loop {
                 let target = {
                     let mut st = s.0.lock().unwrap();
-                    while !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
+                    while st.retire.is_empty() && !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
                         if let Some(until) = deadline {
                             let Some(rem) = until.checked_duration_since(Instant::now()) else { break; };
                             let (g, r) = s.1.wait_timeout(st, rem).unwrap();
@@ -514,16 +554,22 @@ impl BatchWorker {
                             if r.timed_out() { break; }
                         } else { st = s.1.wait(st).unwrap(); }
                     }
+                    if !st.retire.is_empty() {
+                        let files = std::mem::take(&mut st.retire);
+                        drop(st);
+                        for file in files { let _ = crate::config::remove_surely(&file); }
+                        continue;
+                    }
                     if st.stop { return; }
                     st.wake = false;
                     let cleared = match st.desired {
-                        None => { st.active = false; st.ended.clear(); st.view.take().is_some() }
+                        None => { loaded = None; st.active = false; st.ended.clear(); st.view.take().is_some() }
                         Some(c) if st.view.as_ref().is_some_and(|(o, _)| !o.same_session(c)) => { st.view = None; true }
                         _ => false,
                     };
                     if let Some(c) = st.desired {
                         st.ended.retain(|(o, _, _)| o.same_session(c));
-                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { st.held.clear(); st.watch.clear(); st.stopped_at.clear(); }
+                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { loaded = None; st.held.clear(); st.watch.clear(); st.stopped_at.clear(); }
                     }
                     if cleared { (backoff, in_err) = (error_wait, false); }
                     let target = st.desired.zip(st.folder.clone());
@@ -534,7 +580,7 @@ impl BatchWorker {
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
                 let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, begin_no_room: false, no_room: false, stopped: false, waits: (error_wait, max_error_wait), next_read: None, view_rank: 0, best_view: None, ended: Vec::new() };
-                let res = pass.run();
+                let res = pass.run(&mut loaded);
                 pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
                 let same = !st.stop && same_scope(st.desired, Some(ctx));
@@ -588,8 +634,15 @@ impl BatchWorker {
     fn view(&self, context: Context) -> View { self.shared.0.lock().map(|st| composed(&st, context)).unwrap_or_default() }
     fn seen(&self, context: Context, shown: &View) {
         let mut st = self.shared.0.lock().unwrap();
-        if composed(&st, context) != *shown { return; }
-        st.ended.iter_mut().filter(|(o, _, _)| o.same_session(context)).for_each(|(_, _, seen)| *seen = true);
+        if !st.ended.iter().any(|(_, _, seen)| !seen) || composed(&st, context) != *shown { return; }
+        let Some(folder) = &st.folder else { return };
+        let dir = results(&path(folder, context), context);
+        let Coord { ended, retire, .. } = &mut *st;
+        for (_, view, seen) in ended.iter_mut().filter(|(o, _, seen)| !seen && o.same_session(context)) {
+            *seen = true;
+            if let Some(job) = view.job { retire.push(result_file(&dir, job)); }
+        }
+        self.shared.1.notify_one();
     }
     fn active(&self) -> bool { self.shared.0.lock().unwrap().active }
     fn shown(&self, context: Context) -> (Option<JobId>, Vec<JobId>) {
@@ -1825,5 +1878,9 @@ mod tests {
     mod c90 {
         use super::*;
         include!("batch_c90_tests.rs");
+    }
+    mod c91 {
+        use super::*;
+        include!("batch_c91_tests.rs");
     }
 }

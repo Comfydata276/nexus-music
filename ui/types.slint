@@ -298,6 +298,7 @@ export struct BatchRequestLine { title: string, detail: string }
 export struct RequestQueueRow { title: string, detail: string }
 
 export global View {
+    callback server-batch-seen();
     in property <string> server-batch-notice;
     in property <[BatchRequestLine]> server-batch-lines;
     in property <[RequestQueueRow]> queue-rows;
