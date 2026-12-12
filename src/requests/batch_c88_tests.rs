@@ -77,7 +77,7 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
     assert!(words.iter().filter(|w| w.starts_with('L')).all(|w| w.ends_with("Look-up failed")));
     assert!(answered.lock().unwrap().1 < 400_000, "the short list's songs found after {} ms", answered.lock().unwrap().1);
     // Three different songs a pass, the next three on the next, and at today's pace.
-    let looked = looked.lock().unwrap();
+    let looked = looked.lock().unwrap().clone();
     assert_eq!(looked[..2], [["L0", "L1", "L2"], ["L3", "L4", "L5"]]);
     assert!(looked.iter().all(|pass| pass.iter().filter(|s| s.starts_with('L')).count() <= 3));
     drop(worker);
@@ -281,7 +281,7 @@ fn c88_waking_the_worker_does_not_hurry_a_held_lists_reads() {
         if !worker.active() { worker.submit(c, dir.clone(), vec![want("Wren Hollow", "Quick Album", "Quick", "")], false); }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let reads = reads.lock().unwrap();
+    let reads = reads.lock().unwrap().clone(); // (no guard held: a late read would keep the worker from ending)
     let gaps: Vec<_> = reads.windows(2).map(|w| w[1].duration_since(w[0])).collect();
     for (gap, wait) in gaps.iter().zip([100, 200].into_iter().chain(std::iter::repeat(400))) { assert!(*gap >= Duration::from_millis(wait - 2), "read again after {gap:?}, not {wait} ms: {gaps:?}"); }
     assert!(gaps.len() >= 4 && others.load(Ordering::SeqCst) >= 5, "imports sent meanwhile");
