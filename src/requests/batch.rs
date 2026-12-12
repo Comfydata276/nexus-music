@@ -1423,7 +1423,8 @@ mod tests {
         }
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(25), Duration::from_millis(200));
         worker.set_scope(Some(new_c), dir.clone());
-        wait_until(|| !file.exists() && !worker.active(), "legacy old-session finished pruned after server answered");
+        // (Not active between passes either: the words go just after the file does.)
+        wait_until(|| !file.exists() && !worker.active() && worker.view(new_c).notice.is_empty(), "legacy old-session finished pruned after server answered, with NO notice");
         assert!(q_calls.load(Ordering::SeqCst) >= 2, "must wait for successful server answer rather than guess");
         assert!(worker.view(new_c).notice.is_empty(), "old-session finished legacy file must show NO notice (and clear stale error), got {:?}", worker.view(new_c).notice);
         drop(worker);
