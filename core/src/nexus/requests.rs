@@ -2023,10 +2023,21 @@ pub fn app_batch_unread(some_handed_on: bool) -> &'static str {
 /// C88: the same, naming the list's playlists (given for each song): the first, cut short past forty
 /// characters, and how many more there are.
 pub fn app_batch_unread_of<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
+    unread_playlists(of_songs, some_handed_on, true)
+}
+
+/// A wrapping notice can keep the whole name, including joined characters and
+/// distinguishing suffixes. Embedded newlines aren't separate notices.
+pub fn app_batch_unread_full<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
+    unread_playlists(of_songs, some_handed_on, false)
+}
+
+fn unread_playlists<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool, clip: bool) -> String {
     let mut playlists = Vec::new();
     for name in of_songs { if !name.trim().is_empty() && !playlists.contains(&name) { playlists.push(name); } }
     let Some(first) = playlists.first() else { return app_batch_unread(some_handed_on).into() };
-    let name = if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
+    let name = if !clip { first.split_whitespace().collect::<Vec<_>>().join(" ") }
+        else if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
     let (more, its, again) = match playlists.len() - 1 { 0 => (String::new(), "its", "that playlist"), n => (format!(" and {n} more"), "their", "those playlists") };
     let lacks = if some_handed_on { format!("some of {its} songs may still be missing") } else { format!("{its} missing songs weren't added") };
     format!("Couldn't read the result of importing “{name}”{more}, so {lacks}. Import {again} again.")

@@ -157,3 +157,26 @@ fn c91_restart_in_a_failing_list_gives_the_next_song_a_turn() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn c91_unread_warnings_keep_the_whole_name_and_every_list() {
+    let dir = temp_dir("long-names");
+    let c = ctx(1,5);
+    let prefix = format!("{}👩‍🎤", "a".repeat(38));
+    let names = [format!("{prefix} Part 1"), format!("{prefix} Part 2"), format!("{prefix} Part 1")];
+    write(&path(&dir,c), json!(names.iter().enumerate().map(|(i,n)| json!({
+        "request": i+1, "job": i+1, "submitting_session": 5, "singles": false,
+        "lines": [line("Dusk")], "resolution": {}, "fills": [fill("Dusk", &n.replace(" Part", "\n  Part"))]
+    })).collect::<Vec<_>>()));
+    let mut ops = StubOps::base();
+    ops.on_lines = Box::new(|_,_| Err(RequestError::Refused(Refusal::Malformed)));
+    let worker = start(ops);
+    worker.set_scope(Some(c),dir.clone());
+    wait_until(|| worker.shown(c).1.len()==3, "three imports");
+    let notice = worker.view(c).notice;
+    assert_eq!(notice.matches(&names[0]).count(),2,"{notice}");
+    assert_eq!(notice.matches(&names[1]).count(),1,"{notice}");
+    assert_eq!(notice.lines().count(),4,"one completion line, three warnings");
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+}
