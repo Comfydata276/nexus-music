@@ -69,7 +69,7 @@ impl Connection {
     pub(crate) fn for_search(&self, wanted: Wanted) -> Connection {
         match self {
             Self::Server { context, number, offers, .. } => Self::Server {
-                context: *context, client: Arc::new(backend_pausing(*context, search_pause(wanted))), number: *number, offers: offers.clone(),
+                context: *context, client: Arc::new(backend_pausing(*context, Some(wanted.clone()), search_pause(wanted))), number: *number, offers: offers.clone(),
             },
             #[cfg(test)]
             Self::Fixture(_) => self.clone(),
@@ -155,6 +155,13 @@ pub(crate) fn search_pause(wanted: Wanted) -> impl Fn(std::time::Duration, wire:
     }
 }
 
+/// A search's call waits for room (C87) while the search is wanted; its marks and pictures never do.
+fn search_waits(body: &[u8], wanted: Wanted) -> Box<dyn Fn() -> bool> {
+    let optional = wire::read_call(body).is_ok_and(|asked| matches!(&asked.call, wire::Call::AskedHistory { .. })
+        || matches!(&asked.call, wire::Call::FindArtists { search, .. } if search.as_str().starts_with("lidarr:")));
+    Box::new(move || !optional && wanted())
+}
+
 pub(crate) fn removal_id(row: &PendingView) -> i64 {
     if row.removable { row.id.get() } else { 0 }
 }
@@ -167,7 +174,7 @@ pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result
 }
 
 pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
-    backend_pausing(context, |wait, _| {
+    backend_pausing(context, None, |wait, _| {
         std::thread::sleep(wait);
         Ok(())
     })
@@ -175,11 +182,16 @@ pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
 
 fn backend_pausing(
     context: Context,
+    search: Option<Wanted>,
     pause: impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync + 'static,
 ) -> BackendLidarr<'static> {
     BackendLidarr::new(
         context.head(),
-        move |path, body, _| calls::post(context, path, body),
+        move |path, body, _| {
+            if search.as_ref().is_some_and(|wanted| !wanted()) { return Err(TransportError::Stopped); }
+            calls::WAITS.set(search.clone().map(|wanted| search_waits(body, wanted)));
+            (calls::post(context, path, body), calls::WAITS.set(None)).0
+        },
         move |receipt| {
             // The driver has already processed the typed receipt. Keep the
             // operation's account fence even between successful pages.
@@ -517,5 +529,28 @@ mod search_tests {
         assert!(began.elapsed() < Duration::from_millis(200), "waited {:?}", began.elapsed());
         // An accepted change's polling is never stopped by this.
         assert_eq!(pause(Duration::from_millis(5), wire::CallMode::FinishChange), Ok(()));
+    }
+
+    /// C87: which of a search's calls wait for room in core: the search's own, while it is wanted;
+    /// never its "requested" marks, nor the pictures of the artists it found.
+    #[test]
+    fn a_searchs_marks_and_pictures_never_wait_for_room_and_the_rest_only_while_it_is_wanted() {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = wanted.clone();
+        let still: Wanted = Arc::new(move || still.load(Ordering::Relaxed));
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        // What core's own search asks, as it words it.
+        let client = BackendLidarr::new(
+            wire::RequestHead { speaks: nexus_core::nexus::proto::Speaks::new(1, 1).unwrap(), restore: 0 },
+            move |_, body, _| { seen.lock().unwrap().push(body.to_vec()); Err(TransportError::Unreachable) },
+            |_| Ok(()), |_, _| Ok(()), || Err(TransportError::Unreachable),
+        );
+        assert!(client.find_artists("the brass finches").is_err() && client.find_any("the brass finches").is_err());
+        assert!(client.find_artists_once("lidarr:5e1f0000-0000-4000-8000-000000000001").is_err() && client.asked_history_once().is_err());
+        let waits = || bodies.lock().unwrap().iter().map(|body| search_waits(body, still.clone())()).collect::<Vec<_>>();
+        assert_eq!(waits(), [true, true, false, false]);
+        wanted.store(false, Ordering::Relaxed);
+        assert_eq!(waits(), [false; 4]);
     }
 }

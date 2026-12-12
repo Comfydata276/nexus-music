@@ -2939,7 +2939,10 @@ mod tests {
 
         /// The same with every place taken: nothing asked, and core's word for it, to hand on.
         fn call_with_no_room(&self) -> (Receiver<Result<u16, TransportError>>, Vec<(u64, core::AppResult)>) {
-            let result = Self::caller();
+            self.no_room(Self::caller())
+        }
+
+        fn no_room(&self, result: Receiver<Result<u16, TransportError>>) -> (Receiver<Result<u16, TransportError>>, Vec<(u64, core::AppResult)>) {
             let (asks, given) = self.take();
             assert!(asks.is_empty() && matches!(given[..], [(_, core::AppResult::NoRoom)]), "{given:?}");
             (result, given)
@@ -2955,10 +2958,15 @@ mod tests {
         }
 
         fn caller() -> Receiver<Result<u16, TransportError>> {
+            Self::caller_waiting(|| true)
+        }
+
+        fn caller_waiting(waits: impl Fn() -> bool + Send + 'static) -> Receiver<Result<u16, TransportError>> {
             let context = app_nexus_calls::Context::from(machine().client.app_session().unwrap());
             let body = account::encode(&nexus_core::nexus::events::StatsRequest::summary(context.head())).unwrap();
             let (done, result) = mpsc::channel();
             std::thread::spawn(move || {
+                app_nexus_calls::WAITS.set(Some(Box::new(waits)));
                 let answer = app_calls::post(context, nexus_core::nexus::events::STATS_PATH, body.bytes(), None);
                 let _ = done.send(answer.map(|timed| timed.reply.status));
             });
@@ -3055,6 +3063,39 @@ mod tests {
         assert!(!asks.iter().any(|ask| ask.app_request.is_some()), "and not again");
         CallsRig::deliver(&given);
         assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(status));
+        CallsRig::end(calls);
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C87: a call that doesn't wait for room (a search's pictures) ends at once with no room, as
+    /// "not reached", and one no longer wanted ends in its wait: neither is sent when a place comes.
+    #[test]
+    fn a_call_that_does_not_wait_or_is_no_longer_wanted_ends_with_no_room_and_is_never_sent() {
+        let (_one, dir, _paths) = profile("calls-no-wait");
+        let rig = CallsRig::start();
+        let mut calls: Vec<_> = (0..4).map(|_| rig.call()).collect();
+        let ended = |result: &Receiver<Result<u16, TransportError>>, within| result.recv_timeout(Duration::from_millis(within));
+
+        let (result, given) = rig.no_room(CallsRig::caller_waiting(|| false));
+        CallsRig::deliver(&given);
+        assert_eq!(ended(&result, 90), Ok(Err(TransportError::Unreachable)), "at once: before the first wait is over");
+
+        let wanted = std::sync::Arc::new(AtomicBool::new(true));
+        let still = wanted.clone();
+        let (result, given) = rig.no_room(CallsRig::caller_waiting(move || still.load(Ordering::SeqCst)));
+        CallsRig::deliver(&given);
+        let (_, given) = rig.take_next();
+        assert!(matches!(given[..], [(_, core::AppResult::NoRoom)]), "wanted: asked again, still no room: {given:?}");
+        wanted.store(false, Ordering::SeqCst);
+        let (freed, ask) = calls.pop().unwrap();
+        tell(Happened::AppCancelled { request: ask.app_request.unwrap() });
+        CallsRig::deliver(&given);
+        assert_eq!(ended(&result, 2000), Ok(Err(TransportError::Unreachable)));
+        let (asks, given) = rig.take();
+        assert!(!asks.iter().any(|ask| ask.app_request.is_some()), "a place was free: not sent");
+        CallsRig::deliver(&given);
+        let _ = ended(&freed, 2000);
         CallsRig::end(calls);
         *WORKER.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);

@@ -65,6 +65,8 @@ pub(crate) struct Driver {
 }
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
+// C87: whether this thread's call goes on waiting while core has no room for it (unset: yes).
+thread_local!(pub(crate) static WAITS: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) });
 
 pub(crate) fn attach(driver: Driver) {
     let _ = DRIVER.set(driver);
