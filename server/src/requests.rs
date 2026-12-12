@@ -2097,20 +2097,23 @@ impl Requests {
         close_parked_lines(keeper, now)?;
         let candidates = {
             let db = keeper.data().connection();
+            // A device still answering a batch must not start a second five-minute
+            // clock on its serial lookup loop. Other sessions can answer independently.
+            // Active recovery still goes first, with one reservation per account.
             let mut query = db.prepare(
                 "WITH active AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage IN (?4, ?5) GROUP BY account),
-                 head AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage < ?2 AND account NOT IN (SELECT account FROM active) GROUP BY account),
-                 parked AS (SELECT head.account FROM head JOIN requests_jobs j ON j.id = head.id
-                    WHERE j.stage = ?3 AND EXISTS (SELECT 1 FROM requests_lines WHERE job = j.id
+                 parked AS (SELECT j.account, j.session, j.id FROM requests_jobs j
+                    WHERE j.restore = ?1 AND j.stage = ?3 AND EXISTS (SELECT 1 FROM requests_lines WHERE job = j.id
                       AND json_extract(progress, '$.progress.state') = 'needs_resolution' AND json_type(progress, '$.resolution') = 'null'))
                  SELECT id, account, session, change, work, stage FROM requests_jobs WHERE id IN (
                     SELECT id FROM active
                     UNION ALL
-                    SELECT id FROM head WHERE account NOT IN (SELECT account FROM parked)
-                    UNION ALL
-                    SELECT MIN(id) FROM requests_jobs WHERE restore = ?1 AND stage < ?2
-                      AND account IN (SELECT account FROM parked) AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch'
-                    GROUP BY account
+                    SELECT MIN(j.id) FROM requests_jobs j WHERE j.restore = ?1 AND j.stage < ?2
+                      AND j.account NOT IN (SELECT account FROM active)
+                      AND (json_extract(CAST(j.change AS TEXT), '$.change') <> 'batch'
+                        OR NOT EXISTS (SELECT 1 FROM parked p WHERE p.account = j.account
+                           AND p.session = j.session AND p.id <= j.id))
+                    GROUP BY j.account
                  ) ORDER BY account",
             ).map_err(sql_error)?;
             let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, STARTED, MAY_HAVE_CHANGED], |row| Ok((

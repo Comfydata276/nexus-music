@@ -4100,3 +4100,35 @@ fn replay5_characterization_failed_recovery_read_on_cut_single() {
     assert!(lock(&lidarr.state).monitored);
     assert_eq!(owner_count, 0);
 }
+
+#[test]
+fn c91_waiting_for_one_device_does_not_hold_a_different_devices_batch() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("c91-devices", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let a = server.redeem(member, 2, "");
+    let b = server.sign_in(SignInCredential::Password {
+        email: a.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    let submit = |device, id| begun(server.call(device, begin(id, Change::Batch {
+        singles: false,
+        lines: vec![BatchLine { artist: "Quillon Vane".into(), album: String::new(), song: "First Light".into() }],
+    })));
+    let waiting = |device, job| queue_of(&server, device).iter().any(|i| i.job == job &&
+        i.state == QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true });
+    let first = submit(&a, 1);
+    waiting_for("first device asked", || waiting(&a, first));
+    let next = submit(&a, 2);
+    let other = submit(&b, 1);
+    waiting_for("other device asked while first still waiting", || waiting(&b, other));
+    assert!(waiting(&a, first));
+    assert!(queue_of(&server, &a).iter().any(|i| i.job == next && i.state == QueueState::BatchQueued { total: 1 }));
+    for (device, job) in [(&b, other), (&a, first), (&a, next)] {
+        waiting_for("this device can answer", || waiting(device, job));
+        assert!(matches!(server.call(device, Call::ResolveBatchLine { job, index: 0, release: None }), Answer::BatchResolutionAccepted));
+        assert_eq!(server.done(device, job), Completed::Batch);
+    }
+    assert!(queue_of(&server, &b).is_empty());
+    lidarr.assert_no_write_overlap();
+}
