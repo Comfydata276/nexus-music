@@ -60,6 +60,8 @@ fn c91_one_damaged_notice_does_not_stop_another_import() {
     std::fs::create_dir(&folder).unwrap();
     let broken = result_file(&folder, job(7));
     std::fs::write(&broken, "{").unwrap();
+    // A second damaged file still has the work to recover it from.
+    std::fs::write(result_file(&folder, job(4)), "bad").unwrap();
     write(&file, json!([{"request":4,"submitting_session":5,"job":4,"singles":false,"lines":[line("Sun")],"resolution":{}}]));
     let worker = start(StubOps::base());
     worker.set_scope(Some(c), dir.clone());
@@ -67,9 +69,16 @@ fn c91_one_damaged_notice_does_not_stop_another_import() {
     assert!(worker.view(c).notice.contains("Couldn't read"));
     assert!(!file.exists() || worker.active() || worker.shared.0.lock().unwrap().view.is_none(), "import stopped by unrelated result");
     wait_until(|| worker.view(c).notice.contains("finished"), "other import");
+    assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{", "keep until seen");
+    assert_eq!(worker.shown(c).1, [job(4)]);
+    assert!(std::fs::read_dir(&folder).unwrap().any(|f| std::fs::read_to_string(f.unwrap().path()).unwrap() == "bad"));
     worker.seen(c, &worker.view(c));
     drop(worker);
-    assert_eq!(std::fs::read_to_string(broken).unwrap(), "{");
+    assert!(unseen(&folder).unwrap().is_empty(), "no warning on restart");
+    assert!(!broken.exists());
+    let aside = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path())
+        .find(|f| f.file_name().unwrap().to_string_lossy().starts_with("7.damaged-")).unwrap();
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), "{");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -64,7 +64,13 @@ impl Saved {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line { pub title: String, pub detail: String }
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct View { pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId> }
+pub(crate) struct View {
+    pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId>,
+    // Never count an unreadable file as proof that its job ended.
+    #[serde(skip)] damaged: Option<JobId>,
+}
+
+enum Retire { Seen(PathBuf), Damaged(PathBuf) }
 
 trait BatchOps: Send + Sync {
     fn queue(&self, ctx: Context) -> Result<Vec<QueuedItem>, RequestError>;
@@ -102,7 +108,7 @@ struct Coord {
     view: Option<(Context, View)>,
     /// C83: lists that ended, shown after `view` until replaced once they have been on screen.
     ended: Vec<(Context, View, bool)>,
-    retire: Vec<PathBuf>,
+    retire: Vec<Retire>,
     active: bool,
     wake: bool,
     stop: bool,
@@ -151,7 +157,7 @@ fn unseen(dir: &Path) -> std::io::Result<Vec<View>> {
         if file != result_file(dir, id) { continue; } // including interrupted writes
         let view = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<View>(&b).ok());
         views.push(view.filter(|v| v.job == Some(id)).unwrap_or_else(|| View {
-            notice: "Couldn't read an import's result on this PC.".into(), ..View::default()
+            notice: "Couldn't read an import's result on this PC.".into(), damaged: Some(id), ..View::default()
         }));
     }
     views.sort_by_key(|v| v.job.map(|j| j.0));
@@ -383,7 +389,7 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
-        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows, |i| self.saw_wait(job, i)), job: Some(job) });
+        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows, |i| self.saw_wait(job, i)), job: Some(job), ..View::default() });
         if flush_now { self.flush_view(true); }
         // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
         let (mut down, last) = (LookUps::default(), list[idx].stopped_at);
@@ -467,18 +473,26 @@ impl Pass<'_> {
             notice = format!("{notice}\n{hint}");
         }
         if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_full(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
-        self.finish(list, idx, View { notice, lines, job: Some(job) })
+        self.finish(list, idx, View { notice, lines, job: Some(job), ..View::default() })
     }
     fn run(&mut self, loaded: &mut Option<PathBuf>) -> Result<bool, String> {
         let mut list = read_list(&self.file)?;
         let sess = self.ctx.session.get();
         let dir = results(&self.file, self.ctx);
         if loaded.as_ref() != Some(&dir) {
-            let views = unseen(&dir).map_err(|_| "Couldn't read an import's result on this PC.")?;
+            let mut views = unseen(&dir).map_err(|_| "Couldn't read an import's result on this PC.")?;
             // Interrupted between the result write and work removal.
             let before = list.len();
             list.retain(|e| e.submitting_session != sess || !views.iter().any(|v| v.job.is_some() && v.job == e.job));
             if before != list.len() { record_list(&self.file, &list)?; }
+            // If work survived too, protect the damaged copy before replacing it.
+            for view in &mut views {
+                if let Some(job) = view.damaged.filter(|id| list.iter().any(|e| e.submitting_session == sess && e.job == Some(*id))) {
+                    let file = result_file(&dir, job);
+                    crate::config::set_aside(&file).ok_or("Couldn't keep the damaged import result on this PC.")?;
+                    view.damaged = None;
+                }
+            }
             self.ended = views;
             self.flush_view(false);
             *loaded = Some(dir);
@@ -554,7 +568,12 @@ impl BatchWorker {
                     if !st.retire.is_empty() {
                         let files = std::mem::take(&mut st.retire);
                         drop(st);
-                        for file in files { let _ = crate::config::remove_surely(&file); }
+                        for action in files {
+                            match action {
+                                Retire::Seen(file) => { let _ = crate::config::remove_surely(&file); }
+                                Retire::Damaged(file) => { crate::config::set_aside(&file); }
+                            }
+                        }
                         continue;
                     }
                     if st.stop { return; }
@@ -593,7 +612,7 @@ impl BatchWorker {
                 if let Some(notice) = err_notice.as_ref().filter(|_| same) {
                     let job = pass.best_view.as_ref().map_or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).and_then(|(_, x)| x.job), |v| v.job);
                     let lines = pass.best_view.map(|v| v.lines).or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).map(|(_, x)| x.lines.clone())).unwrap_or_default();
-                    let next = Some((ctx, View { notice: notice.clone(), lines, job }));
+                    let next = Some((ctx, View { notice: notice.clone(), lines, job, ..View::default() }));
                     changed = st.view != next;
                     st.view = next;
                 }
@@ -637,7 +656,8 @@ impl BatchWorker {
         let Coord { ended, retire, .. } = &mut *st;
         for (_, view, seen) in ended.iter_mut().filter(|(o, _, seen)| !seen && o.same_session(context)) {
             *seen = true;
-            if let Some(job) = view.job { retire.push(result_file(&dir, job)); }
+            if let Some(job) = view.job { retire.push(Retire::Seen(result_file(&dir, job))); }
+            if let Some(id) = view.damaged { retire.push(Retire::Damaged(result_file(&dir, id))); }
         }
         self.shared.1.notify_one();
     }
