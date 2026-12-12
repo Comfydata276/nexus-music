@@ -299,6 +299,10 @@ export struct RequestQueueRow { title: string, detail: string }
 
 export global View {
     callback server-batch-seen();
+    callback toggle-server-batch();
+    in property <string> server-batch-counts;
+    in property <string> server-batch-button;
+    in property <bool> server-batch-expanded;
     in property <string> server-batch-notice;
     in property <string> server-batch-lead: View.server-batch-notice;
     in property <[BatchRequestLine]> server-batch-lines;

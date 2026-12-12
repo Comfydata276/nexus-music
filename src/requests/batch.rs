@@ -62,12 +62,83 @@ impl Saved {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Line { pub title: String, pub detail: String }
+pub(crate) struct Line {
+    pub title: String, pub detail: String,
+    // Set only when composing a page, never in a saved result or the working list.
+    #[serde(skip)] long_result: bool,
+}
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct View {
     pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId>,
     // Never count an unreadable file as proof that its job ended.
     #[serde(skip)] damaged: Option<JobId>,
+    #[serde(skip)] last_result: Option<JobId>,
+}
+
+fn grouped(count: usize) -> String {
+    let mut digits = count.to_string();
+    let mut at = digits.len();
+    while at > 3 {
+        at -= 3;
+        digits.insert(at, ',');
+    }
+    digits
+}
+
+impl View {
+    // Saved results contain the displayed words, including the artist. Only
+    // the last separator belongs to us. A refused row gives its own reason.
+    fn summary(&self) -> (usize, String) {
+        use nexus_core::nexus::requests::{APP_BATCH_NOT_FOUND, APP_BATCH_TOO_LATE, APP_BATCH_UNCONFIRMED};
+        let mut counts = BTreeMap::new();
+        let mut total = 0;
+        for line in self.lines.iter().filter(|l| l.long_result) {
+            let words = line.detail.rsplit_once(" · ").map_or(line.detail.as_str(), |(_, words)| words);
+            let outcome = match words {
+                "On the list" => (0, "on the list"),
+                "Asked" => (1, "asked"),
+                "Release found" => (2, "release found"),
+                "Waiting" => (3, "waiting"),
+                "Finding the song's release" => (4, "finding the song's release"),
+                APP_BATCH_NOT_FOUND => (5, "not found"),
+                "Missed while this PC was away" => (6, "missed while this PC was away"),
+                "Look-up didn't finish in time" => (7, "look-up didn't finish in time"),
+                APP_BATCH_TOO_LATE => (8, "looked up too late"),
+                APP_BATCH_UNCONFIRMED => (9, "look-up couldn't be confirmed"),
+                _ => (10, "failed"),
+            };
+            *counts.entry(outcome).or_default() += 1;
+            total += 1;
+        }
+        let labels = counts.into_iter().map(|((_, outcome), n)| format!("{} {outcome}", grouped(n))).collect::<Vec<_>>();
+        let repeated = labels.iter().all(|label| self.notice.contains(label.as_str()));
+        (total, if repeated { String::new() } else { labels.join(" · ") })
+    }
+
+    pub(crate) fn update(&self, page: &crate::ui::View<'_>, previous: &Self) {
+        self.show(page, page.get_server_batch_expanded() && self.last_result == previous.last_result);
+    }
+
+    pub(crate) fn show(&self, page: &crate::ui::View<'_>, expanded: bool) {
+        use slint::{ModelRc, VecModel};
+        let (count, counts) = self.summary();
+        let expanded = expanded && count > 0;
+        let button = match (count, expanded) {
+            (0, _) => String::new(),
+            (_, true) => "Hide songs".into(),
+            _ => format!("Show {} songs", grouped(count)),
+        };
+        page.set_server_batch_lead(self.notice.lines().next().unwrap_or_default().into());
+        page.set_server_batch_notice(self.notice.as_str().into());
+        page.set_server_batch_counts(counts.into());
+        page.set_server_batch_button(button.into());
+        page.set_server_batch_expanded(expanded);
+        let lines = self.lines.iter().filter(|line| expanded || !line.long_result).map(|line| crate::ui::BatchRequestLine {
+            title: line.title.as_str().into(),
+            detail: line.detail.as_str().into(),
+        }).collect::<Vec<_>>();
+        page.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
+    }
 }
 
 enum Retire { Seen(PathBuf), Damaged(PathBuf) }
@@ -191,7 +262,7 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView], saw_wait: impl Fn(u16) ->
                 .map(|not_found| not_found.words_when_waiting("PC", matches!(saved.resolution.get(&row.index), None | Some(Resolution::Started)) && saw_wait(row.index))).unwrap_or_default(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
-        Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
+        Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist), long_result: false })
     }).collect()
 }
 fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows: &[BatchLineView]) -> Result<(), String> {
@@ -691,7 +762,11 @@ fn composed(st: &Coord, context: Context) -> View {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);
         }
-        view.lines.extend(ended.lines.iter().cloned());
+        view.last_result = ended.job.or(view.last_result);
+        view.lines.extend(ended.lines.iter().cloned().map(|mut line| {
+            line.long_result = ended.lines.len() > 30;
+            line
+        }));
         if live.is_none() { view.job = ended.job.or(view.job); }
     }
     view
@@ -1908,5 +1983,9 @@ mod tests {
     mod c91 {
         use super::*;
         include!("batch_c91_tests.rs");
+    }
+    mod c94 {
+        use super::*;
+        include!("batch_c94_tests.rs");
     }
 }

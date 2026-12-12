@@ -525,8 +525,9 @@ export component MainWindow inherits Window {
             if event.modifiers.control || event.modifiers.meta {
                 return reject;
             }
-            // Settings fields use normal Tab traversal even while the queue is visible.
-            if event.text == Key.Tab && App.route == "settings" {
+            // Keep Tab for page controls when the queue is visible. F6 still switches panels.
+            if event.text == Key.Tab && (App.route == "settings"
+                || (App.route == "requests" && View.server-batch-button != "" && !View.loading && View.error == "")) {
                 return reject;
             }
             // Tab or F6 moves the arrow keys between the page and the queue panel.
@@ -700,7 +701,9 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !View.loading && View.error == "" && (App.page == Page.home || App.page == Page.search): StackPage { }
+                    if !View.loading && View.error == "" && (App.page == Page.home || App.page == Page.search): StackPage {
+                        panel-overlap: !root.wide && root.panel-open ? root.panel-width + Theme.gap : 0px;
+                    }
                     if !View.loading && View.error == "" && App.page == Page.artist: StackPage {
                         hero: true;
                     }

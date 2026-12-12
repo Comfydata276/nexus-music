@@ -862,6 +862,7 @@ component OffersBlock inherits VerticalLayout {
 
 // Home, search results and artist pages: a title or hero, then songs, then shelves.
 export component StackPage inherits Rectangle {
+    in property <length> panel-overlap;
     in property <bool> hero;
     // Room at the top for a search's chips, which stay put while the results scroll, and
     // for a second line of them beneath when the chosen one has finer choices.
@@ -952,7 +953,7 @@ export component StackPage inherits Rectangle {
 
             if App.route == "requests" && View.server-batch-notice != "": VerticalLayout {
                 padding-left: Theme.page-pad;
-                padding-right: Theme.page-pad;
+                padding-right: Theme.page-pad + (View.server-batch-button != "" ? root.panel-overlap : 0px);
                 padding-bottom: 10px;
                 spacing: 8px;
 
@@ -978,6 +979,30 @@ export component StackPage inherits Rectangle {
                         && result.absolute-position.y + result.height > scroll.absolute-position.y
                         && (result.height > scroll.visible-height || result.absolute-position.y >= scroll.absolute-position.y);
                     triggered => { View.server-batch-seen(); }
+                }
+
+                if View.server-batch-counts != "": Text {
+                    text: View.server-batch-counts;
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+
+                if View.server-batch-button != "": HorizontalLayout {
+                    alignment: start;
+                    TextButton {
+                        keyboard: true;
+                        text: View.server-batch-button;
+                        clicked => { View.toggle-server-batch(); }
+                        keys-gained => {
+                            App.keys-in-queue = false;
+                            if self.absolute-position.y < scroll.absolute-position.y {
+                                scroll.content-y += scroll.absolute-position.y - self.absolute-position.y + 8px;
+                            } else if self.absolute-position.y + self.height > scroll.absolute-position.y + scroll.visible-height {
+                                scroll.content-y -= self.absolute-position.y + self.height - scroll.absolute-position.y - scroll.visible-height + 8px;
+                            }
+                        }
+                    }
                 }
 
                 for line in View.server-batch-lines: VerticalLayout {
@@ -1078,7 +1103,7 @@ export component StackPage inherits Rectangle {
                 rows: 4;
             }
 
-            if View.empty != "" && !(App.route == "requests" && View.empty == View.server-batch-lead) && !(App.route == "requests" && View.empty == "You haven't asked for any music yet. Search for something that isn't in your library to make a request." && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || View.server-batch-lines.length > 0)): VerticalLayout {
+            if View.empty != "" && !(App.route == "requests" && View.empty == View.server-batch-lead) && !(App.route == "requests" && View.empty == "You haven't asked for any music yet. Search for something that isn't in your library to make a request." && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || View.server-batch-lines.length > 0 || View.server-batch-button != "")): VerticalLayout {
                 padding: Theme.page-pad;
                 padding-top: 48px;
                 Text {

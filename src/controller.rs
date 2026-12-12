@@ -2407,14 +2407,8 @@ impl Controller {
         let batch = crate::requests::current()
             .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
             .unwrap_or_default();
-        *self.batch_shown.borrow_mut() = batch.clone();
-        view.set_server_batch_lead(batch.notice.lines().next().unwrap_or_default().into());
-        view.set_server_batch_notice(batch.notice.into());
-        let lines = batch.lines.into_iter().map(|line| ui::BatchRequestLine {
-            title: line.title.into(),
-            detail: line.detail.into(),
-        }).collect::<Vec<_>>();
-        view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
+        batch.update(&view, &self.batch_shown.borrow());
+        *self.batch_shown.borrow_mut() = batch;
         self.apply_queue_ui();
     }
 
@@ -5403,6 +5397,12 @@ impl Controller {
             });
         });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
+        view.on_toggle_server_batch(|| {
+            with(|ctl| {
+                let view = ctl.ui.global::<ui::View>();
+                ctl.batch_shown.borrow().show(&view, !view.get_server_batch_expanded());
+            });
+        });
         view.on_server_batch_seen(|| {
             with(|ctl| {
                 if ctl.requests_window_visible() && ctl.current_route() == Some(Route::Requests)
