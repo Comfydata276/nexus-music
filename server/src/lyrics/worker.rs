@@ -120,6 +120,7 @@ impl Worker {
             let result = self.fill(&mut failures).await;
             let (state, seconds) = match result {
                 Err(Failure::Maintenance) => ("paused", pause(self.now())),
+                Err(Failure::Oversized) => ("oversized", 900),
                 Err(Failure::Scanning) => ("scanning", 30),
                 Err(Failure::Denied) => {
                     self.shared.ready.store(false, Ordering::Release);

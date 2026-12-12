@@ -66,3 +66,52 @@ fn reader_secret_must_be_a_private_read_only_file() {
     }
     fs::remove_file(file).unwrap();
 }
+
+pub(super) type Transport = Box<dyn FnMut(&str, &str) -> crate::music::Detailed + Send + Sync>;
+
+impl Reader {
+    pub(in crate::lyrics) fn fake(clock: Clock, transport: Transport) -> Self {
+        Self {
+            fake: Some(transport),
+            client: MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()),
+            internal: String::new(), name: "reader".into(), password: Zeroizing::new(String::new()),
+            next: Instant::now(), clock, identity: "fixture".into(),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_pages_retry_the_same_offset_and_keep_the_smaller_size() {
+    let mut requests = [(200, 0), (200, 200), (100, 200), (50, 200), (50, 250)].into_iter();
+    let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |path, extra| {
+        let value = if path == "/rest/search3" {
+            let (size, start) = requests.next().unwrap();
+            assert!(extra.ends_with(&format!("&songCount={size}&songOffset={start}")));
+            if start == 200 && size > 50 { return Some((200, None, None)); }
+            let songs: Vec<_> = (start..(start + size).min(251))
+                .map(|i| serde_json::json!({"id":i.to_string()})).collect();
+            serde_json::json!({"status":"ok","searchResult3":{"song":songs}})
+        } else {
+            assert_eq!(path, "/rest/getScanStatus");
+            assert!(requests.next().is_none());
+            serde_json::json!({"status":"ok","scanStatus":{"count":251,"lastScan":"s","scanning":false}})
+        };
+        Some((200, Some(serde_json::json!({"subsonic-response":value}).to_string().into_bytes()), None))
+    }));
+    let scan = Scan { count: 251, last_scan: "s".into(), scanning: false };
+    assert_eq!(reader.list(&scan).await.unwrap(), (0..251).map(|i| i.to_string()).collect());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_huge_song_stops_at_one() {
+    let mut sizes = [200, 100, 50, 25, 12, 6, 3, 1].into_iter();
+    let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |_, extra| {
+        let size = sizes.next().unwrap();
+        assert!(extra.ends_with(&format!("&songCount={size}&songOffset=0")));
+        Some((200, None, None))
+    }));
+    let scan = Scan { count: 1, last_scan: "s".into(), scanning: false };
+    let start = Instant::now();
+    assert_eq!(reader.list(&scan).await, Err(Failure::Oversized));
+    assert!(start.elapsed() >= Duration::from_millis(7 * 250));
+}

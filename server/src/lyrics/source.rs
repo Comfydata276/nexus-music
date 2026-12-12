@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::MusicClient};
 use super::index::{MAX_BODY, MAX_SONGS};
 
-const PAGE: usize = 500;
+const PAGE: usize = 200;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -20,6 +20,7 @@ pub enum Failure {
     Later(u64),
     BadItem,
     Scanning,
+    Oversized,
     Maintenance,
     Cache,
 }
@@ -37,6 +38,8 @@ pub struct Scan {
 }
 
 pub struct Reader {
+    #[cfg(test)]
+    fake: Option<tests::Transport>,
     client: MusicClient,
     internal: String,
     name: String,
@@ -154,6 +157,8 @@ impl Reader {
         digest.update(name.as_bytes());
         let identity = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(Some(Self {
+            #[cfg(test)]
+            fake: None,
             client: accounts.music.client.clone(), internal, name, password, identity,
             next: Instant::now(), clock: accounts.clock.clone(),
         }))
@@ -166,8 +171,15 @@ impl Reader {
             encode(&self.name), pair.salt().as_str(), pair.token().expose_hex().as_str(), extra));
         pace(&mut self.next).await;
         if super::worker::pause((self.clock)() / 1000) > 0 { return Err(Failure::Maintenance); }
-        let (status, body, retry) = self.client.lyric_read(&self.internal, path, form.as_bytes(), ceiling)
-            .await.ok_or(Failure::Later(0))?;
+        let request = self.client.lyric_read(&self.internal, path, form.as_bytes(), ceiling);
+        #[cfg(test)]
+        let request = async {
+            if let Some(fake) = &mut self.fake { fake(path, extra) } else { request.await }
+        };
+        let (status, body, retry) = request.await.ok_or(Failure::Later(0))?;
+        if path == "/rest/search3" && status == 200 && body.is_none() {
+            return Err(Failure::Oversized);
+        }
         read_reply(status, body.as_deref(), retry.as_deref(), (self.clock)() / 1000)
     }
 
@@ -189,10 +201,19 @@ impl Reader {
 
     pub async fn list(&mut self, before: &Scan) -> Result<BTreeSet<String>, Failure> {
         let mut ids = BTreeSet::new();
+        let mut size = PAGE;
         loop {
-            let extra = format!("&query=&artistCount=0&albumCount=0&songCount={PAGE}&songOffset={}", ids.len());
-            let r = self.ask("/rest/search3", &extra, 2 * 1024 * 1024).await?;
-            if append(&mut ids, &r, before.count)? < PAGE { break; }
+            let extra = format!("&query=&artistCount=0&albumCount=0&songCount={size}&songOffset={}", ids.len());
+            let page = match self.ask("/rest/search3", &extra, 2 * 1024 * 1024).await {
+                Err(Failure::Oversized) if size > 1 => {
+                    size /= 2;
+                    continue;
+                }
+                result => result?,
+            };
+            let received = append(&mut ids, &page, before.count)?;
+            if received > size { return Err(Failure::BadItem); }
+            if received < size { break; }
         }
         if ids.len() != before.count || &self.scan().await? != before { return Err(Failure::Scanning); }
         Ok(ids)
