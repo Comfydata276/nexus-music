@@ -1499,7 +1499,19 @@ impl Controller {
         } else {
             Vec::new()
         };
+        let removed = ids.len() == 1 && self.downloads.borrow().has(&ids[0]);
         self.downloads.borrow_mut().remove_many(ids);
+        if removed {
+            let mut downloads = self.downloads.borrow_mut();
+            let id = &ids[0];
+            if !downloads.has(id) && !downloads.collections.is_empty() && downloads.cancelled.insert(id.clone()) {
+                downloads.checked.clear();
+                downloads.collection_pass = Arc::default();
+                self.save_cancellations(&downloads);
+                drop(downloads);
+                self.read_collections(false);
+            }
+        }
         if let Some(observed) = observed {
             for id in kept {
                 if !self.downloads.borrow().has(id) {
@@ -2797,6 +2809,34 @@ mod tests {
         ctl.load_account();
         assert!(ctl.saver.flush());
         assert_eq!(fs::read_to_string(path).unwrap(), r#"["row"]"#);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_remove_one_from_a_kept_playlist_survives_restart_until_download() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-remove-one");
+        let (address, calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.keep_downloaded("ferry", true);
+        ctl.sync_collections();
+        finish_playlist_jobs(&events, &ctl, "row");
+        assert_eq!(calls.try_iter().count(), 2);
+        let song = entry("row", "", 0).song;
+        ctl.open_song_menu(song.clone(), 0., 0.);
+        ctl.menu_activated("remove-download");
+        assert!(!ctl.downloads.borrow().has("row"));
+        assert!(ctl.saver.flush());
+        assert!(ctl.downloads.borrow().cancelled.contains("row"));
+        ctl.release_test_window();
+        drop(ctl);
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        assert!(ctl.downloads.borrow().cancelled.contains("row"));
+        ctl.download_songs(vec![song]);
+        finish_playlist_jobs(&events, &ctl, "row");
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["row"]);
+        assert!(!cancellation_path(&ctl).exists());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
