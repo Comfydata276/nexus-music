@@ -441,7 +441,7 @@ impl Downloads {
         let Some((song, reason)) = self.failed.last() else { return String::new() };
         // The line beside Retry failed can be shorter than a song title.
         if reason.starts_with(CANT_SAVE) { return CANT_SAVE.into(); }
-        if reason == NO_ROOM { return NO_ROOM.into(); }
+        if reason == NO_ROOM || reason == BOTH_TAKEN { return reason.clone(); }
         let which = match count {
             1 => format!("“{}”", song.title),
             2 => format!("“{}” and 1 other song", song.title),
@@ -539,6 +539,7 @@ fn arrival(dir: &std::path::Path, entry: &Entry) -> i64 {
 /// Room left on the drive after a batch of downloads, so they never fill it to the brim.
 const SPARE: u64 = 500 * 1024 * 1024;
 const CANT_SAVE: &str = "Can't save to the downloads folder.";
+const BOTH_TAKEN: &str = "Both download names are taken.";
 const NO_ROOM: &str = "Free up disk space, then retry.";
 
 /// How much room is free on the drive a folder is on, if that can be told.
@@ -896,14 +897,21 @@ fn fetch(
     // Only an original has a known size. Never replace a file of the person's. If the
     // usual name holds a short file, a whole copy can land beside it and survive a restart.
     let known = if original { song.size } else { 0 };
-    let mut file = format!("{stem}.{extension}");
-    for candidate in [file.clone(), format!("{stem}.recovered.{extension}")] {
-        file = candidate;
-        let Ok(meta) = fs::metadata(dir.join(&file)) else { break };
-        if meta.is_file() && whole(meta.len(), known) {
-            return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
+    // A recovered copy may have arrived just before closing, and the short file gone since.
+    // Remember the first free name, but look for a usable copy at both before starting a stream.
+    let mut free = None;
+    for file in [format!("{stem}.{extension}"), format!("{stem}.recovered.{extension}")] {
+        match fs::metadata(dir.join(&file)) {
+            Ok(meta) if meta.is_file() && whole(meta.len(), known) => {
+                return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
+            }
+            Ok(_) => {}
+            Err(_) if free.is_some() => {} // The normal name is free even if the other can't be read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => free = Some(file),
+            Err(error) => return Err(FetchFailure::write(error)),
         }
     }
+    let file = free.ok_or_else(|| FetchFailure::failed(FaultShape::Write, BOTH_TAKEN))?;
     // Each go has its own name to arrive in, in the same shape the next start clears.
     static STAGED: AtomicU64 = AtomicU64::new(1);
     let temp = dir.join(format!("{stem}.{extension}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
@@ -1261,6 +1269,7 @@ impl Controller {
                 (1, 0) => self.toast("Download finished"),
                 (_, 0) => self.toast(format!("{done} songs downloaded")),
                 (0, _) => self.toast(self.downloads.borrow().failure_message(failed)),
+                (1, _) => self.toast(format!("1 song downloaded. {failed} failed. See Downloads.")),
                 _ => self.toast(format!("{done} songs downloaded; {failed} couldn't be. See Downloads.")),
             }
         }
@@ -2740,6 +2749,55 @@ mod tests {
         assert!(downloads.has("whole"));
         assert_eq!(fs::read(downloads.path_of("whole").unwrap()).unwrap(), [7; 1000]);
         drop(downloads);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c93_check_both_names_before_fetching_and_reuse_a_recovered_copy_on_its_own() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("two-names");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let folder = ctl.downloads.borrow().dir.clone();
+        let original = folder.join("one.flac");
+        let occupied = folder.join("one.recovered.flac");
+        let recovered = folder.join("two.recovered.flac");
+        fs::write(&original, "old").unwrap();
+        fs::write(&occupied, "cut").unwrap();
+        fs::write(&recovered, "whole").unwrap();
+        let finish = || {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+        };
+        let songs = ["one", "two"].map(|id| Song { size: 5, ..entry(id, "", 5).song });
+        ctl.download_songs(songs.into());
+        finish();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(ctl.downloads.borrow().path_of("two"), Some(recovered));
+        assert!(!folder.join("two.flac").exists());
+        assert!(ctl.downloads.borrow().to_come("one"));
+        assert_eq!(ctl.downloads.borrow().trouble(), "Both download names are taken.");
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "1 song downloaded. 1 failed. See Downloads.");
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::read(&occupied).unwrap(), b"cut");
+        fs::remove_file(&original).unwrap();
+        ctl.retry_downloads();
+        finish();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&original).unwrap(), b"audio");
+        assert_eq!(fs::read(&occupied).unwrap(), b"cut");
+        assert!(ctl.downloads.borrow().trouble().is_empty());
         assert!(ctl.saver.flush());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
