@@ -228,3 +228,39 @@ async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_li
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+#[test]
+fn the_word_index_is_rewritten_even_for_unchanged_text() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    index.reconcile(&ids(&["a"]), "first", 10).unwrap();
+    index.put("a", Some("kite strings"), 11, 1000).unwrap();
+    let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
+    db.execute("DELETE FROM matches", []).unwrap();
+    assert!(rig.find("kite strings").is_empty());
+    index.rebuild().unwrap();
+    index.put("a", Some("kite strings"), 12, 2000).unwrap();
+    assert_eq!(rig.find("kite strings"), ["a"]);
+}
+
+#[test]
+fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
+    let rig = Rig::new();
+    for mask in [1, 1 << 16] {
+        let mut index = rig.index();
+        index.reconcile(&ids(&["a"]), "first", 10).unwrap();
+        index.put("a", Some("kite strings"), 11, 1000).unwrap();
+        drop(index);
+        let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(version > 0);
+        db.pragma_update(None, "user_version", version ^ mask).unwrap();
+        drop(db);
+        assert!(super::index::reader(&rig.0, "fixture").is_err());
+        let mut index = rig.index();
+        assert_eq!(index.stamp().unwrap(), (String::new(), 0, 0));
+        assert!(rig.find("kite strings").is_empty());
+        index.reconcile(&ids(&["a"]), "next", 12).unwrap();
+        assert_eq!(index.next(12).unwrap().unwrap().id, "a");
+    }
+}

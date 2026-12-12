@@ -9,6 +9,8 @@ use crate::store::{data, private};
 
 const FILE: &str = "lyrics-index.db";
 const MARK: i64 = 0x4e584c59; // NXLY
+// High half is the cache schema and SQLite tokeniser, low half the shared folding.
+const VERSION: i64 = (1 << 16) | lyrics::WORD_VERSION as i64;
 pub const MAX_BODY: usize = 128 * 1024;
 pub const MAX_SONGS: usize = 100_000;
 
@@ -52,10 +54,14 @@ fn connection(dir: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
+fn compatible(db: &Connection) -> Result<bool> {
+    db.query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? == VERSION))
+}
+
 pub fn reader(dir: &Path, source: &str) -> Result<Connection> {
     let db = connection(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("BEGIN")?;
-    if !db.query_row("SELECT source=?1 FROM library", [source], |r| r.get::<_, bool>(0))? {
+    if !compatible(&db)? || !db.query_row("SELECT source=?1 FROM library", [source], |r| r.get::<_, bool>(0))? {
         return Err(Error::InvalidQuery);
     }
     Ok(db)
@@ -81,8 +87,13 @@ impl Index {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             PRAGMA max_page_count=32768; PRAGMA journal_size_limit=8388608;")?;
         let tx = db.transaction()?;
-        if mark == 0 {
+        if mark == 0 || !compatible(&tx)? {
+            if mark == MARK {
+                // Only our own cache. If any step fails, keep the previous file intact.
+                tx.execute_batch("DROP TABLE matches; DROP TABLE songs; DROP TABLE library;")?;
+            }
             tx.pragma_update(None, "application_id", MARK)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
             tx.execute_batch("
                 CREATE TABLE library(source TEXT NOT NULL, scan TEXT NOT NULL, checked INTEGER NOT NULL);
                 CREATE TABLE songs(id TEXT NOT NULL UNIQUE, body TEXT, added INTEGER NOT NULL,
@@ -139,24 +150,24 @@ impl Index {
     pub fn put(&mut self, id: &str, text: Option<&str>, now: u64, due: u64) -> Result<()> {
         if text.is_some_and(|s| s.len() > MAX_BODY) || due <= now { return Err(Error::InvalidQuery); }
         let tx = self.0.transaction()?;
-        let (row, had, same): (i64, bool, bool) = tx.query_row(
-            "SELECT rowid,body IS NOT NULL,body IS ?2 FROM songs WHERE id=?1", params![id, text],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        if !same {
-            if had { tx.execute("DELETE FROM matches WHERE rowid=?1", [row])?; }
-            if let Some(text) = text {
-                tx.execute("INSERT INTO matches(rowid,body) VALUES(?1,?2)", params![row, lyrics::words(text).join(" ")])?;
-            }
+        let (row, had): (i64, bool) = tx.query_row(
+            "SELECT rowid,body IS NOT NULL FROM songs WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // A rebuild must restore missing or stale postings even if the lyrics are identical.
+        if had { tx.execute("DELETE FROM matches WHERE rowid=?1", [row])?; }
+        if let Some(text) = text {
+            tx.execute("INSERT INTO matches(rowid,body) VALUES(?1,?2)", params![row, lyrics::words(text).join(" ")])?;
         }
         let state = if text.is_some() { "indexed" } else { "missing" };
         tx.execute("UPDATE songs SET body=?1,due=?2,state=?3 WHERE rowid=?4", params![text, sql_time(due)?, state, row])?;
         tx.commit()
     }
 
-    pub fn rebuild(&self) -> Result<()> {
-        self.0.execute("UPDATE songs SET due=1,state='pending'", [])?;
-        self.0.execute("UPDATE library SET checked=0", [])?;
-        Ok(())
+    pub fn rebuild(&mut self) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("UPDATE songs SET due=1,state='pending'", [])?;
+        tx.execute("UPDATE library SET checked=0", [])?;
+        tx.commit()
     }
 
     pub fn counts(&self) -> Result<Counts> {

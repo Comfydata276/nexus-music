@@ -71,7 +71,9 @@ user name and `password` for its password. Keep the file outside the data and st
 Restart after replacing or removing it. Without the file the worker stays off. A bad file
 leaves the rest of the service running. The admin page under **Navidrome → Lyric search**
 shows progress, errors and the last full library check. **Rebuild index** asks for confirmation
-before scheduling another pass. Existing results stay available while each song is checked.
+before scheduling another pass. Existing results stay available while each song's search
+entries are replaced, even for unchanged lyrics. A change to the cache format or word
+folding starts with an empty index and refills it at the usual rate.
 
 Allow about 45 minutes for 10,000 songs. The worker starts at most four calls per second
 and checks for library changes about every five minutes. It pauses from 02:00 to 04:15

@@ -17,6 +17,9 @@ pub const MAX_WORDS: usize = 12;
 pub const MIN_WORDS: usize = 2;
 pub const MAX_CHARS: usize = 200;
 
+/// Bump when the folding in words (including text::words) changes.
+pub const WORD_VERSION: u16 = 1;
+
 /// Fold one original line at a time so a match can point back to its source.
 /// Han and kana do not need spaces between characters for a phrase to match.
 pub fn words(text: &str) -> Vec<String> {
