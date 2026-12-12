@@ -2740,6 +2740,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   assert.equal(page.from("lyrics-rebuild").hidden, true);
   assert.match(page.from("lyrics-status").textContent, /queued/i);
   for (const [problem, message] of [
+    ["mismatch", /reader may see fewer songs/i],
     ["oversized", /single song/i],
   ]) {
     state = problem;

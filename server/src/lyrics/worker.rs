@@ -130,10 +130,14 @@ impl Worker {
                     self.shared.ready.store(false, Ordering::Release);
                     ("cache", 300)
                 }
-                Err(Failure::Later(after)) => {
+                Err(error @ (Failure::Later(_) | Failure::Mismatch)) => {
+                    let (state, after) = match error {
+                        Failure::Later(after) => ("waiting", after),
+                        _ => ("mismatch", 0),
+                    };
                     let seconds = delay(failures, after);
                     failures = failures.saturating_add(1);
-                    ("waiting", seconds)
+                    (state, seconds)
                 }
                 Err(Failure::BadItem) => ("invalid", 300),
                 Ok(()) => return,

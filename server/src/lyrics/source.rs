@@ -20,6 +20,7 @@ pub enum Failure {
     Later(u64),
     BadItem,
     Scanning,
+    Mismatch,
     Oversized,
     Maintenance,
     Cache,
@@ -89,7 +90,8 @@ fn append(ids: &mut BTreeSet<String>, page: &Value, count: usize) -> Result<usiz
     let result = page["searchResult3"].as_object().ok_or(Failure::BadItem)?;
     let Some(songs) = result.get("song") else { return Ok(0); };
     let songs = songs.as_array().ok_or(Failure::BadItem)?;
-    if songs.len() > PAGE || ids.len() + songs.len() > count { return Err(Failure::BadItem); }
+    if songs.len() > PAGE { return Err(Failure::BadItem); }
+    if ids.len() + songs.len() > count { return Err(Failure::Mismatch); }
     for song in songs {
         let id = song["id"].as_str().filter(|s| lyrics::valid_id(s)).ok_or(Failure::BadItem)?;
         if !ids.insert(id.to_owned()) { return Err(Failure::BadItem); }
@@ -211,11 +213,15 @@ impl Reader {
                 }
                 result => result?,
             };
-            let received = append(&mut ids, &page, before.count)?;
+            let received = match append(&mut ids, &page, before.count) {
+                Err(Failure::Mismatch) if &self.scan().await? != before => return Err(Failure::Scanning),
+                result => result?,
+            };
             if received > size { return Err(Failure::BadItem); }
             if received < size { break; }
         }
-        if ids.len() != before.count || &self.scan().await? != before { return Err(Failure::Scanning); }
+        if &self.scan().await? != before { return Err(Failure::Scanning); }
+        if ids.len() != before.count { return Err(Failure::Mismatch); }
         Ok(ids)
     }
 
