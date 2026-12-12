@@ -55,6 +55,12 @@ pub struct Downloads {
     /// Playlists downloaded as a whole (their ids, or "liked" for Liked songs), so songs
     /// added to them later are downloaded too.
     collections: Vec<String>,
+    /// Songs the person stopped. A kept playlist must not ask for them again.
+    cancelled: HashSet<String>,
+    /// Only the cancelled IDs present in each freshly read kept list. A missing
+    /// answer (including a failed read) cannot prove that a song has left all lists.
+    checked: HashMap<String, HashSet<String>>,
+    collection_pass: Arc<()>,
     /// In the order they'll be fetched.
     jobs: Vec<Job>,
     /// How far each song in `jobs` has got, by song id, so a row can be asked about without
@@ -225,6 +231,9 @@ impl Downloads {
             entries,
             files,
             collections,
+            cancelled: HashSet::new(),
+            checked: HashMap::new(),
+            collection_pass: Arc::default(),
             jobs: Vec::new(),
             under_way: HashMap::new(),
             arrived,
@@ -375,7 +384,10 @@ impl Downloads {
 
     /// Cancelled: no longer asked for again under a renewed login either.
     fn forget_held(&mut self, ids: &[String]) {
-        self.held.retain(|held| !ids.contains(&held.id));
+        if !self.held.is_empty() {
+            let selected: HashSet<_> = ids.iter().collect();
+            self.held.retain(|held| !selected.contains(&held.id));
+        }
         for id in ids {
             self.no_room.remove(id);
             if self.batch_held.remove(id) { self.batch_total -= 1; }
@@ -389,7 +401,7 @@ impl Downloads {
 
     /// These wait for the server: those not had, nor under way.
     fn wait_for(&mut self, mut songs: Vec<Song>) {
-        songs.retain(|song| !self.has(&song.id) && !self.queued(&song.id));
+        songs.retain(|song| !self.has(&song.id) && !self.queued(&song.id) && !self.cancelled.contains(&song.id));
         self.held = songs;
     }
 
@@ -675,6 +687,10 @@ pub fn move_record_file(settings: &Path, account: &str) -> PathBuf {
 /// What `account` still has to download is kept for the next start (C87): beside the settings.
 pub fn waiting_file(settings: &Path, account: &str) -> PathBuf {
     settings.with_file_name(format!("downloads-waiting-{account}.json"))
+}
+
+fn cancelled_file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-cancelled-{account}.json"))
 }
 
 /// What the person was last told of `account`'s unsettled move (`Why::key`), kept beside its
@@ -1048,7 +1064,47 @@ impl Controller {
         if self.downloads_held(Asked::Keep, true) {
             return;
         }
-        self.downloads.borrow_mut().keep_collection(id, keep);
+        let mut downloads = self.downloads.borrow_mut();
+        downloads.keep_collection(id, keep);
+        if !keep {
+            downloads.checked.remove(id);
+            self.retire_cancellations(&mut downloads);
+        }
+    }
+
+    fn save_cancellations(&self, downloads: &Downloads) {
+        if downloads.account.is_empty() { return; }
+        let file = cancelled_file(&self.paths.settings, &downloads.account);
+        if downloads.cancelled.is_empty() {
+            self.saver.remove(file);
+        } else {
+            let ids = downloads.cancelled.clone();
+            self.saver.write_durable(file, move || serde_json::to_vec(&ids).ok());
+        }
+    }
+
+    fn forget_cancellations<'a>(&self, downloads: &mut Downloads, ids: impl Iterator<Item = &'a String>) {
+        if downloads.cancelled.is_empty() { return; }
+        let before = downloads.cancelled.len();
+        for id in ids { downloads.cancelled.remove(id); }
+        if before != downloads.cancelled.len() { self.save_cancellations(downloads); }
+    }
+
+    /// Use accepted server answers only, never a cached page or a pending local edit.
+    pub(crate) fn checked_collection(&self, id: &str, songs: &[Song]) {
+        let mut downloads = self.downloads.borrow_mut();
+        if downloads.cancelled.is_empty() || !downloads.collections.iter().any(|kept| kept == id) { return; }
+        let present = songs.iter().filter(|s| downloads.cancelled.contains(&s.id)).map(|s| s.id.clone()).collect();
+        downloads.checked.insert(id.to_string(), present);
+        self.retire_cancellations(&mut downloads);
+    }
+
+    fn retire_cancellations(&self, downloads: &mut Downloads) {
+        let Downloads { cancelled, collections, checked, .. } = downloads;
+        if cancelled.is_empty() || collections.iter().any(|id| !checked.contains_key(id)) { return; }
+        let before = cancelled.len();
+        cancelled.retain(|id| checked.values().any(|songs| songs.contains(id)));
+        if cancelled.len() != before { self.save_cancellations(downloads); }
     }
 
     /// Whether `asked` waits (said unless `quiet`): while the downloads are being moved, or a
@@ -1071,16 +1127,30 @@ impl Controller {
         if self.is_offline() {
             return;
         }
-        let collections = self.downloads.borrow().collections.clone();
+        let (collections, pass) = {
+            let mut downloads = self.downloads.borrow_mut();
+            downloads.checked.clear();
+            downloads.collection_pass = Arc::default();
+            (downloads.collections.clone(), downloads.collection_pass.clone())
+        };
         for id in collections {
+            let (list, pass) = (id.clone(), pass.clone());
             self.request(
                 move |client| {
                     if id == "liked" { client.starred().map(|found| found.songs) } else { client.playlist(&id).map(|p| p.songs) }
                 },
-                |ctl, result| {
-                    if let Ok(songs) = result {
-                        ctl.download_songs_with(songs, true);
+                move |ctl, result| {
+                    if !ctl.downloads.borrow().collections.contains(&list) { return; }
+                    // An older reply may still supply new songs, but cannot retire a later cancellation.
+                    let current = Arc::ptr_eq(&pass, &ctl.downloads.borrow().collection_pass);
+                    if current {
+                        match &result {
+                            Ok(songs) => ctl.checked_collection(&list, songs),
+                            Err(crate::subsonic::ApiError::Server { code: 70, .. }) if list != "liked" => ctl.checked_collection(&list, &[]),
+                            _ => {}
+                        }
                     }
+                    if let Ok(songs) = result { ctl.download_songs_with(songs, true); }
                 },
             );
         }
@@ -1101,7 +1171,16 @@ impl Controller {
         let kept: Vec<Song> = fs::read(waiting_file(&self.paths.settings, &self.account())).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         let before = kept.len();
-        self.downloads.borrow_mut().wait_for(kept);
+        let mut downloads = self.downloads.borrow_mut();
+        downloads.cancelled = fs::read(cancelled_file(&self.paths.settings, &downloads.account)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        downloads.checked.clear();
+        let Downloads { files, collections, cancelled, .. } = &mut *downloads;
+        let count = cancelled.len();
+        cancelled.retain(|id| !collections.is_empty() && !files.contains_key(id));
+        if count != cancelled.len() { self.save_cancellations(&downloads); }
+        downloads.wait_for(kept);
+        drop(downloads);
         // A previous run may have saved arrivals before it could finish the batch.
         if self.downloads.borrow().held.len() < before { self.keep_waiting(); }
     }
@@ -1124,11 +1203,15 @@ impl Controller {
         let quality = self.settings.borrow().download_quality;
         let started: Vec<(Song, u64, Arc<AtomicU32>, Arc<AtomicBool>)> = {
             let mut downloads = self.downloads.borrow_mut();
+            if !quiet {
+                self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+            }
             let mut seen = HashSet::new();
             let wanted: Vec<Song> = songs
                 .into_iter()
                 .filter(|s| {
-                    s.radio_url.is_empty() && !downloads.has(&s.id) && !downloads.queued(&s.id) && seen.insert(s.id.clone())
+                    s.radio_url.is_empty() && !downloads.has(&s.id) && !downloads.queued(&s.id)
+                        && !downloads.cancelled.contains(&s.id) && seen.insert(s.id.clone())
                 })
                 .collect();
             // Is there room? Going by what the server says each file is, or for a smaller
@@ -1247,6 +1330,7 @@ impl Controller {
                     let first = !downloads.has(id);
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
+                    if downloads.cancelled.remove(id) { self.save_cancellations(&downloads); }
                     if first && let Some(observed) = crate::journal::ActionTime::now() {
                         observed.download(true, id);
                     }
@@ -1337,8 +1421,21 @@ impl Controller {
         {
             let mut downloads = self.downloads.borrow_mut();
             let before = downloads.jobs.len();
+            // The question can have been open for several arrivals. Only stop what still waits.
+            let selected: HashSet<_> = ids.iter().collect();
+            if !downloads.collections.is_empty() {
+                let Downloads { jobs, held, cancelled, .. } = &mut *downloads;
+                let count = cancelled.len();
+                cancelled.extend(jobs.iter().map(|job| &job.song).chain(held.iter())
+                    .filter(|song| selected.contains(&song.id)).map(|song| song.id.clone()));
+                if count != cancelled.len() {
+                    downloads.checked.clear();
+                    downloads.collection_pass = Arc::default();
+                    self.save_cancellations(&downloads);
+                }
+            }
             downloads.jobs.retain(|job| {
-                let cancelled = ids.contains(&job.song.id);
+                let cancelled = selected.contains(&job.song.id);
                 if cancelled {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
@@ -1900,7 +1997,12 @@ impl Controller {
             let downloads = self.downloads.borrow();
             downloads.song_refs().chain(downloads.held.iter()).map(|song| song.id.clone()).collect()
         };
-        self.downloads.borrow_mut().forget_collections();
+        {
+            let mut downloads = self.downloads.borrow_mut();
+            downloads.forget_collections();
+            downloads.checked.clear();
+            self.retire_cancellations(&mut downloads);
+        }
         if self.remove_downloads(&ids) {
             self.toast("Downloads removed");
         }
@@ -1939,6 +2041,9 @@ impl Controller {
                     ctl.keep_downloaded(id, false);
                 }
                 if ctl.remove_downloads(&ids) {
+                    if keeps_playlist {
+                        ctl.forget_cancellations(&mut ctl.downloads.borrow_mut(), ids.iter());
+                    }
                     ctl.toast("Removed from downloads");
                 }
             },
@@ -2548,6 +2653,225 @@ mod tests {
         ctl.restore_waiting();
         assert!(ctl.saver.flush());
         assert!(!file.exists(), "nothing left to fetch");
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Seed the queue without starting workers, so an arrival can be delivered while the prompt is open.
+    fn waiting_playlist(dir: &Path, address: &str, ids: &[&str]) -> Rc<Controller> {
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(dir));
+        ctl.set_test_client(Client::new(address, "walker", &fastrand::u64(..).to_string()));
+        ctl.load_account();
+        if !ids.is_empty() {
+            ctl.keep_downloaded("ferry", true);
+            let mut downloads = ctl.downloads.borrow_mut();
+            for id in ids {
+                downloads.next_attempt += 1;
+                let job = Job {
+                    song: entry(id, "", 0).song, attempt: downloads.next_attempt, progress: Arc::default(),
+                    cancel: Arc::default(), asked_on: ctl.client().unwrap().identity(),
+                };
+                downloads.under_way.insert(job.song.id.clone(), job.progress.clone());
+                downloads.jobs.push(job);
+                downloads.batch_total += 1;
+            }
+            drop(downloads);
+            ctl.keep_waiting();
+        }
+        ctl
+    }
+
+    fn playlist_server() -> (String, std::sync::mpsc::Receiver<String>) {
+        let (calls, received) = std::sync::mpsc::channel();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            match path {
+                "/rest/getStarred2" => crate::subsonic::fake::ok(stream, r#""starred2":{"song":[
+                    {"id":"extra","title":"Extra","suffix":"flac"}]}"#),
+                "/rest/getPlaylist" => crate::subsonic::fake::ok(stream, r#""playlist":{"id":"ferry","entry":[
+                    {"id":"row","title":"Row","suffix":"flac"},{"id":"new","title":"New","suffix":"flac"}]}"#),
+                "/rest/stream" => {
+                    let id = query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap();
+                    let _ = calls.send(id.to_string());
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmusic");
+                }
+                _ => crate::subsonic::fake::ok(stream, ""),
+            }
+        });
+        (address, received)
+    }
+
+    fn finish_playlist_jobs(events: &crate::controller::test_loop::Loop, ctl: &Controller, expected: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ctl.downloads.borrow().has(expected) || !ctl.downloads.borrow().jobs.is_empty() {
+            events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).unwrap()();
+        }
+        assert!(ctl.saver.flush());
+    }
+
+    #[test]
+    fn c94_stop_downloads_survives_opening_a_kept_playlist_and_restarting_until_download() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-stop");
+        let (address, calls) = playlist_server();
+        let ids = ["done", "active", "next"];
+        let open = |ctl: &Rc<Controller>| {
+            ctl.page.replace(PageData {
+                playlist: Some(crate::subsonic::Playlist { id: "ferry".into(), ..Default::default() }),
+                songs: ids.map(|id| entry(id, "", 0).song).into(), ..Default::default()
+            });
+            ctl.top_up_page();
+        };
+        let ctl = waiting_playlist(&dir, &address, &ids);
+        ctl.wire_actions();
+        ctl.navigate(Route::Downloads);
+        ctl.toggle_page_download();
+        let prompt = ctl.ui.global::<ui::Prompt>();
+        assert_eq!(prompt.get_confirm_label().as_str(), "Stop downloads");
+        fs::write(ctl.downloads.borrow().dir.join("done.flac"), b"music").unwrap();
+        ctl.download_finished("done", 1, Ok(Fetched { entry: entry("done", "done.flac", 5), created: true }));
+        prompt.invoke_confirmed("".into());
+        assert_eq!(ctl.downloads.borrow().pending_count(), 0);
+        assert!(ctl.saver.flush());
+        open(&ctl);
+        let queued = ctl.downloads.borrow().pending_count();
+        finish_playlist_jobs(&events, &ctl, "done");
+        assert_eq!(queued, 0, "opening starts the cancelled downloads again");
+        ctl.release_test_window();
+        drop(ctl);
+
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        open(&ctl);
+        assert_eq!(ctl.downloads.borrow().pending_count(), 0, "cancelled before restart");
+        assert!(calls.try_recv().is_err());
+        ctl.toggle_page_download();
+        finish_playlist_jobs(&events, &ctl, "next");
+        let mut asked = calls.try_iter().collect::<Vec<_>>();
+        asked.sort();
+        assert_eq!(asked, ["active", "next"], "Download asks only for what is missing");
+        assert_eq!(ctl.downloads.borrow().downloaded_count(), 3);
+        assert!(!cancellation_path(&ctl).exists());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_row_cancel_survives_sign_in_while_a_new_playlist_addition_downloads() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-row");
+        let (address, calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &["row", "leaving"]);
+        let row = entry("row", "", 0).song;
+        ctl.open_song_menu(row.clone(), 0., 0.);
+        ctl.menu_activated("cancel-download");
+        assert_eq!(ctl.downloads.borrow().pending_count(), 1);
+        assert!(!ctl.downloads.borrow().to_come("row"));
+        ctl.sign_out("", None);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        drop(ctl);
+
+        let other = dir.join("config/downloads-cancelled-other.json");
+        fs::write(&other, br#"["new"]"#).unwrap();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.ask_waiting();
+        ctl.sync_collections();
+        finish_playlist_jobs(&events, &ctl, "new");
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["new"], "signing in before opening the playlist");
+        ctl.open_song_menu(row, 0., 0.);
+        ctl.menu_activated("download");
+        finish_playlist_jobs(&events, &ctl, "row");
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["row"]);
+        assert!(!cancellation_path(&ctl).exists(), "asking for the row releases its exception");
+        assert_eq!(fs::read(&other).unwrap(), br#"["new"]"#);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn cancellation_path(ctl: &Controller) -> PathBuf {
+        ctl.paths.settings.with_file_name(format!("downloads-cancelled-{}.json", ctl.account()))
+    }
+
+    #[test]
+    fn c94_cancel_replaces_a_damaged_list_with_only_ids_and_retires_missing_songs() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-cancel-many");
+        let (address, _calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.wire_actions();
+        ctl.keep_downloaded("ferry", true);
+        let file = cancellation_path(&ctl);
+        fs::write(&file, b"[broken").unwrap();
+        ctl.load_account();
+        let ids: Vec<_> = (0..5000).map(|n| format!("{n:032x}")).collect();
+        ctl.downloads.borrow_mut().wait_for(ids.iter().map(|id| entry(id, "", 0).song).collect());
+        ctl.cancel_page_downloads(ids.clone(), None);
+        ctl.ui.global::<ui::Prompt>().invoke_confirmed("".into());
+        assert!(ctl.saver.flush());
+        let bytes = fs::read(&file).unwrap();
+        let mut saved: Vec<String> = serde_json::from_slice(&bytes).unwrap();
+        saved.sort();
+        assert_eq!(saved, ids);
+        assert_eq!(bytes.len(), 175_001);
+        // The only kept playlist has replaced its entire contents.
+        ctl.sync_collections();
+        finish_playlist_jobs(&events, &ctl, "new");
+        assert!(!file.exists());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_a_cancelled_song_absent_from_likes_but_still_on_a_kept_playlist_stays_cancelled() {
+        let events = crate::controller::test_loop::take();
+        let dir = folder("c94-kept-twice");
+        let (address, calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.keep_downloaded("ferry", true);
+        ctl.keep_downloaded("liked", true);
+        let file = cancellation_path(&ctl);
+        fs::write(&file, br#"["row","gone"]"#).unwrap();
+        // An interrupted saver can also leave an older waiting list.
+        let stale = waiting_file(&ctl.paths.settings, &ctl.account());
+        fs::write(&stale, serde_json::to_vec(&[entry("row", "", 0).song]).unwrap()).unwrap();
+        ctl.load_account();
+        ctl.ask_waiting();
+        ctl.sync_collections();
+        finish_playlist_jobs(&events, &ctl, "extra");
+        finish_playlist_jobs(&events, &ctl, "new");
+        let mut streams = calls.try_iter().collect::<Vec<_>>();
+        streams.sort();
+        assert_eq!(streams, ["extra", "new"]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"["row"]"#);
+        ctl.keep_downloaded("ferry", false);
+        assert!(ctl.saver.flush());
+        assert!(!file.exists());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_restoring_a_download_and_removing_a_kept_list_retire_exceptions() {
+        let _events = crate::controller::test_loop::take();
+        let dir = folder("c94-cancel-retire");
+        let (address, _calls) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        ctl.wire_actions();
+        ctl.keep_downloaded("ferry", true);
+        let file = cancellation_path(&ctl);
+        fs::write(&file, br#"["saved","row"]"#).unwrap();
+        // A different run (including an older app) downloaded one of them.
+        fs::write(ctl.downloads.borrow().dir.join("saved.flac"), b"music").unwrap();
+        ctl.downloads.borrow_mut().add(entry("saved", "saved.flac", 5));
+        ctl.downloads.borrow_mut().save_if_due(true);
+        ctl.load_account();
+        assert!(ctl.saver.flush());
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"["row"]"#);
+        ctl.keep_downloaded("unrelated", true);
+        ctl.confirm_remove_downloads(vec!["row".into(), "saved".into()], Some("ferry".into()));
+        ctl.ui.global::<ui::Prompt>().invoke_confirmed("".into());
+        assert!(ctl.saver.flush());
+        assert!(!file.exists());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
