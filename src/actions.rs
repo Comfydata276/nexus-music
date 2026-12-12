@@ -243,7 +243,7 @@ impl Controller {
                     Err(error) => {
                         crate::diagnostics::music_connection_failed(&error);
                         ctl.set_unreachable(true);
-                        ctl.toast("Still can't reach your server");
+                        ctl.toast(crate::offline::unreached(false, error.not_accepted(), "Still can't reach your server"));
                     }
                 }
                 ctl.ui.global::<ui::App>().set_offline_label(ctl.offline_label().into());
@@ -1503,7 +1503,7 @@ impl Controller {
         self.toast(if self.settings.borrow().offline {
             "Playlists can't be changed in Offline mode."
         } else {
-            "Playlists can't be changed while the server can't be reached."
+            self.unreached("Playlists can't be changed while the server can't be reached.")
         });
         true
     }

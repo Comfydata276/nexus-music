@@ -1579,7 +1579,7 @@ impl Controller {
                         diagnostics::music_connection_failed(&error);
                         ctl.playback.borrow_mut().waiting_for_server = true;
                         ctl.set_unreachable(true);
-                        ctl.toast("Lost the connection to the server. The music will carry on when it's back.");
+                        ctl.toast(crate::offline::unreached(false, error.not_accepted(), "Lost the connection to the server. The music will carry on when it's back."));
                     }
                 }
             },

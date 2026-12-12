@@ -40,6 +40,12 @@ pub(crate) fn chip(manual: bool, retrying: bool, refused: bool) -> Chip {
     }
 }
 
+/// C86: what to say where the app would say the server can't be reached (`words`): while the
+/// music sign-in is refused, that, in the phone's words. Offline mode keeps its own.
+pub(crate) fn unreached(manual: bool, refused: bool, words: &str) -> &str {
+    if refused && !manual { crate::subsonic::REFUSED } else { words }
+}
+
 /// Something to tell the server once it can be reached.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Pending {
@@ -299,6 +305,11 @@ impl Controller {
         chip(self.settings.borrow().offline, self.retrying.get(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    /// The same, as things stand now (`unreached`).
+    pub(crate) fn unreached<'a>(&self, words: &'a str) -> &'a str {
+        unreached(self.settings.borrow().offline, MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst), words)
+    }
+
     /// Turns offline mode on or off.
     pub fn set_offline_mode(self: &Rc<Self>, on: bool) {
         if self.settings.borrow().offline == on {
@@ -447,6 +458,25 @@ mod tests {
         client.set_aside();
         assert!(matches!(client.ping(), Err(ApiError::Network(text)) if text == crate::subsonic::REFUSED));
         assert!(!retry_due(client.refused()), "a refused sign-in was asked again every 15 s");
+    }
+
+    /// C86: while the music sign-in is refused nothing says the server can't be reached, be it
+    /// from a request's failure (the refusal itself, one unsent since, one that waited on the
+    /// ping that was refused) or from being cut off; Offline mode and a server out of reach
+    /// keep their words.
+    #[test]
+    fn a_refused_sign_in_is_never_said_as_out_of_reach() {
+        let words = "The music server didn't accept the sign-in. Checking again by itself.";
+        assert_eq!(crate::subsonic::REFUSED, words, "as on the phone");
+        let refused = ApiError::Server { code: 40, message: "Wrong username or password".into() };
+        for error in [ApiError::Network(words.into()), ApiError::Network(format!("io: {words}")), ApiError::Network(refused.to_string()), refused] {
+            assert_eq!((error.to_string().as_str(), error.not_accepted()), (words, true));
+        }
+        let gone = ApiError::Network("timed out".into());
+        assert_eq!((gone.to_string().as_str(), gone.not_accepted()), ("Can't reach the server. timed out", false));
+        assert_eq!(unreached(false, true, "can't be reached"), words);
+        assert_eq!(unreached(false, false, "can't be reached"), "can't be reached");
+        assert_eq!(unreached(true, true, "can't be reached"), "can't be reached", "Offline mode is the person's choice");
     }
 
     /// C84: while core holds the music sign-in as refused, the chip, its menu and Try again

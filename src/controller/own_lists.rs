@@ -994,7 +994,7 @@ impl Controller {
             }
             None if !drawn && self.is_offline() && !self.disk_copy_coming(&key) => {
                 view.set_loading(false);
-                view.set_error("This list isn't kept on this PC, and the server can't be reached.".into());
+                view.set_error(self.unreached("This list isn't kept on this PC, and the server can't be reached.").into());
             }
             // (One is on its way: its answer is drawn when it is in.)
             None => {}
@@ -1260,7 +1260,7 @@ impl Controller {
             .filter_map(|(_, liked, song)| song.filter(|_| liked).map(|song| liked_song(&song)))
             .collect();
         let mut page = crate::pages::liked_page(songs);
-        page.notice = "The rest of Liked songs isn't kept on this PC. It shows here once the server can be reached.".into();
+        page.notice = format!("The rest of Liked songs isn't kept on this PC. {}", self.unreached("It shows here once the server can be reached.")).into();
         page
     }
 

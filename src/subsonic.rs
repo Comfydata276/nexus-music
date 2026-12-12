@@ -32,16 +32,21 @@ impl ApiError {
     pub fn sign_in_refused(&self) -> bool {
         matches!(self, ApiError::Server { code: 40..=44, .. })
     }
+
+    /// C86: the music server didn't accept the sign-in: its answer, or a request not sent since.
+    pub fn not_accepted(&self) -> bool {
+        matches!(self, ApiError::Server { code: WRONG_SIGN_IN, .. }) || matches!(self, ApiError::Network(m) if m.contains(REFUSED))
+    }
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
             ApiError::NotSubsonic(m) => {
                 write!(f, "That address didn't answer like a Navidrome server. {m}")
             }
-            ApiError::Server { code: 40, .. } => write!(f, "Wrong username or password."),
             ApiError::Server { code: 50, .. } => {
                 write!(f, "This account isn't allowed to do that.")
             }
@@ -460,8 +465,9 @@ mod dns {
 /// The Subsonic error for a sign-in the music server refuses: "wrong username or password".
 const WRONG_SIGN_IN: i64 = 40;
 
-/// What a request with a refused sign-in fails with, unsent.
-pub const REFUSED: &str = "Your music sign-in needs renewing.";
+/// What a request with a refused sign-in fails with, unsent, and what is said of it: the phone's
+/// words. Core checks the sign-in again by itself (C78).
+pub const REFUSED: &str = "The music server didn't accept the sign-in. Checking again by itself.";
 
 /// Whether a stream's JSON answer is the music server refusing the sign-in.
 fn stream_refused_sign_in(text: &str) -> bool {

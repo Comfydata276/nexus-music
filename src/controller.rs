@@ -2789,7 +2789,7 @@ impl Controller {
     /// Asks which exported playlists to bring in, then brings them in.
     pub fn start_import(self: &Rc<Self>) {
         if self.is_offline() {
-            return self.toast("Importing needs your server, which can't be reached right now.");
+            return self.toast(self.unreached("Importing needs your server, which can't be reached right now."));
         }
         if crate::search::current().is_none() {
             return self.toast("Still fetching your library. Try again in a moment.");
@@ -3669,7 +3669,7 @@ impl Controller {
                             if offline_home && !ctl.downloads.borrow().is_empty() {
                                 diagnostics::music_connection_failed(&e);
                                 ctl.navigate(Route::Downloads);
-                                ctl.toast("Can't reach your server. Here are your downloads.");
+                                ctl.toast(format!("{} Here are your downloads.", crate::offline::unreached(false, e.not_accepted(), "Can't reach your server.")));
                             }
                         }
                     });
