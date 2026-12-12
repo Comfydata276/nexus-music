@@ -177,31 +177,44 @@ impl Downloads {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(_) => (Vec::new(), true),
         };
-        // A listed copy was published whole. Retagging it can change its length.
-        let present = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
-        let place = |entry: &Entry| -> Option<PathBuf> {
-            let here = dir.join(&entry.file);
-            if present(&here) {
-                return Some(here);
-            }
-            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| present(there))
-        };
-        entries.retain(|entry| place(entry).is_some());
-        // Fetches that were cut short by the app closing: only of the shapes the app writes
-        // (`<id>.<extension>.<attempt>.part`, since 0.29), or a bare `<file>.part` (before)
-        // for a file the list names. A browser's unfinished `….part` there is the person's.
-        for stale in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = stale.file_name().to_string_lossy().into_owned();
-            if (partial_download(&name, &entries) || move_leftover(&name, &entries)) && stale.file_type().is_ok_and(|kind| kind.is_file()) {
-                let _ = fs::remove_file(stale.path());
+        // On Windows the directory listing already contains file sizes. Use
+        // that answer for indexed songs instead of reopening every file.
+        let listed: HashSet<_> = entries.iter().map(|e| e.file.as_str()).collect();
+        let mut scanned = HashMap::new();
+        let mut leftovers = Vec::new();
+        for item in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(name) = item.file_name().into_string() else { continue };
+            if name.ends_with(".part") || name.ends_with(".tmp") { leftovers.push(item.path()); }
+            if listed.contains(name.as_str()) && let Ok(meta) = item.metadata() && meta.is_file() {
+                scanned.insert(name, meta);
             }
         }
-        // A name in the folder; the whole path of one in the other (`path_of` joins it whole).
-        let files = entries
-            .iter()
-            .map(|e| (e.song.id.clone(), if present(&dir.join(&e.file)) { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
-            .collect();
-        let arrived = entries.iter().map(|e| (e.song.id.clone(), arrival(place(e).as_deref().and_then(Path::parent).unwrap_or(&dir), e))).collect();
+        // A listed copy was published whole. Retagging it can change its length.
+        // Keep the direct check for links, different spelling or an incomplete scan.
+        let mut files = HashMap::new();
+        let mut arrived = HashMap::new();
+        entries.retain(|entry| {
+            let local = scanned.get(&entry.file).cloned().or_else(|| dir.join(&entry.file).metadata().ok());
+            let present = |m: &fs::Metadata| m.is_file() && m.len() > 0;
+            let (file, meta) = if let Some(meta) = local.filter(present) {
+                (entry.file.clone(), meta)
+            } else {
+                let Some(other) = elsewhere.filter(|_| plain_name(&entry.file)) else { return false };
+                let path = other.join(&entry.file);
+                let Some(meta) = path.metadata().ok().filter(present) else { return false };
+                (path.display().to_string(), meta)
+            };
+            files.insert(entry.song.id.clone(), file);
+            arrived.insert(entry.song.id.clone(), arrived_at(entry, || meta.modified().ok()));
+            true
+        });
+        // Cut-short fetches and moves only, never a browser's unfinished file.
+        for path in leftovers {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+            if (partial_download(name, &entries) || move_leftover(name, &entries)) && path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                let _ = fs::remove_file(path);
+            }
+        }
         let collections = read_list(collections_file)
             .ok()
             .filter(|_| !account.is_empty())
@@ -507,7 +520,7 @@ impl Downloads {
         if self.files.insert(entry.song.id.clone(), entry.file.clone()).is_some() {
             self.entries.retain(|e| e.song.id != entry.song.id);
         }
-        self.arrived.insert(entry.song.id.clone(), arrival(&self.dir, &entry));
+        self.arrived.insert(entry.song.id.clone(), arrived_at(&entry, || self.dir.join(&entry.file).metadata().ok()?.modified().ok()));
         self.entries.push(entry);
         self.unsaved = true;
     }
@@ -523,17 +536,36 @@ impl Downloads {
 }
 
 /// When a download arrived, in seconds since 1970; 0 if that can't be told.
-fn arrival(dir: &std::path::Path, entry: &Entry) -> i64 {
+fn arrived_at(entry: &Entry, modified: impl FnOnce() -> Option<std::time::SystemTime>) -> i64 {
     if entry.at > 0 {
         return entry.at;
     }
     // Older downloads: the file's own date says when it arrived.
-    fs::metadata(dir.join(&entry.file))
-        .and_then(|meta| meta.modified())
-        .ok()
+    modified()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|since| since.as_secs() as i64)
         .unwrap_or(0)
+}
+
+// Downloads are in arrival order. Reuse a day's label within this page
+// only, using local midnights rather than assuming every day lasts 24 hours.
+fn download_dates(times: impl Iterator<Item = i64>) -> Vec<String> {
+    use crate::local_time::Here;
+    use chrono::TimeZone;
+    let bounds = |at| {
+        let day = Here.timestamp_opt(at, 0).single()?.date_naive();
+        let midnight = |d: chrono::NaiveDate| Some(Here.from_local_datetime(&d.and_hms_opt(0, 0, 0)?).single()?.timestamp());
+        Some(midnight(day)?..midnight(day.succ_opt()?)?)
+    };
+    let (mut day, mut label) = (0..0, String::new());
+    times.map(|at| {
+        if at <= 0 { return String::new(); }
+        if !day.contains(&at) {
+            day = bounds(at).unwrap_or(0..0);
+            label = crate::added::date_label(at);
+        }
+        label.clone()
+    }).collect()
 }
 
 /// Room left on the drive after a batch of downloads, so they never fill it to the brim.
@@ -2082,6 +2114,10 @@ impl Controller {
             (downloads.songs(), downloads.summary(), downloads.jobs.len())
         };
         let held = self.downloads.borrow().held.len();
+        let song_notes = {
+            let downloads = self.downloads.borrow();
+            download_dates(songs.iter().map(|s| downloads.added_at(&s.id)))
+        };
         let meta = match (songs.is_empty(), waiting) {
             (true, _) if held > 0 => format!("{held} waiting to download"),
             (true, _) => String::new(),
@@ -2103,6 +2139,7 @@ impl Controller {
             show_cover: true,
             show_number: true,
             songs,
+            song_notes,
             context: "Downloads".into(),
             play: PlaySource::Songs,
             empty: "Songs you download are kept here, ready to play even when your server can't be reached. Use the download button on an album or playlist, or a song's menu.".into(),
@@ -2867,6 +2904,13 @@ mod tests {
         assert!(!get("converted", 500, 128).ok().unwrap().created);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c94_download_dates_match_individual_labels_across_midnight_and_unknown_times() {
+        let now = crate::local_time::now().timestamp();
+        let times = [now, now - 1, 0, now - 86_400, now - 91_000, 1, i64::MAX, now];
+        assert_eq!(download_dates(times.into_iter()), times.map(crate::added::date_label));
     }
 
     #[test]
