@@ -131,14 +131,14 @@ fn c88_songs_that_fail_in_a_row_do_not_keep_the_rest_of_their_list_waiting() {
 }
 
 /// Item 2: of two imports, one given up on its last read and one fine, the notice names the
-/// playlist to import again: a long name cut short, several by the first and how many more.
+/// playlist to import again: a long name in full, several by the first and how many more.
 #[test]
 fn c88_a_list_given_up_names_its_playlist() {
     let forty = "Slow Songs For The Long Drive Home, Pt 2"; // 40 characters
     let longer = "Slow Songs For The Long Drive Home, Part 2";
     for (playlists, exported, says) in [
         (vec![forty], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Pt 2”, so its missing songs weren't added. Import that playlist again."),
-        (vec![longer, longer], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Par…”, so its missing songs weren't added. Import that playlist again."),
+        (vec![longer, longer], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Part 2”, so its missing songs weren't added. Import that playlist again."),
         (vec!["Night Drive"], json!([0]), "Couldn't read the result of importing “Night Drive”, so some of its songs may still be missing. Import that playlist again."),
         (vec!["Night Drive", "Porch", "Night Drive", "Attic"], json!([]), "Couldn't read the result of importing “Night Drive” and 2 more, so their missing songs weren't added. Import those playlists again."),
         (vec!["Night Drive", "Porch"], json!([0]), "Couldn't read the result of importing “Night Drive” and 1 more, so some of their songs may still be missing. Import those playlists again."),

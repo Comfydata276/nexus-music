@@ -18,7 +18,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread_of, project_queue_shown};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread_full, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -466,7 +466,7 @@ impl Pass<'_> {
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");
         }
-        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_of(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
+        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_full(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
         self.finish(list, idx, View { notice, lines, job: Some(job) })
     }
     fn run(&mut self, loaded: &mut Option<PathBuf>) -> Result<bool, String> {
@@ -658,7 +658,7 @@ fn composed(st: &Coord, context: Context) -> View {
     for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
         // C83b: beside a list still worked through, one that ended is "another" import.
         let words = ended.notice.lines().map(|s| if (held || live.as_ref().is_some_and(|v| v.job.is_some())) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
-        for sentence in words.filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
+        for sentence in words.filter(|s| s.starts_with("Couldn't read ") || !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);
         }
