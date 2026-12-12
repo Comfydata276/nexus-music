@@ -46,7 +46,7 @@ impl fmt::Display for ApiError {
         match self {
             _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
-            ApiError::Gateway(status) => write!(f, "The gateway didn't answer like a Navidrome server (HTTP status {status})."),
+            ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
                 write!(f, "That address didn't answer like a Navidrome server. {m}")
             }
@@ -1620,6 +1620,23 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c94_proxy_outages_name_the_music_server_and_an_unrecognised_address_keeps_its_hint() {
+        for status in [502, 503, 504, 404] {
+            let address = fake::server(move |_, _, stream| {
+                use std::io::Write;
+                let _ = write!(stream, "HTTP/1.1 {status} Reply\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            });
+            let client = Client::new(&address, "walker", &fastrand::u64(..).to_string());
+            let error = client.album("a").err().unwrap().to_string();
+            if status == 404 {
+                assert_eq!(error, "That address didn't answer like a Navidrome server. Check the address (HTTP status 404).");
+            } else {
+                assert_eq!(error, format!("Your music server isn't answering (HTTP status {status})."));
+            }
+        }
+    }
 
     /// Design 6.3: a login the music server refuses is sent once, not by every request a
     /// cold start begins at once (Navidrome shuts a name out after five refusals in twenty
