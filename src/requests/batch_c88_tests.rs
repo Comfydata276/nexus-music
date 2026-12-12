@@ -415,3 +415,41 @@ fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// C88 F4: once a list is known to have finished, what the block showed of it while it was worked
+/// through is past, before its last read is asked for: that read can wait long for its turn.
+#[test]
+fn c88_a_finished_lists_rows_are_past_before_its_last_read() {
+    let dir = temp_dir("c88-last-read");
+    let c = ctx(1, 5);
+    write(&path(&dir, c), json!([{ "request": 9515, "submitting_session": 5, "job": 115, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+    let working = Arc::new(AtomicBool::new(true));
+    let coord = Arc::new(std::sync::OnceLock::<Arc<(Mutex<Coord>, Condvar)>>::new());
+    let during = Arc::new(Mutex::new(Vec::<Vec<String>>::new())); // the block's rows as each last read is asked for
+    let mut ops = StubOps::base();
+    {
+        let working = working.clone();
+        ops.on_queue = Box::new(move |_| Ok(if working.load(Ordering::SeqCst) { vec![qitem(job(115), QueueState::BatchWorking { added: 0, total: 1 })] } else { vec![] }));
+    }
+    {
+        let (working, coord, during) = (working.clone(), coord.clone(), during.clone());
+        ops.on_lines = Box::new(move |_, _| {
+            if working.load(Ordering::SeqCst) { return Ok(vec![row(0, BatchLineProgress::Waiting)]); }
+            during.lock().unwrap().push(words(&composed(&coord.get().unwrap().0.lock().unwrap(), c)));
+            Ok(vec![row(0, BatchLineProgress::Done { album: album(54) })])
+        });
+    }
+    let ops = Arc::new(ops);
+    let worker = BatchWorker::new(ops.clone(), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
+    assert!(coord.set(worker.shared.clone()).is_ok());
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| words(&worker.view(c)) == ["S0: Wren Hollow · Waiting"], "shown while worked through");
+    working.store(false, Ordering::SeqCst);
+    wait_until(|| words(&worker.view(c)) == ["S0: Wren Hollow · On the list"], "its result");
+    // (A look at the queue from just before it finished can read its rows once more; not again.)
+    let during = during.lock().unwrap().clone();
+    assert_eq!(during.last(), Some(&vec![]), "{during:?}");
+    assert_eq!(ops.soon.load(Ordering::SeqCst), 1, "drawn so a little later: not a flicker at every list's end");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}

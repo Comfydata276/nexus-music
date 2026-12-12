@@ -73,6 +73,8 @@ trait BatchOps: Send + Sync {
     fn lookup(&self, line: &BatchLine, singles: bool) -> Result<Option<MusicBrainzId>, String>;
     fn wake_queue(&self);
     fn on_view(&self);
+    /// Draw the block again in a second: an ordinary last read has ended by then, and its rows never blink.
+    fn on_view_soon(&self);
     fn on_error(&self, ctx: Context, err: RequestError);
 }
 struct RealOps;
@@ -85,6 +87,7 @@ impl BatchOps for RealOps {
     fn lookup(&self, line: &BatchLine, singles: bool) -> Result<Option<MusicBrainzId>, String> { line.resolve_on_device(crate::musicbrainz::service(), singles) }
     fn wake_queue(&self) { super::queue::WORKER.wake(); }
     fn on_view(&self) { crate::controller::post(|ctl| ctl.server_batch_changed()); }
+    fn on_view_soon(&self) { crate::controller::post(|_| slint::Timer::single_shot(Duration::from_secs(1), || RealOps.on_view())); }
     fn on_error(&self, ctx: Context, err: RequestError) { crate::controller::post(move |ctl| ctl.batch_error(ctx, err)); }
 }
 
@@ -389,6 +392,8 @@ impl Pass<'_> {
         if self.shared.0.lock().unwrap().held.get(&job).is_some_and(|h| h.next > Instant::now()) { return Ok(()); }
         let progress = match self.ops.after(self.ctx, job) { Ok(p) => p, Err(e) => return self.handle_err(list, job, e) };
         if progress == Progress::Working { return self.attend_live(list, job, 4, true); }
+        // What the block showed of it while it was worked through is past, however long its last read waits.
+        if self.shared.0.lock().unwrap().view.take_if(|(_, v)| v.job == Some(job)).is_some() { self.ops.on_view_soon(); }
         let rows = match self.ops.batch_lines(self.ctx, job) {
             Ok(rows) => Some(rows),
             // C83: a read that may pass keeps the list (and its playlist fills) for the next pass.
@@ -399,8 +404,6 @@ impl Pass<'_> {
                 let held = st.held.entry(job).or_insert(Held { ctx: self.ctx, since: now, reads: 0, next: now });
                 (held.next, held.reads) = (now + (self.waits.0 * 2u32.saturating_pow(held.reads)).min(self.waits.1), held.reads + 1);
                 if !app_batch_give_up(held.since.elapsed().as_secs(), held.reads) {
-                    // What the block showed of it while it was worked through is past.
-                    if st.view.as_ref().is_some_and(|(_, v)| v.job == Some(job)) { st.view = None; }
                     drop(st);
                     return { self.ops.on_view(); Ok(()) };
                 }
@@ -682,6 +685,7 @@ mod tests {
         on_view_cb: Box<dyn Fn() + Send + Sync>,
         errors: Mutex<Vec<(Context, RequestError)>>,
         wakes: AtomicU64,
+        soon: AtomicU64,
     }
 
     impl StubOps {
@@ -705,6 +709,7 @@ mod tests {
                 on_view_cb: Box::new(|| {}),
                 errors: Mutex::new(Vec::new()),
                 wakes: AtomicU64::new(0),
+                soon: AtomicU64::new(0),
             }
         }
     }
@@ -718,6 +723,7 @@ mod tests {
         fn lookup(&self, line: &BatchLine, s: bool) -> Result<Option<MusicBrainzId>, String> { (self.on_lookup)(line, s) }
         fn wake_queue(&self) { self.wakes.fetch_add(1, Ordering::SeqCst); }
         fn on_view(&self) { (self.on_view_cb)(); }
+        fn on_view_soon(&self) { self.soon.fetch_add(1, Ordering::SeqCst); }
         fn on_error(&self, ctx: Context, err: RequestError) { self.errors.lock().unwrap().push((ctx, err)); }
     }
 
