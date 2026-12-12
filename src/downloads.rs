@@ -52,6 +52,8 @@ pub struct Downloads {
     /// Oldest first.
     entries: Vec<Entry>,
     files: HashMap<String, String>,
+    /// Names found cut short at load. Even for converted audio, don't take these as unlisted arrivals.
+    damaged: Arc<HashSet<String>>,
     /// Playlists downloaded as a whole (their ids, or "liked" for Liked songs), so songs
     /// added to them later are downloaded too.
     collections: Vec<String>,
@@ -183,7 +185,13 @@ impl Downloads {
             }
             elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| there.is_file())
         };
-        entries.retain(|entry| place(entry).is_some());
+        let mut damaged = HashSet::new();
+        entries.retain(|entry| {
+            let Some(path) = place(entry) else { return false };
+            let valid = path.metadata().is_ok_and(|meta| whole(meta.len(), entry.bytes));
+            if !valid { damaged.insert(entry.file.clone()); }
+            valid
+        });
         // Fetches that were cut short by the app closing: only of the shapes the app writes
         // (`<id>.<extension>.<attempt>.part`, since 0.29), or a bare `<file>.part` (before)
         // for a file the list names. A browser's unfinished `….part` there is the person's.
@@ -208,6 +216,7 @@ impl Downloads {
             dir,
             entries,
             files,
+            damaged: Arc::new(damaged),
             collections,
             jobs: Vec::new(),
             under_way: HashMap::new(),
@@ -848,12 +857,16 @@ impl FetchFailure {
     }
 }
 
+fn whole(bytes: u64, known: u64) -> bool {
+    bytes > 0 && (known == 0 || bytes == known)
+}
+
 fn fetch(
     client: &Client,
     dir: &Path,
     song: &Song,
     quality: u32,
-    attempt: u64,
+    damaged: &HashSet<String>,
     progress: &AtomicU32,
     cancel: &AtomicBool,
 ) -> Result<Fetched, FetchFailure> {
@@ -873,16 +886,20 @@ fn fetch(
     if stem.is_empty() {
         return Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "unexpected song id"));
     }
-    let file = format!("{stem}.{extension}");
-    // Each go has a file of its own to arrive in, never another's, whatever account or turn
-    // it was asked for in (W7c item 5): numbered by this process, not by the list.
-    static STAGED: AtomicU64 = AtomicU64::new(1);
-    let _ = attempt;
-    let temp = dir.join(format!("{file}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
-    // There already (it arrived as the app closed, unlisted): never written over, so not fetched.
-    if let Some(bytes) = fs::metadata(dir.join(&file)).ok().map(|meta| meta.len()).filter(|bytes| *bytes > 0) {
-        return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created: false });
+    // Only an original has a known size. Never replace a file of the person's. If the
+    // usual name holds a short file, a whole copy can land beside it and survive a restart.
+    let known = if original { song.size } else { 0 };
+    let mut file = format!("{stem}.{extension}");
+    for candidate in [file.clone(), format!("{stem}.recovered.{extension}")] {
+        file = candidate;
+        let Ok(meta) = fs::metadata(dir.join(&file)) else { break };
+        if meta.is_file() && !damaged.contains(&file) && whole(meta.len(), known) {
+            return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
+        }
     }
+    // Each go has its own name to arrive in, in the same shape the next start clears.
+    static STAGED: AtomicU64 = AtomicU64::new(1);
+    let temp = dir.join(format!("{stem}.{extension}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
     // Check the destination before asking for audio. An unplugged drive can affect a whole album.
     let mut out = fs::File::create(&temp).map_err(FetchFailure::write)?;
     let (mut body, length) = match client.open_stream(&url, None) {
@@ -916,6 +933,7 @@ fn fetch(
     drop(out);
     let copied = copied.and_then(|()| match bytes {
         0 => Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "The server sent nothing.")),
+        _ if !whole(bytes, known) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
         // Cancelled as the last of it arrived: it isn't wanted, whole or not.
         _ if cancel.load(Ordering::Relaxed) => Err(FetchFailure::Cancelled),
         _ => Ok(()),
@@ -924,7 +942,11 @@ fn fetch(
         let _ = fs::remove_file(&temp);
         return Err(reason);
     }
-    let created = publish(&temp, &dir.join(&file)).map_err(FetchFailure::write)?;
+    let name = dir.join(&file);
+    let created = publish(&temp, &name).map_err(FetchFailure::write)?;
+    if !created && !name.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
+        return Err(FetchFailure::failed(FaultShape::Write, "Another file has that name in the downloads folder."));
+    }
     Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created })
 }
 
@@ -1131,12 +1153,12 @@ impl Controller {
             // Show it as on its way straight off.
             self.mark_download(&song.id);
             let (client, dir, covers) = (client.clone(), dir.clone(), covers.clone());
-            let dir = dir.clone();
+            let damaged = self.downloads.borrow().damaged.clone();
             self.download_pool.spawn(move || {
                 let result = if cancel.load(Ordering::Relaxed) {
                     Err(FetchFailure::Cancelled)
                 } else {
-                    fetch(&client, &dir, &song, quality, attempt, &progress, &cancel)
+                    fetch(&client, &dir, &song, quality, &damaged, &progress, &cancel)
                 };
                 if result.is_ok() && !song.cover_art.is_empty() {
                     // Have the artwork on disk too, for when the server can't be reached.
@@ -2601,6 +2623,54 @@ mod tests {
         assert!(ctl.downloads.borrow().trouble().is_empty());
         assert!(ctl.saver.flush());
         ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unlisted_short_original_is_neither_counted_nor_overwritten() {
+        let dir = folder("short");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            let body = if target.contains("id=bad") { "cut" } else { "audio" };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        let client = Client::new(&address, "walker", "p");
+        let get = |id, size, quality| {
+            let mut song = entry(id, "", size).song;
+            song.size = size;
+            fetch(&client, &dir, &song, quality, &HashSet::new(), &AtomicU32::default(), &AtomicBool::default())
+        };
+        for (id, short) in [("short", "ab"), ("empty", "")] {
+            let name = dir.join(format!("{id}.flac"));
+            fs::write(&name, short).unwrap();
+            let good = get(id, 5, 0).ok().unwrap();
+            assert_eq!(fs::read(dir.join(&good.entry.file)).unwrap(), b"audio");
+            assert_eq!(fs::read(&name).unwrap(), short.as_bytes(), "could belong to someone else");
+            assert!(!get(id, 5, 0).ok().unwrap().created, "another start before the list was saved");
+        }
+        assert!(get("bad", 5, 0).is_err());
+        assert!(!dir.join("bad.flac").exists());
+        fs::write(dir.join("unknown.flac"), "some").unwrap();
+        fs::write(dir.join("converted.mp3"), "some").unwrap();
+        assert!(!get("unknown", 0, 0).ok().unwrap().created);
+        assert!(!get("converted", 500, 128).ok().unwrap().created);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_listed_download_cut_short_is_not_counted_on_start() {
+        let dir = folder("listed-short");
+        let mut good = entry("good", "good.mp3", 3);
+        good.song.size = 50; // converted, so the server's original length doesn't apply
+        fs::write(index_file(&dir, "a"), list(&[good, entry("cut", "cut.flac", 5)])).unwrap();
+        fs::write(dir.join("good.mp3"), "abc").unwrap();
+        fs::write(dir.join("cut.flac"), "abc").unwrap();
+        let downloads = Downloads::load(dir.clone(), "a");
+        assert!(downloads.has("good"));
+        assert!(!downloads.has("cut"));
         let _ = fs::remove_dir_all(dir);
     }
 
