@@ -8,7 +8,8 @@
 //! ask was made against ([`rule`]). [`steer`] is the asking side: what makes a state fresh
 //! enough to act on, and what to conclude when no answer comes. What may be asked is in
 //! [`command`]; [`moving`] is music going from one device to another; and [`news`] is a
-//! device saying, unasked, that it has changed.
+//! device saying, unasked, that it has changed. [`follow`] is a locked phone showing what
+//! the PC it follows is playing, with that PC's Play, Pause and Next.
 //!
 //! Nothing here has a clock, a source of randomness, a connection or a player. An app
 //! hands in the time (milliseconds, on a clock that **goes on counting while the device
@@ -19,6 +20,7 @@ pub mod bind;
 pub mod command;
 pub mod device;
 pub mod find;
+pub mod follow;
 pub mod frame;
 pub mod host;
 pub mod look;
