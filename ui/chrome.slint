@@ -1517,9 +1517,9 @@ export component ConnectPanel inherits Rectangle {
                         opacity: device.ready || device.update != "" ? 1 : 0.55;
                         accessible-role: button;
                         accessible-label: device-row.qualified-name + ", " + device.about + (device.update == "" ? "" : ". " + device.update);
-                        accessible-action-default => { if device.ready && !device.selected { Linked.choose(device.place); } }
+                        accessible-action-default => { if !Linked.rows-held && device.ready && !device.selected { Linked.choose(device.place); } }
                         row := TouchArea {
-                            enabled: device.ready && !device.selected;
+                            enabled: !Linked.rows-held && device.ready && !device.selected;
                             mouse-cursor: pointer;
                             clicked => { Linked.choose(device.place); }
                         }
@@ -1562,6 +1562,7 @@ export component ConnectPanel inherits Rectangle {
                         IconButton {
                             icon: Icons.pause-fill;
                             label: "Pause " + device-row.qualified-name;
+                            enabled: !Linked.rows-held;
                             clicked => { Linked.pause(device.place); }
                         }
                     }
@@ -1589,7 +1590,8 @@ component HostRowView inherits Rectangle {
     in property <bool> away;
     callback clicked;
 
-    property <bool> can-click: (root.device.tappable || root.away) && !root.device.moving && !root.top;
+    property <bool> can-click: (root.device.tappable || root.away) && !root.device.moving && !root.top
+        && (!Linked.rows-held || (!root.away && root.device.place == ""));
     height: root.device.update == "" && root.device.about == "" ? 44px : root.device.update == "" ? 54px : 78px;
     background: (row.has-hover || keys.has-focus) && root.can-click ? Theme.hover : transparent;
     border-radius: 7px;

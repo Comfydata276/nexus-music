@@ -1263,6 +1263,10 @@ impl Controller {
                 post(|ctl| ctl.resume_shared_queue_if_running());
             }
             self.link.devices.borrow_mut().clear();
+            let linked = self.ui.global::<ui::Linked>();
+            linked.set_play_on(ModelRc::default());
+            linked.set_not_here(ModelRc::default());
+            linked.set_devices(ModelRc::default());
             self.playback.borrow_mut().link_source = None;
             self.link.host_presses.borrow_mut().pending.clear();
             // (Nothing said under one account, kept or waiting, is shown under the next.)
@@ -1360,7 +1364,8 @@ impl Controller {
             device.advance_host_view(now_ms);
             self.link_show_press_outcomes();
         }
-        self.paint_link(now_ms, one_host(), &authorized);
+        let hold = !self.settings.borrow().offline && self.link.account.get().is_some_and(crate::nexus::hold_connect_rows);
+        self.paint_link(now_ms, one_host(), &authorized, hold);
         // C58 (V4): a repaint when the Full kept under a summary reaches its bound, so the
         // rows that look live stop being painted then even if nothing else arrives.
         let deadline = host_view_deadline(&device.borrow(), now_ms).into_iter()
@@ -1389,9 +1394,10 @@ impl Controller {
         }
     }
 
-    fn paint_link(self: &Rc<Self>, now_ms: u64, following_mode: bool, authorized: &dyn Fn(LivePeer, u64) -> bool) {
+    fn paint_link(self: &Rc<Self>, now_ms: u64, following_mode: bool, authorized: &dyn Fn(LivePeer, u64) -> bool, hold: bool) {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
+        global.set_rows_held(hold);
         let (rows, selection, selected, view, summary, steering_words, measured_volume, fresh_volume) = {
             let device = device.borrow();
             let pending_slider = self.link.slider_press.get()
@@ -1486,7 +1492,10 @@ impl Controller {
         } else {
             *self.link.rows.borrow_mut() = keys;
         }
-        if !global.get_devices().iter().eq(list.iter().cloned()) {
+        // A retained row is for display alone. Never route a press through a stale place.
+        if hold {
+            self.link.rows.borrow_mut().clear();
+        } else if !global.get_devices().iter().eq(list.iter().cloned()) {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
         let before = self.link.steering.replace(steering);
@@ -1670,10 +1679,10 @@ impl Controller {
         global.set_plays_here(lines.plays_here.into());
         global.set_here_tappable(lines.here_tappable);
         global.set_here_moving(lines.here_moving);
-        if let Some(model) = rows_in_place(&global.get_play_on(), play_on) {
+        if !global.get_rows_held() && let Some(model) = rows_in_place(&global.get_play_on(), play_on) {
             global.set_play_on(model);
         }
-        if let Some(model) = rows_in_place(&global.get_not_here(), not_here) {
+        if !global.get_rows_held() && let Some(model) = rows_in_place(&global.get_not_here(), not_here) {
             global.set_not_here(model);
         }
         global.set_trouble(lines.trouble.into());
@@ -3204,8 +3213,40 @@ mod tests {
         }
 
         fn paint(&self, at: u64) {
-            self.ctl.paint_link(at, self.following, &|known, _| known == self.peer);
+            self.ctl.paint_link(at, self.following, &|known, _| known == self.peer, false);
         }
+    }
+
+    #[test]
+    fn c93_connect_keeps_the_list_but_no_live_targets_during_a_short_line_loss() {
+        with_player_window(|ctl| {
+            let rig = C50Window::new(ctl, true);
+            let linked = ctl.ui.global::<ui::Linked>();
+            let line = rig.peer.line;
+            rig.device.borrow_mut().host_heard(Heard::Word { line, word: nexus_core::nexus::line::Word {
+                n: 2, device: None, act: None, away: false, car: false, seen: 0,
+            } }, 110);
+            ctl.link.devices.borrow_mut().push(DeviceRow {
+                id: 2, name: "Pocket".into(), kind: DeviceKind::Phone, this_one: false, session: Some(2),
+                seen: String::new(), can_force_out: false, working: false,
+            });
+            rig.paint(111);
+            let before = linked.get_play_on().iter().collect::<Vec<_>>();
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].name, "Pocket");
+            rig.device.borrow_mut().close(line, 120);
+            // Core still says Linking during the short loss. No peer is authorised.
+            ctl.paint_link(121, true, &|_, _| false, true);
+            assert!(linked.get_rows_held());
+            assert_eq!(linked.get_play_on().iter().collect::<Vec<_>>(), before);
+            assert_eq!(linked.get_not_here().row_count(), 0);
+            assert!(ctl.link.rows.borrow().is_empty());
+            // Once the reason is known, the old rows no longer stand behind it.
+            ctl.paint_link(3121, true, &|_, _| false, false);
+            assert!(!linked.get_rows_held());
+            assert_eq!(linked.get_play_on().row_count(), 0);
+            assert_eq!(linked.get_not_here().row_count(), 1);
+        });
     }
 
     /// F16 second closing round (M2, M3, M4) on Windows: a kept press notice stays until read
