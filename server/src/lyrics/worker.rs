@@ -13,6 +13,7 @@ use super::{index::{Counts, Index}, source::{Failure, Reader}};
 
 const DAY: u64 = 86400;
 const BRISBANE: u64 = 10 * 3600;
+const PAUSE: u64 = 2 * 3600;
 const MISSING: u64 = 5 * 3600 + 15 * 60;
 const RECENT: u64 = MISSING + 4 * 3600;
 const POLL: u64 = 300;
@@ -63,7 +64,16 @@ impl Shared {
 pub fn pause(now: u64) -> u64 {
     let local = (now + BRISBANE) % DAY;
     let end = 4 * 3600 + 900;
-    if (7200..end).contains(&local) { end - local } else { 0 }
+    if (PAUSE..end).contains(&local) { end - local } else { 0 }
+}
+
+// A poll can straddle a daily boundary. Wake to check local work then,
+// keeping the next upstream scan on its original five-minute schedule.
+fn idle_seconds(now: u64, check: u64) -> u64 {
+    let local = (now + BRISBANE) % DAY;
+    let poll = check.saturating_sub(now);
+    [PAUSE, MISSING, RECENT].into_iter().find(|&at| at > local)
+        .map_or(poll, |at| poll.min(at - local))
 }
 
 fn missing_due(now: u64, added: u64) -> u64 {
@@ -175,7 +185,7 @@ impl Worker {
             }
             let Some(due) = due else {
                 *failures = 0;
-                self.wait(check.saturating_sub(self.now())).await;
+                self.wait(idle_seconds(self.now(), check)).await;
                 continue;
             };
             let answer = self.reader.lyrics(&due.id).await;

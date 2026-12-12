@@ -40,3 +40,16 @@ fn rebuild_is_a_single_pending_request() {
     let disabled = Shared::new("off");
     assert!(!disabled.queue());
 }
+
+#[test]
+fn an_idle_worker_wakes_on_the_boundary_without_polling_more_often() {
+    for (hour, minute) in [(2, 0), (5, 15), (9, 15)] {
+        let at = local(hour, minute);
+        assert_eq!(idle_seconds(at - 23, at + 60), 23);
+        assert_eq!(idle_seconds(at - 23, at - 10), 13);
+        assert_eq!(idle_seconds(at, at + POLL), POLL);
+    }
+    let now = local(13, 0);
+    assert_eq!(idle_seconds(now, now - 1), 0);
+    assert_eq!(idle_seconds(now, now + POLL), POLL);
+}
