@@ -187,8 +187,21 @@ struct Coord {
     held: HashMap<JobId, Held>,
     watch: HashMap<(JobId, u16), SystemTime>,
     looked: Option<SystemTime>,
-    /// The sign-in whose lists the three above are about: job numbers are each server's own.
+    // Attendance is separate from timing a late lookup. A closed row keeps its verdict
+    // while the server adds the other albums. True once we have seen the row close here.
+    here: HashMap<(JobId, u16), bool>,
+    last_attempt: Option<SystemTime>,
+    /// The sign-in whose lists the above are about: job numbers are each server's own.
     owner: Option<Context>,
+}
+impl Coord {
+    fn attending(&mut self, now: SystemTime) {
+        if self.last_attempt.replace(now).is_some_and(|last|
+            now.duration_since(last).is_ok_and(|gap| gap.as_secs() >= nexus_core::nexus::requests::RESOLUTION_WAIT_SECONDS))
+        {
+            self.here.retain(|_, closed| *closed);
+        }
+    }
 }
 /// C88: a finished list whose last read keeps failing, and its own time for the next, whatever wakes the worker.
 struct Held { ctx: Context, since: Instant, reads: u32, next: Instant }
@@ -403,6 +416,8 @@ impl Pass<'_> {
         }
     }
     fn fetch_queue(&mut self) -> Result<Option<HashMap<JobId, QueueState>>, String> {
+        // A failed attempt still means this PC was here.
+        self.shared.0.lock().unwrap().attending(SystemTime::now());
         match self.ops.queue(self.ctx) {
             Ok(items) => Ok(Some(items.into_iter().map(|i| (i.job, i.state)).collect())),
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; Ok(None) }
@@ -459,6 +474,12 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
+        {
+            let mut st = self.shared.0.lock().unwrap();
+            for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
+                st.here.insert((job, row.index), false);
+            }
+        }
         self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows, |i| self.saw_wait(job, i)), job: Some(job), ..View::default() });
         if flush_now { self.flush_view(true); }
         // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
@@ -493,16 +514,16 @@ impl Pass<'_> {
     fn watched(&self, job: JobId, rows: &[BatchLineView], index: u16) -> u64 {
         let (mut st, now) = (self.shared.0.lock().unwrap(), SystemTime::now());
         if st.looked.is_some_and(|t| now.duration_since(t).map_or(true, |gap| gap.as_secs() > APP_BATCH_WATCH_GAP_SECS)) { st.watch.clear(); }
+        st.attending(now);
         st.looked = Some(now);
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) { st.watch.entry((job, row.index)).or_insert(now); }
         st.watch.get(&(job, index)).and_then(|t| now.duration_since(*t).ok()).map_or(0, |d| d.as_secs())
     }
     fn saw_wait(&self, job: JobId, index: u16) -> bool {
-        // The server may have finished during sleep, with no new lookup
-        // here to reset the watch. A whole resolution window went by unseen.
-        let st = self.shared.0.lock().unwrap();
-        st.watch.contains_key(&(job, index)) && st.looked.is_some_and(|at|
-            at.elapsed().is_ok_and(|gap| gap.as_secs() < nexus_core::nexus::requests::RESOLUTION_WAIT_SECONDS))
+        let mut st = self.shared.0.lock().unwrap();
+        let Some(closed) = st.here.get_mut(&(job, index)) else { return false };
+        *closed = true;
+        true
     }
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
@@ -541,7 +562,11 @@ impl Pass<'_> {
             Progress::Working => unreachable!(),
         };
         let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r, |i| self.saw_wait(job, i)));
-        self.shared.0.lock().unwrap().watch.retain(|(j, _), _| *j != job);
+        {
+            let mut st = self.shared.0.lock().unwrap();
+            st.watch.retain(|(j, _), _| *j != job);
+            st.here.retain(|(j, _), _| *j != job);
+        }
         let saved = &list[idx];
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");
@@ -648,7 +673,7 @@ impl BatchWorker {
                     };
                     if let Some(c) = st.desired {
                         st.ended.retain(|(o, _, _)| o.same_session(c));
-                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { loaded = None; st.held.clear(); st.watch.clear(); }
+                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { loaded = None; st.held.clear(); st.watch.clear(); st.here.clear(); st.last_attempt = None; }
                     }
                     if cleared { (backoff, in_err) = (error_wait, false); }
                     let target = st.desired.zip(st.folder.clone());
