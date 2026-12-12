@@ -24,10 +24,18 @@ pub enum Failure {
     Oversized,
     Maintenance,
     Cache,
+    Damaged,
+}
+
+pub fn damaged(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(error.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase))
 }
 
 impl From<rusqlite::Error> for Failure {
-    fn from(_: rusqlite::Error) -> Self { Self::Cache }
+    fn from(error: rusqlite::Error) -> Self {
+        if damaged(&error) { Self::Damaged } else { Self::Cache }
+    }
 }
 
 #[derive(Deserialize, PartialEq, Eq)]

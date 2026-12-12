@@ -2741,6 +2741,8 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   assert.match(page.from("lyrics-status").textContent, /queued/i);
   for (const [problem, message] of [
     ["mismatch", /reader may see fewer songs/i],
+    ["damaged", /index is damaged/i],
+    ["search_error", /search failed/i],
     ["oversized", /single song/i],
   ]) {
     state = problem;

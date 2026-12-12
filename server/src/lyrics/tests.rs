@@ -264,3 +264,36 @@ fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
         assert_eq!(index.next(12).unwrap().unwrap().id, "a");
     }
 }
+
+#[tokio::test]
+async fn a_failed_search_cannot_leave_the_admin_status_current() {
+    let (service, _rig) = prepared();
+    let path = service.location.as_ref().unwrap().0.join("lyrics-index.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DROP TABLE matches", []).unwrap();
+    drop(db);
+    assert!(service.search("copper kites".into()).await.hits.is_empty());
+    assert_eq!(service.status().state, "search_error");
+    std::fs::write(&path, b"damaged index").unwrap();
+    assert!(service.search("copper kites".into()).await.hits.is_empty());
+    assert_eq!(service.status().state, "damaged");
+    assert!(!service.rebuild());
+    assert_eq!(std::fs::read(&path).unwrap(), b"damaged index");
+}
+
+#[tokio::test]
+async fn damage_stops_the_worker_without_replacing_the_file_or_contacting_the_reader() {
+    use super::{source::Reader, worker::{Shared, Worker}};
+    use std::sync::Arc;
+    let rig = Rig::new();
+    let file = rig.0.join("lyrics-index.db");
+    std::fs::write(&file, b"not a database").unwrap();
+    let shared = Arc::new(Shared::new("starting"));
+    let clock: crate::accounts::session::Clock = Arc::new(|| 0);
+    let reader = Reader::fake(clock.clone(), Box::new(|_, _| panic!("unexpected request")));
+    let worker = Worker { dir: rig.0.clone(), reader, clock, shared: shared.clone() };
+    tokio::time::timeout(Duration::from_secs(2), worker.run()).await.unwrap();
+    assert_eq!(shared.status().state, "damaged");
+    assert_eq!(shared.status().retry_at, 0);
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a database");
+}

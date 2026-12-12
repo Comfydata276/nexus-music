@@ -83,9 +83,18 @@ up without a change to the song itself, so the worker revisits existing lyrics o
 
 Exclude `lyrics-index.db` and its SQLite companions from backups. They live beside
 `nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files
-can be recreated. If the cache is damaged, stop the service and move only that cache and
-its companions aside together before restarting. Leave the account database and state
-folder alone. Removing the reader mount stops lookups but leaves the cache on disk.
+can be recreated. Removing the reader mount stops lookups but leaves the cache on disk.
+
+**Recovering a damaged lyric index**
+
+1. Stop the Nexus server. Leave Navidrome, `nexus.db`, its copies and the state folder alone.
+2. Make a private folder outside the data and state folders. Move `lyrics-index.db` from
+   `NEXUS_DATA` into it along with any `lyrics-index.db-wal`, `lyrics-index.db-shm` and
+   `lyrics-index.db-journal` files. Keep them together. They contain library data.
+3. Check free space and that the Nexus service user can write to `NEXUS_DATA`. Restart
+   Nexus with the reader file mounted. Under **Navidrome → Lyric search**, refresh the
+   status and check the count rises and then reaches **Up to date**. Allow for the pause
+   and the usual fill time. **Rebuild index** is for a readable cache only.
 
 The optional `lyrics_search` capability is independent of device linking and Requests.
 Only a signed-in app session with a current music login can ask `POST /nexus/api/lyrics-search`.

@@ -7,7 +7,7 @@ mod worker;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::{path::{Path, PathBuf}, sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
+use std::{path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::Semaphore;
 use nexus_core::nexus::lyrics::{self, Answer};
 use crate::accounts::session::Accounts;
@@ -60,7 +60,7 @@ impl Lyrics {
 
     pub(crate) async fn search(&self, words: String) -> Answer {
         let Some(location) = self.location.clone() else { return Answer::default(); };
-        if !self.shared.ready.load(Ordering::Acquire) || lyrics::query_words(&words).is_none() {
+        if !self.shared.can_search() || lyrics::query_words(&words).is_none() {
             return Answer::default();
         }
         let Ok(slot) = self.readers.clone().try_acquire_owned() else { return Answer::default(); };
@@ -69,7 +69,21 @@ impl Lyrics {
             let _slot = slot;
             search::find(&location.0, &location.1, &words, deadline)
         }).await;
-        if !self.shared.ready.load(Ordering::Acquire) { return Answer::default(); }
-        result.ok().and_then(Result::ok).unwrap_or_default()
+        if !self.shared.can_search() { return Answer::default(); }
+        match result {
+            Ok(Ok(answer)) => {
+                self.shared.search_result(false);
+                answer
+            }
+            Ok(Err(error)) if source::damaged(&error) => {
+                self.shared.damage();
+                Answer::default()
+            }
+            _ => {
+                // An expired search is an ordinary local limit, not a broken index.
+                if Instant::now() < deadline { self.shared.search_result(true); }
+                Answer::default()
+            }
+        }
     }
 }

@@ -31,6 +31,8 @@ pub struct Shared {
     status: Mutex<Status>,
     pub ready: AtomicBool,
     requested: AtomicBool,
+    damaged: AtomicBool,
+    search_failed: AtomicBool,
     wake: Notify,
 }
 
@@ -38,17 +40,41 @@ impl Shared {
     pub fn new(state: &'static str) -> Self {
         Self {
             status: Mutex::new(Status { state, counts: Counts::default(), bytes: 0, last_list: 0, retry_at: 0 }),
+            damaged: AtomicBool::new(false), search_failed: AtomicBool::new(false),
             ready: AtomicBool::new(false), requested: AtomicBool::new(false), wake: Notify::new(),
         }
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if self.damaged.load(Ordering::Acquire) {
+            status.state = "damaged";
+            status.retry_at = 0;
+        } else if status.state == "current" && self.search_failed.load(Ordering::Acquire) {
+            status.state = "search_error";
+        }
+        status
+    }
+
+    pub fn can_search(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.damaged.load(Ordering::Acquire)
+    }
+
+    pub fn search_result(&self, failed: bool) {
+        self.search_failed.store(failed, Ordering::Release);
+    }
+
+    pub fn damage(&self) {
+        // A successful poll or a concurrent search cannot clear confirmed damage.
+        self.damaged.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 
     pub fn queue(&self) -> bool {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
-        if status.state != "current" || self.requested.swap(true, Ordering::AcqRel) { return false; }
+        if status.state != "current" || self.damaged.load(Ordering::Acquire)
+            || self.search_failed.load(Ordering::Acquire) || self.requested.swap(true, Ordering::AcqRel)
+        { return false; }
         status.state = "queued";
         self.wake.notify_one();
         true
@@ -126,6 +152,10 @@ impl Worker {
                     self.shared.ready.store(false, Ordering::Release);
                     ("denied", 900)
                 }
+                Err(Failure::Damaged) => {
+                    self.shared.damage();
+                    return;
+                }
                 Err(Failure::Cache) => {
                     self.shared.ready.store(false, Ordering::Release);
                     ("cache", 300)
@@ -145,7 +175,10 @@ impl Worker {
             let retry = self.now().saturating_add(seconds);
             self.shared.report(state, retry);
             // No rebuild or notification can bypass a Retry-After.
-            while self.now() < retry { self.wait(retry.saturating_sub(self.now())).await; }
+            while self.now() < retry {
+                if self.shared.damaged.load(Ordering::Acquire) { return; }
+                self.wait(retry.saturating_sub(self.now())).await;
+            }
         }
     }
 
@@ -155,6 +188,7 @@ impl Worker {
         let mut check = 0;
         let mut processed = 0u32;
         loop {
+            if self.shared.damaged.load(Ordering::Acquire) { return Ok(()); }
             let now = self.now();
             if pause(now) > 0 { return Err(Failure::Maintenance); }
             if now >= verify {
@@ -194,6 +228,7 @@ impl Worker {
                 continue;
             };
             let answer = self.reader.lyrics(&due.id).await;
+            if self.shared.damaged.load(Ordering::Acquire) { return Ok(()); }
             let now = self.now();
             match answer {
                 Ok(body) => {
