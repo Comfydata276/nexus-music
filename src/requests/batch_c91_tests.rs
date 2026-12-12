@@ -96,3 +96,64 @@ fn c91_a_song_not_reached_before_the_server_closed_it_is_neither_away_nor_failed
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn c91_cursor_rotates_lookups_without_putting_ready_sends_behind_them() {
+    let dir = temp_dir("ready-before-rotation");
+    let c = ctx(1,5);
+    let file = path(&dir,c);
+    write(&file, json!([{"request":8,"submitting_session":5,"job":8,"singles":false,
+        "lines":[line("A"),line("B")],"stopped_at":0,
+        "resolution":{"0":{"Ready":{"release":null,"sends":0}}}}]));
+    let mut ops = StubOps::base();
+    ops.on_after = Box::new(|_,_| Ok(Progress::Working));
+    ops.on_lines = Box::new(|_,_| Ok((0..2).map(|i| row(i, BatchLineProgress::NeedsResolution)).collect()));
+    let (tx,rx) = mpsc::channel();
+    let looked = tx.clone();
+    ops.on_lookup = Box::new(move |_,_| { looked.send("lookup").unwrap(); Ok(None) });
+    ops.on_resolve = Box::new(move |_,_,i,_| { if i == 0 { tx.send("answer").unwrap(); } Ok(()) });
+    let worker = start(ops);
+    worker.set_scope(Some(c),dir.clone());
+    assert_eq!(rx.recv_timeout(PATIENCE).unwrap(),"answer");
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn c91_restart_in_a_failing_list_gives_the_next_song_a_turn() {
+    for interrupt in [false, true] {
+        let dir = temp_dir("cursor");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([{"request":6,"submitting_session":5,"job":6,"singles":false,
+            "lines":[line("A"),line("B"),line("C"),line("D")],"resolution":{}}]));
+        let looked = Arc::new(Mutex::new(Vec::new()));
+        let snap = dir.join("during-first-lookup");
+        let launch = || {
+            let mut ops = StubOps::base();
+            ops.on_after = Box::new(|_, _| Ok(Progress::Working));
+            ops.on_lines = Box::new(|_, _| Ok((0..4).map(|i| row(i, BatchLineProgress::NeedsResolution)).collect()));
+            let looked = looked.clone();
+            let (file, snap) = (file.clone(), snap.clone());
+            ops.on_lookup = Box::new(move |l, _| {
+                looked.lock().unwrap().push(l.song.clone());
+                if interrupt && !snap.exists() { std::fs::copy(&file, &snap).unwrap(); }
+                Err("MusicBrainz's answer made no sense.".into())
+            });
+            let worker = start(ops);
+            worker.set_scope(Some(c), dir.clone());
+            worker
+        };
+        let worker = launch();
+        let count = 3;
+        wait_until(|| looked.lock().unwrap().len() >= count, "first lookup round");
+        drop(worker);
+        if interrupt { std::fs::copy(&snap, &file).unwrap(); }
+        let before = looked.lock().unwrap().len();
+        let worker = launch();
+        wait_until(|| looked.lock().unwrap().len() > before, "restarted");
+        drop(worker);
+        assert_eq!(looked.lock().unwrap()[before], if interrupt { "B" } else { "D" });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

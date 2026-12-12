@@ -401,7 +401,9 @@ fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
     {
         let mut st = worker.shared.0.lock().unwrap();
         st.held.insert(job(113), Held { ctx: a, since, reads: 29, next: Instant::now() + Duration::from_secs(3600) });
-        st.stopped_at.insert(job(114), 2);
+        let mut saved = read_list(&path(&dir, a)).unwrap();
+        saved[1].stopped_at = Some(2);
+        record_list(&path(&dir, a), &saved).unwrap();
     }
     worker.set_scope(Some(a), dir.clone());
     wait_until(|| queues.load(Ordering::SeqCst) >= 1, "A's lists looked at");
@@ -410,7 +412,7 @@ fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
     let before = queues.load(Ordering::SeqCst);
     worker.set_scope(Some(a), dir.clone());
     wait_until(|| queues.load(Ordering::SeqCst) >= before + 2, "and again");
-    let kept = { let st = worker.shared.0.lock().unwrap(); (st.held.get(&job(113)).map(|h| (h.since, h.reads)), st.stopped_at.get(&job(114)).copied()) };
+    let kept = { let st = worker.shared.0.lock().unwrap(); (st.held.get(&job(113)).map(|h| (h.since, h.reads)), read_list(&path(&dir, a)).unwrap()[1].stopped_at) };
     assert_eq!(kept, (Some((since, 29)), Some(2)), "kept for the same sign-in");
     worker.set_scope(Some(b), dir.clone());
     wait_until(|| looked.lock().unwrap().len() >= 3, "B's songs looked up");
