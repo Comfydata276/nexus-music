@@ -75,6 +75,18 @@ pub fn is_down(error: &str) -> bool {
     error.starts_with(UNREACHED) || error == BUSY || [429, 502, 503, 504].iter().any(|status| error == answered(*status))
 }
 
+/// C88: whether a list's look-ups go on this pass, from how the last ones went. One song's error
+/// leaves the rest alone; MusicBrainz itself down ([`is_down`]), or so many different songs failing
+/// in a row that it must be, stops them until the next pass.
+#[derive(Debug, Default)]
+pub struct LookUps { failed: u32 }
+impl LookUps {
+    pub const STOP_AFTER: u32 = 3;
+    pub fn stopped(&self) -> bool { self.failed >= Self::STOP_AFTER }
+    pub fn found(&mut self) { self.failed = 0; }
+    pub fn failed(&mut self, error: &str) { self.failed = if is_down(error) { Self::STOP_AFTER } else { self.failed + 1 }; }
+}
+
 /// A song that isn't in the library, and the album it could be had on.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1043,5 +1055,21 @@ mod tests {
         }
         assert!(is_down(BUSY));
         assert!(!is_down("not a MusicBrainz id"));
+    }
+
+    /// C88: three songs failing in a row stop a pass's look-ups, whatever their errors; one found
+    /// between starts the count again; MusicBrainz down stops them at once.
+    #[test]
+    fn look_ups_stop_after_three_failures_in_a_row_or_at_once_when_musicbrainz_is_down() {
+        let after = |answers: &[Result<(), &str>]| {
+            let mut ups = LookUps::default();
+            for answer in answers { match answer { Ok(()) => ups.found(), Err(error) => ups.failed(error) } }
+            ups.stopped()
+        };
+        let (bad, odd, down) = (Err("MusicBrainz answered with an error (500)."), Err("MusicBrainz's answer made no sense."), Err("Couldn't reach MusicBrainz. No route."));
+        assert!(!after(&[]) && !after(&[bad]) && !after(&[bad, odd]));
+        assert!(after(&[bad, odd, bad]));
+        assert!(!after(&[bad, odd, Ok(()), bad, bad]) && after(&[bad, Ok(()), bad, odd, bad]));
+        assert!(after(&[down]) && after(&[Ok(()), down]) && after(&[Err(BUSY)]));
     }
 }

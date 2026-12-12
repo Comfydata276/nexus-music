@@ -103,7 +103,7 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     for _cut_off in 0..2 {
         let mut list = read_list(&file).unwrap();
         let mut left = None;
-        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| { lookups.set(lookups.get() + 1); left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(8))) }, |release| {
+        settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| { lookups.set(lookups.get() + 1); left = Some(std::fs::read(&file).unwrap()); Ok(Some(mbid(8))) }, |release| {
             sent.push(release);
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
@@ -112,7 +112,7 @@ fn c83_a_line_cut_off_twice_is_given_up_and_reads_missed() {
     }
     assert_eq!(lookups.get(), 2, "one fresh look-up after the first cut-off, none after the second");
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| panic!("a third look-up"), |release| { sent.push(release); Ok(()) }).unwrap();
+    settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| panic!("a third look-up"), |release| { sent.push(release); Ok(()) }).unwrap();
     assert_eq!(sent, vec![None], "given up: an empty answer, once");
     let list = read_list(&file).unwrap();
     let lines = render_lines(&list[0], &[row(0, BatchLineProgress::NotFound)]);
@@ -164,19 +164,19 @@ fn c83_a_file_with_late_and_cut_off_lines_is_read_by_0_41_26() {
     ]));
     // S0: the server refuses the answer as late.
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| Ok(None), |_| Err(RequestError::Refused(Refusal::NotAllowed))).unwrap();
+    settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| Ok(None), |_| Err(RequestError::Refused(Refusal::NotAllowed))).unwrap();
     // S1: cut off, met again and cut off again (the file as each look-up left it); S2 the same,
     // then given up.
     for (index, cuts) in [(1u16, 2), (2, 2)] {
         for _ in 0..cuts {
             let mut list = read_list(&file).unwrap();
             let mut left = None;
-            settle(&file, &mut list, 0, index, 0, &mut false, |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(None) }, |_| Ok(())).unwrap();
+            settle(&file, &mut list, 0, index, 0, &mut LookUps::default(), |_, _| { left = Some(std::fs::read(&file).unwrap()); Ok(None) }, |_| Ok(())).unwrap();
             if let Some(left) = left { std::fs::write(&file, left).unwrap(); }
         }
     }
     let mut list = read_list(&file).unwrap();
-    settle(&file, &mut list, 0, 2, 0, &mut false, |_, _| Ok(None), |_| Ok(())).unwrap();
+    settle(&file, &mut list, 0, 2, 0, &mut LookUps::default(), |_, _| Ok(None), |_| Ok(())).unwrap();
     let old = v0_41_26::read_list(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(old.len(), 2, "both lists read");
     assert_eq!(old[1].job, Some(job(35)));

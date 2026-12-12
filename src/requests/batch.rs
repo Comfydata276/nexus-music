@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_core::bulk::Want;
 use nexus_core::http::STOPPED;
-use nexus_core::musicbrainz::is_down;
+use nexus_core::musicbrainz::LookUps;
 use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
@@ -105,6 +105,8 @@ struct Coord {
     held: HashMap<JobId, (Instant, u32)>,
     watch: HashMap<(JobId, u16), SystemTime>,
     looked: Option<SystemTime>,
+    /// C88: the line each list's look-ups last stopped at: the next pass starts after it.
+    stopped_at: HashMap<JobId, u16>,
 }
 struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHandle<()>> }
 
@@ -179,13 +181,13 @@ fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows:
 /// is `down`, the pass's others wait too. It is not a cut-off and leaves their count as it was.
 #[allow(clippy::too_many_arguments)]
 fn settle(
-    file: &Path, list: &mut [Saved], idx: usize, index: u16, watched_secs: u64, down: &mut bool,
+    file: &Path, list: &mut [Saved], idx: usize, index: u16, watched_secs: u64, down: &mut LookUps,
     lookup: impl FnOnce(&BatchLine, bool) -> Result<Option<MusicBrainzId>, String>,
     send: impl FnOnce(Option<MusicBrainzId>) -> Result<(), RequestError>,
 ) -> Result<(), String> {
     let (step, note) = app_batch_next(list[idx].resolution.get(&index), list[idx].note(index));
     let was = list[idx].note(index);
-    if *down && matches!(step, AppBatchStep::Lookup) { return if was.failed { Ok(()) } else { list[idx].set_note(index, Note { failed: true, ..was }); record_list(file, list) }; }
+    if down.stopped() && matches!(step, AppBatchStep::Lookup) { return if was.failed { Ok(()) } else { list[idx].set_note(index, Note { failed: true, ..was }); record_list(file, list) }; }
     list[idx].set_note(index, note);
     let (release, sends) = match step {
         AppBatchStep::Wait => return Ok(()),
@@ -196,9 +198,9 @@ fn settle(
             record_list(file, list)?;
             let line = list[idx].lines.get(usize::from(index)).ok_or_else(|| RequestError::UnexpectedAnswer.to_string())?.clone();
             match lookup(&line, list[idx].singles) {
-                Ok(release) => (release, 1),
+                Ok(release) => { down.found(); (release, 1) }
                 Err(stopped) if stopped == STOPPED => return Ok(()), // cut off, and met again as such
-                Err(error) => { *down = is_down(&error); list[idx].resolution.remove(&index); list[idx].set_note(index, Note { failed: true, ..note }); return record_list(file, list); }
+                Err(error) => { down.failed(&error); list[idx].resolution.remove(&index); list[idx].set_note(index, Note { failed: true, ..note }); return record_list(file, list); }
             }
         }
     };
@@ -330,12 +332,16 @@ impl Pass<'_> {
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
         self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(true); }
-        let mut down = false; // C83b: once MusicBrainz is, the pass's other look-ups wait for the next
-        for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
+        // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
+        let (mut down, last) = (LookUps::default(), self.shared.0.lock().unwrap().stopped_at.remove(&job));
+        let mut wanted: Vec<_> = rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution).collect();
+        wanted.sort_by_key(|r| last.is_some_and(|last| r.index <= last));
+        for row in &wanted {
             self.drain_inbox(list)?;
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
             let mut deferred = None;
+            let before = down.stopped();
             let watched = self.watched(job, &rows, row.index);
             settle(&self.file, list, idx, row.index, watched, &mut down, |l, s| self.ops.lookup(l, s), |rel| {
                 match self.ops.resolve(self.ctx, job, row.index, rel) {
@@ -343,6 +349,12 @@ impl Pass<'_> {
                     Err(e) => { deferred = Some(e); Err(RequestError::Transport(TransportError::Unreachable)) }
                 }
             })?;
+            if down.stopped() && !before {
+                self.shared.0.lock().unwrap().stopped_at.insert(job, row.index);
+                // The rest, waiting too, are noted in one write: the next list's turn is not kept waiting.
+                for r in &wanted { if !list[idx].resolution.contains_key(&r.index) { let note = list[idx].note(r.index); list[idx].set_note(r.index, Note { failed: true, ..note }); } }
+                record_list(&self.file, list)?;
+            }
             if let Some(err) = deferred {
                 self.handle_err(list, job, err)?;
                 if self.stopped || self.unreachable || !list.iter().any(|s| s.job == Some(job)) { return Ok(()); }
@@ -698,7 +710,7 @@ mod tests {
         }];
         record_list(&file, &list).unwrap();
         let expected = mbid(42);
-        settle(&file, &mut list, 0, 0, 0, &mut false, |line, singles| {
+        settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |line, singles| {
             assert_eq!(&line.song, "Song");
             assert!(singles);
             let disk = read_list(&file).unwrap();
@@ -709,12 +721,12 @@ mod tests {
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |result| {
+        settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| panic!("lookup repeated"), |result| {
             assert_eq!(result, Some(expected));
             Err(RequestError::Transport(TransportError::Unreachable))
         }).unwrap();
         let mut list = read_list(&file).unwrap();
-        settle(&file, &mut list, 0, 0, 0, &mut false, |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
+        settle(&file, &mut list, 0, 0, 0, &mut LookUps::default(), |_, _| panic!("lookup repeated"), |_| panic!("too many sends")).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1757,5 +1769,10 @@ mod tests {
     mod c85 {
         use super::*;
         include!("batch_c85_tests.rs");
+    }
+    /// C88: findings of the 12 Dec day read, with the same helpers.
+    mod c88 {
+        use super::*;
+        include!("batch_c88_tests.rs");
     }
 }
