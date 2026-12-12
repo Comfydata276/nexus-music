@@ -2705,3 +2705,43 @@ test("A2 fonts: the apps' two typefaces are subsets inside the hashed stylesheet
     assert.match(readFileSync(new URL("./" + licence, import.meta.url), "utf8"), /SIL OPEN FONT LICENSE Version 1\.1/);
   }
 });
+
+test("lyric status is passive, a cancelled rebuild does nothing and a confirmed one is only queued once", async () => {
+  const mock = adminStandIn();
+  let state = "current";
+  let rebuilds = 0;
+  const page = loadPage((path, options) => {
+    if (!path.startsWith("/nexus/api/admin/lyrics")) return mock.fetch(path, options);
+    assert.equal(options.headers["X-Nexus-Admin"], "1");
+    assert.deepEqual(JSON.parse(options.body), { head: { speaks: [1, 1], restore: 2 } });
+    if (path.endsWith("-rebuild")) {
+      assert.equal(options.headers["X-Nexus-Passive"], undefined);
+      rebuilds++;
+      state = "queued";
+    } else if (state === "current") {
+      assert.equal(options.headers["X-Nexus-Passive"], "1");
+    }
+    return doneListening({ state, last_list: 0, retry_at: 0,
+      counts: { total: 500, indexed: 480, missing: 19, skipped: 1, pending: 0 } });
+  });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.go("navidrome");
+  await settle();
+  assert.match(page.from("lyrics-status").textContent, /480 of 500/);
+  page.click("lyrics-rebuild");
+  assert.equal(page.from("lyrics-confirm").hidden, false);
+  page.click("lyrics-cancel");
+  assert.equal(rebuilds, 0);
+  page.click("lyrics-rebuild");
+  await page.click("lyrics-go");
+  assert.equal(rebuilds, 1);
+  assert.equal(page.from("lyrics-rebuild").hidden, true);
+  assert.match(page.from("lyrics-status").textContent, /queued/i);
+  state = "off";
+  await page.click("lyrics-check");
+  assert.match(page.from("lyrics-status").textContent, /off/i);
+  assert.equal(page.from("lyrics-rebuild").hidden, true);
+  await page.click("signout");
+  assert.equal(page.from("lyrics-status").textContent, "");
+});
