@@ -4132,3 +4132,32 @@ fn c91_waiting_for_one_device_does_not_hold_a_different_devices_batch() {
     assert!(queue_of(&server, &b).is_empty());
     lidarr.assert_no_write_overlap();
 }
+
+#[test]
+fn c91_single_keeps_its_turn_before_a_second_devices_import_while_first_waits() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("c91-priority", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let a = server.redeem(member, 2, "");
+    let b = server.sign_in(SignInCredential::Password {
+        email: a.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 3, "");
+    let offer = server.offer(&b);
+    let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    // Hold preparation until both contenders are queued. No placement until the first list's missing answer.
+    lidarr.hold_response(Some(("GET", "/api/v1/album/lookup?term=Glass%20Orchard%20Quillon%20Vane")));
+    let first = begun(server.call(&a, begin(1, Change::Batch { singles: false, lines: vec![
+        glass.clone(), BatchLine { album: String::new(), song: "Dusk".into(), ..glass.clone() }
+    ] })));
+    lidarr.wait_for_call("GET album/lookup?term=Glass%20Orchard%20Quillon%20Vane");
+    let other = begun(server.call(&b, begin(1, Change::Batch { singles: false, lines: vec![glass] })));
+    let single = begun(server.call(&b, begin(2, Change::Request { offer })));
+    lidarr.hold_response(None);
+    // Both want Glass Orchard. Only the first to run places it.
+    assert_eq!(server.done(&b, single), Completed::Requested { placed: true });
+    assert_eq!(server.done(&b, other), Completed::Batch);
+    assert!(matches!(server.call(&a, Call::ResolveBatchLine { job: first, index: 1, release: None }), Answer::BatchResolutionAccepted));
+    assert_eq!(server.done(&a, first), Completed::Batch);
+    lidarr.assert_no_write_overlap();
+}

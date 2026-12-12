@@ -2100,6 +2100,8 @@ impl Requests {
             // A device still answering a batch must not start a second five-minute
             // clock on its serial lookup loop. Other sessions can answer independently.
             // Active recovery still goes first, with one reservation per account.
+            // Only when the oldest job is parked (older than every eligible job)
+            // keep the old preference for the oldest single over another device’s batch.
             let mut query = db.prepare(
                 "WITH active AS (SELECT account, MIN(id) AS id FROM requests_jobs WHERE restore = ?1 AND stage IN (?4, ?5) GROUP BY account),
                  parked AS (SELECT j.account, j.session, j.id FROM requests_jobs j
@@ -2108,7 +2110,10 @@ impl Requests {
                  SELECT id, account, session, change, work, stage FROM requests_jobs WHERE id IN (
                     SELECT id FROM active
                     UNION ALL
-                    SELECT MIN(j.id) FROM requests_jobs j WHERE j.restore = ?1 AND j.stage < ?2
+                    SELECT CASE WHEN MIN(j.id) > (SELECT MIN(p.id) FROM parked p WHERE p.account = j.account)
+                        THEN COALESCE(MIN(j.id) FILTER (WHERE json_extract(CAST(j.change AS TEXT), '$.change') <> 'batch'), MIN(j.id))
+                        ELSE MIN(j.id) END
+                    FROM requests_jobs j WHERE j.restore = ?1 AND j.stage < ?2
                       AND j.account NOT IN (SELECT account FROM active)
                       AND (json_extract(CAST(j.change AS TEXT), '$.change') <> 'batch'
                         OR NOT EXISTS (SELECT 1 FROM parked p WHERE p.account = j.account
