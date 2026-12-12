@@ -1,0 +1,93 @@
+use super::{index::Index, search};
+use std::{collections::BTreeSet, path::PathBuf, time::{Duration, Instant}};
+
+struct Rig(PathBuf);
+impl Rig {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("lyrics-{:x}", u128::from_ne_bytes(*crate::accounts::setup::random().unwrap())));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn index(&self) -> Index { Index::open(&self.0, "fixture").unwrap() }
+
+    fn find(&self, query: &str) -> Vec<String> {
+        search::find(&self.0, "fixture", query, Instant::now() + Duration::from_secs(2))
+            .unwrap().hits.into_iter().map(|hit| hit.id).collect()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn ids(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn remembered_lines_rank_by_proximity_and_leave_each_song_in_once() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    let songs = [
+        ("a", "Copper kites skim the broken lilac viaduct"),
+        ("b", "Copper kites skim the lilac viaduct\nCopper kites skim the lilac viaduct"),
+        ("c", "A lantern’s hinge won’t hush the orchard\nCafé façades cradle naïve éclairs"),
+        ("d", "Copper kites drift apart under seven arches while we skim the lilac viaduct"),
+        ("e", "白い歯車が雲を縫う"),
+    ];
+    index.reconcile(&ids(&["a", "b", "c", "d", "e"]), "scan", 100).unwrap();
+    for (id, body) in songs { index.put(id, Some(body), 110, 200).unwrap(); }
+    for q in ["copper kites skim the lilac viaduct", "copper kites skim the lilac v",
+              "copper kites skim the lilac via", "copper kties skim the lilac viaduct",
+              "copper kites the lilac viaduct", "lilac kites skim the copper viaduct"] {
+        let hits = rig.find(q);
+        assert_eq!(hits.first().map(String::as_str), Some("b"), "{q}");
+        assert_eq!(hits.iter().filter(|id| *id == "b").count(), 1);
+        assert!(!hits.contains(&"d".to_string()));
+    }
+    assert_eq!(rig.find("lanterns hinge wont"), ["c"]);
+    assert_eq!(rig.find("cafe facades cradle naive eclairs"), ["c"]);
+    assert_eq!(rig.find("歯車が雲を"), ["e"]);
+    assert!(rig.find("copper").is_empty());
+    assert!(rig.find("copper copper copper").is_empty());
+    assert!(rig.find("copper OR * NOT (viaduct)").is_empty());
+    assert!(search::find(&rig.0, "different", "copper kites", Instant::now() + Duration::from_secs(2)).is_err());
+}
+
+#[test]
+fn changes_are_atomic_and_restarts_resume_the_queue() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    index.reconcile(&ids(&["a", "b"]), "first", 10).unwrap();
+    index.put("a", Some("mossy road"), 11, 1000).unwrap();
+    drop(index);
+    let mut index = rig.index();
+    assert_eq!(index.next(20).unwrap().unwrap().id, "b");
+    index.put("b", None, 20, 25).unwrap();
+    assert!(index.next(24).unwrap().is_none());
+    assert_eq!(index.next(25).unwrap().unwrap().id, "b");
+    index.put("b", Some("braided lighthouse"), 26, 999).unwrap();
+    assert_eq!(rig.find("braied lighthouse"), ["b"]);
+    index.put("b", Some("woven bridge"), 27, 999).unwrap();
+    assert!(rig.find("braided lighthouse").is_empty());
+    assert_eq!(rig.find("woven bridge"), ["b"]);
+    index.reconcile(&ids(&["b"]), "second", 30).unwrap();
+    assert!(rig.find("mossy road").is_empty());
+    index.rebuild().unwrap();
+    assert!(index.next(30).unwrap().is_some());
+    assert_eq!(rig.find("woven bridge"), ["b"]);
+    drop(index);
+    let another = Index::open(&rig.0, "different").unwrap();
+    assert_eq!(another.counts().unwrap().total, 0);
+    assert!(!rig.0.join("nexus.db").exists());
+}
+
+#[test]
+fn foreign_files_are_never_replaced() {
+    let rig = Rig::new();
+    let file = rig.0.join("lyrics-index.db");
+    std::fs::write(&file, b"something else").unwrap();
+    assert!(Index::open(&rig.0, "fixture").is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"something else");
+}
