@@ -3965,3 +3965,32 @@ fn c89_a_page_s_error_says_what_the_chip_says() {
     refuse(ctl, false);
     assert_eq!(notice(), "The rest of Liked songs isn't kept on this PC. It shows here once the server can be reached.");
 }
+
+/// C89: while the playlists have not been read, the side bar says why and not that there are
+/// none; read, they show, or it says there are none.
+#[test]
+fn c89_the_side_bar_claims_no_playlists_only_once_it_has_read_them() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let says = || ctl.ui.global::<ui::App>().get_playlists_note().to_string();
+    ctl.sync_offline();
+    assert_eq!(says(), "", "not read yet: nothing is claimed");
+    ctl.set_unreachable(true);
+    assert_eq!(says(), "Can't reach your server");
+    refuse(ctl, true);
+    assert_eq!(says(), "The music server didn't accept the sign-in");
+    refuse(ctl, false);
+    ctl.settings.borrow_mut().offline = true;
+    ctl.sync_offline();
+    assert_eq!(says(), "Offline mode is on");
+    ctl.settings.borrow_mut().offline = false;
+    ctl.set_unreachable(false);
+    ctl.reload_playlists();
+    rig.until("the playlists", |_| !ctl.playlists.borrow().is_empty());
+    rig.lib().deleted = true;
+    ctl.sidebar_changed();
+    rig.until("none any more", |_| ctl.playlists.borrow().is_empty());
+    assert_eq!(says(), "Playlists you create show up here.");
+    ctl.set_unreachable(true);
+    assert_eq!(says(), "Playlists you create show up here.", "read, and none: still so");
+}

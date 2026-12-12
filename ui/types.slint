@@ -235,6 +235,7 @@ export global App {
     callback search(text: string);
 
     in property <[PlaylistRef]> playlists;
+    in property <string> playlists-note; // in place of playlists
     callback new-playlist();
     // The + beside "Playlists" was clicked: offer to make one or import some.
     callback playlist-menu(x: length, y: length);

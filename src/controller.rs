@@ -4830,6 +4830,7 @@ impl Controller {
                 pinned: place(&p.id).is_some(),
             })
             .collect();
+        self.sync_playlists_note();
         // A search looks through them too.
         crate::search::set_playlists(
             playlists

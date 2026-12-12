@@ -291,6 +291,7 @@ impl Controller {
         // comes to say something else.
         self.close_stale_offline_menu();
         self.ui.global::<ui::Settings>().set_offline(manual);
+        self.sync_playlists_note();
         let (view, away, refused) = (self.ui.global::<ui::View>(), self.page_away.borrow(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst));
         view.set_error(reworded(&view.get_error(), &away, manual, refused).into());
         if view.get_liked_songs() { view.set_notice(reworded(&view.get_notice(), &away, manual, refused).into()); }

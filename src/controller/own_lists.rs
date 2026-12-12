@@ -595,6 +595,13 @@ impl Controller {
         self.arm_list_check();
     }
 
+    /// C89: the side bar says there are no playlists only once read; before, why not (as the chip).
+    pub(crate) fn sync_playlists_note(&self) {
+        let read = self.own_lists.lists.borrow().age_ms(SIDEBAR, 0).is_some();
+        let note = if read { "Playlists you create show up here." } else if self.is_offline() { self.offline_chip().title } else { "" };
+        self.ui.global::<ui::App>().set_playlists_note(note.into());
+    }
+
     /// An own change to the playlists (a rename, a new one, a deletion, songs added) is on its
     /// way to the server: no side bar reading asked before its answer is taken.
     pub(crate) fn sidebar_changing(&self) {
