@@ -16,10 +16,12 @@ fn empty_objects_mean_absence_but_invalid_answers_do_not() {
 #[test]
 fn only_the_named_non_admin_can_fill_the_index() {
     let good = serde_json::json!({"user":{"username":"reader","adminRole":false}});
-    assert!(reader_verified(&good, "reader"));
-    assert!(!reader_verified(&good, "someone"));
-    assert!(!reader_verified(&serde_json::json!({"user":{"username":"reader"}}), "reader"));
-    assert!(!reader_verified(&serde_json::json!({"user":{"username":"reader","adminRole":true}}), "reader"));
+    assert_eq!(verify_reply(Ok(good.clone()), "reader"), Ok(()));
+    assert_eq!(verify_reply(Err(Failure::BadItem), "reader"), Err(Failure::Denied));
+    assert_eq!(verify_reply(Err(Failure::Later(91)), "reader"), Err(Failure::Later(91)));
+    assert_eq!(verify_reply(Ok(good), "someone"), Err(Failure::Denied));
+    assert_eq!(verify_reply(Ok(serde_json::json!({"user":{"username":"reader"}})), "reader"), Err(Failure::Denied));
+    assert_eq!(verify_reply(Ok(serde_json::json!({"user":{"username":"reader","adminRole":true}})), "reader"), Err(Failure::Denied));
     assert_eq!(read_reply(200, Some(br#"{"subsonic-response":{"status":"failed","error":{"code":40}}}"#), None, 0), Err(Failure::Denied));
     assert_eq!(read_reply(429, None, Some("2000"), 0), Err(Failure::Later(2000)));
     assert_eq!(read_reply(503, None, Some("Fri, 02 Jan 1970 00:00:00 GMT"), 100), Err(Failure::Later(86300)));

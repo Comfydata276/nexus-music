@@ -72,8 +72,14 @@ fn read_reply(status: u16, raw: Option<&[u8]>, retry: Option<&str>, now: u64) ->
     }
 }
 
-fn reader_verified(r: &Value, name: &str) -> bool {
-    r["user"]["username"].as_str() == Some(name) && r["user"]["adminRole"].as_bool() == Some(false)
+fn verify_reply(reply: Result<Value, Failure>, name: &str) -> Result<(), Failure> {
+    match reply {
+        Ok(r) if r["user"]["username"].as_str() == Some(name)
+            && r["user"]["adminRole"].as_bool() == Some(false) => Ok(()),
+        // An unreadable identity must close access even on an hourly recheck.
+        Ok(_) | Err(Failure::BadItem) => Err(Failure::Denied),
+        Err(other) => Err(other),
+    }
 }
 
 fn append(ids: &mut BTreeSet<String>, page: &Value, count: usize) -> Result<usize, Failure> {
@@ -167,8 +173,8 @@ impl Reader {
 
     pub async fn verify(&mut self) -> Result<(), Failure> {
         let extra = format!("&username={}", encode(&self.name));
-        let r = self.ask("/rest/getUser", &extra, 16 * 1024).await?;
-        if reader_verified(&r, &self.name) { Ok(()) } else { Err(Failure::Denied) }
+        let reply = self.ask("/rest/getUser", &extra, 16 * 1024).await;
+        verify_reply(reply, &self.name)
     }
 
     pub async fn scan(&mut self) -> Result<Scan, Failure> {
