@@ -89,6 +89,8 @@ pub struct Downloads {
     batch_total: usize,
     batch_done: usize,
     batch_failed: usize,
+    /// A login refusal can outlast every active job. These songs still belong to the batch.
+    batch_held: HashSet<String>,
 }
 
 /// Whether `name` is what a copy across drives (`copy_whole`) left when it was stopped: a
@@ -233,6 +235,7 @@ impl Downloads {
             batch_total: 0,
             batch_done: 0,
             batch_failed: 0,
+            batch_held: HashSet::new(),
         }
     }
 
@@ -349,6 +352,7 @@ impl Downloads {
         self.under_way.clear();
         self.held.clear();
         self.no_room.clear();
+        self.batch_held.clear();
     }
 
     /// A song whose download a refusal stopped, asked for on the login's gate `asked_on`: kept
@@ -367,7 +371,10 @@ impl Downloads {
     /// Cancelled: no longer asked for again under a renewed login either.
     fn forget_held(&mut self, ids: &[String]) {
         self.held.retain(|held| !ids.contains(&held.id));
-        for id in ids { self.no_room.remove(id); }
+        for id in ids {
+            self.no_room.remove(id);
+            if self.batch_held.remove(id) { self.batch_total -= 1; }
+        }
     }
 
     /// What is still to be fetched, kept for the next start (C87): in the order asked for.
@@ -1068,12 +1075,6 @@ impl Controller {
 
     /// `quiet` skips the messages: used when topping up in the background.
     fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool) {
-        self.ask_downloads(songs, quiet, false);
-    }
-
-    /// `in_batch`: asked for again within the batch under way, even as its last song, so its
-    /// counts are not started afresh (C82b).
-    fn ask_downloads(self: &Rc<Self>, songs: Vec<Song>, quiet: bool, in_batch: bool) {
         let Some(client) = self.client() else { return };
         if self.downloads_held(Asked::Download, quiet) {
             return;
@@ -1108,15 +1109,15 @@ impl Controller {
                 self.sync_downloads();
                 return;
             }
-            if downloads.jobs.is_empty() && !in_batch {
+            if downloads.jobs.is_empty() && downloads.batch_held.is_empty() {
                 downloads.batch_total = 0;
                 downloads.batch_done = 0;
                 downloads.batch_failed = 0;
             }
-            downloads.batch_total += wanted.len();
             wanted
                 .into_iter()
                 .map(|song| {
+                    if !downloads.batch_held.remove(&song.id) { downloads.batch_total += 1; }
                     downloads.next_attempt += 1;
                     let job = Job {
                         song: song.clone(),
@@ -1214,9 +1215,8 @@ impl Controller {
                 (Ok(fetched), None) => unwanted = Some(fetched),
                 (Err(FetchFailure::Held), Some(job)) => {
                     // Not failed: asked for again, once, when the login is renewed; at once if
-                    // it already has been (it missed the renewal's edge: W7c item 4), and
-                    // then counted again in its batch (C82b).
-                    downloads.batch_total = downloads.batch_total.saturating_sub(1);
+                    // it already has been. Either way, it keeps its place in this batch.
+                    downloads.batch_held.insert(job.song.id.clone());
                     let ready = !self.is_offline() && !self.downloads_held(Asked::Download, true);
                     again = downloads.hold(job.song, job.asked_on, self.client().as_ref().filter(|_| ready));
                 }
@@ -1248,15 +1248,16 @@ impl Controller {
         }
         self.mark_download(id);
         if let Some(song) = again {
-            self.ask_downloads(vec![song], true, true);
+            self.download_songs_with(vec![song], true);
         }
         let finished = {
             let downloads = self.downloads.borrow();
-            (downloads.jobs.is_empty() && downloads.batch_total > 0).then_some((downloads.batch_done, downloads.batch_failed))
+            let idle = downloads.jobs.is_empty() && downloads.batch_total > 0;
+            if idle { self.keep_waiting(); }
+            (idle && downloads.batch_held.is_empty()).then_some((downloads.batch_done, downloads.batch_failed))
         };
         if let Some((done, failed)) = finished {
             self.downloads.borrow_mut().batch_total = 0;
-            self.keep_waiting();
             if failed > 0 { self.check_server(); } // Gone? Then its return is looked for, and the rest goes.
             match (done, failed) {
                 (0, 0) => {}
@@ -1310,7 +1311,7 @@ impl Controller {
             downloads.save_if_due(over);
             let cancelled = before - downloads.jobs.len();
             downloads.batch_total = downloads.batch_total.saturating_sub(cancelled);
-            if downloads.jobs.is_empty() {
+            if downloads.jobs.is_empty() && downloads.batch_held.is_empty() {
                 downloads.batch_total = 0;
             }
         }
@@ -2419,6 +2420,42 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_song_refused_before_recovery_stays_in_its_batch_too() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-renewal");
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let first = Client::new(&address, "walker", "p");
+        ctl.set_test_client(first.clone());
+        ctl.load_account();
+        let song = entry("last", "", 5).song;
+        {
+            let mut downloads = ctl.downloads.borrow_mut();
+            downloads.batch_total = 12;
+            downloads.batch_done = 11;
+            downloads.jobs.push(Job { song, attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: first.identity() });
+        }
+        first.set_aside();
+        ctl.download_finished("last", 1, Err(FetchFailure::Held));
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        assert!(!said().contains("downloaded"), "too early: {}", said());
+        assert_eq!(ctl.downloads.borrow().batch_total, 12);
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.ask_waiting();
+        assert_eq!(ctl.ui.global::<ui::App>().get_download_status().as_str(), "Downloading 12 of 12");
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        assert_eq!(said(), "12 songs downloaded");
+        assert_eq!(ctl.downloads.borrow().batch_total, 0);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// C87: what is still to be fetched is kept for the next start: what waits, what a refusal
