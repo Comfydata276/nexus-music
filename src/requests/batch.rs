@@ -18,7 +18,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_kept_late, project_queue_shown};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -99,9 +99,9 @@ struct Coord {
     active: bool,
     wake: bool,
     stop: bool,
-    /// C83b: since when each finished list's last read has failed; when this running app first
-    /// saw each line it is asked for, and when it last looked.
-    held: HashMap<JobId, Instant>,
+    /// C83b: since when each finished list's last read has failed, and how often; when this running
+    /// app first saw each line it is asked for, and when it last looked.
+    held: HashMap<JobId, (Instant, u32)>,
     watch: HashMap<(JobId, u16), SystemTime>,
     looked: Option<SystemTime>,
 }
@@ -367,10 +367,10 @@ impl Pass<'_> {
             Ok(rows) => Some(rows),
             // C83: a read that may pass keeps the list (and its playlist fills) for the next pass.
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
-            // C83b: it holds only its own list, and is given up after half an hour (as before).
+            // C83b: it holds only its own list, and is given up once core says so (as before).
             Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy | Refusal::NotDealtWith)) || e.temporarily_unreachable() => {
-                let since = *self.shared.0.lock().unwrap().held.entry(job).or_insert_with(Instant::now);
-                if since.elapsed() < Duration::from_secs(30 * 60) { self.held = true; return Ok(()); }
+                let (since, reads) = { let mut st = self.shared.0.lock().unwrap(); let held = st.held.entry(job).or_insert_with(|| (Instant::now(), 0)); held.1 += 1; *held };
+                if !app_batch_give_up(since.elapsed().as_secs(), reads) { self.held = true; return Ok(()); }
                 None
             }
             Err(_) => None,

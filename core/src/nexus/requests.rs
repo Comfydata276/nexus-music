@@ -2008,6 +2008,10 @@ pub fn app_batch_kept_late(note: AppBatchNote, watched_secs: u64) -> (AppBatchRe
 pub const APP_BATCH_WATCHED_SECS: u64 = 240;
 /// A longer break between this app's looks at the lines it is asked for ends its watch of them.
 pub const APP_BATCH_WATCH_GAP_SECS: u64 = 120;
+/// C85: whether a finished list whose last read keeps failing is given up: after half an hour and
+/// thirty failed reads. Awake, an app backing off to a minute has made those by then; the clock may
+/// count time asleep, which reads nothing, so a sleep alone never spends the allowance.
+pub fn app_batch_give_up(failing_secs: u64, failed_reads: u32) -> bool { failing_secs >= 30 * 60 && failed_reads >= 30 }
 /// C83: the next step for a line the server still wants, and the note to keep before taking it.
 /// A look-up cut off once is done again: it only reads, and the server still waits for it. Cut
 /// off again, it is given up (an empty answer, the line kept as missed): a look-up that ends the
@@ -4165,6 +4169,28 @@ mod app_policy_tests {
         assert_eq!(app_batch_import_again([AppBatchNotFound::TooLate, AppBatchNotFound::Truly]), Some("Import the playlist again to finish the albums that were looked up too late."));
         assert_eq!(app_batch_import_again([AppBatchNotFound::TooLate, AppBatchNotFound::Missed]), Some("Import the playlist again to finish the albums that are still missing."));
         assert_eq!(serde_json::to_string(&app_batch_kept_late(fresh, 300).1).unwrap(), r#"{"cut_off":0,"missed":false,"late":true}"#);
+    }
+
+    /// C85: a finished list whose last read keeps failing is given up after both half an hour and
+    /// thirty failed reads. Awake, at the app's back-off (10, 20, 40 s, then every minute), that is
+    /// still about half an hour; however long a sleep, wherever it falls, most of it must be awake.
+    #[test]
+    fn a_failing_last_read_is_given_up_by_time_and_reads_so_a_sleep_is_not_counted() {
+        assert!(!app_batch_give_up(8 * 3600, 1) && !app_batch_give_up(8 * 3600, 29) && !app_batch_give_up(1799, 500));
+        assert!(app_batch_give_up(1800, 30));
+        // (asleep after this many reads, for this long) -> awake seconds spent failing when given up
+        let given_up = |after: u32, asleep: u64| {
+            let (mut awake, mut slept, mut wait, mut reads) = (0u64, 0u64, 10u64, 0u32);
+            loop {
+                reads += 1;
+                if app_batch_give_up(awake + slept, reads) { return awake; }
+                if reads == after { slept = asleep; }
+                awake += wait;
+                wait = (wait * 2).min(60);
+            }
+        };
+        assert_eq!(given_up(0, 0), 1810, "never asleep");
+        for after in 1..33 { assert!(given_up(after, 3600) >= 27 * 60, "asleep after read {after}: {}", given_up(after, 3600)); }
     }
 
     /// C83: a late reply is kept in a value 0.41.26 reads (Accepted), the note saying it was
