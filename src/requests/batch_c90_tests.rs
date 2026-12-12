@@ -40,7 +40,8 @@ fn never_said_unreached(drawn: &Drawn) {
 /// A finished list's last read fails once (the server answered with an error), and then gets no place
 /// forty times over: still one failed read, not given up, asked again at the ordinary pace (neither
 /// after the held list's wait nor at once), and its result is shown and filled once when it comes. The
-/// same with no failed read, and with thirty over an hour: it is no thirty-first that gives the list up.
+/// same with no failed read (the first that does fail then counts as one, and its time starts there),
+/// and with thirty over an hour: it is no thirty-first that gives the list up.
 #[test]
 fn c90_a_last_read_that_never_had_room_is_not_a_failed_one() {
     for failed in [1, 0, 30] {
@@ -55,7 +56,7 @@ fn c90_a_last_read_that_never_had_room_is_not_a_failed_one() {
             let reads = reads.clone();
             ops.on_lines = Box::new(move |_, _| {
                 let n = { let mut reads = reads.lock().unwrap(); reads.push(Instant::now()); reads.len() };
-                if n == 1 && failed_first { Err(RequestError::Wire(WireError::Status)) } else if n <= 41 { never_sent() } else { Ok(done_rows(1)) }
+                if n == if failed_first { 1 } else if failed == 0 { 42 } else { 0 } { Err(RequestError::Wire(WireError::Status)) } else if n <= 41 { never_sent() } else { Ok(done_rows(1)) }
             });
         }
         let (worker, drawn) = start(ops, c, 20, 300);
@@ -66,12 +67,17 @@ fn c90_a_last_read_that_never_had_room_is_not_a_failed_one() {
         let held = worker.shared.0.lock().unwrap().held.get(&job(201)).map(|h| h.reads);
         assert_eq!(held, Some(failed), "failed reads counted");
         assert_eq!(worker.view(c).notice, STILL);
+        if failed == 0 {
+            let count = || worker.shared.0.lock().unwrap().held.get(&job(201)).map(|h| (h.reads, h.since));
+            wait_until(|| count().is_some_and(|(n, _)| n > 0), "a read that did fail");
+            assert!(count().is_some_and(|(n, since)| n == 1 && since >= reads.lock().unwrap()[41]), "the first, counted from now");
+        }
         wait_until(|| !file.exists() && words(&worker.view(c)) == ["S0: Wren Hollow · On the list"], "its result");
         assert_eq!(fills_made(&dir, c), ["Night Drive"], "filled once");
         never_said_unreached(&drawn);
         let reads = reads.lock().unwrap().clone();
         let gaps: Vec<_> = reads.windows(2).map(|w| w[1].duration_since(w[0])).skip(usize::from(failed_first)).collect();
-        assert_eq!(reads.len(), 42);
+        assert_eq!(reads.len(), 42 + usize::from(failed == 0));
         assert!(gaps.iter().all(|gap| *gap >= Duration::from_millis(19)), "no faster than a pass: {gaps:?}");
         assert!(gaps.iter().filter(|gap| **gap < Duration::from_millis(290)).count() >= 35, "and no slower for being held: {gaps:?}");
         drop(worker);
@@ -127,12 +133,12 @@ fn c90_an_answer_that_never_had_room_spends_no_send() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The call that asks for the queue, for a list's progress or for its live rows gets no place for a
-/// while: the block never says "can't be reached", what it showed of the list stays, and the list
-/// after it is served in the same pass.
+/// The call that asks for a list's progress or for its live rows gets no place for a while: the block
+/// never says "can't be reached", what it showed of the list stays, and the list after it is served in
+/// the same pass.
 #[test]
 fn c90_a_call_that_never_had_room_is_not_said_as_unreached_and_the_next_list_is_served() {
-    for full in ["queue", "progress", "rows"] {
+    for full in ["progress", "rows"] {
         let dir = temp_dir("c90-calls");
         let c = ctx(1, 5);
         let file = path(&dir, c);
@@ -146,7 +152,7 @@ fn c90_a_call_that_never_had_room_is_not_said_as_unreached_and_the_next_list_is_
             ops.on_queue = Box::new(move |_| {
                 passes.fetch_add(1, Ordering::SeqCst);
                 let working = || vec![qitem(job(204), QueueState::BatchWorking { added: 0, total: 1 })];
-                match (stage.load(Ordering::SeqCst), full) { (1, "queue") => never_sent(), (1, "progress") | (2, _) => Ok(vec![]), _ => Ok(working()) }
+                match (stage.load(Ordering::SeqCst), full) { (1, "progress") | (2, _) => Ok(vec![]), _ => Ok(working()) }
             });
         }
         {
@@ -200,4 +206,87 @@ fn c90_an_import_that_never_had_room_is_begun_later_without_a_word() {
     assert!(begins.windows(2).all(|w| w[1].duration_since(w[0]) >= Duration::from_millis(19)), "once a pass");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The queue's own call gets no place: nothing is asked of any list, for only its answer gives their
+/// order, and what the block shows stays, the words of a real failure before it too. It is asked again
+/// the next pass, and once answered the list that waits for this PC's answers goes first.
+#[test]
+fn c90_a_queue_look_that_never_had_room_ends_the_pass_quietly() {
+    for outage in [false, true] {
+        let dir = temp_dir("c90-queue");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([one_list(9605, 207, &["S0"], "Night Drive"), one_list(9606, 208, &["T0"], "Porch")]));
+        let (trace, looks) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<Instant>::new())));
+        let mut ops = StubOps::base();
+        {
+            let (trace, looks) = (trace.clone(), looks.clone());
+            ops.on_queue = Box::new(move |_| {
+                trace.lock().unwrap().push("queue".into());
+                looks.lock().unwrap().push(Instant::now());
+                match looks.lock().unwrap().len() {
+                    1 => Ok(vec![qitem(job(207), QueueState::BatchWorking { added: 0, total: 1 }), qitem(job(208), QueueState::BatchQueued { total: 1 })]),
+                    2 if outage => Err(RequestError::Transport(TransportError::Unreachable)),
+                    2..=9 => never_sent(),
+                    _ => Ok(vec![qitem(job(208), QueueState::WaitingForYou { pending: 1, total: 1, can_resolve: true })]),
+                }
+            });
+        }
+        { let trace = trace.clone(); ops.on_after = Box::new(move |_, j| { trace.lock().unwrap().push(format!("progress {}", j.0)); Ok(BATCH) }); }
+        {
+            let (trace, looks) = (trace.clone(), looks.clone());
+            ops.on_lines = Box::new(move |_, j| {
+                trace.lock().unwrap().push(format!("rows {}", j.0));
+                Ok(if looks.lock().unwrap().len() == 1 { vec![row(0, BatchLineProgress::Waiting)] } else { done_rows(1) })
+            });
+        }
+        let (worker, drawn) = start(ops, c, 20, 40);
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| looks.lock().unwrap().len() >= 8, "asked again and again");
+        let view = worker.view(c);
+        assert_eq!((view.notice.as_str(), words(&view)), (if outage { APP_UNAVAILABLE } else { WORKING }, vec!["S0: Wren Hollow · Waiting".to_owned()]), "outage {outage}");
+        wait_until(|| looks.lock().unwrap().len() >= 12 || !file.exists(), "a place");
+        let trace = trace.lock().unwrap().clone();
+        let mut wanted = vec!["queue", "rows 207"];
+        wanted.extend(["queue"; 9]);
+        wanted.extend(["rows 208", "progress 207", "rows 207"]);
+        assert_eq!(trace[..14], wanted[..], "nothing but the queue without its answer, then the list that waits for this PC");
+        let looks = looks.lock().unwrap().clone();
+        assert!(looks.windows(2).all(|w| w[1].duration_since(w[0]) >= Duration::from_millis(19)), "once a pass");
+        assert_eq!(worker.view(c).notice.contains(APP_UNAVAILABLE), false, "the words go with the first answer");
+        if !outage { never_said_unreached(&drawn); }
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Two imports to begin, one really not answered and one that got no place, in either order: the block
+/// says "can't be reached", and they are asked for again after the failure's wait.
+#[test]
+fn c90_a_begin_with_no_room_hides_no_real_failure_beside_it() {
+    for real in [0, 1] {
+        let dir = temp_dir("c90-begins");
+        let c = ctx(1, 5);
+        let mut lists = json!([one_list(9607, 0, &["S0"], "Night Drive"), one_list(9608, 0, &["T0"], "Porch")]);
+        for list in lists.as_array_mut().unwrap() { list["job"] = serde_json::Value::Null; }
+        write(&path(&dir, c), lists);
+        let begins = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let mut ops = StubOps::base();
+        {
+            let begins = begins.clone();
+            ops.on_begin = Box::new(move |_, _, _| {
+                let n = { let mut begins = begins.lock().unwrap(); begins.push(Instant::now()); begins.len() - 1 };
+                if n % 2 == real { Err(RequestError::Transport(TransportError::Unreachable)) } else { never_sent() }
+            });
+        }
+        let (worker, _) = start(ops, c, 20, 200);
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| begins.lock().unwrap().len() >= 4, "both asked for again");
+        assert_eq!(worker.view(c).notice, APP_UNAVAILABLE, "the failure is number {real}");
+        let begins = begins.lock().unwrap().clone();
+        assert!(begins[2].duration_since(begins[1]) >= Duration::from_millis(190), "after the failure's wait");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

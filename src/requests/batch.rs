@@ -237,7 +237,7 @@ struct Pass<'a> {
     fill_file: PathBuf,
     unreachable: bool,
     begin_unreachable: bool,
-    begin_no_room: bool, // (so this time: nothing is said)
+    begin_no_room: bool, // (none of them left this PC: nothing is said)
     no_room: bool,       // C90: some call of this pass found no place
     stopped: bool,
     waits: (Duration, Duration), // before a held list's second read, doubled each time, and at most
@@ -319,7 +319,7 @@ impl Pass<'_> {
             match self.ops.begin(self.ctx, req, Change::Batch { singles: list[i].singles, lines: list[i].lines.clone() }) {
                 Ok(job) => { list[i].job = Some(job); list[i].legacy = false; record_list(&self.file, list)?; self.ops.wake_queue(); i += 1; }
                 Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
-                Err(e) if e.temporarily_unreachable() || matches!(e, RequestError::Transport(TransportError::Unconfirmed)) => { (self.begin_unreachable, self.begin_no_room) = (true, never_sent(&e)); i += 1; }
+                Err(e) if e.temporarily_unreachable() || matches!(e, RequestError::Transport(TransportError::Unconfirmed)) => { self.begin_no_room = never_sent(&e) && (self.begin_no_room || !self.begin_unreachable); self.begin_unreachable = true; i += 1; }
                 Err(err) => { note_switched_off(self.ctx, &err); self.drop_at(list, i)?; self.ops.on_error(self.ctx, err); }
             }
         }
@@ -473,9 +473,7 @@ impl Pass<'_> {
         if self.stopped { return Ok(!list.is_empty()); }
         let jobs: Vec<JobId> = list.iter().filter(|s| s.submitting_session == sess).filter_map(|s| s.job).collect();
         if !jobs.is_empty() && !self.unreachable {
-            let states = if states.is_some() || self.no_room { states } else { self.fetch_queue()? };
-            // (No place for the queue's own call: each list is asked after by itself.)
-            let states = states.or_else(|| self.no_room.then(HashMap::new));
+            let states = match states { Some(s) => Some(s), None => self.fetch_queue()? };
             if let Some(states) = states {
                 let (mut parked, mut working, mut check) = (Vec::new(), Vec::new(), Vec::new());
                 for job in jobs {
@@ -543,7 +541,7 @@ impl BatchWorker {
                 let (err_notice, more, clear_stale) = match res {
                     Ok(more) => {
                         let retry = pass.unreachable || (pass.begin_unreachable && !pass.begin_no_room && pass.view_rank < 3) || (pass.stopped && same);
-                        let clear = in_err && !retry && pass.view_rank == 0 && same && st.view.take().is_some();
+                        let clear = in_err && !retry && !pass.no_room && pass.view_rank == 0 && same && st.view.take().is_some();
                         (retry.then(|| APP_UNAVAILABLE.into()), more || !st.inbox.is_empty(), clear)
                     }
                     Err(notice) => (Some(notice), !st.inbox.is_empty() || file.exists(), false),
@@ -562,7 +560,7 @@ impl BatchWorker {
                 if changed { ops.on_view(); }
                 (deadline, backoff, in_err) = if more && same {
                     if is_err { (Some(Instant::now() + backoff), (backoff * 2).min(max_error_wait), true) }
-                    else { (Some(pass.next_read.unwrap_or_else(|| Instant::now() + active_wait)), error_wait, false) }
+                    else { (Some(pass.next_read.unwrap_or_else(|| Instant::now() + active_wait)), error_wait, in_err && pass.no_room) }
                 } else { (None, error_wait, false) };
             }
         }).expect("requests-batch worker");
