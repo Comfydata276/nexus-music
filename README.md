@@ -58,8 +58,11 @@ What's planned next is in the [roadmap](ROADMAP.md).
   Songs that couldn't be fetched are listed on the Downloads page with the reason and a
   "Retry failed" button. You choose the folder they're kept in (Settings, Storage); changing
   it moves them. A download that wouldn't fit on the drive isn't started. Songs still to come
-  when the app closes, or the server goes out of reach, carry on by themselves afterwards.
-  Each account has its own list of downloads.
+  when the app closes carry on by themselves at its next start, once the server answers. So do
+  songs stopped by the server going out of reach, when the app has seen it gone and then back,
+  or by a refused sign-in, when it is accepted again; a song cut off by a shorter break waits for
+  "Retry failed" or the next start. Signing out cancels what still waits. Each account has its
+  own list of downloads.
 - Offline mode, and automatic detection when the server can't be reached: downloads keep
   playing, and likes, ratings and plays are kept on the PC until the server is back and has
   accepted them. A server that answers with an error is treated the same way; only a

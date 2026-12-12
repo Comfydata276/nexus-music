@@ -317,7 +317,7 @@ impl Controller {
         let mut rate = self.entry("rate", &label, icons.get_star());
         rate.submenu = true;
         entries.push(rate);
-        let downloading = self.downloads.borrow().progress_of(&song.id) >= 0.0;
+        let downloading = self.downloads.borrow().to_come(&song.id);
         entries.push(if self.downloads.borrow().has(&song.id) {
             self.entry("remove-download", "Remove download", icons.get_circle_arrow_down())
         } else if downloading {
@@ -2077,5 +2077,45 @@ mod recap_tests {
         assert_eq!(take(1)[0]["offline_mode"], false);
         ctl.release_test_window();
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// C87: a song that only waits for the server offers "Cancel download", which takes it off
+    /// what waits, here and at the next start, and off what Retry failed would fetch.
+    #[test]
+    fn a_song_that_only_waits_for_the_server_can_be_cancelled() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(format!("nexus-c87-cancel-{}", fastrand::u64(..)));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "walker", "p"));
+        let song = |id: &str| Song { id: id.into(), title: "Made-up Song".into(), artist: "Fictional Artist".into(), ..Default::default() };
+        let file = crate::downloads::waiting_file(&ctl.paths.settings, &ctl.account());
+        std::fs::write(&file, serde_json::to_vec(&[song("waits"), song("too")]).unwrap()).unwrap();
+        ctl.restore_waiting();
+        let offers = |id: &str| {
+            ctl.song_menu(song(id), None, None, 0., 0.);
+            let entries: Vec<String> = ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.id.to_string()).collect();
+            ["download", "cancel-download", "remove-download"].into_iter().find(|id| entries.iter().any(|entry| entry == id))
+        };
+        assert_eq!(offers("other"), Some("download"));
+        assert_eq!(offers("waits"), Some("cancel-download"));
+        ctl.menu_activated("cancel-download");
+        assert_eq!(offers("waits"), Some("download"));
+        assert_eq!(ctl.downloads.borrow().pending_count(), 1);
+        assert!(ctl.saver.flush());
+        let kept: Vec<Song> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(kept.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(), ["too"]);
+        // One that was tried and not reached: cancelled, it is no longer said as failed either.
+        ctl.download_songs(vec![song("tried")]);
+        let until = Instant::now() + Duration::from_secs(10);
+        while ctl.downloads.borrow().trouble().is_empty() {
+            event_loop.jobs.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()();
+        }
+        assert_eq!(offers("tried"), Some("cancel-download"));
+        ctl.menu_activated("cancel-download");
+        assert_eq!((offers("tried"), ctl.downloads.borrow().trouble().as_str()), (Some("download"), ""));
+        assert_eq!(ctl.downloads.borrow().pending_count(), 1);
+        ctl.turn.set(ctl.turn.get().wrapping_add(1));
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

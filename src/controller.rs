@@ -6069,7 +6069,9 @@ fn remove_account_plays(
     } else {
         saver.remove(queue);
         saver.remove(place);
-        saver.remove(crate::downloads::waiting_file(&paths.settings, &folder));
+        // Its downloads go by the name the account's folder has: carried over, the one from before.
+        let named = if carried { config::load_legacy(paths).ok().map(|legacy| legacy.stem()) } else { None };
+        saver.remove(crate::downloads::waiting_file(&paths.settings, named.as_ref().unwrap_or(&folder)));
         for path in crate::plays::files(&legacy_play_log_path(paths, &folder, carried)) {
             saver.remove(path);
         }
@@ -6103,11 +6105,20 @@ mod account_play_tests {
             };
             let own_log = log_files(owner, carried);
             let another_log = log_files(other, false);
-            for path in own.iter().chain(&another).chain(&own_log).chain(&another_log) {
+            // What each still has to download, under the name its downloads go by: the one carried
+            // over keeps the name from before the Nexus server (C87).
+            let who = |account: JournalAccount| config::Legacy::who(&account.backend_id.to_hex(), account.account.get());
+            let legacy = config::Legacy { server: "https://music.example.org".into(), username: "walker".into(), decided: true, carried_to: Some(who(if carried { owner } else { other })) };
+            config::save_legacy(&paths, &legacy).unwrap();
+            let waits = |name: &str| crate::downloads::waiting_file(&paths.settings, name);
+            let named = |account: JournalAccount| config::person_folder(&account.backend_id.to_hex(), account.account.get());
+            let (own_waits, other_waits) = if carried { (waits(&legacy.stem()), waits(&named(other))) } else { (waits(&named(owner)), waits(&legacy.stem())) };
+            for path in own.iter().chain(&another).chain(&own_log).chain(&another_log).chain([&own_waits, &other_waits]) {
                 std::fs::write(path, b"fixture").unwrap();
             }
             remove_account_plays(&saver, &paths, owner, carried, Some(12));
             assert!(saver.flush());
+            assert!(own_waits.exists() && other_waits.exists(), "deleting the history cancels no downloads");
             assert!(own[..2].iter().all(|path| path.exists()));
             assert!(own[2..].iter().all(|path| !path.exists()));
             assert_eq!(std::fs::read_to_string(own[2].with_extension("cleared")).unwrap(), "12");
@@ -6117,6 +6128,8 @@ mod account_play_tests {
             assert!(own.iter().all(|path| !path.exists()));
             assert!(another.iter().chain(&another_log).all(|path| path.exists()));
             assert!(own_log.iter().all(|path| !path.exists()));
+            assert!(!own_waits.exists(), "carried {carried}: signed out, and what waited would start again");
+            assert!(other_waits.exists(), "carried {carried}: another account's still waits");
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

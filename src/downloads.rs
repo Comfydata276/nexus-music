@@ -380,6 +380,22 @@ impl Downloads {
         self.entries.is_empty()
     }
 
+    /// Asked for again, or cancelled: no longer among those that failed, nor said so by the batch
+    /// under way if it is one of its own (the last `batch_failed` of them).
+    fn not_failed(&mut self, id: &str) {
+        let Some(at) = self.failed.iter().position(|(song, _)| song.id == id) else { return };
+        if at + self.batch_failed >= self.failed.len() {
+            self.batch_failed -= 1;
+            self.batch_total = self.batch_total.saturating_sub(1);
+        }
+        self.failed.remove(at);
+    }
+
+    /// Still to come: on its way, or waiting for the server.
+    pub(crate) fn to_come(&self, id: &str) -> bool {
+        self.queued(id) || self.held.iter().any(|held| held.id == id)
+    }
+
     /// Whether a song is waiting to be downloaded or on its way.
     fn queued(&self, id: &str) -> bool {
         self.under_way.contains_key(id)
@@ -1057,8 +1073,7 @@ impl Controller {
                         cancel: Arc::new(AtomicBool::new(false)),
                         asked_on: client.identity(),
                     };
-                    // Asked for again: it's no longer among the ones that failed.
-                    downloads.failed.retain(|(failed, _)| failed.id != song.id);
+                    downloads.not_failed(&song.id);
                     downloads.held.retain(|held| held.id != song.id);
                     let handles = (song, job.attempt, job.progress.clone(), job.cancel.clone());
                     downloads.under_way.insert(job.song.id.clone(), job.progress.clone());
@@ -1226,6 +1241,7 @@ impl Controller {
             });
             for id in ids {
                 downloads.under_way.remove(id);
+                downloads.not_failed(id);
             }
             downloads.forget_held(ids);
             let over = downloads.jobs.is_empty();
@@ -2469,6 +2485,76 @@ mod tests {
         ctl.came_online();
         assert!(waits(&ctl).is_empty() && ctl.downloads.borrow().jobs.is_empty() && calls().is_empty());
         close(ctl);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C87, on the app's own paths: songs of a batch that were cut off, asked for again while
+    /// the batch goes on and come by then, are not said as failed when it ends; one that failed
+    /// in an earlier batch takes nothing off this one's.
+    #[test]
+    fn a_batch_says_nothing_failed_when_what_was_cut_off_has_come_since() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("c87-count");
+        // Whether the server cuts songs off, and whether "last" is let go.
+        let state: Arc<Mutex<(bool, bool)>> = Arc::new(Mutex::new((true, false)));
+        let served = state.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") {
+                return crate::subsonic::fake::ok(stream, "");
+            }
+            let last = target.contains("id=last");
+            while last && !served.lock().unwrap().1 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !last && served.lock().unwrap().0 || target.contains("id=lost") {
+                let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&[7u8; 1000]);
+            }
+        });
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        let song = |id: &str| Song { id: id.into(), title: id.to_uppercase(), suffix: "mp3".into(), size: 1000, duration: 10, ..Song::default() };
+        let run_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited 20 s for: {what}");
+                if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                    job();
+                }
+            }
+        };
+        let failed = || ctl.downloads.borrow().failed.len();
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        let over = || ctl.downloads.borrow().jobs.is_empty();
+
+        ctl.download_songs(["one", "two", "last"].map(song).into());
+        run_until("two cut off, the last on its way", &|| failed() == 2);
+        state.lock().unwrap().0 = false;
+        ctl.came_online();
+        run_until("both have come", &|| ctl.downloads.borrow().downloaded_count() == 2);
+        state.lock().unwrap().1 = true;
+        run_until("the batch is over", &over);
+        assert_eq!((failed(), said().as_str()), (0, "3 songs downloaded"));
+
+        // "before" failed in a batch that is over; "lost" fails in this one, and is said.
+        *state.lock().unwrap() = (true, false);
+        ctl.download_songs(vec![song("before")]);
+        run_until("that batch is over", &over);
+        ctl.download_songs(vec![song("lost"), song("last-again")]);
+        run_until("lost has failed", &|| failed() == 2);
+        state.lock().unwrap().0 = false;
+        ctl.download_songs(vec![song("before")]);
+        run_until("the one from before has come", &|| ctl.downloads.borrow().has("before"));
+        state.lock().unwrap().1 = true;
+        run_until("this batch is over", &over);
+        assert_eq!((failed(), said().as_str()), (1, "2 songs downloaded; 1 couldn't be. See Downloads."));
+        ctl.turn.set(ctl.turn.get().wrapping_add(1));
+        ctl.release_test_window();
+        drop(ctl);
         let _ = fs::remove_dir_all(&dir);
     }
 
