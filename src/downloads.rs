@@ -1066,8 +1066,12 @@ impl Controller {
 
     /// What was still to come, as the account's downloads have just been read.
     pub(crate) fn restore_waiting(&self) {
-        let kept = fs::read(waiting_file(&self.paths.settings, &self.account())).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        self.downloads.borrow_mut().wait_for(kept.unwrap_or_default());
+        let kept: Vec<Song> = fs::read(waiting_file(&self.paths.settings, &self.account())).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        let before = kept.len();
+        self.downloads.borrow_mut().wait_for(kept);
+        // A previous run may have saved arrivals before it could finish the batch.
+        if self.downloads.borrow().held.len() < before { self.keep_waiting(); }
     }
 
     /// The server answers: what waits is asked for, quietly, once (no room, or a move: it waits on).
@@ -2485,6 +2489,30 @@ mod tests {
         downloads.forget_held(&["one".to_string()]);
         assert_eq!(ids(&downloads.waiting()), ["zero", "two"], "cancelled");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c94_start_retires_already_downloaded_songs_from_the_saved_waiting_list() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = folder("c94-restart");
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new("http://127.0.0.1:1", "walker", "p"));
+        ctl.load_account();
+        let file = waiting_file(&ctl.paths.settings, &ctl.account());
+        let had = entry("had", "had.mp3", 1);
+        let next = entry("next", "next.mp3", 1);
+        ctl.downloads.borrow_mut().add(had.clone());
+        fs::write(&file, serde_json::to_vec(&[&had.song, &next.song]).unwrap()).unwrap();
+        ctl.restore_waiting();
+        assert!(ctl.saver.flush());
+        let saved: Vec<Song> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["next"]);
+        ctl.downloads.borrow_mut().add(next);
+        ctl.restore_waiting();
+        assert!(ctl.saver.flush());
+        assert!(!file.exists(), "nothing left to fetch");
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// C87, on the app's own paths: closed with songs still waiting, the next start fetches the
