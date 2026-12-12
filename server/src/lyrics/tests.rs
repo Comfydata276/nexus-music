@@ -131,3 +131,19 @@ fn results_are_limited_and_expired_work_is_discarded() {
     assert_eq!(hits[0], "trial00");
     assert!(search::find(&rig.0, "fixture", "spinning lanterns", Instant::now()).is_err());
 }
+
+#[test]
+fn cache_timestamps_must_fit_sqlite_without_wrapping_or_losing_text() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    let songs = ids(&["a"]);
+    assert!(index.reconcile(&songs, "bad", u64::MAX).is_err());
+    assert_eq!(index.counts().unwrap().total, 0);
+    index.reconcile(&songs, "first", 10).unwrap();
+    index.put("a", Some("copper kites"), 11, i64::MAX as u64).unwrap();
+    assert!(index.put("a", Some("new lyric"), 12, u64::MAX).is_err());
+    assert!(index.skip("a", u64::MAX).is_err());
+    assert!(index.next(13).unwrap().is_none());
+    assert_eq!(index.next(i64::MAX as u64).unwrap().unwrap().added, 10);
+    assert_eq!(rig.find("copper kites"), ["a"]);
+}

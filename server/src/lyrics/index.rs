@@ -34,6 +34,17 @@ pub struct Due {
     pub added: u64,
 }
 
+// SQLite integers are signed. Reject an out-of-range deadline or a
+// negative value from a damaged cache instead of wrapping either one.
+fn sql_time(seconds: u64) -> Result<i64> {
+    i64::try_from(seconds).map_err(|err| Error::ToSqlConversionFailure(Box::new(err)))
+}
+
+fn number(row: &rusqlite::Row<'_>, column: usize) -> Result<u64> {
+    let value: i64 = row.get(column)?;
+    u64::try_from(value).map_err(|_| Error::IntegralValueOutOfRange(column, value))
+}
+
 fn connection(dir: &Path, flags: OpenFlags) -> Result<Connection> {
     let db = data::connect(&dir.join(FILE), flags)?;
     db.busy_timeout(Duration::from_millis(20))?;
@@ -91,11 +102,12 @@ impl Index {
 
     pub fn stamp(&self) -> Result<(String, u64, u64)> {
         self.0.query_row("SELECT scan,checked,(SELECT count(*) FROM songs) FROM library", [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            |r| Ok((r.get(0)?, number(r, 1)?, number(r, 2)?)))
     }
 
     /// The caller has verified both scan stamps, count and unique IDs before this point.
     pub fn reconcile(&mut self, ids: &BTreeSet<String>, scan: &str, now: u64) -> Result<()> {
+        let now = sql_time(now)?;
         let tx = self.0.transaction()?;
         let known = tx.prepare("SELECT id FROM songs")?
             .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<BTreeSet<_>>>()?;
@@ -115,12 +127,12 @@ impl Index {
 
     pub fn next(&self, now: u64) -> Result<Option<Due>> {
         self.0.query_row("SELECT id,added FROM songs WHERE due<=?1 ORDER BY due,rowid LIMIT 1",
-            [now], |r| Ok(Due { id: r.get(0)?, added: r.get(1)? })).optional()
+            [sql_time(now)?], |r| Ok(Due { id: r.get(0)?, added: number(r, 1)? })).optional()
     }
 
     /// A failed read is never interpreted as a lyric disappearing.
     pub fn skip(&self, id: &str, due: u64) -> Result<()> {
-        self.0.execute("UPDATE songs SET due=?1,state='skipped' WHERE id=?2", params![due, id])?;
+        self.0.execute("UPDATE songs SET due=?1,state='skipped' WHERE id=?2", params![sql_time(due)?, id])?;
         Ok(())
     }
 
@@ -137,7 +149,7 @@ impl Index {
             }
         }
         let state = if text.is_some() { "indexed" } else { "missing" };
-        tx.execute("UPDATE songs SET body=?1,due=?2,state=?3 WHERE rowid=?4", params![text, due, state, row])?;
+        tx.execute("UPDATE songs SET body=?1,due=?2,state=?3 WHERE rowid=?4", params![text, sql_time(due)?, state, row])?;
         tx.commit()
     }
 
@@ -151,6 +163,9 @@ impl Index {
         self.0.query_row("SELECT count(*),count(*) FILTER(WHERE state='indexed'),
             count(*) FILTER(WHERE state='pending'),count(*) FILTER(WHERE state='missing'),
             count(*) FILTER(WHERE state='skipped') FROM songs", [],
-            |r| Ok(Counts { total: r.get(0)?, indexed: r.get(1)?, pending: r.get(2)?, missing: r.get(3)?, skipped: r.get(4)? }))
+            |r| Ok(Counts {
+                total: number(r, 0)?, indexed: number(r, 1)?, pending: number(r, 2)?,
+                missing: number(r, 3)?, skipped: number(r, 4)?,
+            }))
     }
 }
