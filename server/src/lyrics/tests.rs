@@ -147,3 +147,84 @@ fn cache_timestamps_must_fit_sqlite_without_wrapping_or_losing_text() {
     assert_eq!(index.next(i64::MAX as u64).unwrap().unwrap().added, 10);
     assert_eq!(rig.find("copper kites"), ["a"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_lists() {
+    use super::{source::Reader, worker::{Shared, Worker}};
+    use std::sync::Arc;
+    use tokio::time::{Instant, sleep};
+    use serde_json::json;
+
+    let rig = Rig::new();
+    let shared = Arc::new(Shared::new("starting"));
+    let start = Instant::now();
+    // At 01:59:58.875 Brisbane there is room for five requests before the pause.
+    let pause_ms = (100 * 86400 - 8 * 3600) * 1000u64;
+    let clock: crate::accounts::session::Clock =
+        Arc::new(move || pause_ms - 1125 + start.elapsed().as_millis() as u64);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut reads = 0;
+    let mut last = None;
+    let now = clock.clone();
+    let reader = Reader::fake(clock.clone(), Box::new(move |path, extra| {
+        let at = now();
+        if let Some(previous) = last { assert!(at >= previous + 250); }
+        last = Some(at);
+        assert!(at < pause_ms || at >= pause_ms + 8100000);
+        tx.send((path.to_owned(), at)).unwrap();
+        let mut reply = match path {
+            "/rest/getUser" => json!({"user":{"username":"reader","adminRole":false}}),
+            "/rest/getScanStatus" => json!({"scanStatus":{"count":if reads < 3 { 2 } else { 3 },
+                "lastScan":"s","scanning":false}}),
+            "/rest/search3" => json!({"searchResult3":{"song":[{"id":"a"},{"id":"b"}]}}),
+            "/rest/getLyricsBySongId" => {
+                reads += 1;
+                assert_eq!(extra, if reads == 1 { "&id=a" } else { "&id=b" });
+                if reads == 2 { return None; }
+                json!({"lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"kite strings"}]}]}})
+            }
+            _ => unreachable!(),
+        };
+        reply["status"] = json!("ok");
+        Some((200, Some(json!({"subsonic-response":reply}).to_string().into_bytes()), None))
+    }));
+    let worker = Worker { dir: rig.0.clone(), reader, clock: clock.clone(), shared: shared.clone() };
+    let task = tokio::spawn(worker.run());
+    macro_rules! call {
+        ($path:literal) => {{
+            let (path, at) = rx.recv().await.unwrap();
+            assert_eq!(path, concat!("/rest/", $path));
+            at
+        }};
+    }
+    call!("getUser");
+    call!("getScanStatus");
+    call!("search3");
+    call!("getScanStatus");
+    call!("getLyricsBySongId");
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(shared.status().state, "paused");
+    assert_eq!(rig.find("kite strings"), ["a"]);
+    assert!((pause_ms + 8100000..pause_ms + 8101000).contains(&call!("getUser")));
+    call!("getScanStatus");
+    let failed = call!("getLyricsBySongId");
+    assert_eq!(shared.status().state, "waiting");
+    assert!(call!("getUser") >= failed + 30000);
+    call!("getScanStatus");
+    call!("getLyricsBySongId");
+    assert_eq!(shared.status().state, "current");
+    assert_eq!(rig.find("kite strings"), ["a", "b"]);
+    for seconds in [30, 60, 120, 240, 480, 900, 900] {
+        call!("getScanStatus");
+        call!("search3");
+        let checked = call!("getScanStatus");
+        let status = shared.status();
+        assert_eq!(status.state, "mismatch");
+        assert_eq!(status.retry_at, checked / 1000 + seconds);
+        assert_eq!(rig.index().stamp().unwrap().1, status.last_list);
+        assert!(call!("getUser") >= checked + seconds * 1000);
+    }
+    assert_eq!(rig.find("kite strings"), ["a", "b"]);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
