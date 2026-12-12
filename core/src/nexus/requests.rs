@@ -2024,7 +2024,7 @@ pub fn app_batch_unread(some_handed_on: bool) -> &'static str {
 /// characters, and how many more there are.
 pub fn app_batch_unread_of<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
     let mut playlists = Vec::new();
-    for name in of_songs { if !playlists.contains(&name) { playlists.push(name); } }
+    for name in of_songs { if !name.trim().is_empty() && !playlists.contains(&name) { playlists.push(name); } }
     let Some(first) = playlists.first() else { return app_batch_unread(some_handed_on).into() };
     let name = if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
     let (more, its, again) = match playlists.len() - 1 { 0 => (String::new(), "its", "that playlist"), n => (format!(" and {n} more"), "their", "those playlists") };
@@ -4219,6 +4219,8 @@ mod app_policy_tests {
         assert_eq!(app_batch_unread(true), "Couldn't read an import's result, so some of its songs may still be missing from the playlist. Import that playlist again.");
         // C88: named, where the list has playlists.
         assert_eq!(app_batch_unread_of([], false), app_batch_unread(false));
+        assert_eq!(app_batch_unread_of(["", " \t"], true), app_batch_unread(true), "a blank name is none");
+        assert!(app_batch_unread_of([" ", "Porch"], false).contains("importing “Porch”, so its"));
         assert_eq!(app_batch_unread_of(["Night Drive", "Night Drive"], false), "Couldn't read the result of importing “Night Drive”, so its missing songs weren't added. Import that playlist again.");
         assert_eq!(app_batch_unread_of(["Night Drive", "Porch", "Night Drive"], true), "Couldn't read the result of importing “Night Drive” and 1 more, so some of their songs may still be missing. Import those playlists again.");
         for (name, shown) in [("é".repeat(40), "é".repeat(40)), ("é".repeat(41), "é".repeat(39) + "…"), ("é".repeat(38) + " more", "é".repeat(38) + "…")] {
