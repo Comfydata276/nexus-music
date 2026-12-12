@@ -50,6 +50,14 @@ pub struct MusicClient {
 /// The answer to one question: its status and its whole body, or nothing.
 pub type Answered = Option<(u16, Vec<u8>)>;
 
+/// A missing body here means the server exceeded the response limit. The
+/// indexer can skip one oversized item without treating it as an outage.
+pub(crate) type Detailed = Option<(u16, Option<Vec<u8>>, Option<String>)>;
+
+fn ordinary(reply: Detailed) -> Answered {
+    reply.and_then(|(status, body, _)| Some((status, body?)))
+}
+
 impl MusicClient {
     /// Trusting this machine's certificates (and `SSL_CERT_FILE`, where it is set). Also says
     /// how many were found, for the start's log.
@@ -84,22 +92,27 @@ impl MusicClient {
 
     /// The same, from its parts (the tests' way in: only the library makes a [`Post`]).
     pub(crate) async fn ask_at(&self, address: &str, path: &str, form: &str) -> Answered {
-        self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded",
-            form.as_bytes(), music::ANSWER_MAX_BYTES, self.within).await
+        ordinary(self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded",
+            form.as_bytes(), music::ANSWER_MAX_BYTES, self.within).await)
     }
 
     pub(crate) async fn native(
         &self, address: &str, path: &str, method: Method, token: Option<&str>, body: &[u8],
     ) -> Answered {
-        self.request(address, path, method, token, "application/json", body, 256 * 1024,
-            self.within.min(Duration::from_secs(2))).await
+        ordinary(self.request(address, path, method, token, "application/json", body, 256 * 1024,
+            self.within.min(Duration::from_secs(2))).await)
+    }
+
+    pub(crate) async fn lyric_read(&self, address: &str, path: &str, form: &[u8], ceiling: usize) -> Detailed {
+        self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded",
+            form, ceiling, self.within).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn request(
         &self, address: &str, path: &str, method: Method, token: Option<&str>,
         content_type: &'static str, body: &[u8], ceiling: usize, within: Duration,
-    ) -> Answered {
+    ) -> Detailed {
         let url = url::Url::parse(address).ok()?;
         let port = url.port_or_known_default()?;
         let (connect, name) = match url.host()? {
@@ -229,7 +242,7 @@ async fn look_once(
 /// One request on its own connection, and its answer.
 async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, request: Request<Full<Bytes>>, ceiling: usize,
-) -> Answered {
+) -> Detailed {
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new().max_buf_size(ANSWER_HEAD_MAX_BYTES).handshake(TokioIo::new(io)).await.ok()?;
     // The connection's driver ends with this exchange however it ends: answered, failed, or
     // dropped part-way by a deadline (the review of S9, S9-3), so no socket outlives it.
@@ -239,8 +252,13 @@ async fn exchange(
     let answered = async {
         let response = sender.send_request(request).await.ok()?;
         let status = response.status().as_u16();
-        let body = Limited::new(response.into_body(), ceiling).collect().await.ok()?.to_bytes();
-        Some((status, body.to_vec()))
+        let retry = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let body = match Limited::new(response.into_body(), ceiling).collect().await {
+            Ok(body) => Some(body.to_bytes().to_vec()),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => None,
+            Err(_) => return None,
+        };
+        Some((status, body, retry))
     }
     .await;
     drop(sender);
