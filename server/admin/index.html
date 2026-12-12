@@ -3151,9 +3151,9 @@ dialog .choice { border-color: #ffffff24; }
       const path = rebuild ? "/nexus/api/admin/lyrics-rebuild" : "/nexus/api/admin/lyrics";
       const result = await readAdmin(current, path, {}, 4096, passive);
       if (session !== current || generation !== lyricsRead) return;
-      const { state, counts, last_list, retry_at } = result;
+      const { state, counts, last_list, retry_at, bytes } = result;
       if (typeof state !== "string" || !Object.hasOwn(lyricStates, state) ||
-          ![counts.total, counts.indexed, counts.missing, counts.pending, counts.skipped, last_list, retry_at].every(isU64)) {
+          ![counts.total, counts.indexed, counts.missing, counts.pending, counts.skipped, last_list, retry_at, bytes].every(isU64)) {
         throw new Error();
       }
       const parts = [lyricStates[state]];
@@ -3163,6 +3163,7 @@ dialog .choice { border-color: #ffffff24; }
         if (counts.missing) parts.push(counts.missing + " without lyrics.");
         if (counts.skipped) parts.push(counts.skipped + " couldn’t be read.");
       }
+      if (bytes) parts.push("Index size " + (Number(bytes) / 1000000).toFixed(1) + " MB.");
       if (last_list) parts.push("Last library check " + listeningTime(last_list * 1000n).toLocaleString() + ".");
       if (retry_at) parts.push("Next attempt " + listeningTime(retry_at * 1000n).toLocaleString() + ".");
       say(status, parts.join(" "));

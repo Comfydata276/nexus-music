@@ -21,6 +21,7 @@ const POLL: u64 = 300;
 pub struct Status {
     pub state: &'static str,
     pub counts: Counts,
+    pub bytes: u64,
     pub last_list: u64,
     pub retry_at: u64,
 }
@@ -35,7 +36,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(state: &'static str) -> Self {
         Self {
-            status: Mutex::new(Status { state, counts: Counts::default(), last_list: 0, retry_at: 0 }),
+            status: Mutex::new(Status { state, counts: Counts::default(), bytes: 0, last_list: 0, retry_at: 0 }),
             ready: AtomicBool::new(false), requested: AtomicBool::new(false), wake: Notify::new(),
         }
     }
@@ -163,10 +164,12 @@ impl Worker {
             let due = index.next(self.now())?;
             if due.is_none() || processed % 32 == 0 {
                 let counts = index.counts()?;
+                let bytes = super::index::bytes(&self.dir);
                 let (_, last_list, _) = index.stamp()?;
                 let mut status = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
                 status.state = if due.is_some() { "filling" } else { "current" };
                 status.counts = counts;
+                status.bytes = bytes;
                 status.last_list = last_list;
                 status.retry_at = 0;
             }

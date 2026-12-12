@@ -14,6 +14,12 @@ pub const MAX_SONGS: usize = 100_000;
 
 pub struct Index(Connection);
 
+pub fn bytes(dir: &Path) -> u64 {
+    ["", "-wal", "-shm"].iter()
+        .filter_map(|suffix| fs::symlink_metadata(dir.join(format!("{FILE}{suffix}"))).ok())
+        .filter(|m| m.is_file()).map(|m| m.len()).fold(0, u64::saturating_add)
+}
+
 #[derive(Default, Clone, serde::Serialize)]
 pub struct Counts {
     pub total: u64,

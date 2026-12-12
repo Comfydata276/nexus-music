@@ -2721,7 +2721,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
     } else if (state === "current") {
       assert.equal(options.headers["X-Nexus-Passive"], "1");
     }
-    return doneListening({ state, last_list: 0, retry_at: 0,
+    return doneListening({ state, last_list: 0, retry_at: 0, bytes: 31100000,
       counts: { total: 500, indexed: 480, missing: 19, skipped: 1, pending: 0 } });
   });
   await page.signIn("owner@example.test", adminPassword);
@@ -2729,6 +2729,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   page.go("navidrome");
   await settle();
   assert.match(page.from("lyrics-status").textContent, /480 of 500/);
+  assert.match(page.from("lyrics-status").textContent, /31.1 MB/);
   page.click("lyrics-rebuild");
   assert.equal(page.from("lyrics-confirm").hidden, false);
   page.click("lyrics-cancel");
