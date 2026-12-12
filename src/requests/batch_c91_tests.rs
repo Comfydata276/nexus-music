@@ -237,10 +237,76 @@ fn c94_an_import_closed_by_the_server_during_sleep_reads_away() {
         let before = SystemTime::now() - Duration::from_secs(360);
         st.watch.insert((job(3), 0), before);
         st.looked = Some(before);
+        st.here.insert((job(3), 0), false);
+        st.last_attempt = Some(before);
     }
     worker.set_scope(Some(c), dir.clone());
     wait_until(|| worker.view(c).notice.contains("finished"), "ended during sleep");
     assert_eq!(super::c83::words(&worker.view(c)), ["West: Wren Hollow · Missed while this PC was away"]);
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn read_while_open(outage: bool, clock_back: bool) {
+    let dir = temp_dir("c94-still-here");
+    let c = ctx(1, 5);
+    write(&path(&dir, c), json!([{"request":3,"submitting_session":5,"job":3,"singles":false,"lines":[line("North"),line("West")],"resolution":{}}]));
+    let phase = Arc::new(AtomicU64::new(0));
+    let mut ops = StubOps::base();
+    let state = phase.clone();
+    ops.on_queue = Box::new(move |_| match state.load(Ordering::SeqCst) {
+        1 if outage => Err(RequestError::Transport(TransportError::Unreachable)),
+        0..=1 => Ok(vec![qitem(job(3), QueueState::BatchWorking { added: 0, total: 2 })]),
+        _ => Ok(vec![]),
+    });
+    let state = phase.clone();
+    ops.on_lines = Box::new(move |_, _| Ok(if state.load(Ordering::SeqCst) == 0 {
+        vec![row(0, BatchLineProgress::NeedsResolution), row(1, BatchLineProgress::NeedsResolution)]
+    } else {
+        vec![row(0, BatchLineProgress::Done { album: album(4) }), row(1, BatchLineProgress::NotFound)]
+    }));
+    let state = phase.clone();
+    ops.on_lookup = Box::new(move |_, _| {
+        state.store(1, Ordering::SeqCst);
+        Err("MusicBrainz answered with an error (503).".into())
+    });
+    let short = Duration::from_millis(10);
+    let worker = BatchWorker::new(Arc::new(ops), short, short, short);
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| {
+        let v = worker.view(c);
+        if outage { v.notice == APP_UNAVAILABLE }
+        else { v.lines.get(1).is_some_and(|line| line.detail.ends_with("didn't finish in time")) }
+    }, "still working or trying to reach the server");
+    {
+        let mut st = worker.shared.0.lock().unwrap();
+        let gap = Duration::from_secs(360);
+        if clock_back { st.last_attempt = Some(SystemTime::now() + gap); }
+        st.looked = Some(if clock_back { SystemTime::now() + gap } else { SystemTime::now() - gap });
+    }
+    phase.store(2, Ordering::SeqCst);
+    wait_until(|| worker.view(c).notice.contains("finished"), "last read");
+    let words = super::c83::words(&worker.view(c));
+    assert_eq!(words, ["North: Wren Hollow · On the list", "West: Wren Hollow · Look-up didn't finish in time"]);
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn c94_closed_rows_stay_here_while_the_server_adds_the_albums() { read_while_open(false, false); }
+#[test]
+fn c94_attempts_through_an_outage_count_as_here() { read_while_open(true, false); }
+#[test]
+fn c94_a_clock_set_back_is_not_a_sleep() { read_while_open(false, true); }
+
+#[test]
+fn c94_attempts_during_a_long_outage_preserve_open_rows_and_later_absence_preserves_closed_ones() {
+    let mut st = Coord::default();
+    let now = SystemTime::now();
+    st.here.insert((job(1), 0), false);
+    st.here.insert((job(1), 1), true);
+    for i in 0..=7 { st.attending(now + Duration::from_secs(60 * i)); }
+    assert_eq!(st.here.len(), 2);
+    st.attending(now + Duration::from_secs(721));
+    assert_eq!(st.here, HashMap::from([((job(1), 1), true)]));
 }
