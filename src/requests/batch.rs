@@ -183,7 +183,7 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView], saw_wait: impl Fn(u16) ->
             Found { .. } => "Release found".into(), Asked { .. } => "Asked".into(),
             Done { .. } => "On the list".into(),
             NotFound => app_batch_not_found(&row.progress, saved.resolution.get(&row.index), saved.note(row.index))
-                .map(|not_found| not_found.words_when_waiting("PC", !saved.resolution.contains_key(&row.index) && saw_wait(row.index))).unwrap_or_default(),
+                .map(|not_found| not_found.words_when_waiting("PC", matches!(saved.resolution.get(&row.index), None | Some(Resolution::Started)) && saw_wait(row.index))).unwrap_or_default(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
         Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
