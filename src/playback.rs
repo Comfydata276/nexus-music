@@ -1567,14 +1567,13 @@ impl Controller {
             // A radio station is somewhere else on the internet, not the music server.
             return self.pass_over(&title, &message, shape);
         }
-        self.request(
-            |client| client.ping().map(|_| ()),
+        self.ping_music(
             move |ctl, answer| {
                 if ctl.playback.borrow().current_token != token {
                     return;
                 }
                 match answer {
-                    Ok(()) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape),
+                    Ok(_) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape),
                     Err(error) => {
                         diagnostics::music_connection_failed(&error);
                         ctl.playback.borrow_mut().waiting_for_server = true;

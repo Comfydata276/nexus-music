@@ -95,10 +95,14 @@ def judge(name, rc, secs, run, meta):
             notes.append("no test matched the filters" if name == "named" else "no test ran")
     elif name == "harness":
         want = 2 * int(read(os.path.join(run, "harness.runs")).strip() or 0)
-        m = re.search(r"the live device at random: (\d+) runs of (\d+) steps, no failure", log)
+        report = r"the live device at random: (\d+) runs of (\d+) steps, no failure"
+        m = re.search(report, log)
         got = int(m.group(1)) if m else 0
         built = re.search(r"Finished `harness` profile .* in ([\dm. ]+s)\s*$", log, re.M)
-        ran = re.search(r"^test result: ok\. 1 passed;.* finished in ([\d.]+)s", log, re.M)
+        # The two stderr reports can land inside libtest's stdout result, even mid-word.
+        # Remove just those lines and their newlines before checking the complete result.
+        results = re.sub(rf"(?:{report}|H2 source Pause after a timed-out Give: \d+ runs)\n", "", log)
+        ran = re.search(r"^test result: ok\. 1 passed;.* finished in ([\d.]+)s", results, re.M)
         detail = f"{got} of {want} runs"
         if built:
             detail += f", compile {minutes(cargo_seconds(built.group(1)) or 0)}"

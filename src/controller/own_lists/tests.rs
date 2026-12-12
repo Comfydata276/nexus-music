@@ -3994,3 +3994,178 @@ fn c89_the_side_bar_claims_no_playlists_only_once_it_has_read_them() {
     ctl.set_unreachable(true);
     assert_eq!(says(), "Playlists you create show up here.", "read, and none: still so");
 }
+
+#[test]
+fn c93_only_a_failed_confirmation_of_a_gateway_page_starts_reconnect() {
+    for (status, body, away) in [
+        (502, "<html>Bad gateway</html>", true),
+        (503, "{}", true),
+        (504, "", true),
+        (200, "{}", false),
+        (404, "<html>Missing</html>", false),
+        (200, r#"{"subsonic-response":{"status":"failed","error":{"code":70}}}"#, false),
+    ] {
+        // Slint's platform is installed once per thread.
+        std::thread::spawn(move || check_gateway(status, body, away)).join().unwrap();
+    }
+}
+
+fn check_gateway(status: u16, body: &'static str, away: bool) {
+    use std::io::Write;
+    let rig = Rig::new(&[], &[]);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let address = fake::server(move |target, _, stream| {
+        let path = target.split('?').next().unwrap();
+        calls.lock().unwrap().push(path.to_string());
+        if path == "/rest/ping" { return garbage(stream); }
+        if path != "/rest/getAlbum" { return fake::ok(stream, ""); }
+        let _ = write!(stream, "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    rig.ctl.set_test_client(Client::new(&address, "fixture", "fixture"));
+    rig.open(Route::Album("a".into()));
+    rig.until("album error", |ctl| !ctl.ui.global::<ui::View>().get_error().is_empty());
+    let app = rig.ctl.ui.global::<ui::App>();
+    assert!(!app.get_offline(), "the page alone must not decide");
+    if away { rig.until("failed confirmation", |_| app.get_offline()); }
+    rig.settle();
+    assert_eq!(app.get_offline(), away, "{status}: {body}");
+    assert_eq!(rig.ctl.reconnect_timer.running(), away);
+    if away { assert_eq!(app.get_offline_label(), "Can't reach server"); }
+    if away {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/rest/getAlbum", "/rest/ping"]);
+        rig.ctl.check_connection(); // the existing tick, still away
+        rig.until("second failed ping", |_| asked.lock().unwrap().len() == 3);
+        rig.settle();
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/rest/getAlbum", "/rest/ping", "/rest/ping"]);
+        // The same account is reachable again on the next tick.
+        rig.ctl.set_test_client(Client::new(&rig.address, "fixture", "fixture"));
+        rig.ctl.check_connection();
+        rig.until("album reloaded", |_| rig.asked("/rest/getAlbum") == 1);
+        assert!(!app.get_offline());
+        assert!(!rig.ctl.reconnect_timer.running());
+        assert_eq!(rig.toast(), "Back online");
+    } else {
+        assert_eq!(asked.lock().unwrap().as_slice(), ["/rest/getAlbum"]);
+    }
+}
+
+fn slow_album() -> Rig {
+    use std::io::Write;
+    let rig = Rig::new(&[], &[]);
+    let library = rig.library.clone();
+    let address = fake::server(move |target, _, stream| {
+        let path = target.split('?').next().unwrap();
+        *library.lock().unwrap().asked.entry(path.to_string()).or_default() += 1;
+        if path == "/rest/getAlbum" {
+            let _ = write!(stream, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            fake::ok(stream, "");
+        }
+    });
+    rig.ctl.set_test_client(Client::new(&address, "fixture", "fixture"));
+    // A mistaken recovery would flush this even without a visible reload.
+    rig.ctl.pending.borrow_mut().push(crate::offline::Pending::Rating { id: "a".into(), rating: 3 });
+    rig
+}
+
+fn failed_album(rig: &Rig, id: &str) {
+    rig.open(Route::Album(id.into()));
+    rig.until("page timeout", |ctl| ctl.ui.global::<ui::View>().get_error().contains("504"));
+}
+
+fn page_only(rig: &Rig, albums: usize, pings: usize) {
+    assert!(!rig.ctl.is_offline());
+    assert!(!rig.ctl.reconnect_timer.running());
+    assert!(rig.ctl.ui.global::<ui::View>().get_error().contains("504"));
+    assert!(rig.toast().is_empty());
+    assert_eq!(rig.ctl.pending.borrow().len(), 1);
+    assert_eq!(rig.asked("/rest/getAlbum"), albums);
+    assert_eq!(rig.asked("/rest/ping"), pings);
+    assert_eq!(rig.lib().asked.len(), 2, "no catch-up calls");
+}
+
+#[test]
+fn c93_one_slow_album_does_not_start_a_recovery_loop() {
+    let rig = slow_album();
+    failed_album(&rig, "a");
+    rig.settle();
+    for _ in 0..4 {
+        rig.later(15_000);
+        if rig.ctl.reconnect_timer.running() { rig.ctl.check_connection(); }
+        rig.settle();
+        page_only(&rig, 1, 1);
+    }
+}
+
+#[test]
+fn c93_persistent_timeouts_check_only_when_the_person_loads_the_page_again() {
+    let rig = slow_album();
+    failed_album(&rig, "a");
+    rig.settle();
+    for count in 1..=4 {
+        rig.later(15_000);
+        if rig.ctl.reconnect_timer.running() { rig.ctl.check_connection(); }
+        rig.settle();
+        page_only(&rig, count, count);
+        rig.ctl.refresh_page();
+        rig.until("another timeout", |ctl| ctl.ui.global::<ui::View>().get_error().contains("504"));
+        rig.settle();
+        page_only(&rig, count + 1, count + 1);
+    }
+}
+
+#[test]
+fn c93_ten_failed_pages_in_five_seconds_share_one_confirmation() {
+    let rig = slow_album();
+    for n in 0..10 {
+        failed_album(&rig, &n.to_string());
+        rig.later(400);
+    }
+    rig.settle();
+    page_only(&rig, 10, 1);
+}
+
+#[test]
+fn c93_no_confirmation_during_another_check_or_offline() {
+    let rig = Rig::new(&[], &[]);
+    rig.hold("/rest/ping", 1);
+    rig.ctl.check_connection();
+    let held = rig.held("/rest/ping");
+    let fail = || rig.ctl.page_failed(&crate::subsonic::ApiError::Gateway(504));
+    fail();
+    rig.later(16_000);
+    fail();
+    rig.settle();
+    assert!(!rig.ctl.is_offline());
+    assert_eq!(rig.asked("/rest/ping"), 1);
+    rig.release(held, Release::Answer);
+    rig.settle();
+    rig.ctl.settings.borrow_mut().offline = true;
+    fail();
+    rig.ctl.settings.borrow_mut().offline = false;
+    assert!(!rig.ctl.is_offline());
+    rig.ctl.set_unreachable(true);
+    fail();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/ping"), 1);
+}
+
+#[test]
+fn c93_a_ping_reply_belongs_to_the_window_that_asked_even_if_the_turn_is_reused() {
+    let mut rig = Rig::new(&[], &[]);
+    rig.hold("/rest/ping", 1);
+    rig.ctl.check_server();
+    let held = rig.held("/rest/ping");
+    let turn = rig.ctl.turn.get();
+    rig.restart();
+    // A fresh window can start its numbering over, as in the download restart test.
+    rig.ctl.turn.set(turn);
+    rig.release(held, Release::Garbage);
+    rig.settle();
+    assert!(!rig.ctl.is_offline());
+    rig.ctl.page_failed(&crate::subsonic::ApiError::Gateway(504));
+    rig.until("the new window can still confirm", |_| rig.asked("/rest/ping") == 2);
+    rig.settle();
+    assert!(!rig.ctl.is_offline());
+}

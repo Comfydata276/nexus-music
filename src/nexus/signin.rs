@@ -274,6 +274,14 @@ pub(super) fn connect_shows(offline_here: bool) -> core::ConnectShows {
     machine().client.connect_shows(offline_here)
 }
 
+/// Core keeps the panel visible during a short loss and sends Show again when that ends.
+pub(crate) fn hold_connect_rows(generation: u64) -> bool {
+    let machine = machine();
+    machine.line.as_ref().is_some_and(|line| line.connecting)
+        && machine.client.app_session().is_some_and(|session| session.scope.generation == generation)
+        && machine.client.connect_shows(false) == core::ConnectShows::Linking
+}
+
 pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
     if !line_io_allowed() {
         return false;

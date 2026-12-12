@@ -10,7 +10,7 @@ use std::time::Duration;
 use nexus_core::nexus::account::{self, NexusOrigin};
 use nexus_core::nexus::client::{
     AnswerBody, AppScope, Client, Given, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineReport,
-    LineSend, LineUpdate,
+    LineSend, LineStatus, LineUpdate,
 };
 use nexus_core::nexus::line;
 use socket2::{Domain, Socket, Type};
@@ -140,6 +140,7 @@ pub(super) struct Driver {
     scope: Option<AppScope>,
     next_ms: Option<u64>,
     opening: Option<LineId>,
+    pub(super) connecting: bool,
     worker: Option<(LineId, Worker)>,
     clock: Option<(LineId, clock::Observation)>,
 }
@@ -148,7 +149,7 @@ impl Driver {
     pub(super) fn new(steering: bool, one_host: bool) -> Self {
         Self {
             steering, one_host, report: LineReport::default(), sharing: false, scope: None, next_ms: None, opening: None,
-            worker: None, clock: None,
+            worker: None, clock: None, connecting: false,
         }
     }
 
@@ -261,7 +262,13 @@ impl Driver {
                         crate::link::ingress(effect);
                     }
                 }
-                LineEffect::Show { .. } | LineEffect::Fetch { .. } => update.effects.push(effect),
+                // Cancel can repaint Connect before the window gets Show. Record the line's
+                // status here while both still belong to the same account machine turn.
+                LineEffect::Show { status, .. } => {
+                    self.connecting = matches!(status, LineStatus::Opening | LineStatus::Reopening);
+                    update.effects.push(effect);
+                }
+                LineEffect::Fetch { .. } => update.effects.push(effect),
                 // Words and "judging" exist only on a line configured for one host.
                 LineEffect::Host(_) => {
                     if self.one_host && crate::link::enabled() {

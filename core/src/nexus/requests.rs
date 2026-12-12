@@ -2023,10 +2023,21 @@ pub fn app_batch_unread(some_handed_on: bool) -> &'static str {
 /// C88: the same, naming the list's playlists (given for each song): the first, cut short past forty
 /// characters, and how many more there are.
 pub fn app_batch_unread_of<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
+    unread_playlists(of_songs, some_handed_on, true)
+}
+
+/// A wrapping notice can keep the whole name, including joined characters and
+/// distinguishing suffixes. Embedded newlines aren't separate notices.
+pub fn app_batch_unread_full<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool) -> String {
+    unread_playlists(of_songs, some_handed_on, false)
+}
+
+fn unread_playlists<'a>(of_songs: impl IntoIterator<Item = &'a str>, some_handed_on: bool, clip: bool) -> String {
     let mut playlists = Vec::new();
     for name in of_songs { if !name.trim().is_empty() && !playlists.contains(&name) { playlists.push(name); } }
     let Some(first) = playlists.first() else { return app_batch_unread(some_handed_on).into() };
-    let name = if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
+    let name = if !clip { first.split_whitespace().collect::<Vec<_>>().join(" ") }
+        else if first.chars().count() > 40 { first.chars().take(39).collect::<String>().trim_end().to_owned() + "…" } else { (*first).to_owned() };
     let (more, its, again) = match playlists.len() - 1 { 0 => (String::new(), "its", "that playlist"), n => (format!(" and {n} more"), "their", "those playlists") };
     let lacks = if some_handed_on { format!("some of {its} songs may still be missing") } else { format!("{its} missing songs weren't added") };
     format!("Couldn't read the result of importing “{name}”{more}, so {lacks}. Import {again} again.")
@@ -2069,6 +2080,13 @@ pub const APP_BATCH_TOO_LATE: &str = "Looked up too late";
 pub const APP_BATCH_ANOTHER_FINISHED: &str = "Another import has finished.";
 
 impl AppBatchNotFound {
+    /// The device saw the server waiting but could not finish this line. The reason
+    /// might be a slow list, an outage or an interruption. Don't guess which.
+    pub fn words_when_waiting(self, device: &str, saw_wait: bool) -> String {
+        if self == Self::Missed && saw_wait { "Look-up didn't finish in time".into() }
+        else { self.words(device) }
+    }
+
     /// The line's words. `device` names this device as its own words do ("PC", "phone").
     pub fn words(self, device: &str) -> String {
         match self {
@@ -4155,6 +4173,11 @@ mod app_policy_tests {
     /// reads so with its own hint; a note that never failed is written as before.
     #[test]
     fn a_line_whose_look_up_failed_reads_so() {
+        for device in ["PC", "phone"] {
+            assert_eq!(AppBatchNotFound::Missed.words_when_waiting(device, true), "Look-up didn't finish in time");
+            assert_eq!(AppBatchNotFound::Missed.words_when_waiting(device, false), AppBatchNotFound::Missed.words(device));
+            assert_eq!(AppBatchNotFound::Failed.words_when_waiting(device, true), APP_BATCH_LOOKUP_FAILED);
+        }
         use AppBatchNotFound::*;
         let failed = AppBatchNote { failed: true, ..AppBatchNote::default() };
         let not_found = BatchLineProgress::NotFound;

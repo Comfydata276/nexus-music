@@ -592,6 +592,9 @@ pub struct Controller {
     /// "Try again" from the offline chip is asking the server now (W27).
     pub retrying: Cell<bool>,
     pub reconnect_timer: slint::Timer,
+    /// Music checks in this account turn, and the earliest next check prompted by a failed page.
+    pub server_checks: RefCell<std::sync::Arc<()>>,
+    pub gateway_check_after_ms: Cell<u64>,
     /// Waits before asking again for a song whose stream stopped arriving.
     pub retry_timer: slint::Timer,
     /// Sharing with other devices (see `sync`): the timers that pass changes on and look
@@ -818,6 +821,8 @@ impl Controller {
             page_away: RefCell::new("Can't reach your server.".into()),
             retrying: Cell::new(false),
             reconnect_timer: slint::Timer::default(),
+            server_checks: RefCell::default(),
+            gateway_check_after_ms: Cell::new(0),
             retry_timer: slint::Timer::default(),
             import_report: RefCell::new(None),
             import_missing: RefCell::default(),
@@ -2168,6 +2173,8 @@ impl Controller {
         self.replace_client(Some(client));
         // A new account's turn: what was begun for the one before is not taken for this one.
         self.turn.set(self.turn.get().wrapping_add(1));
+        self.server_checks.replace(Default::default());
+        self.gateway_check_after_ms.set(0);
         self.new_list_turn();
         self.preload_lists();
         // The songs kept from streaming are this person's and this music server's alone.
@@ -2401,6 +2408,7 @@ impl Controller {
             .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
             .unwrap_or_default();
         *self.batch_shown.borrow_mut() = batch.clone();
+        view.set_server_batch_lead(batch.notice.lines().next().unwrap_or_default().into());
         view.set_server_batch_notice(batch.notice.into());
         let lines = batch.lines.into_iter().map(|line| ui::BatchRequestLine {
             title: line.title.into(),
@@ -2760,9 +2768,6 @@ impl Controller {
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
         let scope = crate::requests::queue::current_scope();
-        if let Some(scope) = scope.filter(|_| on_requests) {
-            crate::requests::batch::seen(scope, &self.batch_shown.borrow());
-        }
         let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
         if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
             crate::requests::queue::WORKER.wake();
@@ -5398,6 +5403,15 @@ impl Controller {
             });
         });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
+        view.on_server_batch_seen(|| {
+            with(|ctl| {
+                if ctl.requests_window_visible() && ctl.current_route() == Some(Route::Requests)
+                    && let Some(scope) = crate::requests::queue::current_scope()
+                {
+                    crate::requests::batch::seen(scope, &ctl.batch_shown.borrow());
+                }
+            });
+        });
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),

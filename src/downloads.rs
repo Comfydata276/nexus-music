@@ -77,6 +77,8 @@ pub struct Downloads {
     /// Songs whose download the music server's refusal of the login stopped (design 6.3):
     /// not failed, but held, and asked for once more under a renewed login.
     held: Vec<Song>,
+    /// Which waiting songs didn't fit, so Downloads offers Retry until they start or are cancelled.
+    no_room: HashSet<String>,
     /// Songs that couldn't be downloaded this session, and why, newest last.
     pub failed: Vec<(Song, String)>,
     saved_at: std::time::Instant,
@@ -85,6 +87,8 @@ pub struct Downloads {
     batch_total: usize,
     batch_done: usize,
     batch_failed: usize,
+    /// A login refusal can outlast every active job. These songs still belong to the batch.
+    batch_held: HashSet<String>,
 }
 
 /// Whether `name` is what a copy across drives (`copy_whole`) left when it was stopped: a
@@ -173,13 +177,14 @@ impl Downloads {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(_) => (Vec::new(), true),
         };
-        // Trust the folder over the index: a file deleted by hand is simply not downloaded. (Or
-        // in a stopped move's other folder.)
+        // A listed copy was published whole. Retagging it can change its length.
+        let present = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
         let place = |entry: &Entry| -> Option<PathBuf> {
-            if dir.join(&entry.file).is_file() {
-                return Some(dir.join(&entry.file));
+            let here = dir.join(&entry.file);
+            if present(&here) {
+                return Some(here);
             }
-            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| there.is_file())
+            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| present(there))
         };
         entries.retain(|entry| place(entry).is_some());
         // Fetches that were cut short by the app closing: only of the shapes the app writes
@@ -194,7 +199,7 @@ impl Downloads {
         // A name in the folder; the whole path of one in the other (`path_of` joins it whole).
         let files = entries
             .iter()
-            .map(|e| (e.song.id.clone(), if dir.join(&e.file).is_file() { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
+            .map(|e| (e.song.id.clone(), if present(&dir.join(&e.file)) { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
             .collect();
         let arrived = entries.iter().map(|e| (e.song.id.clone(), arrival(place(e).as_deref().and_then(Path::parent).unwrap_or(&dir), e))).collect();
         let collections = read_list(collections_file)
@@ -216,11 +221,13 @@ impl Downloads {
             frozen: false,
             next_attempt: 0,
             held: Vec::new(),
+            no_room: HashSet::new(),
             failed: Vec::new(),
             saved_at: std::time::Instant::now(),
             batch_total: 0,
             batch_done: 0,
             batch_failed: 0,
+            batch_held: HashSet::new(),
         }
     }
 
@@ -336,6 +343,8 @@ impl Downloads {
         }
         self.under_way.clear();
         self.held.clear();
+        self.no_room.clear();
+        self.batch_held.clear();
     }
 
     /// A song whose download a refusal stopped, asked for on the login's gate `asked_on`: kept
@@ -354,6 +363,10 @@ impl Downloads {
     /// Cancelled: no longer asked for again under a renewed login either.
     fn forget_held(&mut self, ids: &[String]) {
         self.held.retain(|held| !ids.contains(&held.id));
+        for id in ids {
+            self.no_room.remove(id);
+            if self.batch_held.remove(id) { self.batch_total -= 1; }
+        }
     }
 
     /// What is still to be fetched, kept for the next start (C87): in the order asked for.
@@ -419,8 +432,17 @@ impl Downloads {
 
     /// One line about the songs that couldn't be downloaded, or nothing if they all could.
     pub fn trouble(&self) -> String {
+        if !self.no_room.is_empty() { return NO_ROOM.into(); }
+        self.failure_message(self.failed.len())
+    }
+
+    // The toast describes this batch, even if another request is still waiting for space.
+    fn failure_message(&self, count: usize) -> String {
         let Some((song, reason)) = self.failed.last() else { return String::new() };
-        let which = match self.failed.len() {
+        // The line beside Retry failed can be shorter than a song title.
+        if reason.starts_with(CANT_SAVE) { return CANT_SAVE.into(); }
+        if reason == NO_ROOM || reason == BOTH_TAKEN { return reason.clone(); }
+        let which = match count {
             1 => format!("“{}”", song.title),
             2 => format!("“{}” and 1 other song", song.title),
             n => format!("“{}” and {} other songs", song.title, n - 1),
@@ -516,6 +538,9 @@ fn arrival(dir: &std::path::Path, entry: &Entry) -> i64 {
 
 /// Room left on the drive after a batch of downloads, so they never fill it to the brim.
 const SPARE: u64 = 500 * 1024 * 1024;
+const CANT_SAVE: &str = "Can't save to the downloads folder.";
+const BOTH_TAKEN: &str = "Both download names are taken.";
+const NO_ROOM: &str = "Free up disk space, then retry.";
 
 /// How much room is free on the drive a folder is on, if that can be told.
 fn free_space(folder: &Path) -> Option<u64> {
@@ -829,9 +854,20 @@ enum FetchFailure {
 }
 
 impl FetchFailure {
+    fn write(error: std::io::Error) -> Self {
+        if matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+            return Self::failed(FaultShape::Write, NO_ROOM);
+        }
+        Self::failed(FaultShape::Write, format!("{CANT_SAVE} {error}"))
+    }
+
     fn failed(shape: FaultShape, reason: impl ToString) -> Self {
         Self::Failed { shape, reason: reason.to_string() }
     }
+}
+
+fn whole(bytes: u64, known: u64) -> bool {
+    bytes > 0 && (known == 0 || bytes == known)
 }
 
 fn fetch(
@@ -839,7 +875,6 @@ fn fetch(
     dir: &Path,
     song: &Song,
     quality: u32,
-    attempt: u64,
     progress: &AtomicU32,
     cancel: &AtomicBool,
 ) -> Result<Fetched, FetchFailure> {
@@ -859,19 +894,38 @@ fn fetch(
     if stem.is_empty() {
         return Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "unexpected song id"));
     }
-    let file = format!("{stem}.{extension}");
-    // Each go has a file of its own to arrive in, never another's, whatever account or turn
-    // it was asked for in (W7c item 5): numbered by this process, not by the list.
-    static STAGED: AtomicU64 = AtomicU64::new(1);
-    let _ = attempt;
-    let temp = dir.join(format!("{file}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
-    // There already (it arrived as the app closed, unlisted): never written over, so not fetched.
-    if let Some(bytes) = fs::metadata(dir.join(&file)).ok().map(|meta| meta.len()).filter(|bytes| *bytes > 0) {
-        return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created: false });
+    // Only an original has a known size. Never replace a file of the person's. If the
+    // usual name holds a short file, a whole copy can land beside it and survive a restart.
+    let known = if original { song.size } else { 0 };
+    // A recovered copy may have arrived just before closing, and the short file gone since.
+    // Remember the first free name, but look for a usable copy at both before starting a stream.
+    let mut free = None;
+    for file in [format!("{stem}.{extension}"), format!("{stem}.recovered.{extension}")] {
+        match fs::metadata(dir.join(&file)) {
+            Ok(meta) if meta.is_file() && whole(meta.len(), known) => {
+                return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
+            }
+            Ok(_) => {}
+            Err(_) if free.is_some() => {} // The normal name is free even if the other can't be read.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => free = Some(file),
+            Err(error) => return Err(FetchFailure::write(error)),
+        }
     }
-    let (mut body, length) = client.open_stream(&url, None).map_err(|e| if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) })?;
+    let file = free.ok_or_else(|| FetchFailure::failed(FaultShape::Write, BOTH_TAKEN))?;
+    // Each go has its own name to arrive in, in the same shape the next start clears.
+    static STAGED: AtomicU64 = AtomicU64::new(1);
+    let temp = dir.join(format!("{stem}.{extension}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
+    // Check the destination before asking for audio. An unplugged drive can affect a whole album.
+    let mut out = fs::File::create(&temp).map_err(FetchFailure::write)?;
+    let (mut body, length) = match client.open_stream(&url, None) {
+        Ok(stream) => stream,
+        Err(e) => {
+            drop(out);
+            let _ = fs::remove_file(&temp);
+            return Err(if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) });
+        }
+    };
     let expected = length.filter(|n| *n > 0).unwrap_or(expected).max(1);
-    let mut out = fs::File::create(&temp).map_err(|e| FetchFailure::failed(FaultShape::Write, e))?;
     let mut buf = vec![0u8; 128 * 1024];
     let mut bytes = 0u64;
     let copied = loop {
@@ -882,7 +936,7 @@ fn fetch(
             Ok(0) => break Ok(()),
             Ok(n) => {
                 if let Err(e) = out.write_all(&buf[..n]) {
-                    break Err(FetchFailure::failed(FaultShape::Write, e));
+                    break Err(FetchFailure::write(e));
                 }
                 bytes += n as u64;
                 // Held just short of full until the file is in place.
@@ -894,6 +948,8 @@ fn fetch(
     drop(out);
     let copied = copied.and_then(|()| match bytes {
         0 => Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "The server sent nothing.")),
+        // A song can be retagged on the server while it waits. Prefer this response's length.
+        _ if !whole(bytes, length.unwrap_or(known)) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
         // Cancelled as the last of it arrived: it isn't wanted, whole or not.
         _ if cancel.load(Ordering::Relaxed) => Err(FetchFailure::Cancelled),
         _ => Ok(()),
@@ -902,7 +958,11 @@ fn fetch(
         let _ = fs::remove_file(&temp);
         return Err(reason);
     }
-    let created = publish(&temp, &dir.join(&file)).map_err(|e| FetchFailure::failed(FaultShape::Write, e))?;
+    let name = dir.join(&file);
+    let created = publish(&temp, &name).map_err(FetchFailure::write)?;
+    if !created && !name.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == bytes) {
+        return Err(FetchFailure::failed(FaultShape::Write, "Another file has that name in the downloads folder."));
+    }
     Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created })
 }
 
@@ -1021,12 +1081,6 @@ impl Controller {
 
     /// `quiet` skips the messages: used when topping up in the background.
     fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool) {
-        self.ask_downloads(songs, quiet, false);
-    }
-
-    /// `in_batch`: asked for again within the batch under way, even as its last song, so its
-    /// counts are not started afresh (C82b).
-    fn ask_downloads(self: &Rc<Self>, songs: Vec<Song>, quiet: bool, in_batch: bool) {
         let Some(client) = self.client() else { return };
         if self.downloads_held(Asked::Download, quiet) {
             return;
@@ -1043,28 +1097,33 @@ impl Controller {
                 .collect();
             // Is there room? Going by what the server says each file is, or for a smaller
             // copy what its length works out at, with something left over for the drive.
-            let needed: u64 = wanted.iter().map(|song| expected_bytes(song, quality)).sum();
-            if let Some(free) = free_space(&downloads.dir).filter(|free| needed + SPARE > *free) {
+            let needed = wanted.iter().map(|song| expected_bytes(song, quality)).fold(SPARE, u64::saturating_add);
+            if !wanted.is_empty() && let Some(free) = free_space(&downloads.dir).filter(|free| needed > *free) {
+                let first = downloads.no_room.is_empty();
+                let mut waiting: HashSet<_> = downloads.held.iter().map(|song| song.id.clone()).collect();
+                for song in wanted {
+                    downloads.no_room.insert(song.id.clone());
+                    if waiting.insert(song.id.clone()) { downloads.held.push(song); }
+                }
                 drop(downloads);
                 diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-                if !quiet {
-                    self.toast(format!(
-                        "Not enough room: that needs about {}, and the drive your downloads are on has {} free. (Half a gigabyte is always left spare.)",
-                        size_label(needed),
-                        size_label(free)
-                    ));
+                if first || !quiet {
+                    let mb = (needed - free).div_ceil(1024 * 1024);
+                    self.toast_note(format!("Free up about {mb} MB on the downloads drive, then retry in Downloads."));
                 }
+                self.keep_waiting();
+                self.sync_downloads();
                 return;
             }
-            if downloads.jobs.is_empty() && !in_batch {
+            if downloads.jobs.is_empty() && downloads.batch_held.is_empty() {
                 downloads.batch_total = 0;
                 downloads.batch_done = 0;
                 downloads.batch_failed = 0;
             }
-            downloads.batch_total += wanted.len();
             wanted
                 .into_iter()
                 .map(|song| {
+                    if !downloads.batch_held.remove(&song.id) { downloads.batch_total += 1; }
                     downloads.next_attempt += 1;
                     let job = Job {
                         song: song.clone(),
@@ -1074,6 +1133,7 @@ impl Controller {
                         asked_on: client.identity(),
                     };
                     downloads.not_failed(&song.id);
+                    downloads.no_room.remove(&song.id);
                     downloads.held.retain(|held| held.id != song.id);
                     let handles = (song, job.attempt, job.progress.clone(), job.cancel.clone());
                     downloads.under_way.insert(job.song.id.clone(), job.progress.clone());
@@ -1103,12 +1163,11 @@ impl Controller {
             // Show it as on its way straight off.
             self.mark_download(&song.id);
             let (client, dir, covers) = (client.clone(), dir.clone(), covers.clone());
-            let dir = dir.clone();
             self.download_pool.spawn(move || {
                 let result = if cancel.load(Ordering::Relaxed) {
                     Err(FetchFailure::Cancelled)
                 } else {
-                    fetch(&client, &dir, &song, quality, attempt, &progress, &cancel)
+                    fetch(&client, &dir, &song, quality, &progress, &cancel)
                 };
                 if result.is_ok() && !song.cover_art.is_empty() {
                     // Have the artwork on disk too, for when the server can't be reached.
@@ -1141,7 +1200,14 @@ impl Controller {
                 downloads.under_way.remove(id);
             }
             match (result, wanted) {
-                (Ok(fetched), Some(_)) => {
+                (Ok(fetched), Some(job)) => {
+                    // Audio could finish on a retired connection but the next call, for its cover, couldn't.
+                    if !job.song.cover_art.is_empty() && !self.is_offline()
+                        && let Some(client) = self.client().filter(|client| client.installed_since(job.asked_on))
+                    {
+                        let covers = self.paths.covers.clone();
+                        self.art_pool.spawn(move || { let _ = crate::covers::ensure_file(&client, &covers, &job.song.cover_art); });
+                    }
                     let first = !downloads.has(id);
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
@@ -1154,10 +1220,10 @@ impl Controller {
                 (Ok(fetched), None) => unwanted = Some(fetched),
                 (Err(FetchFailure::Held), Some(job)) => {
                     // Not failed: asked for again, once, when the login is renewed; at once if
-                    // it already has been (it missed the renewal's edge: W7c item 4), and
-                    // then counted again in its batch (C82b).
-                    downloads.batch_total = downloads.batch_total.saturating_sub(1);
-                    again = downloads.hold(job.song, job.asked_on, self.client().as_ref());
+                    // it already has been. Either way, it keeps its place in this batch.
+                    downloads.batch_held.insert(job.song.id.clone());
+                    let ready = !self.is_offline() && !self.downloads_held(Asked::Download, true);
+                    again = downloads.hold(job.song, job.asked_on, self.client().as_ref().filter(|_| ready));
                 }
                 (Err(failure), Some(job)) => {
                     let reason = match failure {
@@ -1165,8 +1231,9 @@ impl Controller {
                         FetchFailure::Held => unreachable!(),
                         FetchFailure::Failed { shape, reason } => {
                             diagnostics::fault(FaultPlace::Downloads, shape);
-                            // Not reached, or cut off: it goes by itself once the server is back.
-                            if matches!(shape, FaultShape::Connection | FaultShape::Read) { downloads.held.push(job.song.clone()); }
+                            if reason == NO_ROOM { downloads.no_room.insert(job.song.id.clone()); }
+                            // A disk failure waits for the same retry or next start as a broken connection.
+                            if matches!(shape, FaultShape::Connection | FaultShape::Read | FaultShape::Write) { downloads.held.push(job.song.clone()); }
                             reason
                         }
                     };
@@ -1186,21 +1253,23 @@ impl Controller {
         }
         self.mark_download(id);
         if let Some(song) = again {
-            self.ask_downloads(vec![song], true, true);
+            self.download_songs_with(vec![song], true);
         }
         let finished = {
             let downloads = self.downloads.borrow();
-            (downloads.jobs.is_empty() && downloads.batch_total > 0).then_some((downloads.batch_done, downloads.batch_failed))
+            let idle = downloads.jobs.is_empty() && downloads.batch_total > 0;
+            if idle { self.keep_waiting(); }
+            (idle && downloads.batch_held.is_empty()).then_some((downloads.batch_done, downloads.batch_failed))
         };
         if let Some((done, failed)) = finished {
             self.downloads.borrow_mut().batch_total = 0;
-            self.keep_waiting();
             if failed > 0 { self.check_server(); } // Gone? Then its return is looked for, and the rest goes.
             match (done, failed) {
                 (0, 0) => {}
                 (1, 0) => self.toast("Download finished"),
                 (_, 0) => self.toast(format!("{done} songs downloaded")),
-                (0, _) => self.toast(self.downloads.borrow().trouble()),
+                (0, _) => self.toast(self.downloads.borrow().failure_message(failed)),
+                (1, _) => self.toast(format!("1 song downloaded. {failed} failed. See Downloads.")),
                 _ => self.toast(format!("{done} songs downloaded; {failed} couldn't be. See Downloads.")),
             }
         }
@@ -1248,7 +1317,7 @@ impl Controller {
             downloads.save_if_due(over);
             let cancelled = before - downloads.jobs.len();
             downloads.batch_total = downloads.batch_total.saturating_sub(cancelled);
-            if downloads.jobs.is_empty() {
+            if downloads.jobs.is_empty() && downloads.batch_held.is_empty() {
                 downloads.batch_total = 0;
             }
         }
@@ -1759,9 +1828,15 @@ impl Controller {
 
     /// Has another go at the songs that couldn't be downloaded.
     pub fn retry_downloads(self: &Rc<Self>) {
-        let songs: Vec<Song> = self.downloads.borrow().failed.iter().map(|(song, _)| song.clone()).collect();
-        if !songs.is_empty() {
-            self.download_songs(songs);
+        let downloads = self.downloads.borrow();
+        // An oversized request must not hold up a retry of an unrelated failure.
+        // A write that ran out of space is in both lists. Try it only with the blocked songs.
+        let failed: Vec<_> = downloads.failed.iter().filter(|(song, _)| !downloads.no_room.contains(&song.id))
+            .map(|(song, _)| song.clone()).collect();
+        let blocked: Vec<_> = downloads.held.iter().filter(|song| downloads.no_room.contains(&song.id)).cloned().collect();
+        drop(downloads);
+        for songs in [failed, blocked] {
+            if !songs.is_empty() { self.download_songs(songs); }
         }
     }
 
@@ -2356,6 +2431,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_last_song_refused_before_recovery_stays_in_its_batch_too() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-renewal");
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let first = Client::new(&address, "walker", "p");
+        ctl.set_test_client(first.clone());
+        ctl.load_account();
+        let song = entry("last", "", 5).song;
+        {
+            let mut downloads = ctl.downloads.borrow_mut();
+            downloads.batch_total = 12;
+            downloads.batch_done = 11;
+            downloads.jobs.push(Job { song, attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: first.identity() });
+        }
+        first.set_aside();
+        ctl.download_finished("last", 1, Err(FetchFailure::Held));
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        assert!(!said().contains("downloaded"), "too early: {}", said());
+        assert_eq!(ctl.downloads.borrow().batch_total, 12);
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.ask_waiting();
+        assert_eq!(ctl.ui.global::<ui::App>().get_download_status().as_str(), "Downloading 12 of 12");
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        assert_eq!(said(), "12 songs downloaded");
+        assert_eq!(ctl.downloads.borrow().batch_total, 0);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// C87: what is still to be fetched is kept for the next start: what waits, what a refusal
     /// or a server out of reach stopped; never what is had, was cancelled, or the server said no to.
     #[test]
@@ -2486,6 +2597,315 @@ mod tests {
         assert!(waits(&ctl).is_empty() && ctl.downloads.borrow().jobs.is_empty() && calls().is_empty());
         close(ctl);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_failure_waits_for_the_next_start_without_fetching_to_a_missing_drive() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("write-retry");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let start = || {
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(Client::new(&address, "walker", "p"));
+            ctl.load_account();
+            ctl
+        };
+        let finish = |ctl: &Rc<Controller>| {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+            assert!(ctl.saver.flush());
+        };
+        let ctl = start();
+        let songs = ctl.downloads.borrow().dir.clone();
+        fs::remove_dir(&songs).unwrap();
+        ctl.download_songs(vec![entry("one", "", 5).song]);
+        finish(&ctl);
+        assert!(ctl.downloads.borrow().to_come("one"), "a failed write left the waiting list");
+        assert!(ctl.downloads.borrow().trouble().contains("downloads folder"));
+        assert_eq!(ctl.downloads.borrow().trouble(), "Can't save to the downloads folder.", "the reason must fit before Retry failed");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        ctl.release_test_window();
+        drop(ctl);
+
+        fs::create_dir(&songs).unwrap();
+        let ctl = start();
+        ctl.came_online();
+        finish(&ctl);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(songs.join("one.flac")).unwrap(), b"audio");
+        assert!(ctl.downloads.borrow().waiting().is_empty());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_room_says_what_to_do_once_and_retry_starts_the_waiting_download() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("space");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        // More than the drive has free, even before the reserve.
+        let mut song = entry("one", "", 5).song;
+        song.size = free_space(&dir).unwrap() + SPARE;
+        ctl.downloads.borrow_mut().wait_for(vec![song]);
+        ctl.ask_waiting();
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        assert!(said().contains("Free up") && said().contains("Downloads"), "{}", said());
+        assert!(ctl.downloads.borrow().trouble().contains("Free up"));
+        ctl.toast("Another message");
+        ctl.ask_waiting();
+        assert_eq!(said(), "Another message");
+        assert!(ctl.downloads.borrow().jobs.is_empty());
+        assert_eq!(ctl.downloads.borrow().waiting().len(), 1);
+
+        // Make it fit, then press the existing action on Downloads.
+        ctl.downloads.borrow_mut().held[0].size = 5;
+        ctl.retry_downloads();
+        assert!(ctl.downloads.borrow().queued("one"));
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        assert!(ctl.downloads.borrow().has("one"));
+        assert!(ctl.downloads.borrow().trouble().is_empty());
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_song_that_fits_keeps_its_own_failure_and_can_be_retried() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("mixed-retry");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+            }
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let finish = || {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+        };
+        ctl.download_songs(vec![Song { size: free_space(&dir).unwrap() + SPARE, ..entry("large", "", 0).song }]);
+        ctl.download_songs(vec![Song { size: 5, ..entry("small", "", 5).song }]);
+        finish();
+        let said = ctl.ui.global::<ui::Toast>().get_text().to_string();
+        let reason = ctl.downloads.borrow().failed.last().unwrap().1.clone();
+        ctl.retry_downloads();
+        finish();
+        let expected = format!("“SMALL” couldn't be downloaded. {reason}");
+        assert_eq!((said, ctl.downloads.borrow().has("small")), (expected, true));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(ctl.downloads.borrow().to_come("large"));
+        assert_eq!(ctl.downloads.borrow().trouble(), NO_ROOM);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn waiting_original_uses_the_response_length_after_a_server_retag() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("retagged-server");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+            let count = if target.contains("id=cut") { 700 } else { 1000 };
+            let _ = stream.write_all(&[7; 1000][..count]);
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let songs = ["cut", "whole"].map(|id| Song { size: 700, ..entry(id, "", 700).song });
+        ctl.downloads.borrow_mut().wait_for(songs.into());
+        ctl.ask_waiting();
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        let downloads = ctl.downloads.borrow();
+        assert!(!downloads.has("cut"));
+        assert!(!downloads.dir.join("cut.flac").exists());
+        assert!(downloads.to_come("cut"));
+        assert!(downloads.has("whole"));
+        assert_eq!(fs::read(downloads.path_of("whole").unwrap()).unwrap(), [7; 1000]);
+        drop(downloads);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn c93_check_both_names_before_fetching_and_reuse_a_recovered_copy_on_its_own() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("two-names");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let folder = ctl.downloads.borrow().dir.clone();
+        let original = folder.join("one.flac");
+        let occupied = folder.join("one.recovered.flac");
+        let recovered = folder.join("two.recovered.flac");
+        fs::write(&original, "old").unwrap();
+        fs::write(&occupied, "cut").unwrap();
+        fs::write(&recovered, "whole").unwrap();
+        let finish = || {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+        };
+        let songs = ["one", "two"].map(|id| Song { size: 5, ..entry(id, "", 5).song });
+        ctl.download_songs(songs.into());
+        finish();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(ctl.downloads.borrow().path_of("two"), Some(recovered));
+        assert!(!folder.join("two.flac").exists());
+        assert!(ctl.downloads.borrow().to_come("one"));
+        assert_eq!(ctl.downloads.borrow().trouble(), "Both download names are taken.");
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "1 song downloaded. 1 failed. See Downloads.");
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::read(&occupied).unwrap(), b"cut");
+        fs::remove_file(&original).unwrap();
+        ctl.retry_downloads();
+        finish();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(&original).unwrap(), b"audio");
+        assert_eq!(fs::read(&occupied).unwrap(), b"cut");
+        assert!(ctl.downloads.borrow().trouble().is_empty());
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unlisted_short_original_is_neither_counted_nor_overwritten() {
+        let dir = folder("short");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            if target.contains("id=bad") {
+                // Without a response length, the saved original size still catches a short body.
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\ncut");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+            }
+        });
+        let client = Client::new(&address, "walker", "p");
+        let get = |id, size, quality| {
+            let mut song = entry(id, "", size).song;
+            song.size = size;
+            fetch(&client, &dir, &song, quality, &AtomicU32::default(), &AtomicBool::default())
+        };
+        for (id, short) in [("short", "ab"), ("empty", "")] {
+            let name = dir.join(format!("{id}.flac"));
+            fs::write(&name, short).unwrap();
+            let good = get(id, 5, 0).ok().unwrap();
+            assert_eq!(fs::read(dir.join(&good.entry.file)).unwrap(), b"audio");
+            assert_eq!(fs::read(&name).unwrap(), short.as_bytes(), "could belong to someone else");
+            assert!(!get(id, 5, 0).ok().unwrap().created, "another start before the list was saved");
+        }
+        assert!(get("bad", 5, 0).is_err());
+        assert!(!dir.join("bad.flac").exists());
+        fs::write(dir.join("unknown.flac"), "some").unwrap();
+        fs::write(dir.join("converted.mp3"), "some").unwrap();
+        assert!(!get("unknown", 0, 0).ok().unwrap().created);
+        assert!(!get("converted", 500, 128).ok().unwrap().created);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_retagged_download_stays_listed_but_an_empty_file_does_not() {
+        let dir = folder("retagged");
+        let mut good = entry("good", "good.mp3", 3);
+        good.song.size = 50; // converted, so the server's original length doesn't apply
+        fs::write(index_file(&dir, "a"), list(&[good, entry("tagged", "tagged.flac", 5), entry("empty", "empty.flac", 5)])).unwrap();
+        fs::write(dir.join("good.mp3"), "abc").unwrap();
+        fs::write(dir.join("tagged.flac"), "tags and audio").unwrap();
+        fs::write(dir.join("empty.flac"), "").unwrap();
+        let mut downloads = Downloads::load(dir.clone(), "a");
+        assert!(downloads.has("good"));
+        assert!(!downloads.has("empty"));
+        assert!(downloads.has("tagged"));
+        downloads.save(crate::config::Durable::Flushed);
+        assert_eq!(Downloads::load(dir.clone(), "a").path_of("tagged"), Some(dir.join("tagged.flac")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_refusal_waits_if_offline_or_moving_when_the_answer_arrives() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-hold");
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new("http://127.0.0.1:9", "walker", "p"));
+        ctl.load_account();
+        for (id, offline) in [("offline", true), ("moving", false)] {
+            ctl.settings.borrow_mut().offline = offline;
+            ctl.moving_downloads.set(!offline);
+            let job = Job { song: entry(id, "", 5).song, attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: 0 };
+            ctl.downloads.borrow_mut().jobs.push(job);
+            ctl.downloads.borrow_mut().batch_total = 1;
+            ctl.download_finished(id, 1, Err(FetchFailure::Held));
+            assert!(ctl.downloads.borrow().held.iter().any(|song| song.id == id), "{id} didn't wait");
+            assert!(ctl.downloads.borrow().jobs.is_empty());
+            assert!(ctl.downloads.borrow().trouble().is_empty());
+        }
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_song_that_arrived_on_a_retired_client_gets_its_cover_from_the_current_one() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-cover");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            assert!(target.starts_with("/rest/getCoverArt"));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        fs::create_dir_all(&ctl.paths.covers).unwrap();
+        let mut arrived = entry("one", "one.flac", 5);
+        arrived.song.cover_art = "cover".into();
+        let job = Job { song: arrived.song.clone(), attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: 0 };
+        ctl.downloads.borrow_mut().jobs.push(job);
+        ctl.downloads.borrow_mut().batch_total = 1;
+        ctl.download_finished("one", 1, Ok(Fetched { entry: arrived, created: true }));
+        let start = std::time::Instant::now();
+        while !fs::read_dir(&ctl.paths.covers).unwrap().flatten().any(|file| fs::read(file.path()).unwrap_or_default() == b"image") {
+            assert!(start.elapsed().as_secs() < 5, "cover missing");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// C87, on the app's own paths: songs of a batch that were cut off, asked for again while

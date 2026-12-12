@@ -18,7 +18,7 @@ use nexus_core::nexus::requests::{
     QueuedItem, Refusal, RequestError, TransportError, WireError, app_batch_import_again,
     app_batch_kept, app_batch_next, app_batch_not_found,
 };
-use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread_of, project_queue_shown};
+use nexus_core::nexus::requests::{APP_BATCH_ANOTHER_FINISHED, APP_BATCH_STILL_READING, APP_BATCH_WATCH_GAP_SECS, Completed, QueueProjection, app_batch_give_up, app_batch_kept_late, app_batch_unread_full, project_queue_shown};
 use serde::{Deserialize, Serialize};
 
 use super::queue::same_scope;
@@ -40,6 +40,8 @@ struct Saved {
     #[serde(default)] fills: Vec<Vec<crate::asked::Fill>>,
     #[serde(default)] exported_fills: BTreeSet<u16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] legacy: bool,
+    /// Start after the last lookup entered, even when interrupted before its answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")] stopped_at: Option<u16>,
     /// C83: beside `resolution`, by line, what 0.41.26 can't read (it passes over the field).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] notes: BTreeMap<u16, Note>,
 }
@@ -59,10 +61,16 @@ impl Saved {
         if note.is_empty() { self.notes.remove(&index); } else { self.notes.insert(index, note); }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Line { pub title: String, pub detail: String }
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
-pub(crate) struct View { pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId> }
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct View {
+    pub notice: String, pub lines: Vec<Line>, pub job: Option<JobId>,
+    // Never count an unreadable file as proof that its job ended.
+    #[serde(skip)] damaged: Option<JobId>,
+}
+
+enum Retire { Seen(PathBuf), Damaged(PathBuf) }
 
 trait BatchOps: Send + Sync {
     fn queue(&self, ctx: Context) -> Result<Vec<QueuedItem>, RequestError>;
@@ -100,6 +108,7 @@ struct Coord {
     view: Option<(Context, View)>,
     /// C83: lists that ended, shown after `view` until replaced once they have been on screen.
     ended: Vec<(Context, View, bool)>,
+    retire: Vec<Retire>,
     active: bool,
     wake: bool,
     stop: bool,
@@ -108,9 +117,7 @@ struct Coord {
     held: HashMap<JobId, Held>,
     watch: HashMap<(JobId, u16), SystemTime>,
     looked: Option<SystemTime>,
-    /// C88: the line each list's look-ups last stopped at: the next pass starts after it.
-    stopped_at: HashMap<JobId, u16>,
-    /// The sign-in whose lists the four above are about: job numbers are each server's own.
+    /// The sign-in whose lists the three above are about: job numbers are each server's own.
     owner: Option<Context>,
 }
 /// C88: a finished list whose last read keeps failing, and its own time for the next, whatever wakes the worker.
@@ -135,6 +142,28 @@ pub(crate) fn set_scope(scope: Option<Context>, folder: PathBuf) { WORKER.set_sc
 pub(crate) fn submit(context: Context, folder: PathBuf, wants: Vec<Want>, singles: bool) { WORKER.submit(context, folder, wants, singles); }
 
 fn path(folder: &Path, c: Context) -> PathBuf { folder.join(format!("requests-{}-{}-{}.json", c.backend.to_hex(), c.account.get(), c.restore)) }
+fn results(file: &Path, c: Context) -> PathBuf { file.with_extension(format!("{}.results", c.session.get())) }
+fn result_file(dir: &Path, job: JobId) -> PathBuf { dir.join(format!("{}.json", job.0)) }
+
+fn unseen(dir: &Path) -> std::io::Result<Vec<View>> {
+    let mut views = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(views),
+        entries => entries?,
+    };
+    for entry in entries {
+        let file = entry?.path();
+        let Some(id) = file.file_stem().and_then(|s| s.to_str()?.parse().ok()).map(JobId) else { continue };
+        if file != result_file(dir, id) { continue; } // including interrupted writes
+        let view = std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<View>(&b).ok());
+        views.push(view.filter(|v| v.job == Some(id)).unwrap_or_else(|| View {
+            notice: "Couldn't read an import's result on this PC.".into(), damaged: Some(id), ..View::default()
+        }));
+    }
+    views.sort_by_key(|v| v.job.map(|j| j.0));
+    Ok(views)
+}
+
 fn read_list(file: &Path) -> Result<Vec<Saved>, String> {
     match std::fs::read(file) {
         Ok(b) => serde_json::from_slice(&b).or_else(|_| serde_json::from_slice::<Saved>(&b).map(|mut o| { o.legacy = true; vec![o] }))
@@ -151,7 +180,7 @@ fn record_list(file: &Path, saved: &[Saved]) -> Result<(), String> {
     let bytes = serde_json::to_vec(saved).map_err(|_| "Couldn't save the batch on this PC.".to_string())?;
     crate::config::write_surely(file, &bytes).map_err(|_| "Couldn't save the batch on this PC.".into())
 }
-fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
+fn render_lines(saved: &Saved, rows: &[BatchLineView], saw_wait: impl Fn(u16) -> bool) -> Vec<Line> {
     use BatchLineProgress::*;
     rows.iter().filter_map(|row| {
         let input = saved.lines.get(usize::from(row.index))?;
@@ -160,7 +189,7 @@ fn render_lines(saved: &Saved, rows: &[BatchLineView]) -> Vec<Line> {
             Found { .. } => "Release found".into(), Asked { .. } => "Asked".into(),
             Done { .. } => "On the list".into(),
             NotFound => app_batch_not_found(&row.progress, saved.resolution.get(&row.index), saved.note(row.index))
-                .map(|not_found| not_found.words("PC")).unwrap_or_default(),
+                .map(|not_found| not_found.words_when_waiting("PC", matches!(saved.resolution.get(&row.index), None | Some(Resolution::Started)) && saw_wait(row.index))).unwrap_or_default(),
             Failed { reason, .. } => reason.app_sentence().into_owned(),
         };
         Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
@@ -193,13 +222,13 @@ fn settle(
     send: impl FnOnce(Option<MusicBrainzId>) -> Result<(), RequestError>,
 ) -> Result<(), String> {
     let (step, note) = app_batch_next(list[idx].resolution.get(&index), list[idx].note(index));
-    let was = list[idx].note(index);
-    if down.stopped() && matches!(step, AppBatchStep::Lookup) { return if was.failed { Ok(()) } else { list[idx].set_note(index, Note { failed: true, ..was }); record_list(file, list) }; }
+    if down.stopped() && matches!(step, AppBatchStep::Lookup) { return Ok(()); }
     list[idx].set_note(index, note);
     let (release, sends) = match step {
         AppBatchStep::Wait => return Ok(()),
         AppBatchStep::Send { release, sends } => (release, sends),
         AppBatchStep::Lookup => {
+            list[idx].stopped_at = Some(index);
             list[idx].resolution.insert(index, Resolution::Started);
             list[idx].set_note(index, Note { failed: false, ..note });
             record_list(file, list)?;
@@ -249,8 +278,20 @@ struct Pass<'a> {
 impl Pass<'_> {
     fn still_active(&self) -> bool { let st = self.shared.0.lock().unwrap(); !st.stop && same_scope(st.desired, Some(self.ctx)) }
     fn drop_at(&self, list: &mut Vec<Saved>, idx: usize) -> Result<(), String> {
-        if let Some(job) = list.remove(idx).job { self.shared.0.lock().unwrap().stopped_at.remove(&job); }
+        list.remove(idx);
         record_list(&self.file, list)
+    }
+    // Fills are already exported. Keep the result before retiring its only source.
+    fn finish(&mut self, list: &mut Vec<Saved>, idx: usize, view: View) -> Result<(), String> {
+        if list[idx].legacy { self.drop_at(list, idx)?; self.ops.on_view(); return Ok(()); }
+        let dir = results(&self.file, self.ctx);
+        let file = result_file(&dir, view.job.unwrap());
+        std::fs::create_dir_all(&dir)
+            .and_then(|_| crate::config::write_surely(&file, &serde_json::to_vec(&view)?))
+            .map_err(|_| "Couldn't save the import's result on this PC.")?;
+        self.drop_at(list, idx)?;
+        self.end(view);
+        Ok(())
     }
     fn propose(&mut self, rank: u8, view: View) {
         if rank > self.view_rank { (self.view_rank, self.best_view) = (rank, Some(view)); }
@@ -282,13 +323,9 @@ impl Pass<'_> {
             e if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(()) }
             RequestError::Refused(Refusal::JobNotFound) => {
                 if let Some(i) = list.iter().position(|s| s.job == Some(job)) {
-                    let legacy = list[i].legacy;
                     if self.shared.0.lock().unwrap().held.remove(&job).is_some() { self.ops.on_view(); }
                     if self.best_view.as_ref().is_some_and(|v| v.job == Some(job)) { (self.view_rank, self.best_view) = (0, None); }
-                    self.drop_at(list, i)?;
-                    if !legacy {
-                        self.end(View { notice: Refusal::JobNotFound.app_sentence().into_owned(), job: Some(job), ..View::default() });
-                    }
+                    self.finish(list, i, View { notice: Refusal::JobNotFound.app_sentence().into_owned(), job: Some(job), ..View::default() })?;
                 }
                 Ok(())
             }
@@ -340,7 +377,7 @@ impl Pass<'_> {
             if lines.is_empty() { continue; }
             if lines.len() > BATCH_MAX_LINES { self.ops.on_error(self.ctx, RequestError::Refused(Refusal::TooLarge)); continue; }
             let request = match calls::new_id() { Ok(id) => id.get(), Err(e) => { self.ops.on_error(self.ctx, e.into()); continue; } };
-            list.push(Saved { request, submitting_session: self.ctx.session.get(), job: None, singles, lines, resolution: BTreeMap::new(), fills, exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() });
+            list.push(Saved { request, submitting_session: self.ctx.session.get(), job: None, singles, lines, resolution: BTreeMap::new(), fills, exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() });
             record_list(&self.file, list)?;
         }
         self.begin_unsent(list)
@@ -352,18 +389,19 @@ impl Pass<'_> {
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
         if list[idx].legacy { list[idx].legacy = false; record_list(&self.file, list)?; }
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
-        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
+        self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows, |i| self.saw_wait(job, i)), job: Some(job), ..View::default() });
         if flush_now { self.flush_view(true); }
         // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
-        let (mut down, last) = (LookUps::default(), self.shared.0.lock().unwrap().stopped_at.get(&job).copied());
+        let (mut down, last) = (LookUps::default(), list[idx].stopped_at);
         let mut wanted: Vec<_> = rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution).collect();
-        wanted.sort_by_key(|r| last.is_some_and(|last| r.index <= last));
+        // Rotate lookups only. A saved answer at the cursor may still need its first send.
+        wanted.sort_by_key(|r| last.is_some_and(|last| r.index <= last)
+            && !matches!(list[idx].resolution.get(&r.index), Some(Resolution::Ready { .. })));
         for row in &wanted {
             self.drain_inbox(list)?;
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
             let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
             let mut deferred = None;
-            let before = down.stopped();
             let watched = self.watched(job, &rows, row.index);
             settle(&self.file, list, idx, row.index, watched, &mut down, |l, s| self.ops.lookup(l, s), |rel| {
                 match self.ops.resolve(self.ctx, job, row.index, rel) {
@@ -371,12 +409,6 @@ impl Pass<'_> {
                     Err(e) => { deferred = Some(e); Err(RequestError::Transport(TransportError::Unreachable)) }
                 }
             })?;
-            if down.stopped() && !before {
-                self.shared.0.lock().unwrap().stopped_at.insert(job, row.index);
-                // The rest, waiting too, are noted in one write: the next list's turn is not kept waiting.
-                for r in &wanted { if !list[idx].resolution.contains_key(&r.index) { let note = list[idx].note(r.index); list[idx].set_note(r.index, Note { failed: true, ..note }); } }
-                record_list(&self.file, list)?;
-            }
             if let Some(err) = deferred {
                 if !never_sent(&err) { return self.handle_err(list, job, err); }
                 self.no_room = true;
@@ -384,8 +416,6 @@ impl Pass<'_> {
                 return record_list(&self.file, list);
             }
         }
-        // (A round cut short, above, keeps the place it started from.)
-        if !down.stopped() { self.shared.0.lock().unwrap().stopped_at.remove(&job); }
         Ok(())
     }
     /// C83b: how long this running app has watched a line it is asked for, each counted from the
@@ -396,6 +426,9 @@ impl Pass<'_> {
         st.looked = Some(now);
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) { st.watch.entry((job, row.index)).or_insert(now); }
         st.watch.get(&(job, index)).and_then(|t| now.duration_since(*t).ok()).map_or(0, |d| d.as_secs())
+    }
+    fn saw_wait(&self, job: JobId, index: u16) -> bool {
+        self.shared.0.lock().unwrap().watch.contains_key(&(job, index))
     }
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
@@ -425,28 +458,45 @@ impl Pass<'_> {
             }
             Err(_) => None,
         };
-        { let mut st = self.shared.0.lock().unwrap(); st.held.remove(&job); st.watch.retain(|(j, _), _| *j != job); }
+        self.shared.0.lock().unwrap().held.remove(&job);
         let Some(idx) = list.iter().position(|s| s.job == Some(job)) else { return Ok(()) };
-        let legacy = list[idx].legacy;
         if let Some(rows) = &rows { export_fills(&self.file, &self.fill_file, list, idx, rows)?; }
         let mut notice: String = match &progress {
             Progress::Done(done) => done.sentence().into(),
             Progress::Failed(r) => { if *r == Refusal::SwitchedOff { super::switched_off(self.ctx); } r.app_sentence().into_owned() }
             Progress::Working => unreachable!(),
         };
-        let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r));
+        let lines = rows.as_deref().map_or_else(Vec::new, |r| render_lines(&list[idx], r, |i| self.saw_wait(job, i)));
+        self.shared.0.lock().unwrap().watch.retain(|(j, _), _| *j != job);
         let saved = &list[idx];
         if let Some(hint) = app_batch_import_again(rows.iter().flatten().filter_map(|r| app_batch_not_found(&r.progress, saved.resolution.get(&r.index), saved.note(r.index)))) {
             notice = format!("{notice}\n{hint}");
         }
-        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_of(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
-        self.drop_at(list, idx)?;
-        if legacy { self.ops.on_view(); } else { self.end(View { notice, lines, job: Some(job) }); }
-        Ok(())
+        if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_full(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
+        self.finish(list, idx, View { notice, lines, job: Some(job), ..View::default() })
     }
-    fn run(&mut self) -> Result<bool, String> {
+    fn run(&mut self, loaded: &mut Option<PathBuf>) -> Result<bool, String> {
         let mut list = read_list(&self.file)?;
         let sess = self.ctx.session.get();
+        let dir = results(&self.file, self.ctx);
+        if loaded.as_ref() != Some(&dir) {
+            let mut views = unseen(&dir).map_err(|_| "Couldn't read an import's result on this PC.")?;
+            // Interrupted between the result write and work removal.
+            let before = list.len();
+            list.retain(|e| e.submitting_session != sess || !views.iter().any(|v| v.job.is_some() && v.job == e.job));
+            if before != list.len() { record_list(&self.file, &list)?; }
+            // If work survived too, protect the damaged copy before replacing it.
+            for view in &mut views {
+                if let Some(job) = view.damaged.filter(|id| list.iter().any(|e| e.submitting_session == sess && e.job == Some(*id))) {
+                    let file = result_file(&dir, job);
+                    crate::config::set_aside(&file).ok_or("Couldn't keep the damaged import result on this PC.")?;
+                    view.damaged = None;
+                }
+            }
+            self.ended = views;
+            self.flush_view(false);
+            *loaded = Some(dir);
+        }
         let states = if list.iter().any(|e| e.legacy && e.submitting_session != sess && e.job.is_some()) {
             self.fetch_queue()?
         } else {
@@ -502,11 +552,12 @@ impl BatchWorker {
         let shared = Arc::new((Mutex::new(Coord::default()), Condvar::new()));
         let s = shared.clone();
         let thread = std::thread::Builder::new().name("requests-batch".into()).spawn(move || {
+            let mut loaded = None;
             let (mut deadline, mut backoff, mut in_err): (Option<Instant>, Duration, bool) = (None, error_wait, false);
             loop {
                 let target = {
                     let mut st = s.0.lock().unwrap();
-                    while !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
+                    while st.retire.is_empty() && !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
                         if let Some(until) = deadline {
                             let Some(rem) = until.checked_duration_since(Instant::now()) else { break; };
                             let (g, r) = s.1.wait_timeout(st, rem).unwrap();
@@ -514,16 +565,27 @@ impl BatchWorker {
                             if r.timed_out() { break; }
                         } else { st = s.1.wait(st).unwrap(); }
                     }
+                    if !st.retire.is_empty() {
+                        let files = std::mem::take(&mut st.retire);
+                        drop(st);
+                        for action in files {
+                            match action {
+                                Retire::Seen(file) => { let _ = crate::config::remove_surely(&file); }
+                                Retire::Damaged(file) => { crate::config::set_aside(&file); }
+                            }
+                        }
+                        continue;
+                    }
                     if st.stop { return; }
                     st.wake = false;
                     let cleared = match st.desired {
-                        None => { st.active = false; st.ended.clear(); st.view.take().is_some() }
+                        None => { loaded = None; st.active = false; st.ended.clear(); st.view.take().is_some() }
                         Some(c) if st.view.as_ref().is_some_and(|(o, _)| !o.same_session(c)) => { st.view = None; true }
                         _ => false,
                     };
                     if let Some(c) = st.desired {
                         st.ended.retain(|(o, _, _)| o.same_session(c));
-                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { st.held.clear(); st.watch.clear(); st.stopped_at.clear(); }
+                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { loaded = None; st.held.clear(); st.watch.clear(); }
                     }
                     if cleared { (backoff, in_err) = (error_wait, false); }
                     let target = st.desired.zip(st.folder.clone());
@@ -534,7 +596,7 @@ impl BatchWorker {
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
                 let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, begin_no_room: false, no_room: false, stopped: false, waits: (error_wait, max_error_wait), next_read: None, view_rank: 0, best_view: None, ended: Vec::new() };
-                let res = pass.run();
+                let res = pass.run(&mut loaded);
                 pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
                 let same = !st.stop && same_scope(st.desired, Some(ctx));
@@ -550,7 +612,7 @@ impl BatchWorker {
                 if let Some(notice) = err_notice.as_ref().filter(|_| same) {
                     let job = pass.best_view.as_ref().map_or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).and_then(|(_, x)| x.job), |v| v.job);
                     let lines = pass.best_view.map(|v| v.lines).or_else(|| st.view.as_ref().filter(|(o, _)| o.same_session(ctx)).map(|(_, x)| x.lines.clone())).unwrap_or_default();
-                    let next = Some((ctx, View { notice: notice.clone(), lines, job }));
+                    let next = Some((ctx, View { notice: notice.clone(), lines, job, ..View::default() }));
                     changed = st.view != next;
                     st.view = next;
                 }
@@ -588,8 +650,16 @@ impl BatchWorker {
     fn view(&self, context: Context) -> View { self.shared.0.lock().map(|st| composed(&st, context)).unwrap_or_default() }
     fn seen(&self, context: Context, shown: &View) {
         let mut st = self.shared.0.lock().unwrap();
-        if composed(&st, context) != *shown { return; }
-        st.ended.iter_mut().filter(|(o, _, _)| o.same_session(context)).for_each(|(_, _, seen)| *seen = true);
+        if !st.ended.iter().any(|(_, _, seen)| !seen) || composed(&st, context) != *shown { return; }
+        let Some(folder) = &st.folder else { return };
+        let dir = results(&path(folder, context), context);
+        let Coord { ended, retire, .. } = &mut *st;
+        for (_, view, seen) in ended.iter_mut().filter(|(o, _, seen)| !seen && o.same_session(context)) {
+            *seen = true;
+            if let Some(job) = view.job { retire.push(Retire::Seen(result_file(&dir, job))); }
+            if let Some(id) = view.damaged { retire.push(Retire::Damaged(result_file(&dir, id))); }
+        }
+        self.shared.1.notify_one();
     }
     fn active(&self) -> bool { self.shared.0.lock().unwrap().active }
     fn shown(&self, context: Context) -> (Option<JobId>, Vec<JobId>) {
@@ -608,7 +678,7 @@ fn composed(st: &Coord, context: Context) -> View {
     for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
         // C83b: beside a list still worked through, one that ended is "another" import.
         let words = ended.notice.lines().map(|s| if (held || live.as_ref().is_some_and(|v| v.job.is_some())) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
-        for sentence in words.filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
+        for sentence in words.filter(|s| s.starts_with("Couldn't read ") || !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);
         }
@@ -752,7 +822,7 @@ mod tests {
         let mut list = vec![Saved {
             request: 77, submitting_session: 3, job: Some(job(6)), singles: true,
             lines: vec![BatchLine { artist: "Artist".into(), album: "".into(), song: "Song".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         }];
         record_list(&file, &list).unwrap();
         let expected = mbid(42);
@@ -844,7 +914,7 @@ mod tests {
         let old = Saved {
             request: 9001, submitting_session: 5, job: None, singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         };
         std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         let seen_req = Arc::new(AtomicU64::new(0));
@@ -874,7 +944,7 @@ mod tests {
                 BatchLine { artist: "A".into(), album: "".into(), song: "S1".into() },
                 BatchLine { artist: "A".into(), album: "".into(), song: "S2".into() },
             ],
-            resolution: res_map, fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: res_map, fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         };
         std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         let resolved = Arc::new(Mutex::new(Vec::<(u16, Option<MusicBrainzId>)>::new()));
@@ -920,8 +990,8 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al1".into(), song: "S1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "P0".into() }, BatchLine { artist: "A".into(), album: "".into(), song: "P1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al1".into(), song: "S1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "P0".into() }, BatchLine { artist: "A".into(), album: "".into(), song: "P1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
 
         let trace = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -996,7 +1066,7 @@ mod tests {
         let ten: Vec<Saved> = (1..=10).map(|n| Saved {
             request: n, submitting_session: 1, job: Some(job(n)), singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: format!("Al{n}"), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         }).collect();
         record_list(&file, &ten).unwrap();
         let mut ops = StubOps::base();
@@ -1069,8 +1139,8 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B1".into(), song: "S1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B2".into(), song: "S2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B1".into(), song: "S1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B2".into(), song: "S2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let afters = Arc::new(Mutex::new(Vec::<JobId>::new()));
         let mut ops = StubOps::base();
@@ -1103,7 +1173,7 @@ mod tests {
             let saved: Vec<Saved> = entries.into_iter().enumerate().map(|(i, (j, sess))| Saved {
                 request: (i + 1) as u64, submitting_session: sess, job: j, singles: false,
                 lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-                resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+                resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
             }).collect();
             record_list(&file, &saved).unwrap();
             let worker = BatchWorker::new(Arc::new(StubOps::base()), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
@@ -1172,8 +1242,8 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al1".into(), song: "WorkingSong".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al2".into(), song: "ParkedSong".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al1".into(), song: "WorkingSong".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "Al2".into(), song: "ParkedSong".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let mode = Arc::new(AtomicU64::new(0)); // 0=working+parked, 1=parked only, 2=all done
         let queue_calls = Arc::new(AtomicU64::new(0));
@@ -1221,9 +1291,9 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "Closed0".into() }, BatchLine { artist: "A".into(), album: "".into(), song: "Open1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "B".into(), album: "".into(), song: "Parked2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 3, submitting_session: 1, job: Some(job(3)), singles: false, lines: vec![BatchLine { artist: "C".into(), album: "Alb3".into(), song: "Done3".into() }], resolution: BTreeMap::new(), fills: vec![vec![crate::asked::Fill { playlist: "Pl3".into(), playlist_name: "Pl3".into(), title: "Done3".into(), artists: vec!["C".into()], seconds: 180, added: 1 }]], exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "Closed0".into() }, BatchLine { artist: "A".into(), album: "".into(), song: "Open1".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 2, submitting_session: 1, job: Some(job(2)), singles: false, lines: vec![BatchLine { artist: "B".into(), album: "".into(), song: "Parked2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 3, submitting_session: 1, job: Some(job(3)), singles: false, lines: vec![BatchLine { artist: "C".into(), album: "Alb3".into(), song: "Done3".into() }], resolution: BTreeMap::new(), fills: vec![vec![crate::asked::Fill { playlist: "Pl3".into(), playlist_name: "Pl3".into(), title: "Done3".into(), artists: vec!["C".into()], seconds: 180, added: 1 }]], exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let resolved = Arc::new(Mutex::new(Vec::<(u64, u16)>::new()));
         let finished = Arc::new(AtomicBool::new(false));
@@ -1270,7 +1340,7 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
         let mut ops = StubOps::base();
@@ -1319,7 +1389,7 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let attempts = Arc::new(AtomicU64::new(0));
         let times = Arc::new(Mutex::new(Vec::<Instant>::new()));
@@ -1388,7 +1458,7 @@ mod tests {
             let old = Saved {
                 request: 55, submitting_session: sess, job: Some(job(j)), singles: false,
                 lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-                resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+                resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
             };
             std::fs::write(file, serde_json::to_vec(&old).unwrap()).unwrap();
         };
@@ -1482,9 +1552,9 @@ mod tests {
         let c = ctx(1, 1);
         let file = path(&dir, c);
         record_list(&file, &[
-            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "Parked0".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 2, submitting_session: 1, job: None, singles: false, lines: vec![BatchLine { artist: "B".into(), album: "Alb2".into(), song: "Unsent2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
-            Saved { request: 3, submitting_session: 1, job: Some(job(3)), singles: false, lines: vec![BatchLine { artist: "C".into(), album: "Alb3".into(), song: "Queued3".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() },
+            Saved { request: 1, submitting_session: 1, job: Some(job(1)), singles: false, lines: vec![BatchLine { artist: "A".into(), album: "".into(), song: "Parked0".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 2, submitting_session: 1, job: None, singles: false, lines: vec![BatchLine { artist: "B".into(), album: "Alb2".into(), song: "Unsent2".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
+            Saved { request: 3, submitting_session: 1, job: Some(job(3)), singles: false, lines: vec![BatchLine { artist: "C".into(), album: "Alb3".into(), song: "Queued3".into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() },
         ]).unwrap();
         let resolved = Arc::new(AtomicBool::new(false));
         let mut ops = StubOps::base();
@@ -1514,7 +1584,7 @@ mod tests {
         let entry = Saved {
             request: 88, submitting_session: 5, job: Some(job(88)), singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         };
 
         // (a) Current-format list file (JSON array) -> pruned WITH JobNotFound sentence.
@@ -1537,7 +1607,7 @@ mod tests {
         let old = Saved {
             request: 89, submitting_session: 5, job: Some(job(89)), singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         };
         std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         let mut ops = StubOps::base();
@@ -1559,7 +1629,7 @@ mod tests {
         record_list(&file, &[Saved {
             request: 1, submitting_session: 1, job: Some(job(1)), singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         }]).unwrap();
         let q_calls = Arc::new(AtomicU64::new(0));
         let after_calls = Arc::new(AtomicU64::new(0));
@@ -1594,7 +1664,7 @@ mod tests {
         let old = Saved {
             request: 55, submitting_session: 5, job: Some(job(13)), singles: false,
             lines: vec![BatchLine { artist: "A".into(), album: "B".into(), song: "S".into() }],
-            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         };
         std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
         let q_calls = Arc::new(AtomicU64::new(0));
@@ -1670,7 +1740,7 @@ mod tests {
         let saved = vec![Saved {
             request: 9101, submitting_session: 5, job: Some(job(22)), singles: false,
             lines: vec![c77_line("S0")], resolution: BTreeMap::from([(0, Resolution::Accepted)]),
-            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         }];
         record_list(&file, &saved).unwrap();
         let mut ops = StubOps::base();
@@ -1695,7 +1765,7 @@ mod tests {
         let saved = vec![Saved {
             request: 9102, submitting_session: 5, job: Some(job(23)), singles: false,
             lines: vec![c77_line("S0")], resolution: BTreeMap::new(),
-            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new(),
+            fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new(),
         }];
         record_list(&file, &saved).unwrap();
         let (closed, sends) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
@@ -1747,7 +1817,7 @@ mod tests {
         let dir = temp_dir("c79-shown");
         let c = ctx(1, 1);
         let file = path(&dir, c);
-        let saved = |n: u64, song: &str| Saved { request: n, submitting_session: 1, job: Some(job(n)), singles: false, lines: vec![BatchLine { artist: "Wren Hollow".into(), album: format!("Meadow Lark {n}"), song: song.into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, notes: BTreeMap::new() };
+        let saved = |n: u64, song: &str| Saved { request: n, submitting_session: 1, job: Some(job(n)), singles: false, lines: vec![BatchLine { artist: "Wren Hollow".into(), album: format!("Meadow Lark {n}"), song: song.into() }], resolution: BTreeMap::new(), fills: Vec::new(), exported_fills: BTreeSet::new(), legacy: false, stopped_at: None, notes: BTreeMap::new() };
         record_list(&file, &[saved(1, "Field Song 1"), saved(2, "Field Song 2")]).unwrap();
         // 0: list 1 working, list 2 queued; 1: server unreachable; 2: list 1 done, list 2 queued;
         // 3: list 2 working; 4: both done.
@@ -1825,5 +1895,9 @@ mod tests {
     mod c90 {
         use super::*;
         include!("batch_c90_tests.rs");
+    }
+    mod c91 {
+        use super::*;
+        include!("batch_c91_tests.rs");
     }
 }

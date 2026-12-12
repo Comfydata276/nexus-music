@@ -74,7 +74,11 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
     let words = words(&worker.view(c));
     let short: Vec<_> = words.iter().filter(|w| w.starts_with('S')).cloned().collect();
     assert_eq!(short, (0..3).map(|i| format!("S{i}: Wren Hollow · On the list")).collect::<Vec<_>>());
-    assert!(words.iter().filter(|w| w.starts_with('L')).all(|w| w.ends_with("Look-up failed")));
+    let tried: Vec<_> = looked.lock().unwrap().iter().flatten().cloned().collect();
+    for i in 0..60 {
+        let label = if tried.contains(&format!("L{i}")) { "Look-up failed" } else { "Look-up didn't finish in time" };
+        assert_eq!(words[i], format!("L{i}: Wren Hollow · {label}"));
+    }
     assert!(answered.lock().unwrap().1 < 400_000, "the short list's songs found after {} ms", answered.lock().unwrap().1);
     // Three different songs a pass, the next three on the next, and at today's pace.
     let looked = looked.lock().unwrap().clone();
@@ -127,14 +131,14 @@ fn c88_songs_that_fail_in_a_row_do_not_keep_the_rest_of_their_list_waiting() {
 }
 
 /// Item 2: of two imports, one given up on its last read and one fine, the notice names the
-/// playlist to import again: a long name cut short, several by the first and how many more.
+/// playlist to import again: a long name in full, several by the first and how many more.
 #[test]
 fn c88_a_list_given_up_names_its_playlist() {
     let forty = "Slow Songs For The Long Drive Home, Pt 2"; // 40 characters
     let longer = "Slow Songs For The Long Drive Home, Part 2";
     for (playlists, exported, says) in [
         (vec![forty], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Pt 2”, so its missing songs weren't added. Import that playlist again."),
-        (vec![longer, longer], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Par…”, so its missing songs weren't added. Import that playlist again."),
+        (vec![longer, longer], json!([]), "Couldn't read the result of importing “Slow Songs For The Long Drive Home, Part 2”, so its missing songs weren't added. Import that playlist again."),
         (vec!["Night Drive"], json!([0]), "Couldn't read the result of importing “Night Drive”, so some of its songs may still be missing. Import that playlist again."),
         (vec!["Night Drive", "Porch", "Night Drive", "Attic"], json!([]), "Couldn't read the result of importing “Night Drive” and 2 more, so their missing songs weren't added. Import those playlists again."),
         (vec!["Night Drive", "Porch"], json!([0]), "Couldn't read the result of importing “Night Drive” and 1 more, so some of their songs may still be missing. Import those playlists again."),
@@ -397,7 +401,9 @@ fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
     {
         let mut st = worker.shared.0.lock().unwrap();
         st.held.insert(job(113), Held { ctx: a, since, reads: 29, next: Instant::now() + Duration::from_secs(3600) });
-        st.stopped_at.insert(job(114), 2);
+        let mut saved = read_list(&path(&dir, a)).unwrap();
+        saved[1].stopped_at = Some(2);
+        record_list(&path(&dir, a), &saved).unwrap();
     }
     worker.set_scope(Some(a), dir.clone());
     wait_until(|| queues.load(Ordering::SeqCst) >= 1, "A's lists looked at");
@@ -406,7 +412,7 @@ fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
     let before = queues.load(Ordering::SeqCst);
     worker.set_scope(Some(a), dir.clone());
     wait_until(|| queues.load(Ordering::SeqCst) >= before + 2, "and again");
-    let kept = { let st = worker.shared.0.lock().unwrap(); (st.held.get(&job(113)).map(|h| (h.since, h.reads)), st.stopped_at.get(&job(114)).copied()) };
+    let kept = { let st = worker.shared.0.lock().unwrap(); (st.held.get(&job(113)).map(|h| (h.since, h.reads)), read_list(&path(&dir, a)).unwrap()[1].stopped_at) };
     assert_eq!(kept, (Some((since, 29)), Some(2)), "kept for the same sign-in");
     worker.set_scope(Some(b), dir.clone());
     wait_until(|| looked.lock().unwrap().len() >= 3, "B's songs looked up");

@@ -162,7 +162,7 @@ pub(crate) fn fault(place: FaultPlace, shape: FaultShape) {
 
 pub(crate) fn connection_shape(error: &crate::subsonic::ApiError) -> FaultShape {
     match error {
-        crate::subsonic::ApiError::Network(_) => FaultShape::Connection,
+        crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_) => FaultShape::Connection,
         crate::subsonic::ApiError::NotSubsonic(_) => FaultShape::UnexpectedAnswer,
         crate::subsonic::ApiError::Server { .. } => FaultShape::Refused,
     }

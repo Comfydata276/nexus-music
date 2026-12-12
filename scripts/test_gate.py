@@ -67,6 +67,16 @@ case "$step:$how" in
     echo "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s" ;;
   workspace:zero|named:zero)
     echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1499 filtered out; finished in 0.0s" ;;
+  harness:missing-summary|harness:cut-summary)
+    echo "the live device at random: 40000 runs of 300 steps, no failure"
+    if [ "$how" = cut-summary ]; then printf "test result: ok. 1 passed; 0 failed; 0 ignored;"; fi ;;
+  harness:interleaved|harness:interleaved-short)
+    # Captured from the Windows gate on 8bb4d8a7428a.
+    total=40000
+    if [ "$how" = interleaved-short ]; then total=39999; fi
+    echo "test result: okthe live device at random: $total runs of 300 steps, no failure"
+    echo "H2 source Pause after a timed-out Give: 0 runs"
+    echo ". 1 passed; 0 failed; 0 ignored; 0 measured; 1836 filtered out; finished in 166.48s" ;;
   harness:pass|harness:short|harness:lie)
     echo "    Finished \`harness\` profile [optimized] target(s) in 1m 05s"
     total=$(( 2 * runs )); [ "$how" = short ] && total=$(( runs + 300 ))
@@ -202,6 +212,21 @@ class FullGate(Gate):
                          "the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture")
         with open(os.path.join(self.home, "turns.log")) as f:
             self.assertEqual(f.read(), "turn rust\n", "one build turn, on the rust lane, for the whole gate")
+
+    def test_harness_report_inside_the_libtest_result(self):
+        self.scenario(harness="interleaved")
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("40000 of 40000 runs, runs 2m46s", out)
+        self.assertEqual(self.receipt()["verdict"], "PASS")
+
+    def test_harness_requires_both_the_full_count_and_a_complete_result(self):
+        for how in ("missing-summary", "cut-summary", "interleaved-short"):
+            with self.subTest(how=how):
+                self.scenario(harness=how)
+                rc, out, _ = self.gate()
+                self.assertFailedNotPassed(rc, out)
+                self.assertRegex(out, r"\n  harness +FAILED ", out)
 
     def test_a_failed_step_is_never_passed(self):
         cases = [("locked", "fail"), ("locked", "crash"), ("locked", "lie"), ("locked", "oom"),

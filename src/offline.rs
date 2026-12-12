@@ -2,6 +2,7 @@
 //! holding on to likes, ratings and play counts until they can be sent.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -154,7 +155,7 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
             }
             // Something in front of the server answered in its place (a proxy's error page):
             // keep the change and carry on, unless that's all that comes back.
-            Err(ApiError::NotSubsonic(_)) if strange < 2 => {
+            Err(ApiError::NotSubsonic(_) | ApiError::Gateway(_)) if strange < 2 => {
                 strange += 1;
                 held.push(change.id());
                 sent.kept.push(change.clone());
@@ -316,7 +317,16 @@ impl Controller {
     }
 
     /// C89: the page on screen couldn't be read: said, and kept for when the chip says otherwise.
-    pub(crate) fn page_failed(&self, error: &ApiError) {
+    pub(crate) fn page_failed(self: &Rc<Self>, error: &ApiError) {
+        // A slow page alone says nothing about playback. Confirm quietly, at most once
+        // per 15 s across pages. A healthy ping must not reload the failed page.
+        if matches!(error, ApiError::Gateway(_)) && !self.is_offline() && Arc::strong_count(&self.server_checks.borrow()) == 1 {
+            let now = self.list_now_ms();
+            if now >= self.gateway_check_after_ms.get() {
+                self.gateway_check_after_ms.set(now + 15_000);
+                self.check_server();
+            }
+        }
         let (said, answered) = (error.to_string(), matches!(error, ApiError::Server { .. }) || error.not_accepted());
         self.page_away.replace(if answered { "Can't reach your server." } else { &said }.into());
         self.ui.global::<ui::View>().set_error(said.into());
@@ -398,13 +408,23 @@ impl Controller {
         }
     }
 
+    /// Each outstanding ping holds one reference until its reply is handled or dropped.
+    /// A replacement window can reuse the turn number, but never this window's reference.
+    pub(crate) fn ping_music(&self, done: impl FnOnce(&Rc<Self>, ApiResult<crate::subsonic::ServerInfo>) + Send + 'static) {
+        let check = self.server_checks.borrow().clone();
+        self.request(Client::ping, move |ctl, result| {
+            if !Arc::ptr_eq(&check, &ctl.server_checks.borrow()) { return; }
+            drop(check);
+            done(ctl, result);
+        });
+    }
+
     /// Asks the server whether it's there, and catches up with it if so.
     pub fn check_connection(self: &Rc<Self>) {
         if self.settings.borrow().offline {
             return;
         }
-        self.request(
-            |client| client.ping(),
+        self.ping_music(
             |ctl, result| match result {
                 Ok(info) => {
                     ctl.ui.global::<ui::App>().set_server_version(info.version.into());
@@ -430,16 +450,15 @@ impl Controller {
         if self.is_offline() {
             return;
         }
-        self.request(
-            |client| client.ping().map(|_| ()),
-            |ctl, answer| match answer {
-                Ok(()) => {}
-                Err(error) => {
-                    crate::diagnostics::music_connection_failed(&error);
-                    ctl.set_unreachable(true);
-                }
-            },
-        );
+        let Some(client) = self.client() else { return };
+        self.ping_music(move |ctl, answer| {
+            if let Err(error) = answer
+                && !ctl.is_offline() && ctl.client().is_some_and(|current| current.is(&client))
+            {
+                crate::diagnostics::music_connection_failed(&error);
+                ctl.set_unreachable(true);
+            }
+        });
     }
 
     /// The server is reachable: send what was held back, and top up downloaded playlists.
