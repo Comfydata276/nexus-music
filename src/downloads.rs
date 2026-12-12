@@ -433,10 +433,16 @@ impl Downloads {
     /// One line about the songs that couldn't be downloaded, or nothing if they all could.
     pub fn trouble(&self) -> String {
         if !self.no_room.is_empty() { return NO_ROOM.into(); }
+        self.failure_message(self.failed.len())
+    }
+
+    // The toast describes this batch, even if another request is still waiting for space.
+    fn failure_message(&self, count: usize) -> String {
         let Some((song, reason)) = self.failed.last() else { return String::new() };
         // The line beside Retry failed can be shorter than a song title.
         if reason.starts_with(CANT_SAVE) { return CANT_SAVE.into(); }
-        let which = match self.failed.len() {
+        if reason == NO_ROOM { return NO_ROOM.into(); }
+        let which = match count {
             1 => format!("“{}”", song.title),
             2 => format!("“{}” and 1 other song", song.title),
             n => format!("“{}” and {} other songs", song.title, n - 1),
@@ -1254,7 +1260,7 @@ impl Controller {
                 (0, 0) => {}
                 (1, 0) => self.toast("Download finished"),
                 (_, 0) => self.toast(format!("{done} songs downloaded")),
-                (0, _) => self.toast(self.downloads.borrow().trouble()),
+                (0, _) => self.toast(self.downloads.borrow().failure_message(failed)),
                 _ => self.toast(format!("{done} songs downloaded; {failed} couldn't be. See Downloads.")),
             }
         }
@@ -1814,11 +1820,14 @@ impl Controller {
     /// Has another go at the songs that couldn't be downloaded.
     pub fn retry_downloads(self: &Rc<Self>) {
         let downloads = self.downloads.borrow();
-        let songs: Vec<Song> = downloads.failed.iter().map(|(song, _)| song)
-            .chain(downloads.held.iter().filter(|song| downloads.no_room.contains(&song.id))).cloned().collect();
+        // An oversized request must not hold up a retry of an unrelated failure.
+        // A write that ran out of space is in both lists. Try it only with the blocked songs.
+        let failed: Vec<_> = downloads.failed.iter().filter(|(song, _)| !downloads.no_room.contains(&song.id))
+            .map(|(song, _)| song.clone()).collect();
+        let blocked: Vec<_> = downloads.held.iter().filter(|song| downloads.no_room.contains(&song.id)).cloned().collect();
         drop(downloads);
-        if !songs.is_empty() {
-            self.download_songs(songs);
+        for songs in [failed, blocked] {
+            if !songs.is_empty() { self.download_songs(songs); }
         }
     }
 
@@ -2661,6 +2670,45 @@ mod tests {
         }
         assert!(ctl.downloads.borrow().has("one"));
         assert!(ctl.downloads.borrow().trouble().is_empty());
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_song_that_fits_keeps_its_own_failure_and_can_be_retried() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("mixed-retry");
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            if seen.fetch_add(1, Ordering::Relaxed) == 0 {
+                let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+            }
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let finish = || {
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+        };
+        ctl.download_songs(vec![Song { size: free_space(&dir).unwrap() + SPARE, ..entry("large", "", 0).song }]);
+        ctl.download_songs(vec![Song { size: 5, ..entry("small", "", 5).song }]);
+        finish();
+        let said = ctl.ui.global::<ui::Toast>().get_text().to_string();
+        let reason = ctl.downloads.borrow().failed.last().unwrap().1.clone();
+        ctl.retry_downloads();
+        finish();
+        let expected = format!("“SMALL” couldn't be downloaded. {reason}");
+        assert_eq!((said, ctl.downloads.borrow().has("small")), (expected, true));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(ctl.downloads.borrow().to_come("large"));
+        assert_eq!(ctl.downloads.borrow().trouble(), NO_ROOM);
         assert!(ctl.saver.flush());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
