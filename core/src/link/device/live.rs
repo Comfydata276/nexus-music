@@ -453,6 +453,9 @@ struct Peer {
     pressed: VecDeque<Pressed>,
     changed_press: Option<ChangedPress>,
     notice: Option<StateNotice>,
+    /// The newest word on whether a phone has a player, and what dates it. It only ever hides
+    /// the offer to play there (F1p): never state, freshness or a reason to send anything.
+    said: Option<PlayerSaid>,
     display: Option<DisplayState>,
     state: Option<Heard>,
     full_wait: Option<FullWait>,
@@ -893,6 +896,15 @@ impl PressAction {
             _ => None,
         }
     }
+}
+
+/// A phone's word on whether it has a player: the sender's generation and minute, and when it
+/// was heard here.
+#[derive(Debug)]
+struct PlayerSaid {
+    none: bool,
+    stamp: (u64, u64),
+    heard_ms: u64,
 }
 
 #[derive(Debug)]
@@ -5489,7 +5501,7 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None, last_press: None,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
-            display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),
+            display: None, said: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),
         }
     }
 }

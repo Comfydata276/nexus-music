@@ -12,6 +12,9 @@ mod ask_rate_tests;
 
 #[path = "chain_start_tests.rs"]
 mod chain_start_tests;
+
+#[path = "no_player_tests.rs"]
+mod no_player_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
