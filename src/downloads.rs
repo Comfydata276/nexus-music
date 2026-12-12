@@ -934,7 +934,8 @@ fn fetch(
     drop(out);
     let copied = copied.and_then(|()| match bytes {
         0 => Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "The server sent nothing.")),
-        _ if !whole(bytes, known) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
+        // A song can be retagged on the server while it waits. Prefer this response's length.
+        _ if !whole(bytes, length.unwrap_or(known)) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
         // Cancelled as the last of it arrived: it isn't wanted, whole or not.
         _ if cancel.load(Ordering::Relaxed) => Err(FetchFailure::Cancelled),
         _ => Ok(()),
@@ -2666,14 +2667,49 @@ mod tests {
     }
 
     #[test]
+    fn waiting_original_uses_the_response_length_after_a_server_retag() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("retagged-server");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+            let count = if target.contains("id=cut") { 700 } else { 1000 };
+            let _ = stream.write_all(&[7; 1000][..count]);
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        let songs = ["cut", "whole"].map(|id| Song { size: 700, ..entry(id, "", 700).song });
+        ctl.downloads.borrow_mut().wait_for(songs.into());
+        ctl.ask_waiting();
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        let downloads = ctl.downloads.borrow();
+        assert!(!downloads.has("cut"));
+        assert!(!downloads.dir.join("cut.flac").exists());
+        assert!(downloads.to_come("cut"));
+        assert!(downloads.has("whole"));
+        assert_eq!(fs::read(downloads.path_of("whole").unwrap()).unwrap(), [7; 1000]);
+        drop(downloads);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_unlisted_short_original_is_neither_counted_nor_overwritten() {
         let dir = folder("short");
         let calls = Arc::new(AtomicU32::new(0));
         let seen = calls.clone();
         let address = crate::subsonic::fake::server(move |target, _, stream| {
             seen.fetch_add(1, Ordering::Relaxed);
-            let body = if target.contains("id=bad") { "cut" } else { "audio" };
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            if target.contains("id=bad") {
+                // Without a response length, the saved original size still catches a short body.
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\ncut");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+            }
         });
         let client = Client::new(&address, "walker", "p");
         let get = |id, size, quality| {
