@@ -230,8 +230,7 @@ impl Controller {
         // at once too.
         crate::nexus::person_waiting();
         self.ui.global::<ui::App>().set_offline_label(self.offline_label().into());
-        self.request(
-            |client| client.ping(),
+        self.ping_music(
             |ctl, result| {
                 ctl.retrying.set(false);
                 match result {
