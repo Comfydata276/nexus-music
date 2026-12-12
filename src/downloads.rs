@@ -2763,7 +2763,8 @@ mod tests {
             } else { crate::subsonic::fake::ok(stream, ""); }
         });
         let ctl = waiting_playlist(&dir, &address, &["album"]);
-        ctl.cancel_downloads(&["album".into()]);
+        ctl.open_song_menu(entry("album", "", 0).song, 0., 0.);
+        ctl.menu_activated("cancel-download");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while ctl.downloads.borrow().cancelled.contains("album") {
             events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("check after cancellation")();
