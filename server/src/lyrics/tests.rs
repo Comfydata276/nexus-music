@@ -91,3 +91,14 @@ fn foreign_files_are_never_replaced() {
     assert!(Index::open(&rig.0, "fixture").is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"something else");
 }
+
+pub(crate) fn prepared() -> (super::Lyrics, impl Drop) {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    index.reconcile(&ids(&["fixture"]), "first", 10).unwrap();
+    index.put("fixture", Some("Copper kites skim the lilac viaduct"), 11, 1000).unwrap();
+    let mut service = super::Lyrics::inactive("current");
+    service.location = Some(std::sync::Arc::new((rig.0.clone(), "fixture".into())));
+    service.shared.ready.store(true, std::sync::atomic::Ordering::Release);
+    (service, rig)
+}

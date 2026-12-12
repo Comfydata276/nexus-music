@@ -863,3 +863,63 @@ mod passive_reads {
         assert!(!crate::admin::is_passive(&headers), "a repeated header is not the mark");
     }
 }
+
+#[test]
+fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
+    use axum::{Router, body::Body, http::Request};
+    use nexus_core::nexus::{lyrics, wire};
+    use tower::ServiceExt;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let internal = format!("http://{}", listener.local_addr().unwrap());
+    let music = super::music::MusicSide::new(
+        crate::music::MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()), internal);
+    let (bench, made) = Bench::with_music("lyrics-auth", &[("first@example.test", true), ("second@example.test", false)], music);
+    let upstream = bench.runtime.spawn(async move {
+        use axum::{http::StatusCode, routing::post};
+        let server = Router::new()
+            .route("/rest/ping", post(|| async { r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"# }))
+            .route("/rest/getUser", post(|| async {
+                r#"{"subsonic-response":{"status":"ok","version":"1.16.1","user":{"username":"tester"}}}"#
+            }))
+            .fallback(|| async { StatusCode::FORBIDDEN });
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        while let Ok((stream, _)) = listener.accept().await {
+            let app = server.clone();
+            let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>|
+                app.clone().oneshot(req.map(Body::new)));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
+        }
+    });
+    bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+    let staff = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+    set_test_music_server(&bench, &staff);
+    let login = test_music_login(&bench, &staff, made[1].number, 2);
+    assert_eq!(bench.runtime.block_on(bench.accounts.set_music_login(staff.session, login)).status, 200);
+    upstream.abort();
+    let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[1].code, PASSWORD), 3));
+    let (index, _guard) = crate::lyrics::tests::prepared();
+    let service = super::lyrics::router(Router::new(), bench.accounts.clone(), None, index);
+    let ask = |words: &str| {
+        let body = serde_json::json!({"head":bench::head(app.restore),"words":words});
+        let request = Request::post(lyrics::PATH).header("authorization", app.session.authorization().as_str())
+            .body(Body::from(body.to_string())).unwrap();
+        bench.runtime.block_on(async {
+            let reply = service.clone().oneshot(request).await.unwrap();
+            let status = reply.status().as_u16();
+            let bytes = axum::body::to_bytes(reply.into_body(), lyrics::ANSWER_BYTES).await.unwrap();
+            (status, bytes)
+        })
+    };
+    let (status, body) = ask("copper kties skim");
+    assert_eq!(status, 200);
+    let answer = wire::read::<lyrics::Answer>(&body).unwrap();
+    assert_eq!(answer.hits.len(), 1);
+    assert_eq!(answer.hits[0].id, "fixture");
+    assert_eq!(answer.hits[0].line.as_deref(), Some("Copper kites skim the lilac viaduct"));
+    assert!(wire::read::<lyrics::Answer>(&ask("copper").1).unwrap().hits.is_empty());
+    bench.advance(SESSION_IDLE_MS + 1);
+    assert_eq!(ask("copper kites").0, 401);
+}
