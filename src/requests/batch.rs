@@ -107,6 +107,8 @@ struct Coord {
     looked: Option<SystemTime>,
     /// C88: the line each list's look-ups last stopped at: the next pass starts after it.
     stopped_at: HashMap<JobId, u16>,
+    /// The sign-in whose lists the four above are about: job numbers are each server's own.
+    owner: Option<Context>,
 }
 /// C88: a finished list whose last read keeps failing, and its own time for the next, whatever wakes the worker.
 struct Held { ctx: Context, since: Instant, reads: u32, next: Instant }
@@ -502,7 +504,10 @@ impl BatchWorker {
                         Some(c) if st.view.as_ref().is_some_and(|(o, _)| !o.same_session(c)) => { st.view = None; true }
                         _ => false,
                     };
-                    if let Some(c) = st.desired { st.ended.retain(|(o, _, _)| o.same_session(c)); }
+                    if let Some(c) = st.desired {
+                        st.ended.retain(|(o, _, _)| o.same_session(c));
+                        if st.owner.replace(c).is_some_and(|o| !o.same_session(c)) { st.held.clear(); st.watch.clear(); st.stopped_at.clear(); }
+                    }
                     if cleared { (backoff, in_err) = (error_wait, false); }
                     let target = st.desired.zip(st.folder.clone());
                     drop(st);

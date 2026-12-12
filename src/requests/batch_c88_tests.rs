@@ -368,3 +368,50 @@ fn c88_a_round_cut_short_keeps_its_place_in_the_list() {
     }
     assert_eq!(all, [false, true].map(|unreached| (unreached, "S0 S1 S2".to_owned(), "S3".to_owned(), "S4".to_owned())));
 }
+
+/// C88 F2: what was kept of a list's failed last reads, and where its look-ups stopped, is its own
+/// sign-in's. It stays while that sign-in's check is lost for a moment; a list of another server
+/// with the same job number starts afresh.
+#[test]
+fn c88_another_sign_in_inherits_nothing_of_a_list_with_the_same_number() {
+    let dir = temp_dir("c88-sign-ins");
+    let a = ctx(1, 5);
+    let b = Context { backend: BackendId::from_bytes([3; 16]), generation: 2, ..a };
+    let list = |request: u64, job: u64, songs: u16| json!({ "request": request, "submitting_session": 5, "job": job, "singles": false,
+        "lines": (0..songs).map(|i| line(&format!("S{i}"))).collect::<Vec<_>>(), "resolution": {}, "fills": [], "exported_fills": [] });
+    for c in [a, b] { write(&path(&dir, c), json!([list(9513, 113, 1), list(9514, 114, 4)])); }
+    let (queues, looked) = (Arc::new(AtomicU64::new(0)), Arc::new(Mutex::new(Vec::<String>::new())));
+    let mut ops = StubOps::base();
+    {
+        let queues = queues.clone();
+        // On A the second list is not at its turn yet; on B it is waiting for look-ups.
+        ops.on_queue = Box::new(move |c| { queues.fetch_add(1, Ordering::SeqCst); Ok(vec![qitem(job(114), if c.same_session(a) { QueueState::BatchQueued { total: 4 } } else { QueueState::WaitingForYou { pending: 4, total: 4, can_resolve: true } })]) });
+    }
+    ops.on_lines = Box::new(|_, j| if j == job(114) { Ok(rows_at(0, 4, &Default::default())) } else { Err(RequestError::Wire(WireError::Status)) });
+    {
+        let looked = looked.clone();
+        ops.on_lookup = Box::new(move |l, _| { looked.lock().unwrap().push(l.song.clone()); Err("MusicBrainz's answer made no sense.".into()) });
+    }
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_secs(3600), Duration::from_secs(3600));
+    let since = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap();
+    {
+        let mut st = worker.shared.0.lock().unwrap();
+        st.held.insert(job(113), Held { ctx: a, since, reads: 29, next: Instant::now() + Duration::from_secs(3600) });
+        st.stopped_at.insert(job(114), 2);
+    }
+    worker.set_scope(Some(a), dir.clone());
+    wait_until(|| queues.load(Ordering::SeqCst) >= 1, "A's lists looked at");
+    worker.set_scope(None, dir.clone());
+    std::thread::sleep(Duration::from_millis(50));
+    let before = queues.load(Ordering::SeqCst);
+    worker.set_scope(Some(a), dir.clone());
+    wait_until(|| queues.load(Ordering::SeqCst) >= before + 2, "and again");
+    let kept = { let st = worker.shared.0.lock().unwrap(); (st.held.get(&job(113)).map(|h| (h.since, h.reads)), st.stopped_at.get(&job(114)).copied()) };
+    assert_eq!(kept, (Some((since, 29)), Some(2)), "kept for the same sign-in");
+    worker.set_scope(Some(b), dir.clone());
+    wait_until(|| looked.lock().unwrap().len() >= 3, "B's songs looked up");
+    assert_eq!(looked.lock().unwrap()[..3], ["S0", "S1", "S2"], "B's list from its first song");
+    wait_until(|| worker.shared.0.lock().unwrap().held.get(&job(113)).is_some_and(|h| h.ctx.same_session(b) && h.reads == 1), "B's finished list read at once: its first failed read, so not given up");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
