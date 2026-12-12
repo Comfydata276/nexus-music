@@ -65,6 +65,7 @@ pub(crate) struct Press {
 impl Controller {
     /// The person pressed the hearts of `songs`, asking for `liked`.
     pub(crate) fn press_likes(self: &Rc<Self>, songs: &[Song], liked: bool) {
+        if liked { self.adding_to_kept(LIKED, songs); }
         let offline = self.is_offline();
         let mut acts = Vec::new();
         for song in songs {
@@ -432,9 +433,11 @@ impl Controller {
                 Act::CheckLater { id, after_ms } => self.retry_like_check_after(id, after_ms),
                 Act::Save => save = true,
                 Act::Settled { id, liked } => {
-                    if let Some(press) = self.likes.presses.borrow_mut().remove(&id) {
+                    let press = self.likes.presses.borrow_mut().remove(&id);
+                    if let Some(press) = press {
                         if matches!(press.change, Pending::Star { starred, .. } if starred == liked) {
                             press.change.record(press.held);
+                            if liked && let Some(song) = press.song { self.added_to_kept(LIKED, vec![song]); }
                         }
                     }
                     self.likes.retries.borrow_mut().remove(&id);
