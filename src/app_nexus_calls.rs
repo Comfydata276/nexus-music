@@ -67,6 +67,8 @@ pub(crate) struct Driver {
 static DRIVER: OnceLock<Driver> = OnceLock::new();
 // C87: whether this thread's call goes on waiting while core has no room for it (unset: yes).
 thread_local!(pub(crate) static WAITS: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) });
+// C90: this thread's last call never left the PC: it waited out core's limit for a place (told as "not reached").
+thread_local!(pub(crate) static UNSENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 pub(crate) fn attach(driver: Driver) {
     let _ = DRIVER.set(driver);
@@ -106,6 +108,7 @@ pub(crate) fn post_timed(
     body: &[u8],
     sharing: Option<Arc<AtomicBool>>,
 ) -> Result<TimedReply, TransportError> {
+    UNSENT.set(false);
     let driver = DRIVER.get().ok_or(TransportError::Stopped)?;
     if !active(context) {
         return Err(TransportError::Stopped);

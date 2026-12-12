@@ -224,6 +224,11 @@ fn note_switched_off(ctx: Context, err: &RequestError) {
     if matches!(err, RequestError::Refused(Refusal::SwitchedOff | Refusal::LidarrNotSetUp)) { super::switched_off(ctx); }
 }
 
+/// C90: the call that ended so never left this PC, for want of a place: not asked yet, so it costs its list nothing.
+fn never_sent(err: &RequestError) -> bool {
+    *err == RequestError::Transport(TransportError::Unreachable) && crate::app_nexus_calls::UNSENT.take()
+}
+
 struct Pass<'a> {
     shared: &'a (Mutex<Coord>, Condvar),
     ops: &'a dyn BatchOps,
@@ -232,6 +237,8 @@ struct Pass<'a> {
     fill_file: PathBuf,
     unreachable: bool,
     begin_unreachable: bool,
+    begin_no_room: bool, // (so this time: nothing is said)
+    no_room: bool,       // C90: some call of this pass found no place
     stopped: bool,
     waits: (Duration, Duration), // before a held list's second read, doubled each time, and at most
     next_read: Option<Instant>,  // when only held lists are left
@@ -263,7 +270,7 @@ impl Pass<'_> {
             st.ended.extend(self.ended.drain(..).map(|v| (self.ctx, v, false)));
         }
         // (A list worked through this pass that was already put in the block stays there.)
-        if live && (view.is_some() || self.view_rank < 3) { st.view = view.map(|v| (self.ctx, v)); }
+        if live && (view.is_some() || (self.view_rank < 3 && !self.no_room)) { st.view = view.map(|v| (self.ctx, v)); }
         if (&st.view, &st.ended) == (&before.0, &before.1) { return; }
         drop(st);
         self.ops.on_view();
@@ -271,6 +278,7 @@ impl Pass<'_> {
     fn handle_err(&mut self, list: &mut Vec<Saved>, job: JobId, err: RequestError) -> Result<(), String> {
         match err {
             RequestError::Transport(TransportError::Stopped) => { self.stopped = true; Ok(()) }
+            e if never_sent(&e) => { self.no_room = true; Ok(()) }
             e if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(()) }
             RequestError::Refused(Refusal::JobNotFound) => {
                 if let Some(i) = list.iter().position(|s| s.job == Some(job)) {
@@ -291,6 +299,7 @@ impl Pass<'_> {
         match self.ops.queue(self.ctx) {
             Ok(items) => Ok(Some(items.into_iter().map(|i| (i.job, i.state)).collect())),
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; Ok(None) }
+            Err(e) if never_sent(&e) => { self.no_room = true; Ok(None) }
             Err(e) if e.temporarily_unreachable() || e == RequestError::Refused(Refusal::Busy) => { self.unreachable = true; Ok(None) }
             Err(RequestError::Refused(Refusal::Malformed | Refusal::Incompatible)) => Ok(Some(HashMap::new())),
             Err(e) => { note_switched_off(self.ctx, &e); Err(e.to_string()) }
@@ -310,7 +319,7 @@ impl Pass<'_> {
             match self.ops.begin(self.ctx, req, Change::Batch { singles: list[i].singles, lines: list[i].lines.clone() }) {
                 Ok(job) => { list[i].job = Some(job); list[i].legacy = false; record_list(&self.file, list)?; self.ops.wake_queue(); i += 1; }
                 Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
-                Err(e) if e.temporarily_unreachable() || matches!(e, RequestError::Transport(TransportError::Unconfirmed)) => { self.begin_unreachable = true; i += 1; }
+                Err(e) if e.temporarily_unreachable() || matches!(e, RequestError::Transport(TransportError::Unconfirmed)) => { (self.begin_unreachable, self.begin_no_room) = (true, never_sent(&e)); i += 1; }
                 Err(err) => { note_switched_off(self.ctx, &err); self.drop_at(list, i)?; self.ops.on_error(self.ctx, err); }
             }
         }
@@ -369,8 +378,10 @@ impl Pass<'_> {
                 record_list(&self.file, list)?;
             }
             if let Some(err) = deferred {
-                self.handle_err(list, job, err)?;
-                if self.stopped || self.unreachable || !list.iter().any(|s| s.job == Some(job)) { return Ok(()); }
+                if !never_sent(&err) { return self.handle_err(list, job, err); }
+                self.no_room = true;
+                if let Some(Resolution::Ready { sends, .. }) = list[idx].resolution.get_mut(&row.index) { *sends -= 1; }
+                return record_list(&self.file, list);
             }
         }
         // (A round cut short, above, keeps the place it started from.)
@@ -400,10 +411,13 @@ impl Pass<'_> {
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
             // C83b: it holds only its own list, and is given up once core says so (as before).
             Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy | Refusal::NotDealtWith)) || e.temporarily_unreachable() => {
-                let (mut st, now) = (self.shared.0.lock().unwrap(), Instant::now());
+                let (mut st, now, no_room) = (self.shared.0.lock().unwrap(), Instant::now(), never_sent(&e));
                 let held = st.held.entry(job).or_insert(Held { ctx: self.ctx, since: now, reads: 0, next: now });
-                (held.next, held.reads) = (now + (self.waits.0 * 2u32.saturating_pow(held.reads)).min(self.waits.1), held.reads + 1);
-                if !app_batch_give_up(held.since.elapsed().as_secs(), held.reads) {
+                if no_room { self.no_room = true; } else {
+                    if held.reads == 0 { held.since = now; }
+                    (held.next, held.reads) = (now + (self.waits.0 * 2u32.saturating_pow(held.reads)).min(self.waits.1), held.reads + 1);
+                }
+                if no_room || !app_batch_give_up(held.since.elapsed().as_secs(), held.reads) {
                     drop(st);
                     return { self.ops.on_view(); Ok(()) };
                 }
@@ -459,7 +473,9 @@ impl Pass<'_> {
         if self.stopped { return Ok(!list.is_empty()); }
         let jobs: Vec<JobId> = list.iter().filter(|s| s.submitting_session == sess).filter_map(|s| s.job).collect();
         if !jobs.is_empty() && !self.unreachable {
-            let states = match states { Some(s) => Some(s), None => self.fetch_queue()? };
+            let states = if states.is_some() || self.no_room { states } else { self.fetch_queue()? };
+            // (No place for the queue's own call: each list is asked after by itself.)
+            let states = states.or_else(|| self.no_room.then(HashMap::new));
             if let Some(states) = states {
                 let (mut parked, mut working, mut check) = (Vec::new(), Vec::new(), Vec::new());
                 for job in jobs {
@@ -478,7 +494,7 @@ impl Pass<'_> {
         }
         self.flush_view(!self.unreachable);
         let st = self.shared.0.lock().unwrap();
-        self.next_read = list.iter().map(|s| st.held.get(&s.job?).map(|h| h.next)).collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().min());
+        self.next_read = list.iter().map(|s| st.held.get(&s.job?).map(|h| h.next)).collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().min()).filter(|_| !self.no_room);
         Ok(!list.is_empty())
     }
 }
@@ -519,14 +535,14 @@ impl BatchWorker {
                 };
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
-                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, waits: (error_wait, max_error_wait), next_read: None, view_rank: 0, best_view: None, ended: Vec::new() };
+                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, begin_no_room: false, no_room: false, stopped: false, waits: (error_wait, max_error_wait), next_read: None, view_rank: 0, best_view: None, ended: Vec::new() };
                 let res = pass.run();
                 pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
                 let same = !st.stop && same_scope(st.desired, Some(ctx));
                 let (err_notice, more, clear_stale) = match res {
                     Ok(more) => {
-                        let retry = pass.unreachable || (pass.begin_unreachable && pass.view_rank < 3) || (pass.stopped && same);
+                        let retry = pass.unreachable || (pass.begin_unreachable && !pass.begin_no_room && pass.view_rank < 3) || (pass.stopped && same);
                         let clear = in_err && !retry && pass.view_rank == 0 && same && st.view.take().is_some();
                         (retry.then(|| APP_UNAVAILABLE.into()), more || !st.inbox.is_empty(), clear)
                     }
@@ -1807,5 +1823,9 @@ mod tests {
     mod c88 {
         use super::*;
         include!("batch_c88_tests.rs");
+    }
+    mod c90 {
+        use super::*;
+        include!("batch_c90_tests.rs");
     }
 }

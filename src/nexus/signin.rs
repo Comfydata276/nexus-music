@@ -3126,6 +3126,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// C90: the caller's thread is told a call never left the PC when it ends for want of room, and
+    /// only then: not when the server goes out of reach, though both read "not reached".
+    #[test]
+    fn a_call_that_never_had_room_is_known_as_never_sent() {
+        let (_one, dir, _paths) = profile("calls-unsent");
+        for no_room in [true, false] {
+            let rig = CallsRig::start();
+            let calls: Vec<_> = (0..4).map(|_| rig.call()).collect();
+            let context = app_nexus_calls::Context::from(machine().client.app_session().unwrap());
+            let (done, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                app_nexus_calls::WAITS.set(Some(Box::new(move || !no_room))); // (its wait is over at once, or goes on)
+                let body = account::encode(&nexus_core::nexus::events::StatsRequest::summary(context.head())).unwrap();
+                let answer = app_calls::post(context, nexus_core::nexus::events::STATS_PATH, body.bytes(), None);
+                let _ = done.send((answer.map(|timed| timed.reply.status), app_nexus_calls::UNSENT.get()));
+            });
+            let (_, given) = rig.take();
+            assert!(matches!(given[..], [(_, core::AppResult::NoRoom)]), "{given:?}");
+            if !no_room { tell(Happened::Network { up: false }); rig.take(); }
+            CallsRig::deliver(&given);
+            if !no_room { CallsRig::deliver(&rig.take_next().1); }
+            assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), (Err(TransportError::Unreachable), no_room));
+            CallsRig::end(calls);
+        }
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// C86: the wait for room ends at once, as today, when the network goes or Offline comes on.
     #[test]
     fn a_wait_for_room_ends_when_the_server_goes_out_of_reach() {

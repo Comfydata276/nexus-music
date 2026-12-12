@@ -228,7 +228,7 @@ pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Ar
         let mut no_room = false;
         let answer = post_once(context, path, body, sharing.clone(), &mut no_room);
         let wait = (no_room && waits()).then(|| app_room_wait_ms(began.elapsed().as_millis() as u64)).flatten();
-        let Some(wait) = wait else { return answer };
+        let Some(wait) = wait else { app_nexus_calls::UNSENT.set(no_room); return answer };
         std::thread::sleep(Duration::from_millis(wait));
         if !waits() { return answer; }
     }
