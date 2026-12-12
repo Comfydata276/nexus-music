@@ -876,6 +876,8 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     let music = super::music::MusicSide::new(
         crate::music::MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()), internal);
     let (bench, made) = Bench::with_music("lyrics-auth", &[("first@example.test", true), ("second@example.test", false)], music);
+    // Sign in once wall time has caught up with the store's startup floor.
+    bench.advance(nexus_core::nexus::kept::CLOCK_MARK_INTERVAL_MS);
     let upstream = bench.runtime.spawn(async move {
         use axum::{http::StatusCode, routing::post};
         let server = Router::new()
@@ -920,6 +922,13 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     assert_eq!(answer.hits[0].id, "fixture");
     assert_eq!(answer.hits[0].line.as_deref(), Some("Copper kites skim the lilac viaduct"));
     assert!(wire::read::<lyrics::Answer>(&ask("copper").1).unwrap().hits.is_empty());
+    // Keeper reloads the account. An app's persisted activity is hourly,
+    // so kept allows the last unrecorded hour minus one millisecond.
+    // A lyric read must neither extend that allowance nor outlive it.
     bench.advance(SESSION_IDLE_MS + 1);
+    assert_eq!(ask("copper kites").0, 200);
+    bench.advance(60 * 60 * 1000 - 3);
+    assert_eq!(ask("copper kites").0, 200);
+    bench.advance(1);
     assert_eq!(ask("copper kites").0, 401);
 }
