@@ -17,6 +17,7 @@ pub mod check;
 pub mod desk;
 pub mod music;
 pub(crate) mod listening;
+pub(crate) mod lyrics;
 pub mod routes;
 pub mod rows;
 pub mod session;

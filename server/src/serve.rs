@@ -199,7 +199,13 @@ impl Shell {
     }
 
     pub fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>) -> Arc<Self> {
+        Self::with_lyrics(proxy, hello, accounts, public_origin, data_budget, recap_allowance, live, crate::lyrics::Lyrics::disabled())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_lyrics(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>, lyrics: crate::lyrics::Lyrics) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
+        routes.extend(crate::accounts::lyrics::ROUTES);
         let live = live.map(|config| {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
@@ -212,6 +218,7 @@ impl Shell {
         let admit = accounts.admission.clone();
         let _ = admit.recap_allowance.set(recap_allowance);
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
+        let router = crate::accounts::lyrics::router(router, accounts.clone(), public_origin.clone(), lyrics);
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
         let router = if live.is_some() {
             crate::queue::router(router, accounts.clone(), public_origin.clone(), data_budget)

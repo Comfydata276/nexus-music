@@ -16,7 +16,7 @@ pub mod head;
 pub mod health;
 pub mod identity;
 pub mod live;
-mod lyrics;
+pub mod lyrics;
 pub mod music;
 pub mod probe;
 pub mod proxy;

@@ -236,15 +236,16 @@ fn run(settings: Settings) -> ExitCode {
             if settings.linking { settings.live_lines } else { 0 },
         );
         let hello = nexus_music_server::hello(id);
-        let shell = if settings.linking {
-            let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
+        let lyrics = nexus_music_server::lyrics::Lyrics::start(&accounts, settings.data.clone());
+        let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
+        if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
+        let live = settings.linking.then(|| {
             capabilities.push(HAS_LIVE);
-            let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
-            let live = live::Config::new(settings.live_lines, record::revisions);
-            serve::Shell::make_backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, settings.recap_allowance, Some(live))
-        } else {
-            serve::Shell::make_backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, settings.recap_allowance, None)
-        };
+            live::Config::new(settings.live_lines, record::revisions)
+        });
+        let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
+        let shell = serve::Shell::with_lyrics(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(),
+            settings.data_budget, settings.recap_allowance, live, lyrics);
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS
     });
