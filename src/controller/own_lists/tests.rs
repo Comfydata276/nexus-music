@@ -3883,3 +3883,85 @@ fn c72_import_with_zero_added_sends_no_hint_while_added_sends_all() {
     let hint = ctl.link.playlist_outbox.borrow_mut().take(crate::nexus::link_now_ms() + 200, 1);
     assert_eq!(hint, Some(PlaylistHint::All), "import with added > 0 must queue All hint");
 }
+
+/// Core holds the music sign-in as refused (or no longer), as the sign-in's component says it.
+fn refuse(ctl: &Rc<Controller>, refused: bool) {
+    crate::offline::MUSIC_REFUSED.store(refused, std::sync::atomic::Ordering::SeqCst);
+    ctl.sync_offline();
+}
+
+/// C89: an error already drawn on a page follows the chip between "can't be reached" and the
+/// refused sign-in, both ways, whichever it was opened under; nothing is asked of the server
+/// for it, and another error stays as it is.
+#[test]
+fn c89_a_page_s_error_says_what_the_chip_says() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let refused = crate::subsonic::REFUSED;
+    let error = || ctl.ui.global::<ui::View>().get_error().to_string();
+    let notice = || ctl.ui.global::<ui::View>().get_notice().to_string();
+    let asked = || rig.lib().asked.values().sum::<usize>();
+
+    // An album opened with the server out of reach: it comes back refusing, and is gone again.
+    rig.hold("/rest/getAlbum", usize::MAX);
+    rig.open(Route::Album("a".into()));
+    rig.until("the album's error", |_| {
+        rig.release_all("/rest/getAlbum", Release::Close);
+        !error().is_empty()
+    });
+    let away = error();
+    assert!(away.starts_with("Can't reach the server."), "{away}");
+    rig.settle();
+    let calls = asked();
+    refuse(ctl, true);
+    assert_eq!(error(), refused);
+    refuse(ctl, false);
+    assert_eq!(error(), away);
+    rig.settle();
+    assert_eq!(asked(), calls, "words only: the server was asked for nothing");
+
+    // The same with a proxy before the server, which answers for it while it is down.
+    rig.open(Route::Album("d".into()));
+    rig.until("the proxy's error", |_| {
+        rig.release_all("/rest/getAlbum", Release::Garbage);
+        error().contains("didn't answer like")
+    });
+    let proxy = error();
+    refuse(ctl, true);
+    assert_eq!(error(), refused);
+    refuse(ctl, false);
+    assert_eq!(error(), proxy);
+
+    // Opened while refused: then the server is out of reach.
+    rig.stop("/rest/getAlbum");
+    rig.lib().refuse.insert("/rest/getAlbum".into(), 40);
+    refuse(ctl, true);
+    rig.open(Route::Album("b".into()));
+    rig.until("the second album's error", |_| error() == refused);
+    refuse(ctl, false);
+    assert_eq!(error(), "Can't reach your server.");
+
+    // An album the server hasn't got: nothing to do with the connection.
+    rig.lib().refuse.insert("/rest/getAlbum".into(), 70);
+    ctl.set_test_client(Client::new(&rig.address, "fixture", "fixture"));
+    rig.open(Route::Album("c".into()));
+    rig.until("the third album's error", |_| !error().is_empty());
+    let gone = error();
+    refuse(ctl, true);
+    assert_eq!(error(), gone);
+
+    // Own lists, with no copy kept: a playlist, and Liked songs with a like made here.
+    ctl.set_unreachable(true);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("the playlist's error", |_| error() == refused);
+    refuse(ctl, false);
+    assert_eq!(error(), "This list isn't kept on this PC, and the server can't be reached.");
+    ctl.toggle_song_star(&song("alder"));
+    rig.open(Route::Liked);
+    rig.until("the liked songs known here", |_| !notice().is_empty());
+    assert_eq!(notice(), "The rest of Liked songs isn't kept on this PC. It shows here once the server can be reached.");
+    refuse(ctl, true);
+    assert_eq!(notice(), format!("The rest of Liked songs isn't kept on this PC. {refused}"));
+    refuse(ctl, false);
+    assert_eq!(notice(), "The rest of Liked songs isn't kept on this PC. It shows here once the server can be reached.");
+}

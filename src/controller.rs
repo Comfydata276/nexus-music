@@ -587,6 +587,8 @@ pub struct Controller {
     pub sending: RefCell<Vec<crate::offline::Pending>>,
     /// The server isn't answering.
     pub unreachable: Cell<bool>,
+    /// What the page on screen says of a server out of reach (C89, `offline::reworded`).
+    pub page_away: RefCell<String>,
     /// "Try again" from the offline chip is asking the server now (W27).
     pub retrying: Cell<bool>,
     pub reconnect_timer: slint::Timer,
@@ -813,6 +815,7 @@ impl Controller {
             pending: RefCell::default(),
             sending: RefCell::default(),
             unreachable: Cell::new(false),
+            page_away: RefCell::new("Can't reach your server.".into()),
             retrying: Cell::new(false),
             reconnect_timer: slint::Timer::default(),
             retry_timer: slint::Timer::default(),
@@ -3663,7 +3666,7 @@ impl Controller {
                         if ctl.nav.borrow().generation == generation && !shown {
                             let view = ctl.ui.global::<ui::View>();
                             view.set_loading(false);
-                            view.set_error(e.to_string().into());
+                            ctl.page_failed(&e);
                             // With the server out of reach, open on what can still be played.
                             if offline_home && !ctl.downloads.borrow().is_empty() {
                                 diagnostics::music_connection_failed(&e);

@@ -46,6 +46,12 @@ pub(crate) fn unreached(manual: bool, refused: bool, words: &str) -> &str {
     if refused && !manual { crate::subsonic::REFUSED } else { words }
 }
 
+/// C89: what a page said of the connection, as the chip has it now (`away`: its words out of reach).
+pub(crate) fn reworded(said: &str, away: &str, manual: bool, refused: bool) -> String {
+    let now = unreached(manual, refused, away);
+    said.replace(if now == away { crate::subsonic::REFUSED } else { away }, now)
+}
+
 /// Something to tell the server once it can be reached.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Pending {
@@ -285,6 +291,9 @@ impl Controller {
         // comes to say something else.
         self.close_stale_offline_menu();
         self.ui.global::<ui::Settings>().set_offline(manual);
+        let (view, away, refused) = (self.ui.global::<ui::View>(), self.page_away.borrow(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst));
+        view.set_error(reworded(&view.get_error(), &away, manual, refused).into());
+        if view.get_liked_songs() { view.set_notice(reworded(&view.get_notice(), &away, manual, refused).into()); }
         // Connect says why linking can't work while offline or out of reach (W28). Posted: this
         // is also reached from inside the Nexus component's own work.
         crate::controller::post(|ctl| ctl.link_account());
@@ -303,6 +312,13 @@ impl Controller {
 
     pub(crate) fn offline_chip(&self) -> Chip {
         chip(self.settings.borrow().offline, self.retrying.get(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// C89: the page on screen couldn't be read: said, and kept for when the chip says otherwise.
+    pub(crate) fn page_failed(&self, error: &ApiError) {
+        let (said, answered) = (error.to_string(), matches!(error, ApiError::Server { .. }) || error.not_accepted());
+        self.page_away.replace(if answered { "Can't reach your server." } else { &said }.into());
+        self.ui.global::<ui::View>().set_error(said.into());
     }
 
     /// The same, as things stand now (`unreached`).
@@ -478,6 +494,26 @@ mod tests {
         assert_eq!(unreached(false, true, "can't be reached"), words);
         assert_eq!(unreached(false, false, "can't be reached"), "can't be reached");
         assert_eq!(unreached(true, true, "can't be reached"), "can't be reached", "Offline mode is the person's choice");
+    }
+
+    /// C89: words already on a page go over from "can't be reached" to the refusal and back as
+    /// the chip does; what isn't about the connection stays as it is, as does all of it when
+    /// nothing has changed. Offline mode takes back nothing of its own.
+    #[test]
+    fn a_page_s_words_go_over_to_what_the_chip_says_and_back() {
+        let refused = crate::subsonic::REFUSED;
+        let away = "Can't reach the server. timed out";
+        assert_eq!(reworded(away, away, false, true), refused);
+        assert_eq!(reworded(refused, away, false, false), away);
+        assert_eq!(reworded(away, away, false, false), away);
+        assert_eq!(reworded(refused, away, false, true), refused);
+        let rest = "The rest of Liked songs isn't kept on this PC. ";
+        assert_eq!(reworded(&format!("{rest}{away}"), away, false, true), format!("{rest}{refused}"));
+        assert_eq!(reworded(&format!("{rest}{refused}"), away, false, false), format!("{rest}{away}"));
+        for other in ["", "The server says: not found (70)"] {
+            assert_eq!((reworded(other, away, false, true), reworded(other, away, false, false)), (other.to_string(), other.to_string()));
+        }
+        assert_eq!(reworded(refused, away, true, true), away, "Offline mode's words, as everywhere");
     }
 
     /// C84: while core holds the music sign-in as refused, the chip, its menu and Try again
