@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_core::bulk::Want;
 use nexus_core::http::STOPPED;
+use nexus_core::musicbrainz::is_down;
 use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::requests::{
     APP_UNAVAILABLE, AppBatchNote as Note, AppBatchResolution as Resolution, AppBatchStep, BATCH_MAX_LINES,
@@ -173,8 +174,8 @@ fn export_fills(file: &Path, fills: &Path, list: &mut [Saved], idx: usize, rows:
 /// Save every irreversible step before starting it. A look-up cut off once is
 /// done again; twice, given up (core's `app_batch_next`). A lost response can
 /// replay that result once. C83b: a refusal as late is kept by how long the app watched the line.
-/// A failed look-up is no answer: noted, the line is looked up again on a later pass, the pass's
-/// others waiting (`down`); it is not a cut-off and leaves their count as it was.
+/// A failed look-up is no answer: noted, the line is looked up again on a later pass; if MusicBrainz
+/// is `down`, the pass's others wait too. It is not a cut-off and leaves their count as it was.
 #[allow(clippy::too_many_arguments)]
 fn settle(
     file: &Path, list: &mut [Saved], idx: usize, index: u16, watched_secs: u64, down: &mut bool,
@@ -196,7 +197,7 @@ fn settle(
             match lookup(&line, list[idx].singles) {
                 Ok(release) => (release, 1),
                 Err(stopped) if stopped == STOPPED => return Ok(()), // cut off, and met again as such
-                Err(_) => { *down = true; list[idx].resolution.remove(&index); list[idx].set_note(index, Note { failed: true, ..note }); return record_list(file, list); }
+                Err(error) => { *down = is_down(&error); list[idx].resolution.remove(&index); list[idx].set_note(index, Note { failed: true, ..note }); return record_list(file, list); }
             }
         }
     };
@@ -328,7 +329,7 @@ impl Pass<'_> {
         export_fills(&self.file, &self.fill_file, list, idx, &rows)?;
         self.propose(rank, View { notice: "Your Nexus server is working through this batch.".into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(true); }
-        let mut down = false; // C83b: after a look-up fails, the pass's others wait for the next
+        let mut down = false; // C83b: once MusicBrainz is, the pass's other look-ups wait for the next
         for row in rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution) {
             self.drain_inbox(list)?;
             if self.stopped || !self.still_active() { self.stopped = true; return Ok(()); }
@@ -1748,5 +1749,10 @@ mod tests {
     mod c83b {
         use super::*;
         include!("batch_c83b_tests.rs");
+    }
+    /// C85: follow-ups from the read of C83b, with the same helpers.
+    mod c85 {
+        use super::*;
+        include!("batch_c85_tests.rs");
     }
 }

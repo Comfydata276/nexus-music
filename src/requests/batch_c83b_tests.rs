@@ -4,7 +4,7 @@
 use serde_json::json;
 use super::c83::{album, fill, line, row, words, write};
 
-fn fills_made(dir: &Path, c: Context) -> Vec<String> {
+pub(super) fn fills_made(dir: &Path, c: Context) -> Vec<String> {
     let raw = std::fs::read(crate::requests::fill::file(dir, c)).unwrap_or_default();
     serde_json::from_slice::<Vec<crate::asked::Asked>>(&raw).unwrap_or_default().iter().flat_map(|a| &a.fills).map(|f| f.playlist.clone()).collect()
 }

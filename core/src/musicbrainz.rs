@@ -61,9 +61,18 @@ struct Shared {
 
 fn unreachable(failure: Failure) -> String {
     match failure {
-        Failure::Reach(e) => format!("Couldn't reach MusicBrainz. {e}"),
+        Failure::Reach(e) => format!("{UNREACHED} {e}"),
         Failure::Stopped => STOPPED.to_string(),
     }
+}
+const UNREACHED: &str = "Couldn't reach MusicBrainz.";
+const BUSY: &str = "MusicBrainz is busy. Try again in a moment.";
+fn answered(status: u16) -> String { format!("MusicBrainz answered with an error ({status}).") }
+
+/// C85: whether the error a look-up gave is MusicBrainz's as a whole (it can't be reached, or is
+/// busy and turning callers away), so the next would fail too. Any other is of what was asked.
+pub fn is_down(error: &str) -> bool {
+    error.starts_with(UNREACHED) || error == BUSY || [429, 502, 503, 504].iter().any(|status| error == answered(*status))
 }
 
 /// A song that isn't in the library, and the album it could be had on.
@@ -505,12 +514,12 @@ impl MusicBrainz {
                 continue;
             }
             if status != 200 {
-                return Err(format!("MusicBrainz answered with an error ({status})."));
+                return Err(answered(status));
             }
             let text = response.body().map_err(|e| format!("Couldn't read MusicBrainz's answer. {e}"))?;
             return serde_json::from_str(&text).map_err(|_| "MusicBrainz's answer made no sense.".to_string());
         }
-        Err("MusicBrainz is busy. Try again in a moment.".into())
+        Err(BUSY.into())
     }
 
     /// Looks for songs matching what was typed, each with the studio album it's on.
@@ -1005,5 +1014,34 @@ mod tests {
         let apart = MusicBrainz::new(third.clone(), ListenBrainz::new(third.clone()));
         assert!(apart.find_songs("three", || true).is_ok());
         assert!(third.waits.lock().unwrap().is_empty());
+    }
+
+    /// C85: each error a look-up can give, from the client itself: only MusicBrainz not reached
+    /// or busy stops the look-ups after it; one answer gone wrong, or a stop asked for, doesn't.
+    #[test]
+    fn only_an_unreached_or_busy_musicbrainz_is_down() {
+        struct One(Result<u16, Failure>, Result<&'static str, &'static str>);
+        impl Http for One {
+            fn send(&self, _: &Request) -> Result<crate::http::Response, Failure> {
+                let body = self.1;
+                self.0.clone().map(|status| crate::http::Response::new(status, Vec::new(), move || body.map(str::to_string).map_err(str::to_string)))
+            }
+            fn pause(&self, _: Duration) -> Result<(), Failure> { Ok(()) }
+        }
+        let fails = |answer, body| {
+            let http = Arc::new(One(answer, body));
+            MusicBrainz::new(http.clone(), ListenBrainz::new(http)).release_with("Wren Hollow", "Porch Song", "", false).unwrap_err()
+        };
+        let reach = || Err(Failure::Reach("No route.".into()));
+        for (answer, body, down) in [
+            (reach(), Ok(""), true), (Ok(503), Ok(""), true), (Ok(429), Ok(""), true), (Ok(502), Ok(""), true), (Ok(504), Ok(""), true),
+            (Ok(500), Ok(""), false), (Ok(400), Ok(""), false), (Ok(404), Ok(""), false), (Ok(200), Ok("<html>"), false), (Ok(200), Err("Cut short."), false),
+            (Err(Failure::Stopped), Ok(""), false),
+        ] {
+            let error = fails(answer, body);
+            assert_eq!(is_down(&error), down, "{error}");
+        }
+        assert!(is_down(BUSY));
+        assert!(!is_down("not a MusicBrainz id"));
     }
 }
