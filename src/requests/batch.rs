@@ -102,12 +102,14 @@ struct Coord {
     stop: bool,
     /// C83b: since when each finished list's last read has failed, and how often; when this running
     /// app first saw each line it is asked for, and when it last looked.
-    held: HashMap<JobId, (Instant, u32)>,
+    held: HashMap<JobId, Held>,
     watch: HashMap<(JobId, u16), SystemTime>,
     looked: Option<SystemTime>,
     /// C88: the line each list's look-ups last stopped at: the next pass starts after it.
     stopped_at: HashMap<JobId, u16>,
 }
+/// C88: a finished list whose last read keeps failing, and its own time for the next, whatever wakes the worker.
+struct Held { ctx: Context, since: Instant, reads: u32, next: Instant }
 struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHandle<()>> }
 
 static WORKER: LazyLock<BatchWorker> = LazyLock::new(|| BatchWorker::new(Arc::new(RealOps), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(60)));
@@ -226,7 +228,8 @@ struct Pass<'a> {
     unreachable: bool,
     begin_unreachable: bool,
     stopped: bool,
-    held: bool,
+    waits: (Duration, Duration), // before a held list's second read, doubled each time, and at most
+    next_read: Option<Instant>,  // when only held lists are left
     view_rank: u8, // 1=finished/dropped, 2=unreachable, 3=parked, 4=working
     best_view: Option<View>,
     ended: Vec<View>,
@@ -264,9 +267,11 @@ impl Pass<'_> {
             RequestError::Refused(Refusal::JobNotFound) => {
                 if let Some(i) = list.iter().position(|s| s.job == Some(job)) {
                     let legacy = list[i].legacy;
+                    if self.shared.0.lock().unwrap().held.remove(&job).is_some() { self.ops.on_view(); }
+                    if self.best_view.as_ref().is_some_and(|v| v.job == Some(job)) { (self.view_rank, self.best_view) = (0, None); }
                     self.drop_at(list, i)?;
                     if !legacy {
-                        self.end(View { notice: Refusal::JobNotFound.app_sentence().into_owned(), ..View::default() });
+                        self.end(View { notice: Refusal::JobNotFound.app_sentence().into_owned(), job: Some(job), ..View::default() });
                     }
                 }
                 Ok(())
@@ -374,6 +379,7 @@ impl Pass<'_> {
     fn check_job(&mut self, list: &mut Vec<Saved>, job: JobId) -> Result<(), String> {
         self.drain_inbox(list)?;
         if self.stopped { return Ok(()); }
+        if self.shared.0.lock().unwrap().held.get(&job).is_some_and(|h| h.next > Instant::now()) { return Ok(()); }
         let progress = match self.ops.after(self.ctx, job) { Ok(p) => p, Err(e) => return self.handle_err(list, job, e) };
         if progress == Progress::Working { return self.attend_live(list, job, 4, true); }
         let rows = match self.ops.batch_lines(self.ctx, job) {
@@ -382,8 +388,15 @@ impl Pass<'_> {
             Err(RequestError::Transport(TransportError::Stopped)) => { self.stopped = true; return Ok(()); }
             // C83b: it holds only its own list, and is given up once core says so (as before).
             Err(e) if matches!(e, RequestError::Transport(_) | RequestError::Wire(WireError::Status) | RequestError::Refused(Refusal::Busy | Refusal::NotDealtWith)) || e.temporarily_unreachable() => {
-                let (since, reads) = { let mut st = self.shared.0.lock().unwrap(); let held = st.held.entry(job).or_insert_with(|| (Instant::now(), 0)); held.1 += 1; *held };
-                if !app_batch_give_up(since.elapsed().as_secs(), reads) { self.held = true; return Ok(()); }
+                let (mut st, now) = (self.shared.0.lock().unwrap(), Instant::now());
+                let held = st.held.entry(job).or_insert(Held { ctx: self.ctx, since: now, reads: 0, next: now });
+                (held.next, held.reads) = (now + (self.waits.0 * 2u32.saturating_pow(held.reads)).min(self.waits.1), held.reads + 1);
+                if !app_batch_give_up(held.since.elapsed().as_secs(), held.reads) {
+                    // What the block showed of it while it was worked through is past.
+                    if st.view.as_ref().is_some_and(|(_, v)| v.job == Some(job)) { st.view = None; }
+                    drop(st);
+                    return { self.ops.on_view(); Ok(()) };
+                }
                 None
             }
             Err(_) => None,
@@ -404,7 +417,7 @@ impl Pass<'_> {
         }
         if rows.is_none() { notice = format!("{notice}\n{}", app_batch_unread_of(saved.fills.iter().flatten().map(|f| f.playlist_name.as_str()), !saved.exported_fills.is_empty())); }
         self.drop_at(list, idx)?;
-        if !legacy { self.end(View { notice, lines, job: Some(job) }); }
+        if legacy { self.ops.on_view(); } else { self.end(View { notice, lines, job: Some(job) }); }
         Ok(())
     }
     fn run(&mut self) -> Result<bool, String> {
@@ -453,7 +466,9 @@ impl Pass<'_> {
                 for job in check { if self.stopped || self.unreachable { break; } self.check_job(&mut list, job)?; }
             }
         }
-        self.flush_view(!self.unreachable && !self.held);
+        self.flush_view(!self.unreachable);
+        let st = self.shared.0.lock().unwrap();
+        self.next_read = list.iter().map(|s| st.held.get(&s.job?).map(|h| h.next)).collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().min());
         Ok(!list.is_empty())
     }
 }
@@ -491,7 +506,7 @@ impl BatchWorker {
                 };
                 let Some((ctx, folder)) = target else { (deadline, backoff, in_err) = (None, error_wait, false); continue };
                 let file = path(&folder, ctx);
-                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, held: false, view_rank: 0, best_view: None, ended: Vec::new() };
+                let mut pass = Pass { shared: &s, ops: ops.as_ref(), ctx, file: file.clone(), fill_file: super::fill::file(&folder, ctx), unreachable: false, begin_unreachable: false, stopped: false, waits: (error_wait, max_error_wait), next_read: None, view_rank: 0, best_view: None, ended: Vec::new() };
                 let res = pass.run();
                 pass.flush_view(false); // lists that ended before a pass was cut short
                 let mut st = s.0.lock().unwrap();
@@ -499,10 +514,8 @@ impl BatchWorker {
                 let (err_notice, more, clear_stale) = match res {
                     Ok(more) => {
                         let retry = pass.unreachable || (pass.begin_unreachable && pass.view_rank < 3) || (pass.stopped && same);
-                        // C85: a held list says so of itself, at the same pace; the server was reached.
-                        let held = pass.held.then(|| if pass.view_rank < 3 { APP_BATCH_STILL_READING.into() } else { format!("{WORKING}\n{APP_BATCH_STILL_READING}") });
-                        let clear = in_err && !retry && held.is_none() && pass.view_rank == 0 && same && st.view.take().is_some();
-                        (if retry { Some(APP_UNAVAILABLE.into()) } else { held }, more || !st.inbox.is_empty(), clear)
+                        let clear = in_err && !retry && pass.view_rank == 0 && same && st.view.take().is_some();
+                        (retry.then(|| APP_UNAVAILABLE.into()), more || !st.inbox.is_empty(), clear)
                     }
                     Err(notice) => (Some(notice), !st.inbox.is_empty() || file.exists(), false),
                 };
@@ -515,12 +528,12 @@ impl BatchWorker {
                     st.view = next;
                 }
                 let is_err = err_notice.is_some();
-                st.active = more && same && !is_err;
+                st.active = more && same && !is_err && pass.next_read.is_none();
                 drop(st);
                 if changed { ops.on_view(); }
                 (deadline, backoff, in_err) = if more && same {
                     if is_err { (Some(Instant::now() + backoff), (backoff * 2).min(max_error_wait), true) }
-                    else { (Some(Instant::now() + active_wait), error_wait, false) }
+                    else { (Some(pass.next_read.unwrap_or_else(|| Instant::now() + active_wait)), error_wait, false) }
                 } else { (None, error_wait, false) };
             }
         }).expect("requests-batch worker");
@@ -562,9 +575,12 @@ impl BatchWorker {
 fn composed(st: &Coord, context: Context) -> View {
     let live = st.view.as_ref().filter(|(o, _)| o.same_session(context)).map(|(_, x)| x.clone());
     let mut view = live.clone().unwrap_or_default();
+    // C85: a finished list whose result can't be read yet says so of itself, while the server is reached.
+    let held = view.notice != APP_UNAVAILABLE && st.held.values().any(|h| h.ctx.same_session(context));
+    if held { view.notice = [view.notice.as_str(), APP_BATCH_STILL_READING].join("\n").trim_start().into(); }
     for (_, ended, _) in st.ended.iter().filter(|(o, _, _)| o.same_session(context)) {
         // C83b: beside a list still worked through, one that ended is "another" import.
-        let words = ended.notice.lines().map(|s| if live.as_ref().is_some_and(|v| v.job.is_some() || v.notice == APP_BATCH_STILL_READING) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
+        let words = ended.notice.lines().map(|s| if (held || live.as_ref().is_some_and(|v| v.job.is_some())) && s == Completed::Batch.sentence() { APP_BATCH_ANOTHER_FINISHED } else { s });
         for sentence in words.filter(|s| !view.notice.lines().any(|t| t == *s)).collect::<Vec<_>>() {
             if !view.notice.is_empty() { view.notice.push('\n'); }
             view.notice.push_str(sentence);

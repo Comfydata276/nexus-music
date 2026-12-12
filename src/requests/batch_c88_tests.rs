@@ -3,6 +3,7 @@
 
 use serde_json::json;
 use super::c83::{album, fill, line, row, words, write};
+use super::c83b::fills_made;
 
 fn quick(ops: StubOps) -> BatchWorker {
     BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200))
@@ -159,4 +160,146 @@ fn c88_a_list_given_up_names_its_playlist() {
         drop(worker);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+const STILL: &str = "Still reading an import's result. Nexus Music keeps trying.";
+
+/// Item 3 (a): while a finished list's last read keeps failing, and waits longer each time, a list
+/// beside it is looked at at its ordinary pace, and the block says both all the while (a look-up of
+/// the working one under way or not).
+#[test]
+fn c88_a_held_list_does_not_slow_a_working_one() {
+    let dir = temp_dir("c88-pace");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([
+        { "request": 9506, "submitting_session": 5, "job": 106, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [fill("S0", "Night Drive")], "exported_fills": [] },
+        { "request": 9507, "submitting_session": 5, "job": 107, "singles": false, "lines": [line("T0"), line("T1")], "resolution": {}, "fills": [], "exported_fills": [] },
+    ]));
+    let (held, live, back) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let mut ops = StubOps::base();
+    ops.on_queue = Box::new(|_| Ok(vec![qitem(job(107), QueueState::WaitingForYou { pending: 2, total: 2, can_resolve: true })]));
+    ops.on_lookup = Box::new(|_, _| { std::thread::sleep(Duration::from_millis(3)); Err("Couldn't reach MusicBrainz.".into()) });
+    {
+        let (held, live, back) = (held.clone(), live.clone(), back.clone());
+        ops.on_lines = Box::new(move |_, j| if j == job(107) { live.fetch_add(1, Ordering::SeqCst); Ok(vec![row(0, BatchLineProgress::NeedsResolution), row(1, BatchLineProgress::NeedsResolution)]) } else {
+            held.fetch_add(1, Ordering::SeqCst);
+            if back.load(Ordering::SeqCst) { Ok(vec![row(0, BatchLineProgress::Done { album: album(51) })]) } else { Err(RequestError::Refused(Refusal::NotDealtWith)) }
+        });
+    }
+    // The held list is read again after 4 s; a working list is looked at 10 ms after the last look.
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_secs(4), Duration::from_secs(4));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| worker.view(c).notice.contains(STILL), "held, and said so");
+    let (start, seen) = (Instant::now(), live.load(Ordering::SeqCst));
+    while held.load(Ordering::SeqCst) < 2 && start.elapsed() < PATIENCE {
+        assert_eq!((worker.view(c).notice, words(&worker.view(c)).len()), (format!("{WORKING}\n{STILL}"), 2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let looks = live.load(Ordering::SeqCst) - seen;
+    assert!(looks >= 10, "the working list was looked at {looks} time(s) between two reads of the held one");
+    back.store(true, Ordering::SeqCst);
+    wait_until(|| worker.view(c).lines.len() == 3, "the held list's result");
+    assert_eq!(worker.view(c).notice, format!("{WORKING}\nAnother import has finished."));
+    assert_eq!(fills_made(&dir, c), ["Night Drive"], "filled once");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 3 (b): a list whose songs the block was showing has finished (its last read failing), or
+/// is gone from the server (the next call failing too): what it showed before goes at once.
+#[test]
+fn c88_rows_of_a_list_that_finished_or_is_gone_do_not_stay() {
+    for (gone, says) in [(false, STILL.to_owned()), (true, format!("{APP_UNAVAILABLE}\n{}", Refusal::JobNotFound.app_sentence()))] {
+        let dir = temp_dir("c88-stale");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([
+            { "request": 9508, "submitting_session": 5, "job": 108, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] },
+            { "request": 9509, "submitting_session": 5, "job": 109, "singles": false, "lines": [line("T0")], "resolution": {}, "fills": [], "exported_fills": [] },
+        ]));
+        let working = Arc::new(AtomicBool::new(true));
+        let mut ops = StubOps::base();
+        {
+            let working = working.clone();
+            ops.on_queue = Box::new(move |_| {
+                let mut items = if working.load(Ordering::SeqCst) { vec![qitem(job(108), QueueState::BatchWorking { added: 0, total: 1 })] } else { vec![] };
+                if !gone || working.load(Ordering::SeqCst) { items.push(qitem(job(109), QueueState::BatchQueued { total: 1 })); }
+                Ok(items)
+            });
+        }
+        ops.on_after = Box::new(move |_, j| if !gone { Ok(Progress::Done(Completed::Batch)) } else if j == job(108) { Err(RequestError::Refused(Refusal::JobNotFound)) } else { Err(RequestError::Transport(TransportError::Unreachable)) });
+        {
+            let working = working.clone();
+            ops.on_lines = Box::new(move |_, _| if working.load(Ordering::SeqCst) { Ok(vec![row(0, BatchLineProgress::Waiting)]) } else { Err(RequestError::Wire(WireError::Status)) });
+        }
+        let worker = quick(ops);
+        worker.set_scope(Some(c), dir.clone());
+        wait_until(|| words(&worker.view(c)) == ["S0: Wren Hollow · Waiting"], "shown while worked through");
+        working.store(false, Ordering::SeqCst);
+        wait_until(|| worker.view(c).notice == says, &says);
+        assert_eq!((words(&worker.view(c)), worker.view(c).job), (vec![], None), "gone: {gone}");
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Item 4: a new import wakes the worker while a list is held, each as the last one ends. The held list is
+/// read no sooner for it, so the thirty failed reads a give-up takes are thirty of its own waits.
+#[test]
+fn c88_waking_the_worker_does_not_hurry_a_held_lists_reads() {
+    let dir = temp_dir("c88-wakes");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!([{ "request": 9510, "submitting_session": 5, "job": 110, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] }]));
+    let (reads, others) = (Arc::new(Mutex::new(Vec::<Instant>::new())), Arc::new(AtomicU64::new(0)));
+    let mut ops = StubOps::base();
+    {
+        let others = others.clone();
+        ops.on_begin = Box::new(move |_, _, _| Ok(job(1000 + others.fetch_add(1, Ordering::SeqCst))));
+    }
+    {
+        let reads = reads.clone();
+        ops.on_lines = Box::new(move |_, j| if j == job(110) { reads.lock().unwrap().push(Instant::now()); Err(RequestError::Wire(WireError::Status)) } else { Ok(vec![row(0, BatchLineProgress::Done { album: album(52) })]) });
+    }
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(100), Duration::from_millis(400));
+    worker.set_scope(Some(c), dir.clone());
+    let enough = || reads.lock().unwrap().len() >= 5;
+    let deadline = Instant::now() + PATIENCE;
+    while !enough() && Instant::now() < deadline {
+        if !worker.active() { worker.submit(c, dir.clone(), vec![want("Wren Hollow", "Quick Album", "Quick", "")], false); }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reads = reads.lock().unwrap();
+    let gaps: Vec<_> = reads.windows(2).map(|w| w[1].duration_since(w[0])).collect();
+    for (gap, wait) in gaps.iter().zip([100, 200, 400, 400]) { assert!(*gap >= Duration::from_millis(wait - 2), "read again after {gap:?}, not {wait} ms: {gaps:?}"); }
+    assert!(gaps.len() >= 4 && others.load(Ordering::SeqCst) >= 5, "imports sent meanwhile");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Item 3: a list saved by an old build (one object, not a list of them) ends without a result of
+/// its own in the block. If it was held, the block is drawn again so "Still reading" goes.
+#[test]
+fn c88_still_reading_goes_when_an_old_builds_list_is_read() {
+    let dir = temp_dir("c88-old-file");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    write(&file, json!({ "request": 9511, "submitting_session": 5, "job": 111, "singles": false, "lines": [line("S0")], "resolution": {}, "fills": [], "exported_fills": [] }));
+    let (reads, draws) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut ops = StubOps::base();
+    {
+        let reads = reads.clone();
+        ops.on_lines = Box::new(move |_, _| if reads.fetch_add(1, Ordering::SeqCst) == 0 { Err(RequestError::Wire(WireError::Status)) } else { Ok(vec![row(0, BatchLineProgress::Done { album: album(53) })]) });
+    }
+    {
+        let draws = draws.clone();
+        ops.on_view_cb = Box::new(move || { draws.fetch_add(1, Ordering::SeqCst); });
+    }
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(300), Duration::from_millis(300));
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| worker.view(c).notice == STILL && draws.load(Ordering::SeqCst) == 1, "held, said and drawn");
+    wait_until(|| !file.exists() && worker.view(c) == View::default() && draws.load(Ordering::SeqCst) == 2, "read: nothing said, and drawn again");
+    drop(worker);
+    let _ = std::fs::remove_dir_all(dir);
 }

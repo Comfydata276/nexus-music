@@ -73,7 +73,7 @@ fn c85_an_hour_asleep_does_not_spend_the_half_hour_a_last_read_may_fail() {
         ops.on_lines = Box::new(move |_, _| if reads.fetch_add(1, Ordering::SeqCst) == 0 { Err(RequestError::Transport(TransportError::Unreachable)) } else { Ok(vec![row(0, BatchLineProgress::Done { album: album(40) })]) });
     }
     let worker = quick(ops);
-    worker.shared.0.lock().unwrap().held.insert(job(91), (Instant::now().checked_sub(Duration::from_secs(3600)).unwrap(), 1));
+    worker.shared.0.lock().unwrap().held.insert(job(91), Held { ctx: c, since: Instant::now().checked_sub(Duration::from_secs(3600)).unwrap(), reads: 1, next: Instant::now() });
     worker.set_scope(Some(c), dir.clone());
     wait_until(|| !file.exists() && !worker.active() && !worker.view(c).lines.is_empty(), "list ended with its songs"); // the file goes just before the block shows
     assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"]);

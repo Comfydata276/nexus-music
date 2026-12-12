@@ -106,7 +106,7 @@ fn c83b_a_last_read_failing_for_half_an_hour_is_given_up() {
     ops.on_lines = Box::new(|_, _| Err(RequestError::Wire(WireError::Status)));
     let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
     let half_an_hour_ago = Instant::now().checked_sub(Duration::from_secs(30 * 60 + 5)).unwrap();
-    worker.shared.0.lock().unwrap().held.insert(job(65), (half_an_hour_ago, 29)); // and this read is the thirtieth
+    worker.shared.0.lock().unwrap().held.insert(job(65), Held { ctx: c, since: half_an_hour_ago, reads: 29, next: Instant::now() }); // and this read is the thirtieth
     worker.set_scope(Some(c), dir.clone());
     wait_until(|| !file.exists() && !worker.active() && worker.view(c).notice.contains("has finished"), "given up");
     let view = worker.view(c);
