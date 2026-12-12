@@ -192,6 +192,13 @@ impl Worker {
                     index.put(&due.id, body.as_deref(), now, next)?;
                 }
                 Err(Failure::BadItem) => index.skip(&due.id, now + DAY)?,
+                Err(Failure::Later(after)) => {
+                    // Even a single problematic file can time out or return
+                    // 500. Back off globally, then let the other songs through
+                    // before asking for this one again. Keep any good text.
+                    index.skip(&due.id, now + delay(*failures, after).min(DAY))?;
+                    return Err(Failure::Later(after));
+                }
                 Err(error) => return Err(error),
             }
             *failures = 0;

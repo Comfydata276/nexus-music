@@ -102,3 +102,32 @@ pub(crate) fn prepared() -> (super::Lyrics, impl Drop) {
     service.shared.ready.store(true, std::sync::atomic::Ordering::Release);
     (service, rig)
 }
+
+#[test]
+fn an_unreadable_song_keeps_good_text_and_does_not_block_the_next_one() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    index.reconcile(&ids(&["a", "b"]), "first", 10).unwrap();
+    index.put("a", Some("copper kites"), 11, 1000).unwrap();
+    index.rebuild().unwrap();
+    assert_eq!(index.next(12).unwrap().unwrap().id, "a");
+    index.skip("a", 42).unwrap();
+    assert_eq!(index.next(42).unwrap().unwrap().id, "b");
+    assert_eq!(rig.find("copper kites"), ["a"]);
+    assert_eq!(index.counts().unwrap().skipped, 1);
+    index.put("b", None, 42, 200).unwrap();
+    assert_eq!(index.next(42).unwrap().unwrap().id, "a");
+}
+
+#[test]
+fn results_are_limited_and_expired_work_is_discarded() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    let songs = (0..80).map(|i| format!("trial{i:02}")).collect();
+    index.reconcile(&songs, "first", 10).unwrap();
+    for id in &songs { index.put(id, Some("two spinning lanterns"), 11, 1000).unwrap(); }
+    let hits = rig.find("spinning lanterns");
+    assert_eq!(hits.len(), 20);
+    assert_eq!(hits[0], "trial00");
+    assert!(search::find(&rig.0, "fixture", "spinning lanterns", Instant::now()).is_err());
+}
