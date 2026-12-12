@@ -5408,7 +5408,7 @@ impl Controller {
                 if ctl.requests_window_visible() && ctl.current_route() == Some(Route::Requests)
                     && let Some(scope) = crate::requests::queue::current_scope()
                 {
-                    crate::requests::batch::seen(scope, &ctl.batch_shown.borrow());
+                    crate::requests::batch::seen(scope, &ctl.batch_shown.borrow(), &ctl.saver);
                 }
             });
         });

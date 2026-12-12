@@ -190,3 +190,36 @@ fn c91_unread_warnings_keep_the_whole_name_and_every_list() {
     drop(worker);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn c94_seen_result_retires_while_another_import_is_still_looking() {
+    let dir = temp_dir("retire-now");
+    let c = ctx(1, 5);
+    let file = path(&dir, c);
+    let results = results(&file, c);
+    std::fs::create_dir_all(&results).unwrap();
+    let result = result_file(&results, job(1));
+    write(&result, json!({"job":1,"notice":"First finished","lines":[]}));
+    write(&file, json!([{"request":2,"submitting_session":5,"job":2,"singles":false,"lines":[line("West")],"resolution":{}}]));
+    let (entered, parked) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let mut ops = StubOps::base();
+    ops.on_after = Box::new(|_, _| Ok(Progress::Working));
+    ops.on_lines = Box::new(|_, _| Ok(vec![row(0, BatchLineProgress::NeedsResolution)]));
+    ops.on_lookup = Box::new(move |_, _| {
+        entered.send(()).unwrap();
+        wait.lock().unwrap().recv_timeout(PATIENCE).unwrap();
+        Ok(None)
+    });
+    let worker = start(ops);
+    worker.set_scope(Some(c), dir.clone());
+    parked.recv_timeout(PATIENCE).unwrap();
+    assert!(worker.view(c).notice.contains("First finished"));
+    worker.seen(c, &worker.view(c));
+    let retired = !result.exists();
+    resume.send(()).unwrap();
+    drop(worker);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(retired, "the result would return at restart during the second lookup");
+}

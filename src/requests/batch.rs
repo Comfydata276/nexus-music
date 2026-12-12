@@ -108,7 +108,6 @@ struct Coord {
     view: Option<(Context, View)>,
     /// C83: lists that ended, shown after `view` until replaced once they have been on screen.
     ended: Vec<(Context, View, bool)>,
-    retire: Vec<Retire>,
     active: bool,
     wake: bool,
     stop: bool,
@@ -127,7 +126,7 @@ struct BatchWorker { shared: Arc<(Mutex<Coord>, Condvar)>, thread: Option<JoinHa
 static WORKER: LazyLock<BatchWorker> = LazyLock::new(|| BatchWorker::new(Arc::new(RealOps), Duration::from_secs(3), Duration::from_secs(10), Duration::from_secs(60)));
 pub(crate) fn view(context: Context) -> View { WORKER.view(context) }
 /// The Requests page showed `shown` (what `view` gave) in a window on screen.
-pub(crate) fn seen(context: Context, shown: &View) { WORKER.seen(context, shown); }
+pub(crate) fn seen(context: Context, shown: &View, saver: &crate::saver::Saver) { WORKER.seen_on(context, shown, saver); }
 pub(crate) fn active() -> bool { WORKER.active() }
 /// The list the block names (`view`'s job) and each list that ended in it.
 pub(crate) fn shown(context: Context) -> (Option<JobId>, Vec<JobId>) { WORKER.shown(context) }
@@ -557,24 +556,13 @@ impl BatchWorker {
             loop {
                 let target = {
                     let mut st = s.0.lock().unwrap();
-                    while st.retire.is_empty() && !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
+                    while !st.stop && !st.wake && (in_err || st.inbox.is_empty()) {
                         if let Some(until) = deadline {
                             let Some(rem) = until.checked_duration_since(Instant::now()) else { break; };
                             let (g, r) = s.1.wait_timeout(st, rem).unwrap();
                             st = g;
                             if r.timed_out() { break; }
                         } else { st = s.1.wait(st).unwrap(); }
-                    }
-                    if !st.retire.is_empty() {
-                        let files = std::mem::take(&mut st.retire);
-                        drop(st);
-                        for action in files {
-                            match action {
-                                Retire::Seen(file) => { let _ = crate::config::remove_surely(&file); }
-                                Retire::Damaged(file) => { crate::config::set_aside(&file); }
-                            }
-                        }
-                        continue;
                     }
                     if st.stop { return; }
                     st.wake = false;
@@ -648,18 +636,35 @@ impl BatchWorker {
     /// The list being worked through, then each list that ended: their notices (each sentence
     /// once) and lines in that order, naming the working list, or else the last that ended.
     fn view(&self, context: Context) -> View { self.shared.0.lock().map(|st| composed(&st, context)).unwrap_or_default() }
+    #[cfg(test)]
     fn seen(&self, context: Context, shown: &View) {
+        let saver = crate::saver::Saver::new();
+        self.seen_on(context, shown, &saver);
+        assert!(saver.flush());
+    }
+    fn seen_on(&self, context: Context, shown: &View, saver: &crate::saver::Saver) {
         let mut st = self.shared.0.lock().unwrap();
         if !st.ended.iter().any(|(_, _, seen)| !seen) || composed(&st, context) != *shown { return; }
         let Some(folder) = &st.folder else { return };
         let dir = results(&path(folder, context), context);
-        let Coord { ended, retire, .. } = &mut *st;
-        for (_, view, seen) in ended.iter_mut().filter(|(o, _, seen)| !seen && o.same_session(context)) {
+        let mut retire = Vec::new();
+        for (_, view, seen) in st.ended.iter_mut().filter(|(o, _, seen)| !seen && o.same_session(context)) {
             *seen = true;
             if let Some(job) = view.job { retire.push(Retire::Seen(result_file(&dir, job))); }
             if let Some(id) = view.damaged { retire.push(Retire::Damaged(result_file(&dir, id))); }
         }
-        self.shared.1.notify_one();
+        // A pass may be looking up hundreds more songs. Use the window's
+        // background saver, which also drains on normal exit.
+        if !retire.is_empty() {
+            saver.transaction(move || {
+                for action in retire {
+                    match action {
+                        Retire::Seen(file) => { let _ = crate::config::remove_surely(&file); }
+                        Retire::Damaged(file) => { crate::config::set_aside(&file); }
+                    }
+                }
+            });
+        }
     }
     fn active(&self) -> bool { self.shared.0.lock().unwrap().active }
     fn shown(&self, context: Context) -> (Option<JobId>, Vec<JobId>) {
