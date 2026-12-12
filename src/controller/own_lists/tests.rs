@@ -3924,7 +3924,7 @@ fn c89_a_page_s_error_says_what_the_chip_says() {
     rig.open(Route::Album("d".into()));
     rig.until("the proxy's error", |_| {
         rig.release_all("/rest/getAlbum", Release::Garbage);
-        error().contains("didn't answer like")
+        error() == "Your music server isn't answering (HTTP status 502)."
     });
     let proxy = error();
     refuse(ctl, true);
