@@ -435,6 +435,8 @@ impl Downloads {
     pub fn trouble(&self) -> String {
         if !self.no_room.is_empty() { return NO_ROOM.into(); }
         let Some((song, reason)) = self.failed.last() else { return String::new() };
+        // The line beside Retry failed can be shorter than a song title.
+        if reason.starts_with(CANT_SAVE) { return CANT_SAVE.into(); }
         let which = match self.failed.len() {
             1 => format!("“{}”", song.title),
             2 => format!("“{}” and 1 other song", song.title),
@@ -531,6 +533,7 @@ fn arrival(dir: &std::path::Path, entry: &Entry) -> i64 {
 
 /// Room left on the drive after a batch of downloads, so they never fill it to the brim.
 const SPARE: u64 = 500 * 1024 * 1024;
+const CANT_SAVE: &str = "Can't save to the downloads folder.";
 const NO_ROOM: &str = "Free up disk space, then retry.";
 
 /// How much room is free on the drive a folder is on, if that can be told.
@@ -849,7 +852,7 @@ impl FetchFailure {
         if matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
             return Self::failed(FaultShape::Write, NO_ROOM);
         }
-        Self::failed(FaultShape::Write, format!("Check the downloads folder and try again. {error}"))
+        Self::failed(FaultShape::Write, format!("{CANT_SAVE} {error}"))
     }
 
     fn failed(shape: FaultShape, reason: impl ToString) -> Self {
@@ -2580,6 +2583,7 @@ mod tests {
         finish(&ctl);
         assert!(ctl.downloads.borrow().to_come("one"), "a failed write left the waiting list");
         assert!(ctl.downloads.borrow().trouble().contains("downloads folder"));
+        assert_eq!(ctl.downloads.borrow().trouble(), "Can't save to the downloads folder.", "the reason must fit before Retry failed");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         ctl.release_test_window();
         drop(ctl);
