@@ -2069,6 +2069,13 @@ pub const APP_BATCH_TOO_LATE: &str = "Looked up too late";
 pub const APP_BATCH_ANOTHER_FINISHED: &str = "Another import has finished.";
 
 impl AppBatchNotFound {
+    /// The device saw the server waiting but could not finish this line. The reason
+    /// might be a slow list, an outage or an interruption. Don't guess which.
+    pub fn words_when_waiting(self, device: &str, saw_wait: bool) -> String {
+        if self == Self::Missed && saw_wait { "Look-up didn't finish in time".into() }
+        else { self.words(device) }
+    }
+
     /// The line's words. `device` names this device as its own words do ("PC", "phone").
     pub fn words(self, device: &str) -> String {
         match self {
@@ -4155,6 +4162,11 @@ mod app_policy_tests {
     /// reads so with its own hint; a note that never failed is written as before.
     #[test]
     fn a_line_whose_look_up_failed_reads_so() {
+        for device in ["PC", "phone"] {
+            assert_eq!(AppBatchNotFound::Missed.words_when_waiting(device, true), "Look-up didn't finish in time");
+            assert_eq!(AppBatchNotFound::Missed.words_when_waiting(device, false), AppBatchNotFound::Missed.words(device));
+            assert_eq!(AppBatchNotFound::Failed.words_when_waiting(device, true), APP_BATCH_LOOKUP_FAILED);
+        }
         use AppBatchNotFound::*;
         let failed = AppBatchNote { failed: true, ..AppBatchNote::default() };
         let not_found = BatchLineProgress::NotFound;
