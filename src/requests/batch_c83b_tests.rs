@@ -85,7 +85,7 @@ fn c83b_a_database_error_on_the_last_read_is_tried_again() {
     }
     let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
     worker.set_scope(Some(c), dir.clone());
-    wait_until(|| !file.exists() && !worker.active(), "list ended");
+    wait_until(|| !file.exists() && !worker.active() && worker.view(c).notice.contains("has finished"), "list ended");
     assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"]);
     assert_eq!(fills_made(&dir, c), ["Night Drive"]);
     assert_eq!(reads.load(Ordering::SeqCst), 2, "read once more, no more");
@@ -108,7 +108,7 @@ fn c83b_a_last_read_failing_for_half_an_hour_is_given_up() {
     let half_an_hour_ago = Instant::now().checked_sub(Duration::from_secs(30 * 60 + 5)).unwrap();
     worker.shared.0.lock().unwrap().held.insert(job(65), (half_an_hour_ago, 29)); // and this read is the thirtieth
     worker.set_scope(Some(c), dir.clone());
-    wait_until(|| !file.exists() && !worker.active(), "given up");
+    wait_until(|| !file.exists() && !worker.active() && worker.view(c).notice.contains("has finished"), "given up");
     let view = worker.view(c);
     assert_eq!((view.notice.as_str(), view.lines.len()), ("The request batch has finished.\nCouldn't read an import's result, so its missing songs weren't added to the playlist. Import that playlist again.", 0));
     assert!(worker.shared.0.lock().unwrap().held.is_empty(), "nothing kept of it");

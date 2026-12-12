@@ -80,7 +80,7 @@ fn c83_a_look_up_cut_off_once_is_done_again_and_its_release_sent() {
     }
     let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
     worker.set_scope(Some(c), dir.clone());
-    wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+    wait_until(|| !file.exists() && !worker.view(c).lines.is_empty() && worker.view(c).notice.contains("has finished"), "finished list shown");
     assert_eq!(lookups.load(Ordering::SeqCst), 1, "the cut-off look-up is done again, once");
     assert_eq!(*sent.lock().unwrap(), vec![(0, Some(mbid(7)))], "its release is sent, not an empty answer");
     assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"]);
@@ -290,7 +290,7 @@ fn c83_a_failed_final_read_is_tried_again_and_the_playlist_filled() {
         }
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
         worker.set_scope(Some(c), dir.clone());
-        wait_until(|| !file.exists() && !worker.active() && reads.load(Ordering::SeqCst) >= 1, "list ended");
+        wait_until(|| !file.exists() && !worker.active() && reads.load(Ordering::SeqCst) >= 1 && worker.view(c).notice.contains("has finished"), "list ended");
         let fills = std::fs::read(crate::requests::fill::file(&dir, c)).ok().and_then(|raw| serde_json::from_slice::<Vec<crate::asked::Asked>>(&raw).ok()).unwrap_or_default();
         assert_eq!(fills.iter().flat_map(|a| &a.fills).map(|f| f.playlist.as_str()).collect::<Vec<_>>(), ["Night Drive"], "{failure:?}: the playlist fill is made");
         assert_eq!(words(&worker.view(c)), ["S0: Wren Hollow · On the list"], "{failure:?}");

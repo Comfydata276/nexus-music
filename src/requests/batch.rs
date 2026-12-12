@@ -1670,7 +1670,7 @@ mod tests {
         }
         let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200));
         worker.set_scope(Some(c), dir.clone());
-        wait_until(|| !file.exists() && !worker.view(c).lines.is_empty(), "finished list shown");
+        wait_until(|| !file.exists() && !worker.view(c).lines.is_empty() && worker.view(c).notice.contains("has finished"), "finished list shown");
         assert_eq!(*after_refusal.lock().unwrap(), Some(false), "a refused reply must not be kept as plainly accepted");
         assert_eq!(sends.load(Ordering::SeqCst), 1, "a refused reply is never sent again");
         let view = worker.view(c);
