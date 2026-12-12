@@ -3994,3 +3994,39 @@ fn c89_the_side_bar_claims_no_playlists_only_once_it_has_read_them() {
     ctl.set_unreachable(true);
     assert_eq!(says(), "Playlists you create show up here.", "read, and none: still so");
 }
+
+#[test]
+fn c93_a_gateway_page_marks_the_music_server_unreachable_without_an_extra_probe() {
+    for (status, body, away) in [
+        (502, "<html>Bad gateway</html>", true),
+        (503, "{}", true),
+        (504, "", true),
+        (200, "{}", false),
+        (404, "<html>Missing</html>", false),
+        (200, r#"{"subsonic-response":{"status":"failed","error":{"code":70}}}"#, false),
+    ] {
+        // Slint's platform is installed once per thread.
+        std::thread::spawn(move || check_gateway(status, body, away)).join().unwrap();
+    }
+}
+
+fn check_gateway(status: u16, body: &'static str, away: bool) {
+    use std::io::Write;
+    let rig = Rig::new(&[], &[]);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let address = fake::server(move |target, _, stream| {
+        let path = target.split('?').next().unwrap();
+        calls.lock().unwrap().push(path.to_string());
+        if path != "/rest/getAlbum" { return fake::ok(stream, ""); }
+        let _ = write!(stream, "HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    });
+    rig.ctl.set_test_client(Client::new(&address, "fixture", "fixture"));
+    rig.open(Route::Album("a".into()));
+    rig.until("album error", |ctl| !ctl.ui.global::<ui::View>().get_error().is_empty());
+    let app = rig.ctl.ui.global::<ui::App>();
+    assert_eq!(app.get_offline(), away, "{status}: {body}");
+    assert_eq!(rig.ctl.reconnect_timer.running(), away);
+    if away { assert_eq!(app.get_offline_label(), "Can't reach server"); }
+    assert_eq!(asked.lock().unwrap().as_slice(), ["/rest/getAlbum"]);
+}

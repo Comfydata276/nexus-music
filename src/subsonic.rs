@@ -22,6 +22,8 @@ pub enum ApiError {
     Network(String),
     /// The server answered, but not with a Subsonic response (wrong URL, proxy page, …).
     NotSubsonic(String),
+    /// A gateway reported the music server unavailable in place of a Subsonic answer.
+    Gateway(u16),
     /// The server understood the request and refused it.
     Server { code: i64, message: String },
 }
@@ -44,6 +46,7 @@ impl fmt::Display for ApiError {
         match self {
             _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
+            ApiError::Gateway(status) => write!(f, "The gateway didn't answer like a Navidrome server (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
                 write!(f, "That address didn't answer like a Navidrome server. {m}")
             }
@@ -840,12 +843,12 @@ impl Client {
         let received = chrono::Utc::now().timestamp();
         let timed = |value: T| Timed { value, date, received };
         let reader = response.into_body().into_reader();
-        let mut root: serde_json::Value = serde_json::from_reader(reader).map_err(|_| {
-            ApiError::NotSubsonic(format!("Check the address (HTTP status {status})."))
-        })?;
-        let Some(body) = root.get_mut("subsonic-response") else {
-            return Err(ApiError::NotSubsonic(format!("Check the address (HTTP status {status}).")));
+        let unexpected = || match status {
+            502..=504 => ApiError::Gateway(status),
+            _ => ApiError::NotSubsonic(format!("Check the address (HTTP status {status}).")),
         };
+        let mut root: serde_json::Value = serde_json::from_reader(reader).map_err(|_| unexpected())?;
+        let body = root.get_mut("subsonic-response").ok_or_else(unexpected)?;
         if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
             let err = body.get("error");
             let code = err.and_then(|e| e.get("code")).and_then(|c| c.as_i64()).unwrap_or(0);

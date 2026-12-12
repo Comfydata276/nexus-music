@@ -176,7 +176,7 @@ impl Controller {
                         match music.song(id) {
                             Ok(song) => Some(song),
                             Err(error) => {
-                                reached = !matches!(error, crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::NotSubsonic(_)) && !error.sign_in_refused();
+                                reached = matches!(error, crate::subsonic::ApiError::Server { .. }) && !error.sign_in_refused();
                                 None
                             }
                         }

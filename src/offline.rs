@@ -154,7 +154,7 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
             }
             // Something in front of the server answered in its place (a proxy's error page):
             // keep the change and carry on, unless that's all that comes back.
-            Err(ApiError::NotSubsonic(_)) if strange < 2 => {
+            Err(ApiError::NotSubsonic(_) | ApiError::Gateway(_)) if strange < 2 => {
                 strange += 1;
                 held.push(change.id());
                 sent.kept.push(change.clone());
@@ -316,7 +316,12 @@ impl Controller {
     }
 
     /// C89: the page on screen couldn't be read: said, and kept for when the chip says otherwise.
-    pub(crate) fn page_failed(&self, error: &ApiError) {
+    pub(crate) fn page_failed(self: &Rc<Self>, error: &ApiError) {
+        // A visible failure behind a proxy starts the same reconnect as a lost connection.
+        // A failed refresh over a kept copy still follows the list's own retry rules.
+        if matches!(error, ApiError::Gateway(_)) && !self.settings.borrow().offline {
+            self.set_unreachable(true);
+        }
         let (said, answered) = (error.to_string(), matches!(error, ApiError::Server { .. }) || error.not_accepted());
         self.page_away.replace(if answered { "Can't reach your server." } else { &said }.into());
         self.ui.global::<ui::View>().set_error(said.into());
