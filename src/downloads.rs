@@ -1191,7 +1191,14 @@ impl Controller {
                 downloads.under_way.remove(id);
             }
             match (result, wanted) {
-                (Ok(fetched), Some(_)) => {
+                (Ok(fetched), Some(job)) => {
+                    // Audio could finish on a retired connection but the next call, for its cover, couldn't.
+                    if !job.song.cover_art.is_empty() && !self.is_offline()
+                        && let Some(client) = self.client().filter(|client| client.installed_since(job.asked_on))
+                    {
+                        let covers = self.paths.covers.clone();
+                        self.art_pool.spawn(move || { let _ = crate::covers::ensure_file(&client, &covers, &job.song.cover_art); });
+                    }
                     let first = !downloads.has(id);
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
@@ -1207,7 +1214,8 @@ impl Controller {
                     // it already has been (it missed the renewal's edge: W7c item 4), and
                     // then counted again in its batch (C82b).
                     downloads.batch_total = downloads.batch_total.saturating_sub(1);
-                    again = downloads.hold(job.song, job.asked_on, self.client().as_ref());
+                    let ready = !self.is_offline() && !self.downloads_held(Asked::Download, true);
+                    again = downloads.hold(job.song, job.asked_on, self.client().as_ref().filter(|_| ready));
                 }
                 (Err(failure), Some(job)) => {
                     let reason = match failure {
@@ -2671,6 +2679,55 @@ mod tests {
         let downloads = Downloads::load(dir.clone(), "a");
         assert!(downloads.has("good"));
         assert!(!downloads.has("cut"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_late_refusal_waits_if_offline_or_moving_when_the_answer_arrives() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-hold");
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new("http://127.0.0.1:9", "walker", "p"));
+        ctl.load_account();
+        for (id, offline) in [("offline", true), ("moving", false)] {
+            ctl.settings.borrow_mut().offline = offline;
+            ctl.moving_downloads.set(!offline);
+            let job = Job { song: entry(id, "", 5).song, attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: 0 };
+            ctl.downloads.borrow_mut().jobs.push(job);
+            ctl.downloads.borrow_mut().batch_total = 1;
+            ctl.download_finished(id, 1, Err(FetchFailure::Held));
+            assert!(ctl.downloads.borrow().held.iter().any(|song| song.id == id), "{id} didn't wait");
+            assert!(ctl.downloads.borrow().jobs.is_empty());
+            assert!(ctl.downloads.borrow().trouble().is_empty());
+        }
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_song_that_arrived_on_a_retired_client_gets_its_cover_from_the_current_one() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = folder("late-cover");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            assert!(target.starts_with("/rest/getCoverArt"));
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 5\r\nConnection: close\r\n\r\nimage");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        fs::create_dir_all(&ctl.paths.covers).unwrap();
+        let mut arrived = entry("one", "one.flac", 5);
+        arrived.song.cover_art = "cover".into();
+        let job = Job { song: arrived.song.clone(), attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: 0 };
+        ctl.downloads.borrow_mut().jobs.push(job);
+        ctl.downloads.borrow_mut().batch_total = 1;
+        ctl.download_finished("one", 1, Ok(Fetched { entry: arrived, created: true }));
+        let start = std::time::Instant::now();
+        while !fs::read_dir(&ctl.paths.covers).unwrap().flatten().any(|file| fs::read(file.path()).unwrap_or_default() == b"image") {
+            assert!(start.elapsed().as_secs() < 5, "cover missing");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
 
