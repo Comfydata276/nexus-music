@@ -547,6 +547,7 @@ impl Controller {
     pub(crate) fn list_deleted(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().deleted(key);
         if let Some(id) = key.strip_prefix("playlist:") {
+            self.checked_collection(id, &[]);
             self.cancel_playlist_removes(id);
         }
         self.cache.borrow_mut().remove(key);
@@ -1145,8 +1146,11 @@ impl Controller {
     /// A reading taken: kept, handed to the queue playing from it, and drawn if on screen.
     fn take_reading(self: &Rc<Self>, key: &str, mut page: PageData, spare: Option<PageData>) {
         if key == LIKED {
+            self.checked_collection(LIKED, &page.songs);
             self.took_liked(&page.songs, false);
             self.put_likes_over(&mut page);
+        } else if let Some(id) = key.strip_prefix("playlist:") {
+            self.checked_collection(id, &page.songs);
         }
         // A reading that changes nothing only makes the copy kept as new as it: nothing is
         // written to disk or drawn again (B6).
