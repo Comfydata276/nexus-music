@@ -37,6 +37,20 @@ const PASSWORD: &str = "a good password for journal tests";
 const TITLE: &str = "Private song title from a test";
 const BROWSER: &str = "Origin: https://nexus.example.org\r\nX-Nexus-Admin: 1\r\n";
 
+// A parallel fixture's child can inherit the open lock files until exec,
+// even after this fixture has closed its keeper. Let those launches finish
+// before reopening the same store. New children cannot inherit closed files.
+static LAUNCHES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn launch<T>(start: impl FnOnce() -> T) -> T {
+    let _launch = LAUNCHES.read().unwrap();
+    start()
+}
+
+fn before_reopen() {
+    drop(LAUNCHES.write().unwrap());
+}
+
 struct Fixture {
     root: PathBuf,
     port: u16,
@@ -75,7 +89,7 @@ impl Fixture {
     }
 
     fn set_up(&self) -> OneTimeCode {
-        let out = self.program().args(["set-up", EMAIL, "Journal owner"]).output().unwrap();
+        let out = launch(|| self.program().args(["set-up", EMAIL, "Journal owner"]).output()).unwrap();
         assert!(out.status.success(), "set-up failed");
         let out = String::from_utf8(out.stdout).unwrap();
         let (_, code) = out.split_once("one-time code ").unwrap();
@@ -93,13 +107,15 @@ impl Fixture {
     }
 
     fn start(&mut self) {
-        self.child = Some(self.program().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        before_reopen();
+        self.child = Some(launch(|| self.program().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()).unwrap());
         self.wait_until_ready();
     }
 
     // The production router and loopback listener with a clock the test can
     // advance. Report acceptance is exercised over HTTP through the real Desk.
     fn start_with_clock(&mut self) -> Arc<AtomicU64> {
+        before_reopen();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         // Start past the store's restart allowance so exact gap assertions
         // measure the injected clock from the first receipt.
@@ -869,7 +885,7 @@ fn fill_test_database(fixture: &Fixture) {
 #[test]
 fn invalid_budget_refuses_to_start() {
     let fixture = Fixture::new("invalid-budget");
-    let output = fixture.program().env("NEXUS_DATA_BUDGET", "four").output().unwrap();
+    let output = launch(|| fixture.program().env("NEXUS_DATA_BUDGET", "four").output()).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr).unwrap().contains("NEXUS_DATA_BUDGET is wrong"));
 }
@@ -1281,6 +1297,7 @@ mod listening {
     }
 
     fn open_store(fixture: &Fixture, now: u64) -> Keeper {
+        before_reopen();
         Keeper::open(&fixture.root.join("state"), &fixture.root.join("data"), now)
             .unwrap_or_else(|why| panic!("{why}")).0
     }
@@ -1975,14 +1992,13 @@ fn one_account_records_past_10000_plays_with_no_temporary_storage() {
     let mut fixture = Fixture::new("no-temp-recording");
     let code = fixture.set_up();
     // Kept in the fixture, which stops and reaps it whatever happens below.
-    fixture.child = Some(Command::new(std::env::current_exe().unwrap())
+    fixture.child = Some(launch(|| Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "no_temp_server_child", "--nocapture", "--test-threads=1"])
         .env("S22_ROOT", &fixture.root)
         .env("S22_PORT", fixture.port.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap());
+        .spawn()).unwrap());
     fixture.wait_until_ready();
     let (who, stamp) = fixture.sign_in(with_code(code), 1);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -2164,8 +2180,8 @@ fn recap_history_erase_removes_raw_rows_and_device_labels_and_clears_charge() {
 #[test]
 fn recap_allowance_cannot_exceed_the_data_budget() {
     let fixture = Fixture::new("recap-allowance-setting");
-    let output = fixture.program().env("NEXUS_DATA_BUDGET", "1MB").env("NEXUS_RECAP_ALLOWANCE", "2MB")
-        .args(["set-up", EMAIL, "Fixture"]).output().unwrap();
+    let output = launch(|| fixture.program().env("NEXUS_DATA_BUDGET", "1MB").env("NEXUS_RECAP_ALLOWANCE", "2MB")
+        .args(["set-up", EMAIL, "Fixture"]).output()).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("NEXUS_RECAP_ALLOWANCE must be at or below NEXUS_DATA_BUDGET"));
 }
