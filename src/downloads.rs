@@ -77,6 +77,8 @@ pub struct Downloads {
     /// Songs whose download the music server's refusal of the login stopped (design 6.3):
     /// not failed, but held, and asked for once more under a renewed login.
     held: Vec<Song>,
+    /// Which waiting songs didn't fit, so Downloads offers Retry until they start or are cancelled.
+    no_room: HashSet<String>,
     /// Songs that couldn't be downloaded this session, and why, newest last.
     pub failed: Vec<(Song, String)>,
     saved_at: std::time::Instant,
@@ -216,6 +218,7 @@ impl Downloads {
             frozen: false,
             next_attempt: 0,
             held: Vec::new(),
+            no_room: HashSet::new(),
             failed: Vec::new(),
             saved_at: std::time::Instant::now(),
             batch_total: 0,
@@ -336,6 +339,7 @@ impl Downloads {
         }
         self.under_way.clear();
         self.held.clear();
+        self.no_room.clear();
     }
 
     /// A song whose download a refusal stopped, asked for on the login's gate `asked_on`: kept
@@ -354,6 +358,7 @@ impl Downloads {
     /// Cancelled: no longer asked for again under a renewed login either.
     fn forget_held(&mut self, ids: &[String]) {
         self.held.retain(|held| !ids.contains(&held.id));
+        for id in ids { self.no_room.remove(id); }
     }
 
     /// What is still to be fetched, kept for the next start (C87): in the order asked for.
@@ -419,6 +424,7 @@ impl Downloads {
 
     /// One line about the songs that couldn't be downloaded, or nothing if they all could.
     pub fn trouble(&self) -> String {
+        if !self.no_room.is_empty() { return NO_ROOM.into(); }
         let Some((song, reason)) = self.failed.last() else { return String::new() };
         let which = match self.failed.len() {
             1 => format!("“{}”", song.title),
@@ -516,6 +522,7 @@ fn arrival(dir: &std::path::Path, entry: &Entry) -> i64 {
 
 /// Room left on the drive after a batch of downloads, so they never fill it to the brim.
 const SPARE: u64 = 500 * 1024 * 1024;
+const NO_ROOM: &str = "Free up disk space, then retry.";
 
 /// How much room is free on the drive a folder is on, if that can be told.
 fn free_space(folder: &Path) -> Option<u64> {
@@ -830,6 +837,9 @@ enum FetchFailure {
 
 impl FetchFailure {
     fn write(error: std::io::Error) -> Self {
+        if matches!(error.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+            return Self::failed(FaultShape::Write, NO_ROOM);
+        }
         Self::failed(FaultShape::Write, format!("Check the downloads folder and try again. {error}"))
     }
 
@@ -1055,17 +1065,22 @@ impl Controller {
                 .collect();
             // Is there room? Going by what the server says each file is, or for a smaller
             // copy what its length works out at, with something left over for the drive.
-            let needed: u64 = wanted.iter().map(|song| expected_bytes(song, quality)).sum();
-            if let Some(free) = free_space(&downloads.dir).filter(|free| needed + SPARE > *free) {
+            let needed = wanted.iter().map(|song| expected_bytes(song, quality)).fold(SPARE, u64::saturating_add);
+            if !wanted.is_empty() && let Some(free) = free_space(&downloads.dir).filter(|free| needed > *free) {
+                let first = downloads.no_room.is_empty();
+                let mut waiting: HashSet<_> = downloads.held.iter().map(|song| song.id.clone()).collect();
+                for song in wanted {
+                    downloads.no_room.insert(song.id.clone());
+                    if waiting.insert(song.id.clone()) { downloads.held.push(song); }
+                }
                 drop(downloads);
                 diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-                if !quiet {
-                    self.toast(format!(
-                        "Not enough room: that needs about {}, and the drive your downloads are on has {} free. (Half a gigabyte is always left spare.)",
-                        size_label(needed),
-                        size_label(free)
-                    ));
+                if first || !quiet {
+                    let mb = (needed - free).div_ceil(1024 * 1024);
+                    self.toast_note(format!("Free up about {mb} MB on the downloads drive, then retry in Downloads."));
                 }
+                self.keep_waiting();
+                self.sync_downloads();
                 return;
             }
             if downloads.jobs.is_empty() && !in_batch {
@@ -1086,6 +1101,7 @@ impl Controller {
                         asked_on: client.identity(),
                     };
                     downloads.not_failed(&song.id);
+                    downloads.no_room.remove(&song.id);
                     downloads.held.retain(|held| held.id != song.id);
                     let handles = (song, job.attempt, job.progress.clone(), job.cancel.clone());
                     downloads.under_way.insert(job.song.id.clone(), job.progress.clone());
@@ -1177,6 +1193,7 @@ impl Controller {
                         FetchFailure::Held => unreachable!(),
                         FetchFailure::Failed { shape, reason } => {
                             diagnostics::fault(FaultPlace::Downloads, shape);
+                            if reason == NO_ROOM { downloads.no_room.insert(job.song.id.clone()); }
                             // A disk failure waits for the same retry or next start as a broken connection.
                             if matches!(shape, FaultShape::Connection | FaultShape::Read | FaultShape::Write) { downloads.held.push(job.song.clone()); }
                             reason
@@ -1771,7 +1788,10 @@ impl Controller {
 
     /// Has another go at the songs that couldn't be downloaded.
     pub fn retry_downloads(self: &Rc<Self>) {
-        let songs: Vec<Song> = self.downloads.borrow().failed.iter().map(|(song, _)| song.clone()).collect();
+        let downloads = self.downloads.borrow();
+        let songs: Vec<Song> = downloads.failed.iter().map(|(song, _)| song)
+            .chain(downloads.held.iter().filter(|song| downloads.no_room.contains(&song.id))).cloned().collect();
+        drop(downloads);
         if !songs.is_empty() {
             self.download_songs(songs);
         }
@@ -2541,6 +2561,45 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(songs.join("one.flac")).unwrap(), b"audio");
         assert!(ctl.downloads.borrow().waiting().is_empty());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_room_says_what_to_do_once_and_retry_starts_the_waiting_download() {
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("space");
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio");
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        // More than the drive has free, even before the reserve.
+        let mut song = entry("one", "", 5).song;
+        song.size = free_space(&dir).unwrap() + SPARE;
+        ctl.downloads.borrow_mut().wait_for(vec![song]);
+        ctl.ask_waiting();
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        assert!(said().contains("Free up") && said().contains("Downloads"), "{}", said());
+        assert!(ctl.downloads.borrow().trouble().contains("Free up"));
+        ctl.toast("Another message");
+        ctl.ask_waiting();
+        assert_eq!(said(), "Another message");
+        assert!(ctl.downloads.borrow().jobs.is_empty());
+        assert_eq!(ctl.downloads.borrow().waiting().len(), 1);
+
+        // Make it fit, then press the existing action on Downloads.
+        ctl.downloads.borrow_mut().held[0].size = 5;
+        ctl.retry_downloads();
+        assert!(ctl.downloads.borrow().queued("one"));
+        while !ctl.downloads.borrow().jobs.is_empty() {
+            event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+        }
+        assert!(ctl.downloads.borrow().has("one"));
+        assert!(ctl.downloads.borrow().trouble().is_empty());
+        assert!(ctl.saver.flush());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
