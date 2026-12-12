@@ -355,18 +355,41 @@ static MUSIC_NOTICE_ON: AtomicBool = AtomicBool::new(false);
 fn music_notice_due(was_on: bool, on: bool, words_changed: bool) -> bool {
     on && (!was_on || words_changed)
 }
-/// C84: whether the chip's Try again began core's check, and so is owed its answer.
-static CHECK_BEGAN: AtomicBool = AtomicBool::new(false);
-static CHECK_PRESSED: AtomicBool = AtomicBool::new(false);
+/// C89: the check the chip's Try again began, by the login it was begun for (its number and
+/// generation), until its answer is said. Offline mode and a sign-out let go of it.
+struct ChipCheck { pressing: bool, asked: Option<(u64, u64)> }
+static CHIP_CHECK: Mutex<ChipCheck> = Mutex::new(ChipCheck { pressing: false, asked: None });
+
+impl ChipCheck {
+    /// Core's step (`left`: Offline mode or a sign-out). A press that began no check changes nothing.
+    fn step(&mut self, pressed: bool, left: bool, things: &[Do]) {
+        if left { self.asked = None; }
+        for thing in things {
+            if let Do::CheckMusic { count, generation } = thing && pressed && self.pressing { self.asked = Some((*count, *generation)); }
+        }
+    }
+
+    /// What is said of the answer to `login`'s check, `held` while the player holds that login:
+    /// nothing of one that was not asked for here, nor once accepted (the app is back online).
+    fn answered(&mut self, login: (u64, u64), outcome: core::MusicCheckOutcome, held: bool) -> Option<&'static str> {
+        self.asked.take_if(|asked| *asked == login)?;
+        (held && outcome != core::MusicCheckOutcome::Accepted).then(|| crate::offline::chip(false, false, outcome == core::MusicCheckOutcome::Refused).still)
+    }
+}
+
+fn chip_check() -> MutexGuard<'static, ChipCheck> {
+    CHIP_CHECK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The chip's Try again: whether its check is out (begun now, or by a press before).
 pub(crate) fn check_music_now() -> bool {
-    CHECK_PRESSED.store(true, Ordering::SeqCst);
-    CHECK_BEGAN.store(false, Ordering::SeqCst);
+    chip_check().pressing = true;
     if !NOT_KEPT.load(Ordering::SeqCst) {
         tell(Happened::Pressed(Press::CheckMusicNow));
     }
-    let began = CHECK_BEGAN.load(Ordering::SeqCst);
-    CHECK_PRESSED.fetch_and(began, Ordering::SeqCst);
-    began
+    let mut chip = chip_check();
+    chip.pressing = false;
+    chip.asked.is_some_and(music_hand_is_current)
 }
 /// C80b: the notice was told while the window was not shown, and is still on: the window's
 /// tick tells it once when the window is shown again (from the tray, or no longer minimised).
@@ -470,9 +493,10 @@ fn told(event: Happened) -> Option<bool> {
             _ => true,
         });
         let pressed = matches!(event, Happened::Pressed(Press::CheckMusicNow));
+        let left = matches!(event, Happened::Offline(true) | Happened::Pressed(Press::SignOut));
         let update = machine.client.happened_with_line(event, now, &given);
         let update = machine.drive_line(update, now, &given);
-        CHECK_BEGAN.fetch_or(pressed && update.things.iter().any(|thing| matches!(thing, Do::CheckMusic { .. })), Ordering::SeqCst);
+        chip_check().step(pressed, left, &update.things);
         Some((update, cause))
     });
     current
@@ -1095,9 +1119,10 @@ impl Drop for CheckMusic {
         #[cfg(test)]
         CHECKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((count, generation, outcome));
         tell(Happened::MusicChecked { count, generation, outcome });
-        if CHECK_PRESSED.swap(false, Ordering::SeqCst) && outcome != core::MusicCheckOutcome::Accepted {
-            crate::controller::post(|ctl| ctl.toast(ctl.offline_chip().still));
-        }
+        crate::controller::post(move |ctl| {
+            let said = chip_check().answered((count, generation), outcome, music_hand_is_current((count, generation)));
+            if let Some(words) = said { ctl.toast(words); }
+        });
     }
 }
 
@@ -3222,6 +3247,66 @@ mod tests {
         let told_at_shows: Vec<bool> = (0..3).map(|_| std::mem::replace(&mut owed, false)).collect();
         assert_eq!(told_at_shows, [true, false, false]);
         assert!(!music_notice_owed(owed, false, true), "and it stays taken while on");
+    }
+
+    /// C89: what a Try again on the chip says of its check: the press's own answer, once, and
+    /// nothing of it after Offline mode, a sign-out, or under another sign-in.
+    #[test]
+    fn a_try_again_is_answered_for_its_own_check_alone() {
+        use super::core::MusicCheckOutcome::{Accepted, NoAnswer, Refused};
+        let began = [Do::CheckMusic { count: 4, generation: 9 }];
+        let pressed = |things: &[Do]| {
+            let mut chip = ChipCheck { pressing: true, asked: None };
+            chip.step(true, false, things);
+            chip.pressing = false;
+            chip
+        };
+        let refused = Some("Still not accepted. Checking again by itself.");
+        let mut wrong = Vec::new();
+        let mut is = |what: &'static str, said: Option<&'static str>, wanted: Option<&'static str>| if said != wanted { wrong.push((what, said)) };
+        is("refused again", pressed(&began).answered((4, 9), Refused, true), refused);
+        is("accepted", pressed(&began).answered((4, 9), Accepted, true), None);
+        is("no answer came", pressed(&began).answered((4, 9), NoAnswer, true), Some("Still can't reach your server"));
+        let mut offline = pressed(&began);
+        offline.step(false, true, &[]);
+        is("Offline mode, or a sign-out, first", offline.answered((4, 9), NoAnswer, true), None);
+        is("the player holds another login", pressed(&began).answered((4, 9), Refused, false), None);
+        let mut other = pressed(&began);
+        is("another login's check", other.answered((4, 8), Refused, true), None);
+        is("its own after that", other.answered((4, 9), Refused, true), refused);
+        is("said once", other.answered((4, 9), Refused, true), None);
+        let mut again = pressed(&began);
+        again.pressing = true;
+        again.step(true, false, &[]);
+        again.pressing = false;
+        is("a second press loses nothing", again.answered((4, 9), Refused, true), refused);
+        is("and is said once", again.answered((4, 9), Refused, true), None);
+        // Core's own check, and the page's Try again, are not the chip's.
+        let mut by_itself = ChipCheck { pressing: false, asked: None };
+        by_itself.step(false, false, &began);
+        by_itself.step(true, false, &began);
+        is("a check by itself, or the page's", by_itself.answered((4, 9), Refused, true), None);
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// C89: with the machine itself: Offline mode switched on, and Sign out, let go of the check
+    /// the chip is owed; its answer then says nothing, though Offline is off again.
+    #[test]
+    fn offline_mode_and_a_sign_out_let_go_of_the_chips_check() {
+        let (_one, dir, _paths) = profile("chip-check");
+        for leaves in [Happened::Offline(true), Happened::Pressed(Press::SignOut)] {
+            let _rig = CallsRig::start();
+            chip_check().asked = Some((3, 1));
+            tell(Happened::Wake);
+            assert_eq!(chip_check().asked, Some((3, 1)), "nothing else lets go of it");
+            let what = format!("{leaves:?}");
+            tell(leaves);
+            assert_eq!(chip_check().asked.take(), None, "{what}");
+            tell(Happened::Offline(false));
+        }
+        OFFLINE.store(false, Ordering::SeqCst);
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// C78 (F4): every check core asks for is answered, whatever becomes of the rest of its

@@ -220,8 +220,8 @@ mod guard_callers {
             (".delete_saved_preset(", &[("src/controller.rs", 1)]),
             (".keep_preset(", &[("src/controller.rs", 2)]),
             (".export_playlist_to(", &[("src/actions.rs", 3)]),
-            // The press itself, and tests (C61, L1: two sign out under a late answer).
-            ("Press::SignOut", &[("src/nexus/signin.rs", 4)]),
+            // The press itself, where its check is let go of (C89, no way in), and tests (C61, C89).
+            ("Press::SignOut", &[("src/nexus/signin.rs", 6)]),
             ("Press::ForceOut", &[("src/nexus/signin.rs", 1)]),
             ("App.sign-out(", &[("ui/pages.slint", 1)]),
             ("Settings.force-out(", &[("ui/pages.slint", 1)]),
