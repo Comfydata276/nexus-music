@@ -46,12 +46,50 @@ against the program itself; `tests/program.rs` is the program's settings, log an
 | `NEXUS_LIDARR` | Lidarr as this container reaches it, for requests through the backend, for example `http://lidarr:8686` (plain HTTP is fine inside the container's network; no name, password, query or `#`). Not given: requests through the backend are not set up. It is set here only, never from the admin's page; the key is typed on the page and sealed to this address. |
 | `SSL_CERT_FILE` | Optional, and only if `NEXUS_MUSIC_SERVER` is HTTPS: a file of the certificates the backend trusts for it, in place of the container's own. |
 | `NEXUS_PROXY` | Who the proxy is: the one IP address it connects to this container from, for example `172.18.0.2`, or the name of the proxy's container on a network the two share, for example `Nginx-Proxy-Manager-Official` (see below). **Must be given.** Nothing else is answered. |
-| `NEXUS_DATA` | The data folder: one SQLite file, `nexus.db`, and its nightly copies in `copies/`. `/data` unless given. On a disk of the machine's own, not a network folder. |
+| `NEXUS_DATA` | The data folder: `nexus.db`, its nightly copies in `copies/` and the optional rebuildable lyric index. `/data` unless given. On a disk of the machine's own, not a network folder. |
 | `NEXUS_STATE` | The folder of the store kept apart: the backend's id (`id`), its restore number, its keys, and what must never go backwards when the data does (`kept`). `/state` unless given. Not the data folder, inside it or around it, through a link or a mount either. **Never copied or put back with the data.** |
 | `NEXUS_LISTEN` | `0.0.0.0:8080` unless given. Not port 0. The health check asks on this machine's loopback, so listen on every address or on loopback. |
 | `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it. Unset, they are refused, and the log says so once at the start. |
 
 A setting that is wrong or missing is said by name as it starts, and it stops.
+
+## Optional lyric search
+
+**Enable this only when everyone who can play music has access to the same library.**
+The service shares an index across listeners. It cannot enforce different Navidrome library
+permissions for different people.
+
+Use a dedicated non-admin Navidrome account limited to the shared library. Nexus only
+reads its own user record, scan status, song list and lyrics. A non-admin login can still
+make personal changes in Navidrome, so keep the credential private. The separate Navidrome
+admin sign-in on the page has no part in indexing.
+
+Mount one private JSON file read-only at `/run/secrets/nexus-lyrics-reader`. Give only the
+container user (65532) read access, mode 0400. Use three string fields, `internal` matching
+the configured `NEXUS_MUSIC_SERVER` exactly without a trailing slash, `name` for the reader's
+user name and `password` for its password. Keep the file outside the data and state folders.
+Restart after replacing or removing it. Without the file the worker stays off. A bad file
+leaves the rest of the service running. The admin page under **Navidrome → Lyric search**
+shows progress, errors and the last full library check. **Rebuild index** asks for confirmation
+before scheduling another pass. Existing results stay available while each song is checked.
+
+Allow about 45 minutes for 10,000 songs. The worker starts at most four calls per second
+and checks for library changes about every five minutes. It pauses from 02:00 to 04:15
+Brisbane time. It checks missing lyrics after 05:15 and recent misses again after 09:15.
+A newly added sidecar may first need Navidrome's normal scan. A changed file can be picked
+up without a change to the song itself, so the worker revisits existing lyrics over 60 days.
+
+Exclude `lyrics-index.db` and its SQLite companions from backups. They live beside
+`nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files
+can be recreated. If the cache is damaged, stop the service and move only that cache and
+its companions aside together before restarting. Leave the account database and state
+folder alone. Removing the reader mount stops lookups but leaves the cache on disk.
+
+The optional `lyrics_search` capability is independent of device linking and Requests.
+Only a signed-in app session with a current music login can ask `POST /nexus/api/lyrics-search`.
+The body carries the usual request head and search words. Fewer than two folded words or
+three alphanumeric characters gives no lyric results. The response holds up to 20 ranked
+song IDs with optional matching lines. This route adds no search history or query logging.
 
 ## Requests through the backend
 
