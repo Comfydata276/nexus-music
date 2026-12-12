@@ -9,17 +9,19 @@ fn quick(ops: StubOps) -> BatchWorker {
     BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(20), Duration::from_millis(200))
 }
 
-/// What the server makes of a list's lines by its own clock (milliseconds): five minutes from the
-/// start each line is waited for, then ended as not found; an answer in time puts it on the list.
+/// What the server makes of a list's lines `ms` after it began waiting for them: for five minutes
+/// each is waited for, then ended as not found; an answer in time puts it on the list.
 fn rows_at(ms: u64, lines: u16, answered: &std::collections::HashSet<u16>) -> Vec<BatchLineView> {
     (0..lines).map(|i| row(i, if answered.contains(&i) { BatchLineProgress::Done { album: album(100 + u64::from(i)) } }
         else if ms < 300_000 { BatchLineProgress::NeedsResolution } else { BatchLineProgress::NotFound })).collect()
 }
 
-/// Item 1: MusicBrainz answers a long list's 300 songs with an error each, and a short list's three
-/// normally, on a clock on which a look-up takes 1.1 s and a pass 3 s. The long list doesn't spend
-/// the server's five minutes on its songs before the short one is looked at: the short list's songs
-/// are all found, within seconds.
+/// Item 1: MusicBrainz answers a long list's 600 songs with an error each, and a short list's three
+/// normally, on a clock on which a look-up takes 1.1 s and a pass 3 s (here 60 songs of 11 s: each
+/// look-up is saved twice, and the test should not wait on the disk). The server takes an account's
+/// lists in turn: the short one waits behind the long one, and its own five minutes begin when the
+/// long one's end. They must not pass while this app is still at the long list's songs: the short
+/// list's are all found, within seconds of its turn.
 #[test]
 fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait() {
     let dir = temp_dir("c88-two-lists");
@@ -27,7 +29,7 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
     let file = path(&dir, c);
     let list = |request: u64, job: u64, songs: Vec<String>| json!({ "request": request, "submitting_session": 5, "job": job, "singles": false,
         "lines": songs.iter().map(|s| line(s)).collect::<Vec<_>>(), "resolution": {}, "fills": [], "exported_fills": [] });
-    write(&file, json!([list(9501, 101, (0..300).map(|i| format!("L{i}")).collect()), list(9502, 102, (0..3).map(|i| format!("S{i}")).collect())]));
+    write(&file, json!([list(9501, 101, (0..60).map(|i| format!("L{i}")).collect()), list(9502, 102, (0..3).map(|i| format!("S{i}")).collect())]));
     let clock = Arc::new(AtomicU64::new(0));
     let answered = Arc::new(Mutex::new((std::collections::HashSet::<u16>::new(), 0u64))); // of the short list, and when the last was
     let looked = Arc::new(Mutex::new(Vec::<Vec<String>>::new())); // by pass
@@ -36,21 +38,20 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
         let (clock, answered, looked) = (clock.clone(), answered.clone(), looked.clone());
         ops.on_queue = Box::new(move |_| {
             looked.lock().unwrap().push(Vec::new());
-            let short = answered.lock().unwrap().0.len();
-            let now = clock.fetch_add(if short < 3 { 3_000 } else { 30_000 }, Ordering::SeqCst); // (a shorter test: nothing is left to race)
-            if now >= 300_000 { return Ok(vec![]); }
+            let now = clock.fetch_add(3_000, Ordering::SeqCst);
             let parked = |j, n| qitem(job(j), QueueState::WaitingForYou { pending: n, total: n, can_resolve: true });
-            Ok(if short < 3 { vec![parked(101, 300), parked(102, 3)] } else { vec![parked(101, 300)] })
+            Ok(if now < 300_000 { vec![parked(101, 60), qitem(job(102), QueueState::BatchQueued { total: 3 })] }
+                else if now < 600_000 && answered.lock().unwrap().0.len() < 3 { vec![parked(102, 3)] } else { vec![] })
         });
     }
     {
         let (clock, answered) = (clock.clone(), answered.clone());
-        ops.on_lines = Box::new(move |_, j| Ok(if j == job(101) { rows_at(clock.load(Ordering::SeqCst), 300, &Default::default()) } else { rows_at(clock.load(Ordering::SeqCst), 3, &answered.lock().unwrap().0) }));
+        ops.on_lines = Box::new(move |_, j| Ok(if j == job(101) { rows_at(clock.load(Ordering::SeqCst), 60, &Default::default()) } else { rows_at(clock.load(Ordering::SeqCst).saturating_sub(300_000), 3, &answered.lock().unwrap().0) }));
     }
     {
         let (clock, looked) = (clock.clone(), looked.clone());
         ops.on_lookup = Box::new(move |l, _| {
-            clock.fetch_add(1_100, Ordering::SeqCst);
+            clock.fetch_add(11_000, Ordering::SeqCst);
             looked.lock().unwrap().last_mut().unwrap().push(l.song.clone());
             if l.song.starts_with('L') { Err("MusicBrainz answered with an error (500).".into()) } else { Ok(Some(mbid(100))) }
         });
@@ -60,7 +61,7 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
         ops.on_resolve = Box::new(move |_, j, index, release| {
             assert_eq!((j, release.is_some()), (job(102), true), "nothing failed is answered");
             let now = clock.load(Ordering::SeqCst);
-            if now >= 300_000 { return Err(RequestError::Refused(Refusal::NotAllowed)); } // as late
+            if now >= 600_000 { return Err(RequestError::Refused(Refusal::NotAllowed)); } // as late
             let mut answered = answered.lock().unwrap();
             answered.0.insert(index);
             answered.1 = now;
@@ -69,16 +70,15 @@ fn c88_a_long_list_of_failing_look_ups_does_not_make_the_next_list_miss_its_wait
     }
     let worker = quick(ops);
     worker.set_scope(Some(c), dir.clone());
-    wait_until(|| !file.exists() && !worker.active() && worker.view(c).lines.len() == 303, "both lists ended");
+    wait_until(|| !file.exists() && !worker.active() && worker.view(c).lines.len() == 63, "both lists ended");
     let words = words(&worker.view(c));
     let short: Vec<_> = words.iter().filter(|w| w.starts_with('S')).cloned().collect();
     assert_eq!(short, (0..3).map(|i| format!("S{i}: Wren Hollow · On the list")).collect::<Vec<_>>());
     assert!(words.iter().filter(|w| w.starts_with('L')).all(|w| w.ends_with("Look-up failed")));
-    assert!(answered.lock().unwrap().1 < 15_000, "the short list's songs found after {} ms", answered.lock().unwrap().1);
+    assert!(answered.lock().unwrap().1 < 400_000, "the short list's songs found after {} ms", answered.lock().unwrap().1);
     // Three different songs a pass, the next three on the next, and at today's pace.
     let looked = looked.lock().unwrap();
-    assert_eq!(looked[0], ["L0", "L1", "L2", "S0", "S1", "S2"]);
-    assert_eq!(looked[1], ["L3", "L4", "L5"]);
+    assert_eq!(looked[..2], [["L0", "L1", "L2"], ["L3", "L4", "L5"]]);
     assert!(looked.iter().all(|pass| pass.iter().filter(|s| s.starts_with('L')).count() <= 3));
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
@@ -164,9 +164,8 @@ fn c88_a_list_given_up_names_its_playlist() {
 
 const STILL: &str = "Still reading an import's result. Nexus Music keeps trying.";
 
-/// Item 3 (a): while a finished list's last read keeps failing, and waits longer each time, a list
-/// beside it is looked at at its ordinary pace, and the block says both all the while (a look-up of
-/// the working one under way or not).
+/// Item 3 (a): while a finished list's last read keeps failing, and waits its own time, a list
+/// beside it is looked at at its ordinary pace, and every time the block is drawn it says both.
 #[test]
 fn c88_a_held_list_does_not_slow_a_working_one() {
     let dir = temp_dir("c88-pace");
@@ -177,27 +176,39 @@ fn c88_a_held_list_does_not_slow_a_working_one() {
         { "request": 9507, "submitting_session": 5, "job": 107, "singles": false, "lines": [line("T0"), line("T1")], "resolution": {}, "fills": [], "exported_fills": [] },
     ]));
     let (held, live, back) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let coord = Arc::new(std::sync::OnceLock::<Arc<(Mutex<Coord>, Condvar)>>::new());
+    let drawn = Arc::new(Mutex::new(Vec::<String>::new())); // the block's words, each time it was drawn
     let mut ops = StubOps::base();
-    ops.on_queue = Box::new(|_| Ok(vec![qitem(job(107), QueueState::WaitingForYou { pending: 2, total: 2, can_resolve: true })]));
-    ops.on_lookup = Box::new(|_, _| { std::thread::sleep(Duration::from_millis(3)); Err("Couldn't reach MusicBrainz.".into()) });
+    {
+        // Its first song is put on the list by and by, so the block is drawn again and again.
+        let live = live.clone();
+        ops.on_queue = Box::new(move |_| { let n = live.load(Ordering::SeqCst); Ok(vec![qitem(job(107), QueueState::WaitingForYou { pending: 1 + (n % 2) as u16, total: 2, can_resolve: true })]) });
+    }
     {
         let (held, live, back) = (held.clone(), live.clone(), back.clone());
-        ops.on_lines = Box::new(move |_, j| if j == job(107) { live.fetch_add(1, Ordering::SeqCst); Ok(vec![row(0, BatchLineProgress::NeedsResolution), row(1, BatchLineProgress::NeedsResolution)]) } else {
+        ops.on_lines = Box::new(move |_, j| if j == job(107) {
+            let n = live.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![row(0, if n % 2 == 0 { BatchLineProgress::Waiting } else { BatchLineProgress::Asked { album: album(60) } }), row(1, BatchLineProgress::Waiting)])
+        } else {
             held.fetch_add(1, Ordering::SeqCst);
             if back.load(Ordering::SeqCst) { Ok(vec![row(0, BatchLineProgress::Done { album: album(51) })]) } else { Err(RequestError::Refused(Refusal::NotDealtWith)) }
         });
     }
-    // The held list is read again after 4 s; a working list is looked at 10 ms after the last look.
-    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_secs(4), Duration::from_secs(4));
-    worker.set_scope(Some(c), dir.clone());
-    wait_until(|| worker.view(c).notice.contains(STILL), "held, and said so");
-    let (start, seen) = (Instant::now(), live.load(Ordering::SeqCst));
-    while held.load(Ordering::SeqCst) < 2 && start.elapsed() < PATIENCE {
-        assert_eq!((worker.view(c).notice, words(&worker.view(c)).len()), (format!("{WORKING}\n{STILL}"), 2));
-        std::thread::sleep(Duration::from_millis(1));
+    {
+        let (coord, drawn) = (coord.clone(), drawn.clone());
+        ops.on_view_cb = Box::new(move || if let Some(shared) = coord.get() { let notice = composed(&shared.0.lock().unwrap(), c).notice; drawn.lock().unwrap().push(notice); });
     }
+    // The held list is read again after 2 s; a working list is looked at 10 ms after the last look.
+    let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_secs(2), Duration::from_secs(2));
+    assert!(coord.set(worker.shared.clone()).is_ok());
+    worker.set_scope(Some(c), dir.clone());
+    wait_until(|| held.load(Ordering::SeqCst) == 1 && worker.view(c).notice.contains(STILL), "held, and said so");
+    let (seen, from) = (live.load(Ordering::SeqCst), drawn.lock().unwrap().len());
+    wait_until(|| held.load(Ordering::SeqCst) == 2, "the held list read again");
     let looks = live.load(Ordering::SeqCst) - seen;
-    assert!(looks >= 10, "the working list was looked at {looks} time(s) between two reads of the held one");
+    assert!(looks >= 20, "the working list was looked at {looks} time(s) between two reads of the held one");
+    let drawn = drawn.lock().unwrap()[from..].to_vec();
+    assert!(drawn.len() >= 20 && drawn.iter().all(|n| *n == format!("{WORKING}\n{STILL}")), "{drawn:?}");
     back.store(true, Ordering::SeqCst);
     wait_until(|| worker.view(c).lines.len() == 3, "the held list's result");
     assert_eq!(worker.view(c).notice, format!("{WORKING}\nAnother import has finished."));
@@ -264,7 +275,7 @@ fn c88_waking_the_worker_does_not_hurry_a_held_lists_reads() {
     }
     let worker = BatchWorker::new(Arc::new(ops), Duration::from_millis(10), Duration::from_millis(100), Duration::from_millis(400));
     worker.set_scope(Some(c), dir.clone());
-    let enough = || reads.lock().unwrap().len() >= 5;
+    let enough = || reads.lock().unwrap().len() >= 5 && others.load(Ordering::SeqCst) >= 5;
     let deadline = Instant::now() + PATIENCE;
     while !enough() && Instant::now() < deadline {
         if !worker.active() { worker.submit(c, dir.clone(), vec![want("Wren Hollow", "Quick Album", "Quick", "")], false); }
@@ -272,7 +283,7 @@ fn c88_waking_the_worker_does_not_hurry_a_held_lists_reads() {
     }
     let reads = reads.lock().unwrap();
     let gaps: Vec<_> = reads.windows(2).map(|w| w[1].duration_since(w[0])).collect();
-    for (gap, wait) in gaps.iter().zip([100, 200, 400, 400]) { assert!(*gap >= Duration::from_millis(wait - 2), "read again after {gap:?}, not {wait} ms: {gaps:?}"); }
+    for (gap, wait) in gaps.iter().zip([100, 200].into_iter().chain(std::iter::repeat(400))) { assert!(*gap >= Duration::from_millis(wait - 2), "read again after {gap:?}, not {wait} ms: {gaps:?}"); }
     assert!(gaps.len() >= 4 && others.load(Ordering::SeqCst) >= 5, "imports sent meanwhile");
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
