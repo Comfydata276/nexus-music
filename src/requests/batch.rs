@@ -236,7 +236,10 @@ struct Pass<'a> {
 }
 impl Pass<'_> {
     fn still_active(&self) -> bool { let st = self.shared.0.lock().unwrap(); !st.stop && same_scope(st.desired, Some(self.ctx)) }
-    fn drop_at(&self, list: &mut Vec<Saved>, idx: usize) -> Result<(), String> { list.remove(idx); record_list(&self.file, list) }
+    fn drop_at(&self, list: &mut Vec<Saved>, idx: usize) -> Result<(), String> {
+        if let Some(job) = list.remove(idx).job { self.shared.0.lock().unwrap().stopped_at.remove(&job); }
+        record_list(&self.file, list)
+    }
     fn propose(&mut self, rank: u8, view: View) {
         if rank > self.view_rank { (self.view_rank, self.best_view) = (rank, Some(view)); }
     }
@@ -338,7 +341,7 @@ impl Pass<'_> {
         self.propose(rank, View { notice: WORKING.into(), lines: render_lines(&list[idx], &rows), job: Some(job) });
         if flush_now { self.flush_view(true); }
         // C83b: once MusicBrainz is down (C88: or seems so), the pass's other look-ups wait for the next.
-        let (mut down, last) = (LookUps::default(), self.shared.0.lock().unwrap().stopped_at.remove(&job));
+        let (mut down, last) = (LookUps::default(), self.shared.0.lock().unwrap().stopped_at.get(&job).copied());
         let mut wanted: Vec<_> = rows.iter().filter(|r| r.progress == BatchLineProgress::NeedsResolution).collect();
         wanted.sort_by_key(|r| last.is_some_and(|last| r.index <= last));
         for row in &wanted {
@@ -365,6 +368,8 @@ impl Pass<'_> {
                 if self.stopped || self.unreachable || !list.iter().any(|s| s.job == Some(job)) { return Ok(()); }
             }
         }
+        // (A round cut short, above, keeps the place it started from.)
+        if !down.stopped() { self.shared.0.lock().unwrap().stopped_at.remove(&job); }
         Ok(())
     }
     /// C83b: how long this running app has watched a line it is asked for, each counted from the

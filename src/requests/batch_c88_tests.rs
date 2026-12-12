@@ -314,3 +314,57 @@ fn c88_still_reading_goes_when_an_old_builds_list_is_read() {
     drop(worker);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// C88 F1: three songs that always fail head a list, and the round that starts past them is cut short
+/// (the sign-in's check lost for a moment, or Nexus not reached as an answer is sent). The next
+/// round still starts past them, so the last song is looked up in it.
+#[test]
+fn c88_a_round_cut_short_keeps_its_place_in_the_list() {
+    let mut all = Vec::new();
+    for unreached in [false, true] {
+        let dir = temp_dir("c88-cut-short");
+        let c = ctx(1, 5);
+        let file = path(&dir, c);
+        write(&file, json!([{ "request": 9512, "submitting_session": 5, "job": 112, "singles": false,
+            "lines": (0..5).map(|i| line(&format!("S{i}"))).collect::<Vec<_>>(), "resolution": {}, "fills": [], "exported_fills": [] }]));
+        let (looked, sent) = (Arc::new(Mutex::new(Vec::<Vec<String>>::new())), Arc::new(Mutex::new(std::collections::HashSet::<u16>::new())));
+        let (at_s3, entered) = mpsc::channel();
+        let (release, go_on) = mpsc::channel::<()>();
+        let go_on = Mutex::new(go_on);
+        let mut ops = StubOps::base();
+        {
+            let looked = looked.clone();
+            ops.on_queue = Box::new(move |_| { looked.lock().unwrap().push(Vec::new()); Ok(vec![qitem(job(112), QueueState::WaitingForYou { pending: 5, total: 5, can_resolve: true })]) });
+        }
+        {
+            let sent = sent.clone();
+            ops.on_lines = Box::new(move |_, _| Ok(rows_at(0, 5, &sent.lock().unwrap())));
+        }
+        {
+            let looked = looked.clone();
+            ops.on_lookup = Box::new(move |l, _| {
+                looked.lock().unwrap().last_mut().unwrap().push(l.song.clone());
+                if l.song == "S3" && !unreached { at_s3.send(()).unwrap(); let _ = go_on.lock().unwrap().recv_timeout(PATIENCE); }
+                if ["S0", "S1", "S2"].contains(&l.song.as_str()) { Err("MusicBrainz's answer made no sense.".into()) } else { Ok(Some(mbid(105))) }
+            });
+        }
+        let lost = AtomicBool::new(unreached);
+        ops.on_resolve = Box::new(move |_, _, index, _| { if lost.swap(false, Ordering::SeqCst) { return Err(RequestError::Transport(TransportError::Unreachable)); } sent.lock().unwrap().insert(index); Ok(()) });
+        let worker = quick(ops);
+        worker.set_scope(Some(c), dir.clone());
+        if !unreached {
+            entered.recv_timeout(PATIENCE).expect("S3 looked up in the second round");
+            worker.set_scope(None, dir.clone());
+            release.send(()).unwrap();
+            wait_until(|| !worker.shared.0.lock().unwrap().wake, "the round given up");
+            worker.set_scope(Some(c), dir.clone());
+        }
+        wait_until(|| looked.lock().unwrap().iter().filter(|round| !round.is_empty()).count() >= 3, "a third round");
+        wait_until(|| looked.lock().unwrap().iter().filter(|round| !round.is_empty()).nth(2).unwrap().len() >= 3, "looked up in it");
+        let rounds: Vec<_> = looked.lock().unwrap().iter().filter(|round| !round.is_empty()).cloned().collect();
+        all.push((unreached, rounds[0].join(" "), rounds[1].join(" "), rounds[2][0].clone()));
+        drop(worker);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert_eq!(all, [false, true].map(|unreached| (unreached, "S0 S1 S2".to_owned(), "S3".to_owned(), "S4".to_owned())));
+}
