@@ -2750,6 +2750,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
     assert.match(page.from("lyrics-status").textContent, message);
     assert.equal(page.from("lyrics-rebuild").hidden, true);
   }
+  assert.match(html, /Everyone signed in can find any song the reader can see/);
   state = "off";
   await page.click("lyrics-check");
   assert.match(page.from("lyrics-status").textContent, /off/i);
