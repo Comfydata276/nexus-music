@@ -210,8 +210,9 @@ mod guard_callers {
             (".clear_cache(", &[("src/controller.rs", 1)]),
             (".apply_cache_limit(", &[("src/controller.rs", 2)]),
             (".remove_all_downloads(", &[("src/downloads.rs", 1)]),
-            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 2)]),
-            (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 2)]),
+            // Of downloads.rs's three of each, one is a test (C87: not fetched at the next start).
+            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
+            (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
             (".forget_collections(", &[("src/downloads.rs", 1)]),
             (".delete_playlist(", &[("src/actions.rs", 2), ("src/subsonic.rs", 1)]),
             (".cancel_request(", &[("src/actions.rs", 1)]),

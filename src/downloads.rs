@@ -356,6 +356,17 @@ impl Downloads {
         self.held.retain(|held| !ids.contains(&held.id));
     }
 
+    /// What is still to be fetched, kept for the next start (C87): in the order asked for.
+    fn waiting(&self) -> Vec<Song> {
+        self.jobs.iter().map(|job| &job.song).chain(&self.held).cloned().collect()
+    }
+
+    /// These wait for the server: those not had, nor under way.
+    fn wait_for(&mut self, mut songs: Vec<Song>) {
+        songs.retain(|song| !self.has(&song.id) && !self.queued(&song.id));
+        self.held = songs;
+    }
+
     /// What a refused login held, to be asked for again (once) under a renewed one.
     pub fn take_held(&mut self) -> Vec<Song> {
         std::mem::take(&mut self.held)
@@ -586,6 +597,11 @@ fn plain_name(name: &str) -> bool {
 /// beside the settings.
 pub fn move_record_file(settings: &Path, account: &str) -> PathBuf {
     settings.with_file_name(format!("downloads-move-{account}.json"))
+}
+
+/// What `account` still has to download is kept for the next start (C87): beside the settings.
+pub fn waiting_file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-waiting-{account}.json"))
 }
 
 /// What the person was last told of `account`'s unsettled move (`Why::key`), kept beside its
@@ -833,6 +849,10 @@ fn fetch(
     static STAGED: AtomicU64 = AtomicU64::new(1);
     let _ = attempt;
     let temp = dir.join(format!("{file}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
+    // There already (it arrived as the app closed, unlisted): never written over, so not fetched.
+    if let Some(bytes) = fs::metadata(dir.join(&file)).ok().map(|meta| meta.len()).filter(|bytes| *bytes > 0) {
+        return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes, at: chrono::Utc::now().timestamp() }, created: false });
+    }
     let (mut body, length) = client.open_stream(&url, None).map_err(|e| if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) })?;
     let expected = length.filter(|n| *n > 0).unwrap_or(expected).max(1);
     let mut out = fs::File::create(&temp).map_err(|e| FetchFailure::failed(FaultShape::Write, e))?;
@@ -958,9 +978,29 @@ impl Controller {
         }
     }
 
-    /// Downloads these quietly: what a refusal held, asked for again.
-    pub fn download_songs_with_quiet(self: &Rc<Self>, songs: Vec<Song>) {
-        self.download_songs_with(songs, true);
+    /// Keeps what is still to be downloaded, off the window's thread.
+    fn keep_waiting(&self) {
+        let (file, waiting) = (waiting_file(&self.paths.settings, &self.account()), self.downloads.borrow().waiting());
+        if waiting.is_empty() {
+            self.saver.remove(file);
+        } else if !self.account().is_empty() {
+            self.saver.write_durable(file, move || serde_json::to_vec(&waiting).ok());
+        }
+    }
+
+    /// What was still to come, as the account's downloads have just been read.
+    pub(crate) fn restore_waiting(&self) {
+        let kept = fs::read(waiting_file(&self.paths.settings, &self.account())).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        self.downloads.borrow_mut().wait_for(kept.unwrap_or_default());
+    }
+
+    /// The server answers: what waits is asked for, quietly, once (no room, or a move: it waits on).
+    pub(crate) fn ask_waiting(self: &Rc<Self>) {
+        let waiting = if self.is_offline() { Vec::new() } else { self.downloads.borrow_mut().take_held() };
+        if !waiting.is_empty() {
+            self.download_songs_with(waiting.clone(), true);
+            self.downloads.borrow_mut().wait_for(waiting);
+        }
     }
 
     /// `quiet` skips the messages: used when topping up in the background.
@@ -1019,6 +1059,7 @@ impl Controller {
                     };
                     // Asked for again: it's no longer among the ones that failed.
                     downloads.failed.retain(|(failed, _)| failed.id != song.id);
+                    downloads.held.retain(|held| held.id != song.id);
                     let handles = (song, job.attempt, job.progress.clone(), job.cancel.clone());
                     downloads.under_way.insert(job.song.id.clone(), job.progress.clone());
                     downloads.jobs.push(job);
@@ -1038,6 +1079,7 @@ impl Controller {
                 n => format!("Downloading {n} songs"),
             });
         }
+        self.keep_waiting();
         let (dir, covers) = (self.downloads.borrow().dir.clone(), self.paths.covers.clone());
         // Whose these are: a result that comes back after the account has changed is not
         // taken for the next one's.
@@ -1108,6 +1150,8 @@ impl Controller {
                         FetchFailure::Held => unreachable!(),
                         FetchFailure::Failed { shape, reason } => {
                             diagnostics::fault(FaultPlace::Downloads, shape);
+                            // Not reached, or cut off: it goes by itself once the server is back.
+                            if matches!(shape, FaultShape::Connection | FaultShape::Read) { downloads.held.push(job.song.clone()); }
                             reason
                         }
                     };
@@ -1135,6 +1179,8 @@ impl Controller {
         };
         if let Some((done, failed)) = finished {
             self.downloads.borrow_mut().batch_total = 0;
+            self.keep_waiting();
+            if failed > 0 { self.check_server(); } // Gone? Then its return is looked for, and the rest goes.
             match (done, failed) {
                 (0, 0) => {}
                 (1, 0) => self.toast("Download finished"),
@@ -1190,6 +1236,7 @@ impl Controller {
                 downloads.batch_total = 0;
             }
         }
+        self.keep_waiting();
         for id in ids {
             self.mark_download(id);
         }
@@ -1373,8 +1420,10 @@ impl Controller {
                         ));
                     }
                 }
+                ctl.restore_waiting();
                 ctl.sync_downloads();
                 ctl.redraw_keeping_view();
+                ctl.ask_waiting();
             });
         });
     }
@@ -1497,8 +1546,10 @@ impl Controller {
                     None => format!("Your downloads are now in {}: their move, stopped part-way when the app last ended, is finished.", record.chosen),
                     Some(because) => because.said(&record.chosen, &record.previous_shown),
                 });
+                ctl.restore_waiting();
                 ctl.sync_downloads();
                 ctl.redraw_keeping_view();
+                ctl.ask_waiting();
             });
         });
         Some(elsewhere)
@@ -1683,8 +1734,10 @@ impl Controller {
             diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
         }
         *self.downloads.borrow_mut() = downloads;
+        self.restore_waiting();
         self.sync_downloads();
         self.redraw_keeping_view();
+        self.ask_waiting();
         self.toast(format!("The unfinished move was given up. Your downloads are kept in {kept_shown}."));
     }
 
@@ -1890,15 +1943,16 @@ impl Controller {
     /// all if nothing is.
     pub fn toggle_page_download(self: &Rc<Self>) {
         if matches!(self.current_route(), Some(Route::Downloads)) {
-            let ids: Vec<String> = self.downloads.borrow().jobs.iter().map(|job| job.song.id.clone()).collect();
+            let ids: Vec<String> = self.downloads.borrow().waiting().into_iter().map(|song| song.id).collect();
             return self.cancel_page_downloads(ids, None);
         }
         let songs = self.page.borrow().songs.clone();
         let collection = self.page_collection();
         let (all_saved, waiting) = {
             let downloads = self.downloads.borrow();
-            let waiting: Vec<String> =
-                songs.iter().filter(|s| downloads.queued(&s.id)).map(|s| s.id.clone()).collect();
+            let busy = songs.iter().any(|s| downloads.queued(&s.id));
+            let waits = |s: &&Song| downloads.queued(&s.id) || busy && downloads.held.iter().any(|held| held.id == s.id);
+            let waiting: Vec<String> = songs.iter().filter(waits).map(|s| s.id.clone()).collect();
             (songs.iter().all(|s| downloads.has(&s.id)), waiting)
         };
         if !waiting.is_empty() {
@@ -1932,8 +1986,11 @@ impl Controller {
             let downloads = self.downloads.borrow();
             (downloads.songs(), downloads.summary(), downloads.jobs.len())
         };
+        let held = self.downloads.borrow().held.len();
         let meta = match (songs.is_empty(), waiting) {
+            (true, _) if held > 0 => format!("{held} waiting to download"),
             (true, _) => String::new(),
+            (false, 0) if held > 0 => format!("{summary}, and {held} more waiting to download"),
             (false, 0) => summary,
             (false, 1) => format!("{summary}, and 1 more on its way"),
             (false, n) => format!("{summary}, and {n} more on their way"),
@@ -2280,6 +2337,138 @@ mod tests {
 
         ctl.release_test_window();
         drop(ctl);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C87: what is still to be fetched is kept for the next start: what waits, what a refusal
+    /// or a server out of reach stopped; never what is had, was cancelled, or the server said no to.
+    #[test]
+    fn what_still_waits_is_kept_for_the_next_start_and_nothing_else_is() {
+        let dir = folder("c87-waiting");
+        let song = |id: &str| Song { id: id.into(), ..Song::default() };
+        let ids = |songs: &[Song]| songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        let mut downloads = Downloads::load(dir.clone(), "a");
+        fs::write(dir.join("had.mp3"), b"x").unwrap();
+        downloads.add(entry("had", "had.mp3", 1));
+        // Kept as the app last closed: the one that has arrived since is not waited for.
+        downloads.wait_for(["had", "one", "two"].map(song).into());
+        assert_eq!(ids(&downloads.waiting()), ["one", "two"]);
+        downloads.jobs.push(Job { song: song("zero"), attempt: 1, progress: Arc::default(), cancel: Arc::default(), asked_on: 0 });
+        assert_eq!(ids(&downloads.waiting()), ["zero", "one", "two"], "what is under way comes first");
+        downloads.forget_held(&["one".to_string()]);
+        assert_eq!(ids(&downloads.waiting()), ["zero", "two"], "cancelled");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C87, on the app's own paths: closed with songs still waiting, the next start fetches the
+    /// rest, once each, when the server has answered and not before; not the one cancelled, the
+    /// one had or (asked for and come) removed meanwhile. A server out of reach keeps them; one
+    /// it hasn't got is asked for once, and is not waited for again.
+    #[test]
+    fn downloads_still_waiting_when_the_app_closes_carry_on_at_the_next_start() {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("c87-restart");
+        // Stream calls by song id, and how streams are answered: held back, a 502, or the song.
+        #[derive(Clone, Copy, PartialEq)]
+        enum How { Hold, Down, Play }
+        let state: Arc<Mutex<(HashMap<String, usize>, How)>> = Arc::new(Mutex::new((HashMap::new(), How::Hold)));
+        let served = state.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            if path != "/rest/stream" {
+                if served.lock().unwrap().1 == How::Down {
+                    let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                return crate::subsonic::fake::ok(stream, "");
+            }
+            let id = query.split('&').find_map(|pair| pair.strip_prefix("id=")).unwrap_or_default().to_string();
+            *served.lock().unwrap().0.entry(id.clone()).or_default() += 1;
+            while served.lock().unwrap().1 == How::Hold && !["had", "removed"].contains(&id.as_str()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if served.lock().unwrap().1 == How::Down && id == "two" {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nhalf of it");
+            } else if served.lock().unwrap().1 == How::Down && !["had", "removed"].contains(&id.as_str()) {
+                let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if id == "gone" {
+                let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":70,"message":"data not found"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(&[7u8; 1000]);
+            }
+        });
+        let song = |id: &str| Song { id: id.into(), title: id.to_uppercase(), suffix: "mp3".into(), size: 1000, duration: 10, ..Song::default() };
+        let start = || {
+            let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(Client::new(&address, "walker", "p"));
+            ctl.load_account();
+            ctl
+        };
+        let close = |ctl: Rc<Controller>| {
+            ctl.downloads.borrow_mut().save_if_due(true);
+            assert!(ctl.saver.flush());
+            ctl.turn.set(ctl.turn.get().wrapping_add(1));
+            ctl.release_test_window();
+        };
+        let run_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "waited 20 s for: {what}");
+                if let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
+                    job();
+                }
+            }
+        };
+        let waits = |ctl: &Rc<Controller>| ctl.downloads.borrow().waiting().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        let calls = || { let mut calls: Vec<_> = state.lock().unwrap().0.drain().collect(); calls.sort(); calls };
+        let once = |ids: &[&str]| ids.iter().map(|id| (id.to_string(), 1)).collect::<Vec<_>>();
+
+        let ctl = start();
+        ctl.download_songs(["had", "removed", "one", "two", "three", "gone", "dropped"].map(song).into());
+        run_until("two arrived, two out", &|| ctl.downloads.borrow().downloaded_count() == 2 && state.lock().unwrap().0.len() == 4);
+        assert!(ctl.remove_downloads(&["removed".to_string()]));
+        ctl.cancel_downloads(&["dropped".to_string()]);
+        close(ctl);
+        state.lock().unwrap().1 = How::Down;
+        std::thread::sleep(Duration::from_millis(100));
+        calls();
+
+        // The next start: nothing is asked for until the server has answered.
+        let ctl = start();
+        assert_eq!(waits(&ctl), ["one", "two", "three", "gone"]);
+        assert!(calls().is_empty());
+        // It answers, and is gone again: each tried once, and still waited for.
+        ctl.came_online();
+        run_until("all tried", &|| ctl.downloads.borrow().jobs.is_empty());
+        assert_eq!(calls(), once(&["gone", "one", "three", "two"]));
+        assert_eq!(ctl.downloads.borrow().failed.len(), 4, "said, with Retry failed");
+        // With the app left open they go when it is back: so it is looked at, and found gone.
+        run_until("the server is known to be gone", &|| ctl.unreachable.get());
+        let dir_of_songs = ctl.downloads.borrow().dir.clone();
+        assert!(fs::read_dir(&dir_of_songs).unwrap().flatten().all(|file| !file.file_name().to_string_lossy().ends_with(".part")));
+        close(ctl);
+
+        // And the next: back for good. "three" had arrived as the app closed, unlisted: it is
+        // taken as it is, not fetched again.
+        state.lock().unwrap().1 = How::Play;
+        fs::write(dir_of_songs.join("three.mp3"), [7u8; 1000]).unwrap();
+        let ctl = start();
+        ctl.came_online();
+        ctl.came_online();
+        run_until("the rest", &|| ctl.downloads.borrow().jobs.is_empty());
+        assert_eq!(calls(), once(&["gone", "one", "two"]));
+        assert!(["had", "one", "two", "three"].iter().all(|id| ctl.downloads.borrow().has(id)));
+        assert_eq!(ctl.downloads.borrow().downloaded_count(), 4);
+        assert!(waits(&ctl).is_empty(), "the server hasn't got it: not waited for");
+        close(ctl);
+        let ctl = start();
+        ctl.came_online();
+        assert!(waits(&ctl).is_empty() && ctl.downloads.borrow().jobs.is_empty() && calls().is_empty());
+        close(ctl);
         let _ = fs::remove_dir_all(&dir);
     }
 

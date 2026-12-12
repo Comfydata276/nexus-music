@@ -431,6 +431,7 @@ impl Controller {
         self.likes_reconnected();
         self.covers.retry_failed(self);
         self.resume_waiting();
+        self.ask_waiting();
         self.sync_collections();
         self.look_elsewhere();
     }

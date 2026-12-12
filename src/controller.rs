@@ -2261,7 +2261,7 @@ impl Controller {
     /// the likes, ratings and plays still waiting to be sent for it. Each account has its
     /// own, so one person's never show up for, or get sent as, another. What 0.28 and before
     /// kept for whoever was signed in is claimed only by the folder carried over.
-    fn load_account(&self) {
+    pub(crate) fn load_account(&self) {
         let account = self.account();
         let legacy = self.legacy_folder.get();
         // A move of its downloads stopped part-way is settled first: it may change where they
@@ -2288,6 +2288,7 @@ impl Controller {
         };
         downloads.freeze(!settled);
         *self.downloads.borrow_mut() = downloads;
+        self.restore_waiting();
         self.sending.borrow_mut().clear();
         let held = self.pending_path().map(|path| {
             // Before 0.29 there was one list for whoever was signed in: the carried-over
@@ -2311,10 +2312,7 @@ impl Controller {
 
     /// After a renewed music login: what the refusal held is tried once under it (design 6.3).
     fn retry_after_renewal(self: &Rc<Self>) {
-        let waiting = self.downloads.borrow_mut().take_held();
-        if !waiting.is_empty() {
-            self.download_songs_with_quiet(waiting);
-        }
+        self.ask_waiting();
         self.retry_current_now();
         self.sync_collections();
     }
@@ -3156,6 +3154,7 @@ impl Controller {
             remove_account_plays(&self.saver, &self.paths, owner, carried, None);
         } else {
             if let Some((queue, place, history)) = self.queue_files() {
+                self.saver.remove(crate::downloads::waiting_file(&self.paths.settings, &self.folder.borrow()));
                 for path in [queue, place, history] {
                     self.saver.remove(path);
                 }
@@ -6070,6 +6069,7 @@ fn remove_account_plays(
     } else {
         saver.remove(queue);
         saver.remove(place);
+        saver.remove(crate::downloads::waiting_file(&paths.settings, &folder));
         for path in crate::plays::files(&legacy_play_log_path(paths, &folder, carried)) {
             saver.remove(path);
         }
