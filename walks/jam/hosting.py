@@ -17,8 +17,10 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -742,8 +744,120 @@ async def offline_mode(h):
     return f"the guests hear {max(told, 0):.0f} s after the press; none can be begun while offline; off again, one can"
 
 
+def kept(run):
+    """How many rows the server's data has in each of a history's three tables."""
+    with tempfile.TemporaryDirectory() as folder:
+        tar = subprocess.run(["docker", "run", "--rm", "-v", f"{run.name('data')}:/data:ro", "alpine:3.20", "tar", "-C", "/data", "-cf", "-", "."],
+                             capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
+        with contextlib.closing(sqlite3.connect(next(Path(folder).rglob("nexus.db")))) as data:
+            return tuple(data.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("jams", "jam_people", "jam_events"))
+
+
+def keeps(h, pc, on):
+    """The setting, found and pressed if it is not so already."""
+    def there():
+        return pc.words("Settings", box=(260, 40, 600, 130))
+    if not there():
+        pc.click((974, 32), "Settings")
+    assert wait_for(there, 8, 0.5), "no Settings"
+    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+    assert place, "no Account in Settings"
+    pc.click(place, "Account")
+    time.sleep(1)
+
+    def row():
+        return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
+    for _ in range(12):
+        if row():
+            break
+        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+        time.sleep(0.4)
+    assert row(), "no such setting"
+    pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
+    time.sleep(0.6)
+    h.picture(pc, f"1-setting-{'on' if pc.settings().get('jam_history', True) else 'off'}")
+    if pc.settings().get("jam_history", True) is not on:
+        pc.click((1074, row()[1]), "Keep a history of my Jams")
+        assert until_true(lambda: pc.settings().get("jam_history") is on, 10), "it did not switch"
+        time.sleep(0.5)
+        h.picture(pc, f"1-setting-{'on' if on else 'off'}")
+
+
+@scene
+async def the_history_of_one(h):
+    """What the server keeps of a Jam: seen by its host on either PC, deleted, and not kept at all once
+    that is switched off."""
+    pc = h.pc
+    before = kept(h.run)
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    h.opens(pc)
+    assert pc.says("keeps a history"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "2-start-kept")
+    link = await h.starts(pc)
+    page = (await h.front.ask("GET", link[len(h.front.origin):]))[2]
+    assert b'<p id="kept" class="soft">' in page, "the page does not say that a history is kept"
+    if h.chromium:
+        async with phones(h, link, ["Mia"], sizes=("light",), before="8-the-line"):
+            pass
+    jo, long = await h.guest(link, "Jo"), await h.guest(link, LONG_NAME)
+    for guest, title in ((jo, "Copper Two"), (long, LONG_SONG), (jo, "Copper Three")):
+        same(await h.wants(guest, title), "added", title)
+    await jo.withdraw(next(p["pick"] for p in jo.view["picks"] if p["title"] == "Copper Three"))
+    pc.key("Escape")
+    pc.key("ctrl+Right", "next")
+    await h.shows(jo, ("playing", "Copper Two", [LONG_SONG]), "the first played")
+    await asyncio.sleep(3)
+    h.opens(pc)
+    pc.resize(1143, 746)
+    h.picture(pc, "3-while-on")
+    h.ends(pc)
+    await until("told", lambda: jo.closed)
+    await asyncio.sleep(1)
+    after = kept(h.run)
+    same(after[0] - before[0], 1, "one Jam more")
+    assert after[2] - before[2] >= 6, f"{before} and then {after}"
+
+    for copy, name in ((h.pc2, "kitchen"), (pc, "porch")):
+        h.opens(copy)
+        copy.press("Past Jams")
+        assert until_true(lambda: copy.says("requests"), 10), str([row[0] for row in copy.panel()])
+        h.both_sizes(copy, f"4-past-jams-{name}")
+    place = pc.panel_at()
+    pc.click((place[0] + 120, place[1] + 78), "the newest")
+    assert until_true(lambda: pc.says("What was done"), 10), str([row[0] for row in pc.panel()])
+    assert pc.says("Copper Two"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "5-one-jam")
+    pc.press("Delete this Jam")
+    assert wait_for(lambda: pc.asks("Delete this Jam?"), 8, 0.5), "not asked first"
+    h.both_sizes(pc, "6-question")
+    h.agree(pc, "Delete this Jam", "Delete this Jam?")
+    assert until_true(lambda: kept(h.run)[0] == before[0], 10), f"{kept(h.run)}, not {before}"
+    assert until_true(lambda: pc.says("Past Jams"), 8)
+    h.picture(pc, "7-deleted")
+    same(kept(h.run), before, "nothing of it is left")
+
+    # Switched off: nothing is kept, and the page has no such line.
+    pc.key("Escape")
+    await asyncio.to_thread(keeps, h, pc, False)
+    h.opens(pc)
+    assert pc.says("No history of this Jam"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "2-start-not-kept")
+    link = await h.starts(pc)
+    page = (await h.front.ask("GET", link[len(h.front.origin):]))[2]
+    assert b'<p id="kept" class="soft" hidden>' in page, "the page says that a history is kept"
+    jo = await h.guest(link, "Jo")
+    same(await h.wants(jo, "Copper One"), "added", "asked for")
+    h.ends(pc)
+    await asyncio.sleep(1)
+    same(kept(h.run), before, "nothing was kept")
+    pc.key("Escape")
+    await asyncio.to_thread(keeps, h, pc, True)
+    return f"{after[2] - before[2]} things done and {after[1] - before[1]} people kept; seen on both PCs, deleted on one; switched off nothing is kept and the page does not say so"
+
+
 @contextlib.asynccontextmanager
-async def phones(h, link, names, sizes=("light", "dark")):
+async def phones(h, link, names, sizes=("light", "dark"), before=None):
     """The guests' own page in real browsers, one for each name, joined. Nothing may be asked of
     anybody else, and the browser may complain of nothing."""
     from playwright.async_api import async_playwright
@@ -754,6 +868,8 @@ async def phones(h, link, names, sizes=("light", "dark")):
         there = []
         for number, name in enumerate(names):
             phone = await Phone(browser, sizes[number % len(sizes)], h.shots, said, calls).open(link)
+            if before:
+                await phone.look(before)
             await phone.join(name)
             await phone.says("You're in as")
             there.append(phone)

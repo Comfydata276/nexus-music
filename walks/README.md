@@ -19,7 +19,7 @@ GitHub's API are all stand-ins or refusals on 127.0.0.1, under made-up names
 
 1. **Bring-up** (about 10 s for the servers): a self-signed front certificate; a library of
    twelve made-up songs (three albums, each song a steady tone that names it); Navidrome
-   (`deluan/navidrome:0.64.2`) scanning it; the Nexus backend from an existing image (form 9,
+   (`deluan/navidrome:0.64.2`) scanning it; the Nexus backend from an existing image (form 10,
    `NEXUS_LINKING=on`), set up with an admin and the walk account; the gate, the pacer and the
    live-line tap as user units; the nginx front.
 2. **Windows**: a copy of a template Wine home, the exe started under Xvfb in a container with
