@@ -117,7 +117,7 @@ fn plain(c: char) -> char {
 /// What two names that look alike have in common: what a person sees, not what is stored.
 fn key(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !joiner(*c)).map(plain).flat_map(char::to_lowercase).map(|c| match c {
-        // The letters of "host", and the commonest of a short name, as other alphabets draw
+        // The letters of "host" and of "you", and the commonest of a short name, as other alphabets draw
         // them. Each is here by its small letter, though for some only the capital is alike:
         // the Cyrillic and Greek capitals of `н` and `η` are drawn as "H".
         'а' | 'α' => 'a',
@@ -129,7 +129,8 @@ fn key(text: &str) -> String {
         'с' => 'c',
         'ѕ' | 'Ꮪ' | 'ꮪ' | 'ꓢ' | 'ꜱ' | 'ˢ' | 'ſ' => 's',
         'т' | 'τ' | 'Ꭲ' | 'ꭲ' | 'ꓔ' | 'ⲧ' | 'ᴛ' | 'ᵗ' => 't',
-        'у' | 'υ' => 'y',
+        'ս' | 'ᴜ' | 'ᵘ' | 'ꓴ' => 'u',
+        'у' | 'υ' | 'ү' | 'ʏ' | 'ʸ' | 'ꓬ' | 'ⲩ' => 'y',
         'х' | 'χ' => 'x',
         _ => c,
     }).collect()
@@ -137,11 +138,13 @@ fn key(text: &str) -> String {
 
 impl Label {
     /// A nickname from what was typed, or none if nothing of it can be seen or it would read
-    /// as the host's own label.
+    /// as the host's own label, or as the one the page gives to whoever is looking at it.
     pub fn typed(text: &str) -> Option<Self> {
         let name = clean(text, NAME_CHARS, NAME_BYTES);
         let letters: String = key(&name).chars().filter(|c| c.is_alphanumeric()).map(|c| if c == '0' { 'o' } else { c }).collect();
-        (!name.is_empty() && letters != "host").then_some(Self(name))
+        // (The small Greek upsilon is drawn as a "u", and its capital as a "Y": either is both.)
+        let kept = letters == "host" || letters.replace('u', "y") == "yoy";
+        (!name.is_empty() && !kept).then_some(Self(name))
     }
 
     /// This name, or the same with the first free number after it: "Sam (2)". `taken` is

@@ -47,11 +47,16 @@ li > button { flex: none; }
 .words { flex: 1 1 8.5rem; min-width: 0; }
 .cut { display: block; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
 .title { font-weight: 600; }
-.who { display: flex; gap: .3rem; min-width: 0; }
+/* (The spaces between its parts are there to be read and copied, and so they are what is seen.) */
+.who { display: flex; min-width: 0; position: relative; white-space: pre; }
+.who > .cut { white-space: pre; }
 .who > :not(.cut) { flex: none; }
-.who { white-space: nowrap; }
+.heard { clip-path: inset(50%); height: 1px; overflow: hidden; position: absolute; width: 1px; }
 .place { color: var(--soft); flex: none; min-width: 1.4rem; }
-.host { background: var(--accent); border-radius: .4rem; color: var(--on); flex: none; font-size: .8rem; font-weight: 700; padding: .1rem .5rem; }
+.host, .me, .gone { border: 1px solid var(--accent); border-radius: .4rem; flex: none; font-size: .8rem; font-weight: 700; padding: 0 .45rem; }
+.host { background: var(--accent); color: var(--on); }
+.me { color: var(--accent); }
+.gone { border-color: var(--line); border-style: dashed; font-weight: 400; }
 #song { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem .85rem; margin-top: .5rem; }
 #cover { background: var(--line); border-radius: .5rem; flex: none; height: 4.5rem; width: 4.5rem; }
 #told .title { font-size: 1.15rem; }
@@ -198,18 +203,26 @@ function part(tag, kind, ...children) {
   return it;
 }
 
+// "You" and "Someone who left" are marks, as the host's is, and no guest's name is ever in one. To
+// those who hear the page a name has "guest" before it, which no mark has.
+const YOU = () => part("span", "me", "You");
+const isMe = by => me !== null && by === me.participant;
+
 function pickedBy(name, by) {
-  if (me && by === me.participant) return "Picked by you";
-  return name === null ? "Picked by somebody who left" : person(name, by, "Picked by");
+  const who = isMe(by) ? [YOU()] : name === null ? [part("span", "gone", "Someone who left")] : named(name);
+  return part("span", "who", "Picked by ", ...who);
 }
 
+function person(name, by) {
+  return part("span", "who", ...(isMe(by) ? [YOU(), part("span", "", " "), ...parted(name)] : named(name)));
+}
+
+const named = name => [part("span", "heard", "guest "), ...parted(name)];
+
 // The number that tells one Sam from another is never cut off with the end of a long name.
-function person(name, by, before) {
+function parted(name) {
   const [, start, number] = /^(.*?)( \(\d+\))?$/s.exec(name);
-  const parts = before ? [before, own(start, "cut")] : [own(start, "cut")];
-  if (number) parts.push(own(number.trim()));
-  if (me && by === me.participant) parts.push("· you");
-  return part("span", "who", ...parts);
+  return number ? [own(start, "cut"), own(number)] : [own(start, "cut")];
 }
 
 function button(words, label, act) {
@@ -314,7 +327,7 @@ function drawPeople() {
   // Who hosts has no name here that a guest could take: the word has a place and a look of its own.
   const people = view ? [{ participant: 0 }, ...view.people] : [];
   list("people", people, person => person.participant, () => part("li", ""), (row, it) => {
-    row.replaceChildren(...(it.participant ? [person(it.name, it.participant)] : [part("span", "host", "Host"), "plays the music"]));
+    row.replaceChildren(...(it.participant ? [person(it.name, it.participant)] : [part("span", "host", "Host"), " plays the music"]));
   });
 }
 

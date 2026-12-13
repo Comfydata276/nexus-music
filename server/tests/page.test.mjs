@@ -822,6 +822,29 @@ test("a change lost with the connection is neither made twice nor forgotten", ()
   assert.match(old.said, /didn't say whether/);
 });
 
+test("what is said of a search is not taken for a change, nor of a change for a search", () => {
+  for (const why of ["read_again", "too_fast", "busy", "search_slow", "text", "search_unavailable"]) {
+    const browser = new Browser().joined().searched("One");
+    browser.tap("found", 0);
+    browser.enter("glass");
+    browser.pass(3 * GAP);
+    const [add, search] = [browser.all("add")[0], browser.all("search").at(-1)];
+    browser.told({ no: { why, n: search.n } });
+    assert.equal(browser.rows("found")[0][0], "Adding…", why);
+    browser.told(result(add.n, "added"));
+    assert.equal(browser.rows("found")[0][0], "Added", why);
+  }
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.enter("glass");
+  browser.pass(3 * GAP);
+  const before = browser.at.note.textContent;
+  browser.told({ no: { why: "too_fast", n: browser.all("add")[0].n } });
+  assert.equal(browser.at.note.textContent, before, "the search goes on as it was");
+  browser.found(["Glass"]);
+  assert.match(browser.at.found.textContent, /Glass/);
+});
+
 test("one's own songs can be taken back, and nobody else's", () => {
   const browser = new Browser().joined();
   browser.told(view(2, { picks: [pick("One", 2), pick("Two", 1), pick("Three", 2, "Sam (2)")] }));
@@ -867,9 +890,9 @@ test("titles and names are text, each with its own direction", () => {
   const [title, artist, name] = ["<b>שיר</b>", "Band & Co", "<img src=x> (2)"];
   browser.told(view(2, { state: "playing", now: playing({ title, artist, by: 2, name }), picks: [pick(title, 2, name)], people: [{ participant: 2, name }] }));
   const apart = element => element.named("bdi").map(child => child.textContent);
-  assert.deepEqual(apart(browser.at.told), [title, artist, "<img src=x>", "(2)"]);
-  assert.deepEqual(apart(browser.at.picks), [title, "Band", "<img src=x>", "(2)"]);
-  assert.deepEqual(apart(browser.at.people), ["<img src=x>", "(2)"]);
+  assert.deepEqual(apart(browser.at.told), [title, artist, "<img src=x>", " (2)"]);
+  assert.deepEqual(apart(browser.at.picks), [title, "Band", "<img src=x>", " (2)"]);
+  assert.deepEqual(apart(browser.at.people), ["<img src=x>", " (2)"]);
   const made = new Set([...Object.values(browser.at)].flatMap(element => [...element.all()].map(one => one.tag)));
   assert.ok(!made.has("b") && !made.has("img"));
   assert.doesNotMatch(SCRIPT, /innerHTML|outerHTML|insertAdjacent|document\.write|DOMParser|eval\(|Function\(|srcdoc/);
@@ -899,13 +922,37 @@ test("the number that tells two of one name apart is never cut off", () => {
   const name = "A very long name in (2)";
   browser.told(view(2, { people: [{ participant: 1, name: "Sam" }, { participant: 2, name }] }));
   const [, sam, other] = browser.at.people.children.map(row => row.named("bdi"));
-  assert.deepEqual(other.map(part => [part.className, part.textContent]), [["cut", "A very long name in"], ["", "(2)"]]);
+  assert.deepEqual(other.map(part => [part.className, part.textContent]), [["cut", "A very long name in"], ["", " (2)"]]);
   assert.equal(sam.length, 1);
   // Of one's own it says that they are.
   browser.told(view(3, { picks: [pick("One", 1), pick("Two", 2, name), pick("Three", 3, null)] }));
   const by = browser.at.picks.children.map(row => row.by.textContent);
-  assert.deepEqual(by, ["Picked by you", "Picked byA very long name in(2)", "Picked by somebody who left"]);
-  assert.match(browser.at.people.children[1].textContent, /Sam· you$/);
+  assert.deepEqual(by, ["Picked by You", "Picked by guest A very long name in (2)", "Picked by Someone who left"]);
+  assert.match(browser.at.people.children[1].textContent, /^You Sam$/);
+});
+
+// Three names that would read as the page's own words. (The server refuses the first.)
+test("no name a guest can take reads as the page's own marks", () => {
+  const marks = element => [...element.all()].filter(one => /^(me|gone|host)$/.test(one.className)).map(one => [one.className, one.textContent]);
+  const browser = new Browser().joined();
+  const names = ["you", "Sam · you", "somebody who left"];
+  const people = [{ participant: 1, name: "Sam" }, ...names.map((name, n) => ({ participant: n + 2, name }))];
+  const picks = [pick("Mine", 1), ...names.map((name, n) => pick("Theirs " + n, n + 2, name)), pick("Left", 9, null)];
+  browser.told(view(2, { people, picks }));
+  assert.deepEqual(browser.at.people.children.map(marks), [[["host", "Host"]], [["me", "You"]], [], [], []]);
+  assert.deepEqual(browser.at.picks.children.map(marks), [[["me", "You"]], [], [], [], [["gone", "Someone who left"]]]);
+  names.forEach((name, n) => {
+    browser.told(view(n + 3, { state: "playing", now: playing({ by: n + 2, name }) }));
+    assert.deepEqual(marks(browser.at.told), [], name);
+  });
+  browser.told(view(9, { state: "playing", now: playing({ by: 1, name: "Sam" }) }));
+  assert.deepEqual(marks(browser.at.told), [["me", "You"]]);
+  browser.told(view(10, { state: "playing", now: playing({ by: 9, name: null }) }));
+  assert.deepEqual(marks(browser.at.told), [["gone", "Someone who left"]]);
+  // To one who hears the page every guest's name has a word before it that none of the marks has.
+  browser.told(view(11, { people, picks }));
+  assert.deepEqual(browser.at.people.children.map(row => row.textContent), ["Host plays the music", "You Sam", "guest you", "guest Sam · you", "guest somebody who left"]);
+  assert.deepEqual(browser.at.picks.children.map(row => row.by.textContent), ["Picked by You", "Picked by guest you", "Picked by guest Sam · you", "Picked by guest somebody who left", "Picked by Someone who left"]);
 });
 
 test("who hosts is marked by a place no guest has", () => {
