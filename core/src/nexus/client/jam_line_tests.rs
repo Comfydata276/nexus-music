@@ -170,8 +170,9 @@ fn the_jam_leaves_places_for_the_line_s_own() {
     assert!(matches!(client.waits_for_line(granted.unwrap(), at), Some(LineSend::Jam)));
 }
 
-/// With the line's own waiting without end (a volume key held), the Jam is let in about once a
-/// second: enough for its pulse, and the window is never overrun.
+/// With the line's own waiting without end (a volume key held), the Jam is let in as often as its
+/// own pace lets it say anything then (two in 1,250 ms) or little less, so that a guest's search is answered in
+/// its two seconds. The line keeps five of its seven places, and the window is never overrun.
 #[test]
 fn the_jam_is_not_shut_out_by_a_line_that_never_rests() {
     let (mut client, scope, line) = judged();
@@ -197,8 +198,8 @@ fn the_jam_is_not_shut_out_by_a_line_that_never_rests() {
         }
     }
     // (The first few find the window empty.)
-    let waits = jams.windows(2).map(|two| two[1] - two[0]);
-    assert!(waits.clone().all(|wait| wait <= 1_050) && waits.skip(4).all(|wait| wait >= 900), "{jams:?}");
+    let mut waits = jams.windows(2).map(|two| two[1] - two[0]).skip(4);
+    assert!(jams.len() > 12 && waits.all(|wait| (550..=800).contains(&wait)), "{jams:?}");
     assert!(own >= 50, "{own}");
     for end in &writes {
         let within = writes.iter().filter(|at| **at <= *end && **at + 1_000 > *end).count();

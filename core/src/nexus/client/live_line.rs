@@ -28,7 +28,7 @@ const REPORT_TEXT_BYTES: usize = 192;
 // A Jam message (`docs/JAMS.md`) goes when nothing of the line's own waits, and leaves this many
 // places of the window for what comes next. One that has waited this long is let in between.
 const JAM_LEAVES: usize = 2;
-const JAM_PATIENCE_MS: u64 = 1_000;
+const JAM_PATIENCE_MS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
