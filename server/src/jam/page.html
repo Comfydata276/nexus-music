@@ -743,8 +743,8 @@ function seenAgain() {
   clearTimeout(hiding);
   hiding = 0;
   if (document.hidden || !proof || (stage !== "in" && stage !== "joining")) return;
-  if (socket && socket.readyState === 1 && stage === "in") return beat();
-  if (socket && socket.readyState === 0) return;
+  // (One it still has is asked within the second, by the clock.)
+  if (socket && socket.readyState < 2) return;
   tries = 0;
   comeBack(true);
 }

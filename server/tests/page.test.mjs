@@ -644,6 +644,15 @@ test("never more searches than the server takes in a minute, nor frames in a sec
   for (const line of browser.sockets) {
     line.times.forEach((time, n) => assert.ok(n < 4 || time - line.times[n - 4] >= 1_000, "five in a second"));
   }
+  const quick = new Browser().joined();
+  for (let n = 0; n < 8; n++) {
+    quick.enter("song " + n);
+    quick.pass(50);
+  }
+  quick.pass(3_000);
+  assert.equal(quick.all("search").length, 8);
+  const { times: sent } = quick.line;
+  sent.forEach((time, n) => assert.ok(n < 4 || time - sent[n - 4] >= 1_000, String(sent)));
   // One refused before the host heard of it uses nothing up.
   const busy = new Browser().joined();
   for (let n = 0; n < 14; n++) {
@@ -865,8 +874,8 @@ test("titles and names are text, each with its own direction", () => {
   assert.ok(!made.has("b") && !made.has("img"));
   assert.doesNotMatch(SCRIPT, /innerHTML|outerHTML|insertAdjacent|document\.write|DOMParser|eval\(|Function\(|srcdoc/);
   // An older state, come late, changes nothing.
-  browser.told(view(1));
-  assert.match(browser.at.told.textContent, /Band/);
+  browser.told(view(1, { state: "radio" }));
+  assert.ok(browser.at.state.hidden && browser.at.picks.children.length === 1);
 });
 
 // The server lets none through; the page would show none if it did.
