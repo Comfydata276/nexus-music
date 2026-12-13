@@ -67,7 +67,7 @@ pub enum Entry {
     Event(Event),
     /// The library's number for a pick that has its event already.
     Number { pick: SongId, song: Track },
-    /// `whole`: nothing is missing from it.
+    /// `whole`: nothing is missing from it, as far as the host itself knows.
     Over { why: Ending, whole: bool },
 }
 
@@ -77,6 +77,8 @@ pub(super) struct History {
     events: u64,
     /// The last of the host's notes that came.
     noted: u64,
+    /// The host has ended it, and everything it noted came.
+    finished: bool,
     /// Requests that have their event.
     known: HashSet<SongId>,
     /// Something is missing, and the host is to be told.
@@ -88,7 +90,7 @@ pub(super) struct History {
 
 impl History {
     pub fn new(jam: JamId) -> Self {
-        Self { jam, events: 0, noted: 0, known: HashSet::new(), holed: false, told: false, stopped: false }
+        Self { jam, events: 0, noted: 0, finished: false, known: HashSet::new(), holed: false, told: false, stopped: false }
     }
 
     pub fn joined(&mut self, participant: u64, name: Label) -> Option<Entry> {
@@ -107,8 +109,14 @@ impl History {
         (!self.stopped && participant <= HISTORY_PEOPLE).then_some(Entry::Gone { participant, why })
     }
 
+    /// The host's own end, and the number of the last thing it noted. Only by this is it known
+    /// that nothing is missing: with any other end the host may have had more to say.
+    pub fn ended(&mut self, last: Option<u64>) {
+        self.finished = last == Some(self.noted);
+    }
+
     pub fn over(&self, why: Ending) -> Option<Entry> {
-        (!self.stopped).then_some(Entry::Over { why, whole: !self.holed })
+        (!self.stopped).then_some(Entry::Over { why, whole: self.finished && !self.holed })
     }
 
     fn event(&mut self, event: Event) -> Option<Entry> {

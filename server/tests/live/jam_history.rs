@@ -109,7 +109,7 @@ async fn notes(host: &mut JamHost, n: u64, notes: Vec<Note>) {
 
 async fn end(host: &mut JamHost) {
     let run = host.run();
-    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 70, run, record: None })).await, ToHost::Done(_)));
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 70, run, record: None, last: None })).await, ToHost::Done(_)));
 }
 
 async fn page(rig: &Rig, run: &Started) -> String {
@@ -404,7 +404,7 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
         applied(&mut host, &apply, 5).await;
         sam.view(|view| view.picks.len() == 1).await;
         let run = host.run();
-        host.say(&FromHost::End(EndRun { ask: 70, run, record: None })).await;
+        host.say(&FromHost::End(EndRun { ask: 70, run, record: None, last: None })).await;
         loop {
             match host.told().await {
                 ToHost::Incomplete(_) => panic!("said twice"),

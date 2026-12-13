@@ -192,7 +192,7 @@ enum Say {
     Attach(u64),
     Remove(u64, u64),
     Replace(u64),
-    End(u64, RunId, Option<Box<app::Record>>),
+    End(u64, RunId, Option<Box<app::Record>>, Option<u64>),
     Applied(u64, SongId),
     Refused(u64, WhyNot),
     Matches { by: u64, query: u64, library: u64, found: Option<Upto<app::Song, FOUND_MAX>>, until: Time },
@@ -472,6 +472,8 @@ impl Host {
         let Some(end) = ends(event).filter(|_| self.starting || self.run.is_some()) else { return Vec::new() };
         let starting = self.not_started(NotStarted::Over(end.why));
         let begun = self.asked.iter().any(|asked| asked.what == What::Start);
+        // That a guest took a song back is in its answer alone.
+        let unsaid = self.answers.iter().any(|say| matches!(say, Say::Applied(..)));
         self.answers.clear();
         self.wishes.clear();
         self.asked.clear();
@@ -482,8 +484,9 @@ impl Host {
         let Some(run) = self.run.take() else { return starting };
         if end.tell && run.line == Line::Up {
             let ask = self.asks(What::Clear { again: false }, now);
-            let last = self.notes.last(run.id).filter(|_| self.recorded).map(Box::new);
-            self.wishes.push_back(Say::End(ask, run.id, last));
+            let record = self.notes.last(run.id).filter(|_| self.recorded).map(Box::new);
+            let last = self.recorded.then(|| self.notes.count(unsaid));
+            self.wishes.push_back(Say::End(ask, run.id, record, last));
         }
         self.requests.forget();
         self.finds.clear();
@@ -593,6 +596,9 @@ impl Host {
                 _ => self.answer(Say::Refused(op, WhyNot::Gone)),
             },
             (Some(Editing::Clear { mark }), did) => if did.is_ok() {
+                if let Some(pick) = self.requests.of(mark).map(|request| request.pick) {
+                    self.notes.never_began(pick);
+                }
                 self.requests.drop(mark);
             },
         }
@@ -758,7 +764,7 @@ impl Host {
                 Some(What::Check { again }) => match it.jam {
                     Some(jam) => {
                         let ask = self.asks(What::Clear { again }, now);
-                        self.wishes.push_back(Say::End(ask, jam.run, None));
+                        self.wishes.push_back(Say::End(ask, jam.run, None, None));
                         Vec::new()
                     }
                     None => self.cleared(again, now),
@@ -805,7 +811,7 @@ impl Host {
         if self.answered(it.ask, |what| what == What::Start).is_none() || !std::mem::take(&mut self.starting) {
             // An answer so late that it was given up: nobody is to join by this.
             let ask = self.asks(What::Clear { again: false }, now);
-            self.wishes.push_back(Say::End(ask, it.run, None));
+            self.wishes.push_back(Say::End(ask, it.run, None, None));
             return Vec::new();
         }
         self.requests.forget();
@@ -1160,6 +1166,12 @@ impl Host {
         if !self.is_recorded() {
             return;
         }
+        // Taken out of the queue, and what that means is yet to be said ([`Host::edited`]).
+        if let Some((_, Editing::Withdraw { mark, .. } | Editing::Clear { mark })) = self.editing
+            && self.queue.now.iter().map(|now| now.song.request).chain(self.queue.ahead.iter().map(|entry| entry.mark)).all(|there| there != mark)
+        {
+            return;
+        }
         let pick = self.number();
         let on = self.queue.now.as_ref().filter(|now| now.song.radio_url.is_empty()).zip(pick).map(|(now, pick)| On {
             turn: now.turn,
@@ -1219,7 +1231,7 @@ impl Host {
                 let face = Face::new(self.state(), &self.queue, self.number(), None, &self.measure, std::iter::empty(), |_| false);
                 FromHost::Start(app::Start { ask, draft, view: face.view(1, self.library, self.index.is_some(), &self.measure, now), record: self.recorded.then_some(NOTICE) })
             }
-            Say::End(ask, run, record) => FromHost::End(app::EndRun { ask, run, record: record.map(|record| *record) }),
+            Say::End(ask, run, record, last) => FromHost::End(app::EndRun { ask, run, record: record.map(|record| *record), last }),
             Say::Attach(ask) => {
                 let (run, proof, _) = run?;
                 FromHost::Attach(app::Attach { ask, run, proof, view: self.view(now)? })

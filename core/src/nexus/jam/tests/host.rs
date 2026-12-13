@@ -24,6 +24,8 @@ pub(super) struct Deck {
     turn: u64,
     /// The next edit it is asked for cannot be made.
     pub(super) stuck: bool,
+    /// The app hears of the queue without a song before it hears that the song was taken out.
+    pub(super) tells_first: bool,
     /// It says that it made the next, and did not.
     lies: bool,
 }
@@ -197,6 +199,10 @@ impl Party {
                 Do::Take { edit, mark } => {
                     let at = self.deck.entries.iter().position(|entry| entry.request == mark);
                     at.map(|at| self.deck.take_out(at));
+                    if self.deck.tells_first {
+                        let todo = self.host.player(self.deck.facts(), false, false, now);
+                        self.perform(todo);
+                    }
                     self.host.edited(edit, at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
                 }
                 Do::Search { query, text } => {

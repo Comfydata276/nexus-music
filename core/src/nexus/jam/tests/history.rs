@@ -161,9 +161,10 @@ impl Rig {
         self.seen.iter().filter(|effect| matches!(effect, Effect::Host { say: ToHost::Incomplete(_), .. })).count()
     }
 
-    fn end(&mut self) -> Vec<String> {
+    /// The host ends it, having noted so many things.
+    fn end(&mut self, last: u64) -> Vec<String> {
         self.kept.clear();
-        self.host(FromHost::End(app::EndRun { ask: 9, run: self.run, record: None }));
+        self.host(FromHost::End(app::EndRun { ask: 9, run: self.run, record: None, last: Some(last) }));
         read_out(&self.kept)
     }
 }
@@ -180,7 +181,7 @@ fn what_is_said_twice_is_written_once_and_what_is_missing_shows() {
     assert_eq!((rig.kept.len(), rig.told_incomplete()), (4, 1));
     rig.notes(9, vec![played(9)]);
     assert_eq!(rig.told_incomplete(), 1, "once");
-    assert_eq!(rig.end(), ["over Ended, not whole"]);
+    assert_eq!(rig.end(9), ["over Ended, not whole"]);
 
     // One that names a guest there never was is left out.
     let mut rig = Rig::recorded();
@@ -188,6 +189,129 @@ fn what_is_said_twice_is_written_once_and_what_is_missing_shows() {
     rig.kept.clear();
     rig.notes(1, vec![Note { by: Some(1), ..played(1) }, Note { by: Some(2), ..played(2) }]);
     assert_eq!((rig.kept.len(), rig.told_incomplete()), (1, 1));
+}
+
+/// The host's own end with the number of its last note, and no other, makes a history whole.
+#[test]
+fn only_the_hosts_own_end_makes_it_whole() {
+    let noted = || {
+        let mut rig = Rig::recorded();
+        // (So that the quiet does not end it.)
+        rig.fact(Fact::Seat(Some(seat(1, 1, true))));
+        rig.notes(1, vec![played(1), played(2)]);
+        rig
+    };
+    assert_eq!(noted().end(2), ["over Ended"]);
+    assert_eq!(noted().end(3), ["over Ended, not whole"], "the last was lost on the way");
+    let mut rig = Rig::recorded();
+    assert_eq!(rig.end(0), ["over Ended"]);
+    let mut rig = Rig::recorded();
+    rig.host(FromHost::End(app::EndRun { ask: 9, run: rig.run, record: None, last: None }));
+    assert_eq!(read_out(&rig.kept), ["began 1", "over Ended, not whole"], "it can not say");
+    // The last of them may come with it.
+    let mut rig = noted();
+    rig.kept.clear();
+    let record = Some(Record { run: rig.run, n: 3, notes: Upto::new(vec![played(3)]).unwrap() });
+    rig.host(FromHost::End(app::EndRun { ask: 9, run: rig.run, record, last: Some(3) }));
+    assert_eq!(read_out(&rig.kept), ["Played A song by - for -", "over Ended"]);
+
+    let device = DeviceId::new(1).unwrap();
+    for (fact, why) in [
+        (Fact::Closed { device, place: place(1), grace: false }, "HostLost"),
+        (Fact::Seat(Some(seat(2, 1, false))), "OtherDevice"),
+        (Fact::Car(device), "Car"),
+        (Fact::Leaving(device), "Left"),
+        (Fact::SignedOut(SessionId::new(1).unwrap()), "SignedOut"),
+        (Fact::Restored, "Restored"),
+    ] {
+        let mut rig = noted();
+        rig.kept.clear();
+        rig.fact(fact);
+        assert_eq!(read_out(&rig.kept), [format!("over {why}, not whole")]);
+    }
+    // The line did not come back; nothing was heard on it; nothing sounded; its time was up.
+    for (fact, ms, pulses, why) in [
+        (Some(Fact::Closed { device, place: place(1), grace: true }), GRACE_MS, false, "HostLost"),
+        (None, EXPIRE_MS, false, "HostLost"),
+        (Some(Fact::Seat(None)), QUIET_MS, true, "Quiet"),
+        (None, LASTS_MS, true, "TwelveHours"),
+    ] {
+        let mut rig = noted();
+        rig.kept.clear();
+        if let Some(fact) = fact {
+            rig.fact(fact);
+        }
+        rig.pass(ms, pulses);
+        assert_eq!(read_out(&rig.kept), [format!("over {why}, not whole")]);
+    }
+}
+
+/// What the app could not say any more: its line was away and there was more than it holds, or
+/// the line went with a note on it. Nothing need be noted after that for it to show.
+#[test]
+fn what_the_app_lost_shows_at_the_end() {
+    let end = |party: &mut Party| {
+        let todo = party.host.happened(Event::Pressed, party.rig.now);
+        party.perform(todo);
+        party.kept().pop().unwrap()
+    };
+    let away = |party: &mut Party| {
+        party.rig.fact(Fact::Closed { device: DeviceId::new(1).unwrap(), place: party.rig.who.place, grace: true });
+        let todo = party.host.disconnected(party.rig.now);
+        party.perform(todo);
+    };
+    let back = |party: &mut Party| {
+        party.rig.who.place = place(2);
+        let todo = party.host.connected(party.rig.now);
+        party.perform(todo);
+        party.settle();
+        assert!(party.host.is_on() && !party.host.is_away());
+    };
+    // Sixty of them wait while the line is away, and go when it is back; seventy do not.
+    for (many, whole) in [(30, "over Ended"), (35, "over Ended, not whole")] {
+        let mut party = Party::recorded();
+        party.play(&["A", "C"]);
+        let mut jo = party.join("Jo");
+        for id in ["D", "E"] {
+            party.add(&mut jo, id);
+        }
+        party.kept();
+        away(&mut party);
+        for _ in 0..many * 2 {
+            party.deck.entries.swap(party.deck.at + 1, party.deck.at + 2);
+            let todo = party.host.player(party.deck.facts(), true, false, party.rig.now);
+            party.perform(todo);
+        }
+        back(&mut party);
+        party.pass(20_000);
+        assert_eq!(end(&mut party), whole, "{many}");
+    }
+
+    // The last thing there was to say went on a line that was dead already.
+    let mut party = Party::recorded();
+    party.play(&["A", "C"]);
+    party.kept();
+    party.next();
+    party.kept();
+    party.reaches(60_000);
+    party.deck.turn_to(0);
+    let todo = party.host.player(party.deck.facts(), true, false, party.rig.now);
+    party.perform(todo);
+    let lost = loop {
+        let Some(said) = party.host.next(party.rig.now) else {
+            party.rig.now += 100;
+            continue;
+        };
+        if let FromHost::Record(record) = said {
+            break record;
+        }
+        party.rig.host(said);
+    };
+    assert!(!lost.notes.is_empty());
+    away(&mut party);
+    back(&mut party);
+    assert_eq!(party.rig.told_incomplete(), 0, "nobody knows yet");
+    assert_eq!(end(&mut party), "over Ended, not whole");
 }
 
 /// The line may go with a note on it, or with the word that it is not whole.
@@ -244,7 +368,7 @@ fn a_full_history_stops_and_the_jam_does_not() {
     rig.say(first.conn, FromGuest::Leave(Default::default()));
     rig.notes(1, vec![played(1)]);
     assert_eq!(read_out(&rig.kept), ["1 Left", "Played A song by - for -"]);
-    assert_eq!(rig.end(), ["over Ended, not whole"]);
+    assert_eq!(rig.end(1), ["over Ended, not whole"]);
 
     let mut rig = Rig::recorded();
     let jo = rig.join("Jo");
@@ -257,7 +381,7 @@ fn a_full_history_stops_and_the_jam_does_not() {
     rig.say(jo.conn, FromGuest::Leave(Default::default()));
     assert_eq!((rig.kept.len() as u64, rig.told_incomplete()), (HISTORY_EVENTS, 1));
     assert!(rig.live() && rig.try_join("Sam").is_ok());
-    assert!(rig.end().is_empty(), "it stays as one with no end");
+    assert!(rig.end(HISTORY_EVENTS + 1).is_empty(), "it stays as one with no end");
 }
 
 /// One failed write, and nothing more of that Jam is written or tried.
@@ -275,7 +399,7 @@ fn what_could_not_be_written_ends_the_history_and_not_the_jam() {
     rig.kept.clear();
     rig.join("Jo");
     rig.notes(1, vec![played(1)]);
-    assert!(rig.kept.is_empty() && rig.end().is_empty());
+    assert!(rig.kept.is_empty() && rig.end(1).is_empty());
 
     // One the host has deleted while it is on is not said to be missing anything.
     let mut rig = Rig::recorded();
@@ -355,6 +479,37 @@ fn nothing_is_made_up() {
     party.perform(todo);
     party.next();
     assert_eq!(party.kept(), ["Skipped E by - for 1", "Played F by - for 1"]);
+}
+
+/// Asked for while nothing played, so that the player stood on it, and gone before it began.
+#[test]
+fn what_never_began_was_not_skipped() {
+    let stood_on = || {
+        let mut party = Party::recorded();
+        let mut jo = party.join("Jo");
+        party.add(&mut jo, "D");
+        let d = party.host.requests()[0].pick;
+        let Some(Do::Play(song)) = party.host.play(d) else { panic!("it waits") };
+        (party.deck.entries, party.deck.at) = (vec![*song, track("C")], 0);
+        party.deck.turn_to(0);
+        let todo = party.host.carried(party.deck.facts(), false, party.rig.now);
+        party.perform(todo);
+        party.kept();
+        assert_eq!(party.host.requests().len(), 1, "it waits, and the player is on it");
+        (party, jo, d)
+    };
+    for app_tells_first in [false, true] {
+        let (mut party, mut jo, d) = stood_on();
+        party.deck.tells_first = app_tells_first;
+        assert_eq!(party.take_back(&mut jo, d), Outcome::Withdrawn);
+        assert_eq!(party.kept(), ["Withdrawn D by 1 for 1"], "{app_tells_first}");
+
+        let (mut party, _, d) = stood_on();
+        party.deck.tells_first = app_tells_first;
+        let todo = party.host.clear(d, party.rig.now);
+        party.perform(todo);
+        assert_eq!(party.kept(), ["HostRemoved D by 0 for 1"], "{app_tells_first}");
+    }
 }
 
 #[test]

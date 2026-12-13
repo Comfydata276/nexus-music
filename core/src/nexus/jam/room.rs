@@ -426,6 +426,13 @@ impl Room {
         turn.out.extend(history.noted(record, |by| by <= last).into_iter().map(|entry| Effect::Keep { account, jam, entry }));
     }
 
+    /// The host's own end, and the number of the last it had for the history.
+    pub fn ended(&mut self, last: Option<u64>) {
+        if let Some(history) = &mut self.history {
+            history.ended(last);
+        }
+    }
+
     /// Something happened to the host's line or seat. `Some` ends the run.
     pub fn happened(&mut self, turn: &mut Turn<'_>, fact: Fact) -> Option<Ending> {
         if let Fact::Seat(seat) = fact {

@@ -104,10 +104,21 @@ impl Notes {
     /// A guest took this back: the server knows.
     pub(super) fn taken_back(&mut self, pick: SongId) {
         self.list.retain(|note| note.pick != pick);
+        self.never_began(pick);
+    }
+
+    /// It went off the list while the player only stood on it: it was not skipped.
+    pub(super) fn never_began(&mut self, pick: SongId) {
+        self.on.take_if(|was| was.note.pick == pick && !was.heard);
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.unsent.is_empty()
+    }
+
+    /// The number of the newest, and one more with something that was never noted.
+    pub(super) fn count(&self, more: bool) -> u64 {
+        self.last + u64::from(more)
     }
 
     /// The newest of what is unsent, to go with the word that the Jam is over. Older ones there

@@ -372,6 +372,7 @@ impl Hall {
         if let Some(record) = end.record {
             room.noted(turn, record);
         }
+        room.ended(end.last);
         self.end(turn, who.account, Ending::Ended, false);
         Ok(Some(ToHost::Done(app::Done { ask: end.ask, run: end.run })))
     }

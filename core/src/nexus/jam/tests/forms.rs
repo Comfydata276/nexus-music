@@ -23,6 +23,11 @@ fn the_words_of_the_document_are_the_words_on_the_wire() {
     let Ok(ClientFrame::Jam(carried)) = ClientFrame::read(frame.bytes()) else { panic!("a Jam frame") };
     assert_eq!(FromHost::read(carried.bytes()), Ok(start));
 
+    let end = FromHost::End(app::EndRun { ask: 3, run: RunId::from_bytes([1; 16]), record: None, last: Some(7) });
+    assert_eq!(std::str::from_utf8(end.encode().unwrap().bytes()).unwrap(),
+        r#"{"v":1,"end":{"ask":3,"run":"01010101010101010101010101010101","record":null,"last":7}}"#);
+    assert!(FromHost::read(&envelope(r#""end":{"ask":3,"run":"01010101010101010101010101010101","record":null}"#)).is_err());
+
     let add = FromGuest::Add(guest::Add { n: 1, run: RunId::from_bytes([1; 16]), generation: 1, handle: handle(2) });
     assert_eq!(std::str::from_utf8(add.encode().unwrap().bytes()).unwrap(),
         r#"{"add":{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202"}}"#);

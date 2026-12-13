@@ -187,8 +187,10 @@ object!(Remove { ask: u64, run: RunId, participant: u64 } check(it) { whole(&[it
 object!(Replace { ask: u64, run: RunId, generation: u64 } check(it) { whole(&[it.ask]) });
 object!(
     /// With the last there is for the history, if one is kept: there will be no other message.
-    EndRun { ask: u64, run: RunId, record: Option<Record> }
-    check(it) { whole(&[it.ask])?; sure(it.record.as_ref().is_none_or(|record| record.run == it.run)) }
+    /// `last` is the number of the newest note there has been, 0 with none: by it the server
+    /// knows whether it has them all. Null: the host has no history of this Jam, or lost it.
+    EndRun { ask: u64, run: RunId, record: Option<Record>, last: Option<u64> }
+    check(it) { whole(&[it.ask, it.last.unwrap_or(0)])?; sure(it.record.as_ref().is_none_or(|record| record.run == it.run)) }
 );
 
 words!(

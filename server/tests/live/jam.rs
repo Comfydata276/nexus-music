@@ -392,7 +392,7 @@ async fn a_jam_from_silence_to_the_first_song_and_its_end() {
     assert_eq!((view.state, view.now.unwrap().song), (State::Playing, SongId::from_bytes([10; 16])));
 
     let invitation = started.link.invitation();
-    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 50, run, record: None })).await, ToHost::Done(done) if done.ask == 50));
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 50, run, record: None, last: None })).await, ToHost::Done(done) if done.ask == 50));
     assert_eq!(sam.closed().await, Closing::Ended);
     assert!(matches!(rig.jams().open(&invitation), Err(guest::Why::Unavailable)));
     assert_eq!(rig.jams().totals(), (0, 0));
@@ -414,7 +414,7 @@ async fn an_end_takes_back_what_was_on_its_way_to_the_host() {
     let run = host.run();
     // Ann's waits behind Sam's, at the server. The end comes before either is answered.
     ann.line.say(FromGuest::Search(guest::Ask { n: 1, text: Typed::new("lake") }));
-    host.say(&FromHost::End(EndRun { ask: 50, run, record: None })).await;
+    host.say(&FromHost::End(EndRun { ask: 50, run, record: None, last: None })).await;
     for guest in [&sam, &ann] {
         assert_eq!(guest.closed().await, Closing::Ended);
         guest.line.say(FromGuest::Read(guest::Read { n: None }));
@@ -438,7 +438,7 @@ async fn managing_is_the_hosts_alone() {
     for index in [1, 2] {
         let mut other = rig.open_jam(index).await;
         assert!(!other.has_one().await);
-        for said in [FromHost::End(EndRun { ask: 1, run, record: None }), FromHost::Remove(Remove { ask: 1, run, participant: 1 }), FromHost::Replace(Replace { ask: 1, run, generation: 1 })] {
+        for said in [FromHost::End(EndRun { ask: 1, run, record: None, last: None }), FromHost::Remove(Remove { ask: 1, run, participant: 1 }), FromHost::Replace(Replace { ask: 1, run, generation: 1 })] {
             assert!(matches!(other.ask(said).await, ToHost::No(no) if no.why == Why::NoJam));
         }
         assert_eq!(other.attach(run, started.proof).await.err(), Some(Why::NoJam));
