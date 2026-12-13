@@ -215,7 +215,7 @@ struct Looking {
 }
 
 pub struct Host {
-    random: Box<dyn FnMut(&mut [u8]) -> bool>,
+    random: Box<dyn FnMut(&mut [u8]) -> bool + Send>,
     run: Option<Run>,
     starting: bool,
     last_ask: u64,
@@ -256,7 +256,7 @@ pub struct Row {
 
 impl Host {
     /// `random` fills the bytes it is given, or says that it could not.
-    pub fn new(random: impl FnMut(&mut [u8]) -> bool + 'static) -> Self {
+    pub fn new(random: impl FnMut(&mut [u8]) -> bool + Send + 'static) -> Self {
         Self {
             random: Box::new(random),
             run: None,
@@ -583,7 +583,7 @@ impl Host {
         }
         // What nobody waits for any more is not worth its place on the line.
         self.answers.retain(|say| !matches!(say, Say::Matches { until, .. } if now >= *until));
-        let kind = if self.answers.is_empty() { Kind::Own } else { Kind::Answer };
+        let kind = if self.has_answer() { Kind::Answer } else { Kind::Own };
         if self.pace.opens(kind, now) > now {
             return None;
         }
@@ -595,13 +595,18 @@ impl Host {
         Some(said)
     }
 
+    /// The word that the Jam is over goes at once too: the line may close behind it.
+    fn has_answer(&self) -> bool {
+        !self.answers.is_empty() || matches!(self.wishes.front(), Some(Say::End(..)))
+    }
+
     /// When there is next anything to do, by [`Host::tick`] or [`Host::next`].
     pub fn due(&self, now: Time) -> Option<Time> {
         let line = self.run.as_ref().and_then(|run| match run.line {
             Line::Up => None,
             Line::Back(until) | Line::Down(until) => Some(until),
         });
-        let answer = (!self.answers.is_empty()).then(|| self.pace.opens(Kind::Answer, now));
+        let answer = self.has_answer().then(|| self.pace.opens(Kind::Answer, now));
         let own = !self.wishes.is_empty() || self.is_up() && (self.is_stale() || self.has_cover());
         let own = own.then(|| self.pace.opens(Kind::Own, now));
         let pulse = self.run.as_ref().filter(|_| self.is_up()).map(|run| run.pulse_at.max(self.pace.opens(Kind::Own, now)));

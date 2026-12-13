@@ -1394,3 +1394,39 @@ fn no_forty_first_waits_whoever_asks() {
     }
     assert_eq!(party.host.requests().len(), PICKS);
 }
+
+/// The line may be closed the moment after: a sign-out, or the app put down.
+#[test]
+fn the_word_that_it_is_over_waits_for_nothing_of_the_jams_own() {
+    let mut party = Party::playing();
+    party.host.remove(1, party.rig.now);
+    party.host.remove(2, party.rig.now);
+    while party.host.next(party.rig.now).is_some() {}
+    party.host.replace_link(party.rig.now);
+    assert!(party.host.next(party.rig.now).is_none(), "the Jam's own wait their turn");
+    party.host.happened(Event::Quit, party.rig.now);
+    assert_eq!(party.host.due(party.rig.now), Some(party.rig.now));
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::End(_))));
+}
+
+#[test]
+fn only_the_judges_own_word_gives_the_place_to_play_to_anybody() {
+    use crate::link::host::{Heard, Rule};
+    use crate::nexus::client::LineId;
+    use crate::nexus::line::{Act, Word};
+    let on = LineId { account_generation: 1, line_generation: 1 };
+    let device = |id| DeviceId::new(id).unwrap();
+    let mut rule = Rule::new(device(1));
+    assert_eq!(Place::of(&rule), Place::Nobody);
+    rule.activate(Act::new(5).unwrap(), 10, true, false);
+    rule.sounding(true);
+    assert_eq!(Place::of(&rule), Place::Nobody, "begun here, and not judged");
+    rule.heard(Heard::Ready(on), 11);
+    for (n, host, seat) in [(1, None, Place::Nobody), (2, Some(1), Place::Mine), (3, Some(2), Place::Other), (4, None, Place::Nobody)] {
+        let word = Word { n, device: host.map(device), act: host.and_then(Act::new), away: false, car: false, seen: 0 };
+        rule.heard(Heard::Word { line: on, word }, 12 + n);
+        assert_eq!(Place::of(&rule), seat, "word {n}");
+    }
+    rule.heard(Heard::Closed(on), 20);
+    assert_eq!(Place::of(&rule), Place::Nobody);
+}

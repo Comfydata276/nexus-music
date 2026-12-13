@@ -3,6 +3,7 @@
 //! it, so nothing else can be shown by mistake.
 
 use super::requests::{Queue, Request};
+use crate::link::host::{Authority, Rule};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::app::{HostView, Mode, Now, Pick, Playing};
 use crate::nexus::jam::form::Upto;
@@ -26,6 +27,18 @@ pub enum Seat {
     Nobody,
     Mine,
     Other,
+}
+
+impl Seat {
+    /// By the judge's own word: what this device has begun and the judge has not said is
+    /// nobody's yet, and so is everything while there is no word.
+    pub fn of(rule: &Rule) -> Self {
+        match rule.authority() {
+            Authority::Host { device, .. } if rule.me() == Some(device) => Self::Mine,
+            Authority::Host { .. } => Self::Other,
+            Authority::Nobody | Authority::Unknown => Self::Nobody,
+        }
+    }
 }
 
 /// A place in the song further than this from where the last told one would be by now is told
