@@ -112,7 +112,7 @@ impl Heard {
         match effect {
             HostLineEffect::Word { line, word } => Some(Heard::Word { line, word }),
             HostLineEffect::Judging { line, status: LineJudging::Unsupported } => Some(Heard::NotJudging(line)),
-            HostLineEffect::Judging { .. } => None,
+            HostLineEffect::Judging { .. } | HostLineEffect::Jams { .. } | HostLineEffect::Jam { .. } => None,
         }
     }
 }

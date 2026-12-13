@@ -4,6 +4,7 @@
 use super::*;
 use crate::link::host::{ClaimHold, RivalRetirements, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
 use crate::link::message::{LikeHint, LiveState, PlaylistHint};
+use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, app::ToHost};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -24,6 +25,10 @@ const LEAVE_BEFORE_MS: u64 = 2_000;
 const MAX_UNSEEN_REPORTS: usize = line::MAX_MESSAGES_PER_SECOND * (REPORT_WITHIN_MS as usize / 1_000);
 // A Sound has two u64s, an optional u64 age, and five booleans.
 const REPORT_TEXT_BYTES: usize = 192;
+// A Jam message (`docs/JAMS.md`) goes when nothing of the line's own waits, and leaves this many
+// places of the window for what comes next. One that has waited this long is let in between.
+const JAM_LEAVES: usize = 2;
+const JAM_PATIENCE_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +109,9 @@ pub enum HostLineEvent {
         report: LineReport,
     },
     Report { scope: AppScope, report: LineReport },
+    /// The Jam on this device has something to say on this line. Said once or many times, it
+    /// is given one [`LineSend::Jam`], and asks again for the next.
+    Jam { line: LineId },
     /// No write was attempted. Return unused grants before requesting another.
     NotWritten { permit: LinePermit },
     /// The worker finished writing the report to the socket.
@@ -124,6 +132,13 @@ pub enum LineJudging {
 pub enum HostLineEffect {
     Judging { line: LineId, status: LineJudging },
     Word { line: LineId, word: line::Word },
+    /// The line was opened for Jams, and is judged: the device may host from here until the
+    /// line's `Cancel`.
+    #[serde(skip)]
+    Jams { line: LineId },
+    /// What the server said to the Jam on this device.
+    #[serde(skip)]
+    Jam { line: LineId, said: Box<ToHost> },
 }
 
 /// A report granted to the socket writer. Core records any claim at this grant.
@@ -300,6 +315,10 @@ pub enum LineSend {
     Upgrade(LineOpening),
     Text(Hidden),
     Report { body: Hidden, write: LineReportWrite },
+    /// Write what the Jam has to say now, if it still has anything: made at this moment, it is
+    /// never out of date.
+    #[serde(skip)]
+    Jam,
     // The local JSON adapter retains its text field and gets a write deadline beside it.
     #[serde(untagged)]
     Ask { #[serde(rename = "text")] body: Hidden, write_by_ms: u64 },
@@ -351,6 +370,15 @@ struct Conn {
     backend: Option<BackendId>,
     state: ConnState,
     host: Option<HostSocket>,
+    /// It was opened for Jams.
+    jams: bool,
+}
+
+/// The Jam's place among what waits to be written.
+struct JamTurn {
+    permit: LinePermit,
+    since: u64,
+    offered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -639,6 +667,9 @@ pub(super) struct LiveLine {
     connection: Option<Conn>,
     rival_retirements: RivalRetirements,
     frames: Vec<PendingFrame>,
+    /// This app hosts Jams where the server does. One that never says so is shown nothing of them.
+    hosts_jams: bool,
+    jam: Option<JamTurn>,
     // The relay's window follows the device across connection replacements.
     ordinary_writes: VecDeque<u64>,
     next_report_at: u64,
@@ -735,6 +766,7 @@ impl LiveLine {
             self.cancelled = Some(connection.id);
         }
         self.discard_frames(|_| true);
+        self.jam = None;
         self.ordinary_waited = false;
         self.attempt = false;
         self.reopen_at = None;
@@ -755,7 +787,7 @@ impl LiveLine {
 
     fn ordinary_places(&self, at: u64) -> usize {
         let spent = self.ordinary_writes.iter().filter(|&&sent| sent.saturating_add(WRITE_WINDOW_MS) > at).count();
-        let offered = self.frames.iter().filter(|frame| frame.offered).count();
+        let offered = self.frames.iter().map(|frame| frame.offered).chain(self.jam.iter().map(|jam| jam.offered)).filter(|is| *is).count();
         ORDINARY_WRITE_LIMIT.saturating_sub(spent + offered)
     }
 
@@ -782,6 +814,26 @@ impl LiveLine {
         self.ordinary_waited = waiting > places;
     }
 
+    /// The Jam's turn comes after all that waits of the line's own; with `impatient`, before it,
+    /// if it has waited long enough.
+    fn offer_jam(&mut self, impatient: bool, effects: &mut Vec<LineEffect>) {
+        let at = self.at_ms;
+        let places = self.ordinary_places(at);
+        let others = self.frames.iter().any(|frame| !frame.offered);
+        let Some(jam) = self.jam.as_mut().filter(|jam| !jam.offered) else { return };
+        if if impatient { places > 0 && at >= jam.since.saturating_add(JAM_PATIENCE_MS) } else { places > JAM_LEAVES && !others } {
+            jam.offered = true;
+            effects.push(LineEffect::Send { permit: jam.permit });
+        }
+    }
+
+    fn jam_due(&self, at: u64) -> Option<u64> {
+        let jam = self.jam.as_ref().filter(|jam| !jam.offered)?;
+        let patience = Some(jam.since.saturating_add(JAM_PATIENCE_MS)).filter(|due| *due > at);
+        let place = self.ordinary_writes.iter().map(|sent| sent.saturating_add(WRITE_WINDOW_MS)).find(|due| *due > at);
+        [patience, place].into_iter().flatten().min().or_else(|| Some(at.saturating_add(PRESSURE_SPACING_MS)))
+    }
+
     fn ordinary_due(&self, at: u64) -> Option<u64> {
         if self.frames.iter().all(|frame| frame.offered) {
             return None;
@@ -794,7 +846,7 @@ impl LiveLine {
         } else {
             at.saturating_add(1)
         };
-        let in_writer = self.frames.iter().any(|frame| frame.offered);
+        let in_writer = self.frames.iter().any(|frame| frame.offered) || self.jam.as_ref().is_some_and(|jam| jam.offered);
         let spaced = if !self.ordinary_waited { 0 }
             else if in_writer { at.saturating_add(PRESSURE_SPACING_MS) }
             else { self.pressure_due() };
@@ -1111,7 +1163,8 @@ impl Client {
         effects.extend(self.take_line_deliveries());
         if let Some(line) = self.take_line_cancellation() {
             effects.retain(|effect| !matches!(effect,
-                LineEffect::Host(HostLineEffect::Word { line: stale, .. } | HostLineEffect::Judging { line: stale, .. }) if *stale == line));
+                LineEffect::Host(HostLineEffect::Word { line: stale, .. } | HostLineEffect::Judging { line: stale, .. }
+                    | HostLineEffect::Jams { line: stale } | HostLineEffect::Jam { line: stale, .. }) if *stale == line));
             effects.insert(0, LineEffect::Cancel { line });
         }
     }
@@ -1125,6 +1178,19 @@ impl Client {
         )
     }
 
+    /// This app can host a Jam, where the server offers them. Until it says so nothing is asked
+    /// of the server about them and nothing said.
+    pub fn host_jams(&mut self) {
+        self.line.hosts_jams = true;
+    }
+
+    /// Whether the server of the account signed in here offers Jams, as it last said.
+    pub fn offers_jams(&self) -> bool {
+        let Some(backend) = self.app_session().map(|session| session.scope.backend) else { return false };
+        self.line.hosts_jams && self.live.as_ref().and_then(|live| live.saved.as_ref())
+            .is_some_and(|saved| self.jams_hello.iter().any(|(at, id)| *at == saved.nexus && *id == backend))
+    }
+
     fn line_online(&self) -> bool {
         !self.line_network_down && self.app_session().is_some_and(|now| !now.offline && now.verified)
     }
@@ -1132,8 +1198,12 @@ impl Client {
     pub(super) fn heard_line_hello(&mut self, origin: &str, hello: &proto::Hello) {
         let supports = hello.does(proto::HAS_LIVE) && hello.does(proto::HAS_ACCOUNTS) && hello.speaks.meets(&SPEAKS);
         self.line_hello.retain(|(at, _)| at != origin);
+        self.jams_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
+            if hello.does(HAS_JAMS) {
+                self.jams_hello.push((origin.to_owned(), hello.id));
+            }
         }
         if self.active_identity().as_ref().is_some_and(|(at, expected)| at == origin && *expected == hello.id)
             && self.confirmed(origin) == Some(hello.id)
@@ -1189,6 +1259,9 @@ impl Client {
         self.expire_quiet_origins();
         let current = self.active_origin().map(|origin| self.epoch(origin));
         let confirmed = self.active_confirmed();
+        let offers_jams = self.offers_jams();
+        // (Given back whatever comes of it: the Jam asks again.)
+        let jam = self.line.jam.take_if(|jam| jam.offered && jam.permit == permit).is_some();
         let policy = self.line.policy.as_ref()?;
         let conn = self.line.connection.as_mut()?;
         if let Some(host) = &mut conn.host {
@@ -1243,9 +1316,13 @@ impl Client {
                 let origin = NexusOrigin::typed(&saved.nexus).ok()?;
                 let https = origin.call(line::LIVE).ok()?.wire();
                 let one_host = conn.host.is_some();
+                conn.jams = one_host && offers_jams;
                 let mut headers = line::head_headers(&self.head()?).to_vec();
                 if one_host {
                     headers.push((line::HOST_HEADER, line::HOST_VALUE.to_owned()));
+                }
+                if one_host && offers_jams {
+                    headers.push((JAM_HEADER, JAM_VALUE.to_owned()));
                 }
                 Some(LineSend::Upgrade(LineOpening {
                     method: line::METHOD,
@@ -1254,6 +1331,14 @@ impl Client {
                     headers,
                     deadline_ms,
                 }))
+            }
+            ConnState::Ready { heard, sent, .. } if jam => {
+                if !allowed_at_write || at_ms >= heard.saturating_add(line::SILENCE_MS) {
+                    return None;
+                }
+                *sent = at_ms;
+                self.line.note_ordinary_write(at_ms);
+                Some(LineSend::Jam)
             }
             ConnState::Ready { places, heard, sent, .. } => {
                 let index = self.line.frames.iter().position(|frame| frame.offered && frame.permit == permit)?;
@@ -1366,6 +1451,7 @@ impl Client {
             LineEvent::Host(HostLineEvent::Report { scope, .. }) =>
                 self.app_session().is_some_and(|session| session.scope.same_session(*scope)),
             LineEvent::Host(HostLineEvent::NotWritten { permit } | HostLineEvent::Written { permit }) => self.line.accepts(permit.line),
+            LineEvent::Host(HostLineEvent::Jam { line }) => self.line.accepts(*line),
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
             | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
@@ -1388,6 +1474,14 @@ impl Client {
                     self.line.configure(Policy { scope, steering: true, sharing, until: eligible_until_ms, report: Some(report.normalized()) }, cursors);
                 }
                 LineEvent::Host(HostLineEvent::Report { report, .. }) => self.line.update_report(report.normalized()),
+                LineEvent::Host(HostLineEvent::Jam { line }) => {
+                    if self.line_is_live(line, at_ms) && self.peer_mode_ready() && self.line.jam.is_none()
+                        && self.line.connection.as_ref().is_some_and(|conn| conn.jams)
+                        && let Some(serial) = self.line.serial()
+                    {
+                        self.line.jam = Some(JamTurn { permit: LinePermit { line, serial }, since: self.line.at_ms, offered: false });
+                    }
+                }
                 LineEvent::Host(HostLineEvent::NotWritten { permit }) => {
                     if let Some(host) = self.line.host_mut() {
                         host.not_written(permit);
@@ -1582,9 +1676,15 @@ impl Client {
     }
 
     fn line_text(&mut self, body: AnswerBody, given: &Given, update: &mut LineUpdate) {
-        let Ok(frame) = ServerFrame::read(&body.0) else {
-            self.line.lost(given, Lost::Failed, 0);
-            return;
+        let jams = self.line.connection.as_ref().is_some_and(|conn| conn.jams && matches!(conn.state, ConnState::Ready { .. }));
+        let frame = match ServerFrame::read(&body.0) {
+            Ok(frame) => frame,
+            // A Jam's message that cannot be read is nothing to the line, which heard it.
+            Err(_) if jams && line::Envelope::meant(&body.0) => ServerFrame::Heartbeat {},
+            Err(_) => {
+                self.line.lost(given, Lost::Failed, 0);
+                return;
+            }
         };
         // The claim the line holds, for its hold's anchor at the first word (C32).
         let claim = self.line.policy.as_ref().and_then(|policy| policy.report).and_then(|report| report.held_claim());
@@ -1663,6 +1763,9 @@ impl Client {
                     host.owe(at);
                     host.note_claim(at, claim);
                     update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
+                    if jams {
+                        update.effects.push(LineEffect::Host(HostLineEffect::Jams { line: id }));
+                    }
                 }
                 host.acknowledge(word.seen);
                 let covered = claim.is_some_and(|act| host.covers_claim(act, word.seen));
@@ -1698,8 +1801,11 @@ impl Client {
             ServerFrame::Reply(reply) if peer_ready => update.effects.push(LineEffect::Delivery { line: id, reply }),
             ServerFrame::Reply(_) => {}
             ServerFrame::End(_) | ServerFrame::Heartbeat {} => {}
-            // This client never asks for Jams, so it is sent none (the Windows slice opts in).
-            ServerFrame::Jam(_) => self.line.lost(given, Lost::Failed, 0),
+            // A line that was not opened for Jams is sent none of them.
+            ServerFrame::Jam(_) if !jams => self.line.lost(given, Lost::Failed, 0),
+            ServerFrame::Jam(envelope) => if let Ok(said) = ToHost::read(envelope.bytes()) {
+                update.effects.push(LineEffect::Host(HostLineEffect::Jam { line: id, said: Box::new(said) }));
+            },
         }
     }
 
@@ -1846,7 +1952,9 @@ impl Client {
         {
             self.stage_frame(ClientFrame::Heartbeat {}, FrameKind::Heartbeat, None);
         }
+        self.line.offer_jam(true, effects);
         self.line.offer_ordinary(effects);
+        self.line.offer_jam(false, effects);
 
         if eligible && capable && online && sharing {
             if self.line.reconcile_at.is_none_or(|due| at >= due) {
@@ -2018,7 +2126,7 @@ impl Client {
         let deadline = self.line.at_ms.saturating_add(line::OPEN_WITHIN_MS);
         let host = self.line.policy.as_ref().and_then(|policy| policy.report).map(|_| HostSocket::new());
         let epoch = self.active_origin().map_or(0, |origin| self.epoch(origin));
-        self.line.connection = Some(Conn { id, epoch, backend: None, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host });
+        self.line.connection = Some(Conn { id, epoch, backend: None, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host, jams: false });
         effects.push(LineEffect::Open { permit, deadline_ms: deadline });
     }
 
@@ -2145,7 +2253,7 @@ impl Client {
         // While the check stands in for a due opening, its answer or failure is what moves the
         // line on: the opening's passed due time is not a wake (C37; it spun the app's clock).
         let reopen = self.line.reopen_at.filter(|_| !self.open_awaits_confirmation());
-        [recheck, deadline, connection, reopen, self.line.reconcile_at, held_until, self.line.ordinary_due(at),
+        [recheck, deadline, connection, reopen, self.line.reconcile_at, held_until, self.line.ordinary_due(at), self.line.jam_due(at),
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }
