@@ -65,7 +65,7 @@ holds exactly; the numbers it only compares with its own (`grant`, `op`, `query`
 | `proof` | 64 lower-case hex digits (32 random bytes) |
 | `link` | `https://<public origin>/jam/<48 lower-case hex digits>` |
 | `participant` | from 1, rising, never used again in a run |
-| `name` | 24 characters and 96 bytes at most, cleaned; never reads as "Host" |
+| `name` | 24 characters and 96 bytes at most, clean. The server refuses one that reads as "Host" when it is typed; whoever reads it in a message asks only that it is clean, as two releases may know different look-alikes. The app and the page therefore mark the host by its own style, never by a name |
 | `title`, `artist` | 120 characters and 240 bytes at most, no control or direction characters |
 | `grant` | rises whenever the host's line, seat or activation changes |
 | `generation` | the link's number, from 1; rises when the link is replaced |
@@ -92,8 +92,10 @@ frame is one the server cannot read, as it was before Jams.
 Jam frames have the line's lowest place: in the server they are written only when no host word
 and no ordinary frame waits, from a slot of their own (16 frames, 64 KiB) that takes nothing from
 the ordinary mailbox. No more than 32 KiB of them is written to a line that has not been heard
-from since, and one that cannot be written in two seconds is left where it stands and the others
-wait: a device that has stopped reading is found to have by its own messages, as with no Jam.
+from since. One that cannot be written in two seconds is left where it stands, and no other is
+begun until a frame of the line's own has been written whole, and the rest of that one before it
+(a heartbeat does it, within thirty seconds): a device that has stopped reading is found to have
+by its own messages, in the time they would have had with no Jam.
 Answers are kept to ten frames and 48 KiB of the slot, so that a change always has room; **one
 that finds none is dropped without a word**, so the app gives each `ask` a time limit of its own,
 and asks again with `read`.
@@ -102,10 +104,15 @@ and asks again with `read`.
 closed at the twenty-first with no ten seconds to come back.** So the app sends at most two Jam
 frames a second of its own, after its ordinary frames, and only its newest unsent `publish`; and
 one answer to each `apply` and `search`, of which the server sends at most three in any second.
+`show` is not among those three, and is answered by a `publish`, one of the app's two; `people`
+is not either, and has no answer.
+
 With held volume keys (fifteen ordinary frames at the most) that is the whole twenty, so the app
-also counts what it sends, and holds Jam frames back while the last second has had sixteen: an
-answer may wait, as a change has five seconds and a search two. Changes wait their turn for the
-three a second, and go before searches; a search past them is answered `busy`.
+also counts what it sends, ordinary frames included, and holds Jam frames back while the last
+second has had sixteen: an answer may wait, as a change has five seconds and a search two. The
+server cannot count this for it: answers that were late and go all at once are the app's to space.
+Changes wait their turn for the three a second, and go before searches; a search past them is
+answered `busy`.
 
 ### The host says
 
@@ -146,7 +153,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 - `picks`: at most 40, in play order; nothing private, no gap, no promise of when.
 - `by`, in `now` and in `picks`, is a `participant` this run has had, here still or not. A state
   that credits any other is not shown, and is answered `no`/`no_one` with `ask` null; what else
-  came with it (the answer to a change) counts. The view in `start` credits nobody and has no
+  came with it (the answer to a change) counts. In `attach` the answer carries the `ask` and
+  **nothing is attached**: the app leaves the credit out and attaches again, inside the same ten
+  seconds. The view in `start` credits nobody and has no
   picks, as nobody has joined: the host leaves out what a past Jam put in its queue.
 - `clock`: the host's own milliseconds, counting through sleep. Only the host makes sense of it.
 - `library` rises when the library's index changes; `search` is false when it cannot be searched.
@@ -219,8 +228,8 @@ is a Jam's, and opens the socket. Fetching it takes no place and is told to nobo
 |---|---|
 | the page, of a Jam there is | 200 |
 | the page, of a link unknown, ended or replaced | 404, the same to the byte |
-| either, past 240 in a minute over the whole server | 429 |
-| either, with the eight places at the guests' gate taken | 503 |
+| either, by a Jam's link, past 240 in a minute over the whole server; by a link that is nobody's, past another 240 | 429 |
+| either, with the eight places at the guests' gate taken; the socket, with the 80 for guests taken | 503 |
 | the socket, from a page not of `NEXUS_PUBLIC_ORIGIN` | 403 |
 | another method; a body; anything else amiss | 405; 413; 400 |
 | the socket, otherwise | 101, whatever the link |
@@ -232,7 +241,9 @@ A browser cannot read why a socket was refused, so one whose link is nobody's is
 
 Text frames, `{"<word>":{…}}`, at most 2 KiB and four a second from the guest, its pings counted;
 no binary, no compression. One that cannot be read, or is too many, is the last. All that a guest
-sends is held to some 8 KiB a second as well, as a message in endless pieces is never a whole one.
+sends is held to some 8 KiB a second as well (16 KiB may come at once), as a message in endless
+pieces is never a whole one; past it the connection is cut, with no `over`. What is written to a
+guest that does not read is held to about 128 KiB in the system besides the server's own 192.
 
 ### The guest says
 
@@ -285,10 +296,18 @@ rising sequence of its own.
   `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed` (the host's `expired`
   too), `host_away`, `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
 - Before `welcome`, `no` with `unavailable`, `full` or `busy` is the last word and the socket
-  closes: there is nothing to put right on it. After `name` or `terms` the guest may say `join`
+  closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
+  was**: the guest keeps its proof and tries again, with the waits it uses after a lost
+  connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
   again, within the same five seconds.
 - A way back (`resume`) whose proof is not one held is `unavailable`, and counts against the whole
-  server's attempts, not the Jam's joins.
+  server's attempts, not the Jam's joins: with the opening it came by, that is two.
+- The `proof` in `welcome` takes the place of the one before it only when the guest is first heard
+  from on the new connection, so it says `beat` at once. Until then either is good: a `welcome`
+  lost on its way costs nobody their place.
+- Eight connections may be open that have not said who they are. One more does not wait for them:
+  the oldest is told `over`/`too_slow`. The server cannot know a guest that is coming back before
+  it speaks, so it is those that say nothing that give way.
 - Not every `search` is answered: one that a newer took the place of is not.
 - `unknown` may be followed by what it turned out to be, once, for the same `n`.
 - `no.why`: `unavailable` (an unknown link, or one that has ended or been replaced: the same
@@ -303,12 +322,14 @@ rising sequence of its own.
 |---|---|
 | Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
 | Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
-| Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts, 120 joins, 240 changes and 180 searches a minute |
+| Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
 | Times | change 5 s; search 2 s; join 5 s after the opening; guest silent 60 s; way back 2 minutes; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
-six seconds pass, so eleven fit in one minute and ten in the next. The host's last word is its last
+six seconds pass, so eleven fit in one minute and ten in the next. A change or a search refused
+before the host hears of it (`busy`, `changed`, `too_fast`) uses up nothing of the member's own,
+and a search refused leaves the one before it as it was. The host's last word is its last
 `publish`, `pulse`, `applied`, `refused` or `matches`, whatever it said: no other message, and no
 heartbeat of the line's, keeps a run. Quiet is time in which the account's judge has not had the
 host's device sounding: a silent start, a pause. Only sound ends it, and no guest, request, new
@@ -324,3 +345,18 @@ anyone is told.
 
 Nothing that names a person, a song, a search or a link is written to a log, a count or an error:
 each such value prints as its type alone.
+
+## Who else sees a link
+
+A link is in the address of every request a guest makes, the page and the socket alike, so each
+thing between the guest and the server sees the whole of it, and whoever has it can join until the
+Jam ends or the link is replaced.
+
+- **Cloudflare**, where it stands in front, sees every link, and with it what the guests and the
+  server say to each other.
+- **The proxy.** With the block `server/README.md` gives (`access_log off`, errors to nowhere) no
+  link is in its log. Without that line its ordinary access log holds every one in full.
+- A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
+  may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
+
+The app says so in one line before the link is shown.
