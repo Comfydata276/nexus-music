@@ -120,7 +120,8 @@ async def connection(reader, writer):
         header = await server.readuntil(b"\r\n\r\n")
         status = int(header.split(b" ")[1])
         asked = sorted(r.split(b":", 1)[0].decode(errors="replace") for r in rows[1:] if r.lower().startswith(b"x-nexus-"))
-        log("upgrade", line=number, status=status, lane=lane, agent=agent[:60], asked=asked)
+        names = sorted(r.split(b":", 1)[0].decode(errors="replace").casefold() for r in rows[1:])
+        log("upgrade", line=number, status=status, lane=lane, agent=agent[:60], asked=asked, names=names)
         writer.write(header)
         await writer.drain()
         if status != 101:
