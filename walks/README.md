@@ -357,7 +357,7 @@ kept for a minute and one Jam must end by itself after fifteen; `--quick` leaves
 | `people.py` | an app's line, a host, a guest |
 | `servers.py` | the containers, the accounts, the server's memory and all it has written |
 | `walk.py` | the cases, the flood, the measuring lines |
-| `page.py` | the page in a real browser, against a Jam the walk keeps open (`--only` as above) |
+| `page.py` | the guests' page in a real browser against a scripted host: every state it has, at 360x640 light and 412x915 dark, on its side and with the text at twice its size, with pictures (`--shots`). Needs Playwright for Python and `--chromium` |
 
 The last case looks for every name, title, search, link and proof of the run in everything the
 two servers wrote: their output, the data folder, the store kept apart, and the admin's
@@ -371,12 +371,12 @@ NEXUS_SLICE=<slice> walks/jam/hosting.py --windows <portable exe, built --one-ho
 ```
 
 Two copies of the app under Wine on one account, the kit's own servers with Jams on behind the proxy
-block `server/README.md` gives, and scripted guests; with `--chromium` the guests' page in a browser
-as wide as a phone too (Playwright for Python must be importable). Twelve scenes: begun in silence,
+block `server/README.md` gives, and scripted guests; with `--chromium` the guests' page in browsers
+as wide as a phone too (Playwright for Python must be importable). Fourteen scenes: begun in silence,
 beside a paused queue, a change of album here and from the other PC, a song the music server
 refuses, the volume keys held beside five guests, the music moved away, people and links, the line
 away, the app quit, guests answered while the window asks, is dragged and is unseen, Offline mode,
-and the page. It says PASS or FAIL for each, then how long a request took to be shown and the
+two guests with the page itself through a whole Jam, and five pages searching beside a held key. It says PASS or FAIL for each, then how long a request took to be shown and the
 busiest second on an app's line. The panel is read off the screen, so a word the reading misses
 fails a scene that was right: its picture is in the folder. `--keep` leaves all of it up, and the
 next call finds it; `--down` takes it away.

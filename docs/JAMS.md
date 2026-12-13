@@ -52,7 +52,7 @@ The server (`server/src/jam`) keeps locks, queues and wiring:
 | `feed.rs` | what the account lines tell the Jams. The lines' lock never waits for the Jams' |
 | `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one, and the picture goes before the guest does |
 | `door.rs` | the guests' page and socket: their lane at the request gate, their headers, the socket's own limits |
-| `page.html` | the page, whole: its one script and one style are named by their digests in its policy |
+| `page.html` | the page, whole: its one script and one style are named by their digests in its policy. The script's rules are tested in `server/tests/page.test.mjs` |
 
 A line's Jam slot is in `server/src/live/mailbox.rs`; the opening's `X-Nexus-Jam`, and which targets
 are a guest's, in `server/src/head.rs`.
@@ -251,7 +251,8 @@ is a Jam's, and opens the socket. Fetching it takes no place and is told to nobo
 | the socket, otherwise | 101, whatever the link |
 
 Every one of them has the page's headers: its policy (nothing but its own script and style by their
-digests, and that one socket), `no-store`, `no-referrer`, `nosniff`, no framing, not to be indexed.
+digests, and that one socket), `no-store`, `no-referrer`, `nosniff`, no framing, not to be indexed,
+and no camera, microphone, place, screen, payment or USB for it to ask for (`Permissions-Policy`).
 A browser cannot read why a socket was refused, so one whose link is nobody's is opened, told
 `no`/`unavailable`, and closed.
 
@@ -272,7 +273,7 @@ guest that does not read is held to about 128 KiB in the system besides the serv
 | `withdraw` | `n`, `run`, `generation`, `pick` |
 | `search` | `n`, `text` (1 to 64 characters, 192 bytes) |
 | `leave` | none |
-| `beat` | none; every 25 s |
+| `beat` | none; at least every 25 s, and answered at once with a `beat` |
 
 `n` in `add` and `withdraw` is one sequence, each exactly one more than the last; `search` has a
 rising sequence of its own.
@@ -293,6 +294,7 @@ rising sequence of its own.
 
 ```
 {"view":{"run":"…","generation":1,"n":41,"state":"playing","open":true,"search":true,"here":3,
+ "people":[{"participant":2,"name":"Sam"},…],
  "now":{"song":"…","title":"…","artist":"…","duration_ms":201000,"position_ms":4100,
         "ago_ms":30,"sounding":true,"by":2,"name":"Sam"},
  "picks":[{"pick":"…","by":2,"name":"Sam","title":"…","artist":"…"}]}}
@@ -301,6 +303,9 @@ rising sequence of its own.
 - Always the whole state; `n` rises; a lower one is dropped. Unsent ones are replaced by the
   newest. One body serves every guest: **a pick may be taken back by the guest whose
   `participant` is its `by`**. A copied nickname gives nothing, and the server checks again.
+- `people` are the guests who are there now, `here` of them; one whose place is only held is not
+  among them, and neither is the host, who has no number and no name. The page gives the host a row
+  and a mark of its own that no guest's row has.
 - `now` is there only while `playing`.
 - `name`, in `now` and in `picks`, is null where nobody asked for the song, and where the one who
   did left so long ago that the name was let go: the last 256 are kept, and those still shown.
@@ -311,13 +316,14 @@ rising sequence of its own.
 - `result.outcome`: `added`, `withdrawn`, or one of `already_waiting`, `playing`, `unavailable`,
   `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed` (the host's `expired`
   too), `host_away`, `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
-- Before `welcome`, `no` with `unavailable`, `full` or `busy` is the last word and the socket
-  closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
+- Before `welcome`, `no` with `unavailable`, `place_gone`, `full` or `busy` is the last
+  word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
   connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
   again, within the same five seconds.
-- A way back (`resume`) whose proof is not one held is `unavailable`, and counts against the whole
-  server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
+- A way back (`resume`) whose proof is not one held is `place_gone`: the link is good, as
+  the page's own answer by it shows anybody, and joining again will do. By a link that is nobody's it
+  is `unavailable`, as joining is. It counts against the whole server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
 - The `proof` in `welcome` takes the place of the one before it only when the guest is first heard
   from on the new connection, so it says `beat` at once. Until then either is good: a `welcome`
   lost on its way costs nobody their place.
@@ -345,10 +351,38 @@ rising sequence of its own.
 - Not every `search` is answered: one that a newer took the place of is not.
 - `unknown` may be followed by what it turned out to be, once, for the same `n`.
 - `no.why`: `unavailable` (an unknown link, or one that has ended or been replaced: the same
-  answer), `full`, `busy`, `name`, `terms`, `too_fast`, `text` (nothing in it to search for, or
+  answer), `place_gone`, `full`, `busy`, `name`, `terms`, `too_fast`, `text` (nothing in it to search for, or
   too long), `search_unavailable`, `search_slow`, `read_again`, `out_of_order`.
 - `over.why`: `ended`, `removed`, `link_replaced`, `left`, `replaced` (this browser came back on
   another connection), `unreadable`, `too_many`, `too_slow`, `silent`.
+
+### What the page does with it
+
+- **Nothing before Join.** Loading it opens no socket and tells nobody; the name is sent when Join
+  is pressed, and a name that is too long is refused in words and never cut. There is one button and
+  no box to tick. The line "This Jam keeps a history of who joined and what was picked" stands in the
+  page, hidden; `door.rs` (`page`) would serve it seen for a Jam that is recorded, and none is.
+- **What it keeps**: the link's path and the proof, in the tab's session storage, so that a page the
+  phone has thrown away and loads again is the same guest. Taken out when it leaves, is removed or
+  the Jam ends, and gone with the tab. No name, song or search is kept.
+- **Is the line there?** In sight it says `beat` every 5 s. After 4 s without a word it says
+  "Reconnecting…", draws nothing on, and calls the song "Was playing"; after 12 s it opens another.
+- **Out of sight** for 30 s it lets go of its socket, so its place is held for the two minutes. In
+  sight again it comes back within a second, each page at a moment of its own.
+- **Trying again**: after a lost line, 1, 2, 4, 8 and then 15 s apart, for as long as its place may be
+  held; the same for a search that was `busy`, `search_slow` or never answered, and for a change that was
+  `busy` or `changed`, after 2, 4, 8, 8 and 8 s; `too_fast`, 6 s. Every wait is a quarter more or
+  less, by chance. Then one sentence, and for a search a button. A change that is `unknown` is never
+  made again by itself: the list is read instead, as after `unavailable`.
+- **A change lost with the line**: if the `next` of the new `welcome` is its number, the server never
+  had it and it is said again; if not, `read` asks what became of it.
+- **Searches** go half a second after the last key, the newest only, twelve a minute at most.
+- **Limits are said first**: one's five songs and the list's forty, what is on its way counted.
+- **The end** is "The Jam has ended.", whatever ended it. A page that comes back by a link that is
+  nobody's cannot know which it was: "The Jam has ended, or its link was replaced."
+- What people typed and what files say of themselves is text in an element of its own, with its own
+  direction; what turns the direction of text is taken out here too. Of "Sam (2)" the number has its
+  own element, which is never cut off.
 
 ## The hosting app's rules
 

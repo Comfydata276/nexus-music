@@ -10,6 +10,7 @@ Every person, song and address is made up. Each scene starts with the Jam ended 
 FAIL; what the host's line carried is in `<walk folder>/state/evidence/live.jsonl`."""
 import argparse
 import asyncio
+import contextlib
 import csv
 import io
 import json
@@ -28,6 +29,7 @@ import front  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
 from config import NEXUS_HOST, Run  # noqa: E402
+from page import Phone  # noqa: E402
 from people import Guest, until  # noqa: E402
 from windows import Windows, until_true, wait_for  # noqa: E402
 from wire import Front  # noqa: E402
@@ -428,7 +430,7 @@ async def begun_from_connect_beside_paused_music(h):
         await asyncio.sleep(max(0, 13 - time.monotonic() + began))   # (two changes of the ten a minute)
     h.opens(pc)
     h.ends(pc)
-    return f"nothing told of the paused album, which gave way to the first request; ten asked for in the moment another album was put on: {', '.join(sorted(set(f'{told.count(word)} {word}' for word in told)))}, none twice in the queue"
+    return f"nothing told of the paused album, which plays on behind the first request; ten asked for in the moment another album was put on: {', '.join(sorted(set(f'{told.count(word)} {word}' for word in told)))}, none twice in the queue"
 
 
 @scene
@@ -740,41 +742,180 @@ async def offline_mode(h):
     return f"the guests hear {max(told, 0):.0f} s after the press; none can be begun while offline; off again, one can"
 
 
-@scene
-async def seen_by_a_phone(h):
-    """The guests' own page in a real browser, beside a scripted guest, with the app as host."""
-    if not h.chromium:
-        return "NOT RUN: no --chromium"
+@contextlib.asynccontextmanager
+async def phones(h, link, names, sizes=("light", "dark")):
+    """The guests' own page in real browsers, one for each name, joined. Nothing may be asked of
+    anybody else, and the browser may complain of nothing."""
     from playwright.async_api import async_playwright
-    pc = h.pc
-    await asyncio.to_thread(pc.play_album, "Long Names")
-    link = await h.starts(pc)
+    said, calls = [], []
     async with async_playwright() as play:
         browser = await play.chromium.launch(executable_path=h.chromium, args=[
             f"--host-resolver-rules=MAP {NEXUS_HOST} 127.0.0.1, EXCLUDE localhost", "--no-sandbox"])
-        context = await browser.new_context(ignore_https_errors=True, viewport={"width": 360, "height": 640})
-        page = await context.new_page()
-        await page.goto(link)
-        await page.get_by_label("Your name").fill("Ottoline")
-        await page.get_by_role("button", name="Join").click()
-        await page.get_by_text("You're in the Jam as").first.wait_for(timeout=8000)
-        await page.get_by_text(LONG_SONG[:40]).first.wait_for(timeout=8000)
-        jo = await h.guest(link, "Jo")
-        same(await h.wants(jo, "Copper Two"), "added", "asked for")
-        await page.get_by_text("Copper Two").first.wait_for(timeout=4000)
-        pc.press("People")
-        assert pc.says("Ottoline"), str([row[0] for row in pc.panel()])
-        if h.shots:
-            await page.screenshot(path=str(h.shots / "14-page.png"))
-        await asyncio.to_thread(pc.play_album, "Copper Rooms")
-        await page.get_by_text("Copper One").first.wait_for(timeout=15000)
-        wide = await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
-        assert not wide, "the page is wider than the phone"
-        h.opens(pc)
-        h.ends(pc)
-        await page.get_by_text("ended").first.wait_for(timeout=8000)
+        there = []
+        for number, name in enumerate(names):
+            phone = await Phone(browser, sizes[number % len(sizes)], h.shots, said, calls).open(link)
+            await phone.join(name)
+            await phone.says("You're in as")
+            there.append(phone)
+        yield there
         await browser.close()
-    return "joined, saw the song, a request and a change of album, and the end"
+    assert {url.split("/jam/")[0] for url in calls} == {h.front.origin, h.front.origin.replace("https", "wss")}, sorted(set(calls))
+    strange = [line for line in said if "WebSocket connection" not in line and "ERR_" not in line and "404" not in line]
+    assert not strange, strange
+
+
+@scene
+async def phones_at_the_party(h):
+    """Two guests with the page itself, at both sizes of phone, and the app as host: all they do, all the host does to
+    them, an album put on while a song is on its way, asleep and awake, and the end."""
+    if not h.chromium:
+        return "NOT RUN: no --chromium"
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Names")
+    link = await h.starts(pc)
+    async with phones(h, link, ("Ottoline", "Bram")) as (one, two):
+        for phone in (one, two):
+            await phone.shown(LONG_SONG[:40])
+            await phone.look("20-app-playing")
+        await one.find("copper")
+        await one.press("Add Copper Two")
+        await one.says("Added: Copper Two")
+        await two.shown("Copper Two", 4)
+        await two.find("glass")
+        await two.press("Add Glass Harbour")
+        await two.says("Added: Glass Harbour")
+        assert await two.page.get_by_role("button", name="Take back").count() == 1, "a song of somebody else's to take back"
+        for phone in (one, two):
+            await phone.look("21-app-asked", whole=True)
+        await h.queued(pc, [LONG_SONG, "Copper Two", "Glass Harbour", "Short One"], "the host's queue")
+        pc.press("People")
+        assert pc.says("Ottoline") and pc.says("Bram"), str([row[0] for row in pc.panel()])
+        await two.press("Take back Glass Harbour")
+        await two.says("Taken back: Glass Harbour")
+        await h.queued(pc, [LONG_SONG, "Copper Two", "Short One"], "taken back")
+        # An album put on in the moment a song is asked for: the page asks again by itself if it must.
+        albums = {"Glasswork": "Glass Harbour", "Long Hours": "Hour One"}
+        again = 0
+        for go in range(6):
+            album = list(albums)[go % 2]
+            await asyncio.to_thread(pc.open_album, album)
+            await one.find("copper three" if go % 2 else "copper  three ")
+            await one.page.get_by_role("button", name="Add Copper Three").wait_for(timeout=30000)
+            x, y = pc.at((322, 296))
+            pc.cmd("xdotool", "mousemove", str(x), str(y))
+            began = time.time()
+            await one.press("Add Copper Three")
+            await asyncio.sleep(go * 0.04)
+            await asyncio.to_thread(pc.cmd, "xdotool", "click", "1")
+            await one.says("Added: Copper Three", 30)
+            await h.sounds(pc, albums[album])
+            await one.shown(albums[album], 15)
+            again += max(0, sum(1 for _, word, what in h.jam_words("up", began) if word == "refused"))
+            same(h.queue(pc).count("Copper Three"), 1, f"in the queue, at the {go + 1}th")
+            same(await one.page.locator("#picks li").filter(has_text="Copper Three").count(), 1, "on the page")
+            await one.press("Take back Copper Three")
+            await one.says("Taken back: Copper Three", 30)
+            await asyncio.sleep(8)     # (ten changes a minute)
+        h.figures["asked for as an album was put on"] = {"landed": 6, "of": 6, "turned down by the app first and asked again by the page": again}
+        # The network gone and back; asleep and awake; the page loaded again.
+        await one.context.set_offline(True)
+        await one.says("Reconnecting…")
+        await one.shown("Was playing")
+        await one.look("22-app-reconnecting")
+        await one.context.set_offline(False)
+        began = time.monotonic()
+        await one.says("Connected again", 20)
+        h.figures["back after the network came, s"] = round(time.monotonic() - began, 1)
+        await one.hide(True)
+        await asyncio.sleep(40)
+        await two.so("seen to be away", "!document.getElementById('people').textContent.includes('Ottoline')")
+        await one.hide(False)
+        began = time.monotonic()
+        await one.says("Connected again", 10)
+        h.figures["back after sleep, s"] = round(time.monotonic() - began, 1)
+        assert await one.page.get_by_role("button", name="Take back").count() == 1, "its song is no longer its own"
+        await one.page.reload()
+        await one.says("You're in as Ottoline.")
+        # Removed by the button, in again by the same link, sent away by a new link, and the end.
+        h.opens(pc)
+        pc.press("People")
+        pc.press("Remove")
+        await one.says("The host removed you")
+        await one.look("23-app-removed")
+        await one.join("Ottoline")
+        await one.says("You're in as Ottoline (2)")
+        began = time.time()
+        pc.press("Replace link")
+        h.agree(pc, "Replace link", "Replace the")
+        for phone in (one, two):
+            await phone.says("This link no longer works.")
+            await phone.look("24-app-replaced")
+        new = await h.link(began)
+        for phone, name in ((one, "Ottoline"), (two, "Bram")):
+            await phone.page.goto(new)
+            await phone.join(name)
+            await phone.says("You're in as")
+            await phone.shown("Hour One")
+        h.ends(pc)
+        for phone in (one, two):
+            await phone.says("The Jam has ended.")
+            await phone.look("25-app-ended")
+    return "both joined, found, added, took back; six songs asked for as an album was put on, all in once; lost, slept, loaded again as the same guest; removed, replaced, ended"
+
+
+@scene
+async def phones_beside_a_held_key(h):
+    """Five pages search at once, again and again, while the volume of the hosting PC is held from the other one: the page
+    itself must see every search through."""
+    if not h.chromium:
+        return "NOT RUN: no --chromium"
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    async with phones(h, link, [f"Guest {number}" for number in range(5)]) as there:
+        pc2.click((560, 300), "the window")
+        pc2.key("Escape")
+        stop = asyncio.Event()
+
+        async def hold():
+            while not stop.is_set():
+                for key in ("Down", "Up"):
+                    pc2.cmd("xdotool", "keydown", f"ctrl+{key}", check=False)
+                    await asyncio.sleep(2.5)
+                    pc2.cmd("xdotool", "keyup", f"ctrl+{key}", check=False)
+                    await asyncio.sleep(0.2)
+        holding = asyncio.create_task(hold())
+        began, waits, lost = time.time(), [], 0
+        songs = ("Copper Two", "Copper Three", "Glass Harbour", "Glass Lantern", "Glass Meadow")
+        try:
+            async def search(phone, title):
+                asked = time.monotonic()
+                await phone.find(title)
+                try:
+                    await phone.page.get_by_role("button", name=f"Add {title}").wait_for(timeout=60000)
+                    return round(time.monotonic() - asked, 1)
+                except Exception:  # noqa: BLE001 - not in a minute, however it failed
+                    return None
+            for turn in range(4):
+                got = await asyncio.gather(*(search(phone, songs[(number + turn) % 5]) for number, phone in enumerate(there)))
+                waits += [wait for wait in got if wait is not None]
+                lost += got.count(None)
+                await asyncio.sleep(6)
+        finally:
+            stop.set()
+            await holding
+        asked = sum(1 for _, word, _ in h.jam_words("down", began) if word == "search")
+        waits.sort()
+        away = [told["no"]["why"] for phone in there for told in phone.told if "no" in told]
+        most, own, _ = busiest(h.run, began)
+        h.figures["five pages beside a held key"] = {"searches": 20, "landed": len(waits), "sent by the pages": sum("search" in said for phone in there for said in phone.sent),
+                                                     "turned away": {why: away.count(why) for why in sorted(set(away))}, "asked of the app": asked, "median s": waits[len(waits) // 2] if waits else None,
+                                                     "longest s": waits[-1] if waits else None, "busiest second on the line": most, "of it the line's own": own}
+        same(lost, 0, "searches that never came: " + json.dumps(h.figures["five pages beside a held key"]))
+        assert own >= 5, "no key was held"
+        h.ends(pc)
+    return f"{len(waits)} of 20 searches landed, {len(away)} turned away first and made again by the page; the app was asked {asked} times"
 
 
 async def main():

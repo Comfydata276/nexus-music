@@ -31,6 +31,7 @@ class Phone:
     def __init__(self, browser, scheme, shots, said, calls):
         self.browser, self.scheme, self.shots, self.said, self.calls = browser, scheme, shots, said, calls
         self.size = SIZES[scheme]
+        self.sent, self.told = [], []
 
     async def open(self, link):
         width, height = self.size
@@ -40,9 +41,15 @@ class Phone:
         self.page.on("console", lambda m: self.said.append(m.text))
         self.page.on("pageerror", lambda e: self.said.append(str(e)))
         self.page.on("request", lambda r: self.calls.append(r.url))
-        self.page.on("websocket", lambda s: self.calls.append(s.url))
+        self.page.on("websocket", self.listen)
         await self.page.goto(link)
         return self
+
+    def listen(self, line):
+        """The words that go and come on its sockets."""
+        self.calls.append(line.url)
+        line.on("framesent", lambda text: self.sent.append(json.loads(text)))
+        line.on("framereceived", lambda text: self.told.append(json.loads(text)))
 
     async def shown(self, text, seconds=8):
         await self.page.get_by_text(text).locator("visible=true").first.wait_for(timeout=seconds * 1000)
