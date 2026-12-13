@@ -28,6 +28,8 @@ pub(crate) struct JamSide {
     changing: Cell<bool>,
     /// A change of the rules' own is being made: they are told of it at its end.
     editing: Cell<bool>,
+    /// The question asked last about the Jam, by the number its window had.
+    question: Cell<Option<i32>>,
     ticks: Cell<u32>,
     shown: RefCell<Shown>,
     account: Cell<Option<u64>>,
@@ -38,7 +40,7 @@ pub(crate) struct JamSide {
 impl Default for JamSide {
     fn default() -> Self {
         Self {
-            seat: Cell::default(), queue: Cell::default(), changing: Cell::default(), editing: Cell::default(), ticks: Cell::default(),
+            seat: Cell::default(), queue: Cell::default(), changing: Cell::default(), editing: Cell::default(), question: Cell::default(), ticks: Cell::default(),
             shown: RefCell::default(), account: Cell::default(), people: Rc::default(), picks: Rc::default(),
         }
     }
@@ -58,13 +60,13 @@ impl Controller {
             });
         });
         jam.on_end(|| {
-            super::with(|ctl| ctl.confirm_action(
+            super::with(|ctl| ctl.jam_question(
                 "End this Jam?", "Everyone leaves it and the link stops working. Your music and your queue stay as they are.", "End Jam",
                 |_| crate::jam::happened(Event::Pressed),
             ));
         });
         jam.on_replace(|| {
-            super::with(|ctl| ctl.confirm_action(
+            super::with(|ctl| ctl.jam_question(
                 "Replace the link?",
                 "Everyone here now is sent out, and the old link stops working for good. Songs already asked for stay in your queue. Share the new link with the people you want back.",
                 "Replace link",
@@ -98,8 +100,11 @@ impl Controller {
     /// Who is signed in, and to a server that offers Jams or not. Looked at whenever the link
     /// looks at it.
     pub(crate) fn jam_account(&self, generation: Option<u64>) {
+        self.jam_stands(generation, generation.is_some() && crate::link::one_host() && crate::nexus::jams_offered());
+    }
+
+    fn jam_stands(&self, generation: Option<u64>, offered: bool) {
         let before = self.jam.account.replace(generation);
-        let offered = generation.is_some() && crate::link::one_host() && crate::nexus::jams_offered();
         let jam = self.ui.global::<ui::Jam>();
         if jam.get_offered() != offered {
             jam.set_offered(offered);
@@ -120,6 +125,19 @@ impl Controller {
         if crate::jam::is_on() {
             crate::jam::happened(Event::Offline);
             crate::jam::wait_until_said();
+        }
+    }
+
+    /// Asked about the Jam that is on: if that ends by itself there is nothing left to answer.
+    fn jam_question(&self, title: &str, message: &str, button: &str, action: impl FnOnce(&Rc<Self>) + 'static) {
+        self.confirm_action(title, message, button, action);
+        self.jam.question.set(Some(self.ui.global::<ui::Prompt>().get_revision()));
+    }
+
+    fn jam_question_is_over(&self) {
+        let prompt = self.ui.global::<ui::Prompt>();
+        if self.jam.question.take() == Some(prompt.get_revision()) && prompt.get_open() {
+            self.dismiss_prompt();
         }
     }
 
@@ -265,6 +283,7 @@ impl Controller {
             }
             Do::Over(why) => {
                 self.jam_show();
+                self.jam_question_is_over();
                 if let Some(words) = over_words(why) {
                     self.toast_note(words);
                 }
@@ -343,7 +362,7 @@ impl Controller {
             return false;
         }
         let to = if name.is_empty() { "another device" } else { name };
-        self.confirm_action(
+        self.jam_question(
             "Move the music?", &format!("Moving the music to {to} ends your Jam. Everyone leaves it and the link stops working."), "Move and end Jam", go,
         );
         true
@@ -729,6 +748,49 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         assert_eq!(order(&ctl), "A* B*");
         ctl.jam.changing.set(false);
+
+        // A question still open when the Jam ends by itself goes with it, and any other stays.
+        ctl.jam_stands(Some(1), true);
+        jam.set_open(true);
+        jam.invoke_replace();
+        let prompt = ctl.ui.global::<ui::Prompt>();
+        assert!(prompt.get_open() && jam.get_offered());
+        // (The server no longer offers Jams.)
+        ctl.jam_stands(Some(1), false);
+        let said = server.pass(200);
+        assert!(said.iter().any(|word| matches!(word, FromHost::End(_))), "{said:?}");
+        assert!(!jam.get_offered() && !jam.get_open() && !jam.get_on() && !prompt.get_open() && !crate::jam::is_on());
+        // (Another account signs in, to a server that does; then nobody.)
+        for (generation, offered) in [(Some(2), true), (None, false)] {
+            ctl.jam_stands(Some(1), true);
+            server.starts();
+            assert!(jam.get_on() && jam.get_offered());
+            ctl.confirm_action("Something else?", "", "Yes", |_| {});
+            ctl.jam_stands(generation, offered);
+            let said = server.pass(200);
+            assert!(said.iter().any(|word| matches!(word, FromHost::End(_))), "{said:?}");
+            assert!(!jam.get_on() && jam.get_offered() == offered && prompt.get_open() && !crate::jam::is_on());
+            ctl.dismiss_prompt();
+        }
+        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("A* B*", true), "and the music goes on");
+
+        // Started beside music that is paused: what is paused is not shown, the panel says what
+        // guests see, and a request played first takes the paused queue's place.
+        ctl.play_songs(list(&["E", "F"]), 0, "", false);
+        ctl.set_playing_here(false);
+        ctl.jam_stands(Some(1), true);
+        server.starts_in(Mode::Waiting);
+        assert_eq!(server.board(), (None, vec![]));
+        assert!(jam.get_silent() && jam.get_state() == "Waiting for the first song");
+        let a = server.adds("A").expect("kept");
+        server.adds("B").expect("kept");
+        assert_eq!((order(&ctl).as_str(), server.board().1.len()), ("E F", 2));
+        jam.invoke_play_first(a.to_hex().into());
+        assert_eq!(order(&ctl), "A* B*");
+        assert_eq!((server.board().0, jam.get_state().as_str()), (None, "Changing music…"), "until it is heard");
+        crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
+        ctl.jam.changing.set(false);
+        assert_eq!(server.board(), (Some("Title A".into()), vec!["Title B".into()]));
 
         // The end leaves the music as it is.
         jam.invoke_end();
