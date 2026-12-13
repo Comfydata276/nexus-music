@@ -22,7 +22,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// ListenBrainz, asked through the app's own way of making requests.
 #[derive(Clone)]
 pub struct ListenBrainz {
-    http: Arc<dyn Http>,
+    pub(crate) http: Arc<dyn Http>,
 }
 
 /// One of an artist's most played songs.

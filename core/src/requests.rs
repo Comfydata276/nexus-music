@@ -249,6 +249,10 @@ pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
 /// What it says when some of its lookups failed and something was found.
 pub const PARTLY_LOOKED: &str = "Some of what's beyond your library couldn't be looked up just now.";
 
+mod progressive;
+pub use progressive::{SearchUpdate, search_progressive};
+use progressive::Progress;
+
 /// Songs, artists and albums matching a search that aren't in the library. Songs come from
 /// MusicBrainz; artists and albums from Lidarr, which answers sooner. `publish` is handed
 /// what's been found each time more of it is known, so what's found shows as it arrives;
@@ -264,6 +268,28 @@ pub fn search(
     asked: &dyn Fn() -> Vec<Asked>,
     query: &str,
     publish: &mut dyn FnMut(Outside),
+) -> Result<Outside, Stopped> {
+    search_inner(services, library, offers, singles, asked, query, publish, None)
+}
+
+fn append_songs(songs: &mut Vec<SongOffer>, found: impl IntoIterator<Item = SongOffer>) {
+    for song in found {
+        let listed = songs.iter().any(|have| same_words(&have.title, &song.title) && same_words(&have.artist, &song.artist));
+        if !listed && songs.len() < 20 {
+            songs.push(song);
+        }
+    }
+}
+
+fn search_inner(
+    services: Services,
+    library: CurrentLibrary,
+    offers: &Offers,
+    singles: &(dyn Fn() -> bool + Sync),
+    asked: &dyn Fn() -> Vec<Asked>,
+    query: &str,
+    publish: &mut dyn FnMut(Outside),
+    progress: Option<&Progress>,
 ) -> Result<Outside, Stopped> {
     const ASK: &str = "Request any of these. A song comes with the album it's on, or as its single if it isn't on one.";
     let lidarr = services.lidarr;
@@ -307,7 +333,28 @@ pub fn search(
     }
 
     std::thread::scope(|scope| {
-        let releases = scope.spawn(|| unless_stopped(lidarr.find_releases(query)));
+        let check = || progress.map_or(Ok(()), Progress::check);
+        let releases = scope.spawn(|| -> Result<_, Stopped> {
+            if let Some(progress) = progress {
+                progress.check()?;
+            }
+            let response = unless_stopped(lidarr.find_releases(query))?;
+            Ok(response.map(|(albums, singles)| {
+                let mut albums: Vec<_> = albums.into_iter().filter(|offer| !have_albums.contains(&(plain(&offer.title), plain(&offer.artist)))).take(24).collect();
+                // Keep the cover and request state of albums already known.
+                for album in &mut albums {
+                    if let Some(known) = offers.offered(&album.album) {
+                        *album = known;
+                    }
+                }
+                if let Some(progress) = progress.filter(|p| p.check().is_ok()) {
+                    offers.remember(&albums);
+                    progress.cards(Outside { albums: albums.clone(), ..Default::default() });
+                }
+                (albums, singles)
+            }))
+        });
+        check()?;
         // Artists named in what was typed. A name that's only a small part of it ("Lonely",
         // when a song's whole title was typed) is a coincidence and is left out.
         let artists_found: Vec<ArtistOffer> = kept(unless_stopped(lidarr.find_artists(query))?, &failed);
@@ -321,21 +368,21 @@ pub fn search(
             .take(10)
             .partition(|artist| plain(&artist.name) == typed);
 
-        // Lidarr's part is in: show it while more is being looked for.
-        let (albums, singles_found): (Vec<Offer>, Vec<crate::lidarr::Single>) = kept(releases.join().unwrap_or_else(|_| Ok(Err("The releases lookup stopped.".into())))?, &failed);
-        let mut albums: Vec<Offer> = albums.into_iter().filter(|offer| !have_albums.contains(&(plain(&offer.title), plain(&offer.artist)))).take(24).collect();
-        // What's been offered before is remembered as it was: asked for, and with its cover.
-        for album in &mut albums {
-            if let Some(known) = offers.offered(&album.album) {
-                *album = known;
-            }
-        }
-        offers.remember(&albums);
         // Of those named outright, the ones of some note (Lidarr has their picture) go first.
         let (noted, obscure): (Vec<_>, Vec<_>) = exact.iter().cloned().partition(|artist| !artist.cover.is_empty());
         let noted_count = noted.len();
         let mut artists: Vec<ArtistOffer> = noted.into_iter().chain(obscure).chain(named.iter().cloned()).collect();
-        offers.remember_artists(&artists);
+        check()?;
+        if let Some(progress) = progress {
+            offers.remember_artists(&artists);
+            progress.cards(Outside { artists: artists.clone(), ..Default::default() });
+        }
+        let (mut albums, singles_found) = kept(releases.join().unwrap_or_else(|_| Ok(Err("The releases lookup stopped.".into())))?, &failed);
+        check()?;
+        if progress.is_none() {
+            offers.remember(&albums);
+            offers.remember_artists(&artists);
+        }
 
         // A well-known song typed by its title alone. Lidarr's list of singles says whose it
         // is: the one of that name that people have rated.
@@ -346,8 +393,20 @@ pub fn search(
         let own = |songs: Vec<SongOffer>| -> Vec<SongOffer> { songs.into_iter().filter(|song| !have_songs.contains(&(plain(&song.title), plain(&song.artist)))).collect() };
         // The songs matching what was typed. Of those that answer it equally well, the most
         // played go first.
-        let look = || -> Result<Vec<SongOffer>, Stopped> {
+        let look = |prefix: Option<&[SongOffer]>| -> Result<Vec<SongOffer>, Stopped> {
             let mut found = own(kept(unless_stopped(services.musicbrainz.find_songs(query, singles))?, &failed));
+            // An ambiguous artist's recordings are only evidence until the artist
+            // decision is made. Otherwise show the prefix whose order is already
+            // known. Listen counts can still break ties within closeness 0..2.
+            if let (Some(progress), Some(prefix)) = (progress, prefix) {
+                progress.check()?;
+                let stable = found.windows(2).position(|pair| pair[0].close < 3 && pair[0].close == pair[1].close).unwrap_or(found.len());
+                let mut songs = prefix.to_vec();
+                append_songs(&mut songs, found[..stable].iter().cloned());
+                if songs.len() > prefix.len() {
+                    progress.cards(Outside { songs: songs.into_iter().map(|song| (song, false)).collect(), ..Default::default() });
+                }
+            }
             let recordings: Vec<String> = found.iter().flat_map(|song| song.recordings.iter().cloned()).collect();
             if let Ok(counts) = unless_stopped(services.listenbrainz.listens(&recordings))? {
                 crate::musicbrainz::by_listens(&mut found, &counts);
@@ -376,7 +435,7 @@ pub fn search(
         let mut looked: Option<Vec<SongOffer>> = None;
         if let Some(artist) = meant.filter(|artist| played(artist) < UNMISTAKABLE) {
             publish(outside("Looking for songs and albums…", &[], &artists, &albums));
-            let found = look()?;
+            let found = look(None)?;
             let best = found.iter().filter(|song| song.close <= 1).map(|song| song.listens).max().unwrap_or(0);
             if best > played(artist) {
                 meant = None;
@@ -393,6 +452,12 @@ pub fn search(
         if let Some(artist) = meant {
             publish(outside("Looking for their songs and albums…", &[], &artists, &albums));
             let mut songs = Vec::new();
+            // The chosen artist suffices for both calls. The fallback, and
+            // attaching a song to an actual release, require the release list.
+            let top = progress.map(|_| {
+                let id = artist.id.clone();
+                scope.spawn(move || unless_stopped(services.listenbrainz.top_songs(&id)))
+            });
             let theirs = unless_stopped(services.musicbrainz.artist_releases(&artist.id, singles()))?;
             if theirs.is_err() {
                 failed.set(true);
@@ -403,12 +468,20 @@ pub fn search(
                     .filter(|offer| offer.kind() == "Album" && !have_albums.contains(&(plain(&offer.title), plain(&artist.name))))
                     .map(|offer| offers.offered(&offer.album).unwrap_or_else(|| offer.clone()))
                     .collect();
+                check()?;
                 offers.remember(&theirs);
                 albums.retain(|album| !theirs.iter().any(|their| their.album == album.album));
                 albums.splice(0..0, theirs);
                 albums.truncate(24);
                 publish(outside("Looking for their most played songs…", &[], &artists, &albums));
-                songs = popular_songs(&top_of(services.musicbrainz, services.listenbrainz, &artist.id, &releases)?, library, &artist.id, &artist.name, &releases).0;
+                let top = match top {
+                    None => top_of(services.musicbrainz, services.listenbrainz, &artist.id, &releases)?,
+                    Some(top) => match top.join().unwrap_or(Ok(Ok(Vec::new())))? {
+                        Ok(top) if !top.is_empty() => top,
+                        _ => unless_stopped(services.musicbrainz.played_most(&artist.id, &releases))?.unwrap_or_default(),
+                    },
+                };
+                songs = popular_songs(&top, library, &artist.id, &artist.name, &releases).0;
             }
             let note = if failed.get() {
                 PARTLY_LOOKED
@@ -433,14 +506,9 @@ pub fn search(
         }
         let found = match looked {
             Some(found) => found,
-            None => look()?,
+            None => look(Some(&songs))?,
         };
-        for song in found {
-            let listed = songs.iter().any(|have| same_words(&have.title, &song.title) && same_words(&have.artist, &song.artist));
-            if !listed && songs.len() < 20 {
-                songs.push(song);
-            }
-        }
+        append_songs(&mut songs, found);
         // Whoever the songs found are by joins the artists: typing a song's name should lead
         // to its artist too. They go after a noted artist who was named outright, before the
         // rest (an obscure band that shares the song's name, say).
@@ -495,13 +563,17 @@ pub fn search(
             .iter()
             .map(|artist| {
                 let id = artist.id.clone();
-                scope.spawn(move || unless_stopped(lidarr.find_artists_once(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id))))
+                scope.spawn(move || {
+                    check()?;
+                    unless_stopped(lidarr.find_artists_once(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id)))
+                })
             })
             .collect();
         let mut pictured: Vec<ArtistOffer> = Vec::new();
         for asked in asked {
             pictured.extend(asked.join().unwrap_or(Ok(None))?);
         }
+        check()?;
         offers.remember_artists(&pictured);
         for artist in &mut artists {
             if let Some(better) = pictured.iter().find(|better| better.id == artist.id) {
@@ -1291,3 +1363,6 @@ mod tests {
         assert!(!offers.offered("rg-1").unwrap().requested);
     }
 }
+
+#[cfg(test)]
+mod progressive_tests;

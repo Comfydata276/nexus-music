@@ -1,0 +1,186 @@
+use super::*;
+use crate::http::{Failure, Http, Request, Response};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}};
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(5);
+const ARTIST: &str = r#"[{"artistName":"Copper Kites","foreignArtistId":"ck","overview":"a duo"}]"#;
+const ALBUM: &str = r#"[{"title":"Marble","foreignAlbumId":"m","albumType":"Album","artist":{"artistName":"Copper Kites","foreignArtistId":"ck"}}]"#;
+const RELEASES: &str = r#"{"release-groups":[{"id":"r","title":"Rain","primary-type":"Album","first-release-date":"2021"},{"id":"m","title":"Marble","primary-type":"Album","first-release-date":"2020"}]}"#;
+const SONG: &str = r#"{"recordings":[{"id":"one","title":"Low Tide","score":100,"artist-credit":[{"name":"Copper Kites","artist":{"id":"ck","name":"Copper Kites"}}],"releases":[{"status":"Official","date":"2021","release-group":{"id":"r","title":"Rain","primary-type":"Album"}}]}]}"#;
+
+struct Held(Sender<(String, Sender<&'static str>)>);
+
+impl Held {
+    fn wait(&self, name: &str) -> &'static str {
+        let (reply, read) = mpsc::channel();
+        self.0.send((name.into(), reply)).unwrap();
+        read.recv_timeout(WAIT).expect("the test did not release this call")
+    }
+}
+
+impl Http for Held {
+    fn send(&self, request: &Request) -> Result<Response, Failure> {
+        let path = request.url.split('?').next().unwrap();
+        let body = self.wait(path);
+        Ok(Response::new(200, vec![], move || Ok(body.into())))
+    }
+}
+
+struct Run {
+    calls: Receiver<(String, Sender<&'static str>)>,
+    stages: Receiver<SearchUpdate>,
+    wanted: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<Result<SearchUpdate, Stopped>>,
+}
+
+impl Run {
+    fn new(query: &'static str) -> Self {
+        let (send, calls) = mpsc::channel();
+        let (publish, stages) = mpsc::channel();
+        let wanted = Arc::new(AtomicBool::new(true));
+        let live = wanted.clone();
+        let worker = std::thread::spawn(move || {
+            let http = Arc::new(Held(send));
+            let lidarr = crate::lidarr::Lidarr::new("http://lidarr.test", "fixture", None, http.clone());
+            let listenbrainz = ListenBrainz::new(http.clone());
+            let musicbrainz = MusicBrainz::new(http.clone(), listenbrainz.clone());
+            let history = || (http.wait("history") == "ok").then(|| vec![Asked { album: "m".into(), ..Default::default() }]);
+            search_progressive(
+                Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz },
+                &tests::current, &Offers::new(), &|| true, &history, Arc::new(move || live.load(Ordering::Acquire)), query,
+                &mut |stage| publish.send(stage).unwrap(),
+            )
+        });
+        Self { calls, stages, wanted, worker }
+    }
+
+    // None of the calls in a group may wait for another.
+    fn group<const N: usize>(&self, names: [&str; N]) -> [Sender<&'static str>; N] {
+        let mut calls: Vec<_> = (0..N).map(|_| self.calls.recv_timeout(WAIT).expect("missing concurrent call")).collect();
+        names.map(|name| {
+            let i = calls.iter().position(|(path, _)| path.ends_with(name)).unwrap_or_else(|| panic!("missing {name}"));
+            calls.swap_remove(i).1
+        })
+    }
+
+    fn stage(&self) -> SearchUpdate {
+        self.stages.recv_timeout(WAIT).expect("answer was held back")
+    }
+
+    fn finish(self) -> Result<SearchUpdate, Stopped> {
+        let result = self.worker.join().unwrap();
+        assert!(self.calls.try_recv().is_err(), "extra call");
+        assert!(self.stages.try_recv().is_err(), "unexpected snapshot");
+        result
+    }
+}
+
+#[test]
+fn progressive_artist_album_first_and_history_last() {
+    let run = Run::new("Copper Kites");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    albums.send(ALBUM).unwrap();
+    let first = run.stage();
+    assert_eq!(first.outside.albums[0].album, "m");
+    assert!(first.outside.artists.is_empty() && !first.marks_ready);
+    artists.send(ARTIST).unwrap();
+    let second = run.stage();
+    assert_eq!(second.outside.artists[0].id, "ck");
+    assert_eq!(second.outside.albums, first.outside.albums);
+    let [counts] = run.group(["popularity/artist"]);
+    counts.send(r#"[{"artist_mbid":"ck","total_listen_count":8000000}]"#).unwrap();
+    let [releases, top] = run.group(["release-group", "top-recordings-for-artist/ck"]);
+    releases.send(RELEASES).unwrap();
+    let third = run.stage();
+    assert_eq!(third.outside.albums.iter().map(|a| a.album.as_str()).collect::<Vec<_>>(), ["m", "r"]);
+    assert!(third.outside.songs.is_empty());
+    top.send(r#"[{"recording_name":"River","release_name":"Marble","total_listen_count":1600}]"#).unwrap();
+    let fourth = run.stage();
+    assert_eq!(fourth.outside.songs[0].0.title, "River");
+    assert!(!fourth.marks_ready && !fourth.outside.albums[0].requested && !fourth.outside.songs[0].1);
+    history.send("ok").unwrap();
+    let done = run.finish().unwrap();
+    assert!(done.marks_ready && done.outside.albums[0].requested && done.outside.songs[0].1);
+    assert_eq!(done.outside.artists, second.outside.artists);
+    assert_eq!(done.outside.albums[1], third.outside.albums[1]);
+    assert_eq!(done.outside.songs[0].0, fourth.outside.songs[0].0);
+}
+
+#[test]
+fn progressive_artist_first_and_a_stop_during_recording_search() {
+    let run = Run::new("Copper Kites");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    artists.send(ARTIST).unwrap();
+    let first = run.stage();
+    assert_eq!(first.outside.artists[0].id, "ck");
+    assert!(first.outside.albums.is_empty());
+    history.send("ok").unwrap();
+    assert!(run.stage().marks_ready);
+    albums.send(ALBUM).unwrap();
+    let next = run.stage();
+    assert!(next.outside.albums[0].requested);
+    let [counts] = run.group(["popularity/artist"]);
+    counts.send("[]").unwrap();
+    let [songs] = run.group(["recording"]);
+    run.wanted.store(false, Ordering::Release);
+    songs.send(SONG).unwrap();
+    assert_eq!(run.finish(), Err(Stopped));
+}
+
+#[test]
+fn progressive_song_is_visible_before_listens_and_a_missing_history_never_enables_requests() {
+    let run = Run::new("Low Tide");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    artists.send("[]").unwrap();
+    albums.send(ALBUM).unwrap();
+    assert_eq!(run.stage().outside.albums[0].album, "m");
+    history.send("failed").unwrap();
+    let [songs] = run.group(["recording"]);
+    songs.send(SONG).unwrap();
+    let early = run.stage();
+    assert_eq!(early.outside.songs[0].0.title, "Low Tide");
+    assert!(!early.marks_ready);
+    let [plays] = run.group(["popularity/recording"]);
+    plays.send("[]").unwrap();
+    let listed = run.stage();
+    assert_eq!(listed.outside.albums.iter().map(|a| a.album.as_str()).collect::<Vec<_>>(), ["m", "r"]);
+    assert_eq!(listed.outside.artists[0].id, "ck");
+    let [picture] = run.group(["artist/lookup"]);
+    picture.send(ARTIST).unwrap();
+    let done = run.finish().unwrap();
+    assert!(!done.marks_ready && done.outside.failed);
+    assert_eq!(done.outside.songs, early.outside.songs);
+    assert_eq!(done.outside.albums, listed.outside.albums);
+    assert_eq!(done.outside.artists[0].id, "ck");
+}
+
+#[test]
+fn progressive_top_miss_waits_for_releases_before_the_single_fallback() {
+    let run = Run::new("Copper Kites");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    artists.send(ARTIST).unwrap();
+    assert!(!run.stage().marks_ready);
+    history.send("ok").unwrap();
+    assert!(run.stage().marks_ready);
+    albums.send("[]").unwrap();
+    let [counts] = run.group(["popularity/artist"]);
+    counts.send(r#"[{"artist_mbid":"ck","total_listen_count":8000000}]"#).unwrap();
+    let [releases, top] = run.group(["release-group", "top-recordings-for-artist/ck"]);
+    top.send("[]").unwrap();
+    releases.send(RELEASES).unwrap();
+    let albums = run.stage();
+    assert_eq!(albums.outside.albums.len(), 2);
+    let [fallback] = run.group(["popularity/release-group"]);
+    fallback.send("[]").unwrap();
+    let done = run.finish().unwrap();
+    assert_eq!(done.outside.albums, albums.outside.albums);
+    assert!(done.outside.songs.is_empty() && !done.outside.failed);
+}
+
+#[test]
+fn progressive_refused_words_do_not_even_start_history() {
+    let done = Run::new("lidarr:not-an-id").finish().unwrap();
+    assert_eq!(done.outside.note, crate::nexus::requests::SEARCH_WORDS_REFUSED);
+    assert!(!done.marks_ready);
+}

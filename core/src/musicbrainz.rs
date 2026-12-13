@@ -44,7 +44,7 @@ type Releases = (String, Vec<Offer>);
 /// one note of when MusicBrainz was last talked to, and one store of artists' releases
 /// with the one they were made from.
 pub struct MusicBrainz {
-    http: Arc<dyn Http>,
+    pub(crate) http: Arc<dyn Http>,
     listenbrainz: ListenBrainz,
     shared: Arc<Shared>,
 }
