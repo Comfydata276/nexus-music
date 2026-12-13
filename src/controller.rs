@@ -3485,6 +3485,14 @@ impl Controller {
 
     pub fn remember(&self, key: &str, at: Instant, data: PageData) {
         let mut cache = self.cache.borrow_mut();
+        // The first paint has no worker of its own. Back must start a new
+        // lookup even if an earlier visit left a completed copy in memory.
+        if data.outside_search.as_ref().is_some_and(|state| !state.done) {
+            if let Some((_, old)) = cache.remove(key) {
+                let_go(old);
+            }
+            return;
+        }
         if cache.len() >= MEMORY_PAGES {
             let mut ages: Vec<Instant> = cache.values().map(|(at, _)| *at).collect();
             ages.sort_unstable();
@@ -3654,8 +3662,8 @@ impl Controller {
         // Do not draw a stale search before its new first stage. It could
         // supply different identities in the same slots and stale marks.
         let cached = if force { None } else {
-            self.cached_page(&key).filter(|(age, data)| !data.offers_retry && (data.outside_search.is_none()
-                || (*age < FRESH_FOR && data.search_session_current())))
+            self.cached_page(&key).filter(|(age, data)| !data.offers_retry
+                && data.outside_search.as_ref().is_none_or(|state| state.done && *age < FRESH_FOR && data.search_session_current()))
         };
         // Something to draw immediately: a stored copy, or failing that the hint.
         let shown = match cached {
@@ -6642,4 +6650,44 @@ mod artist_revisit {
         let _ = std::fs::remove_dir_all(folder);
         assert!(frames.iter().all(|(title, count, bio, outside)| title == "Popular" && *count > 0 && !bio.is_empty() && *outside), "{frames:?}");
     }
+}
+
+#[test]
+fn outside_search_back_during_first_paint_starts_a_new_lookup_and_finishes() {
+    let _scene = crate::pins::Scene::new()
+        .answer("GET lidarr.test/api/v1/artist/lookup", "[]")
+        .answer("GET lidarr.test/api/v1/album/lookup",
+            r#"[{"title":"Rain","foreignAlbumId":"rain","albumType":"Album","artist":{"artistName":"Skies","foreignArtistId":"sky"}}]"#)
+        .answer("GET musicbrainz.org/ws/2/recording", r#"{"recordings":[]}"#)
+        .enter();
+    let event_loop = test_loop::take();
+    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("back-to-search")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.set_test_client(Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    let route = Route::Search("Rain".into());
+    let key = route.cache_key();
+    let first = PageData { local: true, outside_search: Some(Default::default()), ..Default::default() };
+    ctl.remember(&key, Instant::now(), first);
+    let cached_first_paint = ctl.cache.borrow().contains_key(&key);
+    {
+        let mut nav = ctl.nav.borrow_mut();
+        nav.history.push(HistoryEntry { route, scroll: 0. });
+        nav.history.push(HistoryEntry { route: Route::OutsideAlbum("rain".into()), scroll: 0. });
+        nav.index = 1;
+        nav.generation = 2;
+        pages::SEARCHES.lock().unwrap().started(&key, 1);
+    }
+    ctl.step(-1);
+    assert!(pages::search_current(&key, 3));
+    ctl.end_unanswered_search(&key, 1);
+    let until = Instant::now() + Duration::from_secs(5);
+    while pages::search_current(&key, 3) {
+        event_loop.jobs.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()();
+    }
+    let page = ctl.page.borrow();
+    assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == "rain"));
+    assert!(!page.offers_retry && !page.offers_note.starts_with("Looking"));
+    assert!(!cached_first_paint, "the unfinished first paint was offered to Back");
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
 }
