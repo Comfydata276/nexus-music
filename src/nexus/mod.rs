@@ -159,6 +159,10 @@ pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Opt
     signin::link_account()
 }
 
+pub(crate) fn jams_offered() -> bool {
+    signin::jams_offered()
+}
+
 /// How many times the line's clock held back on a wake left due (C37); zero normally.
 pub(crate) fn line_clock_held_back() -> u64 {
     signin::LINE_CLOCK_HELD_BACK.load(std::sync::atomic::Ordering::Relaxed)

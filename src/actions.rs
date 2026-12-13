@@ -1327,7 +1327,7 @@ impl Controller {
         self.close_prompt();
     }
 
-    fn prompt_confirmed(self: &Rc<Self>, text: &str) {
+    pub(crate) fn prompt_confirmed(self: &Rc<Self>, text: &str) {
         self.close_prompt();
         let Some(action) = self.prompt.borrow_mut().take() else { return };
         let name = text.trim().to_string();

@@ -23,6 +23,7 @@ use nexus_core::link::{
     words::{self, Here},
 };
 use nexus_core::nexus::{
+    jam::host::{Seat, ends::Event as JamEvent},
     account::{DeviceId, DeviceKind},
     client::{ConnectReason, ConnectShows, DeviceRow, HostLineEffect, LineEffect, LineEvent},
     line::{Act, Nonce, PlaceList},
@@ -1204,6 +1205,15 @@ impl Controller {
             return self.toast_note(words::STEERING_VIEW_CHANGED);
         };
         if one_host() {
+            let name = self.link.devices.borrow().iter().find(|row| row.id == peer.device.get()).map(|row| row.name.clone());
+            let chosen = key.to_owned();
+            if self.jam_asks_to_move(&name.unwrap_or_default(), move |ctl| {
+                // The choice ends it here, and the device may not be there any more.
+                crate::jam::happened(JamEvent::OtherDevice);
+                ctl.link_choose(&chosen, pause);
+            }) {
+                return;
+            }
             self.link_host_route(Pressed::Transport);
             return self.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(peer, false, nonce, turn));
         }
@@ -1255,6 +1265,7 @@ impl Controller {
         }
         let account = crate::nexus::link_account();
         let generation = account.map(|(scope, _)| scope.generation);
+        self.jam_account(generation);
         if self.link.account.replace(generation) != generation {
             // One account's stop never fences another's saves (round-2 review LATER 4).
             let fenced = self.link.host.fence.get().is_some();
@@ -1372,7 +1383,8 @@ impl Controller {
             .chain(self.link.kept_full.borrow().deadline_ms(now_ms)).min();
         self.link_arm_host_view(deadline, now_ms);
         if one_host() {
-            let shown = device.borrow().host_rule().map(|rule| rule.shown());
+            let (shown, seat) = device.borrow().host_rule().map(|rule| (rule.shown(), Seat::of(rule))).unzip();
+            self.jam_seat(seat.unwrap_or_default());
             self.link_host_shown(shown, now_ms);
         }
     }
@@ -5608,6 +5620,7 @@ impl Controller {
     /// for with no line (Offline, signed out, switch off). Safe twice.
     #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
     pub(crate) fn link_host_leave_word(&self) -> bool {
+        crate::jam::happened(JamEvent::Quit);
         self.link_host_leave_start()
     }
 
@@ -5648,6 +5661,8 @@ impl Controller {
         if self.link.host.leaving.get() {
             return;
         }
+        // Before the line is told that this computer leaves, which closes it.
+        crate::jam::happened(if hide_windows { JamEvent::Quit } else { JamEvent::SignedOut });
         if !self.link_host_leave_start() {
             return then(self);
         }

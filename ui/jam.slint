@@ -1,0 +1,853 @@
+// The Jam this computer hosts: the panel in the queue's place, with one thing at a time in it,
+// and the strip along the bottom of the window that says one is on. Shown only with a server
+// that offers Jams (`Jam.offered`).
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon, IconButton, TextButton, ScrollThumb } from "widgets.slint";
+
+// A name is in two parts: what of it may be cut short, and the number at its end that tells
+// two of one name apart, which may not.
+export struct JamPerson {
+    number: string,
+    name: string,
+    mark: string,
+    here: bool,
+}
+
+export struct JamPick {
+    pick: string,
+    title: string,
+    artist: string,
+    by: string,
+    by-mark: string,
+}
+
+export global Jam {
+    // The server of the account signed in offers Jams: with any other nothing here is shown.
+    in-out property <bool> offered;
+    in-out property <bool> open;
+    // 0 Share, 1 People, 2 Requests.
+    in-out property <int> pane;
+    in property <bool> on;
+    in property <bool> starting;
+    // The server cannot be asked anything just now.
+    in property <bool> away;
+    // What keeps one from being started here, and whether it is that the music is elsewhere.
+    in property <string> blocked;
+    in property <bool> elsewhere;
+    in property <string> trouble;
+    // What guests see in place of a song, if they see none.
+    in property <string> state;
+    // Nothing plays: the first request may be played.
+    in property <bool> silent;
+    in property <string> asked-for;
+    in property <string> asked-for-mark;
+    in property <string> ends;
+    in property <string> link;
+    in property <image> code;
+    in-out property <bool> copied;
+    in property <int> here;
+    in property <[JamPerson]> people;
+    in property <[JamPick]> picks;
+    // Rises when a person or a request goes from the list.
+    in property <int> gone;
+    // The keyboard is on something in the panel, or on the strip.
+    in-out property <bool> has-keys;
+    callback opened();
+    callback start();
+    callback choose-device();
+    callback end();
+    callback replace();
+    callback remove(number: string);
+    callback clear(pick: string);
+    callback play-first(pick: string);
+}
+
+// Who else sees the link: said before Start, and beside the link and its code.
+global WhoSees {
+    out property <string> words: "passes through whatever stands in front of your server, such as a proxy or Cloudflare, and they can see it.";
+}
+
+component JamButton inherits TextButton {
+    horizontal-stretch: 0;
+    keyboard: true;
+    keys-gained => { Jam.has-keys = true; }
+    keys-lost => { Jam.has-keys = false; }
+}
+
+component Note inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+// Words, a name, and more words in what room is left. The name is cut before its number is.
+component Naming inherits Rectangle {
+    in property <string> before;
+    in property <string> name;
+    in property <string> mark;
+    in property <string> after;
+    in property <color> ink: Theme.muted;
+    in property <length> font-size: 12px;
+    property <length> left: root.width - first.width - second.width - third.width;
+    min-width: 0px;
+    height: second.preferred-height;
+    accessible-role: text;
+    accessible-label: root.before + root.name + (root.mark == "" ? "" : " " + root.mark) + root.after;
+
+    first := Text {
+        x: 0px;
+        width: root.before == "" ? 0px : self.preferred-width;
+        text: root.before;
+        color: root.ink;
+        font-size: root.font-size;
+        accessible-role: none;
+    }
+    second := Text {
+        x: first.width;
+        width: max(0px, min(self.preferred-width, root.width - first.width - third.width));
+        text: root.name;
+        color: root.ink;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+    third := Text {
+        x: first.width + second.width;
+        width: root.mark == "" ? 0px : self.preferred-width;
+        text: " " + root.mark;
+        color: root.ink;
+        font-size: root.font-size;
+        accessible-role: none;
+    }
+    Text {
+        x: root.width - root.left;
+        width: max(0px, root.left);
+        visible: root.after != "" && root.left >= 40px;
+        text: root.after;
+        color: root.ink;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+component JamTab inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    callback clicked;
+
+    width: label.preferred-width;
+    accessible-role: tab;
+    accessible-label: self.text;
+    accessible-action-default => { root.clicked(); }
+
+    label := Text {
+        text: root.text;
+        color: root.selected || touch.has-hover || keys.has-focus ? Theme.text : Theme.muted;
+        font-family: Theme.display;
+        font-size: 14px;
+        font-weight: 700;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    if root.selected || keys.has-focus: Rectangle {
+        y: parent.height - 6px;
+        height: 2px;
+        border-radius: 1px;
+        background: keys.has-focus ? Theme.text : Theme.accent-bright;
+    }
+
+    keys := FocusScope {
+        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-lost(reason) => { Jam.has-keys = false; }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A list, or a page, that scrolls by itself under what stays put.
+component Scrolls inherits Rectangle {
+    vertical-stretch: 1;
+    min-height: 0px;
+    scroll := ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        VerticalLayout {
+            width: scroll.visible-width;
+            padding-right: 14px;
+            alignment: start;
+            spacing: 4px;
+            @children
+        }
+    }
+
+    ScrollThumb {
+        x: parent.width - self.width + 6px;
+        content-y <=> scroll.content-y;
+        content-height: scroll.content-height;
+        visible-height: scroll.visible-height;
+    }
+}
+
+// The host, marked as no name can be: a filled badge, and accent words that a guest's row
+// never has. A guest is a plain row with a number behind it and Remove beside it.
+component HostRow inherits Rectangle {
+    height: 44px;
+    border-radius: 8px;
+    background: Theme.accent.with-alpha(0.16);
+    border-width: 1px;
+    border-color: Theme.accent;
+    accessible-role: text;
+    accessible-label: "You, the host";
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: Theme.accent-bright;
+                Icon {
+                    source: Icons.party-popper;
+                    size: 14px;
+                    tint: Theme.on-accent;
+                }
+            }
+        }
+
+        Text {
+            text: "You’re hosting";
+            color: Theme.accent-bright;
+            font-size: 14px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+component PersonRow inherits Rectangle {
+    in property <JamPerson> person;
+    height: 40px;
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.user-round;
+                size: 18px;
+                tint: root.person.here ? Theme.muted : Theme.faint;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            Naming {
+                name: root.person.name;
+                mark: root.person.mark;
+                ink: root.person.here ? Theme.text : Theme.muted;
+                font-size: 14px;
+            }
+            if !root.person.here: Text {
+                text: "Not here just now";
+                color: Theme.faint;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            JamButton {
+                height: 30px;
+                compact: true;
+                text: "Remove";
+                enabled: !Jam.away;
+                accessible-label: "Remove " + root.person.name + (root.person.mark == "" ? "" : " " + root.person.mark);
+                clicked => { Jam.remove(root.person.number); }
+            }
+        }
+    }
+}
+
+component PickRow inherits Rectangle {
+    in property <JamPick> pick;
+    in property <int> place;
+    height: 50px;
+    HorizontalLayout {
+        padding-left: 10px;
+        spacing: 10px;
+        Text {
+            width: 20px;
+            text: root.place;
+            color: Theme.faint;
+            font-size: 13px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.pick.title;
+                color: Theme.text;
+                font-size: 14px;
+                overflow: elide;
+            }
+            Naming {
+                before: "Asked for by ";
+                name: root.pick.by;
+                mark: root.pick.by-mark;
+                after: root.pick.artist == "" ? "" : " · " + root.pick.artist;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                keyboard: true;
+                icon: Icons.x;
+                icon-size: 15px;
+                label: "Clear this request";
+                clicked => { Jam.clear(root.pick.pick); }
+                keys-gained => { Jam.has-keys = true; }
+                keys-lost => { Jam.has-keys = false; }
+            }
+        }
+    }
+}
+
+// What a Jam shows is read first, and the button stays where it is however low the window.
+component StartPane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        Scrolls {
+            Text {
+                text: "Friends open a link in their browser, see what plays here and ask for songs from your library. The music plays on this computer only.";
+                color: Theme.text;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            Rectangle { height: 4px; }
+
+            Rectangle {
+                height: told.preferred-height;
+                border-radius: 8px;
+                background: Theme.raised;
+                told := VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: "Before you start";
+                        color: Theme.text;
+                        font-size: 13px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Everyone with the link can see each song you play until this Jam ends, even if you change albums.";
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Anyone with the link can search every song title in your library.";
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "The link " + WhoSees.words;
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Note {
+                        text: "It ends when you end it, when the music moves to another device, after 15 minutes with nothing playing, or after 12 hours.";
+                    }
+                }
+            }
+        }
+
+        if Jam.blocked != "" && !Jam.starting: Text {
+            text: Jam.blocked;
+            color: Theme.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        if Jam.trouble != "" && !Jam.starting: Text {
+            text: Jam.trouble;
+            color: Theme.danger;
+            font-size: 13px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+
+        if Jam.elsewhere: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                text: "Choose a device";
+                clicked => { Jam.choose-device(); }
+            }
+        }
+        if !Jam.elsewhere: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                primary: true;
+                busy: Jam.starting;
+                enabled: Jam.blocked == "" && !Jam.starting;
+                text: Jam.starting ? "Starting…" : "Start a Jam";
+                clicked => { Jam.start(); }
+            }
+        }
+    }
+}
+
+component SharePane inherits Scrolls {
+    // In a low window the link and its code are not both in sight at once. The link comes first,
+    // and the code, when it is asked for, has the place to itself: a camera needs all of it.
+    property <bool> low: self.height < 400px;
+    property <bool> asked;
+    property <bool> hidden;
+    property <bool> code-shown: self.low ? self.asked : !self.hidden;
+    property <bool> code-alone: self.low && self.asked;
+
+    if Jam.link == "": Text {
+        text: "This Jam’s link was lost with the connection. People who are in stay in. To let more in, replace it under People.";
+        color: Theme.text;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    if Jam.link != "": VerticalLayout {
+        spacing: 8px;
+        if !root.code-alone: Text {
+            text: "Anyone you give this link to can join. It " + WhoSees.words;
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        // (There whether it is seen or not, as the link is copied out of it.)
+        Rectangle {
+            visible: !root.code-alone;
+            height: root.code-alone ? 0px : 36px;
+            border-radius: 8px;
+            background: Theme.raised;
+            border-width: words.has-focus ? 2px : 1px;
+            border-color: words.has-focus ? Theme.text : Theme.line;
+            clip: true;
+            words := TextInput {
+                x: 10px;
+                width: parent.width - 20px;
+                height: parent.height;
+                text: Jam.link;
+                read-only: true;
+                single-line: true;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                font-size: 13px;
+                vertical-alignment: center;
+                accessible-label: "The link";
+                changed has-focus => {
+                    Jam.has-keys = self.has-focus;
+                    if self.has-focus { self.select-all(); }
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        Jam.open = false;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            JamButton {
+                primary: true;
+                height: 34px;
+                compact: true;
+                text: Jam.copied ? "Copied" : "Copy link";
+                clicked => {
+                    words.select-all();
+                    words.copy();
+                    Jam.copied = true;
+                    again.running = true;
+                }
+            }
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: root.code-shown ? "Hide code" : "Show code";
+                clicked => {
+                    if root.low { root.asked = !root.asked; } else { root.hidden = !root.hidden; }
+                }
+            }
+        }
+
+        again := Timer {
+            interval: 2s;
+            running: false;
+            triggered => {
+                self.running = false;
+                Jam.copied = false;
+            }
+        }
+
+        if root.code-shown: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                property <length> side: min(root.width - 14px, 240px, root.code-alone ? root.height - 52px - seen.preferred-height - 8px : 240px);
+                width: self.side;
+                height: self.side;
+                border-radius: 8px;
+                background: white;
+                clip: true;
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: Jam.code;
+                    accessible-role: image;
+                    accessible-label: "The link as a code for a phone’s camera";
+                }
+            }
+        }
+        if root.code-shown && !root.code-alone: Note {
+            horizontal-alignment: center;
+            text: "Point a phone’s camera at this.";
+        }
+        seen := Note {
+            visible: root.code-alone;
+            height: root.code-alone ? self.preferred-height : 0px;
+            text: "The link " + WhoSees.words;
+        }
+    }
+}
+
+component PeoplePane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        Scrolls {
+            HostRow { }
+            for person in Jam.people: PersonRow { person: person; }
+            if Jam.people.length == 0: Text {
+                height: 40px;
+                text: "Nobody has joined yet.";
+                color: Theme.faint;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.line; }
+        Note {
+            text: "Someone you remove can come back with the same link. Replacing it sends everyone out and stops the old one.";
+        }
+        HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                enabled: !Jam.away;
+                text: "Replace link";
+                clicked => { Jam.replace(); }
+            }
+        }
+    }
+}
+
+component PicksPane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            height: 24px;
+            Text {
+                text: "Requests in order";
+                color: Theme.muted;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        if Jam.silent && Jam.picks.length > 0: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                primary: true;
+                height: 36px;
+                compact: true;
+                text: "Play first request";
+                clicked => { Jam.play-first(Jam.picks[0].pick); }
+            }
+        }
+
+        Scrolls {
+            for pick[at] in Jam.picks: PickRow {
+                pick: pick;
+                place: at + 1;
+            }
+            if Jam.picks.length == 0: Text {
+                text: Jam.silent ? "Nothing asked for yet. Songs people ask for wait here until you play something." : "Nothing asked for yet. Songs people ask for play next, after what you queued yourself.";
+                color: Theme.faint;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component JamPanel inherits Rectangle {
+    in property <bool> over;
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: self.over ? 1px : 0px;
+    border-color: Theme.line;
+    drop-shadow-blur: self.over ? 28px : 0px;
+    drop-shadow-color: self.over ? #000000a0 : transparent;
+    clip: true;
+
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            Text {
+                text: "Jam";
+                color: Theme.text;
+                font-family: Theme.display;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if Jam.on: VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                JamButton {
+                    height: 30px;
+                    compact: true;
+                    text: "End";
+                    accessible-label: "End this Jam";
+                    clicked => { Jam.end(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.x;
+                    label: "Close";
+                    clicked => { Jam.open = false; }
+                }
+            }
+        }
+
+        if !Jam.on: StartPane { }
+
+        if Jam.on && (Jam.away || Jam.state != "" || Jam.asked-for != "" || Jam.ends != ""): VerticalLayout {
+            spacing: 2px;
+            if Jam.away: Text {
+                text: "Waiting for the connection to your server. Guests can’t ask for songs meanwhile.";
+                color: Theme.warm;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if !Jam.away && Jam.state != "": Note { text: "Guests see: " + Jam.state; }
+            if !Jam.away && Jam.state == "" && Jam.asked-for != "": Naming {
+                before: "This song was asked for by ";
+                name: Jam.asked-for;
+                mark: Jam.asked-for-mark;
+            }
+            if Jam.ends != "": Note { text: Jam.ends; }
+        }
+
+        if Jam.on: HorizontalLayout {
+            height: 34px;
+            spacing: 18px;
+            alignment: start;
+            JamTab {
+                text: "Share";
+                selected: Jam.pane == 0;
+                clicked => { Jam.pane = 0; }
+            }
+            JamTab {
+                text: Jam.here > 0 ? "People " + Jam.here : "People";
+                selected: Jam.pane == 1;
+                clicked => { Jam.pane = 1; }
+            }
+            JamTab {
+                text: Jam.picks.length > 0 ? "Requests " + Jam.picks.length : "Requests";
+                selected: Jam.pane == 2;
+                clicked => { Jam.pane = 2; }
+            }
+        }
+
+        if Jam.on && Jam.pane == 0: SharePane { }
+        if Jam.on && Jam.pane == 1: PeoplePane { vertical-stretch: 1; }
+        if Jam.on && Jam.pane == 2: PicksPane { vertical-stretch: 1; }
+    }
+}
+
+// How the Jam stands, in a few words.
+global Standing {
+    pure public function words() -> string {
+        return (Jam.away ? "waiting for your server" : Jam.here == 0 ? "nobody here yet" : Jam.here == 1 ? "1 person here" : Jam.here + " people here")
+            + (Jam.picks.length == 0 ? "" : Jam.picks.length == 1 ? " · 1 request" : " · " + Jam.picks.length + " requests");
+    }
+}
+
+// The way in at the foot of Connect, where the side bar's is out of sight in a low window.
+export component JamDoor inherits Rectangle {
+    callback clicked;
+    callback keys-gained();
+    callback keys-lost();
+    height: 54px;
+    background: touch.has-hover || keys.has-focus ? Theme.hover : Theme.raised;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent-bright;
+    accessible-role: button;
+    accessible-label: name.text + ", " + about.text;
+    accessible-action-default => { root.clicked(); }
+
+    keys := FocusScope {
+        focus-gained(reason) => { root.keys-gained(); }
+        focus-lost(reason) => { root.keys-lost(); }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.party-popper;
+                size: 18px;
+                tint: Jam.on ? Theme.accent-bright : Theme.muted;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+            name := Text {
+                text: Jam.on ? "Jam" : "Start a Jam";
+                color: Jam.on ? Theme.accent-bright : Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+                accessible-role: none;
+            }
+            about := Text {
+                text: Jam.on ? "You’re hosting · " + Standing.words() : "Friends add songs by phone";
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// The small sign that a Jam is on: a line of words at the bottom of the window that opens the panel.
+export component JamStrip inherits Rectangle {
+    background: touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: button;
+    accessible-label: words.text;
+    accessible-action-default => { touch.clicked(); }
+
+    keys := FocusScope {
+        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-lost(reason) => { Jam.has-keys = false; }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                touch.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            Jam.open = true;
+            Jam.opened();
+        }
+    }
+
+    if keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Theme.text;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.party-popper;
+                size: 13px;
+                tint: Theme.accent-bright;
+            }
+        }
+
+        words := Text {
+            text: "Hosting a Jam · " + Standing.words();
+            accessible-role: none;
+            color: Theme.accent-bright;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

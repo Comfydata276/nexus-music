@@ -10,31 +10,57 @@ const PAGE = readFileSync(new URL("../src/jam/page.html", import.meta.url), "utf
 const SCRIPT = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
 const IDS = [...PAGE.matchAll(/ id="([a-z]+)"/g)].map(found => found[1]);
 const PATH = "/jam/" + "0a".repeat(24);
+const GAP = 300;
+// Where the page's searches begin, so that none has a change's number.
+const FIRST = 1e9;
 
 class Element {
-  constructor(tag, hidden = false) { Object.assign(this, { tag, hidden, disabled: false, value: "", children: [] }); }
+  constructor(tag, browser, id = "") {
+    Object.assign(this, { tag, browser, id, hidden: false, disabled: false, value: "", className: "", children: [], attributes: {}, focused: 0 });
+  }
   set textContent(text) { this.children = [String(text)]; }
   get textContent() { return this.children.map(child => typeof child === "string" ? child : child.textContent).join(""); }
   replaceChildren(...children) { this.children = children; }
   append(...children) { this.children.push(...children); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  focus() { this.focused += 1; this.browser.active = this; }
+  contains(other) { return other === this || this.children.some(child => child instanceof Element && child.contains(other)); }
+  get isConnected() { return Object.values(this.browser.at).some(element => element.contains(this)); }
+  getContext() {
+    const painted = this.painted ??= { dots: null };
+    return {
+      clearRect() { painted.dots = null; },
+      createImageData: (width, height) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+      putImageData(picture) { painted.dots = picture.data; },
+    };
+  }
+  /** Every element in it, itself first. */
+  *all() { yield this; for (const child of this.children) if (child instanceof Element) yield* child.all(); }
+  named(tag) { return [...this.all()].filter(element => element.tag === tag); }
 }
 
 class Browser {
-  constructor() {
+  /** `kept`: what this tab held before the page was loaded. `luck`: what chance gives. */
+  constructor({ kept = {}, path = PATH, luck = 0.5, refuses = false } = {}) {
     this.now = 1_000_000;
     this.timers = new Map();
     this.sockets = [];
     this.next = 1;
-    this.at = Object.fromEntries(IDS.map(id => [id, new Element(id, id === "jam")]));
+    this.luck = luck;
+    this.heard = {};
+    this.kept = kept;
+    this.active = null;
+    this.at = Object.fromEntries(IDS.map(id => [id, new Element(id, this, id)]));
+    this.at.jam.hidden = this.at.again.hidden = this.at.kept.hidden = true;
     const browser = this;
     class Socket {
       constructor(address) {
-        Object.assign(this, { address, readyState: 0, said: [], closes: 0 });
+        Object.assign(this, { address, readyState: 0, said: [], times: [], answers: 0, closes: 0 });
         browser.sockets.push(this);
       }
       send(text) {
         if (this.readyState === 0) throw new Error("InvalidStateError");
-        if (this.readyState === 1) this.said.push(JSON.parse(text));
+        if (this.readyState === 1) { this.said.push(JSON.parse(text)); this.times.push(browser.now); }
       }
       close() { this.closes += 1; if (this.readyState < 2) this.readyState = 2; }
     }
@@ -43,10 +69,22 @@ class Browser {
       this.timers.set(id, { act, at: this.now + ms, again: again ? ms : null });
       return id;
     };
+    const listen = (name, act) => { (this.heard[name] ??= []).push(act); };
+    const refuse = () => { if (refuses) throw new Error("SecurityError"); };
+    this.document = {
+      hidden: false, getElementById: id => this.at[id], createElement: tag => new Element(tag, this), addEventListener: listen,
+      get activeElement() { return browser.active; },
+    };
     vm.runInNewContext(SCRIPT, {
-      document: { getElementById: id => this.at[id], createElement: tag => new Element(tag) },
-      location: { host: "jams.example.org", pathname: PATH },
-      WebSocket: Socket, JSON, Math, Object,
+      document: this.document, addEventListener: listen,
+      location: { host: "jams.example.org", pathname: path },
+      sessionStorage: {
+        getItem: name => { refuse(); return kept[name] ?? null; },
+        setItem: (name, value) => { refuse(); kept[name] = value; },
+        removeItem: name => { refuse(); delete kept[name]; },
+      },
+      WebSocket: Socket, TextEncoder, atob, JSON, Object,
+      Math: Object.assign(Object.create(Math), { random: () => this.luck }),
       Date: { now: () => this.now },
       setTimeout: (act, ms) => timer(act, ms, false), clearTimeout: id => this.timers.delete(id),
       setInterval: (act, ms) => timer(act, ms, true), clearInterval: id => this.timers.delete(id),
@@ -56,18 +94,26 @@ class Browser {
   get line() { return this.sockets.at(-1); }
   get said() { return this.at.said.textContent; }
   get inside() { return this.at.jam.hidden === false && this.at.door.hidden === true; }
+  get atDoor() { return this.at.jam.hidden === true && this.at.door.hidden === false && this.at.join.disabled === false; }
+  get over() { return this.at.jam.hidden === true && this.at.door.hidden === true; }
+  /** What was said of one kind, on every line there has been. */
+  all(word) { return this.sockets.flatMap(socket => socket.said).filter(said => said[word]).map(said => said[word]); }
 
   pass(ms) {
     const until = this.now + ms;
     for (;;) {
       const [id, timer] = [...this.timers].sort(([, a], [, b]) => a.at - b.at)[0] ?? [];
       if (!timer || timer.at > until) break;
-      this.now = timer.at;
-      if (timer.again) timer.at += timer.again; else this.timers.delete(id);
+      this.now = Math.max(this.now, timer.at);
+      if (timer.again) timer.at = this.now + timer.again; else this.timers.delete(id);
       timer.act();
     }
     this.now = until;
   }
+  /** Time goes by for everybody else: the phone sleeps, and no timer of the page's runs. */
+  sleep(ms) { this.now += ms; }
+  event(name, about = {}) { for (const act of this.heard[name] ?? []) act(about); }
+  hide(hidden = true) { this.document.hidden = hidden; this.event("visibilitychange"); }
 
   press(name = "Sam") {
     this.at.name.value = name;
@@ -77,28 +123,92 @@ class Browser {
   told(message, line = this.line) { line.onmessage({ data: JSON.stringify(message) }); }
   closed(line = this.line) { line.readyState = 3; line.onclose(); }
 
-  welcomed(proof = "p1", name = "Sam") {
-    this.opened();
-    this.told({ welcome: { participant: 1, name, proof, run: "r", generation: 1, next: 1, next_search: 1, picks_max: 5, terms: 1 } });
+  welcomed(proof = "p1", name = "Sam", more = {}) {
+    if (this.line.readyState === 0) this.opened();
+    this.told({ welcome: { participant: 1, name, proof, run: "r", generation: 1, next: 1, next_search: 1, picks_max: 5, terms: 1, ...more } });
   }
   joined() {
     this.press();
     this.welcomed();
+    this.told(view(1));
+    this.pass(GAP);
+    return this;
+  }
+  /** As a server that answers: each sign of life at once, and whatever `answer` gives. */
+  answered(ms, answer = () => null) {
+    const until = this.now + ms;
+    while (this.now < until) {
+      const line = this.line;
+      while (line.answers < line.said.length) {
+        const said = line.said[line.answers++];
+        for (const back of [said.beat ? { beat: {} } : answer(said)].flat()) if (back) this.told(back, line);
+      }
+      this.pass(100);
+    }
+    return this;
+  }
+
+  type(text) { this.at.find.value = text; this.at.find.oninput(); }
+  enter(text) { this.at.find.value = text; this.at.search.onsubmit({ preventDefault() {} }); }
+  /** The rows of a list, each as its button's words, or null, and all its text. */
+  rows(id) { return this.at[id].children.map(row => [row.named("button")[0]?.textContent ?? null, row.textContent]); }
+  tap(id, row) { this.at[id].children[row].named("button")[0].onclick(); }
+  found(titles, n = this.all("search").at(-1).n) {
+    this.told({ matches: { n, found: titles.map(title => ({ handle: "h-" + title, title, artist: "Band" })) } });
+  }
+  searched(...titles) {
+    this.enter("band");
+    this.pass(GAP);
+    this.found(titles);
     return this;
   }
 }
 
 const no = why => ({ no: { why, n: null } });
-const view = (n, more = {}) => ({ view: { run: "r", generation: 1, n, state: "waiting", open: true, search: true, here: 1, now: null, picks: [], ...more } });
+const view = (n, more = {}) => ({ view: { run: "r", generation: 1, n, state: "waiting", open: true, search: true, here: 1, people: [{ participant: 1, name: "Sam" }], now: null, picks: [], ...more } });
+const pick = (title, by = 1, name = by === 1 ? "Sam" : "Ann") => ({ pick: "p-" + title, by, name, title, artist: "Band" });
+const playing = (more = {}) => ({ song: "s", title: "Tune", artist: "Band", duration_ms: 200_000, position_ms: 10_000, ago_ms: 0, sounding: true, by: null, name: null, ...more });
+const result = (n, outcome) => ({ result: { n, outcome } });
 
-test("a name joins, and everyone's name for it is shown", () => {
+// ----- Coming in ---------------------------------------------------------------------------
+
+test("a name joins, is sent only then, and everyone's name for it is shown", () => {
   const browser = new Browser();
+  assert.ok(browser.atDoor);
+  browser.at.name.value = "Sam";
+  browser.at.name.oninput();
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 0, "nothing is opened or said before Join");
   browser.press("Sam");
   assert.equal(browser.line.address, "wss://jams.example.org" + PATH + "/live");
   browser.welcomed("p1", "Sam (2)");
   assert.deepEqual(browser.line.said[0], { join: { name: "Sam", terms: 1 } });
   assert.ok(browser.inside);
-  assert.match(browser.said, /Sam \(2\)/);
+  assert.equal(browser.said, "You're in as Sam (2).");
+});
+
+// No box to tick and no second screen: the one form has a name and a button.
+test("joining is a name and one button", () => {
+  const form = PAGE.match(/<form id="door"[\s\S]*?<\/form>/)[0];
+  assert.equal(form.match(/<input/g).length, 1);
+  assert.equal(form.match(/<button/g).length, 1);
+  assert.match(form, /<button id="join" class="main">Join<\/button>/);
+  assert.doesNotMatch(PAGE, /checkbox|agree/i);
+  // The line of a Jam that is recorded is there to be shown, and is not.
+  assert.match(form, /<p id="kept" class="soft" hidden>This Jam keeps a history of who joined and what was picked\.<\/p>/);
+});
+
+test("a name that is too long is refused in words, and never cut", () => {
+  for (const [name, fits] of [["a".repeat(24), true], ["a".repeat(25), false], ["🎵".repeat(24), true], ["🎵".repeat(25), false], ["e\u0301".repeat(13), false], ["  ", false], [" " + "a".repeat(24) + " ", true]]) {
+    const browser = new Browser();
+    browser.at.name.value = name;
+    browser.at.name.oninput();
+    const long = name.trim() && !fits;
+    assert.equal(browser.at.rule.className === "wrong", Boolean(long), name);
+    browser.press(name);
+    assert.equal(browser.sockets.length, fits ? 1 : 0, name);
+    if (!fits) assert.equal(browser.said, long ? "That name is too long. Use 24 characters or fewer." : "Type a name first.");
+  }
 });
 
 test("one press of Join is one socket, and refused it can be pressed again", () => {
@@ -108,23 +218,97 @@ test("one press of Join is one socket, and refused it can be pressed again", () 
   assert.equal(browser.sockets.length, 1);
   browser.opened();
   browser.told(no("name"));
-  assert.equal(browser.said, "Pick another name.");
+  assert.equal(browser.said, "That name can't be used here. Pick another.");
+  assert.equal(browser.at.name.value, "Sam", "what was typed is still there");
   browser.press("Ann");
   assert.equal(browser.sockets.length, 2);
-  browser.told({ over: { why: "too_slow" } });
+  browser.opened();
   browser.closed();
-  assert.equal(browser.at.door.hidden, false);
+  assert.equal(browser.said, "The connection was lost. Join again.");
+  assert.ok(browser.atDoor);
   browser.press("Ann");
   assert.equal(browser.sockets.length, 3);
 });
 
+// The server gave its opening to another before its name had come: nothing was joined, so it is
+// asked again, and nobody is told of a loss there was not.
+test("an opening that gave way is tried again, and then may be pressed again", () => {
+  const browser = new Browser();
+  const gaveWay = () => {
+    browser.opened();
+    browser.told({ over: { why: "too_slow" } });
+    browser.closed();
+  };
+  browser.press("Ann");
+  for (const [tries, wait] of [[1, 2_000], [2, 4_000], [3, 8_000]]) {
+    gaveWay();
+    assert.equal(browser.said, "Joining…");
+    assert.equal(browser.at.join.disabled, true);
+    browser.pass(wait - 1);
+    assert.equal(browser.sockets.length, tries);
+    browser.pass(1);
+    assert.equal(browser.sockets.length, tries + 1);
+  }
+  gaveWay();
+  assert.equal(browser.said, "Too many people are joining. Try again in a minute.");
+  assert.ok(browser.atDoor);
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 4);
+  // Pressed again it has its tries again, and what it says is as it was.
+  browser.press("Ann");
+  gaveWay();
+  browser.pass(2_000);
+  browser.opened();
+  assert.deepEqual(browser.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  // A connection lost with no such word may have been a joining: it is not made twice.
+  browser.closed();
+  assert.equal(browser.said, "The connection was lost. Join again.");
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 6);
+});
+
+test("a line that opens and says nothing is not waited for", () => {
+  const browser = new Browser();
+  browser.press();
+  browser.pass(15_000);
+  assert.equal(browser.said, "The connection was lost. Join again.");
+  assert.ok(browser.atDoor);
+  assert.equal(browser.line.closes, 1);
+});
+
+test("refused at the door: what can be tried again, and what can not", () => {
+  for (const [why, words, over] of [
+    ["full", /full/, false], ["busy", /Try again in a minute/, false], ["terms", /out of date/, false],
+    ["unavailable", /^This link no longer works\. Ask the host for a new one\.$/, true],
+  ]) {
+    const browser = new Browser();
+    browser.press();
+    browser.opened();
+    browser.told(no(why));
+    browser.closed();
+    browser.pass(60_000);
+    assert.equal(browser.sockets.length, 1, why);
+    assert.match(browser.said, words);
+    assert.equal(over ? browser.over : browser.atDoor, true, why);
+  }
+});
+
+// ----- The way back ------------------------------------------------------------------------
+
 test("a lost connection comes back as the same guest, and says at once that it has", () => {
   const browser = new Browser().joined();
+  browser.told(view(2, { state: "playing", now: playing() }));
   browser.closed();
   assert.ok(browser.inside, "what was there stays there");
+  assert.equal(browser.said, "Reconnecting…");
+  assert.equal(browser.at.heard.textContent, "Was playing");
+  assert.equal(browser.at.jam.className, "away");
   browser.pass(2_000);
   browser.welcomed("p2");
+  browser.pass(GAP);
   assert.deepEqual(browser.line.said, [{ resume: { proof: "p1" } }, { beat: {} }]);
+  assert.equal(browser.said, "Connected again.");
+  assert.equal(browser.at.heard.textContent, "Now playing");
   browser.closed();
   browser.pass(2_000);
   browser.opened();
@@ -161,43 +345,241 @@ test("busy on the way back is tried again with the same proof and the same waits
   assert.ok(busy.browser.line.said[0].join);
 });
 
-test("busy on the way in is for the person to try again", () => {
-  const browser = new Browser();
-  browser.press();
-  browser.opened();
-  browser.told(no("busy"));
-  browser.closed();
-  browser.pass(60_000);
-  assert.equal(browser.sockets.length, 1);
-  assert.equal(browser.at.door.hidden, false);
-  assert.match(browser.said, /Try again in a minute/);
+test("no two pages come back at the same moment", () => {
+  const first = luck => {
+    const browser = new Browser({ luck }).joined();
+    browser.closed();
+    const was = browser.now;
+    while (browser.sockets.length === 1) browser.pass(10);
+    return browser.now - was;
+  };
+  const waits = [0, 0.5, 0.99].map(first);
+  assert.ok(waits[0] < waits[1] && waits[1] < waits[2] && waits[0] >= 700, String(waits));
 });
 
 test("a place that was given up offers to join, and a link that is nobody's does not", () => {
-  const browser = new Browser().joined();
-  browser.closed();
-  browser.pass(2_000);
-  browser.opened();
-  browser.told(no("unavailable"));
-  browser.closed();
-  assert.equal(browser.at.door.hidden, false);
-  assert.equal(browser.said, "You were away too long. Join again.");
-  browser.press();
-  browser.opened();
-  assert.ok(browser.line.said[0].join, "as somebody new");
-  browser.told(no("unavailable"));
-  assert.equal(browser.said, "This Jam isn't open. Ask for a new link.");
+  const back = why => {
+    const browser = new Browser().joined();
+    browser.closed();
+    browser.pass(2_000);
+    browser.opened();
+    browser.told(no(why));
+    browser.closed();
+    browser.pass(200_000);
+    assert.equal(browser.sockets.length, 2, why);
+    assert.equal("jam" in browser.kept, why === "place_gone", why);
+    return browser;
+  };
+  const gone = back("place_gone");
+  assert.ok(gone.atDoor);
+  assert.equal(gone.said, "You were away too long to keep your place. Join again.");
+  gone.press();
+  gone.opened();
+  assert.ok(gone.line.said[0].join, "as somebody new");
+  const dead = back("unavailable");
+  assert.ok(dead.over);
+  assert.equal(dead.said, "The Jam has ended, or its link was replaced.");
 });
 
+test("loaded again in the same tab it is the same guest, with nothing asked", () => {
+  const kept = {};
+  const before = new Browser({ kept }).joined();
+  // All that is kept: which link, the proof, and the name that was typed. Nothing of the Jam.
+  assert.deepEqual(Object.keys(kept), ["jam"]);
+  assert.deepEqual(JSON.parse(kept.jam), { path: PATH, proof: "p1", name: "Sam" });
+  void before;
+  const browser = new Browser({ kept });
+  assert.equal(browser.at.door.hidden, true);
+  assert.equal(browser.said, "Reconnecting…");
+  browser.pass(1_000);
+  browser.welcomed("p2", "Sam");
+  assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
+  assert.ok(browser.inside);
+  assert.equal(JSON.parse(kept.jam).proof, "p2");
+  // Another Jam's link in this tab is not answered with this one's proof, and takes nothing.
+  const other = new Browser({ kept, path: "/jam/" + "1b".repeat(24) });
+  other.pass(10_000);
+  assert.ok(other.atDoor);
+  assert.equal(other.sockets.length, 0);
+  // What cannot be read is as nothing, and a browser that keeps nothing still lets one join.
+  for (const strange of ["{", "null", "7", '{"path":"' + PATH + '","proof":5}']) assert.ok(new Browser({ kept: { jam: strange } }).atDoor);
+  const refuses = new Browser({ refuses: true }).joined();
+  refuses.closed();
+  refuses.pass(2_000);
+  refuses.opened();
+  assert.deepEqual(refuses.line.said, [{ resume: { proof: "p1" } }]);
+});
+
+// A phone locked for longer than its place is held: back in with one press, as somebody new.
+test("one whose place is gone finds the last name in the field, loaded again or not", () => {
+  const kept = {};
+  const browser = new Browser({ kept });
+  browser.press("  Sam ");
+  assert.deepEqual(kept, {}, "nothing is kept before it is in");
+  browser.welcomed("p1", "Sam (2)");
+  const is = proof => assert.deepEqual(JSON.parse(kept.jam), { path: PATH, proof, name: "Sam" });
+  is("p1");
+  // The phone threw the page away, and it is looked at an hour later.
+  const back = new Browser({ kept });
+  back.pass(1_000);
+  back.opened();
+  back.told(no("place_gone"));
+  assert.ok(back.atDoor);
+  assert.equal(back.said, "You were away too long to keep your place. Join again.");
+  assert.equal(back.at.name.value, "Sam");
+  is(null);
+  // Thrown away once more at the door: the name is there still, and nothing is asked of the server.
+  const door = new Browser({ kept });
+  door.pass(60_000);
+  assert.ok(door.atDoor && door.sockets.length === 0);
+  assert.equal(door.at.name.value, "Sam");
+  assert.equal(new Browser({ kept, path: "/jam/" + "1b".repeat(24) }).at.name.value, "", "by another link there is none");
+  door.at.door.onsubmit({ preventDefault() {} });
+  door.opened();
+  assert.deepEqual(door.line.said, [{ join: { name: "Sam", terms: 1 } }]);
+  door.welcomed("p9");
+  is("p9");
+  door.at.leave.onclick();
+  assert.deepEqual(kept, {});
+  assert.equal(door.at.name.value, "", "who leaves leaves no name");
+  // What was kept in another shape is as nothing.
+  assert.equal(new Browser({ kept: { jam: JSON.stringify({ path: PATH, proof: null, name: 7 }) } }).at.name.value, "");
+});
+
+test("out of sight it lets go of the line after a little, and in sight again it has its place back", () => {
+  const browser = new Browser().joined();
+  browser.hide();
+  browser.answered(20_000);
+  assert.equal(browser.line.closes, 0, "a glance elsewhere costs nothing");
+  browser.hide(false);
+  browser.answered(60_000);
+  assert.equal(browser.sockets.length, 1);
+  browser.hide();
+  browser.answered(31_000);
+  assert.equal(browser.sockets[0].closes, 1);
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 1, "and asks for nothing while nobody looks");
+  browser.hide(false);
+  assert.equal(browser.said, "Reconnecting…");
+  browser.pass(1_000);
+  browser.welcomed("p2");
+  assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
+  assert.ok(browser.inside);
+});
+
+test("woken from sleep it asks whether its line is still there, and does not wait to be told", () => {
+  // The line was cut while nothing of the page ran, and nobody said so.
+  const browser = new Browser().joined();
+  browser.told(view(2, { state: "playing", now: playing() }));
+  browser.hide();
+  browser.sleep(90_000);
+  browser.hide(false);
+  browser.pass(GAP);
+  assert.deepEqual(browser.line.said.at(-1), { beat: {} });
+  browser.pass(5_000);
+  assert.equal(browser.said, "Reconnecting…");
+  assert.equal(browser.at.heard.textContent, "Was playing");
+  browser.pass(10_000);
+  assert.ok(browser.sockets.length > 1);
+  browser.opened();
+  assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
+  // The end was seen while it slept: it comes back as soon as it is looked at.
+  const told = new Browser().joined();
+  told.hide();
+  told.closed();
+  told.sleep(600_000);
+  told.hide(false);
+  told.pass(1_000);
+  assert.equal(told.sockets.length, 2);
+  assert.ok(told.inside, "its place is the server's to give up, not the clock's");
+});
+
+test("with no network it says so at once, and comes back with it", () => {
+  const browser = new Browser().joined();
+  browser.event("offline");
+  assert.equal(browser.said, "Reconnecting…");
+  assert.equal(browser.at.jam.className, "away");
+  browser.pass(8_000);
+  browser.closed();
+  const before = browser.sockets.length;
+  browser.event("online");
+  browser.pass(1_000);
+  assert.equal(browser.sockets.length, before + 1);
+});
+
+test("it asks every two seconds, and shows nothing as live for long that is not", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { state: "playing", now: playing() }));
+  browser.answered(60_000);
+  assert.ok(browser.all("beat").length >= 25);
+  assert.equal(browser.sockets.length, 1);
+  assert.ok(Math.abs(browser.at.gone.value - 70_000) <= 1_000);
+  // Nothing more is heard.
+  browser.pass(10_000);
+  assert.equal(browser.said, "Reconnecting…");
+  assert.equal(browser.at.heard.textContent, "Was playing");
+  const stood = browser.at.gone.value;
+  browser.pass(1_500);
+  assert.equal(browser.at.gone.value, stood, "and it is not drawn on");
+  // It was only slow.
+  browser.told({ beat: {} });
+  assert.equal(browser.at.heard.textContent, "Now playing");
+  assert.equal(browser.said, "");
+  assert.equal(browser.sockets.length, 1);
+  browser.pass(25_000);
+  assert.ok(browser.sockets.length > 1, "or it was not");
+});
+
+test("a line gone quiet is said to be within about four seconds, and one that is cut is tried again after one", () => {
+  for (const phase of [0, 300, 700, 1_100, 1_900]) {
+    const browser = new Browser().joined();
+    browser.answered(10_000 + phase);
+    const quiet = browser.now;
+    while (browser.said !== "Reconnecting…") browser.pass(50);
+    assert.ok(browser.now - quiet <= 4_600, `${phase}: ${browser.now - quiet}`);
+    while (browser.sockets.length === 1) browser.pass(50);
+    assert.ok(browser.now - quiet <= 14_000 && browser.now - quiet >= 9_000, `${phase}: ${browser.now - quiet}`);
+  }
+  // An answer that takes a second and a half is no loss.
+  const slow = new Browser().joined();
+  for (let n = 0; n < 40; n++) {
+    const asked = slow.all("beat").length;
+    while (slow.all("beat").length === asked) slow.pass(50);
+    slow.pass(1_500);
+    assert.notEqual(slow.said, "Reconnecting…");
+    slow.told({ beat: {} });
+  }
+  const cut = new Browser().joined();
+  cut.closed();
+  cut.pass(999);
+  assert.equal(cut.sockets.length, 1);
+  cut.pass(1);
+  assert.equal(cut.sockets.length, 2);
+});
+
+// ----- The end -----------------------------------------------------------------------------
+
 test("the end is the end", () => {
-  for (const [why, words] of [["ended", /ended/], ["removed", /removed you/], ["link_replaced", /replaced/], ["left", /left/], ["replaced", /somewhere else/]]) {
+  for (const [why, words, over] of [
+    ["ended", "The Jam has ended.", true], ["link_replaced", "This link no longer works.", true],
+    ["removed", "The host removed you from the Jam.", false], ["left", "You left the Jam.", false], ["replaced", "You're in this Jam in another tab.", false],
+  ]) {
     const browser = new Browser().joined();
     browser.told({ over: { why } });
     browser.closed();
+    browser.hide();
+    browser.hide(false);
     browser.pass(200_000);
     assert.equal(browser.sockets.length, 1, why);
-    assert.match(browser.said, words);
-    assert.equal(browser.at.door.hidden, false);
+    assert.equal(browser.said, words);
+    assert.equal(over ? browser.over : browser.atDoor, true, why);
+    assert.deepEqual(browser.kept, {}, "nothing is kept of it");
+    assert.equal(browser.at.picks.children.length + browser.at.people.children.length, 0);
+    if (over) continue;
+    // By the same link, as somebody new.
+    browser.press();
+    browser.opened();
+    assert.ok(browser.line.said[0].join, why);
   }
   // Any other is a connection lost.
   const browser = new Browser().joined();
@@ -210,6 +592,7 @@ test("the end is the end", () => {
 test("Leave works whatever the connection is doing", () => {
   const open = new Browser().joined();
   open.at.leave.onclick();
+  open.pass(GAP);
   assert.deepEqual(open.line.said.at(-1), { leave: {} });
   // Its goodbye lost with the line, it has still left.
   open.closed();
@@ -224,41 +607,674 @@ test("Leave works whatever the connection is doing", () => {
     const before = browser.sockets.length;
     browser.at.leave.onclick();
     assert.match(browser.said, /You left/);
-    assert.equal(browser.at.door.hidden, false);
-    if (opening) browser.closed();
+    assert.ok(browser.atDoor);
+    if (opening) browser.closed(browser.sockets.at(-1));
     browser.pass(200_000);
     assert.equal(browser.sockets.length, before, "and does not come back by itself");
   }
 });
 
-test("it beats, and lets go of a line it has not heard from for a minute", () => {
-  const browser = new Browser().joined();
-  browser.line.said.length = 0;
-  browser.pass(25_000);
-  assert.deepEqual(browser.line.said, [{ beat: {} }]);
-  browser.told({ beat: {} });
-  browser.pass(50_000);
-  assert.equal(browser.line.closes, 0);
-  browser.pass(25_000);
-  assert.equal(browser.line.closes, 1);
+test("Leave is leaving, on a line that is dead and nobody has said so, and whatever is loaded again", () => {
+  // Nothing has been heard for a while, and to the browser the line is open still.
+  for (const quiet of [0, 1_000, 5_000, 9_000]) {
+    const kept = {};
+    const browser = new Browser({ kept }).joined();
+    browser.pass(quiet);
+    assert.equal(browser.sockets.length, 1);
+    browser.at.leave.onclick();
+    assert.deepEqual(kept, {}, "at the press");
+    assert.match(browser.said, /You left/);
+    assert.ok(browser.atDoor);
+    // Loaded again at once it is at the door.
+    const again = new Browser({ kept });
+    again.pass(10_000);
+    assert.ok(again.atDoor && again.sockets.length === 0);
+    // Nothing brings it back: not the clock, nor the network, nor being looked at, nor the old line.
+    browser.told({ beat: {} }, browser.sockets[0]);
+    browser.told({ over: { why: "silent" } }, browser.sockets[0]);
+    browser.event("online");
+    browser.hide();
+    browser.hide(false);
+    browser.pass(200_000);
+    assert.equal(browser.sockets.length, 1, String(quiet));
+    assert.ok(browser.atDoor);
+    // Its goodbye went, if the line took it, and the line is let go.
+    assert.deepEqual(browser.sockets[0].said.at(-1), { leave: {} });
+    assert.equal(browser.sockets[0].closes, 1);
+    browser.press("Ann");
+    browser.opened();
+    assert.deepEqual(browser.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  }
 });
+
+// ----- Finding -----------------------------------------------------------------------------
+
+test("a search goes after a pause in the typing, or at once when it is asked for", () => {
+  const browser = new Browser().joined();
+  for (const text of ["c", "co", "cop"]) {
+    browser.type(text);
+    browser.pass(200);
+  }
+  assert.equal(browser.all("search").length, 0);
+  browser.pass(600);
+  assert.deepEqual(browser.all("search"), [{ n: FIRST, text: "cop" }]);
+  browser.found(["Copper One", "Copper Two"]);
+  assert.deepEqual(browser.rows("found"), [["Add", "Copper OneBandAdd"], ["Add", "Copper TwoBandAdd"]]);
+  browser.enter("glass");
+  browser.pass(GAP);
+  assert.deepEqual(browser.all("search")[1], { n: FIRST + 1, text: "glass" });
+  // Pressed again while it waits it is not sent twice, and the field was never locked.
+  browser.enter("glass");
+  browser.pass(GAP);
+  assert.equal(browser.all("search").length, 2);
+  assert.equal(browser.at.find.disabled, false);
+  // An answer to one before it is nobody's.
+  browser.found(["Copper Three"], FIRST);
+  assert.match(browser.at.found.textContent, /Copper One/);
+  browser.found([], FIRST + 1);
+  assert.equal(browser.at.note.textContent, "No song like that here.");
+  // The field emptied, the results go.
+  browser.type("");
+  assert.equal(browser.at.found.children.length, 0);
+  assert.equal(browser.at.note.textContent, "");
+  // More than a search may be is said, and not sent.
+  browser.enter("é".repeat(97));
+  browser.pass(5_000);
+  assert.equal(browser.at.note.textContent, "Search for at most 64 characters.");
+  assert.equal(browser.all("search").length, 2);
+});
+
+test("a search turned away is made again by itself, with longer waits, and then is the person's", () => {
+  for (const why of ["search_slow", "busy", null]) {
+    const browser = new Browser().joined();
+    browser.enter("copper");
+    const at = [];
+    browser.answered(90_000, said => {
+      if (!said.search) return null;
+      at.push(browser.now);
+      return why && { no: { why, n: said.search.n } };
+    });
+    assert.equal(at.length, 6, why);
+    const waits = at.slice(1).map((time, n) => time - at[n]);
+    const unheard = why ? 0 : 5_000;
+    [2_000, 4_000, 8_000, 8_000, 8_000].forEach((wait, n) => assert.ok(Math.abs(waits[n] - wait - unheard) <= 1_500, `${why}: ${waits}`));
+    assert.equal(browser.at.note.textContent, "The host's player is too busy to search just now.");
+    assert.equal(browser.at.again.hidden, false);
+    // The button gives it its tries again, and an answer ends it.
+    browser.at.again.onclick();
+    browser.pass(GAP);
+    assert.equal(browser.all("search").length, 7);
+    browser.found(["Copper One"]);
+    assert.equal(browser.at.again.hidden, true);
+    assert.equal(browser.at.note.textContent, "");
+    browser.answered(60_000);
+    assert.equal(browser.all("search").length, 7);
+  }
+});
+
+test("while the line is away a search uses up none of its tries, and nobody is called busy", () => {
+  // Quiet for a while, and then it was only slow.
+  const browser = new Browser().joined();
+  browser.enter("copper");
+  browser.pass(GAP);
+  for (let n = 0; n < 8; n++) {
+    browser.pass(9_000);
+    assert.equal(browser.said, "Reconnecting…");
+    assert.doesNotMatch(browser.at.note.textContent, /too busy/);
+    browser.told({ beat: {} });
+  }
+  assert.ok(browser.all("search").length <= 2, String(browser.all("search").length));
+  assert.equal(browser.at.again.hidden, true);
+  // One typed meanwhile goes when the line is back, by itself.
+  const typed = new Browser().joined();
+  typed.pass(5_000);
+  assert.equal(typed.said, "Reconnecting…");
+  typed.enter("glass");
+  typed.pass(1_000);
+  assert.equal(typed.all("search").length, 0);
+  typed.told({ beat: {} });
+  typed.pass(GAP);
+  assert.deepEqual(typed.all("search").map(search => search.text), ["glass"]);
+});
+
+test("a newer search takes the place of one that waits", () => {
+  const browser = new Browser().joined();
+  browser.enter("copper");
+  browser.pass(GAP);
+  browser.told({ no: { why: "search_slow", n: FIRST } });
+  browser.type("glass");
+  browser.answered(20_000, said => said.search && { matches: { n: said.search.n, found: [] } });
+  assert.deepEqual(browser.all("search").map(search => search.text), ["copper", "glass"]);
+});
+
+test("never more searches than the server takes in a minute, nor frames in a second", () => {
+  const browser = new Browser().joined();
+  let word = 0;
+  const times = [];
+  for (let n = 0; n < 60; n++) {
+    browser.enter("song " + word++);
+    browser.answered(1_000, said => {
+      if (!said.search) return null;
+      times.push(browser.now);
+      return { matches: { n: said.search.n, found: [] } };
+    });
+  }
+  assert.equal(times.length, 12, "and then it waits");
+  assert.match(browser.at.note.textContent, /a lot of searches/);
+  browser.answered(15_000, said => said.search && { matches: { n: said.search.n, found: [] } });
+  const asked = browser.all("search");
+  assert.equal(asked.at(-1).text, "song 59", "the newest goes, when one may");
+  for (const line of browser.sockets) {
+    line.times.forEach((time, n) => assert.ok(n < 4 || time - line.times[n - 4] >= 1_000, "five in a second"));
+  }
+  const quick = new Browser().joined();
+  for (let n = 0; n < 8; n++) {
+    quick.enter("song " + n);
+    quick.pass(50);
+  }
+  quick.answered(3_500);
+  assert.equal(quick.all("search").length, 8);
+  const { times: sent } = quick.line;
+  sent.forEach((time, n) => assert.ok(n < 4 || time - sent[n - 4] >= 1_000, String(sent)));
+  // One refused before the host heard of it uses nothing up.
+  const busy = new Browser().joined();
+  for (let n = 0; n < 14; n++) {
+    busy.enter("song " + n);
+    busy.pass(2 * GAP);
+    busy.told({ no: { why: "busy", n: busy.all("search").at(-1).n } });
+  }
+  assert.equal(busy.all("search").length, 14);
+});
+
+test("a search that the connection was lost with is made again on the next one", () => {
+  const browser = new Browser().joined();
+  browser.enter("copper");
+  browser.pass(GAP);
+  browser.closed();
+  browser.pass(2_000);
+  browser.welcomed("p2", "Sam", { next_search: FIRST + 1 });
+  browser.pass(2 * GAP);
+  assert.deepEqual(browser.line.said.at(-1), { search: { n: FIRST + 1, text: "copper" } });
+  browser.found(["Copper One"]);
+  browser.closed();
+  browser.pass(2_000);
+  browser.welcomed("p3", "Sam", { next_search: FIRST + 2 });
+  browser.pass(2_000);
+  assert.equal(browser.line.said.filter(said => said.search).length, 0, "one that was answered is not");
+  assert.equal(browser.rows("found").length, 1);
+});
+
+// ----- Changes -----------------------------------------------------------------------------
+
+test("a song is added when the host's player says so, and not before", () => {
+  const browser = new Browser().joined().searched("One", "Two");
+  browser.tap("found", 0);
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  assert.deepEqual(browser.all("add"), [{ n: 1, run: "r", generation: 1, handle: "h-One" }]);
+  browser.told({ pending: { n: 1 } });
+  browser.told(view(2, { picks: [pick("One")] }));
+  assert.equal(browser.rows("found")[0][0], "Adding…");
+  assert.doesNotMatch(browser.said, /Added/);
+  browser.told(result(1, "added"));
+  assert.equal(browser.rows("found")[0][0], "Added");
+  assert.equal(browser.said, "Added: One");
+  // Two pressed one after the other go one after the other.
+  browser.searched("Three", "Four");
+  browser.tap("found", 0);
+  browser.tap("found", 1);
+  browser.pass(3 * GAP);
+  assert.equal(browser.all("add").length, 2);
+  browser.told(result(2, "added"));
+  browser.pass(3 * GAP);
+  assert.deepEqual(browser.all("add")[2], { n: 3, run: "r", generation: 1, handle: "h-Four" });
+});
+
+test("a song taken back, or played, can be added again", () => {
+  const browser = new Browser().joined().searched("One", "Two");
+  for (const [n, title] of [[1, "One"], [2, "Two"]]) {
+    browser.tap("found", n - 1);
+    browser.pass(GAP);
+    browser.told(view(n + 1, { picks: ["One", "Two"].slice(0, n).map(title => pick(title)) }));
+    browser.told(result(n, "added"));
+    assert.equal(browser.rows("found")[n - 1][0], "Added", title);
+  }
+  browser.told(view(4, { picks: [pick("Two")] }));
+  assert.deepEqual(browser.rows("found").map(([act]) => act), ["Add", "Added"]);
+});
+
+test("a change nobody was asked to make is asked for again, and one that may have been made is not", () => {
+  // The host put on an album in that moment, or was busy: nothing was done.
+  for (const outcome of ["changed", "busy", "too_fast"]) {
+    const browser = new Browser().joined().searched("One");
+    browser.tap("found", 0);
+    browser.pass(GAP);
+    browser.told(result(1, outcome));
+    assert.equal(browser.rows("found")[0][0], "Adding…", outcome);
+    browser.answered(outcome === "too_fast" ? 6_500 : 2_500);
+    assert.equal(browser.all("add").at(-1).n, 2, outcome);
+    browser.told(result(2, "added"));
+    assert.equal(browser.rows("found")[0][0], "Added");
+    // And a few times at most.
+    const never = new Browser().joined().searched("One");
+    never.tap("found", 0);
+    never.answered(90_000, said => said.add && result(said.add.n, outcome));
+    assert.equal(never.all("add").length, 6, outcome);
+    assert.equal(never.rows("found")[0][0], "Add", "it can be pressed again");
+  }
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "unknown"));
+  assert.match(browser.said, /didn't say whether/);
+  browser.answered(60_000);
+  assert.equal(browser.all("add").length, 1);
+  assert.deepEqual(browser.all("read"), [{ n: null }], "and the list is read again");
+  // What it turned out to be comes later, once.
+  browser.told(result(1, "added"));
+  assert.equal(browser.said, "Added: One");
+  assert.equal(browser.rows("found")[0][0], "Added");
+});
+
+test("a song that is not there any more is said to be, and the list is read again", () => {
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "unavailable"));
+  browser.pass(2 * GAP);
+  assert.match(browser.said, /can't be played just now, so it wasn't added/);
+  assert.deepEqual(browser.all("read"), [{ n: null }]);
+  assert.equal(browser.rows("found")[0][0], "Add");
+});
+
+test("results too old to add from are fetched again", () => {
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "search_again"));
+  browser.pass(2 * GAP);
+  assert.deepEqual(browser.all("search").map(search => search.text), ["band", "band"]);
+  assert.match(browser.said, /tap the song once more/);
+});
+
+test("every answer to a change has its words", () => {
+  for (const outcome of ["already_waiting", "playing", "full", "five_waiting", "gone", "not_yours", "host_away", "unavailable", "search_again", "unknown"]) {
+    const browser = new Browser().joined().searched("One");
+    browser.tap("found", 0);
+    browser.pass(GAP);
+    browser.told(result(1, outcome));
+    assert.ok(browser.said.length > 20, outcome);
+    assert.doesNotMatch(browser.said, /_|Added:/);
+    browser.tap("found", 0);
+    browser.pass(4 * GAP);
+    assert.equal(browser.all("add").length, 2, `${outcome}: and the next can go`);
+  }
+});
+
+test("a change lost with the connection is neither made twice nor forgotten", () => {
+  // The server never had it: the number it waits for next is still that one.
+  const unheard = new Browser().joined().searched("One");
+  unheard.tap("found", 0);
+  unheard.pass(GAP);
+  unheard.closed();
+  unheard.pass(2_000);
+  unheard.welcomed("p2", "Sam", { next: 1 });
+  unheard.pass(3 * GAP);
+  assert.deepEqual(unheard.line.said.at(-1), { add: { n: 1, run: "r", generation: 1, handle: "h-One" } });
+  // It had it: it is asked what became of it.
+  const heard = new Browser().joined().searched("One");
+  heard.tap("found", 0);
+  heard.pass(GAP);
+  heard.closed();
+  heard.pass(2_000);
+  heard.welcomed("p2", "Sam", { next: 2 });
+  heard.pass(3 * GAP);
+  assert.deepEqual(heard.line.said.at(-1), { read: { n: 1 } });
+  assert.equal(heard.line.said.filter(said => said.add).length, 0);
+  heard.told(result(1, "added"));
+  assert.equal(heard.rows("found")[0][0], "Added");
+  // And if that is no longer known, it says so and goes on.
+  const old = new Browser().joined().searched("One");
+  old.tap("found", 0);
+  old.pass(GAP);
+  old.closed();
+  old.pass(2_000);
+  old.welcomed("p2", "Sam", { next: 2 });
+  old.pass(3 * GAP);
+  old.told({ no: { why: "read_again", n: 1 } });
+  assert.match(old.said, /didn't say whether/);
+});
+
+test("asked too soon what became of a change, it asks again, and the next change goes", () => {
+  const browser = new Browser().joined().searched("One", "Two");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.closed();
+  browser.pass(2_000);
+  browser.welcomed("p2", "Sam", { next: 2 });
+  browser.pass(3 * GAP);
+  assert.deepEqual(browser.line.said.at(-1), { read: { n: 1 } });
+  browser.told({ no: { why: "too_fast", n: 1 } });
+  browser.pass(3_000);
+  assert.deepEqual(browser.all("read"), [{ n: 1 }, { n: 1 }]);
+  browser.told(result(1, "added"));
+  assert.equal(browser.rows("found")[0][0], "Added");
+  browser.tap("found", 1);
+  browser.pass(GAP);
+  assert.equal(browser.all("add").at(-1).n, 2);
+  // Never told, it says in the end that it does not know, and goes on.
+  const never = new Browser().joined().searched("One", "Two");
+  never.tap("found", 0);
+  never.pass(GAP);
+  never.closed();
+  never.pass(2_000);
+  never.welcomed("p2", "Sam", { next: 2 });
+  never.answered(90_000, said => said.read && { no: { why: "too_fast", n: said.read.n } });
+  assert.ok(never.all("read").length <= 14, String(never.all("read").length));
+  never.tap("found", 1);
+  never.pass(GAP);
+  assert.equal(never.all("add").at(-1).handle, "h-Two");
+});
+
+test("numbers that are not the server's are put right by coming back once", () => {
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  // It has lost count: what it waits for next is before the number this one had.
+  browser.told(result(1, "busy"));
+  browser.pass(2_500);
+  assert.equal(browser.all("add").at(-1).n, 2);
+  browser.told({ no: { why: "out_of_order", n: 2 } });
+  browser.pass(2_000);
+  browser.welcomed("p2", "Sam", { next: 1 });
+  browser.answered(30_000, said => said.add ? result(said.add.n, "added") : said.read && { no: { why: "out_of_order", n: said.read.n } });
+  assert.equal(browser.sockets.length, 2);
+  assert.deepEqual(browser.all("add").map(add => add.n), [1, 2, 1]);
+  assert.equal(browser.rows("found")[0][0], "Added");
+});
+
+test("what is said of a search is not taken for a change, nor of a change for a search", () => {
+  // The second of each is on its way: numbered alike they would have the same number.
+  const both = () => {
+    const browser = new Browser().joined().searched("One", "Two");
+    browser.tap("found", 0);
+    browser.pass(GAP);
+    browser.told(result(1, "added"));
+    browser.tap("found", 1);
+    browser.enter("glass");
+    browser.pass(3 * GAP);
+    return [browser, browser.all("add").at(-1).n, browser.all("search").at(-1).n];
+  };
+  for (const why of ["read_again", "too_fast", "busy", "search_slow", "text", "search_unavailable"]) {
+    const [browser, change, search] = both();
+    browser.told({ no: { why, n: search } });
+    assert.equal(browser.rows("found")[1][0], "Adding…", why);
+    browser.told(result(change, "added"));
+    assert.equal(browser.rows("found")[1][0], "Added", why);
+  }
+  const [browser, change] = both();
+  const before = browser.at.note.textContent;
+  browser.told({ no: { why: "too_fast", n: change } });
+  assert.equal(browser.at.note.textContent, before, "the search goes on as it was");
+  browser.found(["Glass"]);
+  assert.match(browser.at.found.textContent, /Glass/);
+});
+
+// Whatever it is told, and whenever: no faster than its own waits, and nothing left standing.
+test("no answer makes it ask faster than it says it does", () => {
+  const WHY = readFileSync(new URL("../../core/src/nexus/jam/guest.rs", import.meta.url), "utf8").match(/\n {4}Why \{([\s\S]*?)\n {4}\}/)[1];
+  const words = [...WHY.matchAll(/=> "(\w+)"/g)].map(([, why]) => why);
+  assert.ok(words.length >= 12 && words.includes("place_gone") && words.includes("out_of_order"), String(words));
+  const word = said => Object.keys(said)[0];
+  for (const why of words) {
+    for (const stage of ["join", "resume", "in", "search", "change", "both"]) {
+      const browser = new Browser();
+      if (stage === "join") browser.press();
+      else {
+        browser.joined().searched("One", "Two");
+        if (stage === "resume") browser.closed();
+        if (stage === "search" || stage === "both") browser.enter("glass");
+        if (stage === "change" || stage === "both") { browser.tap("found", 0); browser.tap("found", 1); }
+      }
+      const before = browser.sockets.length, began = browser.now, seen = new Set(browser.sockets.flatMap(line => line.said));
+      const asked = [];
+      // Every line opens; every frame that is not a sign of life is answered with that word.
+      for (const until = began + 60_000; browser.now < until;) {
+        const line = browser.line;
+        if (line.readyState === 0) browser.opened(line);
+        while (line.answers < line.said.length && line === browser.line) {
+          const said = line.said[line.answers++];
+          if (seen.has(said)) continue;
+          asked.push([browser.now, word(said)]);
+          if (said.beat) browser.told({ beat: {} }, line);
+          else if (said.resume && stage !== "resume") browser.welcomed("p" + browser.sockets.length, "Sam", { next: 3, next_search: FIRST + 3 });
+          else browser.told({ no: { why, n: Object.values(said)[0].n ?? null } }, line);
+        }
+        if (stage === "in" && browser.now - began < 100) browser.told({ no: { why, n: null } }, line);
+        if (line.readyState === 2) browser.closed(line);
+        browser.pass(100);
+      }
+      const at = `${why} at ${stage}: ${JSON.stringify(asked.map(([time, what]) => [time - began, what]))}`;
+      // One, two, four, eight and then fifteen seconds apart.
+      assert.ok(browser.sockets.length - before <= 7, at);
+      const times = what => asked.filter(([, said]) => said === what).length;
+      assert.ok(times("search") <= 12 && times("read") <= 12 && times("add") <= 12 && times("beat") <= 40, at);
+      for (const line of browser.sockets) line.times.forEach((time, n) => assert.ok(n < 4 || time - line.times[n - 4] >= 1_000, at));
+    }
+  }
+  // And a server that lets it in and then cuts it off, each time.
+  const browser = new Browser().joined();
+  const at = [];
+  for (const until = browser.now + 60_000; browser.now < until; browser.pass(100)) {
+    if (browser.line.readyState > 1) continue;
+    if (browser.line.readyState === 0) browser.welcomed("p");
+    at.push(browser.now);
+    browser.closed();
+  }
+  assert.ok(at.length <= 7, String(at));
+});
+
+test("one's own songs can be taken back, and nobody else's", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { picks: [pick("One", 2), pick("Two", 1), pick("Three", 2, "Sam (2)")] }));
+  assert.deepEqual(browser.rows("picks").map(([act]) => act), [null, "Take back", null]);
+  browser.tap("picks", 1);
+  browser.tap("picks", 1);
+  browser.pass(GAP);
+  assert.deepEqual(browser.all("withdraw"), [{ n: 1, run: "r", generation: 1, pick: "p-Two" }]);
+  assert.equal(browser.rows("picks")[1][0], "Taking back…");
+  browser.told(view(3, { picks: [pick("One", 2), pick("Three", 2)] }));
+  browser.told(result(1, "withdrawn"));
+  assert.equal(browser.said, "Taken back: Two");
+  assert.equal(browser.rows("picks").length, 2);
+});
+
+test("limits are said before they are met", () => {
+  const browser = new Browser().joined().searched("Six");
+  assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once.");
+  const picks = ["a", "b", "c", "d"].map(title => pick(title));
+  browser.told(view(2, { picks }));
+  assert.equal(browser.at.room.textContent, "4 of your 5 songs waiting.");
+  browser.told(view(3, { picks: [...picks, pick("e")] }));
+  assert.match(browser.at.room.textContent, /^You have 5 songs waiting, the most at once\. Take one back/);
+  const add = browser.at.found.children[0].named("button")[0];
+  assert.equal(add.attributes["aria-disabled"], "true");
+  add.onclick();
+  browser.pass(1_000);
+  assert.equal(browser.all("add").length, 0);
+  assert.match(browser.said, /the most at once/);
+  // The whole list nearly full, and then full, with none of one's own.
+  const others = many => ({ picks: Array.from({ length: many }, (_, n) => pick("x" + n, 2)) });
+  browser.told(view(4, others(34)));
+  assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once.");
+  browser.told(view(5, others(35)));
+  assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once. The list is nearly full: 35 of 40 songs.");
+  browser.told(view(6, { picks: [...others(36).picks, pick("a")] }));
+  assert.equal(browser.at.room.textContent, "1 of your 5 songs waiting. The list is nearly full: 37 of 40 songs.");
+  browser.told(view(7, others(40)));
+  assert.match(browser.at.room.textContent, /^The list is full: 40 songs are waiting/);
+  // One on its way counts as one waiting.
+  browser.told(view(8, { picks }));
+  browser.tap("found", 0);
+  assert.match(browser.at.room.textContent, /the most at once/);
+  // In the list already, and the answer not here yet, it is one song and not two.
+  const three = new Browser().joined().searched("d");
+  three.told(view(2, { picks: picks.slice(0, 3) }));
+  three.tap("found", 0);
+  three.pass(GAP);
+  three.told(view(3, { picks }));
+  assert.equal(three.at.room.textContent, "4 of your 5 songs waiting.");
+});
+
+// ----- What is shown -----------------------------------------------------------------------
 
 test("titles and names are text, each with its own direction", () => {
   const browser = new Browser().joined();
-  const [title, artist, name] = ["<b>שיר</b>", "Band & Co", "Ann"];
-  browser.told(view(2, {
-    state: "playing",
-    now: { song: "s", title, artist, duration_ms: 1, position_ms: 0, ago_ms: 0, sounding: true, by: 1, name },
-    picks: [{ pick: "a", by: 1, name: null, title: "One", artist: "Two" }],
-  }));
-  const apart = element => element.children.filter(child => child.tag === "bdi").map(child => child.textContent);
-  assert.deepEqual(apart(browser.at.now), [title, artist, name]);
-  assert.deepEqual(apart(browser.at.picks.children[0]), ["One", "Two"]);
-  assert.equal(browser.at.now.textContent, `${title} – ${artist}, picked by ${name}`);
+  const [title, artist, name] = ["<b>שיר</b>", "Band & Co", "<img src=x> (2)"];
+  browser.told(view(2, { state: "playing", now: playing({ title, artist, by: 2, name }), picks: [pick(title, 2, name)], people: [{ participant: 2, name }] }));
+  const apart = element => element.named("bdi").map(child => child.textContent);
+  assert.deepEqual(apart(browser.at.told), [title, artist, "<img src=x>", " (2)"]);
+  assert.deepEqual(apart(browser.at.picks), [title, "Band", "<img src=x>", " (2)"]);
+  assert.deepEqual(apart(browser.at.people), ["<img src=x>", " (2)"]);
+  const made = new Set([...Object.values(browser.at)].flatMap(element => [...element.all()].map(one => one.tag)));
+  assert.ok(!made.has("b") && !made.has("img"));
+  assert.doesNotMatch(SCRIPT, /innerHTML|outerHTML|insertAdjacent|document\.write|DOMParser|eval\(|Function\(|srcdoc/);
   // An older state, come late, changes nothing.
+  browser.told(view(1, { state: "radio" }));
+  assert.ok(browser.at.state.hidden && browser.at.picks.children.length === 1);
+});
+
+// The server lets none through; the page would show none if it did.
+test("nothing in a name or a title turns the words round it", () => {
+  const browser = new Browser().joined();
+  const turned = "Sam\u202egnos\u2066x\u200f\u061c\u2028\u0007\n";
+  browser.told(view(2, { state: "playing", now: playing({ title: turned, artist: turned, by: 2, name: turned }), picks: [pick(turned, 1, turned)], people: [{ participant: 2, name: turned }] }));
+  browser.enter("x");
+  browser.pass(GAP);
+  browser.found([turned]);
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "added"));
+  const shown = Object.values(browser.at).flatMap(element => [...element.all()]).flatMap(element => [element.textContent, ...Object.values(element.attributes)]);
+  assert.ok(shown.some(text => text.includes("Samgnosx")));
+  for (const text of shown) assert.doesNotMatch(text, /[\u0000-\u001f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+});
+
+test("the number that tells two of one name apart is never cut off", () => {
+  const browser = new Browser().joined();
+  const name = "A very long name in (2)";
+  browser.told(view(2, { people: [{ participant: 1, name: "Sam" }, { participant: 2, name }] }));
+  const [, sam, other] = browser.at.people.children.map(row => row.named("bdi"));
+  assert.deepEqual(other.map(part => [part.className, part.textContent]), [["cut", "A very long name in"], ["", " (2)"]]);
+  assert.equal(sam.length, 1);
+  // Of one's own it says that they are.
+  browser.told(view(3, { picks: [pick("One", 1), pick("Two", 2, name), pick("Three", 3, null)] }));
+  const by = browser.at.picks.children.map(row => row.by.textContent);
+  assert.deepEqual(by, ["Picked by You", "Picked by guest A very long name in (2)", "Picked by Someone who left"]);
+  assert.match(browser.at.people.children[1].textContent, /^You Sam$/);
+});
+
+// Three names that would read as the page's own words. (The server refuses the first.)
+test("no name a guest can take reads as the page's own marks", () => {
+  const marks = element => [...element.all()].filter(one => /^(me|gone|host)$/.test(one.className)).map(one => [one.className, one.textContent]);
+  const browser = new Browser().joined();
+  const names = ["you", "Sam · you", "somebody who left"];
+  const people = [{ participant: 1, name: "Sam" }, ...names.map((name, n) => ({ participant: n + 2, name }))];
+  const picks = [pick("Mine", 1), ...names.map((name, n) => pick("Theirs " + n, n + 2, name)), pick("Left", 9, null)];
+  browser.told(view(2, { people, picks }));
+  assert.deepEqual(browser.at.people.children.map(marks), [[["host", "Host"]], [["me", "You"]], [], [], []]);
+  assert.deepEqual(browser.at.picks.children.map(marks), [[["me", "You"]], [], [], [], [["gone", "Someone who left"]]]);
+  names.forEach((name, n) => {
+    browser.told(view(n + 3, { state: "playing", now: playing({ by: n + 2, name }) }));
+    assert.deepEqual(marks(browser.at.told), [], name);
+  });
+  browser.told(view(9, { state: "playing", now: playing({ by: 1, name: "Sam" }) }));
+  assert.deepEqual(marks(browser.at.told), [["me", "You"]]);
+  browser.told(view(10, { state: "playing", now: playing({ by: 9, name: null }) }));
+  assert.deepEqual(marks(browser.at.told), [["gone", "Someone who left"]]);
+  // To one who hears the page every guest's name has a word before it that none of the marks has.
+  browser.told(view(11, { people, picks }));
+  assert.deepEqual(browser.at.people.children.map(row => row.textContent), ["Host plays the music", "You Sam", "guest you", "guest Sam · you", "guest somebody who left"]);
+  assert.deepEqual(browser.at.picks.children.map(row => row.by.textContent), ["Picked by You", "Picked by guest you", "Picked by guest Sam · you", "Picked by guest somebody who left", "Picked by Someone who left"]);
+});
+
+test("who hosts is marked by a place no guest has", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { people: [{ participant: 1, name: "Sam" }, { participant: 2, name: "The Host" }] }));
+  const marks = browser.at.people.children.map(row => [...row.all()].filter(element => element.className === "host").length);
+  assert.deepEqual(marks, [1, 0, 0]);
+});
+
+test("each state has its words, and silence says what is waited for", () => {
+  const browser = new Browser().joined();
+  assert.equal(browser.at.state.textContent, "Waiting for the first song");
+  for (const [n, state] of [[2, "changing"], [3, "radio"], [4, "host_away"]].entries()) {
+    browser.told(view(n + 2, { state: state[1] }));
+    assert.ok(browser.at.state.textContent.length > 10 && !browser.at.state.hidden && browser.at.song.hidden, state[1]);
+  }
+  browser.told(view(9, { state: "playing", now: playing({ sounding: false }) }));
+  assert.ok(browser.at.state.hidden && !browser.at.song.hidden);
+  assert.equal(browser.at.heard.textContent, "Paused");
+  browser.answered(5_000);
+  assert.equal(browser.at.gone.value, 10_000, "paused it stands still");
+});
+
+test("the picture is painted for its own song, and for no other", () => {
+  const browser = new Browser().joined();
+  const pixels = Buffer.alloc(64 * 64 * 3, Buffer.from([10, 20, 30])).toString("base64");
+  browser.told(view(2, { state: "playing", now: playing() }));
+  browser.told({ cover: { song: "s", pixels } });
+  assert.deepEqual([...browser.at.cover.painted.dots.slice(0, 8)], [10, 20, 30, 255, 10, 20, 30, 255]);
+  browser.told(view(3, { state: "playing", now: playing({ song: "t" }) }));
+  assert.equal(browser.at.cover.painted.dots, null);
+  browser.told({ cover: { song: "t", pixels: pixels.slice(4) } });
+  assert.equal(browser.at.cover.painted.dots, null, "one of another size is not painted");
+});
+
+test("a name put in what is said has its own direction, and is sent as it is seen", () => {
+  const browser = new Browser();
+  browser.press("  Sam  ");
+  browser.opened();
+  assert.deepEqual(browser.line.said[0], { join: { name: "Sam", terms: 1 } });
+  const name = "שיר (2)";
+  browser.welcomed("p1", name);
   browser.told(view(1));
-  assert.match(browser.at.now.textContent, /Band/);
-  browser.told(view(3, { state: "host_away" }));
-  assert.equal(browser.at.now.textContent, "The host is away.");
-  assert.equal(browser.at.picks.children.length, 0);
+  browser.pass(GAP);
+  assert.deepEqual(browser.at.said.named("bdi").map(child => child.textContent), [name]);
+  assert.equal(browser.said, `You're in as ${name}.`);
+  browser.searched(name);
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "added"));
+  assert.deepEqual(browser.at.said.named("bdi").map(child => child.textContent), [name]);
+  assert.equal(browser.said, `Added: ${name}`);
+});
+
+test("a picture that cannot be read takes nothing else with it", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { state: "playing", now: playing() }));
+  browser.told({ cover: { song: "s", pixels: "%%%" } });
+  browser.told(view(3, { state: "playing", now: playing(), picks: [pick("One", 2)] }));
+  assert.equal(browser.rows("picks").length, 1);
+  assert.equal(browser.at.cover.painted.dots, null);
+});
+
+// A state comes at any moment, and must not take the button from under a finger or the keyboard.
+test("a new state leaves the keyboard where it was", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { picks: [pick("One", 2), pick("Two", 1)] }));
+  const back = browser.at.picks.children[1].named("button")[0];
+  back.focus();
+  browser.told(view(3, { picks: [pick("Two", 1), pick("Three", 2)] }));
+  assert.equal(browser.at.picks.children[0].named("button")[0], back, "the same button");
+  assert.equal(browser.active, back);
+  // Its row gone, the keyboard is at the list, and not lost.
+  browser.told(view(4, { picks: [pick("Three", 2)] }));
+  assert.equal(browser.active, browser.at.asked);
+  // New results in the place of the one it was on: it is at theirs.
+  browser.searched("Four", "Five");
+  browser.at.found.children[1].named("button")[0].focus();
+  browser.searched("Six");
+  assert.equal(browser.active, browser.at.finding);
+  for (const id of ["asked", "finding"]) assert.match(PAGE, new RegExp(`<h2 id="${id}" tabindex="-1">`));
 });

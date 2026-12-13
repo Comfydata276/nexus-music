@@ -7,6 +7,7 @@
 //! slots the accounts use, and a guest's socket, once open, none of the connections either.
 //! Nothing a caller sends is written to a log: a refusal is counted by its kind.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
@@ -35,11 +36,20 @@ use crate::serve::{Guarded, Refusal, Replay, Shell, answer_bytes, http1};
 
 const PAGE: &str = include_str!("page.html");
 /// The page's one script and one style, as the policy names them; a test holds them to the page.
-const SCRIPT: &str = "sha256-3i3fJ2ku64EOkMjimWn7e+fnFmGGI6kf9tYGp0EFYjs=";
-const STYLE: &str = "sha256-63N0Kw0U+aEjxedOagE9DRb5uPf/ozPYF4y4m68X3XE=";
+const SCRIPT: &str = "sha256-v/UAG875qXrnkAQDJ0y78wqU2zhhIxoYJsXHSdgnLMQ=";
+const STYLE: &str = "sha256-kY6s9cEYuNHJpY4NV9iDqv4gqEqPCONEuXjfzC44a1s=";
+
+/// The line beside Join about a Jam that is recorded, as the page has it: there, and not shown.
+const KEPT: &str = "<p id=\"kept\" class=\"soft\" hidden>";
+
+/// The page: the same for every Jam, but that one that is recorded says so before anybody
+/// joins. No Jam is recorded yet (`core`'s `host::Recorded` has no behaviour).
+fn page(recorded: bool) -> Cow<'static, str> {
+    if recorded { PAGE.replacen(KEPT, "<p id=\"kept\" class=\"soft\">", 1).into() } else { PAGE.into() }
+}
 
 /// What every answer under `/jam/` carries, the policy aside: a refusal too.
-const HEADERS: [(&str, &str); 8] = [
+const HEADERS: [(&str, &str); 9] = [
     ("cache-control", "no-store"),
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "no-referrer"),
@@ -47,6 +57,9 @@ const HEADERS: [(&str, &str); 8] = [
     ("x-frame-options", "DENY"),
     ("cross-origin-resource-policy", "same-origin"),
     ("cross-origin-opener-policy", "same-origin"),
+    // Nothing here has any use for them, so that the page can not even ask: a person who trusts
+    // a friend's link would be tempted to say yes.
+    ("permissions-policy", "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=()"),
     ("strict-transport-security", "max-age=31536000"),
 ];
 
@@ -106,7 +119,7 @@ impl Door {
     /// What a person sees who has no Jam to see. No script: there is nothing to do here.
     fn words(&self, status: StatusCode) -> Vec<u8> {
         let words = match status {
-            StatusCode::NOT_FOUND => "This Jam isn't open. Ask for a new link.",
+            StatusCode::NOT_FOUND => "This link no longer works. Ask the host for a new one.",
             _ => "Too many people are joining. Try again in a minute.",
         };
         self.answer(status, &format!(
@@ -155,7 +168,7 @@ pub(crate) async fn serve<R: Send>(jams: Arc<Jams>, target: Target, head: Head, 
         StatusCode::TOO_MANY_REQUESTS
     } else if let Ok(lane) = door.lane.clone().try_acquire_owned() {
         match target {
-            Target::Page(invitation) if jams.live(&invitation) => return answer_bytes(stream, &door.answer(StatusCode::OK, PAGE), false).await,
+            Target::Page(invitation) if jams.live(&invitation) => return answer_bytes(stream, &door.answer(StatusCode::OK, &page(false)), false).await,
             Target::Page(_) => {
                 shell.count(Refusal::NoSuchPath);
                 return answer_bytes(stream, &door.words(StatusCode::NOT_FOUND), false).await;
@@ -198,8 +211,7 @@ async fn socket(
                     .on_upgrade(move |socket| async move {
                         // The 101 goes first, and with it what the opening held.
                         opened.notified().await;
-                        talk(socket, line).await;
-                        drop(place);
+                        talk(socket, line, place).await;
                     }),
                 _ => {
                     let mut response = Response::new(Body::empty());
@@ -231,7 +243,7 @@ enum End {
     Gone,
 }
 
-async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
+async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>, place: tokio::sync::OwnedSemaphorePermit) {
     let end = match &line {
         Ok(line) => run(&mut socket, line).await,
         // Nothing to put right: the same for a link there never was as for one that has ended.
@@ -240,6 +252,9 @@ async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
             None => End::Gone,
         },
     };
+    // One that never came in gives up its socket's place before it is told so, and is not waited
+    // for: it may keep its end open for as long as it likes, and that holds nothing here.
+    let place = line.as_ref().is_ok_and(GuestLine::came_in).then_some(place);
     // Its place in the Jam is given up, or held for its way back, before it is told goodbye.
     drop(line);
     let last = match end {
@@ -254,7 +269,7 @@ async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
         socket.send(Message::Close(None)).await?;
         // What it sent meanwhile is read and let go, so that closing does not take back the
         // last word with it.
-        while let Some(Ok(_)) = socket.recv().await {}
+        while place.is_some() && let Some(Ok(_)) = socket.recv().await {}
         Ok::<_, axum::Error>(())
     }).await;
 }
@@ -376,5 +391,21 @@ impl AsyncWrite for Metered {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody is told that a Jam is recorded which is not, and all that a recorded one changes
+    /// is that the line is seen.
+    #[test]
+    fn the_line_about_a_record_is_shown_only_for_one() {
+        let (plain, recorded) = (page(false), page(true));
+        let line = "This Jam keeps a history of who joined and what was picked.</p>";
+        assert!(plain.contains(&format!("{KEPT}{line}")));
+        assert!(!recorded.contains(KEPT) && recorded.contains(&format!("<p id=\"kept\" class=\"soft\">{line}")));
+        assert_eq!(plain.len() - recorded.len(), " hidden".len());
     }
 }

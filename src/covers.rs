@@ -340,6 +340,13 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded
     Some(Loaded { pixels, tint, footprint, edge, upgrade_pending })
 }
 
+/// A cover as 64 by 64 plain colours, for a Jam's page: its middle, if it is not square.
+pub fn small(client: &Client, dir: &Path, id: &str) -> Option<[u8; 64 * 64 * 3]> {
+    let decoded = decode(client, dir, id, CoverSize::new(64, 64).source())?;
+    let small = decoded.resize_to_fill(64, 64, image::imageops::FilterType::Triangle).to_rgb8();
+    small.into_raw().try_into().ok()
+}
+
 /// Makes sure a cover is in the disk cache and returns where. Used for the Windows media
 /// overlay, and to keep artwork for downloaded songs.
 pub fn ensure_file(client: &Client, dir: &Path, id: &str) -> Option<PathBuf> {

@@ -21,6 +21,7 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
+pub(crate) mod jam;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
 
@@ -577,6 +578,7 @@ pub struct Controller {
     /// Liked songs and the playlists, kept up to date on screen (C59).
     own_lists: own_lists::OwnLists,
     likes: likes::LikeLedger,
+    pub(crate) jam: jam::JamSide,
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
@@ -811,6 +813,7 @@ impl Controller {
             cache: RefCell::default(),
             prefetching: RefCell::default(),
             own_lists: own_lists::OwnLists::default(),
+            jam: Default::default(),
             likes: likes::LikeLedger::default(),
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
@@ -1011,6 +1014,13 @@ impl Controller {
     pub(crate) fn offer_queue_undo(&self, before: nexus_core::queue::Lineup) {
         self.toast_with_undo("Queue cleared");
         *self.undo.borrow_mut() = Some((Instant::now(), Undo::QueueCleared(before)));
+    }
+
+    /// The queue an offered "Undo" would bring back, if there is one.
+    pub(crate) fn in_queue_undo(&self, look: impl FnOnce(&mut nexus_core::queue::Lineup)) {
+        if let Some((_, Undo::QueueCleared(before))) = self.undo.borrow_mut().as_mut() {
+            look(before);
+        }
     }
 
     pub(crate) fn discard_queue_undo(&self) {
@@ -3928,6 +3938,10 @@ impl Controller {
     /// offline chip's menu, by the one path (linking, sharing and Requests follow it).
     pub(crate) fn switch_offline(self: &Rc<Self>, on: bool) {
         let changed = self.settings.borrow().offline != on;
+        if on {
+            // Said, and written, while there is still a line to say it on.
+            self.jam_goes_offline();
+        }
         crate::nexus::offline_is(on);
         if changed && on {
             self.shared_session_changed();
@@ -5727,6 +5741,9 @@ impl Controller {
 
         self.wire_playback();
         self.wire_link();
+        if crate::link::one_host() {
+            self.wire_jam();
+        }
         self.wire_actions();
     }
 
@@ -6142,6 +6159,11 @@ mod person_waiting_tests {
         let leave = body(include_str!("link.rs"), "link_host_leave_then");
         assert!(leave.contains("timer.start(slint::TimerMode::Repeated"), "the wait is a timer");
         assert!(!leave.contains("sleep(") && !leave.contains("recv("), "nothing in it waits");
+        // A Jam is said to be over, at a quit and at a sign-out, before the word that this
+        // computer leaves, which closes the line.
+        for leave in [leave, body(include_str!("link.rs"), "link_host_leave_word")] {
+            assert!(leave.find("crate::jam::happened(").unwrap() < leave.find("self.link_host_leave_start()").unwrap());
+        }
     }
 
     /// C57-2: when Windows ends the session, everything a close saves is saved before the

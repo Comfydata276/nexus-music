@@ -1,14 +1,267 @@
-"""The guests' page in a real browser: joining, what it shows, the connection lost and found
-again, leaving; and that the browser itself complains of nothing (the policy, the digests).
+"""The guests' page in a real browser, against a scripted host behind the walk's own servers: each
+state it has, at two sizes of phone, in light and in dark, upright and on its side, and with the
+text at twice its size; what it keeps, what it asks of the network, and that the browser itself
+complains of nothing (the policy, the digests).
 
-    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …]"""
+    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>]"""
 import argparse
 import asyncio
+import base64
+import json
 import os
 import sys
+import time
 
-from people import ARTIST, TITLES, Host, fresh, until
-from servers import Rig, ready
+from people import ARTIST, TITLES, Guest, Host, fresh, until
+from servers import Rig, ready, sh
+
+LONG = "The Long Road Home Through the Valley of Small Hours and Other Unfinished Business (Live at the Old Boathouse)"
+RIGHT_TO_LEFT = "דרך ארוכה הביתה (Live)"
+MARKUP = "<img src=x onerror=alert(1)><b>Bold</b>"
+SIZES = {"light": (360, 640), "dark": (412, 915)}
+
+
+def colours():
+    """A picture as the host sends it: 64 by 64, three bytes a dot."""
+    return base64.b64encode(bytes(part for y in range(64) for x in range(64) for part in (40 + 3 * x, 30 + 2 * y, 190 - x - y))).decode()
+
+
+class Phone:
+    """One browser of one guest, at one size."""
+
+    def __init__(self, browser, scheme, shots, said, calls):
+        self.browser, self.scheme, self.shots, self.said, self.calls = browser, scheme, shots, said, calls
+        self.size = SIZES[scheme]
+        self.sent, self.told = [], []
+
+    async def open(self, link):
+        width, height = self.size
+        self.context = await self.browser.new_context(ignore_https_errors=True, viewport={"width": width, "height": height},
+                                                      color_scheme=self.scheme, has_touch=True, is_mobile=True)
+        self.page = await self.context.new_page()
+        self.page.on("console", lambda m: self.said.append(m.text))
+        self.page.on("pageerror", lambda e: self.said.append(str(e)))
+        self.page.on("request", lambda r: self.calls.append(r.url))
+        self.page.on("websocket", self.listen)
+        await self.page.goto(link)
+        return self
+
+    def listen(self, line):
+        """The words that go and come on its sockets."""
+        self.calls.append(line.url)
+        line.on("framesent", lambda text: self.sent.append(json.loads(text)))
+        line.on("framereceived", lambda text: self.told.append(json.loads(text)))
+
+    async def shown(self, text, seconds=8):
+        await self.page.get_by_text(text).locator("visible=true").first.wait_for(timeout=seconds * 1000)
+
+    async def says(self, text, seconds=8):
+        """The one place that speaks says this."""
+        await self.page.locator("#said").filter(has_text=text).wait_for(timeout=seconds * 1000)
+
+    async def so(self, what, test, seconds=8):
+        """This comes to be true in the page. (Its policy lets nobody wait in it: it is asked again and again.)"""
+        end = asyncio.get_running_loop().time() + seconds
+        while not await self.page.evaluate(test):
+            assert asyncio.get_running_loop().time() < end, f"{what}: not in {seconds} s"
+            await asyncio.sleep(0.1)
+
+    async def press(self, name, nth=0):
+        await self.page.get_by_role("button", name=name).nth(nth).click()
+
+    async def look(self, name, whole=False):
+        wide = await self.page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+        assert not wide, f"{name}: the page is wider than the phone"
+        # Everything to press is big enough for a thumb.
+        small = await self.page.evaluate("[...document.querySelectorAll('button, input')].filter(it => it.offsetParent && it.offsetHeight < 44).map(it => it.textContent)")
+        assert not small, f"{name}: too small to press: {small}"
+        over = await self.page.evaluate("""[...document.querySelectorAll('li, #song')].filter(it => it.offsetParent && [...it.querySelectorAll('button, .words')]
+            .some(one => one.getBoundingClientRect().right > it.getBoundingClientRect().right + 1 || one.getBoundingClientRect().width < 60)).map(it => it.textContent)""")
+        assert not over, f"{name}: a row that does not fit: {over}"
+        if whole:
+            await self.page.evaluate("scrollTo(0, 0)")
+        if self.shots:
+            await self.page.screenshot(path=f"{self.shots}/{name}-{self.size[0]}x{self.size[1]}-{self.scheme}.png", full_page=whole)
+
+    async def join(self, name):
+        await self.page.get_by_label("Your name").fill(name)
+        await self.press("Join")
+
+    async def find(self, text):
+        await self.page.get_by_role("searchbox").fill(text)
+
+    async def hide(self, hidden):
+        """As the browser says it when another app is put in front. (A browser with no screen hides nothing.)"""
+        await self.page.evaluate("""hidden => {
+            Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+            document.dispatchEvent(new Event('visibilitychange')); }""", hidden)
+
+
+async def walk(phone, rig, account, beside):
+    host = Host(rig.front, account)
+    await host.open()
+    await host.start(silent=True)
+    await phone.open(host.link)
+    page = phone.page
+    # ----- Before joining: nothing of the Jam, and nobody told.
+    await phone.shown("pick songs for it")
+    assert not any(url.startswith("wss") for url in phone.calls if host.link.rsplit("/", 1)[1] in url), "a socket before Join"
+    assert not await page.get_by_text("keeps a history").is_visible() and await page.locator("input[type=checkbox]").count() == 0
+    await phone.look("01-door")
+    await page.get_by_label("Your name").fill("A name that is far too long for anybody")
+    await phone.shown("That name is too long")
+    await phone.look("02-name-too-long")
+    for name in ("Y o u", "Host"):
+        await phone.join(name)
+        await phone.says("Pick another")
+    await phone.look("03-name-refused")
+    await phone.join("Ottoline")
+    await phone.says("You're in as Ottoline")
+    await phone.shown("Waiting for the first song")
+    await phone.look("04-waiting")
+    # All it keeps is the way back.
+    kept = await page.evaluate("[localStorage.length, Object.keys(sessionStorage), sessionStorage.getItem('jam')]")
+    assert kept[:2] == [0, ["jam"]] and sorted(json.loads(kept[2])) == ["name", "path", "proof"], kept[:2]
+    assert await phone.context.cookies() == []
+
+    # ----- Finding, adding, taking back.
+    await phone.find("quill")
+    await page.locator("#found li").first.wait_for()
+    assert await page.locator("#found li").count() == len(TITLES)
+    await phone.look("05-found")
+    await phone.press(f"Add {TITLES[0]}")
+    await phone.says(f"Added: {TITLES[0]}")
+    await page.locator("#picks li").first.wait_for()
+    await phone.look("06-added", whole=True)
+    await phone.press(f"Take back {TITLES[0]}")
+    await phone.says(f"Taken back: {TITLES[0]}")
+    for title in TITLES[:2]:
+        await phone.press(f"Add {title}")
+        await phone.says(f"Added: {title}", 30)
+    # The host fills the rest of this guest's five, and somebody of the same name comes.
+    other = await Guest(rig.front, host.link).join("Ottoline")
+    host.picks += [{"pick": fresh(), "by": 1, "title": title, "artist": ARTIST} for title in TITLES[2:5]]
+    host.picks += [{"pick": fresh(), "by": other.me, "title": title, "artist": artist}
+                   for title, artist in ((LONG, "The Extraordinarily Long Winded Ensemble of Upper Marrow Lane"), (RIGHT_TO_LEFT, "להקה"), (MARKUP, "Band"))]
+    await host.take_seat()
+    await host.play()
+    host.now["by"] = other.me
+    await host.publish()
+    await host.say("cover", run=host.run, song=host.now["song"], pixels=colours())
+    await phone.shown("the most at once")
+    await phone.so("the picture painted", "document.getElementById('cover').getContext('2d').getImageData(0, 0, 1, 1).data[3] === 255")
+    await phone.look("07-playing")
+    await phone.look("08-playing-whole", whole=True)
+    assert await page.locator("b, img").count() == 0, "markup from a title"
+    # The number that tells the two apart is there, whole, however narrow.
+    number = page.locator("#people").get_by_text("(2)")
+    assert await number.is_visible() and await number.evaluate("it => it.scrollWidth <= it.clientWidth || it.offsetWidth >= it.scrollWidth")
+    # ----- Two whose names would read as the page's own words: what is the page's is a mark.
+    posing = [await Guest(rig.front, host.link).join(name) for name in ("Ottoline · you", "Someone who left")]
+    picks, now = host.picks, dict(host.now)
+    host.picks = [picks[0], *({"pick": fresh(), "by": guest.me, "title": title, "artist": ARTIST} for guest, title in zip(posing, TITLES[4:]))]
+    host.now["by"] = posing[1].me
+    await host.publish()
+    await phone.so("theirs shown", "document.querySelectorAll('#picks li').length === 3")
+    marks = await page.evaluate("[...document.querySelectorAll('.me, .gone, .host')].filter(it => it.offsetParent).map(it => it.closest('section').id + ':' + it.textContent)")
+    assert sorted(marks) == [":Host", ":You", ":You"], marks
+    await phone.look("17-names-that-pose", whole=True)
+    host.picks, host.now = picks, now
+    await host.publish()
+    for guest in posing:
+        guest.close()
+    # ----- On its side, and with the text at twice its size.
+    width, height = phone.size
+    await page.set_viewport_size({"width": height, "height": width})
+    await phone.look("09-on-its-side")
+    await page.set_viewport_size({"width": width, "height": height})
+    await page.evaluate("document.documentElement.style.fontSize = '200%'")
+    await phone.look("10-twice-the-size", whole=True)
+    await page.evaluate("document.documentElement.style.fontSize = ''")
+
+    # ----- The host's player too busy to search, for a while and then for good.
+    host.deaf = 2
+    await phone.find("copperwren")
+    await phone.shown("Still searching", 10)
+    await phone.look("11-still-searching")
+    await phone.so("found after all", "document.getElementById('note').textContent === ''", 20)
+    host.now["sounding"] = False
+    await host.publish()
+    await phone.shown("Paused")
+
+    # ----- Away and back: the line lost, the page hidden, the page loaded again.
+    same = [who["participant"] for who in other.view["people"]]
+    await phone.context.set_offline(True)
+    await phone.says("Reconnecting…")
+    await phone.shown("Was playing")
+    await phone.look("12-reconnecting")
+    await phone.context.set_offline(False)
+    await phone.says("Connected again", 20)
+    await phone.hide(True)
+    await until("its place held, and nobody there", lambda: [who["participant"] for who in other.view["people"]] == [other.me], 45)
+    await phone.hide(False)
+    await phone.says("Connected again", 10)
+    await page.reload()
+    await phone.says("You're in as Ottoline.", 10)
+    assert await page.locator("#picks button").count() == 5, "its songs are still its own"
+    await until("the same guest", lambda: [who["participant"] for who in other.view["people"]] == same)
+
+    # ----- Removed, and in again by the same link; and then the link replaced.
+    await host.ask("remove", "done", run=host.run, participant=1)
+    await phone.says("The host removed you")
+    await phone.look("13-removed")
+    await phone.join("Ottoline")
+    await phone.says("You're in as Ottoline (3)")
+    assert await page.locator("#picks button").count() == 0, "another's songs are not its own"
+    if beside:
+        # ----- Away for longer than its place is held: back in with one press.
+        await phone.hide(True)
+        await asyncio.sleep(30 + 120 + 5)
+        await phone.hide(False)
+        await phone.says("You were away too long to keep your place", 10)
+        assert await page.get_by_label("Your name").input_value() == "Ottoline"
+        await phone.look("18-place-gone")
+        await phone.press("Join")
+        await phone.says("You're in as Ottoline")
+        # ----- Leave, on a line that is dead and that nobody has said is.
+        lines = len(phone.calls)
+        sh("docker", "pause", rig.name("front"))
+        try:
+            began = time.monotonic()
+            await phone.says("Reconnecting…", 7)
+            quiet = time.monotonic() - began
+            await phone.look("19-gone-quiet")
+            await phone.press("Leave")
+            await phone.says("You left the Jam.", 1)
+            assert await page.evaluate("sessionStorage.length") == 0
+        finally:
+            sh("docker", "unpause", rig.name("front"))
+        print(f"      a line gone quiet is said to be after {quiet:.1f} s")
+        await asyncio.sleep(15)
+        await phone.says("You left the Jam.", 1)
+        assert len(phone.calls) == lines, phone.calls[lines:]
+        await phone.join("Ottoline")
+        await phone.says("You're in as Ottoline")
+        replaced = await host.ask("replace", "replaced", run=host.run, generation=host.generation)
+        await phone.says("This link no longer works.")
+        await phone.look("14-link-replaced")
+        await page.reload()
+        await phone.shown("This link no longer works")
+        await phone.look("15-dead-link")
+        await page.goto(replaced["link"])
+        await phone.join("Ottoline")
+        await phone.says("You're in as")
+    await phone.press("Leave")
+    await phone.says("You left the Jam.")
+    await phone.join("Ottoline")
+    await phone.says("You're in as")
+    await host.ask("end", "done", run=host.run)
+    await phone.says("The Jam has ended.")
+    await phone.look("16-ended")
+    assert await page.evaluate("sessionStorage.length") == 0
+    host.close()
+    other.close()
+    await phone.context.close()
 
 
 async def main():
@@ -20,78 +273,24 @@ async def main():
     words.add_argument("--shots", default="")
     asked = words.parse_args()
     rig = Rig(os.environ.get("NEXUS_SLICE", "jam"), asked.port, asked.image)
-    said = []
+    said, calls = [], []
     try:
         rig.up()
         await ready(rig)
-        _, accounts = await rig.accounts(1)
-        host = Host(rig.front, accounts[0])
-        await host.open()
-        await host.start()
+        _, accounts = await rig.accounts(2)
         async with async_playwright() as play:
             browser = await play.chromium.launch(executable_path=asked.chromium, args=[
                 f"--host-resolver-rules=MAP {rig.front.host} 127.0.0.1, EXCLUDE localhost", "--no-sandbox"])
-            context = await browser.new_context(ignore_https_errors=True, viewport={"width": 360, "height": 640})
-            page = await context.new_page()
-            page.on("console", lambda m: said.append(m.text))
-            page.on("pageerror", lambda e: said.append(str(e)))
-            calls = []
-            page.on("request", lambda r: calls.append(r.url))
-
-            async def shown(text, seconds=8):
-                await page.get_by_text(text).first.wait_for(timeout=seconds * 1000)
-
-            async def shot(name):
-                if asked.shots:
-                    await page.screenshot(path=f"{asked.shots}/{name}.png")
-
-            await page.goto(host.link)
-            await shown("Pick a name to join")
-            await shot("1-door")
-            await page.get_by_label("Your name").fill("Host")
-            await page.get_by_role("button", name="Join").click()
-            await shown("Pick another name")
-            await page.get_by_label("Your name").fill("<b>Ottoline</b>")
-            await page.get_by_role("button", name="Join").click()
-            await shown("You're in the Jam as")
-            assert await page.locator("b").count() == 0, "a name became markup"
-            await shown("Nothing is playing yet")
-            host.picks = [{"pick": fresh(), "by": 1, "title": "<img src=x onerror=alert(1)> " + title, "artist": ARTIST} for title in TITLES]
-            await host.play()
-            await shown(f"{TITLES[0]} – {ARTIST}")
-            assert await page.locator("#picks li").count() == len(TITLES) and await page.locator("img").count() == 0
-            await shot("2-jam")
-            wide = await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
-            assert not wide, "the page is wider than the phone"
-            # Nothing kept, nothing asked of anyone else.
-            assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
-            assert await context.cookies() == []
-            assert {u.split('/jam/')[0] for u in calls if not u.startswith("data:")} <= {rig.front.origin, rig.front.origin.replace("https", "wss")}, calls
-            await context.set_offline(True)
-            rig.stop("front", 1)
-            await shown("Connecting again", 15)
-            rig.front_up()
-            await context.set_offline(False)
-            host.close()
-            again = Host(rig.front, accounts[0])
-            await again.open()
-            again.run = host.run
-            got = (await again.ask("attach", "attached", run=host.run, proof=host.proof, view=again.view()))["jam"]
-            again.grant = got["grant"]
-            await shown("You're in the Jam as", 30)
-            same = [p for word, v in again.told if word == "people" for p in v["people"]] or got["people"]
-            assert {p["participant"] for p in same} == {1}, same
-            await page.get_by_role("button", name="Leave").click()
-            await shown("You left the Jam.")
-            await until("the host told", lambda: any(w == "people" and not v["people"] for w, v in again.told))
-            await page.reload()
-            await shown("Pick a name to join")
+            for number, scheme in enumerate(SIZES):
+                await walk(Phone(browser, scheme, asked.shots, said, calls), rig, accounts[number], number == 0)
             await browser.close()
-        known = [line for line in said if "WebSocket connection" in line or "ERR_" in line]
-        strange = [line for line in said if line not in known]
+        here = {rig.front.origin, rig.front.origin.replace("https", "wss")}
+        assert {url.split("/jam/")[0] for url in calls} == here, sorted(set(calls))
+        strange = [line for line in said if "WebSocket connection" not in line and "ERR_" not in line and "404" not in line]
         assert not strange, strange
-        print("PASS  the page in a browser: joined, shown, lost and found again as the same guest, left; "
-              "no markup from names or titles, nothing kept, nothing asked of anyone else, no complaint of the browser's")
+        print("PASS  the page in a browser, at both sizes: joined, found, added, took back, met its limits, was lost and found again as the same "
+              "guest, removed, sent away and ended; no markup from names or titles, nothing kept but the way back, nothing asked of anyone else, "
+              "no complaint of the browser's")
         return 0
     finally:
         rig.down()

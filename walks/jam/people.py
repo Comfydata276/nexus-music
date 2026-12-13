@@ -97,6 +97,7 @@ class Host(App):
     def __init__(self, front, who):
         super().__init__(front, who)
         self.asks, self.picks, self.done, self.handles = 0, [], [], {}
+        self.deaf = 0   # searches still to be left without an answer
         self.revision, self.run, self.link, self.grant = 0, None, None, None
         self.state, self.now, self.silent, self.mute, self.twice, self.applies, self.searches = "waiting", None, False, False, False, 0, 0
 
@@ -155,6 +156,9 @@ class Host(App):
             await self.publish()
         elif name == "search":
             self.searches += 1
+            if self.deaf:
+                self.deaf -= 1
+                return
             found = []
             for title in TITLES:
                 handle = fresh()
@@ -206,7 +210,7 @@ class Guest:
         """The page's heartbeat."""
         while not self.closed:
             await asyncio.sleep(25)
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, AttributeError):   # (asyncio's own word for a socket just gone)
                 await self.beat()
 
     async def listen(self):
@@ -252,7 +256,7 @@ class Guest:
                 await self.beat()
                 return tries
             self.close()
-            assert (self.last("no") or {}).get("why") != "unavailable", "its way back is gone"
+            assert (self.last("no") or {}).get("why") not in ("unavailable", "place_gone"), "its way back is gone"
             await asyncio.sleep(min(2 ** tries, 15))
             tries += 1
         raise AssertionError(f"not let back in after {tries} tries")
@@ -270,8 +274,8 @@ class Guest:
         return self.welcome["participant"]
 
     async def search(self, text="saltwhistle"):
-        """What the host found. A search is turned away when the whole Jam is at it at once, and
-        then a person tries again."""
+        """What the host found. A search is turned away when the whole Jam is at it at once, or
+        is not answered in time beside a held key, and then a person tries again."""
         while True:
             n, self.searching = self.searching, self.searching + 1
             await self.line.send({"search": {"n": n, "text": text}})
@@ -282,7 +286,7 @@ class Guest:
             why, found = await until("matches", answered)
             if why == "found":
                 return found
-            assert why == "busy", why
+            assert why in ("busy", "search_slow"), why
             self.turned_away += 1
             await asyncio.sleep(5)
 

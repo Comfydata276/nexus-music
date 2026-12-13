@@ -38,6 +38,8 @@ md-5 = "0.11"
 sha2 = "0.11"
 directories = "6"
 fastrand = "2"
+# The code on a Jam's Share pane, as plain cells: the app draws it.
+qrcode = { version = "0.14", default-features = false }
 fs4 = { version = "0.13", default-features = false, features = ["sync"] }
 getrandom = "0.3"
 # Wipes a password or a session from memory when it is let go of (src/nexus/).

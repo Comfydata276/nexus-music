@@ -50,8 +50,9 @@ pub(super) struct Request {
     /// The participant who asked.
     pub by: u64,
     pub song: Song,
-    /// It has been heard. Being the one the queue is on is not yet that.
-    sounded: bool,
+    /// Its turn is over: it has been heard, or the player stood on it and went on without it
+    /// (one that cannot be played is skipped). Standing on it is not yet that.
+    over: bool,
 }
 
 /// What goes behind the first song of a queue that takes the place of another.
@@ -69,8 +70,8 @@ pub(super) struct Requests {
     known: VecDeque<Request>,
     /// Waiting in no queue, in order: nothing plays yet.
     held: Vec<Mark>,
-    /// Marks found on two entries: which was meant can no longer be told, so neither is.
-    lost: HashSet<Mark>,
+    /// The one the player stood on when the queue was last looked at.
+    on: Mark,
 }
 
 impl Requests {
@@ -80,38 +81,43 @@ impl Requests {
         *self = Self { last: self.last, ..Self::default() };
     }
 
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> usize {
+        self.known.len()
+    }
+
     pub(super) fn of(&self, mark: Mark) -> Option<&Request> {
         self.known.iter().find(|request| request.mark == mark)
     }
 
     /// Take the queue as it is now.
     pub(super) fn see(&mut self, queue: &Queue, sounding: bool) {
-        let mut seen = HashSet::new();
+        // A mark on two entries: which was meant can no longer be told, so neither is.
+        let (mut seen, mut lost) = (HashSet::new(), HashSet::new());
         for mark in queue.now.iter().map(|now| now.song.request).chain(queue.ahead.iter().map(|entry| entry.mark)) {
             if !seen.insert(mark) {
-                self.lost.insert(mark);
+                lost.insert(mark);
             }
         }
-        let lost = &self.lost;
         self.known.retain(|request| !lost.contains(&request.mark));
         // In the queue, it is no longer held, however it came there.
         self.held.retain(|mark| !seen.contains(mark) && !lost.contains(mark));
-        if sounding
-            && let Some(now) = &queue.now
-            && let Some(request) = self.known.iter_mut().find(|request| request.mark == now.song.request)
-        {
-            request.sounded = true;
+        let on = queue.now.as_ref().map_or(0, |now| now.song.request);
+        let passed = std::mem::replace(&mut self.on, on);
+        for request in &mut self.known {
+            request.over |= sounding && request.mark == on || request.mark == passed && !seen.contains(&passed);
         }
     }
 
-    /// Those waiting, in the order they will play. With `silent` nothing plays: one that the
-    /// queue is on and that has not been heard waits still, before the others.
+    /// Those waiting, in the order they will play: none whose turn is over, wherever the player
+    /// has it. With `silent` nothing plays, and the one the queue is on waits still, before the
+    /// others.
     pub(super) fn waiting<'a>(&'a self, queue: &'a Queue, silent: bool) -> impl Iterator<Item = &'a Request> {
         let first = queue.now.iter().map(|now| now.song.request).filter(move |_| silent);
-        let first = first.filter_map(|mark| self.of(mark)).filter(|request| !request.sounded);
+        let first = first.filter_map(|mark| self.of(mark));
         let queued = queue.ahead.iter().filter(|entry| entry.queued).filter_map(|entry| self.of(entry.mark));
         let held = self.held.iter().filter_map(|mark| self.of(*mark));
-        first.chain(queued).chain(held).take(PICKS)
+        first.chain(queued).chain(held).filter(|request| !request.over).take(PICKS)
     }
 
     /// Whether this member's `song` may wait too. `playing` is the queue's current song, if the
@@ -133,7 +139,7 @@ impl Requests {
     pub(super) fn add(&mut self, queue: &Queue, pick: SongId, by: u64, song: Song) -> Mark {
         self.last += 1;
         let mark = self.last;
-        self.known.push_back(Request { mark, pick, by, song: Song { request: mark, queued: true, ..song }, sounded: false });
+        self.known.push_back(Request { mark, pick, by, song: Song { request: mark, queued: true, ..song }, over: false });
         self.held.push(mark);
         while self.known.len() > NAMES_KEPT {
             let waits: HashSet<Mark> = self.waiting(queue, true).map(|request| request.mark).collect();

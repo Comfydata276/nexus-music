@@ -33,6 +33,8 @@ pub struct Jams {
     lines: Arc<Registry>,
     feed: Arc<Feed>,
     clock: Clock,
+    /// A test's own time, in place of the clock's: none while it is nothing.
+    stopped: AtomicU64,
     conns: AtomicU64,
     timer: AtomicBool,
     door: door::Door,
@@ -111,7 +113,7 @@ impl Jams {
     /// None: no link can be made of `origin`.
     pub(crate) fn new(origin: &str, lines: Arc<Registry>, feed: Arc<Feed>, clock: Clock) -> Option<Self> {
         let inner = Inner { hall: Hall::new(origin)?, hosts: HashMap::new(), guests: HashMap::new(), due: None };
-        Some(Self { inner: Mutex::new(inner), lines, feed, clock, conns: AtomicU64::new(0), timer: AtomicBool::new(false), door: door::Door::new(origin) })
+        Some(Self { inner: Mutex::new(inner), lines, feed, clock, stopped: AtomicU64::new(0), conns: AtomicU64::new(0), timer: AtomicBool::new(false), door: door::Door::new(origin) })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -119,7 +121,23 @@ impl Jams {
     }
 
     fn now(&self) -> Time {
-        Time::try_from(self.clock.at(Instant::now())).unwrap_or(0)
+        match self.stopped.load(Ordering::Relaxed) {
+            0 => Time::try_from(self.clock.at(Instant::now())).unwrap_or(0),
+            stopped => stopped,
+        }
+    }
+
+    /// For a test of what a moment's difference decides, on a machine that may stand still for
+    /// seconds: from here on the Jams' time is only what [`Jams::later`] makes it.
+    #[doc(hidden)]
+    pub fn stop_the_clock(&self) {
+        self.stopped.store(self.now().max(1), Ordering::Relaxed);
+    }
+
+    #[doc(hidden)]
+    pub fn later(&self, ms: Time) {
+        self.stopped.fetch_add(ms, Ordering::Relaxed);
+        self.tick();
     }
 
     /// One turn: first all that has happened to the lines, then `act`.
@@ -178,6 +196,9 @@ impl Jams {
     }
 
     fn due(&self) -> Option<Instant> {
+        if self.stopped.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
         let due = self.inner().hall.due(self.now())?;
         Some(self.clock.instant(due.try_into().ok()?))
     }
@@ -201,7 +222,7 @@ impl Jams {
                 inner.carry(effects, now, None);
             });
         });
-        done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
+        done.map(|()| GuestLine { jams: self.clone(), conn, outbox, came_in: AtomicBool::new(false) })
     }
 
     /// Count one page or socket asked for by this link. False: there have been too many.
@@ -241,6 +262,7 @@ pub struct GuestLine {
     jams: Arc<Jams>,
     conn: ConnId,
     outbox: Arc<Outbox>,
+    came_in: AtomicBool,
 }
 
 impl GuestLine {
@@ -248,7 +270,15 @@ impl GuestLine {
         self.jams.turn(|inner, now| {
             let effects = inner.run(|hall, reach| hall.guest(self.conn, said, now, reach));
             inner.carry(effects, now, None);
+            if inner.hall.is_in(self.conn) {
+                self.came_in.store(true, Ordering::Relaxed);
+            }
         });
+    }
+
+    /// Whether it has ever been in the Jam, and was not only an opening.
+    fn came_in(&self) -> bool {
+        self.came_in.load(Ordering::Relaxed)
     }
 
     /// The next thing it is told, as it is written; or why it is closed.

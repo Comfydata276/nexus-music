@@ -12,6 +12,7 @@ mod controller;
 mod corehttp;
 mod covers;
 mod diagnostics;
+mod jam;
 mod journal;
 mod discover;
 mod downloads;

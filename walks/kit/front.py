@@ -9,9 +9,10 @@ answers for Wine are not needed with it.
 
 The certificate is self-signed and its own trust anchor (`CA:TRUE`): under Wine, revocation of
 a private authority's leaf fails (0x800b010e)."""
+import re
 import subprocess
 
-from config import MUSIC_HOST, NEXUS_HOST, Run
+from config import MUSIC_HOST, NEXUS_HOST, REPO, Run
 
 
 def certificate(run: Run):
@@ -26,6 +27,17 @@ def certificate(run: Run):
                    check=True, capture_output=True)
     key.chmod(0o644)  # read by nginx inside its container, as this user
     return pem
+
+
+def documented(backend):
+    """The proxy block `server/README.md` gives, cut from it, so that what is walked is what is
+    written; `backend` is "name:port"."""
+    text = (REPO / "server/README.md").read_text()
+    block = re.search(r"^       location / \{\n.*?^       \}\n", text, re.M | re.S)
+    if not block or "set $nexus_up nexus-server;" not in block[0] or "proxy_pass http://$nexus_up:8080;" not in block[0]:
+        raise RuntimeError("server/README.md has no proxy block to walk")
+    name, port = backend.split(":")
+    return block[0].replace("set $nexus_up nexus-server;", f"set $nexus_up {name};").replace("$nexus_up:8080;", f"$nexus_up:{port};")
 
 
 def config(run: Run, whole_frames: bool = False, deeds: bool = False, breaker: bool = False) -> str:
@@ -49,6 +61,7 @@ def config(run: Run, whole_frames: bool = False, deeds: bool = False, breaker: b
         proxy_set_header Host $http_host;
         proxy_set_header X-Nexus-Scheme https;
         proxy_set_header X-Nexus-Peer 127.0.0.1;"""
+    jams = documented(f"127.0.0.1:{b.backend}").replace("location / {", "location /jam/ {") if run.jams else ""
     return f"""worker_processes 1;
 error_log /dev/null emerg;
 pid /tmp/nginx.pid;
@@ -94,7 +107,7 @@ http {{
             proxy_read_timeout 85s;
             proxy_buffering off;{live_records}
         }}
-        location / {{{nexus}
+{jams}        location / {{{nexus}
             proxy_pass http://127.0.0.1:{nexus_upstream};
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;

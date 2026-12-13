@@ -11,7 +11,7 @@ use nexus_core::nexus::jam::limits;
 use nexus_core::nexus::jam::text::Typed;
 
 /// What every answer under `/jam/` carries, a refusal too.
-const HEADERS: [(&str, &str); 8] = [
+const HEADERS: [(&str, &str); 9] = [
     ("cache-control", "no-store"),
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "no-referrer"),
@@ -19,6 +19,7 @@ const HEADERS: [(&str, &str); 8] = [
     ("x-frame-options", "DENY"),
     ("cross-origin-resource-policy", "same-origin"),
     ("cross-origin-opener-policy", "same-origin"),
+    ("permissions-policy", "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=()"),
     ("strict-transport-security", "max-age=31536000"),
 ];
 /// What the gate needs of any request, and no more.
@@ -298,7 +299,7 @@ async fn the_page_is_the_same_for_every_jam_and_takes_no_place() {
         let hash = STANDARD.encode(Sha256::digest(inside(&text, tag)));
         assert!(policy.contains(&format!("{rule} 'sha256-{hash}';")), "{rule}: the page has {hash}");
     }
-    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "sessionStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
+    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
         assert!(!text.contains(not), "{not}");
     }
     // A preview that fetches it is nobody: no place, and the host hears nothing.
@@ -647,6 +648,8 @@ async fn five_seconds_to_join_and_nothing_before_it() {
     let started = host.start().await;
     let mut early = Browser::open(&rig, started.link.invitation()).await;
     let (run, handle) = (started.run, Handle::from_bytes([1; 16]));
+    // (A sign of life from one that has not come in has no answer: the next is the next one's.)
+    early.say(&FromGuest::Beat(Default::default())).await;
     for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle })] {
         early.say(&said).await;
         assert!(matches!(early.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::OutOfOrder), "and no state is told");
@@ -697,7 +700,7 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     for _ in 0..2 {
         again.view(|_| true).await;
     }
-    assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::PlaceGone));
     // Another by the same name is another, with nothing of the first's.
     let other = Browser::join(&rig, &started, "Sam").await;
     assert_ne!((other.me().participant, other.me().name.as_str()), (first.participant, "Sam"));
@@ -712,13 +715,13 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     // (The other has been silent for a minute by now, and is held too.)
     connected(&rig, 0).await;
     pass(&mut host, limits::WAY_BACK_MS + 1_000).await;
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone));
     // Leaving is at once, and for good.
     let mut ann = Browser::join(&rig, &started, "Ann").await;
     let proof = ann.me().proof;
     ann.say(&FromGuest::Leave(Default::default())).await;
     assert_eq!(ann.over().await, Closing::Left);
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone));
 }
 
 // ----- How many ------------------------------------------------------------------------------
@@ -764,7 +767,7 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let mut old = Browser::open(&rig, started.link.invitation()).await;
     assert!(matches!(old.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::Unavailable));
     let renewed = Started { link: replaced.link, ..started };
-    assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::PlaceGone));
     Browser::join(&rig, &renewed, "Ann").await;
     assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run })).await, ToHost::Done(_)));
 }
@@ -805,6 +808,7 @@ async fn a_flood_of_links_that_are_nobodys_keeps_no_guest_from_coming_back() {
 #[tokio::test]
 async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
     let rig = Rig::with_jams("door-silent-openings", &[1]).await;
+    rig.jams().stop_the_clock();
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
     let sam = Browser::join(&rig, &started, "Sam").await;
@@ -816,10 +820,34 @@ async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
         held.push(Browser::open(&rig, started.link.invitation()).await);
     }
     connected(&rig, limits::OPENINGS).await;
+    rig.jams().later(limits::OPENING_KEPT_MS);
     let back = Browser::resume(&rig, &started, proof).await.expect("its place");
     assert_eq!(held[0].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
     drop(back);
+}
+
+/// One that keeps its end open after it was sent away takes no room from anybody: as many as a
+/// link may open in a moment leave every place but the eight openings'.
+#[tokio::test]
+async fn openings_that_will_not_go_hold_no_room() {
+    let rig = Rig::with_jams("door-lingering", &[1]).await;
+    rig.jams().stop_the_clock();
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let mut held = Vec::new();
+    for number in 0..limits::GUESTS + 3 * limits::OPENINGS {
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request(&socket_opening(started.link.invitation())).await;
+        assert_eq!(head.status, 101, "the {number}th");
+        held.push(wire);
+    }
+    // And once the eight have had their moment, whoever comes is let in.
+    rig.jams().later(limits::OPENING_KEPT_MS);
+    Browser::join(&rig, &started, "Ann").await;
+    assert_eq!(rig.jams().here(), 1 + limits::OPENINGS);
+    drop((sam, held));
 }
 
 /// The answer to a way back is lost with its connection: the proof it was asked for by, which
@@ -837,12 +865,12 @@ async fn a_way_back_whose_answer_was_lost_is_there_still() {
     drop(unheard);
     let mut back = Browser::resume(&rig, &started, proof).await.expect("as good as before");
     assert_eq!(back.me().participant, me);
-    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::PlaceGone));
     back.say(&FromGuest::Beat(Default::default())).await;
     back.say(&FromGuest::Read(Read { n: None })).await;
     back.view(|_| true).await;
     back.view(|_| true).await;
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable), "and once it is heard, no more");
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone), "and once it is heard, no more");
 }
 
 /// Until the server has seen the connections that are gone go.
@@ -867,6 +895,7 @@ async fn host_hears(host: &mut JamHost, wanted: impl Fn(&[app::Person]) -> bool)
 #[tokio::test]
 async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     let rig = Rig::with_jams("door-all", &[1, 1, 1, 1]).await;
+    rig.jams().stop_the_clock();
     let (mut hosts, mut runs) = (Vec::new(), Vec::new());
     for index in 0..4 {
         let mut host = rig.open_jam(index).await;
@@ -877,12 +906,13 @@ async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     for index in 0..limits::OPENINGS {
         openings.push(Browser::open(&rig, runs[index % 4].link.invitation()).await);
     }
-    // A ninth, of any Jam, takes the place of the first.
+    // A ninth takes the place of the first of its own Jam.
+    rig.jams().later(limits::OPENING_KEPT_MS);
     let ninth = Browser::open(&rig, runs[3].link.invitation()).await;
-    assert_eq!(openings[0].over().await, Closing::TooSlow);
+    assert_eq!(openings[3].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
     drop((openings, ninth));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    connected(&rig, 0).await;
     let mut guests = Vec::new();
     for index in 0..limits::GUESTS {
         guests.push(Browser::join(&rig, &runs[index / limits::PLACES], &format!("Guest {index}")).await);

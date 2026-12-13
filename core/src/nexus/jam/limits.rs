@@ -22,9 +22,9 @@ pub const HOST_UNHEARD_MAX: usize = 32 * 1024;
 /// What the app may send a second, after its ordinary frames.
 pub const HOST_FRAMES_PER_SECOND: usize = 2;
 /// What the server asks of the host in any second, each of which the app answers with a frame
-/// more. With the two above that is five; a device whose volume keys are held from another
-/// sends at most fifteen of its own (`docs/applied-player-phone-contract.md`), and the line is
-/// closed at the twenty-first.
+/// more, in its own time: a device whose volume keys are held from another sends at most fifteen
+/// of its own (`docs/applied-player-phone-contract.md`) beside a sign of life and a report of the
+/// sound, and the line is closed at the twenty-first (`host::pace`).
 pub const HOST_ASKED_PER_SECOND: usize = 3;
 
 // The guest socket.
@@ -67,6 +67,9 @@ pub const SEARCHES_OUT: usize = 4;
 pub const JAMS: usize = 8;
 pub const GUESTS: usize = 64;
 pub const OPENINGS: usize = 8;
+/// An opening is not closed for another by the same link before this: long enough for a slow
+/// network to bring its first message.
+pub const OPENING_KEPT_MS: Time = 1_500;
 pub const ATTEMPTS_PER_MINUTE: usize = 240;
 pub const ALL_JOINS_PER_MINUTE: usize = 120;
 pub const ALL_CHANGES_PER_MINUTE: usize = 240;

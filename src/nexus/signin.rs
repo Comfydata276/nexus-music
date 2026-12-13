@@ -264,6 +264,11 @@ pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
     Some((session.scope, session.verified.then(|| machine.client.line_supported())))
 }
 
+/// The server of the account signed in here offers Jams, and this app can host them.
+pub(super) fn jams_offered() -> bool {
+    machine().client.offers_jams()
+}
+
 /// What Connect shows, as core says (W28).
 /// C37 R5: the line's last refusal that will not change by itself, for the record.
 pub(super) fn line_refusal() -> Option<core::LineRefusal> {
@@ -944,6 +949,9 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_nexus_email(email.as_str().into());
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
+    if crate::link::one_host() {
+        machine().client.host_jams();
+    }
     if super::shared_state_enabled() {
         machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
     }

@@ -93,7 +93,8 @@ def server_image(run: Run):
 def backend_env(run):
     return ["-e", "NEXUS_DATA=/data", "-e", "NEXUS_STATE=/state", "-e", "NEXUS_PROXY=127.0.0.1",
             "-e", f"NEXUS_LISTEN=127.0.0.1:{run.backend}", "-e", f"NEXUS_MUSIC_SERVER=http://127.0.0.1:{run.gate}",
-            "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}"]
+            "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}", *(["-e", "NEXUS_JAMS=on"] if run.jams else []),
+            "-e", "NEXUS_LINKING=on"]
 
 
 def start_backend(run: Run, image=None):
@@ -101,7 +102,7 @@ def start_backend(run: Run, image=None):
     sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("backend"), "--network", "host",
        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", f"{run.name('data')}:/data",
        "-v", f"{run.name('store')}:/state", "--user", "65532:65532", *backend_env(run),
-       "-e", "NEXUS_LINKING=on", "-e", "NEXUS_LIVE_LINES=64", image or server_image(run))
+       "-e", "NEXUS_LIVE_LINES=64", image or server_image(run))
     wait("Nexus backend", lambda: get(f"http://127.0.0.1:{run.backend}/nexus/api/hello", HEADERS), 40)
 
 

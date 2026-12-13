@@ -240,7 +240,11 @@ impl Apply {
     /// Whether the host's own `clock`, which counts through sleep, is still inside the time
     /// this may be done in.
     pub fn in_time(&self, clock: u64) -> bool {
-        clock >= self.clock && clock < self.clock.saturating_add(self.since_ms).saturating_add(self.within_ms)
+        clock >= self.clock && clock < self.ends()
+    }
+
+    pub fn ends(&self) -> u64 {
+        self.clock.saturating_add(self.since_ms).saturating_add(self.within_ms)
     }
 }
 

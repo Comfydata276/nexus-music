@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "kit"))
 import front as kit_front  # noqa: E402
-from config import NEXUS_HOST, REPO, Run  # noqa: E402
+from config import NEXUS_HOST, Run  # noqa: E402
 from rig import HEADERS, NGINX_IMAGE, RigError, server_image, sh, wait  # noqa: E402,F401
 
 from wire import Front  # noqa: E402
@@ -22,15 +22,6 @@ from wire import Front  # noqa: E402
 LASTS = "100m"
 SUBNET = "10.231.83."
 ADMIN = ("wren@example.org", "Wren", "Wren-walk-fixture-1234")
-
-
-def recipe(backend):
-    """The README's block, cut from the README, so that what is walked is what is written."""
-    text = (REPO / "server/README.md").read_text()
-    block = re.search(r"^       location / \{\n.*?^       \}\n", text, re.M | re.S)
-    if not block or "proxy_pass http://$nexus_up:8080;" not in block[0]:
-        raise RigError("server/README.md has no proxy block to walk")
-    return block[0].replace("set $nexus_up nexus-server;", f"set $nexus_up {backend};")
 
 
 class Rig:
@@ -86,7 +77,7 @@ http {{
         listen 8443 ssl;
         server_name {NEXUS_HOST};
         ssl_certificate /tls/front.pem; ssl_certificate_key /tls/front.key;
-{recipe(self.name('backend'))}
+{kit_front.documented(f"{self.name('backend')}:8080")}
     }}
 }}
 """)

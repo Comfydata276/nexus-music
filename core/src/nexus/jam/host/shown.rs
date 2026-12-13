@@ -3,6 +3,7 @@
 //! it, so nothing else can be shown by mistake.
 
 use super::requests::{Queue, Request};
+use crate::link::host::{Authority, Rule};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::app::{HostView, Mode, Now, Pick, Playing};
 use crate::nexus::jam::form::Upto;
@@ -28,6 +29,18 @@ pub enum Seat {
     Other,
 }
 
+impl Seat {
+    /// By the judge's own word: what this device has begun and the judge has not said is
+    /// nobody's yet, and so is everything while there is no word.
+    pub fn of(rule: &Rule) -> Self {
+        match rule.authority() {
+            Authority::Host { device, .. } if rule.me() == Some(device) => Self::Mine,
+            Authority::Host { .. } => Self::Other,
+            Authority::Nobody | Authority::Unknown => Self::Nobody,
+        }
+    }
+}
+
 /// A place in the song further than this from where the last told one would be by now is told
 /// afresh: somebody moved it.
 const MOVED_MS: u64 = 2_000;
@@ -35,7 +48,7 @@ const MOVED_MS: u64 = 2_000;
 impl Measure {
     fn position(&self, now: Time, duration: u64) -> u64 {
         let on = if self.sounding { now.saturating_sub(self.at) } else { 0 };
-        (self.position_ms + on).min(duration.max(self.position_ms))
+        self.position_ms.saturating_add(on).min(duration.max(self.position_ms))
     }
 
     /// Whether who was told `self` would draw what `newer` says.
@@ -75,9 +88,9 @@ pub(super) fn mode(state: Playing) -> Option<Mode> {
 
 impl Face {
     pub(super) fn new<'a>(
-        state: Playing, queue: &Queue, song: SongId, by: Option<u64>, measure: &Measure, waiting: impl Iterator<Item = &'a Request>, credit: impl Fn(u64) -> bool,
+        state: Playing, queue: &Queue, song: Option<SongId>, by: Option<u64>, measure: &Measure, waiting: impl Iterator<Item = &'a Request>, credit: impl Fn(u64) -> bool,
     ) -> Self {
-        let now = queue.now.as_ref().filter(|_| state == Playing::Playing).map(|now| Now {
+        let now = queue.now.as_ref().filter(|_| state == Playing::Playing).zip(song).map(|(now, song)| Now {
             song,
             title: Shown::new(&now.song.title),
             artist: Shown::new(now.song.artist_label()),

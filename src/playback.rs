@@ -62,6 +62,8 @@ pub struct Playback {
     pub volume: f32,
     pub muted: bool,
     pub position: f64,
+    /// Rises each time an entry becomes the one the queue is on, the same one again included.
+    pub(crate) turn: u64,
     token_counter: u64,
     /// Engine token of the current track; 0 when the engine has nothing loaded.
     current_token: u64,
@@ -128,6 +130,7 @@ impl Playback {
             volume: settings.volume.clamp(0.0, 1.0),
             muted: settings.muted,
             position: 0.0,
+            turn: 0,
             token_counter: 0,
             current_token: 0,
             next_token: 0,
@@ -163,6 +166,16 @@ impl Playback {
         } else {
             Began::NextInQueue
         }
+    }
+
+    /// The engine has the current song, or is getting it.
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.current_token != 0
+    }
+
+    /// The queue ran out, and songs to go on with are on their way.
+    pub(crate) fn waits_for_more(&self) -> bool {
+        self.autoplay_resume
     }
 
     pub fn current(&self) -> Option<&Song> {
@@ -230,7 +243,7 @@ impl Playback {
     }
 
     /// Takes the entry at this place in the playing order out of the queue.
-    fn drop_at(&mut self, at: usize) {
+    pub(crate) fn drop_at(&mut self, at: usize) {
         if at >= self.order.len() {
             return;
         }
@@ -251,7 +264,7 @@ impl Playback {
 
     /// Queues songs by hand: at the top of "Next in queue" with `play_next`, otherwise at
     /// the bottom of it.
-    fn queue_up(&mut self, songs: Vec<Song>, play_next: bool) {
+    pub(crate) fn queue_up(&mut self, songs: Vec<Song>, play_next: bool) {
         let mut at = self.cursor + 1 + if play_next { 0 } else { self.queued_ahead() };
         for mut song in songs {
             song.queued = true;
@@ -284,6 +297,47 @@ impl Playback {
         if let Some(song) = self.queue.get_mut(entry) {
             song.queued = queued;
         }
+    }
+
+    /// A queue in the place of another, with what guests of a Jam here asked for and have not
+    /// heard straight behind what it begins with. No other entry of it is one of theirs.
+    fn carry_requests(&mut self) {
+        let carry = self.current().and_then(crate::jam::carry);
+        self.queue.iter_mut().for_each(|song| song.request = 0);
+        let Some(carry) = carry else { return };
+        if let Some(&first) = self.order.get(self.cursor) {
+            self.queue[first].request = carry.first;
+            self.queue_up(carry.songs, false);
+        }
+    }
+
+    /// Puts `song` on in front of the queue, with the requests that wait behind it: what the
+    /// queue stood on comes after them, and the rest of it after that. They go in at that place
+    /// in the list too, so that shuffling and not shuffling finds the rest still to come.
+    fn put_on_before(&mut self, song: Song) {
+        let carry = crate::jam::carry(&song).unwrap_or_default();
+        // (One that has its place in the queue already is moved, not asked for twice.)
+        let mut at = self.cursor;
+        while let Some(&entry) = self.order.get(at) {
+            let mark = self.queue[entry].request;
+            if mark != 0 && (mark == carry.first || carry.songs.iter().any(|song| song.request == mark)) {
+                self.drop_at(at);
+            } else {
+                at += 1;
+            }
+        }
+        let place = self.order.get(self.cursor).copied().unwrap_or(self.queue.len());
+        let first = Song { request: carry.first, queued: false, ..song };
+        let songs: Vec<Song> = std::iter::once(first).chain(carry.songs.into_iter().map(|song| Song { queued: true, ..song })).collect();
+        let many = songs.len();
+        if let Some(stood_on) = self.queue.get_mut(place) {
+            stood_on.queued = false;
+        }
+        self.origins.resize(self.queue.len(), None);
+        self.queue.splice(place..place, songs);
+        self.origins.splice(place..place, std::iter::repeat_n(None, many));
+        self.order.iter_mut().filter(|entry| **entry >= place).for_each(|entry| *entry += many);
+        self.order.splice(self.cursor..self.cursor, place..place + many);
     }
 
     fn lineup(&self) -> Lineup {
@@ -457,6 +511,7 @@ impl Controller {
             if pb.shuffle {
                 pb.shuffle_order();
             }
+            pb.carry_requests();
             pb.playing = true;
             pb.failures = 0;
             pb.autoplay_resume = false;
@@ -467,6 +522,30 @@ impl Controller {
         self.start_current(0.0);
         self.sync_transport();
         self.sync_page_shuffle();
+    }
+
+    /// "Play first request": the song plays now, the other requests after it, and then what was
+    /// paused here, from the beginning of the song it was on.
+    pub(crate) fn play_before_what_is_paused(self: &Rc<Self>, song: Song) {
+        if self.playback.borrow().current().is_none() || self.is_offline() {
+            return self.play_songs(vec![song], 0, "", false);
+        }
+        if self.link_play(std::slice::from_ref(&song), 0, "", None) {
+            return;
+        }
+        let _way = self.way_in(Who::Here, What::Playing);
+        journal::stop(Stopped::AnotherChoice);
+        journal::beginning(self.journal_choice());
+        {
+            let mut pb = self.playback.borrow_mut();
+            pb.put_on_before(song);
+            pb.playing = true;
+            pb.failures = 0;
+            pb.autoplay_resume = false;
+        }
+        self.whole_queue();
+        self.start_current(0.0);
+        self.sync_transport();
     }
 
     fn journal_choice(&self) -> Began {
@@ -491,6 +570,7 @@ impl Controller {
             let token = pb.new_token();
             pb.current_token = token;
             if new_entry {
+                pb.turn += 1;
                 pb.link_sound.start(token);
             } else {
                 pb.link_sound.reload(token);
@@ -740,8 +820,29 @@ impl Controller {
     }
 
     /// Call after anything that changes what should play next.
-    fn next_changed(self: &Rc<Self>) {
+    pub(crate) fn next_changed(self: &Rc<Self>) {
         self.discard_queue_undo();
+        self.what_follows_changed();
+    }
+
+    /// A guest's change to what comes next, which leaves an offered "Undo" of the person's own
+    /// standing: the queue that would bring back has the change made to it too.
+    pub(crate) fn guest_changes_next(self: &Rc<Self>, change: impl Fn(&mut Playback)) {
+        {
+            let mut pb = self.playback.borrow_mut();
+            change(&mut pb);
+            self.in_queue_undo(|before| {
+                let now = pb.lineup();
+                pb.restore_lineup(before.clone());
+                change(&mut pb);
+                *before = pb.lineup();
+                pb.restore_lineup(now);
+            });
+        }
+        self.what_follows_changed();
+    }
+
+    fn what_follows_changed(self: &Rc<Self>) {
         let (armed, next_token, position) = {
             let mut pb = self.playback.borrow_mut();
             pb.queue_revision += 1;
@@ -761,6 +862,7 @@ impl Controller {
             }
         }
         self.sync_queue();
+        self.jam_player();
         // Keeps an edited queue across a restart, and tells other devices about it.
         self.save_queue();
     }
@@ -981,6 +1083,41 @@ impl Controller {
         self.track_changed();
     }
 
+    /// Takes out the guest's request the player stands on without playing it, as it could not
+    /// be begun: the player then stands on the next, and past the last on the first, as silent
+    /// as it was. Nothing is done if it plays.
+    pub(crate) fn take_unbegun(self: &Rc<Self>, mark: u64) -> bool {
+        let empty = {
+            let pb = self.playback.borrow();
+            if pb.playing || mark == 0 || pb.current().is_none_or(|song| song.request != mark) {
+                return false;
+            }
+            pb.order.len() == 1
+        };
+        if empty {
+            self.stop_playback();
+            return true;
+        }
+        self.came_in(Who::Guest, What::Playing);
+        {
+            let mut pb = self.playback.borrow_mut();
+            let at = pb.cursor;
+            pb.drop_at(at);
+            if pb.cursor >= pb.order.len() {
+                pb.cursor = 0;
+            }
+            pb.turn += 1;
+            pb.current_token = 0;
+            pb.next_token = 0;
+            pb.position = 0.0;
+            pb.resume_at = 0.0;
+        }
+        self.engine.set_playing(false);
+        self.engine.stop();
+        self.track_changed();
+        true
+    }
+
     pub fn set_volume(self: &Rc<Self>, volume: f32) {
         if !self.link_slider_volume(volume) {
             self.set_volume_here(volume);
@@ -1152,6 +1289,7 @@ impl Controller {
                 pb.queue = songs;
                 for song in pb.queue.iter_mut() {
                     song.queued = false;
+                    song.request = 0;
                 }
                 pb.cursor = 0;
                 pb.context.clear();
@@ -1164,6 +1302,8 @@ impl Controller {
             self.track_changed();
             return;
         }
+        // A song queued by hand is the person's, wherever it was taken from.
+        let songs = songs.into_iter().map(|song| Song { request: 0, ..song }).collect();
         self.playback.borrow_mut().queue_up(songs, play_next);
         self.next_changed();
     }
@@ -1331,6 +1471,7 @@ impl Controller {
                         journal::stop(Stopped::Finished);
                         self.came_in(Who::Nobody, What::Playing);
                         pb.cursor = pb.next_cursor;
+                        pb.turn += 1;
                         pb.current_token = token;
                         pb.next_token = 0;
                         pb.position = 0.0;
@@ -1417,6 +1558,7 @@ impl Controller {
                         None => {
                             // End of the queue: park on the first track, ready to go again.
                             pb.cursor = 0;
+                            pb.turn += 1;
                             pb.playing = false;
                             pb.current_token = 0;
                             pb.position = 0.0;
@@ -1699,6 +1841,7 @@ impl Controller {
         let position = self.engine.position();
         self.notice_stall(position);
         self.link_tick();
+        self.jam_tick();
         let Some((token, seconds)) = position else { return };
         let lookahead;
         let (arm, submit, checkpoint) = {
@@ -2171,6 +2314,7 @@ impl Controller {
         }
         #[cfg(not(windows))]
         let _ = (playing, position);
+        self.jam_player();
     }
 
     pub fn sync_queue(self: &Rc<Self>) {
@@ -2534,6 +2678,14 @@ impl Controller {
         pb.link_sound.sample(current)
     }
 
+    /// Where the sound of the current song is, in milliseconds, and whether it is coming out.
+    pub(crate) fn jam_sound(&self) -> (u64, bool) {
+        let pb = self.playback.borrow();
+        let heard = self.engine.sounding().filter(|(token, _)| *token != 0 && *token == pb.current_token);
+        let seconds = heard.map_or(pb.position, |(_, seconds)| seconds);
+        ((seconds.max(0.0) * 1_000.0) as u64, pb.playing && pb.stuck_ticks < 6 && heard.is_some())
+    }
+
     /// One-host mode's view of the output: whether the player means to play, the tracks it
     /// means (current and the one run on into), and the output's place now.
     pub(crate) fn link_output(&self) -> (bool, [u64; 2], Option<Option<(u64, f64)>>) {
@@ -2620,6 +2772,7 @@ impl Controller {
                 song.queued = manual.contains(&index);
             }
             pb.queue = songs;
+            pb.carry_requests();
             pb.context = context.to_owned();
             pb.position = position;
             pb.resume_at = position;
@@ -2636,7 +2789,11 @@ impl Controller {
     /// **A whole queue is in the player in place of what was there** (or the player has
     /// been emptied): it has a new number. The one place the number moves.
     fn whole_queue(&self) {
-        self.playback.borrow_mut().link_source = None;
+        {
+            let mut pb = self.playback.borrow_mut();
+            pb.link_source = None;
+            pb.turn += 1;
+        }
         self.discard_queue_undo();
         self.link_clear_mark();
         self.queue_number.set(self.queue_number.get() + 1);

@@ -59,6 +59,15 @@ async def frames(reader, writer, number, side, lane):
         await writer.drain()
 
 
+def form(said):
+    """The names in a message without what they hold: which words it is made of."""
+    if isinstance(said, dict):
+        return sorted({name + (f".{inner}" if inner else "") for name, value in said.items() for inner in form(value) or [""]})
+    if isinstance(said, list):
+        return sorted({inner for value in said for inner in form(value)})
+    return []
+
+
 def note(whole, number, side, lane, size=None):
     if "sound" in whole:
         log("sound", line=number, side=side, lane=lane, **whole["sound"])
@@ -70,6 +79,10 @@ def note(whole, number, side, lane, size=None):
         log("ready", line=number, side=side, lane=lane, place=ready.get("place"),
             device=own.get("device"), name=own.get("name"),
             places=[p.get("name") for p in ready.get("places", [])])
+    elif "jam" in whole:
+        log("jam", line=number, side=side, lane=lane, said=whole["jam"], size=size)
+    if (CONTROLS / "every-frame").exists():   # (for counting them)
+        log("frame", line=number, side=side, lane=lane, word=next(iter(whole), None), form=form(whole))
     peer = whole.get("peer") or {}
     if peer:
         payload = peer.get("payload", {})
@@ -106,7 +119,9 @@ async def connection(reader, writer):
         await upstream.drain()
         header = await server.readuntil(b"\r\n\r\n")
         status = int(header.split(b" ")[1])
-        log("upgrade", line=number, status=status, lane=lane, agent=agent[:60])
+        asked = sorted(r.split(b":", 1)[0].decode(errors="replace") for r in rows[1:] if r.lower().startswith(b"x-nexus-"))
+        names = sorted(r.split(b":", 1)[0].decode(errors="replace").casefold() for r in rows[1:])
+        log("upgrade", line=number, status=status, lane=lane, agent=agent[:60], asked=asked, names=names)
         writer.write(header)
         await writer.drain()
         if status != 101:

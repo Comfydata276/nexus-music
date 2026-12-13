@@ -141,12 +141,13 @@ fn a_digest_is_of_its_own_kind() {
 }
 
 #[test]
-fn a_nickname_is_visible_short_and_never_the_host() {
+fn a_nickname_is_visible_short_and_never_the_host_nor_you() {
     let name = |text: &str| Label::typed(text).map(|label| label.as_str().to_owned());
     for (typed, seen) in [
         ("Sam", "Sam"), ("  Sam \t  B  ", "Sam B"), ("S\u{0}a\u{7}m\n", "Sam"), ("\u{202E}Sam\u{202C}", "Sam"), ("Sa\u{200B}m\u{FEFF}", "Sam"), ("Sam\u{200D}", "Sam"),
         ("Zoë", "Zoë"), ("👩\u{200D}🎤", "👩\u{200D}🎤"), ("❤\u{FE0F}", "❤\u{FE0F}"), ("e\u{301}\u{301}\u{301}\u{301}", "e\u{301}\u{301}"),
         ("a\u{2028}b", "a b"), ("Hostess", "Hostess"), ("Ghost", "Ghost"), ("Høst", "Høst"), ("Нина", "Нина"),
+        ("Young", "Young"), ("Youssef", "Youssef"), ("Yo", "Yo"), ("Yu", "Yu"), ("Somebody", "Somebody"),
     ] {
         assert_eq!(name(typed).as_deref(), Some(seen), "{typed:?}");
     }
@@ -155,7 +156,11 @@ fn a_nickname_is_visible_short_and_never_the_host() {
         // Lisu, Coptic; and the styled and ringed forms of our own.
         "\u{41D}ost", "\u{397}ost", "\u{41D}\u{41E}\u{405}\u{422}", "\u{397}\u{39F}S\u{3A4}", "\u{4BA}ost", "\u{570}\u{585}st", "\u{13BB}o\u{13DA}\u{13A2}", "\u{A4E7}\u{A4F3}\u{A4E2}\u{A4D4}", "\u{2C8E}\u{2C9E}s\u{2CA6}",
         "\u{1D407}\u{1D428}\u{1D42C}\u{1D42D}", "\u{210B}\u{1D4DE}\u{1D4E2}\u{1D4E3}", "\u{210D}ost", "\u{210C}ost", "\u{210E}ost", "\u{24BD}\u{24DE}\u{24E2}\u{24E3}", "\u{1F137}\u{1F13E}\u{1F142}\u{1F143}", "\u{1F177}\u{1F17E}\u{1F182}\u{1F183}", "\u{1F157}ost", "\u{24A3}ost",
-        "\u{29C}\u{1D0F}\u{A731}\u{1D1B}", "\u{2B0}\u{1D52}\u{2E2}\u{1D57}", "ho\u{17F}t", "H0st", "H\u{332}ost"] {
+        "\u{29C}\u{1D0F}\u{A731}\u{1D1B}", "\u{2B0}\u{1D52}\u{2E2}\u{1D57}", "ho\u{17F}t", "H0st", "H\u{332}ost",
+        // The page's word for whoever is looking, plain, dressed, and in other alphabets: Cyrillic,
+        // Greek (whose small upsilon is drawn as a u, and the capital as a Y), Armenian, Lisu.
+        "you", "You", "YOU", " y o u ", "· you", "(you)", "y0u", "\u{FF59}\u{FF4F}\u{FF55}", "\u{443}\u{43E}u", "\u{4AF}ou", "\u{3A5}\u{39F}U", "yo\u{3C5}", "y\u{585}\u{57D}",
+        "\u{A4EC}\u{A4F3}\u{A4F4}", "\u{28F}\u{1D0F}\u{1D1C}", "\u{2B8}\u{1D52}\u{1D58}", "\u{24E8}\u{24DE}\u{24E4}", "\u{1D432}\u{1D428}\u{1D42E}"] {
         assert_eq!(name(bad), None, "{bad:?}");
     }
     assert_eq!(name(&"a".repeat(60)).unwrap().len(), NAME_CHARS);

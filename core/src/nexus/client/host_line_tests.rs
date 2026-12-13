@@ -1066,7 +1066,7 @@ impl DeviceGrants {
                     ready.extend(sends(&word(client, permit.line, at, self.word, self.seen)));
                     true
                 }
-                Some(LineSend::Upgrade(_)) => panic!("upgrade is not a frame"),
+                Some(LineSend::Upgrade(_) | LineSend::Jam) => panic!("neither is this device's here"),
                 None => continue,
             };
             while self.frames.front().is_some_and(|&(sent, _)| sent + 1_000 <= at) {
@@ -1195,3 +1195,6 @@ fn c49_device_grants_under_seeded_ready_order_traffic_and_reconnects() {
         println!("seed {seed}: ordinary {}, reports {}, heartbeats {}", grants.ordinary_peak, grants.report_peak, grants.heartbeats);
     }
 }
+
+#[path = "jam_line_tests.rs"]
+mod jam_line_tests;

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use nexus_core::nexus::account::{self, NexusOrigin};
 use nexus_core::nexus::client::{
-    AnswerBody, AppScope, Client, Given, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineReport,
+    AnswerBody, AppScope, Client, Given, HostLineEffect, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineReport,
     LineSend, LineStatus, LineUpdate,
 };
 use nexus_core::nexus::line;
@@ -236,6 +236,7 @@ impl Driver {
         for effect in std::mem::take(&mut update.effects) {
             match effect {
                 LineEffect::Cancel { line } => {
+                    crate::jam::closed(line);
                     if self.opening == Some(line) {
                         self.opening = None;
                     }
@@ -269,6 +270,8 @@ impl Driver {
                     update.effects.push(effect);
                 }
                 LineEffect::Fetch { .. } => update.effects.push(effect),
+                LineEffect::Host(HostLineEffect::Jams { line }) => crate::jam::opened(line),
+                LineEffect::Host(HostLineEffect::Jam { line, said }) => crate::jam::heard(line, *said),
                 // Words and "judging" exist only on a line configured for one host.
                 LineEffect::Host(_) => {
                     if self.one_host && crate::link::enabled() {
@@ -783,14 +786,24 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             return closed;
         }
         if drain_inbox(inbox, |permit| {
-            let (text, write_by, report) = match signin::line_grant(permit) {
-                Some(LineSend::Text(text)) => (text, now_ms().saturating_add(WRITE_WAIT_MS), false),
+            let grant = signin::line_grant(permit);
+            if matches!(grant, Some(LineSend::Text(_) | LineSend::Ask { .. } | LineSend::Report { .. })) {
+                crate::jam::line_sent(line);
+            }
+            let said;
+            let (text, write_by, report) = match &grant {
+                Some(LineSend::Jam) => {
+                    let Some(now) = crate::jam::next(line) else { return Ok(()) };
+                    said = now;
+                    (said.as_str(), now_ms().saturating_add(WRITE_WAIT_MS), false)
+                }
+                Some(LineSend::Text(text)) => (text.expose(), now_ms().saturating_add(WRITE_WAIT_MS), false),
                 Some(LineSend::Ask { body, write_by_ms }) => {
                     let now = now_ms();
-                    if now >= write_by_ms {
+                    if now >= *write_by_ms {
                         return Ok(());
                     }
-                    (body, write_by_ms.min(now.saturating_add(WRITE_WAIT_MS)), false)
+                    (body.expose(), (*write_by_ms).min(now.saturating_add(WRITE_WAIT_MS)), false)
                 }
                 // A report is written by its own deadline (C21), or handed back unwritten.
                 Some(LineSend::Report { body, write }) => {
@@ -798,7 +811,7 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
                         signin::line_event(LineEvent::Host(HostLineEvent::NotWritten { permit }));
                         return Ok(());
                     }
-                    (body, write.write_by_ms, true)
+                    (body.expose(), write.write_by_ms, true)
                 }
                 _ => return Ok(()),
             };
@@ -806,7 +819,7 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             wire.frame = true;
             wire.stream.raw().deadline = Some(write_by);
             let before = wire.stream.raw().sent;
-            let sent = ws.send(Message::Text(text.expose().into()));
+            let sent = ws.send(Message::Text(text.into()));
             let wire = ws.get_mut();
             let untouched = wire.stream.raw().sent == before;
             wire.stream.raw().deadline = None;
@@ -821,6 +834,9 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             }
             if report {
                 signin::line_event(LineEvent::Host(HostLineEvent::Written { permit }));
+            }
+            if matches!(grant, Some(LineSend::Jam)) {
+                crate::jam::written(line);
             }
             Ok(())
         }).is_err() {

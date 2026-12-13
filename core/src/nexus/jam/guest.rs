@@ -81,6 +81,10 @@ object!(Now {
     by: Option<u64>,
     name: Option<Label>,
 } check(now) { whole(&[now.duration_ms, now.position_ms, now.ago_ms]) });
+object!(
+    /// One who is in the Jam now. The host is not among them, and has no number.
+    Person { participant: u64, name: Label }
+);
 object!(Pick { pick: SongId, by: u64, name: Option<Label>, title: Shown, artist: Shown });
 object!(
     /// The whole state, the same for every guest. A guest may take back the picks whose `by`
@@ -93,6 +97,7 @@ object!(
         open: bool,
         search: bool,
         here: u64,
+        people: Upto<Person, PLACES>,
         now: Option<Now>,
         picks: Upto<Pick, PICKS>,
     }
@@ -172,6 +177,8 @@ words!(
     Why {
         /// A link that is unknown, ended or replaced: one answer for all.
         Unavailable => "unavailable",
+        /// There is a Jam by this link, and nobody's place in it is held by this proof.
+        PlaceGone => "place_gone",
         Full => "full",
         Busy => "busy",
         Name => "name",

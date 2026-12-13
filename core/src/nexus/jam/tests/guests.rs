@@ -255,6 +255,32 @@ fn who_may_come_in() {
 
 }
 
+/// Everyone is told who is there now: not one whose place is only held, and the host not as one
+/// of them. A sign of life is answered, so that a page knows its line.
+#[test]
+fn guests_are_told_who_is_there() {
+    let mut rig = Rig::new();
+    let mut first = rig.join("Sam");
+    let second = rig.join("sam");
+    let people = |told: &[ToGuest]| told.iter().rev().find_map(|said| match said {
+        ToGuest::View(view) => Some((view.here, view.people.iter().map(|person| (person.participant, person.name.as_str().to_owned())).collect::<Vec<_>>())),
+        _ => None,
+    }).expect("a state");
+    let sam = (1, "Sam".to_owned());
+    assert_eq!(people(&told(&rig.seen, first.conn)), (2, vec![sam.clone(), (2, "sam (2)".into())]));
+    rig.hall.gone(second.conn, rig.now, &mut rig.world);
+    rig.found(&mut first, &[1]);
+    let read = rig.say(first.conn, FromGuest::Read(guest::Read { n: None }));
+    assert_eq!(people(&read), (1, vec![sam]));
+    assert!(matches!(&rig.say(first.conn, FromGuest::Beat(Default::default()))[..], [ToGuest::Beat(_)]));
+    // One that has not come in is told nothing for it, and has no more time for it.
+    let opening = rig.open().unwrap();
+    assert!(rig.say(opening, FromGuest::Beat(Default::default())).is_empty());
+    rig.closes();
+    rig.pass(JOIN_WITHIN_MS, true);
+    assert!(rig.closes().contains(&(opening, Closing::TooSlow)));
+}
+
 /// Whoever holds every opening and says nothing keeps nobody out: one more takes the place of
 /// the oldest, and one coming back has its own.
 #[test]
@@ -266,13 +292,44 @@ fn openings_that_say_nothing_keep_nobody_out() {
     for _ in 0..3 {
         let held: Vec<ConnId> = (0..OPENINGS).map(|_| { rig.now += 1; rig.open().unwrap() }).collect();
         rig.seen.clear();
+        // Each has a moment to say who it is, whoever else comes.
+        assert_eq!(rig.open().err(), Some(guest::Why::Busy));
+        rig.now = rig.now + OPENING_KEPT_MS - OPENINGS as u64;
+        assert_eq!((rig.open().err(), rig.closes()), (Some(guest::Why::Busy), vec![]));
+        rig.now += 1;
         let (conn, welcome) = resume(&mut rig, proof).expect("its place was held");
         assert_eq!(rig.closes(), [(held[0], Closing::TooSlow)], "the oldest alone");
+        assert_eq!(rig.open().err(), None, "the one that came in has left an opening");
         assert!(rig.say(held[0], FromGuest::Beat(Default::default())).is_empty());
         rig.hall.gone(conn, rig.now, &mut rig.world);
         proof = welcome.proof;
         rig.now += JOIN_WITHIN_MS;
         rig.pass(0, true);
+    }
+}
+
+/// The openings of one Jam are no other's to lose: it is the link with the most of them that
+/// gives way, at once, and a guest of another has its whole five seconds.
+#[test]
+fn a_crowd_at_one_jams_door_is_not_at_anothers() {
+    let mut rig = Rig::new();
+    let ours = rig.link.clone();
+    let theirs = rig.start(who(2), waiting_view()).unwrap().link;
+    let crowd: Vec<ConnId> = (0..OPENINGS).map(|_| rig.open().unwrap()).collect();
+    rig.seen.clear();
+    rig.link = theirs;
+    let slow: Vec<ConnId> = (0..OPENINGS / 2).map(|_| rig.open().unwrap()).collect();
+    assert_eq!(rig.closes(), crowd[..OPENINGS / 2].iter().map(|conn| (*conn, Closing::TooSlow)).collect::<Vec<_>>());
+    // As many as the others have, and then it is their own that they wait for.
+    assert_eq!(rig.open().err(), Some(guest::Why::Busy));
+    // However many come and go at the first door meanwhile.
+    rig.link = ours;
+    for _ in 0..40 {
+        rig.now += JOIN_WITHIN_MS / 50;
+        let _ = rig.open();
+    }
+    for conn in slow {
+        assert!(matches!(rig.say(conn, FromGuest::Join(guest::Join { name: Typed::new("Ann"), terms: 1 }))[..], [ToGuest::Welcome(_), ..]));
     }
 }
 
@@ -322,9 +379,9 @@ fn a_way_back_is_two_minutes_and_one_use() {
     rig.hall.gone(second, rig.now, &mut rig.world);
     let (second, welcome) = resume(&mut rig, guest.welcome.proof).expect("not used up yet");
     assert_eq!((welcome.participant, rig.hall.totals()), (1, (1, 1)));
-    assert_eq!(resume(&mut rig, lost).err(), Some(guest::Why::Unavailable), "nobody's now");
+    assert_eq!(resume(&mut rig, lost).err(), Some(guest::Why::PlaceGone), "nobody's now");
     rig.say(second, FromGuest::Beat(Default::default()));
-    assert_eq!(resume(&mut rig, guest.welcome.proof).err(), Some(guest::Why::Unavailable), "used up");
+    assert_eq!(resume(&mut rig, guest.welcome.proof).err(), Some(guest::Why::PlaceGone), "used up");
     // The old connection's own end, coming late, is not the new one's.
     rig.hall.gone(guest.conn, rig.now, &mut rig.world);
     assert!(!rig.say(second, FromGuest::Read(guest::Read { n: None })).is_empty());
@@ -336,7 +393,7 @@ fn a_way_back_is_two_minutes_and_one_use() {
     rig.pass(WAY_BACK_MS - 1, true);
     rig.pulse();
     rig.now += 1;
-    assert_eq!(resume(&mut rig, welcome.proof).err(), Some(guest::Why::Unavailable), "its time is up, its tick or no");
+    assert_eq!(resume(&mut rig, welcome.proof).err(), Some(guest::Why::PlaceGone), "its time is up, its tick or no");
     rig.pass(0, false);
     assert_eq!(rig.hall.totals(), (1, 0));
 }

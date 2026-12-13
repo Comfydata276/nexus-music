@@ -1167,6 +1167,7 @@ pub struct Client {
     /// The network event being handled was a real change, down to up (C31).
     network_came_back: bool,
     line_hello: Vec<(String, BackendId)>,
+    jams_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
     /// C61 (L1, L2): every app call from its post until the app has taken its result. Core is
     /// the only owner of a call's completion: each gets exactly one result, and it is kept
