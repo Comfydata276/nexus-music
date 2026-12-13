@@ -454,7 +454,10 @@ impl Host {
     /// "Play first request", for the one that was shown when it was pressed. None: it is gone,
     /// and no other is played in its place.
     pub fn play(&mut self, pick: SongId) -> Option<Do> {
-        let request = self.waiting().find(|request| request.pick == pick)?;
+        let Some(request) = self.waiting().find(|request| request.pick == pick) else {
+            // (Pressed once more, and the first press has done it.)
+            return (!self.is_silent() && self.number() == Some(pick)).then_some(Do::Begun);
+        };
         Some(if self.requests.is_held(request.mark) { Do::Play(Box::new(request.song.clone())) } else { Do::Jump(request.mark) })
     }
 

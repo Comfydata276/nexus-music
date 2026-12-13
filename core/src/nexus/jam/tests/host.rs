@@ -639,6 +639,7 @@ fn a_request_that_could_not_be_begun_can_be_taken_back_and_cleared() {
         let play = party.host.play(f).expect("waiting");
         party.perform(vec![play]);
         assert_eq!(party.take_back(&mut jo, f), Outcome::Playing);
+        assert!(matches!(party.host.play(f), Some(Do::Begun)), "pressed once more");
         assert!(party.host.clear(f, party.rig.now).is_empty());
         assert_eq!(party.board(&jo), "F(Jo): ");
     }

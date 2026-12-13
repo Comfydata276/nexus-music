@@ -854,6 +854,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// "Play first request" beside an album that is paused, pressed as people press.
+    #[test]
+    fn play_first_request_keeps_what_was_paused_whatever_else_is_on() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-paused")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        // (Nothing answers there: the songs are loaded and make no sound.)
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let (jam, toast) = (ctl.ui.global::<ui::Jam>(), ctl.ui.global::<ui::Toast>());
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        let paused = |server: &mut Server<'_>, ids: &[&str], at: usize| {
+            ctl.play_songs(list(ids), at, "", false);
+            ctl.set_playing_here(false);
+            ctl.jam_seat(Seat::Nobody);
+            server.starts_in(Mode::Waiting);
+            let a = server.adds("A").expect("kept");
+            server.adds("B").expect("kept");
+            toast.set_text("".into());
+            a
+        };
+        let over = |server: &mut Server<'_>| {
+            crate::jam::happened(Event::Pressed);
+            server.pass(200);
+            ctl.jam.changing.set(false);
+            assert!(!crate::jam::is_on());
+        };
+
+        // Pressed again, before it is heard and after: it is put on once, and no untruth is told.
+        let a = paused(&mut server, &["D", "E", "F"], 1);
+        jam.invoke_play_first(a.to_hex().into());
+        assert_eq!(order(&ctl), "A* B* E F");
+        for (heard, said) in [(false, ""), (true, "That song has already begun.")] {
+            if heard {
+                ctl.jam_seat(Seat::Mine);
+                crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
+                ctl.jam.changing.set(false);
+            }
+            assert_eq!(server.board().0.is_some(), heard);
+            jam.invoke_play_first(a.to_hex().into());
+            assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing, toast.get_text().as_str()), ("A* B* E F", true, said));
+        }
+        over(&mut server);
+
+        // Pressed as who asked for it takes it back: nothing is put on, and what is paused stays so.
+        let a = paused(&mut server, &["D", "E", "F"], 1);
+        server.asks(Change::Withdraw(Withdraw { pick: a }));
+        server.answer().expect("taken back");
+        jam.invoke_play_first(a.to_hex().into());
+        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("E F", false));
+        assert_eq!(toast.get_text(), "That song was taken back just now.");
+        over(&mut server);
+
+        // One song paused, with nothing behind it.
+        let a = paused(&mut server, &["D"], 0);
+        jam.invoke_play_first(a.to_hex().into());
+        assert_eq!(order(&ctl), "A* B* D");
+        ctl.next_track_here();
+        ctl.next_track_here();
+        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("D", true));
+        over(&mut server);
+
+        // Repeat stays as it was and loses nothing: the whole queue comes round again, with what
+        // was asked for where it was put.
+        for mode in [1, 2] {
+            let a = paused(&mut server, &["D", "E", "F"], 1);
+            ctl.set_repeat(mode);
+            jam.invoke_play_first(a.to_hex().into());
+            assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().repeat), ("A* B* E F", mode));
+            over(&mut server);
+            for _ in 0..4 {
+                ctl.next_track_here();
+            }
+            assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("D A* B* E F", true), "repeat {mode}");
+            ctl.set_repeat(0);
+        }
+
+        // Shuffled before it was paused: the rest to come is the rest to come, and the list's own
+        // order is there again afterwards.
+        ctl.set_shuffle(true);
+        let a = paused(&mut server, &["C", "D", "E", "F"], 1);
+        let before = order(&ctl);
+        assert!(before.starts_with("D ") && before.len() == "D C E F".len(), "{before}");
+        jam.invoke_play_first(a.to_hex().into());
+        assert_eq!(order(&ctl), format!("A* B* {before}"));
+        ctl.next_track_here();
+        ctl.next_track_here();
+        assert_eq!(order(&ctl), before);
+        ctl.set_shuffle(false);
+        assert_eq!(order(&ctl), "D E F");
+        over(&mut server);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_number_that_tells_two_of_one_name_apart_is_a_part_of_its_own() {
         for (name, parts) in [
