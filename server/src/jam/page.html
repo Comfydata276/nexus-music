@@ -19,7 +19,7 @@ body { background: var(--ground); color: var(--ink); margin: 0; }
 h1, h2, p, ol, ul { margin: 0; padding: 0; }
 h1 { font-size: 1.35rem; }
 h2 { color: var(--soft); font-size: .95rem; font-weight: 600; }
-h1:focus { outline: none; }
+h1:focus, h2:focus { outline: none; }
 #said { background: var(--ink); color: var(--ground); overflow-wrap: anywhere; padding: .6rem 1rem; position: sticky; top: 0; z-index: 1; }
 #said:empty { padding: 0; }
 #said.end { background: none; color: inherit; font-size: 1.35rem; font-weight: 600; margin: 0 auto; max-width: 32rem; padding-top: 3rem; }
@@ -95,7 +95,7 @@ li > button { flex: none; }
 </section>
 <div id="songs">
 <section aria-labelledby="finding">
-<h2 id="finding"><label for="find">Find a song</label></h2>
+<h2 id="finding" tabindex="-1"><label for="find">Find a song</label></h2>
 <form id="search" role="search">
 <input id="find" type="search" aria-describedby="room" autocomplete="off" autocapitalize="off" enterkeyhint="search" placeholder="Title or artist" spellcheck="false">
 </form>
@@ -124,7 +124,7 @@ li > button { flex: none; }
 "use strict";
 // Times, in milliseconds. The server's own bounds are in docs/JAMS.md, "Limits".
 const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
-const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40;
+const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40, NEARLY = 35;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
 // Searches and changes are numbered apart, from one each, and a refusal names only the number. The
@@ -182,11 +182,12 @@ const fits = (text, [chars, bytes]) => [...text].length <= chars && new TextEnco
 
 // ----- Words -------------------------------------------------------------------------------
 
-// One place speaks, and it is read out. What passes is taken away again.
-function say(text, stays) {
+// One place speaks, and it is read out: words, with names and titles among them as elements. What
+// passes is taken away again.
+function say(words, stays) {
   clearTimeout(quiet);
-  at("said").textContent = text;
-  if (!stays && text) quiet = setTimeout(() => { at("said").textContent = ""; }, 9000);
+  at("said").replaceChildren(...[words].flat().filter(Boolean));
+  if (!stays && words) quiet = setTimeout(() => say(""), 9000);
 }
 
 // What other people typed, and what a file says of itself: text, in an element of its own, with
@@ -271,11 +272,12 @@ function list(id, items, key, make, draw) {
   if (before.length === after.length && before.every((row, n) => row === after[n])) return;
   const on = document.activeElement, rest = before.some(row => on && row.contains(on));
   at(id).replaceChildren(...after);
-  if (rest) (on.isConnected ? on : at(id === "people" ? "here" : "asked")).focus({ preventScroll: true });
+  if (rest) (on.isConnected ? on : at(id === "found" ? "finding" : "asked")).focus({ preventScroll: true });
 }
 
 const mine = () => me && view ? view.picks.filter(pick => pick.by === me.participant).length : 0;
-const adding = () => jobs.filter(job => job.handle).length;
+// What is on its way and not in the list yet: it may be seen there before the answer comes.
+const adding = () => jobs.filter(job => job.handle && !view.picks.some(pick => isMe(pick.by) && pick.title === job.title && pick.artist === job.artist)).length;
 
 // What keeps a song from being added now, said before it is tried.
 function kept() {
@@ -287,8 +289,9 @@ function kept() {
 
 function drawRoom() {
   if (!me) return;
-  const full = kept(), waiting = mine();
-  at("room").textContent = full || (waiting ? `${waiting} of your ${me.picks_max} songs waiting.` : `You can have ${me.picks_max} songs waiting at once.`);
+  const full = kept(), waiting = mine(), all = view ? view.picks.length + adding() : 0;
+  const mineNow = waiting ? `${waiting} of your ${me.picks_max} songs waiting.` : `You can have ${me.picks_max} songs waiting at once.`;
+  at("room").textContent = full || (all >= NEARLY ? `${mineNow} The list is nearly full: ${all} of ${LIST} songs.` : mineNow);
 }
 
 function drawFound() {
@@ -359,7 +362,8 @@ function drawCover() {
   if (!paint) return;
   paint.clearRect(0, 0, 64, 64);
   if (!art || !view || !view.now || art.song !== view.now.song) return;
-  const colours = atob(art.pixels);
+  let colours = "";
+  try { colours = atob(art.pixels); } catch { /* it has no picture, then */ }
   if (colours.length !== 64 * 64 * 3) return;
   const picture = paint.createImageData(64, 64);
   for (let dot = 0; dot < 64 * 64; dot++) {
@@ -456,7 +460,7 @@ function open() {
   heard = Date.now();
   beaten = 0;
   line.onopen = () => {
-    line.send(JSON.stringify(proof ? { resume: { proof } } : { join: { name: at("name").value, terms: TERMS } }));
+    line.send(JSON.stringify(proof ? { resume: { proof } } : { join: { name: at("name").value.trim(), terms: TERMS } }));
     pump = setTimeout(flush, GAP);
   };
   line.onmessage = event => {
@@ -529,7 +533,7 @@ function welcome(told) {
   draw();
   drawStage();
   if (first) at("top").focus();
-  say(first ? `You're in as ${told.name}.`.replace(TURNS, "") : "Connected again.");
+  say(first ? ["You're in as ", own(told.name), "."] : "Connected again.");
   // A change whose answer was lost: one the server never had is said again, with the number it
   // waits for, and of one it had it is asked what became of it.
   if (late && late.n >= told.next) late = null;
@@ -611,7 +615,7 @@ function add(song) {
   const full = kept();
   if (full) return say(full);
   songs.set(song.handle, "adding");
-  jobs.push({ handle: song.handle, title: song.title, n: 0, tries: 0, wait: 0 });
+  jobs.push({ handle: song.handle, title: song.title, artist: song.artist, n: 0, tries: 0, wait: 0 });
   draw();
   work();
 }
@@ -636,7 +640,6 @@ function changed(n, outcome) {
   // What was not known may be told later, once.
   const job = jobs[0] && jobs[0].n === n ? jobs[0] : late && late.n === n ? late : null;
   if (!job) return;
-  const title = job.title.replace(TURNS, "");
   if (job !== late && (outcome === "busy" || outcome === "changed" || outcome === "too_fast")) {
     // It was not done, and nobody was asked: it is asked for again by itself, a few times.
     if (job.tries < AGAIN.length) {
@@ -655,7 +658,8 @@ function changed(n, outcome) {
   }
   if (outcome === "unavailable" || outcome === "unknown") read(null);
   if (outcome === "search_again" && want) { [askTries, owed] = [0, true]; find(); }
-  say(outcome === "added" ? `Added: ${title}` : outcome === "withdrawn" ? `Taken back: ${title}` : CHANGE[outcome] || CHANGE.tried);
+  const done = { added: "Added: ", withdrawn: "Taken back: " }[outcome];
+  say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
   draw();
   work();
 }

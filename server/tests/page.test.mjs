@@ -1067,13 +1067,27 @@ test("limits are said before they are met", () => {
   browser.pass(1_000);
   assert.equal(browser.all("add").length, 0);
   assert.match(browser.said, /the most at once/);
-  // The whole list full, with none of one's own.
-  browser.told(view(4, { picks: Array.from({ length: 40 }, (_, n) => pick("x" + n, 2)) }));
+  // The whole list nearly full, and then full, with none of one's own.
+  const others = many => ({ picks: Array.from({ length: many }, (_, n) => pick("x" + n, 2)) });
+  browser.told(view(4, others(34)));
+  assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once.");
+  browser.told(view(5, others(35)));
+  assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once. The list is nearly full: 35 of 40 songs.");
+  browser.told(view(6, { picks: [...others(36).picks, pick("a")] }));
+  assert.equal(browser.at.room.textContent, "1 of your 5 songs waiting. The list is nearly full: 37 of 40 songs.");
+  browser.told(view(7, others(40)));
   assert.match(browser.at.room.textContent, /^The list is full: 40 songs are waiting/);
   // One on its way counts as one waiting.
-  browser.told(view(5, { picks }));
+  browser.told(view(8, { picks }));
   browser.tap("found", 0);
   assert.match(browser.at.room.textContent, /the most at once/);
+  // In the list already, and the answer not here yet, it is one song and not two.
+  const three = new Browser().joined().searched("d");
+  three.told(view(2, { picks: picks.slice(0, 3) }));
+  three.tap("found", 0);
+  three.pass(GAP);
+  three.told(view(3, { picks }));
+  assert.equal(three.at.room.textContent, "4 of your 5 songs waiting.");
 });
 
 // ----- What is shown -----------------------------------------------------------------------
@@ -1181,6 +1195,34 @@ test("the picture is painted for its own song, and for no other", () => {
   assert.equal(browser.at.cover.painted.dots, null, "one of another size is not painted");
 });
 
+test("a name put in what is said has its own direction, and is sent as it is seen", () => {
+  const browser = new Browser();
+  browser.press("  Sam  ");
+  browser.opened();
+  assert.deepEqual(browser.line.said[0], { join: { name: "Sam", terms: 1 } });
+  const name = "שיר (2)";
+  browser.welcomed("p1", name);
+  browser.told(view(1));
+  browser.pass(GAP);
+  assert.deepEqual(browser.at.said.named("bdi").map(child => child.textContent), [name]);
+  assert.equal(browser.said, `You're in as ${name}.`);
+  browser.searched(name);
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "added"));
+  assert.deepEqual(browser.at.said.named("bdi").map(child => child.textContent), [name]);
+  assert.equal(browser.said, `Added: ${name}`);
+});
+
+test("a picture that cannot be read takes nothing else with it", () => {
+  const browser = new Browser().joined();
+  browser.told(view(2, { state: "playing", now: playing() }));
+  browser.told({ cover: { song: "s", pixels: "%%%" } });
+  browser.told(view(3, { state: "playing", now: playing(), picks: [pick("One", 2)] }));
+  assert.equal(browser.rows("picks").length, 1);
+  assert.equal(browser.at.cover.painted.dots, null);
+});
+
 // A state comes at any moment, and must not take the button from under a finger or the keyboard.
 test("a new state leaves the keyboard where it was", () => {
   const browser = new Browser().joined();
@@ -1193,4 +1235,10 @@ test("a new state leaves the keyboard where it was", () => {
   // Its row gone, the keyboard is at the list, and not lost.
   browser.told(view(4, { picks: [pick("Three", 2)] }));
   assert.equal(browser.active, browser.at.asked);
+  // New results in the place of the one it was on: it is at theirs.
+  browser.searched("Four", "Five");
+  browser.at.found.children[1].named("button")[0].focus();
+  browser.searched("Six");
+  assert.equal(browser.active, browser.at.finding);
+  for (const id of ["asked", "finding"]) assert.match(PAGE, new RegExp(`<h2 id="${id}" tabindex="-1">`));
 });
