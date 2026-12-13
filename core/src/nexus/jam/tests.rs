@@ -2,6 +2,7 @@
 
 mod forms;
 mod guests;
+mod host;
 mod limits;
 mod runs;
 
@@ -9,7 +10,7 @@ use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, S
 use super::form::Upto;
 use super::guest::{self, Closing, FromGuest, Outcome, State, ToGuest, View, Welcome};
 use super::hall::{ConnId, Effect, Hall, Reach, Who};
-use super::ids::{Handle, Link, Pixels, Proof, RunId, SongId};
+use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
 use super::limits::*;
 use super::seat::{Fact, Seat};
 use super::text::{Label, Query, Shown, Typed};

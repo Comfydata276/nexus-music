@@ -1,0 +1,1373 @@
+//! The hosting app's rules against the server's own, over the wire's real forms, with a player
+//! that keeps its queue as the Windows app does.
+
+use super::*;
+use crate::model::Song as Track;
+use crate::nexus::jam::host::ends::{Event, ends};
+use crate::nexus::jam::host::finds::may_be_found;
+use crate::nexus::jam::host::pace::{HELD_BACK_AT, Kind, Pace};
+use crate::nexus::jam::host::{Ahead, Blocked, Carry, Current, Do, Host, Measure, NotStarted, Queue, Ready, Seat as Place};
+use crate::nexus::line::MAX_MESSAGES_PER_SECOND;
+
+fn track(id: &str) -> Track {
+    Track {
+        id: format!("id-{id}"), title: format!("Title {id}"), artist: format!("Artist {id}"), album: format!("Private album {id}"), cover_art: format!("art-{id}"),
+        duration: 200, ..Track::default()
+    }
+}
+
+/// The host's player: its queue from the beginning, and the place in it.
+#[derive(Default)]
+struct Deck {
+    entries: Vec<Track>,
+    at: usize,
+    turn: u64,
+    /// The next edit it is asked for cannot be made.
+    stuck: bool,
+    /// It says that it made the next, and did not.
+    lies: bool,
+}
+
+impl Deck {
+    fn queued(&self) -> usize {
+        self.entries.iter().skip(self.at + 1).take_while(|entry| entry.queued).count()
+    }
+
+    fn facts(&self) -> Queue {
+        Queue {
+            now: self.entries.get(self.at).map(|song| Current { turn: self.turn, song: song.clone() }),
+            ahead: self.entries.iter().skip(self.at + 1).map(|song| Ahead { mark: song.request, id: song.id.clone(), queued: song.queued }).collect(),
+        }
+    }
+
+    fn queue_up(&mut self, songs: Vec<Track>) {
+        let at = (self.at + 1 + self.queued()).min(self.entries.len());
+        self.entries.splice(at..at, songs.into_iter().map(|song| Track { queued: true, ..song }));
+    }
+
+    fn turn_to(&mut self, at: usize) {
+        (self.at, self.turn) = (at, self.turn + 1);
+        self.entries[at].queued = false;
+    }
+
+    fn order(&self) -> String {
+        self.entries.iter().skip(self.at).map(|song| song.id.trim_start_matches("id-")).collect::<Vec<_>>().join(" ")
+    }
+}
+
+struct Party {
+    rig: Rig,
+    host: Host,
+    deck: Deck,
+    library: Vec<Track>,
+    index: u64,
+    /// When each message of any kind went on the host's line.
+    line: Vec<Time>,
+    /// Every Jam message the host sent, as text.
+    sent: Vec<String>,
+    /// What the host's screen was told.
+    news: Vec<Do>,
+    /// The server's answers are lost on the way.
+    deaf: bool,
+    act: u64,
+}
+
+fn random() -> impl FnMut(&mut [u8]) -> bool {
+    let mut drawn = 1u64 << 40;
+    move |bytes| {
+        drawn += 1;
+        bytes.iter_mut().zip(drawn.to_le_bytes().iter().cycle()).for_each(|(byte, drawn)| *byte = *drawn);
+        true
+    }
+}
+
+impl Party {
+    fn idle() -> Self {
+        let nowhere = || Link::parse(&format!("{ORIGIN}/jam/{}", "0".repeat(48))).unwrap();
+        let rig = Rig {
+            hall: Hall::new(ORIGIN).unwrap(), world: World::default(), now: 1_000_000, who: who(1), run: RunId::from_bytes([0; 16]),
+            proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(),
+        };
+        let mut party = Self {
+            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0,
+        };
+        party.library = ["A", "B", "C", "D", "E", "F", "G", "H", "X1", "X2"].map(track).into();
+        party.host.indexed(Some(7));
+        party.host.connected(party.rig.now);
+        party
+    }
+
+    /// A Jam begun in silence.
+    fn new() -> Self {
+        let mut party = Self::idle();
+        party.start();
+        party
+    }
+
+    /// One begun while A plays, with C next on the album and B queued by hand.
+    fn playing() -> Self {
+        let mut party = Self::idle();
+        party.play(&["A", "C"]);
+        party.queue("B");
+        party.start();
+        party
+    }
+
+    fn start(&mut self) {
+        self.host.start(self.rig.now);
+        self.pass(4_000);
+        self.rig.link = self.host.link().expect("started").clone();
+        self.settle();
+    }
+
+    /// Everything said is heard and answered, until nothing more may go at this moment.
+    fn pump(&mut self) {
+        loop {
+            let mut still = true;
+            while let Some(said) = self.host.next(self.rig.now) {
+                still = false;
+                let body = said.encode().expect("a message that fits");
+                self.sent.push(String::from_utf8(body.bytes().to_vec()).unwrap());
+                self.line.push(self.rig.now);
+                self.rig.host(FromHost::read(body.bytes()).expect("one the server reads"));
+            }
+            let told: Vec<Effect> = self.rig.seen.extract_if(.., |effect| matches!(effect, Effect::Host { .. })).collect();
+            for effect in told {
+                let Effect::Host { say: said, .. } = effect else { continue };
+                if self.deaf {
+                    continue;
+                }
+                still = false;
+                let said = ToHost::read(said.encode().unwrap().bytes()).expect("one the host reads");
+                let todo = self.host.told(said, self.rig.now);
+                self.perform(todo);
+            }
+            if still {
+                return;
+            }
+        }
+    }
+
+    /// Time passes, with each deadline met as it comes on both sides.
+    fn pass(&mut self, ms: Time) {
+        let until = self.rig.now + ms;
+        loop {
+            self.pump();
+            let due = [self.rig.hall.due(self.rig.now), self.host.due(self.rig.now)].into_iter().flatten().min().unwrap_or(Time::MAX);
+            if due > until {
+                break;
+            }
+            self.rig.now = due.max(self.rig.now + 1);
+            let effects = self.rig.hall.tick(self.rig.now, &mut self.rig.world);
+            self.rig.seen.extend(effects);
+            let todo = self.host.tick(self.rig.now);
+            self.perform(todo);
+        }
+        self.rig.now = until;
+        self.pump();
+    }
+
+    fn settle(&mut self) {
+        self.pass(2_000);
+    }
+
+    fn perform(&mut self, todo: Vec<Do>) {
+        for what in todo {
+            let now = self.rig.now;
+            let more = match what {
+                Do::Queue(songs) => {
+                    let did = if std::mem::take(&mut self.deck.stuck) { Err(WhyNot::Unavailable) } else { Ok(()) };
+                    if did.is_ok() && !std::mem::take(&mut self.deck.lies) {
+                        self.deck.queue_up(songs);
+                    }
+                    self.host.edited(did, self.deck.facts(), now)
+                }
+                Do::Take(mark) => {
+                    let at = self.deck.entries.iter().position(|entry| entry.request == mark);
+                    at.map(|at| self.deck.entries.remove(at));
+                    self.host.edited(at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
+                }
+                Do::Search { query, text } => {
+                    let words = text.as_str().to_lowercase();
+                    let found = self.library.iter().filter(|song| song.title.to_lowercase().contains(&words)).cloned().collect();
+                    self.host.found(query, self.index, Some(found), now);
+                    Vec::new()
+                }
+                Do::Cover { song, .. } => {
+                    self.host.pixels(song, Pixels::new(&[7; Pixels::BYTES]));
+                    Vec::new()
+                }
+                Do::Play(song) => {
+                    self.put(vec![*song]);
+                    Vec::new()
+                }
+                Do::Jump(mark) => {
+                    self.jump(mark);
+                    Vec::new()
+                }
+                news => {
+                    self.news.push(news);
+                    Vec::new()
+                }
+            };
+            self.perform(more);
+        }
+    }
+
+    // ----- What the host does at the player ---
+
+    /// The host plays this list from its first song.
+    fn play(&mut self, ids: &[&str]) {
+        self.put(ids.iter().map(|id| track(id)).collect());
+    }
+
+    fn put(&mut self, mut songs: Vec<Track>) {
+        let Carry { first, songs: carried } = self.host.carry(&songs[0]);
+        songs[0].request = first;
+        songs.splice(1..1, carried);
+        (self.deck.entries, self.deck.at) = (songs, 0);
+        self.deck.turn_to(0);
+        let todo = self.host.carried(self.deck.facts(), true, self.rig.now);
+        self.perform(todo);
+        self.sounds();
+    }
+
+    /// It sounds, and the judge says so.
+    fn sounds(&mut self) {
+        self.act += 1;
+        let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
+        self.perform(todo);
+        self.rig.fact(Fact::Seat(Some(seat(1, self.act, true))));
+        let todo = self.host.seated(Place::Mine, self.rig.now);
+        self.perform(todo);
+        let todo = self.host.measured(Measure { position_ms: 0, sounding: true, at: self.rig.now }, self.rig.now);
+        self.perform(todo);
+        self.settle();
+    }
+
+    fn queue(&mut self, id: &str) {
+        self.deck.queue_up(vec![track(id)]);
+        self.changed();
+    }
+
+    /// The queue was changed by hand.
+    fn changed(&mut self) {
+        let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
+        self.perform(todo);
+        self.settle();
+    }
+
+    fn next(&mut self) {
+        self.deck.turn_to(self.deck.at + 1);
+        self.sounds();
+    }
+
+    fn jump(&mut self, mark: u64) {
+        let at = self.deck.entries.iter().position(|entry| entry.request == mark).expect("in the queue");
+        let entry = self.deck.entries.remove(at);
+        let to = if at == self.deck.at { at } else { self.deck.at + 1 };
+        self.deck.entries.insert(to, entry);
+        self.deck.turn_to(to);
+        self.sounds();
+    }
+
+    /// Nobody plays any more.
+    fn falls_silent(&mut self) {
+        self.rig.fact(Fact::Seat(None));
+        for todo in [self.host.player(self.deck.facts(), false, false, self.rig.now), self.host.seated(Place::Nobody, self.rig.now)] {
+            self.perform(todo);
+        }
+        self.settle();
+    }
+
+    // ----- What a guest does ---
+
+    fn join(&mut self, name: &str) -> Guest {
+        let guest = self.rig.join(name);
+        self.settle();
+        guest
+    }
+
+    fn look(&mut self, guest: &mut Guest, text: &str) -> Vec<guest::Matches> {
+        self.rig.seen.clear();
+        guest.search += 1;
+        self.rig.say(guest.conn, FromGuest::Search(guest::Ask { n: guest.search, text: Typed::new(text) }));
+        self.pass(700);
+        told(&self.rig.seen, guest.conn).into_iter().filter_map(|told| if let ToGuest::Matches(it) = told { Some(it) } else { None }).collect()
+    }
+
+    fn handle(&mut self, guest: &mut Guest, id: &str) -> Handle {
+        let found = self.look(guest, &format!("Title {id}"));
+        found[0].found.iter().find(|song| song.title == shown(&format!("Title {id}"))).expect("found").handle
+    }
+
+    fn ask(&mut self, guest: &mut Guest, said: impl FnOnce(u64, &Welcome) -> FromGuest) -> Outcome {
+        self.rig.seen.clear();
+        guest.n += 1;
+        let said = said(guest.n, &guest.welcome);
+        self.rig.say(guest.conn, said);
+        self.pass(6_500);
+        *outcomes(&told(&self.rig.seen, guest.conn)).last().expect("an outcome")
+    }
+
+    fn take(&mut self, guest: &mut Guest, handle: Handle) -> Outcome {
+        self.ask(guest, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle }))
+    }
+
+    fn add(&mut self, guest: &mut Guest, id: &str) -> Outcome {
+        let handle = self.handle(guest, id);
+        self.take(guest, handle)
+    }
+
+    fn take_back(&mut self, guest: &mut Guest, pick: SongId) -> Outcome {
+        self.ask(guest, |n, it| FromGuest::Withdraw(guest::TakeBack { n, run: it.run, generation: it.generation, pick }))
+    }
+
+    /// What everybody is shown now.
+    fn view(&mut self, guest: &Guest) -> View {
+        self.pass(1_100);
+        self.rig.seen.clear();
+        self.rig.say(guest.conn, FromGuest::Read(guest::Read { n: None })).into_iter()
+            .find_map(|told| if let ToGuest::View(view) = told { Some(view) } else { None }).expect("the state")
+    }
+
+    /// The song and the requests as a guest reads them, with who asked.
+    fn board(&mut self, guest: &Guest) -> String {
+        let view = self.view(guest);
+        let short = |title: &Shown, name: &Option<Label>| {
+            format!("{}{}", title.as_str().trim_start_matches("Title "), name.as_ref().map_or(String::new(), |name| format!("({})", name.as_str())))
+        };
+        let now = view.now.as_ref().map_or_else(|| format!("{:?}", view.state), |now| short(&now.title, &now.name));
+        format!("{now}: {}", view.picks.iter().map(|pick| short(&pick.title, &pick.name)).collect::<Vec<_>>().join(" "))
+    }
+
+    fn pick(&mut self, guest: &Guest, title: &str) -> SongId {
+        let view = self.view(guest);
+        view.picks.iter().find(|pick| pick.title == shown(&format!("Title {title}"))).expect("waiting").pick
+    }
+}
+
+// ----- The music changes ---------------------------------------------------------------------
+
+/// The plan's own example: A plays, B is queued by hand, C is next on the album.
+#[test]
+fn requests_follow_the_host_from_one_album_to_another() {
+    let mut party = Party::playing();
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    assert_eq!(party.add(&mut lee, "E"), Outcome::Added);
+    assert_eq!(party.deck.order(), "A B D E C");
+    assert_eq!(party.board(&jo), "A: D(Jo) E(Lee)", "and nothing of B or C");
+    let d = party.pick(&lee, "D");
+    assert_eq!(party.take_back(&mut lee, d), Outcome::NotYours);
+
+    party.play(&["X1", "X2"]);
+    assert_eq!(party.deck.order(), "X1 D E X2");
+    assert_eq!(party.board(&jo), "X1: D(Jo) E(Lee)");
+    assert_eq!(party.pick(&jo, "D"), d, "the same request");
+    assert!(matches!(party.host.requests()[..], [ref d, ref e] if d.participant == 1 && e.participant == 2));
+    assert_eq!(party.take_back(&mut jo, d), Outcome::Withdrawn);
+    assert_eq!(party.deck.order(), "X1 E X2");
+    // Played, it is Lee's still, and no list of what waits has it again.
+    party.next();
+    assert_eq!(party.board(&jo), "E(Lee): ");
+    party.play(&["G"]);
+    assert_eq!(party.deck.order(), "G");
+}
+
+#[test]
+fn a_new_queue_that_begins_with_a_request_is_that_request_once() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    // Its album holds it again further on: that copy is the album's.
+    party.play(&["E", "F", "E"]);
+    assert_eq!(party.deck.order(), "E D F E");
+    assert_eq!(party.board(&jo), "E(Jo): D(Jo)");
+    // A station is nobody's request, and shows no name; what waits goes on waiting.
+    let mut station = vec![Track { radio_url: "https://radio.example.org/live".into(), ..track("Station") }];
+    station[0].id = "id-D".into();
+    party.put(station);
+    assert_eq!(party.board(&jo), "Radio: D(Jo)");
+    party.play(&["D"]);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("D", "D(Jo): "));
+}
+
+/// A choice that comes to nothing has asked what to carry, and changed nothing.
+#[test]
+fn a_refused_choice_leaves_the_requests_as_they_were() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    let carry = party.host.carry(&track("X1"));
+    assert_eq!(carry.songs.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(), ["id-D"]);
+    party.changed();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A B D C", "A: D(Jo)"));
+}
+
+/// What the host does to a request by hand: moved among those queued it keeps its place there,
+/// moved out of them it waits no more, and if it plays it is still whose it was.
+#[test]
+fn the_hosts_own_edits_are_the_hosts_to_make() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    for id in ["D", "E", "F"] {
+        party.add(&mut jo, id);
+    }
+    assert_eq!(party.deck.order(), "A B D E F C");
+    party.deck.entries.swap(2, 4);
+    party.changed();
+    assert_eq!(party.board(&jo), "A: F(Jo) E(Jo) D(Jo)");
+    // Out of "Next in queue", to the end of the album.
+    let d = party.pick(&jo, "D");
+    let mut moved = party.deck.entries.remove(4);
+    moved.queued = false;
+    party.deck.entries.push(moved);
+    party.changed();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A B F E C D", "A: F(Jo) E(Jo)"));
+    assert_eq!(party.take_back(&mut jo, d), Outcome::Gone);
+    party.play(&["G", "H"]);
+    assert_eq!(party.deck.order(), "G F E H", "and it is carried nowhere");
+
+    // Cleared is cleared; and undone, they are the requests they were.
+    let before = party.deck.entries.clone();
+    party.deck.entries.retain(|song| !song.queued);
+    party.changed();
+    assert_eq!(party.board(&jo), "G: ");
+    let cleared = std::mem::replace(&mut party.deck.entries, before);
+    party.changed();
+    assert_eq!(party.board(&jo), "G: F(Jo) E(Jo)");
+    party.deck.entries = cleared;
+    party.changed();
+    party.play(&["A", "C"]);
+    assert_eq!(party.deck.order(), "A C");
+
+    // One moved out and then come to by itself.
+    party.add(&mut jo, "B");
+    party.deck.entries[1].queued = false;
+    party.changed();
+    party.next();
+    assert_eq!(party.board(&jo), "B(Jo): ");
+}
+
+/// Shuffle and repeat are the host's: what was asked for stays next, and one that has played is
+/// not waiting because it comes round again.
+#[test]
+fn shuffle_and_repeat_leave_what_waits_where_it_is() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.deck.entries.insert(0, track("H"));
+    party.deck.at = 1;
+    party.deck.entries.push(track("G"));
+    party.deck.entries.swap(4, 5);
+    party.changed();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A B D G C", "A: D(Jo)"));
+    party.next();
+    party.next();
+    assert_eq!(party.board(&jo), "D(Jo): ");
+    // The same one again, and then the whole list from the top: D is ahead, and has played.
+    party.sounds();
+    party.deck.turn_to(0);
+    party.sounds();
+    assert_eq!(party.board(&jo), "H: ");
+    party.play(&["X1"]);
+    assert_eq!(party.deck.order(), "X1");
+}
+
+/// Titles are nothing to go by: the mark alone says which entry is which.
+#[test]
+fn a_request_whose_entry_cannot_be_told_is_nobodys() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.add(&mut jo, "E");
+    let d = party.pick(&jo, "D");
+    // The host queues the same song too. Only Jo's is taken back.
+    party.queue("D");
+    assert_eq!(party.deck.order(), "A B D E D C");
+    assert_eq!(party.take_back(&mut jo, d), Outcome::Withdrawn);
+    assert_eq!(party.deck.order(), "A B E D C");
+    // Two entries with one mark, however that came about: neither is touched.
+    let copy = party.deck.entries[2].clone();
+    let e = party.pick(&jo, "E");
+    party.deck.entries.insert(4, copy);
+    party.changed();
+    assert_eq!(party.board(&jo), "A: ");
+    assert_eq!(party.take_back(&mut jo, e), Outcome::Gone);
+    assert_eq!(party.deck.order(), "A B E D E C");
+}
+
+// ----- While nothing plays ---------------------------------------------------------------------
+
+#[test]
+fn a_jam_begun_in_silence_plays_what_the_host_chooses_and_then_the_requests() {
+    let mut party = Party::new();
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    assert_eq!(party.add(&mut lee, "E"), Outcome::Added);
+    assert_eq!(party.add(&mut jo, "F"), Outcome::Added);
+    assert_eq!(party.board(&lee), "Waiting: D(Jo) E(Lee) F(Jo)");
+    assert_eq!(party.deck.order(), "", "no guest begins anything");
+    assert_eq!(party.add(&mut lee, "D"), Outcome::AlreadyWaiting);
+    let (d, e) = (party.pick(&jo, "D"), party.pick(&jo, "E"));
+    assert_eq!(party.take_back(&mut jo, e), Outcome::NotYours);
+
+    // The host looks at D and presses, and Jo has just taken it back: no other is played.
+    assert_eq!(party.take_back(&mut jo, d), Outcome::Withdrawn);
+    assert!(party.host.play(d).is_none());
+    assert_eq!(party.board(&lee), "Waiting: E(Lee) F(Jo)");
+    let play = party.host.play(e).expect("waiting");
+    party.perform(vec![play]);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("E F", "E(Lee): F(Jo)"));
+}
+
+#[test]
+fn the_host_may_choose_any_song_or_go_on_with_its_own_queue() {
+    // Something else altogether.
+    let mut party = Party::new();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.play(&["X1", "X2"]);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("X1 D X2", "X1: D(Jo)"));
+
+    // A queue that was paused when the Jam began: nothing of it is told, not even that a song
+    // asked for is in it, and played on it has the requests behind what was queued by hand.
+    let mut party = Party::idle();
+    party.deck.entries = vec![track("A"), Track { queued: true, ..track("B") }, track("C")];
+    let todo = party.host.player(party.deck.facts(), false, false, party.rig.now);
+    party.perform(todo);
+    party.start();
+    let mut jo = party.join("Jo");
+    for id in ["A", "B", "D"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    assert_eq!(party.board(&jo), "Waiting: A(Jo) B(Jo) D(Jo)");
+    assert!(!party.sent.concat().contains("Title C") && party.deck.order() == "A B C");
+    party.sounds();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A B A B D C", "A: A(Jo) B(Jo) D(Jo)"));
+}
+
+/// A start that came to nothing leaves the list; and one that was pressed for and never heard
+/// is still waiting.
+#[test]
+fn a_start_that_makes_no_sound_loses_no_request() {
+    let mut party = Party::new();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.add(&mut jo, "E");
+    // The player would not begin it.
+    let d = party.pick(&jo, "D");
+    assert!(matches!(party.host.play(d), Some(Do::Play(song)) if song.id == "id-D"));
+    party.changed();
+    assert_eq!(party.board(&jo), "Waiting: D(Jo) E(Jo)");
+
+    // In the queue, and the song would not be had: no sound, no seat.
+    let Carry { first, songs } = party.host.carry(&track("D"));
+    party.deck.entries = vec![Track { request: first, ..track("D") }];
+    party.deck.entries.extend(songs);
+    party.deck.turn_to(0);
+    let todo = party.host.carried(party.deck.facts(), true, party.rig.now);
+    party.perform(todo);
+    assert_eq!(party.board(&jo), "Changing: D(Jo) E(Jo)");
+    party.falls_silent();
+    assert_eq!(party.board(&jo), "Waiting: D(Jo) E(Jo)");
+    // It is the one the player stands on: played on, or left behind for another album.
+    let Some(Do::Jump(mark)) = party.host.play(d) else { panic!("it is in the queue") };
+    assert_eq!(mark, first);
+    party.play(&["X1"]);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("X1 D E", "X1: D(Jo) E(Jo)"));
+
+    // Heard, and then silence: what has played does not wait again, what has not does, and
+    // what is added meanwhile goes in with it once.
+    party.next();
+    party.falls_silent();
+    assert_eq!(party.board(&jo), "Waiting: E(Jo)");
+    party.add(&mut jo, "F");
+    let e = party.pick(&jo, "E");
+    assert_eq!(party.take_back(&mut jo, e), Outcome::Withdrawn);
+    assert_eq!(party.deck.order(), "D", "out of the queue at once, so that it cannot come back");
+    party.sounds();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("D F", "D(Jo): F(Jo)"));
+}
+
+#[test]
+fn a_list_the_player_will_not_take_is_asked_of_it_once() {
+    let mut party = Party::new();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.deck.entries = vec![track("A")];
+    party.deck.stuck = true;
+    party.sounds();
+    party.sounds();
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A", "A: D(Jo)"), "shown as waiting, as it is");
+    party.play(&["X1"]);
+    assert_eq!(party.deck.order(), "X1 D");
+}
+
+// ----- How many, and whose -----------------------------------------------------------------------
+
+#[test]
+fn five_each_and_forty_in_all_and_a_sixth_is_not_kept_for_later() {
+    let mut party = Party::playing();
+    party.library = (0..60).map(|number| track(&format!("{number:02}"))).collect();
+    let mut guests: Vec<Guest> = (0..9).map(|number| party.join(&format!("Guest {number}"))).collect();
+    for (number, guest) in guests.iter_mut().take(8).enumerate() {
+        for own in 0..5 {
+            assert_eq!(party.add(guest, &format!("{:02}", number * 5 + own)), Outcome::Added);
+            party.pass(6_000);
+        }
+    }
+    assert_eq!(party.host.requests().len(), PICKS);
+    assert_eq!(party.add(&mut guests[8], "50"), Outcome::Full);
+    let first = party.pick(&guests[0], "05");
+    assert_eq!(party.take_back(&mut guests[1], first), Outcome::Withdrawn);
+    // There is room in the Jam, and none for this one: the host counts them too.
+    assert_eq!(party.add(&mut guests[0], "51"), Outcome::FiveWaiting);
+    party.pass(10_000);
+    assert_eq!(party.host.requests().len(), PICKS - 1);
+    assert!(!party.deck.order().contains("51"));
+}
+
+// ----- At Apply ----------------------------------------------------------------------------------
+
+/// Every one of the conditions, each wrong by itself, and then the same change right.
+#[test]
+fn a_change_is_made_only_for_what_it_was_asked_for_and_only_once() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let handle = party.handle(&mut jo, "D");
+    let query = 1;
+    party.rig.seen.clear();
+    jo.n += 1;
+    let (run, generation) = (jo.welcome.run, jo.welcome.generation);
+    party.rig.say(jo.conn, FromGuest::Add(guest::Add { n: jo.n, run, generation, handle }));
+    let right = party.rig.applies().remove(0);
+    let now = party.rig.now;
+    assert!(matches!(&right.change, Change::Add(add) if add.query == query));
+    let add = |change: fn(&mut app::AddSong)| move |it: &mut Apply| if let Change::Add(add) = &mut it.change { change(add) };
+    type Wrong = Box<dyn Fn(&mut Apply)>;
+    let wrong: Vec<(Wrong, Time, Option<WhyNot>)> = vec![
+        (Box::new(|it| it.run = RunId::from_bytes([9; 16])), 0, None),
+        (Box::new(|it| it.grant += 1), 0, Some(WhyNot::Changed)),
+        (Box::new(|it| it.generation += 1), 0, Some(WhyNot::Changed)),
+        (Box::new(|it| it.mode = Mode::Waiting), 0, Some(WhyNot::Changed)),
+        (Box::new(|_| {}), right.within_ms + 1, Some(WhyNot::Expired)),
+        (Box::new(|it| it.clock += 60_000), 0, Some(WhyNot::Expired)),
+        (Box::new(add(|add| add.handle = Handle::from_bytes([1; 16]))), 0, Some(WhyNot::SearchAgain)),
+        (Box::new(add(|add| add.query += 1)), 0, Some(WhyNot::SearchAgain)),
+        (Box::new(add(|add| add.library += 1)), 0, Some(WhyNot::SearchAgain)),
+        (Box::new(|it| it.participant += 1), 0, Some(WhyNot::SearchAgain)),
+        (Box::new(|it| it.change = Change::Withdraw(app::Withdraw { pick: song(9) })), 0, Some(WhyNot::Gone)),
+    ];
+    for (op, (change, late, why)) in wrong.into_iter().enumerate() {
+        let mut it = Apply { op: right.op + op as u64, ..right.clone() };
+        change(&mut it);
+        let op = it.op;
+        assert!(party.host.told(ToHost::Apply(it), now + late).is_empty());
+        party.pace_off();
+        let said = party.host.next(party.rig.now);
+        match why {
+            None => assert!(said.is_none(), "another Jam's: {said:?}"),
+            Some(why) => assert!(matches!(&said, Some(FromHost::Refused(no)) if (no.op, no.why) == (op, why)), "{why:?}, not {said:?}"),
+        }
+    }
+    assert_eq!(party.deck.order(), "A B C");
+    // One of a number gone by, though there is nothing else wrong with it.
+    assert!(party.host.told(ToHost::Apply(right.clone()), now).is_empty());
+    let it = Apply { op: right.op + 100, ..right.clone() };
+    let todo = party.host.told(ToHost::Apply(it.clone()), now);
+    assert!(matches!(&todo[..], [Do::Queue(songs)] if songs.len() == 1 && songs[0].id == "id-D" && songs[0].queued));
+    party.perform(todo);
+    assert_eq!(party.deck.order(), "A B D C");
+    // Again, and again after the line was lost and found.
+    assert!(party.host.told(ToHost::Apply(it.clone()), now).is_empty());
+    party.pace_off();
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::Applied(did)) if did.op == it.op && did.view.picks.len() == 1));
+    assert!(party.host.next(party.rig.now).is_none(), "one answer");
+}
+
+impl Party {
+    /// Enough time for the next message, and none for anything else to happen in.
+    fn pace_off(&mut self) {
+        self.rig.now += 1_300;
+    }
+}
+
+/// What was asked for while one queue played is not done to the next.
+#[test]
+fn a_change_on_its_way_while_the_music_changes_is_refused() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let handle = party.handle(&mut jo, "D");
+    party.rig.seen.clear();
+    jo.n += 1;
+    let (run, generation) = (jo.welcome.run, jo.welcome.generation);
+    party.rig.say(jo.conn, FromGuest::Add(guest::Add { n: jo.n, run, generation, handle }));
+    let late = party.rig.applies().remove(0);
+    let now = party.rig.now;
+    // The new queue is in place; its first state has not gone out yet.
+    party.deck.entries = vec![track("X1")];
+    party.deck.turn_to(0);
+    party.host.carried(party.deck.facts(), true, now);
+    assert!(party.host.told(ToHost::Apply(late.clone()), now).is_empty());
+    party.pace_off();
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::Refused(no)) if no.why == WhyNot::Changed && no.view.is_some()));
+
+    // And while it is being changed.
+    let todo = party.host.player(party.deck.facts(), true, true, party.rig.now);
+    party.perform(todo);
+    assert!(party.host.told(ToHost::Apply(Apply { op: late.op + 1, revision: late.revision + 50, clock: party.rig.now, ..late }), party.rig.now).is_empty());
+    assert_eq!(party.deck.order(), "X1");
+}
+
+/// The app says what it did, and the queue says whether it did.
+#[test]
+fn an_edit_the_player_did_not_make_is_no_request() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let handle = party.handle(&mut jo, "D");
+    party.deck.stuck = true;
+    assert_eq!(party.take(&mut jo, handle), Outcome::Unavailable);
+    assert_eq!(party.board(&jo), "A: ");
+    assert_eq!(party.take(&mut jo, handle), Outcome::Added, "it can be asked for again");
+    assert_eq!(party.add(&mut jo, "A"), Outcome::Playing);
+    assert_eq!(party.add(&mut jo, "B"), Outcome::AlreadyWaiting, "the host queued it");
+    assert_eq!(party.add(&mut jo, "C"), Outcome::Added, "only further on in the album, which is not said");
+}
+
+// ----- What is shown -----------------------------------------------------------------------------
+
+#[test]
+fn nothing_private_is_in_anything_the_host_sends() {
+    let mut party = Party::idle();
+    party.deck.entries = vec![track("Paused")];
+    let todo = party.host.player(party.deck.facts(), false, false, party.rig.now);
+    party.perform(todo);
+    party.start();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.play(&["A", "C"]);
+    party.queue("B");
+    party.add(&mut jo, "E");
+    let radio = Track { radio_url: "https://radio.example.org/live".into(), ..track("Station") };
+    party.put(vec![radio]);
+    party.next();
+    party.pass(30_000);
+    let all = party.sent.concat();
+    for private in ["id-", "Paused", "Private album", "art-", "Title B", "Title C", "Station", "radio.example", "queued", "volume", "device"] {
+        assert!(!all.contains(private), "{private}");
+    }
+    for public in ["Title A", "Artist A", "Title D", "Title E", r#""state":"radio""#, r#""cover""#] {
+        assert!(all.contains(public), "{public}");
+    }
+}
+
+/// Progress is drawn on by the guests; only what they could not know is told.
+#[test]
+fn the_state_goes_out_when_it_changes_and_a_pulse_when_it_does_not() {
+    let mut party = Party::playing();
+    let jo = party.join("Jo");
+    party.pass(5_000);
+    let from = party.rig.now - 7_000;
+    party.host.measured(Measure { position_ms: 7_000, sounding: true, at: party.rig.now }, party.rig.now);
+    party.pass(1_000);
+    let said = |party: &Party, word: &str| party.sent.iter().filter(|text| text.contains(&format!(r#"{{"v":1,"{word}":"#))).count();
+    let before = (said(&party, "publish"), said(&party, "pulse"), said(&party, "cover"));
+    assert_eq!(before.2, 1, "one picture for one song");
+    // A minute of a song that plays on, measured four times a second.
+    for _ in 0..240 {
+        party.pass(250);
+        let at = party.rig.now;
+        let todo = party.host.measured(Measure { position_ms: at - from, sounding: true, at }, at);
+        party.perform(todo);
+    }
+    assert_eq!(said(&party, "publish"), before.0);
+    assert!((5..=7).contains(&(said(&party, "pulse") - before.1)), "one each ten seconds");
+    // Moved on in the song; paused; and a hundred things in one second are told as one or two.
+    let at = party.rig.now;
+    party.host.measured(Measure { position_ms: 150_000, sounding: true, at }, at);
+    party.pass(1_000);
+    assert_eq!(said(&party, "publish"), before.0 + 1);
+    let shown = party.view(&jo).now.unwrap();
+    assert!((150_000..153_500).contains(&(shown.position_ms + shown.ago_ms)), "{shown:?}");
+    let at = party.rig.now;
+    party.host.measured(Measure { position_ms: 153_000, sounding: false, at }, at);
+    party.pass(1_000);
+    assert!(!party.view(&jo).now.unwrap().sounding);
+    // The next song begins where it begins, and not where the last one was left.
+    party.deck.turn_to(1);
+    let at = party.rig.now;
+    party.host.player(party.deck.facts(), true, false, at);
+    party.pass(1_000);
+    let shown = party.view(&jo).now.unwrap();
+    assert_eq!((shown.title.as_str(), shown.position_ms, shown.sounding), ("Title B", 0, false));
+    let before = said(&party, "publish");
+    for number in 0..100 {
+        let at = party.rig.now;
+        party.host.measured(Measure { position_ms: number * 900, sounding: number % 2 == 0, at }, at);
+        party.pass(10);
+    }
+    party.pass(1_000);
+    assert!(said(&party, "publish") - before <= 5);
+    assert_eq!(party.view(&jo).now.unwrap().position_ms, 99 * 900, "the last is the one they have");
+}
+
+// ----- Searches ------------------------------------------------------------------------------------
+
+#[test]
+fn a_search_finds_songs_and_nothing_else() {
+    let song = track("A");
+    assert!(may_be_found(&song));
+    for (wrong, why) in [
+        (Track { radio_url: "https://radio.example.org/".into(), ..song.clone() }, "a station"),
+        (Track { id: String::new(), ..song.clone() }, "one the library does not know"),
+        (Track { title: " ".into(), ..song.clone() }, "no title"),
+        (Track { title: "01 - Track One.FLAC".into(), ..song.clone() }, "a file"),
+        (Track { title: "/music/a/b".into(), ..song.clone() }, "a path"),
+        (Track { title: r"C:\music\b".into(), ..song.clone() }, "a path"),
+        (Track { title: "see https://example.org".into(), ..song.clone() }, "an address"),
+        (Track { artist: "www.example.org".into(), ..song.clone() }, "an address"),
+    ] {
+        assert!(!may_be_found(&wrong), "{why}");
+    }
+    for fine in ["AC/DC", "Mr. Blue", "9.15", "N.W.A", "Either/Or", "...Ready"] {
+        assert!(may_be_found(&Track { title: fine.into(), ..song.clone() }), "{fine}");
+    }
+
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.library = (0..30).map(|number| track(&format!("{number:02}"))).collect();
+    party.library.insert(3, Track { radio_url: "https://radio.example.org/".into(), ..track("station") });
+    party.library.push(Track { title: "Q".into(), ..track("one letter") });
+    let found = party.look(&mut jo, "title");
+    assert_eq!(found[0].found.len(), FOUND_MAX);
+    assert!(found[0].found.iter().all(|song| song.title != shown("Title station")));
+    party.pass(6_000);
+    let found = party.look(&mut jo, "q");
+    assert_eq!(found[0].found.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Q"]);
+    party.pass(6_000);
+    assert!(party.look(&mut jo, "t")[0].found.is_empty(), "no title is exactly that");
+}
+
+/// Ten titles of the longest, of the characters that take most to write, are still one answer.
+#[test]
+fn an_answer_is_never_over_its_size() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.library = (0..12).map(|number| Track { artist: "\"\\".repeat(200), ..track(&format!("{number:02} {}", "\\\"".repeat(200))) }).collect();
+    party.look(&mut jo, "title");
+    let answer = party.sent.iter().rfind(|text| text.contains(r#""matches":"#)).unwrap();
+    assert!(answer.len() <= FOUND_BYTES && answer.len() > FOUND_BYTES / 2, "{}", answer.len());
+    assert_eq!(answer.matches("handle").count(), FOUND_MAX);
+}
+
+#[test]
+fn what_was_found_is_good_for_a_minute_for_that_guest_and_that_library() {
+    let mut party = Party::playing();
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    let old = party.handle(&mut jo, "D");
+    assert_eq!(party.take(&mut lee, old), Outcome::SearchAgain);
+    party.pass(SET_FOR_MS);
+    assert_eq!(party.take(&mut jo, old), Outcome::SearchAgain);
+    // The library changed between the search and the press.
+    let found = party.handle(&mut jo, "D");
+    party.host.indexed(Some(8));
+    party.index = 8;
+    party.settle();
+    assert_eq!(party.take(&mut jo, found), Outcome::SearchAgain);
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    // And between the search and its answer.
+    party.index = 7;
+    let words: Vec<_> = { party.look(&mut jo, "Title E"); told(&party.rig.seen, jo.conn) };
+    assert!(words.iter().any(|told| matches!(told, ToGuest::No(no) if no.why == guest::Why::SearchUnavailable)), "{words:?}");
+    // With none at all, the guests are told before they ask.
+    party.host.indexed(None);
+    assert!(!party.view(&jo).search);
+}
+
+// ----- The line --------------------------------------------------------------------------------------
+
+/// Never over `most` in any second, wherever it begins.
+fn busiest(times: &[Time], span: Time) -> usize {
+    times.iter().map(|from| times.iter().filter(|at| (*from..*from + span).contains(at)).count()).max().unwrap_or(0)
+}
+
+/// The sequence the server cannot space for the host: four searches and a change, all answered
+/// late and in the same moment as the song changes, with so many of the line's own in each
+/// fifth of a second. What went in all, what of the Jam's, and how many of the five answers.
+fn late_and_at_once(of_its_own: usize) -> (Vec<Time>, Vec<Time>, usize) {
+    let mut party = Party::playing();
+    let mut guests: Vec<Guest> = (0..5).map(|number| party.join(&format!("Guest {number}"))).collect();
+    let handle = party.handle(&mut guests[4], "D");
+    party.pass(5_000);
+    party.line.clear();
+    let begins = party.rig.now;
+    // As the server sends them when it has not asked anything for a while, and not held to its
+    // three a second: the host keeps within the line by itself.
+    let run = guests[4].welcome.run;
+    let mut slow = Vec::new();
+    for query in 101..105 {
+        let search = app::Search { run, query, generation: 1, participant: query - 100, text: Query::typed("Title").unwrap(), within_ms: SEARCH_WITHIN_MS };
+        slow.extend(party.host.told(ToHost::Search(search), begins));
+    }
+    guests[4].n += 1;
+    party.rig.say(guests[4].conn, FromGuest::Add(guest::Add { n: 1, run, generation: 1, handle }));
+    let change = party.rig.applies().remove(0);
+    assert_eq!(slow.len(), 4);
+    let (mut own, mut answered) = (Vec::new(), 0);
+    for step in 0..6_000u64 {
+        party.rig.now = begins + step;
+        if step % 200 == 0 {
+            for _ in 0..of_its_own {
+                party.host.line_sent(party.rig.now);
+                own.push(party.rig.now);
+            }
+        }
+        if step == 1_000 {
+            party.deck.entries.insert(1, track("H"));
+            party.deck.turn_to(1);
+            slow.extend(party.host.player(party.deck.facts(), true, false, party.rig.now));
+            slow.extend(party.host.told(ToHost::Apply(change.clone()), party.rig.now));
+            party.perform(std::mem::take(&mut slow));
+        }
+        while let Some(said) = party.host.next(party.rig.now) {
+            answered += usize::from(matches!(said, FromHost::Matches(_) | FromHost::Applied(_)));
+            party.line.push(party.rig.now);
+        }
+    }
+    assert_eq!(party.deck.order(), "H B D C");
+    (own.iter().chain(&party.line).copied().collect(), party.line, answered)
+}
+
+#[test]
+fn answers_that_are_late_and_come_at_once_never_close_the_line() {
+    // Beside keys held as hard as they may be there is room for one a second: the change.
+    for (own, least) in [(0, 5), (2, 5), (3, 1)] {
+        let (all, jam, answered) = late_and_at_once(own);
+        assert!(answered >= least, "{answered} answered beside {own}");
+        assert!(busiest(&all, 1_000) <= MAX_MESSAGES_PER_SECOND - HOST_FRAMES_PER_SECOND, "{} beside {own}", busiest(&all, 1_000));
+        assert!(busiest(&jam, 1_000) <= HOST_FRAMES_PER_SECOND + HOST_ASKED_PER_SECOND);
+    }
+}
+
+#[test]
+fn a_jam_message_waits_for_room_and_the_lines_own_never_do() {
+    let mut pace = Pace::default();
+    for _ in 0..HELD_BACK_AT - 1 {
+        pace.sent(Kind::Line, 10_000);
+    }
+    assert_eq!(pace.opens(Kind::Answer, 10_000), 10_000);
+    pace.sent(Kind::Answer, 10_000);
+    assert_eq!(pace.opens(Kind::Answer, 10_100), 11_000);
+    assert_eq!(pace.opens(Kind::Line, 10_100), 10_100);
+    assert_eq!(pace.opens(Kind::Answer, 11_000), 11_000);
+
+    // Two a second of the host's own, and five in all.
+    let mut pace = Pace::default();
+    for at in [0, 100] {
+        assert_eq!(pace.opens(Kind::Own, at), at);
+        pace.sent(Kind::Own, at);
+    }
+    assert_eq!(pace.opens(Kind::Own, 200), 1_000);
+    for at in [200, 300, 400] {
+        assert_eq!(pace.opens(Kind::Answer, at), at);
+        pace.sent(Kind::Answer, at);
+    }
+    assert_eq!(pace.opens(Kind::Answer, 500), 1_250);
+}
+
+#[test]
+fn a_line_that_comes_back_in_ten_seconds_finds_the_jam_where_it_was() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    let handle = party.handle(&mut jo, "E");
+    let lost = |party: &mut Party| {
+        party.rig.fact(Fact::Closed { device: party.rig.who.device, place: party.rig.who.place, grace: true });
+        party.host.disconnected(party.rig.now);
+    };
+    lost(&mut party);
+    assert!(party.host.is_away());
+    party.pass(4_000);
+    // The music goes on, and is changed, meanwhile.
+    party.next();
+    let sent = party.sent.len();
+    assert!(party.host.next(party.rig.now).is_none());
+    party.rig.who.place = place(2);
+    party.host.connected(party.rig.now);
+    party.pass(3_000);
+    assert!(party.sent[sent].contains(r#""attach""#) && !party.host.is_away());
+    assert_eq!(party.board(&jo), "B: D(Jo)");
+    assert!(party.host.link().is_some());
+    assert_eq!(party.take(&mut jo, handle), Outcome::Added);
+    assert_eq!(party.deck.order(), "B D E C");
+
+    // Too long, and it is over: what comes after is nobody's.
+    lost(&mut party);
+    party.pass(GRACE_MS);
+    assert!(matches!(party.news[..], [Do::Over(app::Ending::HostLost)]) && !party.host.is_on());
+    assert_eq!(party.deck.order(), "B D E C", "and plays on");
+}
+
+/// The server takes no state that credits a guest it never had, and attaches nothing with it.
+#[test]
+fn a_credit_the_server_refuses_is_left_out_and_the_jam_attached() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    let run = party.host.told(ToHost::Over(app::Over { run: RunId::from_bytes([1; 16]), why: app::Ending::Ended }), party.rig.now);
+    assert!(run.is_empty(), "another Jam's end");
+    party.host.disconnected(party.rig.now);
+    party.host.connected(party.rig.now);
+    let mut credits = Vec::new();
+    for _ in 0..3 {
+        let Some(FromHost::Attach(attach)) = party.host.next(party.rig.now) else { panic!("an attach") };
+        credits.push(attach.view.picks.len());
+        assert!(party.host.told(ToHost::No(app::No { ask: Some(attach.ask), why: app::Why::NoOne }), party.rig.now).is_empty() || credits.len() == 3);
+        party.pace_off();
+    }
+    assert_eq!(credits, [1, 1, 0], "those the server has told of, and then nobody");
+    assert_eq!(party.deck.order(), "A B D C");
+
+    // In a state, the next is sent without it at once.
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.host.told(ToHost::No(app::No { ask: None, why: app::Why::NoOne }), party.rig.now);
+    party.host.told(ToHost::No(app::No { ask: None, why: app::Why::NoOne }), party.rig.now);
+    party.pace_off();
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::Publish(it)) if it.view.picks.is_empty() && it.view.now.is_some()));
+}
+
+// ----- Start, and managing --------------------------------------------------------------------------
+
+#[test]
+fn start_says_what_is_in_its_way() {
+    let ready = Ready { offered: true, signed_in: true, line: true, offline: false, car: false, library: true, seat: Place::Nobody };
+    assert_eq!(ready.blocked(), None);
+    assert_eq!(Ready { seat: Place::Mine, ..ready }.blocked(), None);
+    for (not, why) in [
+        (Ready { signed_in: false, ..ready }, Blocked::SignedOut),
+        (Ready { offline: true, line: false, ..ready }, Blocked::Offline),
+        (Ready { car: true, ..ready }, Blocked::Car),
+        (Ready { line: false, ..ready }, Blocked::NoLine),
+        (Ready { library: false, ..ready }, Blocked::NoLibrary),
+        (Ready { seat: Place::Other, ..ready }, Blocked::OtherDevice),
+        (Ready { offered: false, signed_in: false, seat: Place::Other, ..ready }, Blocked::NotOffered),
+    ] {
+        assert_eq!(not.blocked(), Some(why));
+    }
+}
+
+#[test]
+fn a_start_is_never_asked_twice_and_one_with_no_answer_leaves_no_jam() {
+    // Its answer is lost. What was made is found and ended, and the host is told once.
+    let mut party = Party::idle();
+    party.host.start(party.rig.now);
+    party.host.start(party.rig.now);
+    let Some(FromHost::Prepare(prepare)) = party.host.next(party.rig.now) else { panic!() };
+    assert!(party.host.next(party.rig.now).is_none());
+    party.rig.host(FromHost::Prepare(prepare));
+    party.pump();
+    assert!(party.rig.live());
+    let mut party = Party::idle();
+    party.host.start(party.rig.now);
+    while !party.rig.hall.host_of(party.rig.who.account).is_some() {
+        let said = party.host.next(party.rig.now).expect("prepare, then start");
+        let is_start = matches!(said, FromHost::Start(_));
+        party.rig.host(said);
+        for effect in std::mem::take(&mut party.rig.seen) {
+            if let Effect::Host { say, .. } = effect && !is_start {
+                party.host.told(say, party.rig.now);
+            }
+        }
+    }
+    party.pass(20_000);
+    assert!(!party.rig.live() && !party.host.is_on() && !party.host.is_starting());
+    assert!(matches!(party.news[..], [Do::NotStarted(NotStarted::NoAnswer)]));
+    let starts = |party: &Party| party.sent.iter().filter(|text| text.contains(r#""start""#)).count();
+    assert_eq!(starts(&party), 0, "it was sent by hand above, and never again");
+    // Pressed again, it starts as if nothing had been.
+    party.start();
+    assert!(party.host.is_on() && starts(&party) == 1);
+
+    // The app came back so soon that its last Jam is there still.
+    party.host = Host::new(random());
+    party.host.indexed(Some(7));
+    party.host.connected(party.rig.now);
+    let before = party.rig.link.clone();
+    party.start();
+    assert!(party.host.is_on() && party.rig.link != before);
+    assert!(party.rig.hall.live(&party.rig.link.invitation(), party.rig.now) && !party.rig.hall.live(&before.invitation(), party.rig.now));
+}
+
+#[test]
+fn a_start_the_server_refuses_or_never_hears_comes_to_nothing() {
+    let mut party = Party::idle();
+    party.rig.fact(Fact::Seat(Some(seat(2, 1, true))));
+    party.host.start(party.rig.now);
+    party.pump();
+    assert!(matches!(party.news[..], [Do::NotStarted(NotStarted::Refused(app::Why::OtherDevice))]));
+    let mut party = Party::idle();
+    party.deaf = true;
+    party.host.start(party.rig.now);
+    party.pass(30_000);
+    assert!(matches!(party.news[..], [Do::NotStarted(NotStarted::NoAnswer)]) && !party.host.is_starting());
+    // The line went with it.
+    let mut party = Party::idle();
+    party.host.start(party.rig.now);
+    let todo = party.host.disconnected(party.rig.now);
+    assert!(matches!(todo[..], [Do::NotStarted(NotStarted::NoAnswer)]));
+}
+
+#[test]
+fn the_host_removes_a_guest_replaces_the_link_and_clears_a_request() {
+    let mut party = Party::playing();
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    party.add(&mut jo, "D");
+    party.add(&mut lee, "E");
+    party.rig.seen.clear();
+    party.host.remove(jo.welcome.participant, party.rig.now);
+    party.pass(1_000);
+    assert_eq!(party.rig.closes(), [(jo.conn, Closing::Removed)]);
+    assert_eq!(party.host.people().iter().map(|person| person.name.as_str()).collect::<Vec<_>>(), ["Lee"]);
+    assert_eq!(party.board(&lee), "A: D(Jo) E(Lee)", "what Jo asked for stays, as Jo's");
+    let d = party.pick(&lee, "D");
+    let todo = party.host.clear(d, party.rig.now);
+    party.perform(todo);
+    assert_eq!((party.deck.order().as_str(), party.board(&lee).as_str()), ("A B E C", "A: E(Lee)"));
+
+    party.rig.seen.clear();
+    let before = party.host.link().unwrap().clone();
+    party.host.replace_link(party.rig.now);
+    party.host.replace_link(party.rig.now);
+    party.pass(1_000);
+    assert_eq!(party.rig.closes(), [(lee.conn, Closing::LinkReplaced)]);
+    let after = party.host.link().unwrap().clone();
+    assert!(after != before && party.host.people().is_empty() && party.host.requests().len() == 1);
+    party.rig.link = after;
+    let sam = party.join("Sam");
+    assert_eq!(party.board(&sam), "A: E(Lee)");
+
+    // Replaced once more, and the answer lost: nobody has the new link, and the host is told
+    // that there is none to show.
+    party.deaf = true;
+    party.host.replace_link(party.rig.now);
+    party.pass(5_000);
+    party.deaf = false;
+    party.pass(8_000);
+    assert!(party.host.is_on() && party.host.link().is_none());
+    assert!(matches!(party.news[..], [Do::Unconfirmed]));
+    party.host.replace_link(party.rig.now);
+    party.pass(1_000);
+    assert!(party.host.link().is_some());
+}
+
+// ----- The end ---------------------------------------------------------------------------------------
+
+#[test]
+fn what_ends_a_jam_and_what_does_not() {
+    use app::Ending;
+    for (event, why, tell) in [
+        (Event::Pressed, Ending::Ended, true),
+        (Event::SignedOut, Ending::SignedOut, true),
+        (Event::AccountChanged, Ending::SignedOut, true),
+        (Event::Restored, Ending::Restored, false),
+        (Event::Quit, Ending::Left, true),
+        (Event::Offline, Ending::Left, true),
+        (Event::Car, Ending::Car, true),
+        (Event::OtherDevice, Ending::OtherDevice, true),
+        (Event::LineGone, Ending::HostLost, false),
+        (Event::NotOffered, Ending::HostLost, false),
+        (Event::Told(Ending::Quiet), Ending::Quiet, false),
+        (Event::Told(Ending::TwelveHours), Ending::TwelveHours, false),
+    ] {
+        let mut party = Party::playing();
+        let mut jo = party.join("Jo");
+        party.add(&mut jo, "D");
+        let todo = party.host.happened(event, party.rig.now);
+        assert!(matches!(todo[..], [Do::Over(is)] if is == why), "{event:?}");
+        assert!(party.host.happened(event, party.rig.now).is_empty() && party.host.happened(Event::Quit, party.rig.now).is_empty(), "once");
+        // Nothing more of the Jam is said, but that it is over.
+        let sent = party.sent.len();
+        party.settle();
+        assert_eq!(party.sent[sent..].iter().filter(|text| text.contains(r#""end""#)).count(), usize::from(tell), "{event:?}");
+        assert_eq!(party.sent.len() - sent, usize::from(tell), "{event:?}");
+        assert_eq!(party.rig.live(), !tell, "{event:?}");
+        assert_eq!(party.deck.order(), "A B D C", "the queue is the host's, and plays on");
+        assert!(party.host.requests().is_empty() && party.host.carry(&track("X1")).songs.is_empty());
+    }
+    for event in [
+        Event::LineDown, Event::QueueReplaced, Event::SongChanged, Event::Paused, Event::RanOut, Event::MusicRefused, Event::LibraryChanged, Event::LinkReplaced,
+    ] {
+        assert_eq!(ends(event), None);
+        let mut party = Party::playing();
+        assert!(party.host.happened(event, party.rig.now).is_empty() && party.host.is_on());
+    }
+}
+
+/// A guest of the last Jam has no say in the next, though what it asked for is in the queue yet.
+#[test]
+fn a_new_jam_knows_nothing_of_the_last() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.host.happened(Event::Pressed, party.rig.now);
+    party.settle();
+    party.news.clear();
+    party.start();
+    let mut sam = party.join("Sam");
+    assert_eq!((party.board(&sam).as_str(), party.deck.order().as_str()), ("A: ", "A B D C"));
+    assert_eq!(party.add(&mut sam, "D"), Outcome::AlreadyWaiting, "it is the host's own now");
+    assert_eq!(party.add(&mut sam, "E"), Outcome::Added);
+    party.play(&["X1"]);
+    assert_eq!(party.deck.order(), "X1 E");
+}
+
+#[test]
+fn another_device_taking_the_music_ends_it_and_no_word_of_the_judge_merely_stops_it() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    // The judge has nobody for a moment, though the player goes on.
+    party.rig.fact(Fact::Seat(None));
+    let todo = party.host.seated(Place::Nobody, party.rig.now);
+    party.perform(todo);
+    assert_eq!(party.board(&jo), "Changing: D(Jo)");
+    party.sounds();
+    assert_eq!(party.board(&jo), "A: D(Jo)");
+    let todo = party.host.seated(Place::Other, party.rig.now);
+    assert!(matches!(todo[..], [Do::Over(app::Ending::OtherDevice)]));
+}
+
+#[test]
+fn nothing_of_a_jam_is_shown_by_a_stranger_to_it() {
+    // With no Jam the player is asked to do nothing, and nothing is sent.
+    let mut party = Party::idle();
+    party.play(&["A", "C"]);
+    party.queue("B");
+    party.pass(60_000);
+    assert!(party.sent.is_empty() && party.news.is_empty() && party.deck.order() == "A B C");
+    assert!(party.deck.entries.iter().all(|song| song.request == 0));
+    let saved = serde_json::to_string(&Track { request: 5, ..track("A") }).unwrap();
+    assert!(!saved.contains("request"), "{saved}");
+}
+
+// ----- With a server that checks nothing ---------------------------------------------------------
+
+const ALONE: [u8; 16] = [5; 16];
+
+impl Party {
+    /// A Jam while A plays, with B queued and C next, whose server is the test's own words.
+    fn alone() -> Self {
+        let mut party = Self::idle();
+        party.play(&["A", "C"]);
+        party.queue("B");
+        party.library = (0..60).map(|number| track(&format!("{number:02}"))).collect();
+        party.host.start(party.rig.now);
+        let Some(FromHost::Prepare(it)) = party.host.next(party.rig.now) else { panic!("prepare") };
+        party.host.told(ToHost::Prepared(app::Prepared { ask: it.ask, draft: DraftId::from_bytes([1; 16]), mode: Mode::Playing, within_ms: 30_000 }), party.rig.now);
+        let Some(FromHost::Start(it)) = party.host.next(party.rig.now) else { panic!("start") };
+        let started = app::Started {
+            ask: it.ask, run: RunId::from_bytes(ALONE), proof: Proof::from_bytes([5; 32]), grant: 1, generation: 1, link: party.rig.link.clone(), lasts_ms: LASTS_MS,
+            quiet_ms: None,
+        };
+        let todo = party.host.told(ToHost::Started(started), party.rig.now);
+        party.perform(todo);
+        party
+    }
+
+    /// The host is told this, and once its state has gone, the one answer it gives.
+    fn tell(&mut self, said: ToHost, late: Time) -> Option<FromHost> {
+        while self.host.next(self.rig.now).is_some() || self.host.due(self.rig.now).is_some_and(|due| due <= self.rig.now + 1_300) {
+            self.rig.now += 100;
+        }
+        self.rig.now += 1_300;
+        let todo = self.host.told(said, self.rig.now);
+        self.rig.now += late;
+        self.perform(todo);
+        self.host.next(self.rig.now)
+    }
+
+    /// Ten songs, from the tens given, as this participant was told of them.
+    fn finds(&mut self, participant: u64, query: u64) -> Vec<Change> {
+        self.library.rotate_left(10);
+        let search = app::Search { run: RunId::from_bytes(ALONE), query, generation: 1, participant, text: Query::typed("Title").unwrap(), within_ms: SEARCH_WITHIN_MS };
+        let Some(FromHost::Matches(it)) = self.tell(ToHost::Search(search), 0) else { panic!("matches") };
+        it.found.expect("searched").iter().map(|song| Change::Add(app::AddSong { handle: song.handle, query, library: it.library })).collect()
+    }
+
+    fn change(&mut self, op: u64, participant: u64, change: &Change) -> Result<SongId, WhyNot> {
+        let apply = Apply {
+            run: RunId::from_bytes(ALONE), op, grant: 1, generation: 1, participant, name: Label::typed("Sam").unwrap(), mode: Mode::Playing, change: change.clone(),
+            revision: 1 << 30, clock: 0, since_ms: 1 << 40, within_ms: CHANGE_WITHIN_MS,
+        };
+        match self.tell(ToHost::Apply(apply), 0) {
+            Some(FromHost::Applied(did)) if did.op == op => Ok(did.pick),
+            Some(FromHost::Refused(no)) if no.op == op => Err(no.why),
+            other => panic!("an answer to {op}, not {other:?}"),
+        }
+    }
+}
+
+/// A well-made server asks all of this first. The host asks it again by itself: how many, whose,
+/// of which search, and what its own library and player say.
+#[test]
+fn the_host_leans_on_the_server_for_none_of_it() {
+    let mut party = Party::alone();
+    let (mut op, mut picks) = (0, Vec::new());
+    let mut next = || { op += 1; op };
+    for participant in 1..=4 {
+        let finds = party.finds(participant, participant);
+        for add in &finds[..MEMBER_PICKS] {
+            picks.push(party.change(next(), participant, add).expect("added"));
+        }
+        assert_eq!(party.change(next(), participant, &finds[MEMBER_PICKS]), Err(WhyNot::Full), "a sixth");
+        assert_eq!(party.change(next(), participant, &finds[0]), Err(WhyNot::AlreadyWaiting));
+        assert_eq!(party.change(next(), participant + 1, &finds[7]), Err(WhyNot::SearchAgain), "found by another");
+    }
+    let take = |pick| Change::Withdraw(app::Withdraw { pick });
+    assert_eq!(party.change(next(), 2, &take(picks[0])), Err(WhyNot::Gone), "another's");
+    assert_eq!(party.change(next(), 1, &take(picks[0])), Ok(picks[0]));
+    assert_eq!(party.change(next(), 1, &take(picks[0])), Err(WhyNot::Gone));
+
+    // The index it was found in is not the one there is now; and a minute is a minute.
+    let finds = party.finds(9, 9);
+    party.host.indexed(Some(8));
+    assert_eq!(party.change(next(), 9, &finds[0]), Err(WhyNot::SearchAgain));
+    party.index = 8;
+    let finds = party.finds(9, 10);
+    party.rig.now += SET_FOR_MS;
+    assert_eq!(party.change(next(), 9, &finds[0]), Err(WhyNot::SearchAgain));
+    // A search that took its two seconds is answered no more.
+    let search = app::Search { run: RunId::from_bytes(ALONE), query: 11, generation: 1, participant: 9, text: Query::typed("Title").unwrap(), within_ms: SEARCH_WITHIN_MS };
+    assert!(!matches!(party.tell(ToHost::Search(search), SEARCH_WITHIN_MS), Some(FromHost::Matches(_))));
+
+    // An app that says it has queued what it has not.
+    let finds = party.finds(9, 12);
+    let Change::Add(_) = &finds[0] else { panic!() };
+    let before = party.deck.order();
+    party.deck.lies = true;
+    assert_eq!(party.change(next(), 9, &finds[0]), Err(WhyNot::Unavailable));
+    assert_eq!((party.deck.order(), party.host.requests().len()), (before, 19));
+}
+
+#[test]
+fn no_forty_first_waits_whoever_asks() {
+    let mut party = Party::alone();
+    party.library = (0..120).map(|number| track(&format!("{number:03}"))).collect();
+    let mut op = 0;
+    for participant in 1..=9 {
+        let finds = party.finds(participant, participant);
+        for add in &finds[..MEMBER_PICKS] {
+            op += 1;
+            let did = party.change(op, participant, add);
+            assert_eq!(did.is_ok(), participant <= 8, "{did:?}");
+            assert!(did.is_ok() || did == Err(WhyNot::Full));
+        }
+    }
+    assert_eq!(party.host.requests().len(), PICKS);
+}

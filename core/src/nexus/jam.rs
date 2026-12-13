@@ -11,10 +11,7 @@ mod form;
 pub mod app;
 pub mod guest;
 pub mod hall;
-/// For the Windows slice (J2), and empty until then: the host player's own rules. Occurrences
-/// mapped to queue entries, the silent waiting list, the carry of waiting picks across a
-/// replaced queue, and the checks at Apply. The messages they need are in [`app`].
-pub mod host {}
+pub mod host;
 pub mod ids;
 pub mod life;
 pub mod limits;

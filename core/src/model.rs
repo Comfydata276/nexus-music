@@ -65,6 +65,10 @@ pub struct Song {
     /// it's in "Next in queue", ahead of the rest of whatever list is playing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Set (by this app) on a queue entry that a guest of a Jam asked for: which request it is
+    /// (`nexus::jam::host`). 0 for every other. Never saved or sent.
+    #[serde(skip)]
+    pub request: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]

@@ -37,7 +37,12 @@ and random bytes by the caller.
 | `search.rs` | searches out at the host, and the result sets a member may pick from |
 | `room.rs` | one Jam: members, link generations, views |
 | `hall.rs` | all the Jams: admission, server-wide counters, one entry for each thing that happens |
-| `host`, in `jam.rs` | **empty; for the Windows slice (J2)**: occurrences mapped to queue entries, the silent waiting list, the carry across a replaced queue, the checks at Apply |
+| `host.rs` | the hosting app's rules, for one run from Start to its end: what each thing that happens makes the app do |
+| `host/requests.rs` | the guests' requests: which queue entry is which, the waiting list, who asked, the carry across a replaced queue |
+| `host/finds.rs` | a search answered: what may be found, and the handles a guest may add by |
+| `host/shown.rs` | the state as it is published, from what the player says |
+| `host/pace.rs` | when a Jam frame may be sent, counting everything the device sends on its line |
+| `host/ends.rs` | what ends a Jam from the app's side, and the reason it gives |
 
 The server (`server/src/jam`) keeps locks, queues and wiring:
 
@@ -315,6 +320,38 @@ rising sequence of its own.
   too long), `search_unavailable`, `search_slow`, `read_again`, `out_of_order`.
 - `over.why`: `ended`, `removed`, `link_replaced`, `left`, `replaced` (this browser came back on
   another connection), `unreadable`, `too_many`, `too_slow`, `silent`.
+
+## The hosting app's rules
+
+`core/src/nexus/jam/host.rs` decides; the app has the threads, the player, the window and the
+line. What happens is handed in with the time, and each call gives back what the app does next,
+in order. An edit of the queue is asked for with `Do::Queue` or `Do::Take`, made at once or not at
+all, and answered with `edited` before anything else is told; nothing is edited twice for one
+`op`, whatever the line did meanwhile.
+
+- **Which entry is which.** An entry a guest asked for has a mark, `Song::request`: a number of
+  the device's own, never saved or sent, that moves with the entry. A request waits while its
+  entry is ahead of the current one and queued by hand. Moved out from among those, or cleared, it
+  waits no more; undone, it waits again; if it plays it is credited all the same. Two entries with
+  one mark are nobody's, and no edit touches either.
+- **While nothing plays** requests are a list in memory, in no queue, and what the host has in a
+  paused queue is neither shown nor hinted at. Once the device has the seat and a song, the list
+  goes behind what the host has queued by hand. A request that was begun and never heard is still
+  the first of them.
+- **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
+  place (`carried`): the waiting requests go straight behind its first song, in order. If that song
+  is itself a waiting request it is that one, once.
+- **A change** is checked at the player against all of: the run, its number, its time, the grant,
+  the link, the list it was meant for, the queue not replaced since, the search and the library it
+  was found in, whose it is, the song playing and those waiting, five each and forty in all.
+- **What is sent** is made when it goes, so that the newest state is the only one there is. A state
+  goes when the guests would be shown something else, or the song is not where they would draw it;
+  its answers go first, changes before searches. A search whose two seconds are over is not
+  answered.
+- **Asked once.** Start, Remove, Replace and End are never said again for want of an answer. After
+  five seconds the app reads how things stand. A Jam that a Start made and nobody was told of is
+  ended; a link whose answer was lost is gone, and the app says that there is none to show.
+- **`record`** has its name (`host::Recorded`) and no behaviour: nothing is recorded.
 
 ## Limits
 
