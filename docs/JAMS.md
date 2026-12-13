@@ -155,7 +155,8 @@ equal one is dropped (an equal one still says that the state holds under its `gr
  "picks":[{"pick":"…","by":2,"title":"…","artist":"…"}]}
 ```
 
-- `state`: `waiting` (silent start: no song, and no paused title, is shared), `changing` (the
+- `state`: `waiting` (silent start: no song, and no paused title, is shared until the host has made
+  a sound since Start, whatever its queue holds and whoever has the seat), `changing` (the
   music is being replaced), `playing`, `radio`. `now` is there exactly when `playing`.
 - `playing` and `radio` are shown only while the server's judge has this device in the account's
   seat. Published without it they reach the guests as `changing`, with changes closed, until the
@@ -362,7 +363,7 @@ meanwhile.
   waits no more; undone, it waits again; if it plays it is credited all the same. Two entries with
   one mark are nobody's, and no edit touches either.
 - **While nothing plays** requests are a list in memory, in no queue, and what the host has in a
-  paused queue is neither shown nor hinted at. Once the device has the seat and a song, the list
+  paused queue is neither shown nor hinted at. Once the device has the seat and is heard, the list
   goes behind what the host has queued by hand. A request that was begun and never heard is still
   the first of them, and can be taken back or cleared as the others can: the player then stands on
   the next, as silent as before. While it is being begun, and once it plays, it can not. One that

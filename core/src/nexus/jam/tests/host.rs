@@ -1544,6 +1544,43 @@ fn a_door_the_server_did_not_shut_is_opened_again() {
         assert!(party.change(3, 1, &finds[1]).is_ok());
     }
 }
+
+/// A Jam begun beside music that is paused, the account's place to play this device's or
+/// nobody's: what is paused is not told, until there is a sound.
+#[test]
+fn a_paused_song_is_told_to_nobody_until_the_host_makes_a_sound() {
+    for mine in [true, false] {
+        let mut party = Party::idle();
+        party.play(&["A", "C"]);
+        let paused = |party: &mut Party| {
+            let now = party.rig.now;
+            party.rig.fact(Fact::Seat(mine.then(|| seat(1, party.act, false))));
+            party.host.seated(if mine { Place::Mine } else { Place::Nobody }, now);
+            party.host.measured(Measure { position_ms: 7_000, sounding: false, at: now }, now);
+            let todo = party.host.player(party.deck.facts(), false, false, now);
+            party.perform(todo);
+            party.settle();
+        };
+        paused(&mut party);
+        party.start();
+        let mut jo = party.join("Jo");
+        assert_eq!(party.host.state(), app::Playing::Waiting);
+        assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+        assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A C", "Waiting: D(Jo)"));
+        // Pressed, and not heard yet; and given up again.
+        for (wants, board) in [(true, "Changing: D(Jo)"), (false, "Waiting: D(Jo)")] {
+            let todo = party.host.player(party.deck.facts(), wants, false, party.rig.now);
+            party.perform(todo);
+            assert_eq!(party.board(&jo), board);
+        }
+        assert!(!party.sent.concat().contains("Title A") && party.deck.order() == "A C");
+        party.sounds();
+        assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("A D C", "A: D(Jo)"));
+        // Paused now it is a song they have heard.
+        paused(&mut party);
+        assert_eq!(party.board(&jo), if mine { "A: D(Jo)" } else { "Waiting: D(Jo)" });
+    }
+}
 // ----- With a server that checks nothing ---------------------------------------------------------
 
 const ALONE: [u8; 16] = [5; 16];
@@ -1796,6 +1833,7 @@ fn every_song_has_a_number_of_its_own() {
     host.seated(Place::Mine, 0);
     let on = |turn: u64, id: &str| Queue { now: Some(Current { turn, song: track(id) }), ahead: Vec::new() };
     host.player(on(0, "A"), true, false, 0);
+    host.measured(Measure { position_ms: 0, sounding: true, at: 0 }, 0);
     host.start(0);
     let Some(FromHost::Prepare(it)) = host.next(0) else { panic!("prepare") };
     host.told(ToHost::Prepared(app::Prepared { ask: it.ask, draft: DraftId::from_bytes([1; 16]), mode: Mode::Playing, within_ms: 30_000 }), 0);

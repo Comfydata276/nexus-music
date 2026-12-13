@@ -232,6 +232,8 @@ pub struct Host {
     wants: bool,
     changing: bool,
     measure: Measure,
+    /// There has been sound here since Start. What was paused before that is the host's own.
+    heard: bool,
     /// The song the queue is on, by its turn, as the guests know it. None: it has no number yet.
     song: Option<(u64, SongId)>,
     requests: Requests,
@@ -276,6 +278,7 @@ impl Host {
             wants: false,
             changing: false,
             measure: Measure::default(),
+            heard: false,
             song: None,
             requests: Requests::default(),
             editing: None,
@@ -323,6 +326,7 @@ impl Host {
         match state(&self.queue, self.seat, self.wants, self.changing) {
             // Nothing can be said of it yet.
             app::Playing::Playing if self.number().is_none() => app::Playing::Changing,
+            app::Playing::Playing | app::Playing::Radio if !self.heard => if self.wants { app::Playing::Changing } else { app::Playing::Waiting },
             state => state,
         }
     }
@@ -369,6 +373,7 @@ impl Host {
     pub fn start(&mut self, now: Time) {
         if self.run.is_none() && !self.starting && self.connected {
             self.starting = true;
+            self.heard = self.is_heard();
             self.ask(What::Prepare, now);
         }
     }
@@ -1003,6 +1008,10 @@ impl Host {
         self.run.as_ref().is_some_and(|run| run.line == Line::Up)
     }
 
+    fn is_heard(&self) -> bool {
+        self.measure.sounding && self.seat == Seat::Mine
+    }
+
     /// The host has not sent this guest away.
     fn lets_in(&self, participant: u64) -> bool {
         self.run.as_ref().is_some_and(|run| !run.replacing && !run.shut.contains(&participant))
@@ -1061,7 +1070,8 @@ impl Host {
 
     /// See to what follows from how things are now.
     fn settle(&mut self, now: Time) -> Vec<Do> {
-        self.requests.see(&self.queue, self.measure.sounding && self.seat == Seat::Mine);
+        self.heard |= self.is_heard();
+        self.requests.see(&self.queue, self.is_heard());
         if let Some(current) = &self.queue.now
             && self.number().is_none()
         {
@@ -1071,8 +1081,9 @@ impl Host {
             self.song = pick.or_else(|| self.draw().map(SongId::from_bytes)).map(|song| (turn, song));
         }
         let (state, song) = (self.state(), self.number());
+        let sounds = self.is_heard();
         let Some(run) = &mut self.run else { return Vec::new() };
-        if self.measure.sounding && self.seat == Seat::Mine {
+        if sounds {
             run.quiet_since = None;
         } else {
             run.quiet_since.get_or_insert(now);

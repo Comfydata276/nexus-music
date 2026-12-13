@@ -516,11 +516,20 @@ mod tests {
             said
         }
 
+        /// While music sounds here.
         fn starts(&mut self) {
+            self.starts_in(Mode::Playing);
+        }
+
+        fn starts_in(&mut self, mode: Mode) {
+            self.view = None;
             self.ctl.jam_begin();
+            if mode == Mode::Playing {
+                // (Nothing sounds in a test: it is said to.)
+                crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
+            }
             let said = self.pass(500);
-            let [FromHost::Prepare(ask)] = &said[..] else { panic!("{said:?}") };
-            let mode = if self.ctl.jam.seat.get() == Seat::Mine { Mode::Playing } else { Mode::Waiting };
+            let Some(FromHost::Prepare(ask)) = said.iter().find(|word| matches!(word, FromHost::Prepare(_))) else { panic!("{said:?}") };
             crate::jam::heard(LINE, ToHost::Prepared(Prepared { ask: ask.ask, draft: DraftId::from_bytes([3; 16]), mode, within_ms: 10_000 }));
             let said = self.pass(1_000);
             let Some(FromHost::Start(start)) = said.iter().find(|word| matches!(word, FromHost::Start(_))) else { panic!("{said:?}") };
