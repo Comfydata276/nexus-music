@@ -440,15 +440,18 @@ impl Hall {
     }
 
     fn resume(&mut self, turn: &mut Turn<'_>, conn: ConnId, link: Digest, shown: &Proof) -> Result<(), guest::Why> {
-        let proof = Proof::from_bytes(random(turn).map_err(|_| guest::Why::Busy)?);
         let now = turn.now;
+        let shown = shown.digest();
+        let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
+        // A way back that has run out is none, though its tick has yet to come.
+        if !room.members.values().any(|member| member.proof == shown && member.until.is_none_or(|until| now < until)) {
+            // Counted as a link there is not is, against nobody in this Jam: whoever has the
+            // link could otherwise shut it to everyone by making proofs up.
+            return Err(if self.counters.attempts.take(now) { guest::Why::Unavailable } else { guest::Why::Busy });
+        }
+        let proof = Proof::from_bytes(random(turn).map_err(|_| guest::Why::Busy)?);
         let room = self.admit(link, now)?;
         let account = room.account;
-        // A way back that has run out is none, though its tick has yet to come.
-        let shown = shown.digest();
-        if room.members.values().any(|member| member.proof == shown && member.until.is_some_and(|until| now >= until)) {
-            return Err(guest::Why::Unavailable);
-        }
         let (participant, old) = room.resume(turn, conn, shown, proof).ok_or(guest::Why::Unavailable)?;
         old.and_then(|old| self.conns.remove(&old));
         self.conns.insert(conn, Conn::In { account, participant });

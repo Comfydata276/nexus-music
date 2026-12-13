@@ -210,3 +210,39 @@ fn whatever_happens_the_bounds_hold() {
     }
     assert!(long > 20 && done > 200, "too little happened to show anything: {long} {done}");
 }
+
+/// A made-up way back is nobody's return: it is counted with the unknown links, over the whole
+/// server, and shuts nobody out of the Jam it was tried on.
+#[test]
+fn made_up_ways_back_do_not_shut_a_jam() {
+    let mut rig = Rig::new();
+    let sam = rig.join("Sam");
+    let (mut refused, mut busy) = (0, 0);
+    for number in 0..ATTEMPTS_PER_MINUTE + 10 {
+        let conn = rig.open().unwrap();
+        let mut made = [7; 32];
+        made[..8].copy_from_slice(&(number as u64).to_le_bytes());
+        match &rig.say(conn, FromGuest::Resume(guest::Resume { proof: Proof::from_bytes(made) }))[..] {
+            [ToGuest::No(no)] if no.why == guest::Why::Unavailable => refused += 1,
+            [ToGuest::No(no)] if no.why == guest::Why::Busy => busy += 1,
+            other => panic!("{other:?}"),
+        }
+        rig.hall.gone(conn, rig.now, &mut rig.world);
+        if number == JOINS_PER_MINUTE {
+            rig.join("Ann");
+        }
+    }
+    assert_eq!((refused, busy), (ATTEMPTS_PER_MINUTE, 10));
+    // Its own people still come and go: thirty-eight more of the forty.
+    rig.hall.gone(sam.conn, rig.now, &mut rig.world);
+    let mut proof = sam.welcome.proof.clone();
+    for _ in 0..JOINS_PER_MINUTE - 2 {
+        let conn = rig.open().unwrap();
+        let told = rig.say(conn, FromGuest::Resume(guest::Resume { proof }));
+        let ToGuest::Welcome(welcome) = &told[0] else { panic!("{told:?}") };
+        proof = welcome.proof.clone();
+        rig.hall.gone(conn, rig.now, &mut rig.world);
+    }
+    let conn = rig.open().unwrap();
+    assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[0], ToGuest::No(no) if no.why == guest::Why::Busy), "a real one is counted as before");
+}
