@@ -8,5 +8,9 @@ cd "$(dirname "$0")/.."
 # then reads the app's source. A second or so, and no build.
 python="$(command -v python3 || command -v python)" || { echo "scripts/check: there is no Python here to run scripts/borrow-audit.py with" >&2; exit 1; }
 "$python" scripts/borrow-audit.py --self-test && "$python" scripts/borrow-audit.py || exit 1
+# The guests' page of a Jam has a script of its own, which no compiler reads: its tests run it as
+# it is served. Node alone, and nothing installed; a moment, and no build.
+command -v node >/dev/null || { echo "scripts/check: there is no Node here to run server/tests/page.test.mjs with" >&2; exit 1; }
+node --test server/tests/page.test.mjs || exit 1
 scripts/dx cargo build "$@" 2>&1 | grep -vE "^\s*(Compiling|Downloading|Downloaded|Locking|Adding|Updating|Blocking|Fresh)" | grep -v "^warning: unused manifest\|consider removing the dependency\|^help: consider removing" | head -${LINES_MAX:-120}
 exit "${PIPESTATUS[0]}"

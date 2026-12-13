@@ -253,10 +253,27 @@ fn who_may_come_in() {
     assert_eq!(rig.closes(), [(slow, Closing::TooSlow)]);
     assert!(rig.say(slow, join(1)).is_empty());
 
-    for _ in 0..OPENINGS {
-        rig.open().unwrap();
+}
+
+/// Whoever holds every opening and says nothing keeps nobody out: one more takes the place of
+/// the oldest, and one coming back has its own.
+#[test]
+fn openings_that_say_nothing_keep_nobody_out() {
+    let mut rig = Rig::new();
+    let sam = rig.join("Sam");
+    rig.hall.gone(sam.conn, rig.now, &mut rig.world);
+    let mut proof = sam.welcome.proof;
+    for _ in 0..3 {
+        let held: Vec<ConnId> = (0..OPENINGS).map(|_| { rig.now += 1; rig.open().unwrap() }).collect();
+        rig.seen.clear();
+        let (conn, welcome) = resume(&mut rig, proof).expect("its place was held");
+        assert_eq!(rig.closes(), [(held[0], Closing::TooSlow)], "the oldest alone");
+        assert!(rig.say(held[0], FromGuest::Beat(Default::default())).is_empty());
+        rig.hall.gone(conn, rig.now, &mut rig.world);
+        proof = welcome.proof;
+        rig.now += JOIN_WITHIN_MS;
+        rig.pass(0, true);
     }
-    assert_eq!(rig.open().err(), Some(guest::Why::Busy));
 }
 
 #[test]

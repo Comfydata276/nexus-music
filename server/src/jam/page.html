@@ -19,7 +19,7 @@ li { overflow-wrap: anywhere; }
 <form id="door">
 <label for="name">Your name</label>
 <input id="name" maxlength="24" autocomplete="off" autocapitalize="words" spellcheck="false" required>
-<button>Join</button>
+<button id="join">Join</button>
 </form>
 <main id="jam" hidden>
 <p id="now"></p>
@@ -44,32 +44,44 @@ const WHY = {
   left: "You left the Jam.",
   replaced: "You joined again somewhere else."
 };
+const AWAY = "You were away too long. Join again.", LOST = "The connection was lost. Join again.";
 const STATE = {
   waiting: "Nothing is playing yet.",
   changing: "The music is changing.",
   radio: "A radio station is playing.",
   host_away: "The host is away."
 };
-let socket = null, proof = null, name = "", beat = 0, heard = 0, tries = 0, seen = 0;
+let socket = null, proof = null, name = "", leaving = false, beat = 0, later = 0, heard = 0, tries = 0, seen = 0;
 
 function say(text) { at("said").textContent = text; }
 
 function out(text) {
   clearInterval(beat);
-  proof = null;
+  clearTimeout(later);
+  socket = proof = null;
+  at("join").disabled = false;
   at("jam").hidden = true;
   at("door").hidden = false;
   say(text);
 }
 
+// Each text by itself, so that one written from right to left turns nothing round it.
+function song(it) {
+  const text = words => {
+    const own = document.createElement("bdi");
+    own.textContent = words;
+    return own;
+  };
+  return [text(it.title), " – ", text(it.artist), ...(it.name ? [", picked by ", text(it.name)] : [])];
+}
+
 function show(view) {
   if (view.n < seen) return;
   seen = view.n;
-  const song = view.now;
-  at("now").textContent = song ? song.title + " – " + song.artist + (song.name ? ", picked by " + song.name : "") : STATE[view.state] || "";
+  at("now").replaceChildren(...(view.now ? song(view.now) : [STATE[view.state] || ""]));
   at("picks").replaceChildren(...view.picks.map(pick => {
     const item = document.createElement("li");
-    item.textContent = pick.title + " – " + pick.artist + (pick.name ? ", picked by " + pick.name : "");
+    item.replaceChildren(...song(pick));
     return item;
   }));
 }
@@ -77,37 +89,42 @@ function show(view) {
 function open() {
   const line = socket = new WebSocket("wss://" + location.host + location.pathname + "/live");
   const send = said => { if (line.readyState === 1) line.send(JSON.stringify(said)); };
-  let done = false;
   heard = Date.now();
   line.onopen = () => send(proof ? { resume: { proof } } : { join: { name, terms: TERMS } });
   line.onmessage = event => {
+    if (line !== socket) return;
     heard = Date.now();
     const told = JSON.parse(event.data);
     if (told.welcome) {
       proof = told.welcome.proof;
       tries = seen = 0;
+      // Being heard from says that the new proof has come, and ends the old one.
+      send({ beat: {} });
       at("door").hidden = true;
       at("jam").hidden = false;
       say("You're in the Jam as " + told.welcome.name + ".");
     } else if (told.view) {
       show(told.view);
     } else if (told.over) {
-      if (WHY[told.over.why]) { done = true; out(WHY[told.over.why]); }
+      if (WHY[told.over.why]) out(WHY[told.over.why]);
     } else if (told.no && told.no.n === null && WHY[told.no.why]) {
-      done = true;
-      out(WHY[told.no.why]);
+      // Busy says nothing of a place already held: it is asked for again as after any loss.
+      if (!proof) out(WHY[told.no.why]);
+      else if (told.no.why !== "busy") out(AWAY);
       line.close();
     }
   };
   line.onclose = () => {
+    if (line !== socket) return;
     clearInterval(beat);
-    if (done || line !== socket) return;
-    // Its place is held for two minutes.
-    if (proof && ++tries < 12) {
+    if (leaving) {
+      out(WHY.left);
+    } else if (proof && ++tries < 12) {
+      // Its place is held for two minutes.
       say("Connecting again…");
-      setTimeout(open, Math.min(1000 * 2 ** tries, 15000));
+      later = setTimeout(open, Math.min(1000 * 2 ** tries, 15000));
     } else {
-      out("The connection was lost. Join again.");
+      out(LOST);
     }
   };
   clearInterval(beat);
@@ -118,12 +135,25 @@ function open() {
 
 at("door").onsubmit = event => {
   event.preventDefault();
+  if (at("join").disabled) return;
+  at("join").disabled = true;
   name = at("name").value;
   proof = null;
+  leaving = false;
   say("Joining…");
   open();
 };
-at("leave").onclick = () => { if (socket) socket.send(JSON.stringify({ leave: {} })); };
+at("leave").onclick = () => {
+  const line = socket;
+  if (line.readyState === 1) {
+    leaving = true;
+    line.send(JSON.stringify({ leave: {} }));
+  } else {
+    // Nothing can be said now; it does not come back, and its place goes in two minutes.
+    out(WHY.left);
+    line.close();
+  }
+};
 </script>
 </body>
 </html>

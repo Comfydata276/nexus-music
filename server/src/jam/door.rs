@@ -35,7 +35,7 @@ use crate::serve::{Guarded, Refusal, Replay, Shell, answer_bytes, http1};
 
 const PAGE: &str = include_str!("page.html");
 /// The page's one script and one style, as the policy names them; a test holds them to the page.
-const SCRIPT: &str = "sha256-1nADbYZTYIxcp4djC/DBl/ikxXoivsAPphQHdSgPzzs=";
+const SCRIPT: &str = "sha256-3i3fJ2ku64EOkMjimWn7e+fnFmGGI6kf9tYGp0EFYjs=";
 const STYLE: &str = "sha256-63N0Kw0U+aEjxedOagE9DRb5uPf/ozPYF4y4m68X3XE=";
 
 /// What every answer under `/jam/` carries, the policy aside: a refusal too.

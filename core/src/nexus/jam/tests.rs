@@ -186,7 +186,8 @@ impl Rig {
         self.next_conn += 1;
         let conn = ConnId(self.next_conn);
         let invitation = self.link.invitation();
-        self.hall.open(conn, &invitation, self.now).map(|()| conn)
+        self.seen.extend(self.hall.open(conn, &invitation, self.now)?);
+        Ok(conn)
     }
 
     fn say(&mut self, conn: ConnId, said: FromGuest) -> Vec<ToGuest> {

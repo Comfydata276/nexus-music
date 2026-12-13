@@ -805,10 +805,11 @@ async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     for index in 0..limits::OPENINGS {
         openings.push(Browser::open(&rig, runs[index % 4].link.invitation()).await);
     }
-    let mut ninth = Browser::open(&rig, runs[0].link.invitation()).await;
-    assert!(matches!(ninth.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::Busy));
-    assert!(ninth.told().await.is_none());
-    drop(openings);
+    // A ninth, of any Jam, takes the place of the first.
+    let ninth = Browser::open(&rig, runs[3].link.invitation()).await;
+    assert_eq!(openings[0].over().await, Closing::TooSlow);
+    assert_eq!(rig.jams().here(), limits::OPENINGS);
+    drop((openings, ninth));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut guests = Vec::new();
     for index in 0..limits::GUESTS {

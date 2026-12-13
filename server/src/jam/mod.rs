@@ -196,10 +196,10 @@ impl Jams {
         let outbox = Arc::new(Outbox::default());
         let mut done = Err(guest::Why::Unavailable);
         self.turn(|inner, now| {
-            done = inner.hall.open(conn, invitation, now);
-            if done.is_ok() {
+            done = inner.hall.open(conn, invitation, now).map(|effects| {
                 inner.guests.insert(conn, outbox.clone());
-            }
+                inner.carry(effects, now, None);
+            });
         });
         done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
     }
