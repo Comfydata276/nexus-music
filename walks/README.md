@@ -390,8 +390,16 @@ asked for and both open the line with the same headers.
 
 `walks/jam/form.py --old <image of a form 9 server> --new <image>` makes a data file of 1.3 GB with the
 older server, and has the newer one change it: whole, cut off in the copy that is made first, cut off at
-sixty moments of the change itself, with no room for the copy, and the older server on the new file. It
-says how large an evening of a Jam is. It needs 6 GB of disk for a minute, and takes all of it away.
+sixty moments of the change itself, with no room for the copy, with room for it and none for the change, and the older server on the new
+file. It says how large an evening of a Jam is. It needs 6 GB of disk for a minute, and takes all of it away.
+
+### Going back, and a copy put back: `walks/jam/back.py`
+
+`walks/jam/back.py --old <image of a form 9 server> --new <image>` takes both images through what
+`server/README.md` says under "Updating, and going back", with made-up people and plays: an update, going
+back by hand with those very steps, what each device then sees (signed out, its plays sent again, one
+whose deleted history is held), updated again; and the newer server's `put-back` from the older one's
+nightly copy. It prints each step with its time and the servers' logs. Ten seconds.
 
 ## Not covered (still a walk by an agent)
 

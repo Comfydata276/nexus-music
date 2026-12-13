@@ -128,13 +128,66 @@ serves: one program has the folders at a time), with the same settings, for exam
 | `nexus-music-server health` | The container's own check: `hello` answers with the id kept, and the store kept apart and the data each open and are this backend's. |
 | `nexus-music-server set-up <email> [<name>]` | Sets the backend up and makes its first admin, **without printing anything to the log**: a one-time code is said on this command's own terminal, once. Sign in with it from the app, choosing a password there. Refused once set up. |
 | `nexus-music-server recover <email>` | A one-time code for the account with that email, the owner's own included, with no sign-in: every session of it ends, its password stops working until the code is used, and it is an admin's and switched on. With no account by that email (the data was emptied, the last admin deleted) an admin's is made. |
-| `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. |
+| `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. A copy of an older form is brought forward to this server's. If it says that listening data is held, see "Updating, and going back". |
 | `nexus-music-server take-as-is` | Takes the data as it is when the store kept apart is lost or does not belong with it. Every session ends, and every account then waits for a new one-time code (`recover`). |
 
 **Setting up with the log.** While the backend is not set up, each start writes a set-up code
 to its log, good for fifteen minutes and once; a restart makes a new one. **Whoever can read
 that log can read it while it lives.** If your logs are collected anywhere, use `set-up`
 instead. Once the backend is set up, no code is written.
+
+## Updating, and going back
+
+**An update that changes the data's form** (its log says so) first makes a checked copy of the whole
+data in `copies/`, then changes the form in one step: all of it, or nothing.
+
+- **It needs twice the size of `nexus.db` free** on the data folder's disk. The copy made first takes
+  one; the next night's copy takes the other, as it is made before anything is cleared away. With room
+  for the first alone the update works, and then no nightly copy does: and since the copy made
+  first is cleared away only by a nightly copy that succeeds, it stays so until there is room.
+- If there is no room for the copy, or for the change after it, the start stops, says how many MB it
+  needs, and nothing has changed. **Stop the container then**: one that is started again by itself
+  makes another copy each time.
+- The copy is `copies/before-form-<new>-<old>-<time>.db`. The first nightly copy that succeeds once it
+  is seven days old removes it. To keep it longer, copy it off the server.
+
+**Going back to the older server.** The older one does not read the newer form: started on it, it says
+so and changes nothing. No command puts the old form back (`put-back` of the newer server brings a copy
+forward to its own form, and that of the older one refuses the newer data), so it is done by hand. **All
+that changed since the update is lost**: requests, queues and shared lists, accounts made and people
+signed in, settings, Jams and their histories, and the plays, but for those that a device still has and
+sends again by itself.
+
+1. Stop the backend: `docker stop <its container>`. It prints the container's name.
+2. In the data folder, `ls -l . copies`. There must be a `copies/before-form-…` file about as large as
+   `nexus.db`. With more than one, the one with the highest last number is the newest. With none, stop
+   here: start the newer server again.
+3. `mkdir set-aside` and `mv nexus.db set-aside/`. Then the same for `nexus.db-wal` and
+   `nexus.db-shm`, if they are there. **They must not stay**: beside the older file they would damage
+   it. (`mv` says "No such file" of one that is not there, and that is as it should be.)
+4. `cp -p copies/before-form-<…>.db nexus.db`. It prints nothing.
+5. `ls -l .`: `nexus.db` is there again, with the same owner as the copy has, and neither `-wal` nor
+   `-shm` beside it. Touch nothing in the state folder.
+6. Start the **older** server's image on the same two folders, and read its log. It says: "The data was
+   found to be older than the store kept apart (its last step was at … ms), or was put back. It now has
+   restore number …; every session of every account was ended (… accounts), and what the store says
+   was taken away since was taken away again; … accounts' listening data is held until each person
+   answers." Then it serves.
+7. Every person signs in again, in every app, with the email and password they had at the update.
+   Someone whose account was made after it has no account now: make it again.
+8. If the log's line says that listening data is held for anybody, see below.
+9. Once all is well, delete `set-aside`. Until then it is the one place that has what came after the
+   update.
+
+**When listening data is held.** After a copy is put back, by these steps or by `put-back`, the copy may
+have the listening history of a person who **deleted their listening data after it was made**. The
+server does not give it back by itself, and does not delete it either: it holds it. How many accounts
+that is stands in the log's line above, and in what `put-back` prints: "… accounts' listening data is
+held until each person answers". (0 is the usual number, and then there is nothing to do.) For each of
+those people, and nobody else, **new plays are refused and their history can't be read**, though music
+plays as ever. No app has the question to answer yet. What works today: that person signs in, and
+**deletes their listening data once more** (Windows: Settings, Account, "Delete history…"). The old
+history is gone for good then, and what they play from there on is recorded.
 
 ## Setting it up beside the proxy
 

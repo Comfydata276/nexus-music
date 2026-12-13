@@ -250,7 +250,7 @@ def put_back(folder, old, new):
     say(f"form and plays: {home.held()}")
     assert home.held() == (10, {"wren": 40, "rook": 25, "lark": 0}), home.held()
     status, hello = home.ask("hello")
-    assert "jams" not in json.dumps(hello.get("has", [])), hello
+    assert "jam" not in json.dumps(hello.get("has", [])), hello
     wren = home.signed(WREN[0], WREN[2])
     say(f"Wren signs in again, and a new play: {home.plays(wren, first, 1, 50)[1]}")
     home.stop()
