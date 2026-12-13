@@ -117,6 +117,27 @@ song IDs with optional matching lines. This route adds no search history or quer
 Apps that use the server's Requests interface use the Nexus session for searches, history
 and cancellation. The key remains on the backend.
 
+### What a music request took
+
+Each step of a music request, and of each artist's turn in an import, is one line of the
+container's log when it ends:
+
+```
+Requests: request 4, in line, 12 ms, ok
+Requests: request 4, read artists, 812 ms, ok
+Requests: request 4, wait, 3000 ms, ok
+Requests: import 5, group 2 of 8, add artist, 2110 ms, ok
+Requests: request 4, from asking to here, 9870 ms, done
+```
+
+The number counts requests since the backend started. The steps, and how each went, are
+words fixed in the program (`src/requests/steps.rs`): a line never says what was asked for or
+searched for, who asked, or any name, address or number from Lidarr. Searches and opening
+Requests are not in the log.
+
+Lidarr is looked at once a minute. While a request waits because Lidarr was away, it is looked
+at after 5 seconds, then 10, then every 15.
+
 ## The owner's commands
 
 Each is run in the container **while the backend is stopped** (it refuses while the backend
@@ -362,8 +383,9 @@ location (a header too large for it, say) is written to the host's own log.
   on every call. After the data has been put back, a session the data does not have is
   judged from the body instead, so that a device from before is told "the data was put back"
   and sends its events again.
-- Every answer has `Cache-Control: no-store`, sets no cookie, and nothing about a request
-  is written to the log.
+- Every answer has `Cache-Control: no-store`, sets no cookie, and nothing about a call is
+  written to the log. (What the backend then does at Lidarr for a music request is timed
+  there, without what was asked for or by whom: "What a music request took", above.)
 
 ## The music login (S9)
 
