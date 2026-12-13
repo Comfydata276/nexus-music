@@ -1016,6 +1016,13 @@ impl Controller {
         *self.undo.borrow_mut() = Some((Instant::now(), Undo::QueueCleared(before)));
     }
 
+    /// The queue an offered "Undo" would bring back, if there is one.
+    pub(crate) fn in_queue_undo(&self, look: impl FnOnce(&mut nexus_core::queue::Lineup)) {
+        if let Some((_, Undo::QueueCleared(before))) = self.undo.borrow_mut().as_mut() {
+            look(before);
+        }
+    }
+
     pub(crate) fn discard_queue_undo(&self) {
         if self.drop_queue_undo() {
             // (A kept link notice the undo covered comes back: F16 M4.)

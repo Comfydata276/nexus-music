@@ -769,6 +769,27 @@ impl Controller {
     /// Call after anything that changes what should play next.
     pub(crate) fn next_changed(self: &Rc<Self>) {
         self.discard_queue_undo();
+        self.what_follows_changed();
+    }
+
+    /// A guest's change to what comes next, which leaves an offered "Undo" of the person's own
+    /// standing: the queue that would bring back has the change made to it too.
+    pub(crate) fn guest_changes_next(self: &Rc<Self>, change: impl Fn(&mut Playback)) {
+        {
+            let mut pb = self.playback.borrow_mut();
+            change(&mut pb);
+            self.in_queue_undo(|before| {
+                let now = pb.lineup();
+                pb.restore_lineup(before.clone());
+                change(&mut pb);
+                *before = pb.lineup();
+                pb.restore_lineup(now);
+            });
+        }
+        self.what_follows_changed();
+    }
+
+    fn what_follows_changed(self: &Rc<Self>) {
         let (armed, next_token, position) = {
             let mut pb = self.playback.borrow_mut();
             pb.queue_revision += 1;

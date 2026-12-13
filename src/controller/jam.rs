@@ -13,6 +13,7 @@ use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer
 
 use super::Controller;
 use crate::jam::Shown;
+use crate::playback::Playback;
 use crate::ui;
 use crate::ways::{What, Who};
 
@@ -237,24 +238,23 @@ impl Controller {
                     return Err(WhyNot::Unavailable);
                 }
                 ctl.came_in(Who::Guest, What::Playing);
-                ctl.playback.borrow_mut().queue_up(songs, false);
-                ctl.next_changed();
+                ctl.guest_changes_next(|pb| pb.queue_up(songs.clone(), false));
                 Ok(())
             }),
             Do::Take { edit, mark } => self.jam_edit(edit, |ctl| {
-                let Some(at) = ctl.jam_entry(mark) else { return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone) };
+                if entry_ahead(&ctl.playback.borrow(), mark).is_none() {
+                    return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone);
+                }
                 ctl.came_in(Who::Guest, What::Playing);
-                ctl.playback.borrow_mut().drop_at(at);
-                ctl.next_changed();
+                ctl.guest_changes_next(|pb| if let Some(at) = entry_ahead(pb, mark) { pb.drop_at(at) });
                 Ok(())
             }),
             Do::Begun => self.toast("That song has already begun."),
             Do::Play(song) => self.play_songs(vec![*song], 0, "", false),
             Do::Jump(mark) => {
-                let at = self.jam_entry(mark);
-                let (cursor, on_it) = {
+                let (at, cursor, on_it) = {
                     let pb = self.playback.borrow();
-                    (pb.cursor, pb.current().is_some_and(|song| song.request == mark))
+                    (entry_ahead(&pb, mark), pb.cursor, pb.current().is_some_and(|song| song.request == mark))
                 };
                 match at {
                     Some(at) => self.jump_to_upcoming(at - cursor - 1),
@@ -285,12 +285,6 @@ impl Controller {
         let did = if crate::jam::edits(edit) { make(self) } else { Err(WhyNot::Expired) };
         self.jam.editing.set(false);
         crate::jam::edited(edit, did, self.jam_queue());
-    }
-
-    /// Where in the playing order the entry ahead with this mark is.
-    fn jam_entry(&self, mark: Mark) -> Option<usize> {
-        let pb = self.playback.borrow();
-        (pb.cursor + 1..pb.order.len()).find(|&at| pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).is_some_and(|song| song.request == mark))
     }
 
     /// The small picture of what plays.
@@ -354,6 +348,11 @@ impl Controller {
         );
         true
     }
+}
+
+/// Where in the playing order the entry ahead with this mark is.
+fn entry_ahead(pb: &Playback, mark: Mark) -> Option<usize> {
+    (pb.cursor + 1..pb.order.len()).find(|&at| pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).is_some_and(|song| song.request == mark))
 }
 
 /// Makes `model` read as `rows`, leaving those that are the same where they are: the keyboard
@@ -668,6 +667,33 @@ mod tests {
         server.asks(late);
         stage::later(5_001);
         assert_eq!((server.answer(), order(&ctl).as_str()), (Err(WhyNot::Expired), "D* D F B"));
+
+        // The person puts on another album while one is on its way, and the window is busy with
+        // just that: it goes along, once, and who asked is told that it was added.
+        let b = server.searches("B");
+        server.asks(b);
+        ctl.play_songs(list(&["E", "F"]), 0, "", false);
+        let b = server.answer().expect("added");
+        assert_eq!(order(&ctl), "E B* F");
+        ctl.jam.changing.set(false);
+        assert_eq!(server.board(), (Some("Title E".into()), vec!["Title B".into()]));
+
+        // The queue is cleared by mistake, and guests go on asking: "Undo" is still there, and
+        // brings back what was there with what they have asked for and taken back since.
+        ctl.enqueue_here(list(&["G"]), false);
+        assert_eq!(order(&ctl), "E B* G F");
+        ctl.wire_playback();
+        ctl.ui.global::<ui::Player>().invoke_clear_queue(false, false);
+        assert_eq!(order(&ctl), "E B* G");
+        server.adds("C").expect("added");
+        server.asks(Change::Withdraw(Withdraw { pick: b }));
+        assert_eq!((server.answer(), order(&ctl).as_str()), (Ok(b), "E G C*"));
+        assert!(ctl.queue_undo_showing(), "taken away by a guest");
+        ctl.undo_last();
+        assert_eq!(order(&ctl), "E G C* F");
+        let c = server.view.as_ref().unwrap().picks[0].pick;
+        server.asks(Change::Withdraw(Withdraw { pick: c }));
+        server.answer().expect("taken back");
 
         // Nothing plays: requests wait beside the empty player, and the first is played here.
         ctl.stop_playback();
