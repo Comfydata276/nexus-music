@@ -19,6 +19,8 @@ use nexus_music_server::store::keeper::{self, Failed, Keeper, Started};
 use nexus_core::nexus::compare;
 use nexus_music_server::store::{apart, copies, crash};
 
+#[path = "x2/jams.rs"]
+mod jams;
 #[path = "x2/sharing.rs"]
 mod sharing;
 

@@ -220,7 +220,7 @@ fn hello_says_jams_only_where_they_are_switched_on() {
     }
     assert!(!said[0].contains("jam"));
     assert_eq!(said[0], said[1]);
-    assert_eq!(said[2], said[0].replace("\"live\"]", "\"live\",\"jams\"]"));
+    assert_eq!(said[2], said[0].replace("\"live\"]", "\"live\",\"jams2\"]"));
     assert_ne!(said[2], said[0]);
 }
 

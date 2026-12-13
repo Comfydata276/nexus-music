@@ -50,17 +50,28 @@ macro_rules! object {
 
 /// One of a closed list of words.
 macro_rules! words {
-    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)? } $(any other => $other:ident)?) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
         pub enum $name { $($(#[$attr])* #[serde(rename = $text)] $variant),+ }
 
+        impl $name {
+            pub fn word(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+
+            pub fn of(word: &str) -> Option<Self> {
+                Some(match word {
+                    $($text => Self::$variant,)+
+                    $(text if !text.is_empty() => Self::$other,)?
+                    _ => return None,
+                })
+            }
+        }
+
         impl $crate::nexus::wire::Value for $name {
             fn read(raw: &serde_json::value::RawValue) -> Result<Self, $crate::nexus::wire::BadMessage> {
-                $crate::nexus::wire::read_text(raw, |text| Some(match text {
-                    $($text => Self::$variant,)+
-                    _ => return None,
-                }))
+                $crate::nexus::wire::read_text(raw, Self::of)
             }
         }
     };
@@ -124,7 +135,7 @@ impl<T, const MAX: usize> Upto<T, MAX> {
         Self(Vec::new())
     }
 
-    pub(super) fn each(&mut self) -> impl Iterator<Item = &mut T> {
+    pub fn each(&mut self) -> impl Iterator<Item = &mut T> {
         self.0.iter_mut()
     }
 }

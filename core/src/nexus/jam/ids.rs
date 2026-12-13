@@ -50,6 +50,10 @@ macro_rules! hex {
                 Self(bytes)
             }
 
+            pub fn as_bytes(&self) -> &[u8; $size] {
+                &self.0
+            }
+
             pub fn from_hex(text: &str) -> Option<Self> {
                 from_hex(text).map(Self)
             }
@@ -90,6 +94,8 @@ hex!(
     Handle(16),
     /// The whole of what a link admits by.
     Invitation(24),
+    /// One Jam in the host's own history. It is no run's and no link's: it leads to neither.
+    JamId(16),
     /// Says that a connection is the same member, or the same host, come back.
     Proof(32),
 );

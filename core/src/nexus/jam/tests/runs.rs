@@ -44,7 +44,7 @@ fn a_draft_is_one_lines_once_and_for_half_a_minute() {
         ToHost::Prepared(prepared) => (prepared.draft, prepared.mode, prepared.within_ms),
         other => panic!("{other:?}"),
     };
-    let start = |rig: &mut Rig, who, draft| match rig.ask(who, FromHost::Start(app::Start { ask: 2, draft, view: waiting_view() })) {
+    let start = |rig: &mut Rig, who, draft| match rig.ask(who, FromHost::Start(app::Start { ask: 2, draft, view: waiting_view(), record: None })) {
         ToHost::Started(_) => None,
         ToHost::No(no) => Some((no.ask, no.why)),
         other => panic!("{other:?}"),
@@ -110,7 +110,7 @@ fn eight_jams_and_none_without_random_bytes() {
         assert!(rig.start(who(account), waiting_view()).is_ok());
     }
     assert_eq!(rig.start(who(20), waiting_view()).err(), Some(app::Why::Busy));
-    let end = FromHost::End(app::EndRun { ask: 6, run: rig.run });
+    let end = FromHost::End(app::EndRun { ask: 6, run: rig.run, record: None, last: None });
     assert!(matches!(rig.ask(rig.who, end), ToHost::Done(_)));
     assert!(rig.start(who(20), waiting_view()).is_ok());
 }
@@ -171,7 +171,7 @@ fn an_end_is_final_before_anybody_is_told() {
     let query = rig.search(&mut second, "something").unwrap();
     rig.world.unsent = vec![Unsent::Change(applies[0].op), Unsent::Search(query), Unsent::People];
     rig.seen.clear();
-    let end = FromHost::End(app::EndRun { ask: 7, run: rig.run });
+    let end = FromHost::End(app::EndRun { ask: 7, run: rig.run, record: None, last: None });
     let effects = rig.hall.host(rig.who, end, rig.now, &mut rig.world);
     assert!(rig.world.unsent.is_empty(), "nothing of it goes to the host after its end");
     // Nothing but the closing, and the answer last.
@@ -190,7 +190,7 @@ fn an_end_is_final_before_anybody_is_told() {
 fn an_old_link_is_no_way_into_the_next_jam() {
     let mut rig = Rig::new();
     let guest = rig.join("Sam");
-    let end = FromHost::End(app::EndRun { ask: 7, run: rig.run });
+    let end = FromHost::End(app::EndRun { ask: 7, run: rig.run, record: None, last: None });
     rig.ask(rig.who, end);
     rig.start(rig.who, waiting_view()).unwrap();
     assert_eq!(rig.open().err(), Some(guest::Why::Unavailable));
@@ -449,7 +449,7 @@ fn another_accounts_host_has_no_say_here() {
     rig.start(who(2), waiting_view()).unwrap();
     for other in [who(2), who(3), Who { device: DeviceId::new(5).unwrap(), ..rig.who }, Who { place: place(5), ..rig.who }] {
         for said in [
-            FromHost::End(app::EndRun { ask: 1, run: rig.run }),
+            FromHost::End(app::EndRun { ask: 1, run: rig.run, record: None, last: None }),
             FromHost::Remove(app::Remove { ask: 1, run: rig.run, participant: 1 }),
             FromHost::Replace(app::Replace { ask: 1, run: rig.run, generation: 1 }),
             FromHost::Publish(app::Publish { run: rig.run, grant: 1, view: HostView { revision: 5, ..waiting_view() } }),

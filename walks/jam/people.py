@@ -98,6 +98,7 @@ class Host(App):
         super().__init__(front, who)
         self.asks, self.picks, self.done, self.handles = 0, [], [], {}
         self.deaf = 0   # searches still to be left without an answer
+        self.record = None   # the notice its person was shown, where a history is to be kept
         self.revision, self.run, self.link, self.grant = 0, None, None, None
         self.state, self.now, self.silent, self.mute, self.twice, self.applies, self.searches = "waiting", None, False, False, False, 0, 0
 
@@ -128,7 +129,7 @@ class Host(App):
         if not silent:
             await self.take_seat()
         draft = (await self.ask("prepare", "prepared"))["draft"]
-        started = await self.ask("start", "started", draft=draft, view=self.view())
+        started = await self.ask("start", "started", draft=draft, view=self.view(), record=self.record)
         self.run, self.grant, self.proof, self.generation = (started[k] for k in ("run", "grant", "proof", "generation"))
         self.link = started["link"]
         self.pulses = asyncio.create_task(self.pulse())

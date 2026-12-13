@@ -82,44 +82,92 @@ pub fn due(data: &Path, now: u64) -> bool {
     }
 }
 
+/// Why a copy was not made, and whether it was for want of room.
+#[derive(Debug)]
+struct Uncopied {
+    why: String,
+    full: bool,
+}
+
+impl Uncopied {
+    fn sql(error: rusqlite::Error) -> Self {
+        Self { why: why(&error), full: data::full(&error) }
+    }
+
+    fn io(error: std::io::Error) -> Self {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        Self { why: error.kind().to_string(), full: matches!(error.kind(), StorageFull | QuotaExceeded) }
+    }
+
+    fn other(why: &str) -> Self {
+        Self { why: why.into(), full: false }
+    }
+
+    /// What is said of it before the data's form is changed: with the room there must be, if it
+    /// was that.
+    fn before_form(self, size: Option<i64>, copies: &Path) -> String {
+        match size.filter(|_| self.full) {
+            Some(size) => format!("{}; it needs {} MB free at {}", self.why, megabytes(size), copies.display()),
+            None => self.why,
+        }
+    }
+}
+
+impl From<Uncopied> for String {
+    fn from(failed: Uncopied) -> Self {
+        failed.why
+    }
+}
+
+/// In whole megabytes, and never less than there are.
+pub fn megabytes(bytes: i64) -> i64 {
+    bytes / 1_000_000 + 1
+}
+
 /// Copies the database open on `source` to `into`, whole: one step of SQLite's copy, checked,
 /// written ahead in nothing, and lasting. Into a file of its own making name, then renamed.
-fn copy(source: &Connection, into: &Path) -> Result<(), String> {
+fn copy(source: &Connection, into: &Path) -> Result<(), Uncopied> {
     let making = into.with_file_name(format!("{MAKING}{}-{}", std::process::id(), into.file_name().and_then(|name| name.to_str()).unwrap_or("copy")));
-    let _ = fs::remove_file(&making);
-    let made = (|| -> Result<(), String> {
+    // Its journal too: SQLite leaves it there when the disk is full.
+    let clear = || {
+        let mut journal = making.clone().into_os_string();
+        journal.push("-journal");
+        let _ = (fs::remove_file(&making), fs::remove_file(journal));
+    };
+    clear();
+    let made = (|| -> Result<(), Uncopied> {
         // Made empty and the owner's alone before SQLite writes a byte to it.
-        crate::store::private::create(&making).map_err(|error| format!("{}", error.kind()))?;
-        let mut target = super::data::connect(&making, rusqlite::OpenFlags::default()).map_err(|error| why(&error))?;
+        crate::store::private::create(&making).map_err(Uncopied::io)?;
+        let mut target = super::data::connect(&making, rusqlite::OpenFlags::default()).map_err(Uncopied::sql)?;
         {
-            let backup = Backup::new(source, &mut target).map_err(|error| why(&error))?;
+            let backup = Backup::new(source, &mut target).map_err(Uncopied::sql)?;
             // All of it in one step: one moment of the data. (Copied in parts, a write between
             // two parts would start the copy again, for as long as writes kept coming.)
-            match backup.step(-1).map_err(|error| why(&error))? {
+            match backup.step(-1).map_err(Uncopied::sql)? {
                 StepResult::Done => {}
-                _ => return Err("the data was in use; it will be tried again".into()),
+                _ => return Err(Uncopied::other("the data was in use; it will be tried again")),
             }
         }
-        let mode: String = target.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0)).map_err(|error| why(&error))?;
+        let mode: String = target.query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0)).map_err(Uncopied::sql)?;
         if !mode.eq_ignore_ascii_case("delete") {
-            return Err("the copy could not be made one file".into());
+            return Err(Uncopied::other("the copy could not be made one file"));
         }
-        let check: String = target.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(|error| why(&error))?;
+        let check: String = target.query_row("PRAGMA quick_check", [], |row| row.get(0)).map_err(Uncopied::sql)?;
         if check != "ok" {
-            return Err("SQLite found the copy damaged".into());
+            return Err(Uncopied::other("SQLite found the copy damaged"));
         }
-        target.close().map_err(|(_, error)| why(&error))?;
-        fs::File::open(&making).and_then(|file| file.sync_all()).map_err(|error| format!("{}", error.kind()))?;
-        crash::point("copy: made").map_err(|error| format!("{}", error.kind()))?;
-        fs::rename(&making, into).map_err(|error| format!("{}", error.kind()))?;
-        crash::point("copy: renamed").map_err(|error| format!("{}", error.kind()))?;
+        target.close().map_err(|(_, error)| Uncopied::sql(error))?;
+        fs::File::open(&making).and_then(|file| file.sync_all()).map_err(Uncopied::io)?;
+        crash::point("copy: made").map_err(Uncopied::io)?;
+        fs::rename(&making, into).map_err(Uncopied::io)?;
+        crash::point("copy: renamed").map_err(Uncopied::io)?;
         if let Some(parent) = into.parent() {
-            fs::File::open(parent).and_then(|folder| folder.sync_all()).map_err(|error| format!("{}", error.kind()))?;
+            fs::File::open(parent).and_then(|folder| folder.sync_all()).map_err(Uncopied::io)?;
         }
         Ok(())
     })();
     if made.is_err() {
-        let _ = fs::remove_file(&making);
+        clear();
     }
     made
 }
@@ -143,7 +191,7 @@ pub fn nightly(data: &Path, now: u64) -> Result<Copy, String> {
     let source = data::open_to_read(&data::place(data), "The data").map_err(failed)?;
     let number = list(data).last().map_or(1, |newest| newest.number.saturating_add(1));
     let path = copies.join(format!("{NIGHTLY}{number:06}-{now}.db"));
-    copy(&source, &path).map_err(failed)?;
+    copy(&source, &path).map_err(|why| failed(why.into()))?;
     prune(data);
     prune_before_forms(data, now);
     Ok(Copy { number, made_at: now, path })
@@ -155,6 +203,11 @@ pub fn prune(data: &Path) {
     for old in all.iter().take(all.len().saturating_sub(KEPT)) {
         let _ = fs::remove_file(&old.path);
     }
+    unmade(data);
+}
+
+/// Removes what a cut copy left.
+fn unmade(data: &Path) {
     if let Ok(entries) = fs::read_dir(folder(data)) {
         for entry in entries.flatten() {
             if entry.file_name().to_str().is_some_and(|name| name.starts_with(MAKING)) {
@@ -192,8 +245,11 @@ fn prune_before_forms(data: &Path, now: u64) {
 pub fn before_form(data: &Path, source: &Connection, form: i64, now: u64) -> Result<PathBuf, String> {
     let failed = |why: String| format!("The data's form was not changed: the copy made first couldn't be made ({why}).");
     let copies = make_folder(data).map_err(failed)?;
+    // A start before this one may have been cut in the middle of its copy: that is room this
+    // one needs, and nothing else copies while the program starts.
+    unmade(data);
     let path = copies.join(format!("{BEFORE_FORM}{}-{form}-{now}.db", form + 1));
-    copy(source, &path).map_err(failed)?;
+    copy(source, &path).map_err(|why| failed(why.before_form(data::size(source).ok(), &copies)))?;
     Ok(path)
 }
 
@@ -231,5 +287,25 @@ pub fn hash(path: &Path) -> std::io::Result<[u8; 32]> {
             return Ok(sum.finalize().into());
         }
         sum.update(&buffer[..read]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Room is asked for where there was none, and for nothing else that went wrong.
+    #[test]
+    fn room_is_asked_for_only_when_there_was_none() {
+        let said = |failed: Uncopied| failed.before_form(Some(2_500_000), Path::new("/data/copies"));
+        let sql = |code: i32| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        for full in [Uncopied::sql(sql(rusqlite::ffi::SQLITE_FULL)), Uncopied::io(std::io::ErrorKind::StorageFull.into())] {
+            let said = said(full);
+            assert!(said.ends_with("; it needs 3 MB free at /data/copies"), "{said}");
+        }
+        for other in [Uncopied::sql(sql(rusqlite::ffi::SQLITE_IOERR)), Uncopied::io(std::io::ErrorKind::PermissionDenied.into()), Uncopied::other("SQLite found the copy damaged")] {
+            let said = said(other);
+            assert!(!said.contains("MB") && !said.is_empty(), "{said}");
+        }
     }
 }

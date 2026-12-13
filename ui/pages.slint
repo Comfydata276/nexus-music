@@ -3,6 +3,7 @@
 import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
+import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
 import { App, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
@@ -3044,6 +3045,16 @@ export component SettingsPage inherits Rectangle {
                                 text: Listening.delete-label;
                                 enabled: Listening.can-delete;
                                 clicked => { Listening.show-delete(); }
+                            }
+                        }
+
+                        if Jam.offered: SettingRow {
+                            title: "Keep a history of my Jams";
+                            detail: "For each Jam you start from this PC, your server keeps " + Keeps.words;
+                            Toggle {
+                                on: Jam.keep-history;
+                                label: "Keep a history of my Jams";
+                                toggled(on) => { Jam.set-keep-history(on); }
                             }
                         }
 

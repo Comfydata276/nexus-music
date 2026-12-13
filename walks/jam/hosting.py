@@ -17,8 +17,10 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -98,7 +100,7 @@ class Copy(Windows):
         left = self.panel_at()[0]
         places = []
         for _, _, y, words in self.panel():
-            said = [w[4].casefold().strip(".,:") for w in words]
+            said = [w[4].casefold().strip(".,:()[]|") for w in words]
             wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
             for at in range(len(said)):
                 end = next((end for end in range(at, len(said)) if re.fullmatch(re.escape(wanted) + r"[\d!il|]*", "".join(said[at:end + 1]))), None)
@@ -731,7 +733,12 @@ async def offline_mode(h):
     await asyncio.sleep(2)
     h.opens(pc)
     h.picture(pc, "15-offline")
-    pc.press("Start a Jam")
+    pc.press("Past Jams")
+    assert pc.says("Offline mode is on"), str([row[0] for row in pc.panel()])
+    h.picture(pc, "15-offline-past")
+    pc.click((pc.panel_at()[0] + 28, pc.panel_at()[1] + 30), "Back")
+    place = pc.find("Past Jams")
+    pc.click((place[0] - 118, place[1]), "Start a Jam")   # (which is too dim to be read)
     await asyncio.sleep(1)
     h.picture(pc, "15-offline-start")
     assert not pc.says("Requests"), "a Jam begun offline"
@@ -742,8 +749,166 @@ async def offline_mode(h):
     return f"the guests hear {max(told, 0):.0f} s after the press; none can be begun while offline; off again, one can"
 
 
+def kept(run):
+    """How many rows the server's data has in each of a history's three tables."""
+    with tempfile.TemporaryDirectory() as folder:
+        tar = subprocess.run(["docker", "run", "--rm", "-v", f"{run.name('data')}:/data:ro", "alpine:3.20", "tar", "-C", "/data", "-cf", "-", "."],
+                             capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
+        with contextlib.closing(sqlite3.connect(next(Path(folder).rglob("nexus.db")))) as data:
+            return tuple(data.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("jams", "jam_people", "jam_events"))
+
+
+def keeps(h, pc, on):
+    """The setting, found and pressed if it is not so already."""
+    def there():
+        return pc.words("Settings", box=(260, 40, 600, 130))
+    if not there():
+        pc.click((974, 32), "Settings")
+    assert wait_for(there, 8, 0.5), "no Settings"
+
+    def row():
+        return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
+    if not row():   # (else Settings is as it was left)
+        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+        assert place, "no Account in Settings"
+        pc.click(place, "Account")
+        time.sleep(1)
+    for _ in range(12):
+        if row():
+            break
+        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+        time.sleep(0.4)
+    assert row(), "no such setting"
+    pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
+    time.sleep(0.6)
+    def is_on():
+        """Switched off, the file names the account that did."""
+        return not pc.settings().get("jam_history_off")
+    h.picture(pc, f"1-setting-{'on' if is_on() else 'off'}")
+    if is_on() is not on:
+        # (Its switch is at the end of the row, which the queue beside it makes shorter.)
+        beside = pc.words("Queue", box=(842, 70, 930, 115))
+        pc.click((790 if beside else 1095, row()[1] + 36), "Keep a history of my Jams")
+        assert until_true(lambda: is_on() is on, 10), "it did not switch"
+        time.sleep(0.5)
+        pc.resize(820, 560)
+        for _ in range(8):
+            place = pc.words("Keep a history of my Jams", box=(240, 60, 820, 400))
+            if place:
+                break
+            pc.cmd("xdotool", "mousemove", "400", "300", "click", "5")
+            time.sleep(0.4)
+        h.picture(pc, f"1-setting-{'on' if on else 'off'}")
+        pc.resize(1143, 746)
+        h.picture(pc, f"1-setting-{'on' if on else 'off'}")
+
+
+@scene
+async def the_history_of_one(h):
+    """What the server keeps of a Jam: seen by its host on either PC, deleted, and not kept at all once
+    that is switched off."""
+    pc = h.pc
+    before = kept(h.run)
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    h.opens(pc)
+    assert pc.says("keeps a history"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "2-start-kept")
+    link = await h.starts(pc)
+    page = (await h.front.ask("GET", link[len(h.front.origin):]))[2]
+    assert b'<p id="kept" class="soft">' in page, "the page does not say that a history is kept"
+    if h.chromium:
+        async with phones(h, link, ["Mia"], sizes=("light",), before="8-the-line"):
+            pass
+    jo, long = await h.guest(link, "Jo"), await h.guest(link, LONG_NAME)
+    for guest, title in ((jo, "Copper Two"), (long, LONG_SONG), (jo, "Copper Three")):
+        same(await h.wants(guest, title), "added", title)
+    pick = next(p["pick"] for p in jo.view["picks"] if p["title"] == "Copper Three")
+    await asyncio.sleep(7)  # (two changes at once, and then one every six seconds)
+    same(await jo.withdraw(pick), "withdrawn", "taken back")
+    pc.key("Escape")
+    pc.key("ctrl+Right", "next")
+    await h.shows(jo, ("playing", "Copper Two", [LONG_SONG]), "the first played")
+    await asyncio.sleep(3)
+    h.opens(pc)
+    pc.resize(1143, 746)
+    h.picture(pc, "3-while-on")
+
+    def newest(copy):
+        """The first of the list, opened."""
+        place = copy.panel_at()
+        copy.click((place[0] + 120, place[1] + 78), "the newest")
+        assert until_true(lambda: copy.says("What was done"), 10), str([row[0] for row in copy.panel()])
+    # The other PC looks at it while it is on: it is not offered to be deleted, and once it has ended
+    # the list there says so.
+    h.opens(h.pc2)
+    h.pc2.press("Past Jams")
+    assert until_true(lambda: h.pc2.says("On now"), 10), str([row[0] for row in h.pc2.panel()])
+    newest(h.pc2)
+    assert h.pc2.says("This Jam is on") and not h.pc2.find("Delete this Jam"), str([row[0] for row in h.pc2.panel()])
+    h.ends(pc)
+    await until("told", lambda: jo.closed)
+    await asyncio.sleep(1)
+    h.pc2.key("Escape", "back to the list")
+    assert until_true(lambda: h.pc2.says("requests") and not h.pc2.says("On now"), 10), str([row[0] for row in h.pc2.panel()])
+    h.pc2.key("Escape", "back to the panel")
+    assert until_true(lambda: h.pc2.says("Before you start"), 5), str([row[0] for row in h.pc2.panel()])
+    await asyncio.sleep(1)
+    after = kept(h.run)
+    same(after[0] - before[0], 1, "one Jam more")
+    assert after[2] - before[2] >= 6, f"{before} and then {after}"
+
+    for copy, name in ((h.pc2, "kitchen"), (pc, "porch")):
+        h.opens(copy)
+        copy.press("Past Jams")
+        assert until_true(lambda: copy.says("requests"), 10), str([row[0] for row in copy.panel()])
+        h.both_sizes(copy, f"4-past-jams-{name}")
+    newest(pc)
+    assert pc.says("Copper Two"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "5-one-jam")
+    pc.press("Delete this Jam")
+    assert wait_for(lambda: pc.asks("Delete this Jam?"), 8, 0.5), "not asked first"
+    h.both_sizes(pc, "6-question")
+    h.agree(pc, "Delete this Jam", "Delete this Jam?")
+    assert until_true(lambda: kept(h.run)[0] == before[0], 10), f"{kept(h.run)}, not {before}"
+    assert until_true(lambda: pc.says("Past Jams"), 8)
+    h.picture(pc, "7-deleted")
+    same(kept(h.run), before, "nothing of it is left")
+    # The other PC has it in its list still.
+    place = h.pc2.panel_at()
+    h.pc2.click((place[0] + 120, place[1] + 78), "the one that is gone")
+    assert until_true(lambda: h.pc2.says("no longer on your server"), 10), str([row[0] for row in h.pc2.panel()])
+    assert not h.pc2.find("Try again") and not h.pc2.find("Delete this Jam"), str([row[0] for row in h.pc2.panel()])
+    h.both_sizes(h.pc2, "7-deleted-elsewhere")
+    h.pc2.key("Escape", "back to the list")
+    h.pc2.key("Escape", "back to the panel")
+    h.pc2.key("Escape", "closed")
+    said = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True, check=True)
+    said = (said.stdout + said.stderr).decode().casefold()
+    assert said and not [word for word in (LONG_NAME[:12], "Copper Two", LONG_SONG[:20], link.rsplit("/", 1)[1]) if word.casefold() in said], "a guest is in the server's output"
+
+    # Switched off: nothing is kept, and the page has no such line.
+    pc.key("Escape", "back to the panel")
+    pc.key("Escape", "closed")
+    await asyncio.to_thread(keeps, h, pc, False)
+    h.opens(pc)
+    assert pc.says("No history of this Jam"), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "2-start-not-kept")
+    link = await h.starts(pc)
+    page = (await h.front.ask("GET", link[len(h.front.origin):]))[2]
+    assert b'<p id="kept" class="soft" hidden>' in page, "the page says that a history is kept"
+    jo = await h.guest(link, "Jo")
+    same(await h.wants(jo, "Copper One"), "added", "asked for")
+    h.ends(pc)
+    await asyncio.sleep(1)
+    same(kept(h.run), before, "nothing was kept")
+    pc.key("Escape")
+    await asyncio.to_thread(keeps, h, pc, True)
+    return f"{after[2] - before[2]} things done and {after[1] - before[1]} people kept; seen on both PCs, deleted on one; switched off nothing is kept and the page does not say so"
+
+
 @contextlib.asynccontextmanager
-async def phones(h, link, names, sizes=("light", "dark")):
+async def phones(h, link, names, sizes=("light", "dark"), before=None):
     """The guests' own page in real browsers, one for each name, joined. Nothing may be asked of
     anybody else, and the browser may complain of nothing."""
     from playwright.async_api import async_playwright
@@ -754,6 +919,8 @@ async def phones(h, link, names, sizes=("light", "dark")):
         there = []
         for number, name in enumerate(names):
             phone = await Phone(browser, sizes[number % len(sizes)], h.shots, said, calls).open(link)
+            if before:
+                await phone.look(before)
             await phone.join(name)
             await phone.says("You're in as")
             there.append(phone)

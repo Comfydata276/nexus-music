@@ -3235,6 +3235,8 @@ impl Controller {
         let carried = self.legacy_folder();
         let cleared = chrono::Utc::now().timestamp();
         self.history_cleared_at.set(cleared);
+        // The Jams went with it on the server.
+        self.forget_past_jams();
         // Fence released exchanges already on their way before clearing the local copy.
         self.let_go();
         self.history.borrow_mut().clear();
@@ -5078,6 +5080,7 @@ impl Controller {
         page.set_preamp(config::PREAMPS.iter().position(|preamp| (preamp.1 - settings.eq_preamp).abs() < 0.1).unwrap_or(1) as i32);
         page.set_mono(settings.mono);
         page.set_scrobble(settings.scrobble);
+        self.show_keeps_jams(&settings);
         page.set_equalizer(settings.equalizer);
         page.set_eq_gains(ModelRc::new(VecModel::from(settings.eq_gains.to_vec())));
         page.set_eq_labels(ModelRc::new(VecModel::from(

@@ -25,6 +25,8 @@ use zeroize::Zeroize;
 
 use crate::accounts::{check::Checked, rows, setup};
 use crate::accounts::session::{Accounts, Answer, refused};
+use crate::jam::Jams;
+use crate::live::Config as LiveConfig;
 use crate::store::keeper::Keeper;
 
 mod overview;
@@ -41,11 +43,14 @@ pub(crate) struct Calls {
     overview_slots: Arc<overview::Slots>,
     pub budget: u64,
     recap_allowance: u64,
+    pub jams: Option<Arc<Jams>>,
 }
 
+/// `live`: the lines are on, and with them the calls that go with them; the Jams' own with Jams.
 pub(crate) fn router(
-    base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64, recap_allowance: u64, sharing: bool,
+    base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64, recap_allowance: u64, live: Option<&LiveConfig>,
 ) -> Router {
+    let jams = live.and_then(|live| live.jams.clone());
     let calls = Calls {
         accounts,
         public_origin,
@@ -54,6 +59,7 @@ pub(crate) fn router(
         overview_slots: Arc::default(),
         budget,
         recap_allowance,
+        jams: jams.clone(),
     };
     let routes = Router::new()
         .route(events::SEND_PATH, post(send))
@@ -67,7 +73,8 @@ pub(crate) fn router(
         .route(crate::diag::SEND_PATH, post(crate::diag::send))
         .route(crate::diag::LIST_PATH, post(crate::diag::list))
         .route(crate::diag::ADMIN_PATH, post(crate::diag::admin));
-    let routes = if sharing { crate::record::routes(routes) } else { routes };
+    let routes = if live.is_some() { crate::record::routes(routes) } else { routes };
+    let routes = if jams.is_some() { crate::jam::history::routes(routes) } else { routes };
     base.merge(routes.with_state(calls))
 }
 
@@ -510,7 +517,8 @@ async fn delete(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> 
         let hash = bearer(&calls, &headers)?;
         let request = secret_body(body, account::read::<DeleteListeningData>).map_err(|_| Refusal::Malformed)?;
         let accounts = calls.accounts.clone();
-        answer(calls.accounts.desk.ask(move |keeper| {
+        let desk = accounts.clone();
+        answer(desk.desk.ask(move |keeper| {
             let now = (accounts.clock)();
             let (_, device, mut account) = signed_in(keeper, &request.head, &hash)?;
             target(account.state(), request.change.account, request.change.target_revision)?;
@@ -518,6 +526,9 @@ async fn delete(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> 
             account.request(request.head.restore, keeper.clock(now), |turn| turn.delete_history(Bearer { device, hash: &hash, grant }))
                 .apply(|effects| keeper.persist(effects, &[], now)).map_err(unavailable)?.map_err(said)?;
             let receipt = receipt(keeper, account.state())?;
+            if let Some(jams) = &calls.jams {
+                jams.erased(account.state().id);
+            }
             publish_recent(&accounts, &receipt);
             result(Reply::Done { result: SignedOut {}, receipt }, account::encode)
         }).await)

@@ -10,11 +10,11 @@ fn envelope(inside: &str) -> Vec<u8> {
 
 #[test]
 fn the_words_of_the_document_are_the_words_on_the_wire() {
-    let start = FromHost::Start(app::Start { ask: 2, draft: crate::nexus::jam::ids::DraftId::from_bytes([10; 16]), view: HostView { state: Playing::Playing, now: playing(3), ..waiting_view() } });
+    let start = FromHost::Start(app::Start { ask: 2, draft: crate::nexus::jam::ids::DraftId::from_bytes([10; 16]), view: HostView { state: Playing::Playing, now: playing(3), ..waiting_view() }, record: Some(1) });
     let text = String::from_utf8(start.encode().unwrap().bytes().to_vec()).unwrap();
     assert_eq!(text, concat!(
         r#"{"v":1,"start":{"ask":2,"draft":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","view":{"revision":1,"clock":1000,"library":1,"search":true,"state":"playing","#,
-        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[]}}}"#,
+        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[]},"record":1}}"#,
     ));
     assert_eq!(FromHost::read(text.as_bytes()), Ok(start.clone()));
     // Through the line and back, the line reading none of it.
@@ -22,6 +22,11 @@ fn the_words_of_the_document_are_the_words_on_the_wire() {
     assert!(frame.bytes().starts_with(br#"{"jam":{"v":1,"start":{"#));
     let Ok(ClientFrame::Jam(carried)) = ClientFrame::read(frame.bytes()) else { panic!("a Jam frame") };
     assert_eq!(FromHost::read(carried.bytes()), Ok(start));
+
+    let end = FromHost::End(app::EndRun { ask: 3, run: RunId::from_bytes([1; 16]), record: None, last: Some(7) });
+    assert_eq!(std::str::from_utf8(end.encode().unwrap().bytes()).unwrap(),
+        r#"{"v":1,"end":{"ask":3,"run":"01010101010101010101010101010101","record":null,"last":7}}"#);
+    assert!(FromHost::read(&envelope(r#""end":{"ask":3,"run":"01010101010101010101010101010101","record":null}"#)).is_err());
 
     let add = FromGuest::Add(guest::Add { n: 1, run: RunId::from_bytes([1; 16]), generation: 1, handle: handle(2) });
     assert_eq!(std::str::from_utf8(add.encode().unwrap().bytes()).unwrap(),
@@ -233,6 +238,26 @@ fn a_picture_is_exactly_its_size() {
     assert!(cover(text.clone()));
     for bad in [text[1..].to_owned(), format!("{text}A"), text.replacen('/', "=", 1), text.replacen('/', "-", 1), String::new()] {
         assert!(!cover(bad));
+    }
+}
+
+/// A word that a newer version has written into a history is read as one, and the rest of the
+/// page with it.
+#[test]
+fn a_word_of_a_newer_version_in_a_history_is_read() {
+    use crate::nexus::jam::history::{Did, Gone, past::{Done, Person}};
+    use crate::nexus::wire::Value;
+    let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
+    let done = |what: &str| Done::read(&raw(&format!(
+        r#"{{"n":1,"at_ms":5,"what":{what},"actor":null,"participant":null,"name":null,"title":null,"artist":null,"before":null,"after":null}}"#,
+    )));
+    let person = |gone: &str| Person::read(&raw(&format!(r#"{{"participant":1,"name":"Sam","joined_ms":5,"gone_ms":6,"gone":{gone}}}"#)));
+    assert_eq!(done(r#""played""#).unwrap().what, Did::Played);
+    assert_eq!(done(r#""danced""#).unwrap().what, Did::Other);
+    assert_eq!(person(r#""left""#).unwrap().gone, Some(Gone::Left));
+    assert_eq!(person(r#""carried_off""#).unwrap().gone, Some(Gone::Other));
+    for bad in [r#""""#, "1", "{}"] {
+        assert!(done(bad).is_err() && person(bad).is_err(), "{bad}");
     }
 }
 

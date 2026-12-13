@@ -9,7 +9,7 @@ use crate::nexus::jam::host::pace::{HELD_BACK_AT, JAM_IN_ALL, Kind, Pace};
 use crate::nexus::jam::host::{Ahead, Blocked, Carry, Current, Do, Host, Measure, NotStarted, Queue, Ready, Seat as Place};
 use crate::nexus::line::MAX_MESSAGES_PER_SECOND;
 
-fn track(id: &str) -> Track {
+pub(super) fn track(id: &str) -> Track {
     Track {
         id: format!("id-{id}"), title: format!("Title {id}"), artist: format!("Artist {id}"), album: format!("Private album {id}"), cover_art: format!("art-{id}"),
         duration: 200, ..Track::default()
@@ -18,12 +18,14 @@ fn track(id: &str) -> Track {
 
 /// The host's player: its queue from the beginning, and the place in it.
 #[derive(Default)]
-struct Deck {
-    entries: Vec<Track>,
-    at: usize,
+pub(super) struct Deck {
+    pub(super) entries: Vec<Track>,
+    pub(super) at: usize,
     turn: u64,
     /// The next edit it is asked for cannot be made.
-    stuck: bool,
+    pub(super) stuck: bool,
+    /// The app hears of the queue without a song before it hears that the song was taken out.
+    pub(super) tells_first: bool,
     /// It says that it made the next, and did not.
     lies: bool,
 }
@@ -33,7 +35,7 @@ impl Deck {
         self.entries.iter().skip(self.at + 1).take_while(|entry| entry.queued).count()
     }
 
-    fn facts(&self) -> Queue {
+    pub(super) fn facts(&self) -> Queue {
         Queue {
             now: self.entries.get(self.at).map(|song| Current { turn: self.turn, song: song.clone() }),
             ahead: self.entries.iter().skip(self.at + 1).map(|song| Ahead { mark: song.request, id: song.id.clone(), queued: song.queued }).collect(),
@@ -45,7 +47,7 @@ impl Deck {
         self.entries.splice(at..at, songs.into_iter().map(|song| Track { queued: true, ..song }));
     }
 
-    fn turn_to(&mut self, at: usize) {
+    pub(super) fn turn_to(&mut self, at: usize) {
         (self.at, self.turn) = (at, self.turn + 1);
         self.entries[at].queued = false;
     }
@@ -64,20 +66,22 @@ impl Deck {
     }
 }
 
-struct Party {
-    rig: Rig,
-    host: Host,
-    deck: Deck,
+pub(super) struct Party {
+    pub(super) rig: Rig,
+    pub(super) host: Host,
+    pub(super) deck: Deck,
     library: Vec<Track>,
     index: u64,
     /// When each message of any kind went on the host's line.
-    line: Vec<Time>,
+    pub(super) line: Vec<Time>,
     /// Every Jam message the host sent, as text.
-    sent: Vec<String>,
+    pub(super) sent: Vec<String>,
     /// What the host's screen was told.
-    news: Vec<Do>,
+    pub(super) news: Vec<Do>,
     /// The server's answers are lost on the way.
-    deaf: bool,
+    pub(super) deaf: bool,
+    /// Its Jams keep a history.
+    pub(super) recorded: bool,
     act: u64,
 }
 
@@ -91,14 +95,14 @@ fn random() -> impl FnMut(&mut [u8]) -> bool {
 }
 
 impl Party {
-    fn idle() -> Self {
+    pub(super) fn idle() -> Self {
         let nowhere = || Link::parse(&format!("{ORIGIN}/jam/{}", "0".repeat(48))).unwrap();
         let rig = Rig {
             hall: Hall::new(ORIGIN).unwrap(), world: World::default(), now: 1_000_000, who: who(1), run: RunId::from_bytes([0; 16]),
-            proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(),
+            proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(), kept: Vec::new(), record: None,
         };
         let mut party = Self {
-            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0,
+            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0, recorded: false,
         };
         party.library = ["A", "B", "C", "D", "E", "F", "G", "H", "X1", "X2"].map(track).into();
         party.host.indexed(Some(7));
@@ -107,14 +111,14 @@ impl Party {
     }
 
     /// A Jam begun in silence.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut party = Self::idle();
         party.start();
         party
     }
 
     /// One begun while A plays, with C next on the album and B queued by hand.
-    fn playing() -> Self {
+    pub(super) fn playing() -> Self {
         let mut party = Self::idle();
         party.play(&["A", "C"]);
         party.queue("B");
@@ -122,15 +126,15 @@ impl Party {
         party
     }
 
-    fn start(&mut self) {
-        self.host.start(self.rig.now);
+    pub(super) fn start(&mut self) {
+        self.host.start(self.recorded, self.rig.now);
         self.pass(4_000);
         self.rig.link = self.host.link().expect("started").clone();
         self.settle();
     }
 
     /// Everything said is heard and answered, until nothing more may go at this moment.
-    fn pump(&mut self) {
+    pub(super) fn pump(&mut self) {
         loop {
             let mut still = true;
             while let Some(said) = self.host.next(self.rig.now) {
@@ -158,7 +162,7 @@ impl Party {
     }
 
     /// Time passes, with each deadline met as it comes on both sides.
-    fn pass(&mut self, ms: Time) {
+    pub(super) fn pass(&mut self, ms: Time) {
         let until = self.rig.now + ms;
         loop {
             self.pump();
@@ -168,7 +172,7 @@ impl Party {
             }
             self.rig.now = due.max(self.rig.now + 1);
             let effects = self.rig.hall.tick(self.rig.now, &mut self.rig.world);
-            self.rig.seen.extend(effects);
+            self.rig.saw(effects);
             let todo = self.host.tick(self.rig.now);
             self.perform(todo);
         }
@@ -176,11 +180,11 @@ impl Party {
         self.pump();
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.pass(2_000);
     }
 
-    fn perform(&mut self, todo: Vec<Do>) {
+    pub(super) fn perform(&mut self, todo: Vec<Do>) {
         for what in todo {
             let now = self.rig.now;
             let more = match what {
@@ -195,6 +199,10 @@ impl Party {
                 Do::Take { edit, mark } => {
                     let at = self.deck.entries.iter().position(|entry| entry.request == mark);
                     at.map(|at| self.deck.take_out(at));
+                    if self.deck.tells_first {
+                        let todo = self.host.player(self.deck.facts(), false, false, now);
+                        self.perform(todo);
+                    }
                     self.host.edited(edit, at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
                 }
                 Do::Search { query, text } => {
@@ -227,11 +235,11 @@ impl Party {
     // ----- What the host does at the player ---
 
     /// The host plays this list from its first song.
-    fn play(&mut self, ids: &[&str]) {
+    pub(super) fn play(&mut self, ids: &[&str]) {
         self.put(ids.iter().map(|id| track(id)).collect());
     }
 
-    fn put(&mut self, mut songs: Vec<Track>) {
+    pub(super) fn put(&mut self, mut songs: Vec<Track>) {
         let Carry { first, songs: carried } = self.host.carry(&songs[0]);
         songs[0].request = first;
         songs.splice(1..1, carried);
@@ -243,7 +251,7 @@ impl Party {
     }
 
     /// It sounds, and the judge says so.
-    fn sounds(&mut self) {
+    pub(super) fn sounds(&mut self) {
         self.act += 1;
         let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
         self.perform(todo);
@@ -255,24 +263,24 @@ impl Party {
         self.settle();
     }
 
-    fn queue(&mut self, id: &str) {
+    pub(super) fn queue(&mut self, id: &str) {
         self.deck.queue_up(vec![track(id)]);
         self.changed();
     }
 
     /// The queue was changed by hand.
-    fn changed(&mut self) {
+    pub(super) fn changed(&mut self) {
         let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
         self.perform(todo);
         self.settle();
     }
 
-    fn next(&mut self) {
+    pub(super) fn next(&mut self) {
         self.deck.turn_to(self.deck.at + 1);
         self.sounds();
     }
 
-    fn jump(&mut self, mark: u64) {
+    pub(super) fn jump(&mut self, mark: u64) {
         let at = self.deck.entries.iter().position(|entry| entry.request == mark).expect("in the queue");
         let entry = self.deck.entries.remove(at);
         let to = if at == self.deck.at { at } else { self.deck.at + 1 };
@@ -282,7 +290,7 @@ impl Party {
     }
 
     /// Nobody plays any more.
-    fn falls_silent(&mut self) {
+    pub(super) fn falls_silent(&mut self) {
         self.rig.fact(Fact::Seat(None));
         for todo in [self.host.player(self.deck.facts(), false, false, self.rig.now), self.host.seated(Place::Nobody, self.rig.now)] {
             self.perform(todo);
@@ -292,13 +300,13 @@ impl Party {
 
     // ----- What a guest does ---
 
-    fn join(&mut self, name: &str) -> Guest {
+    pub(super) fn join(&mut self, name: &str) -> Guest {
         let guest = self.rig.join(name);
         self.settle();
         guest
     }
 
-    fn look(&mut self, guest: &mut Guest, text: &str) -> Vec<guest::Matches> {
+    pub(super) fn look(&mut self, guest: &mut Guest, text: &str) -> Vec<guest::Matches> {
         self.rig.seen.clear();
         guest.search += 1;
         self.rig.say(guest.conn, FromGuest::Search(guest::Ask { n: guest.search, text: Typed::new(text) }));
@@ -306,12 +314,12 @@ impl Party {
         told(&self.rig.seen, guest.conn).into_iter().filter_map(|told| if let ToGuest::Matches(it) = told { Some(it) } else { None }).collect()
     }
 
-    fn handle(&mut self, guest: &mut Guest, id: &str) -> Handle {
+    pub(super) fn handle(&mut self, guest: &mut Guest, id: &str) -> Handle {
         let found = self.look(guest, &format!("Title {id}"));
         found[0].found.iter().find(|song| song.title == shown(&format!("Title {id}"))).expect("found").handle
     }
 
-    fn ask(&mut self, guest: &mut Guest, said: impl FnOnce(u64, &Welcome) -> FromGuest) -> Outcome {
+    pub(super) fn ask(&mut self, guest: &mut Guest, said: impl FnOnce(u64, &Welcome) -> FromGuest) -> Outcome {
         self.rig.seen.clear();
         guest.n += 1;
         let said = said(guest.n, &guest.welcome);
@@ -320,21 +328,21 @@ impl Party {
         *outcomes(&told(&self.rig.seen, guest.conn)).last().expect("an outcome")
     }
 
-    fn take(&mut self, guest: &mut Guest, handle: Handle) -> Outcome {
+    pub(super) fn take(&mut self, guest: &mut Guest, handle: Handle) -> Outcome {
         self.ask(guest, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle }))
     }
 
-    fn add(&mut self, guest: &mut Guest, id: &str) -> Outcome {
+    pub(super) fn add(&mut self, guest: &mut Guest, id: &str) -> Outcome {
         let handle = self.handle(guest, id);
         self.take(guest, handle)
     }
 
-    fn take_back(&mut self, guest: &mut Guest, pick: SongId) -> Outcome {
+    pub(super) fn take_back(&mut self, guest: &mut Guest, pick: SongId) -> Outcome {
         self.ask(guest, |n, it| FromGuest::Withdraw(guest::TakeBack { n, run: it.run, generation: it.generation, pick }))
     }
 
     /// What everybody is shown now.
-    fn view(&mut self, guest: &Guest) -> View {
+    pub(super) fn view(&mut self, guest: &Guest) -> View {
         self.pass(1_100);
         self.rig.seen.clear();
         self.rig.say(guest.conn, FromGuest::Read(guest::Read { n: None })).into_iter()
@@ -342,7 +350,7 @@ impl Party {
     }
 
     /// The song and the requests as a guest reads them, with who asked.
-    fn board(&mut self, guest: &Guest) -> String {
+    pub(super) fn board(&mut self, guest: &Guest) -> String {
         let view = self.view(guest);
         let short = |title: &Shown, name: &Option<Label>| {
             format!("{}{}", title.as_str().trim_start_matches("Title "), name.as_ref().map_or(String::new(), |name| format!("({})", name.as_str())))
@@ -351,7 +359,7 @@ impl Party {
         format!("{now}: {}", view.picks.iter().map(|pick| short(&pick.title, &pick.name)).collect::<Vec<_>>().join(" "))
     }
 
-    fn pick(&mut self, guest: &Guest, title: &str) -> SongId {
+    pub(super) fn pick(&mut self, guest: &Guest, title: &str) -> SongId {
         let view = self.view(guest);
         view.picks.iter().find(|pick| pick.title == shown(&format!("Title {title}"))).expect("waiting").pick
     }
@@ -1218,15 +1226,15 @@ fn start_says_what_is_in_its_way() {
 fn a_start_is_never_asked_twice_and_one_with_no_answer_leaves_no_jam() {
     // Its answer is lost. What was made is found and ended, and the host is told once.
     let mut party = Party::idle();
-    party.host.start(party.rig.now);
-    party.host.start(party.rig.now);
+    party.host.start(false, party.rig.now);
+    party.host.start(false, party.rig.now);
     let Some(FromHost::Prepare(prepare)) = party.host.next(party.rig.now) else { panic!() };
     assert!(party.host.next(party.rig.now).is_none());
     party.rig.host(FromHost::Prepare(prepare));
     party.pump();
     assert!(party.rig.live());
     let mut party = Party::idle();
-    party.host.start(party.rig.now);
+    party.host.start(false, party.rig.now);
     while !party.rig.hall.host_of(party.rig.who.account).is_some() {
         let said = party.host.next(party.rig.now).expect("prepare, then start");
         let is_start = matches!(said, FromHost::Start(_));
@@ -1260,17 +1268,17 @@ fn a_start_is_never_asked_twice_and_one_with_no_answer_leaves_no_jam() {
 fn a_start_the_server_refuses_or_never_hears_comes_to_nothing() {
     let mut party = Party::idle();
     party.rig.fact(Fact::Seat(Some(seat(2, 1, true))));
-    party.host.start(party.rig.now);
+    party.host.start(false, party.rig.now);
     party.pump();
     assert!(matches!(party.news[..], [Do::NotStarted(NotStarted::Refused(app::Why::OtherDevice))]));
     let mut party = Party::idle();
     party.deaf = true;
-    party.host.start(party.rig.now);
+    party.host.start(false, party.rig.now);
     party.pass(30_000);
     assert!(matches!(party.news[..], [Do::NotStarted(NotStarted::NoAnswer)]) && !party.host.is_starting());
     // The line went with it.
     let mut party = Party::idle();
-    party.host.start(party.rig.now);
+    party.host.start(false, party.rig.now);
     let todo = party.host.disconnected(party.rig.now);
     assert!(matches!(todo[..], [Do::NotStarted(NotStarted::NoAnswer)]));
 }
@@ -1650,7 +1658,7 @@ impl Party {
         party.play(&["A", "C"]);
         party.queue("B");
         party.library = (0..60).map(|number| track(&format!("{number:02}"))).collect();
-        party.host.start(party.rig.now);
+        party.host.start(false, party.rig.now);
         let Some(FromHost::Prepare(it)) = party.host.next(party.rig.now) else { panic!("prepare") };
         party.host.told(ToHost::Prepared(app::Prepared { ask: it.ask, draft: DraftId::from_bytes([1; 16]), mode: Mode::Playing, within_ms: 30_000 }), party.rig.now);
         let Some(FromHost::Start(it)) = party.host.next(party.rig.now) else { panic!("start") };
@@ -1898,7 +1906,7 @@ fn every_song_has_a_number_of_its_own() {
     let on = |turn: u64, id: &str| Queue { now: Some(Current { turn, song: track(id) }), ahead: Vec::new() };
     host.player(on(0, "A"), true, false, 0);
     host.measured(Measure { position_ms: 0, sounding: true, at: 0 }, 0);
-    host.start(0);
+    host.start(false, 0);
     let Some(FromHost::Prepare(it)) = host.next(0) else { panic!("prepare") };
     host.told(ToHost::Prepared(app::Prepared { ask: it.ask, draft: DraftId::from_bytes([1; 16]), mode: Mode::Playing, within_ms: 30_000 }), 0);
     let Some(FromHost::Start(it)) = host.next(0) else { panic!("start") };
@@ -1959,7 +1967,7 @@ fn what_ends_a_start_is_said() {
     ] {
         let mut party = Party::idle();
         assert!(party.host.happened(event, party.rig.now).is_empty(), "nothing was being begun");
-        party.host.start(party.rig.now);
+        party.host.start(false, party.rig.now);
         let todo = party.host.happened(event, party.rig.now);
         assert!(matches!(todo[..], [Do::NotStarted(NotStarted::Over(it))] if it == why));
         assert!(!party.host.is_starting() && party.host.happened(event, party.rig.now).is_empty());

@@ -19,7 +19,7 @@ GitHub's API are all stand-ins or refusals on 127.0.0.1, under made-up names
 
 1. **Bring-up** (about 10 s for the servers): a self-signed front certificate; a library of
    twelve made-up songs (three albums, each song a steady tone that names it); Navidrome
-   (`deluan/navidrome:0.64.2`) scanning it; the Nexus backend from an existing image (form 9,
+   (`deluan/navidrome:0.64.2`) scanning it; the Nexus backend from an existing image (form 10,
    `NEXUS_LINKING=on`), set up with an admin and the walk account; the gate, the pacer and the
    live-line tap as user units; the nginx front.
 2. **Windows**: a copy of a template Wine home, the exe started under Xvfb in a container with
@@ -372,18 +372,34 @@ NEXUS_SLICE=<slice> walks/jam/hosting.py --windows <portable exe, built --one-ho
 
 Two copies of the app under Wine on one account, the kit's own servers with Jams on behind the proxy
 block `server/README.md` gives, and scripted guests; with `--chromium` the guests' page in browsers
-as wide as a phone too (Playwright for Python must be importable). Fourteen scenes: begun in silence,
+as wide as a phone too (Playwright for Python must be importable). Fifteen scenes: begun in silence,
 beside a paused queue, a change of album here and from the other PC, a song the music server
 refuses, the volume keys held beside five guests, the music moved away, people and links, the line
 away, the app quit, guests answered while the window asks, is dragged and is unseen, Offline mode,
-two guests with the page itself through a whole Jam, and five pages searching beside a held key. It says PASS or FAIL for each, then how long a request took to be shown and the
-busiest second on an app's line. The panel is read off the screen, so a word the reading misses
+two guests with the page itself through a whole Jam, five pages searching beside a held key, and the
+history of one Jam: seen on both PCs, deleted, and not kept once that is switched off. It says PASS or
+FAIL for each, then how long a request took to be shown and the busiest second on an app's line. The panel is read off the screen, so a word the reading misses
 fails a scene that was right: its picture is in the folder. `--keep` leaves all of it up, and the
 next call finds it; `--down` takes it away.
 
 `walks/jam/without.py --windows <portable exe> --against <an older one> --image <backend image>`
 runs both against a server that offers no Jams, and passes if nothing of a Jam is seen, sent or
 asked for and both open the line with the same headers.
+
+### The server's data brought to form 10: `walks/jam/form.py`
+
+`walks/jam/form.py --old <image of a form 9 server> --new <image>` makes a data file of 1.3 GB with the
+older server, and has the newer one change it: whole, cut off in the copy that is made first, cut off at
+sixty moments of the change itself, with no room for the copy, with room for it and none for the change, and the older server on the new
+file. It says how large an evening of a Jam is. It needs 6 GB of disk for a minute, and takes all of it away.
+
+### Going back, and a copy put back: `walks/jam/back.py`
+
+`walks/jam/back.py --old <image of a form 9 server> --new <image>` takes both images through what
+`server/README.md` says under "Updating, and going back", with made-up people and plays: an update, going
+back by hand with those very steps, what each device then sees (signed out, its plays sent again, one
+whose deleted history is held), updated again; and the newer server's `put-back` from the older one's
+nightly copy. It prints each step with its time and the servers' logs. Ten seconds.
 
 ## Not covered (still a walk by an agent)
 

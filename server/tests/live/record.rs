@@ -373,7 +373,7 @@ async fn send_events(rig: &Rig, who: usize, life: u64, events: &[Placed]) -> (ev
     done(account::read_reply(status, &body).unwrap())
 }
 
-async fn history_grant(rig: &Rig, who: usize, request_id: RequestId) -> DeleteListeningData {
+pub(super) async fn history_grant(rig: &Rig, who: usize, request_id: RequestId) -> DeleteListeningData {
     let who = &rig.devices[who];
     let (id, device) = (who.account, who.device);
     let hash = Fingerprint::of(who.bearer.expose_bytes());
@@ -396,7 +396,7 @@ async fn history_grant(rig: &Rig, who: usize, request_id: RequestId) -> DeleteLi
     }).await.unwrap()
 }
 
-async fn change_account(rig: &Rig, who: usize, change: impl FnOnce(&mut nexus_core::nexus::kept::AccountState) + Send + 'static) {
+pub(super) async fn change_account(rig: &Rig, who: usize, change: impl FnOnce(&mut nexus_core::nexus::kept::AccountState) + Send + 'static) {
     let id = rig.devices[who].account;
     rig.accounts.desk.ask(move |keeper| {
         let loaded = keeper.load(id.get()).unwrap();

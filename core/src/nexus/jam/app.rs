@@ -4,6 +4,7 @@
 
 use super::form::{Says, Upto, exact, sure, whole};
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
+use super::text::Track;
 use super::limits::*;
 use super::text::{Label, Query, Shown};
 use crate::nexus::wire::{self, BadMessage, Fields, Message, Value, WireBody};
@@ -126,7 +127,13 @@ pub(super) fn fit<T: Serialize>(max: usize, it: &mut T, mut cut: impl FnMut(&mut
 }
 
 object!(Ask { ask: u64 } check(it) { whole(&[it.ask]) });
-object!(Start { ask: u64, draft: DraftId, view: HostView } check(it) { whole(&[it.ask]) });
+object!(
+    /// `record` is the number of the words about a history that the host was shown
+    /// ([`super::history::NOTICE`]), and that one is to be kept. Null: none is, whatever the host
+    /// chooses later.
+    Start { ask: u64, draft: DraftId, view: HostView, record: Option<u64> }
+    check(it) { whole(&[it.ask, it.record.unwrap_or(1)])?; sure(it.record != Some(0)) }
+);
 object!(Attach { ask: u64, run: RunId, proof: Proof, view: HostView } check(it) { whole(&[it.ask]) });
 object!(Publish { run: RunId, grant: u64, view: HostView });
 object!(Pulse { run: RunId, grant: u64, revision: u64, clock: u64 } check(it) { whole(&[it.revision, it.clock]) });
@@ -145,9 +152,46 @@ object!(
         sure(it.library <= WHOLE_MAX && it.found.iter().flat_map(|found| found.iter()).all(|song| handles.insert(song.handle)))
     }
 );
+words!(
+    /// What only the host knows of a song in a Jam that is recorded.
+    Noted {
+        /// The library's number for a song a guest added.
+        Number => "number",
+        /// The host moved a request in the list.
+        Moved => "moved",
+        /// The host took a request off it.
+        HostRemoved => "host_removed",
+        /// It sounded.
+        Played => "played",
+        /// It was left long before its end, or never sounded.
+        Skipped => "skipped",
+    }
+);
+object!(
+    /// `by` is the guest who asked for it, if one did. The places are in the list of requests,
+    /// from 1, and only a move has them.
+    Note { what: Noted, pick: SongId, song: Option<Track>, title: Shown, artist: Shown, by: Option<u64>, before: Option<u64>, after: Option<u64> }
+    check(it) {
+        whole(&[it.by.unwrap_or(1), it.before.unwrap_or(1), it.after.unwrap_or(1)])?;
+        let places = it.before.is_some() && it.after.is_some();
+        sure(it.by != Some(0) && places == (it.what == Noted::Moved) && (places || it.before.is_none() && it.after.is_none()))
+    }
+);
+object!(
+    /// Several at once, as they happened. `n` is the number of the first: one that is missing
+    /// shows.
+    Record { run: RunId, n: u64, notes: Upto<Note, NOTES_IN_ONE> }
+    check(it) { whole(&[it.n])?; sure(it.n != 0 && !it.notes.is_empty()) }
+);
 object!(Remove { ask: u64, run: RunId, participant: u64 } check(it) { whole(&[it.ask]) });
 object!(Replace { ask: u64, run: RunId, generation: u64 } check(it) { whole(&[it.ask]) });
-object!(EndRun { ask: u64, run: RunId } check(it) { whole(&[it.ask]) });
+object!(
+    /// With the last there is for the history, if one is kept: there will be no other message.
+    /// `last` is the number of the newest note there has been, 0 with none: by it the server
+    /// knows whether it has them all. Null: the host has no history of this Jam, or lost it.
+    EndRun { ask: u64, run: RunId, record: Option<Record>, last: Option<u64> }
+    check(it) { whole(&[it.ask, it.last.unwrap_or(0)])?; sure(it.record.as_ref().is_none_or(|record| record.run == it.run)) }
+);
 
 words!(
     /// Why the host did not do it.
@@ -176,6 +220,7 @@ says!(
         Applied(Applied) => "applied",
         Refused(Refused) => "refused",
         Matches(Matches) => "matches",
+        Record(Record) => "record",
         Remove(Remove) => "remove",
         Replace(Replace) => "replace",
         End(EndRun) => "end",
@@ -253,6 +298,10 @@ object!(Done { ask: u64, run: RunId });
 object!(Replaced { ask: u64, run: RunId, generation: u64, link: Link });
 object!(No { ask: Option<u64>, why: Why });
 object!(Over { run: RunId, why: Ending });
+object!(
+    /// Something of the history could not be written, and it will say that it is not whole.
+    Incomplete { run: RunId }
+);
 
 words!(
     /// Why the host was refused.
@@ -285,6 +334,8 @@ words!(
         Car => "car",
         Quiet => "quiet",
         TwelveHours => "twelve_hours",
+        /// The host deleted their listening data, and the history of this Jam with it.
+        Erased => "erased",
     }
 );
 
@@ -303,6 +354,7 @@ says!(
         Replaced(Replaced) => "replaced",
         No(No) => "no",
         Over(Over) => "over",
+        Incomplete(Incomplete) => "incomplete",
     }
 );
 

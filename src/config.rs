@@ -139,6 +139,11 @@ pub struct Settings {
     /// (0 or negative). Tagged songs are usually turned down by about this much.
     pub untagged_db: f32,
     pub scrobble: bool,
+    /// Who has switched off, on this PC, that the server keeps a history of each Jam they start
+    /// here, by their folder's name (`Controller::account`): it is each person's own choice, and on for
+    /// everyone who has made none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub jam_history_off: std::collections::BTreeSet<String>,
     /// Whether the queue panel is showing. (Named apart from the old `queue_open`, which was
     /// never saved, so the panel starts open for everyone.)
     pub queue_panel: bool,
@@ -254,6 +259,7 @@ impl Default for Settings {
             level_mode: 0,
             untagged_db: -6.0,
             scrobble: true,
+            jam_history_off: Default::default(),
             queue_panel: true,
             crossfade: 0.0,
             gapless: true,
@@ -1264,6 +1270,30 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"link_my_devices":false,"sync":false}"#).unwrap();
         let saved = serde_json::to_value(settings).unwrap();
         assert!(saved.get("link_my_devices").is_none());
+    }
+
+    /// An older version and this one read each other's file: to either the other's choice of
+    /// Jams is nothing, and no other setting is the worse for it.
+    #[test]
+    fn who_keeps_no_history_of_jams_is_of_no_matter_to_an_older_version() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // From before there was a choice, and from a version that had one for everybody.
+        for older in [r#"{"volume":0.3}"#, r#"{"volume":0.3,"jam_history":false}"#] {
+            assert!(read(older).jam_history_off.is_empty() && read(older).volume == 0.3);
+        }
+        let mut settings = Settings { volume: 0.3, ..Default::default() };
+        let plain = serde_json::to_value(&settings).unwrap();
+        assert!(plain.get("jam_history_off").is_none(), "nothing of it is written where nobody chose");
+        settings.jam_history_off.insert("nexus-7-aa".into());
+        let mut chosen = serde_json::to_value(&settings).unwrap();
+        assert_eq!(chosen["jam_history_off"], serde_json::json!(["nexus-7-aa"]));
+        assert!(read(&chosen.to_string()).jam_history_off.contains("nexus-7-aa"));
+        // What an older one is given is its own file and a name it does not know, which any
+        // version passes over.
+        let list = chosen.as_object_mut().unwrap().remove("jam_history_off").unwrap();
+        assert_eq!(chosen, plain);
+        chosen["not_known_here"] = list;
+        assert_eq!(read(&chosen.to_string()).volume, 0.3);
     }
 
     #[test]

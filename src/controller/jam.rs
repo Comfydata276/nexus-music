@@ -1,6 +1,9 @@
 //! The Jam this app hosts, at the window: what the player did is told to the rules
 //! (`crate::jam`), the changes they ask for are made to the queue on this thread, and the panel
 //! shows how things stand. With a server that offers no Jams none of it is shown or reached.
+//! What became of the Jams before is in [`past`].
+
+mod past;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -35,13 +38,14 @@ pub(crate) struct JamSide {
     account: Cell<Option<u64>>,
     people: Rc<VecModel<ui::JamPerson>>,
     picks: Rc<VecModel<ui::JamPick>>,
+    past: past::Reading,
 }
 
 impl Default for JamSide {
     fn default() -> Self {
         Self {
             seat: Cell::default(), queue: Cell::default(), changing: Cell::default(), editing: Cell::default(), question: Cell::default(), ticks: Cell::default(),
-            shown: RefCell::default(), account: Cell::default(), people: Rc::default(), picks: Rc::default(),
+            shown: RefCell::default(), account: Cell::default(), people: Rc::default(), picks: Rc::default(), past: Default::default(),
         }
     }
 }
@@ -51,7 +55,14 @@ impl Controller {
         let jam = self.ui.global::<ui::Jam>();
         jam.set_people(ModelRc::from(self.jam.people.clone()));
         jam.set_picks(ModelRc::from(self.jam.picks.clone()));
-        jam.on_opened(|| { super::with(|ctl| ctl.jam_look()); });
+        jam.on_set_keep_history(|on| { super::with(|ctl| ctl.keep_jams(on)); });
+        self.wire_past_jams();
+        jam.on_opened(|| {
+            super::with(|ctl| {
+                ctl.forget_past_jams();
+                ctl.jam_look();
+            });
+        });
         jam.on_start(|| { super::with(Controller::jam_start); });
         jam.on_choose_device(|| {
             super::with(|ctl| {
@@ -103,14 +114,38 @@ impl Controller {
         self.jam_stands(generation, generation.is_some() && crate::link::one_host() && crate::nexus::jams_offered());
     }
 
+    /// Whether the server keeps a history of the Jams the person signed in starts here. Their
+    /// own choice: another's on this PC says nothing of it.
+    fn keeps_jams(&self, settings: &crate::config::Settings) -> bool {
+        !settings.jam_history_off.contains(&*self.folder.borrow())
+    }
+
+    pub(super) fn show_keeps_jams(&self, settings: &crate::config::Settings) {
+        self.ui.global::<ui::Jam>().set_keep_history(self.keeps_jams(settings));
+    }
+
+    fn keep_jams(&self, on: bool) {
+        let who = self.folder.borrow().clone();
+        if who.is_empty() {
+            return;
+        }
+        self.change_setting(true, |settings| {
+            if on { settings.jam_history_off.remove(&who) } else { settings.jam_history_off.insert(who) };
+        });
+    }
+
     fn jam_stands(&self, generation: Option<u64>, offered: bool) {
         let before = self.jam.account.replace(generation);
         let jam = self.ui.global::<ui::Jam>();
+        self.show_keeps_jams(&self.settings.borrow());
         if jam.get_offered() != offered {
             jam.set_offered(offered);
             if !offered {
                 jam.set_open(false);
             }
+        }
+        if before != generation || !offered {
+            self.forget_past_jams();
         }
         if crate::jam::is_on() && (before != generation || !offered) {
             crate::jam::happened(match generation {
@@ -181,7 +216,7 @@ impl Controller {
         self.ui.global::<ui::Jam>().set_pane(SHARE);
         self.jam.queue.set(self.queue_number.get());
         self.jam.changing.set(false);
-        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get());
+        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get(), self.keeps_jams(&self.settings.borrow()));
     }
 
     // ----- What the player did ---------------------------------------------------------------
@@ -292,6 +327,7 @@ impl Controller {
                 self.jam_show();
                 self.ui.global::<ui::Jam>().set_trouble(not_started_words(why).into());
             }
+            Do::Incomplete => self.toast_note("Jam history incomplete. The Jam and your music go on."),
             Do::Unconfirmed => self.toast_note("Your server didn't answer in time. Check the Jam panel for how things stand, and try again if you need to."),
             // (Done away from the window.)
             Do::Search { .. } | Do::Cover { .. } => {}
@@ -346,6 +382,9 @@ impl Controller {
         }
         if !now.on && before.on {
             jam.set_pane(SHARE);
+        }
+        if now.on != before.on {
+            self.past_jams_again();
         }
         self.jam_look();
     }
@@ -464,6 +503,7 @@ fn over_words(why: Ending) -> Option<&'static str> {
         Ending::Quiet => "Your Jam has ended: nothing had played for 15 minutes.",
         Ending::TwelveHours => "Your Jam has ended after 12 hours. You can start another.",
         Ending::HostLost => "Your Jam has ended: the connection to your server was lost.",
+        Ending::Erased => "Your Jam has ended: your listening history was deleted, and this Jam’s with it.",
         _ => "Your Jam has ended.",
     })
 }
@@ -538,6 +578,8 @@ mod tests {
         ctl: &'a Rc<Controller>,
         library: Vec<Song>,
         view: Option<HostView>,
+        /// What was said of a history as the last Jam was started.
+        record: Option<u64>,
         op: u64,
         link: Link,
     }
@@ -551,7 +593,8 @@ mod tests {
             let said = pass(self.ctl, &self.library, ms);
             for word in &said {
                 match word {
-                    FromHost::Start(app::Start { view, .. }) | FromHost::Publish(app::Publish { view, .. }) | FromHost::Applied(app::Applied { view, .. })
+                    FromHost::Start(app::Start { view, record, .. }) => (self.view, self.record) = (Some(view.clone()), *record),
+                    FromHost::Publish(app::Publish { view, .. }) | FromHost::Applied(app::Applied { view, .. })
                         | FromHost::Refused(app::Refused { view: Some(view), .. }) => self.view = Some(view.clone()),
                     _ => {}
                 }
@@ -653,7 +696,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0,
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         server.starts();
@@ -854,6 +897,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The setting, as it stands when a Jam is started, and nothing after.
+    #[test]
+    fn a_history_is_asked_for_as_the_setting_stands_at_start() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-history")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let jam = ctl.ui.global::<ui::Jam>();
+        let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
+        ctl.play_songs(songs.clone(), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: songs, view: None, record: None, op: 0, link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        let notes = |said: &[FromHost]| said.iter().filter(|word| matches!(word, FromHost::Record(_)) || matches!(word, FromHost::End(end) if end.record.is_some())).count();
+        assert!(ctl.keeps_jams(&ctl.settings.borrow()), "kept, unless it is switched off");
+        for (at_start, after) in [(true, false), (false, true)] {
+            jam.invoke_set_keep_history(at_start);
+            server.starts();
+            assert_eq!(server.record, at_start.then_some(nexus_core::nexus::jam::history::NOTICE));
+            jam.invoke_set_keep_history(after);
+            let mut noted = 0;
+            for _ in 0..2 {
+                ctl.next_track_here();
+                ctl.jam_player();
+                crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
+                noted += notes(&server.pass(3_000));
+            }
+            jam.invoke_end();
+            ctl.prompt_confirmed("");
+            noted += notes(&server.pass(200));
+            assert_eq!(noted > 0, at_start, "{noted}");
+            assert!(!crate::jam::is_on());
+            assert_eq!(ctl.keeps_jams(&ctl.settings.borrow()), after);
+            ctl.play_songs(server.library.clone(), 0, "", false);
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// "Play first request" beside an album that is paused, pressed as people press.
     #[test]
     fn play_first_request_keeps_what_was_paused_whatever_else_is_on() {
@@ -868,7 +953,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let (jam, toast) = (ctl.ui.global::<ui::Jam>(), ctl.ui.global::<ui::Toast>());
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0,
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let paused = |server: &mut Server<'_>, ids: &[&str], at: usize| {
@@ -1001,7 +1086,7 @@ mod tests {
             settle();
         };
         (jam.set_offered(true), jam.set_on(true), jam.set_open(true), jam.set_pane(2));
-        // The keyboard on the cross of the first request: past End and the three pieces.
+        // The keyboard on the cross of the first request: past Past Jams, End and the three pieces.
         let to_a_cross = || {
             jam.set_open(true);
             show(&[pick(1), pick(2)]);
@@ -1009,7 +1094,7 @@ mod tests {
             settle();
             let tabs = (0..200).find(|_| { key(Key::Tab.into()); jam.get_has_keys() });
             assert!(tabs.is_some(), "the panel is never come to");
-            (0..4).for_each(|_| key(Key::Tab.into()));
+            (0..5).for_each(|_| key(Key::Tab.into()));
             let before = cleared.get();
             key(Key::Return.into());
             assert_eq!(cleared.get(), before + 1, "on a cross");
@@ -1162,7 +1247,9 @@ mod tests {
         assert!(drawn("none-again") == before);
         (jam.set_on(true), jam.set_here(3), jam.set_link("https://nexus.example.test/jam/a1".into()), jam.set_away(true));
         assert!(drawn("none-still") == before);
-        (jam.set_on(false), jam.set_here(0), jam.set_away(false), jam.set_offered(true));
+        (jam.set_on(false), jam.set_here(0), jam.set_away(false), jam.set_past(1));
+        assert!(drawn("none-past") == before);
+        (jam.set_past(0), jam.set_offered(true));
         assert!(drawn("start-elsewhere") != before);
         jam.set_trouble("Your server didn't answer, so no Jam was started. Try again.".into());
         assert!(drawn("start-trouble") != before);
@@ -1179,7 +1266,30 @@ mod tests {
         for (width, height) in [(820.0, 560.0), (1143.0, 746.0)] {
             window.set_size(slint::LogicalSize::new(width, height));
             jam.set_on(false);
-            let mut seen = vec![drawn("start")];
+            // What is kept is said both ways before Start; and what was, beside a Jam or not.
+            jam.set_keep_history(false);
+            let mut seen = vec![drawn("start-not-kept")];
+            jam.set_keep_history(true);
+            seen.push(drawn("start"));
+            jam.set_past(1);
+            seen.push(drawn("past-none"));
+            ctl.jam.past.jams.set_vec((0..9).map(|at| ui::PastJam {
+                jam: format!("{at:032x}").into(), when: format!("Sat {} Dec, 9:24 pm", 20 - at).into(),
+                about: if at == 0 { "On now · 2 people · 3 requests" } else { "Incomplete · 3 hr 12 min · 12 people · 48 requests" }.into(), on: at == 0,
+            }).collect::<Vec<_>>());
+            seen.push(drawn("past"));
+            (jam.set_past(2), jam.set_past_title("Sat 20 Dec, 9:24 pm".into()), jam.set_past_about("3 hr 12 min · 2 people · 3 requests".into()));
+            let line = |kind, first: &str, second: &str| ui::PastLine { kind, first: first.into(), second: second.into() };
+            let (person, event) = (|name: &str, when: &str| line(1, name, when), |when: &str, words: &str| line(2, when, words));
+            ctl.jam.past.lines.set_vec(vec![line(0, "People", ""), person("Jo (1)", "9:24 pm to 11:40 pm, there at the end"), person("Wilhelmina Featherstoneh", "9:31 pm to 9:58 pm, sent out by a new link"), line(0, "What was done", ""), event("9:25 pm", "Jo (1) asked for “Glass Lantern” by Juniper Static"), event("10:07 pm", &format!("Played “{long}” by Juniper Static, asked for by Wilhelmina Featherstoneh"))]);
+            seen.push(drawn("past-one"));
+            (jam.set_past_trouble("Your server didn’t answer. Try again.".into()), jam.set_past_again(true));
+            seen.push(drawn("past-trouble"));
+            ctl.jam.past.lines.set_vec(vec![]);
+            (jam.set_past_trouble("".into()), jam.set_past_again(false), jam.set_past_gone(true));
+            seen.push(drawn("past-gone"));
+            ctl.forget_past_jams();
+            assert_eq!(jam.get_past_jams().row_count() + jam.get_past_lines().row_count(), 0);
             (jam.set_on(true), jam.set_here(2), jam.set_link(link.as_str().into()), jam.set_code(code(&link).unwrap()));
             same_rows(&ctl.jam.people, people_rows(&people));
             same_rows(&ctl.jam.picks, pick_rows(&picks));

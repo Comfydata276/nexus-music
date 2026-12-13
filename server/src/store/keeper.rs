@@ -526,6 +526,7 @@ impl Keeper {
             changes.push(Change::Install { number: *number, rows, apart, at });
             Self::tidied(*number, &rows.account, &mut changes);
         }
+        changes.push(Change::DropOldJams);
         self.apply_changes(&changes, at).map_err(|error| Refused(data_failed(&error)))?;
         let held = installs.iter().filter(|(_, rows, _)| rows.account.history_held).count();
         // Then the store as C3r loads the two now: they agree from here (what loading takes

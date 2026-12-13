@@ -5,6 +5,7 @@ use super::app::{self, Change, Ending, HostView, Mode, Playing, ToHost, Unsent};
 use super::form::Upto;
 use super::guest::{self, Closing, Outcome, State, ToGuest};
 use super::hall::{ConnId, Counters, Effect, Reach};
+use super::history::{Entry, Gone, History};
 use super::ids::{Digest, Handle, Pixels, RunId, SongId};
 use super::life::Life;
 use super::limits::*;
@@ -83,6 +84,8 @@ pub(super) struct Room {
     people: u64,
     tell_people: bool,
     cover_to: Vec<ConnId>,
+    /// None: this Jam keeps no history, and never will.
+    pub history: Option<History>,
 }
 
 /// What every step is given: the time, what it may ask of the caller, and where what is to be
@@ -106,7 +109,7 @@ impl Turn<'_> {
 impl Room {
     /// `view` has been found to fit the seat, and to credit nobody.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(account: AccountId, run: RunId, proof: Digest, link: Digest, grant: Grant, life: Life, view: HostView, now: Time) -> Self {
+    pub fn new(account: AccountId, run: RunId, proof: Digest, link: Digest, grant: Grant, life: Life, view: HostView, history: Option<History>, now: Time) -> Self {
         Self {
             account,
             run,
@@ -134,12 +137,22 @@ impl Room {
             people: 0,
             tell_people: false,
             cover_to: Vec::new(),
+            history,
         }
     }
 
     pub fn host(&self, turn: &mut Turn<'_>, say: ToHost) {
         if !self.life.lost() {
             turn.out.push(Effect::Host { account: self.account, place: self.grant.place, say });
+        }
+    }
+
+    /// Have this written, if there is anything to write.
+    fn keep(&mut self, turn: &mut Turn<'_>, what: impl FnOnce(&mut History) -> Option<Entry>) {
+        if let Some(history) = &mut self.history
+            && let Some(entry) = what(history)
+        {
+            turn.out.push(Effect::Keep { account: self.account, jam: history.jam, entry });
         }
     }
 
@@ -240,6 +253,12 @@ impl Room {
             self.people += 1;
             self.host(turn, ToHost::People(app::People { run: self.run, n: self.people, people: self.roster() }));
         }
+        if !self.life.lost()
+            && let Some(history) = self.history.as_mut().filter(|history| history.holed && !history.told)
+        {
+            history.told = true;
+            self.host(turn, ToHost::Incomplete(app::Incomplete { run: self.run }));
+        }
     }
 
     pub fn due(&self, now: Time) -> Time {
@@ -279,7 +298,8 @@ impl Room {
 
     /// Take the host's newer state, which [`Room::credited`] has been asked about. One out of
     /// order is dropped.
-    fn absorb(&mut self, view: HostView, now: Time) -> bool {
+    fn absorb(&mut self, turn: &mut Turn<'_>, view: HostView) -> bool {
+        let now = turn.now;
         self.life.heard(now);
         if view.revision <= self.view.revision || !self.credited(&view) {
             return false;
@@ -288,6 +308,14 @@ impl Room {
             self.cover = None;
         }
         self.clock = (view.clock, now);
+        // What a guest asked for is seen in the state, whichever message brought it and however
+        // often the line was lost on the way.
+        if let Some(now) = &view.now && let Some(by) = now.by {
+            self.keep(turn, |history| history.added(now.song, by, &now.title, &now.artist, None));
+        }
+        for (place, pick) in (1..).zip(view.picks.iter()) {
+            self.keep(turn, |history| history.added(pick.pick, pick.by, &pick.title, &pick.artist, Some(place)));
+        }
         self.view = view;
         self.view_at = now;
         self.show = true;
@@ -316,7 +344,7 @@ impl Room {
         }
         // The same revision again is the same state, said to be so under this grant.
         let same = view.revision == self.view.revision;
-        if self.absorb(view, turn.now) || same {
+        if self.absorb(turn, view) || same {
             self.grant.prove(grant);
         }
     }
@@ -356,8 +384,12 @@ impl Room {
             // It says done, and its own list says otherwise.
             _ => Outcome::Unknown,
         };
+        if outcome == Outcome::Withdrawn {
+            let gone = self.view.picks.iter().find(|pick| pick.pick == applied.pick).map(|pick| (pick.title.clone(), pick.artist.clone()));
+            self.keep(turn, |history| history.withdrawn(applied.pick, from.participant, gone));
+        }
         // The state first, so that the guest's list already has it when it is told.
-        if self.absorb(applied.view, turn.now) {
+        if self.absorb(turn, applied.view) {
             self.publish(turn);
         }
         self.tell(turn, from, outcome);
@@ -367,7 +399,7 @@ impl Room {
         self.life.heard(turn.now);
         let Some((out, _)) = self.changes.answered(refused.op) else { return };
         if let Some(view) = refused.view
-            && self.absorb(view, turn.now)
+            && self.absorb(turn, view)
         {
             self.publish(turn);
         }
@@ -378,9 +410,27 @@ impl Room {
     pub fn attach(&mut self, turn: &mut Turn<'_>, place: crate::nexus::line::PlaceId, seat: Option<Seat>, view: HostView) {
         self.life.line_back(turn.now);
         self.grant.attach(place, seat);
-        self.absorb(view, turn.now);
+        self.absorb(turn, view);
         self.grant.prove(self.grant.number());
         (self.show, self.tell_people) = (true, true);
+        // It may have been told on the line that went.
+        self.history.as_mut().map(|history| history.told = false);
+    }
+
+    /// What only the host knows, for the history.
+    pub fn noted(&mut self, turn: &mut Turn<'_>, record: app::Record) {
+        self.life.heard(turn.now);
+        let last = self.last_participant;
+        let Some(history) = &mut self.history else { return };
+        let (account, jam) = (self.account, history.jam);
+        turn.out.extend(history.noted(record, |by| by <= last).into_iter().map(|entry| Effect::Keep { account, jam, entry }));
+    }
+
+    /// The host's own end, and the number of the last it had for the history.
+    pub fn ended(&mut self, last: Option<u64>) {
+        if let Some(history) = &mut self.history {
+            history.ended(last);
+        }
     }
 
     /// Something happened to the host's line or seat. `Some` ends the run.
@@ -412,7 +462,8 @@ impl Room {
         // A credited name stays its first owner's for as long as a pick shows it.
         let shown: Vec<u64> = credits(&self.view).collect();
         let name = name.free(self.credits.iter().filter(|(by, _)| self.members.contains_key(by) || shown.contains(by)).map(|(_, name)| name));
-        self.credits.insert(participant, name);
+        self.credits.insert(participant, name.clone());
+        self.keep(turn, |history| history.joined(participant, name));
         self.members.insert(participant, Member::new(proof.digest(), conn, turn.now));
         self.forget_names();
         self.welcome(turn, conn, participant, proof);
@@ -470,7 +521,7 @@ impl Room {
 
     /// No longer a member, by any connection or proof. What it asked for and is not yet sent
     /// is dropped; picks already in the list stay, with its name.
-    pub fn remove(&mut self, turn: &mut Turn<'_>, participant: u64, why: Closing) -> Option<Option<ConnId>> {
+    pub fn remove(&mut self, turn: &mut Turn<'_>, participant: u64, why: Gone) -> Option<Option<ConnId>> {
         self.recall(turn, Outcome::Changed, |from| from.participant == participant);
         self.changes.drop_waiting(|waiting| waiting.from.participant == participant);
         if let Some(search) = self.searches.newer(participant) {
@@ -478,8 +529,14 @@ impl Room {
         }
         let member = self.members.remove(&participant)?;
         if let Some(conn) = member.conn {
-            turn.close(conn, why);
+            turn.close(conn, match why {
+                Gone::Left | Gone::NotBack => Closing::Left,
+                Gone::Removed => Closing::Removed,
+                Gone::LinkReplaced => Closing::LinkReplaced,
+                Gone::Ended | Gone::Other => Closing::Ended,
+            });
         }
+        self.keep(turn, |history| history.gone(participant, why));
         (self.show, self.tell_people) = (true, true);
         Some(member.conn)
     }
@@ -488,12 +545,22 @@ impl Room {
     pub fn replace_link(&mut self, turn: &mut Turn<'_>, link: Digest) -> Vec<ConnId> {
         self.generation += 1;
         self.link = link;
+        self.keep(turn, History::link_replaced);
         let members: Vec<u64> = self.members.keys().copied().collect();
-        members.into_iter().filter_map(|participant| self.remove(turn, participant, Closing::LinkReplaced).flatten()).collect()
+        members.into_iter().filter_map(|participant| self.remove(turn, participant, Gone::LinkReplaced).flatten()).collect()
     }
 
     /// The run is over: nothing of it is to be sent on.
-    pub fn over(&mut self, turn: &mut Turn<'_>) -> Vec<ConnId> {
+    pub fn over(&mut self, turn: &mut Turn<'_>, why: Ending) -> Vec<ConnId> {
+        // A history that was deleted has no end. Those who are there are gone with it; one whose
+        // place was only held for them went before.
+        if why != Ending::Erased {
+            let away: Vec<u64> = self.members.iter().filter(|(_, member)| member.conn.is_none()).map(|(&participant, _)| participant).collect();
+            for participant in away {
+                self.keep(turn, |history| history.gone(participant, Gone::NotBack));
+            }
+        }
+        self.keep(turn, |history| history.over(why).filter(|_| why != Ending::Erased));
         if let Some(out) = self.changes.out() {
             self.take_back(turn, Unsent::Change(out.op));
         }
@@ -748,7 +815,7 @@ impl Room {
         }
         let gone: Vec<u64> = self.members.iter().filter(|(_, member)| member.until.is_some_and(|until| now >= until)).map(|(participant, _)| *participant).collect();
         for participant in gone {
-            self.remove(turn, participant, Closing::Left);
+            self.remove(turn, participant, Gone::NotBack);
         }
     }
 }

@@ -11,6 +11,7 @@ mod form;
 pub mod app;
 pub mod guest;
 pub mod hall;
+pub mod history;
 pub mod host;
 pub mod ids;
 pub mod life;
@@ -24,8 +25,13 @@ pub mod text;
 pub use form::Upto;
 pub use hall::{Effect, Hall, Reach, Who};
 
-/// What a server that serves Jams says in its `hello`.
-pub const HAS_JAMS: &str = "jams";
+/// What a server that serves Jams says in its `hello`, and an app that can host one looks for.
+/// Another word whenever what the two say to each other changes: each then passes over the word
+/// of an older or a newer one, and shows nothing of Jams.
+pub const HAS_JAMS: &str = "jams2";
+/// The words there have been before it.
+#[cfg(test)]
+pub(super) const HAD_JAMS: &[&str] = &["jams"];
 /// The app adds this header, with [`JAM_VALUE`], to the opening of its line. Only together
 /// with `X-Nexus-Host: 1`.
 pub const JAM_HEADER: &str = "X-Nexus-Jam";

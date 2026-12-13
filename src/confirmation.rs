@@ -7,7 +7,8 @@ pub(crate) enum Message<'a> {
     CacheLimit { kept: u64, limit: u64 },
     SignOut { pending: usize },
     ForceOut,
-    DeleteHistory,
+    /// `jams`: the server offers Jams, and keeps what was hosted.
+    DeleteHistory { jams: bool },
     DeletePlaylist(&'a str),
     DeleteMix(&'a str),
     DeletePreset(&'a str),
@@ -43,7 +44,11 @@ impl Message<'_> {
                 format!("Your saved queue and local recent history are cleared{stopped}. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in.")
             }
             Self::ForceOut => "This ends that device’s session immediately. This PC stays signed in, and the other device can sign in again.".into(),
-            Self::DeleteHistory => "This deletes listening history and app activity, including search words, for your account across all your devices. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.".into(),
+            Self::DeleteHistory { jams } => format!(
+                "This deletes listening history and app activity, including search words{}, for your account across all your devices.{} This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights.",
+                if jams { " and the history of the Jams you hosted" } else { "" },
+                if jams { " A Jam that is on ends, if a history of it is being kept." } else { "" },
+            ),
             Self::DeletePlaylist(name) => format!("This deletes “{name}” and its song list from your music server. This can't be undone. The songs stay in your library."),
             Self::DeleteMix(name) => format!("This deletes “{name}” and its saved rules. This can't be undone. Your library and playlists stay."),
             Self::DeletePreset(name) => format!("This deletes the saved preset “{name}”. This can't be undone. Your current equaliser settings stay."),
@@ -160,7 +165,8 @@ mod tests {
     fn destructive_questions_explain_what_is_lost_and_what_stays() {
         for (message, expected) in [
             (Message::ForceOut, "This ends that device’s session immediately. This PC stays signed in, and the other device can sign in again."),
-            (Message::DeleteHistory, "This deletes listening history and app activity, including search words, for your account across all your devices. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights."),
+            (Message::DeleteHistory { jams: true }, "This deletes listening history and app activity, including search words and the history of the Jams you hosted, for your account across all your devices. A Jam that is on ends, if a history of it is being kept. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights."),
+            (Message::DeleteHistory { jams: false }, "This deletes listening history and app activity, including search words, for your account across all your devices. This can't be undone. Your library and downloads stay, and backups can retain this history for seven nights."),
             (Message::DeletePlaylist("Paper"), "This deletes “Paper” and its song list from your music server. This can't be undone. The songs stay in your library."),
             (Message::DeleteMix("Paper"), "This deletes “Paper” and its saved rules. This can't be undone. Your library and playlists stay."),
             (Message::DeletePreset("Paper"), "This deletes the saved preset “Paper”. This can't be undone. Your current equaliser settings stay."),
@@ -230,9 +236,9 @@ mod guard_callers {
             // for, through `clear_listening_history_of` (the whole clear of what is in hand when
             // it is that account's, or that account's files alone once it is not): done, or done
             // and signed out since. The controller's two are its test (F1: the account in hand,
-            // carried over or fresh, and another account's).
+            // carried over or fresh, and another account's), and the Jams' one is its test.
             (".clear_history_in_hand(", &[("src/controller.rs", 1)]),
-            (".clear_listening_history_of(", &[("src/controller.rs", 2), ("src/listening.rs", 2)]),
+            (".clear_listening_history_of(", &[("src/controller.rs", 2), ("src/controller/jam/past.rs", 1), ("src/listening.rs", 2)]),
             (".clear_upcoming_here(", &[("src/link.rs", 1), ("src/playback.rs", 1)]),
             ("LinkPress::Clear(", &[("src/playback.rs", 2)]),
         ];

@@ -155,6 +155,8 @@ def main():
     words.add_argument("--image", default="")
     words.add_argument("--shots", type=Path)
     asked = words.parse_args()
+    if asked.shots:
+        asked.shots.mkdir(parents=True, exist_ok=True)
     new, old = (one(exe, what, asked.image, asked.shots) for exe, what in ((asked.windows, "new"), (asked.against, "old")))
     faults = [f"seen of a Jam: {place}" for place in new["seen"]]
     for kind, name in (("headers", "opening"), ("said", "message"), ("words", "word in a message"), ("asked", "address")):

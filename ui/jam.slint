@@ -24,6 +24,22 @@ export struct JamPick {
     by-mark: string,
 }
 
+// One Jam of before, in the list; one who was there; and one thing that was done.
+export struct PastJam {
+    jam: string,
+    when: string,
+    about: string,
+    on: bool,
+}
+
+// A line of what one Jam left. 0: the name of what comes under it; 1: one who was there, and
+// when; 2: the time, and what was done.
+export struct PastLine {
+    kind: int,
+    first: string,
+    second: string,
+}
+
 export global Jam {
     // The server of the account signed in offers Jams: with any other nothing here is shown.
     in-out property <bool> offered;
@@ -55,6 +71,8 @@ export global Jam {
     in property <int> gone;
     // The keyboard is on something in the panel, or on the strip.
     in-out property <bool> has-keys;
+    // It is on the strip.
+    in-out property <bool> strip-keys;
     callback opened();
     callback start();
     callback choose-device();
@@ -63,6 +81,38 @@ export global Jam {
     callback remove(number: string);
     callback clear(pick: string);
     callback play-first(pick: string);
+
+    // The server keeps a history of each Jam started here (Settings, Account).
+    in property <bool> keep-history;
+    callback set-keep-history(on: bool);
+    // The Jams of before, in the place of all else in the panel: 0 not shown, 1 all, 2 one.
+    in property <int> past;
+    in property <[PastJam]> past-jams;
+    in property <string> past-title;
+    in property <string> past-about;
+    in property <bool> past-on;
+    in property <[PastLine]> past-lines;
+    in property <bool> past-more-there;
+    in property <bool> past-busy;
+    in property <string> past-trouble;
+    // What was read last was not answered, and can be asked for again.
+    in property <bool> past-again;
+    // The one looked at is on the server no more.
+    in property <bool> past-gone;
+    // Rises when what the keyboard may be on goes from them: it is on "Back" then.
+    in property <int> past-moved;
+    callback open-past();
+    callback open-one(jam: string);
+    callback past-more();
+    callback past-back();
+    callback delete-one();
+}
+
+// What a history keeps and who can read it: said beside the setting, to which the words before
+// Start point. With
+// other words here the number the server keeps of them is another (`history::NOTICE`).
+export global Keeps {
+    out property <string> words: "when it started and ended, guests’ nicknames and when they came and went, who asked for or took back which song, and what played. Whoever runs your server can read it.";
 }
 
 // Who else sees the link: said before Start, and beside the link and its code.
@@ -375,6 +425,13 @@ component StartPane inherits Rectangle {
                         font-size: 13px;
                         wrap: word-wrap;
                     }
+                    // (In sight in the lowest window, with nothing scrolled.)
+                    Text {
+                        text: Jam.keep-history ? "Your server keeps a history of this Jam, and whoever runs it can read it. You can switch that off in Settings." : "No history of this Jam is kept.";
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
                     Text {
                         text: "Anyone with the link can search every song title in your library.";
                         color: Theme.text;
@@ -417,12 +474,217 @@ component StartPane inherits Rectangle {
         }
         if !Jam.elsewhere: HorizontalLayout {
             alignment: start;
+            spacing: 8px;
             JamButton {
                 primary: true;
                 busy: Jam.starting;
                 enabled: Jam.blocked == "" && !Jam.starting;
                 text: Jam.starting ? "Starting…" : "Start a Jam";
                 clicked => { Jam.start(); }
+            }
+            JamButton {
+                text: "Past Jams";
+                clicked => { Jam.open-past(); }
+            }
+        }
+        if Jam.elsewhere: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: "Past Jams";
+                clicked => { Jam.open-past(); }
+            }
+        }
+    }
+}
+
+// One thing the server says in place of a list, and what is at the list's end.
+component PastFoot inherits VerticalLayout {
+    in property <bool> nothing;
+    in property <string> none;
+    spacing: 8px;
+    padding-top: 6px;
+    if Jam.past-busy: Text {
+        text: "Reading…";
+        color: Theme.faint;
+        font-size: 13px;
+    }
+    // (Beside one Jam with much in it, it is said where it is in sight.)
+    if !Jam.past-busy && Jam.past-trouble != "" && (root.nothing || Jam.past == 1): Text {
+        text: Jam.past-trouble;
+        color: Theme.danger;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    if !Jam.past-busy && Jam.past-trouble == "" && root.nothing: Text {
+        text: root.none;
+        // (What became of the one that was pressed is no hint.)
+        color: Jam.past-gone ? Theme.text : Theme.faint;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    // (It stays while it is answered, and the keyboard with it.)
+    if Jam.past-again || Jam.past-more-there: HorizontalLayout {
+        alignment: start;
+        JamButton {
+            height: 34px;
+            compact: true;
+            text: Jam.past-again ? "Try again" : "Show more";
+            clicked => { Jam.past-more(); }
+        }
+    }
+}
+
+component PastRow inherits Rectangle {
+    in property <PastJam> past;
+    height: 50px;
+    border-radius: 8px;
+    background: touch.has-hover || keys.has-focus ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent-bright;
+    accessible-role: button;
+    accessible-label: root.past.when + ", " + root.past.about;
+    accessible-action-default => { Jam.open-one(root.past.jam); }
+
+    keys := FocusScope {
+        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-lost(reason) => { Jam.has-keys = false; }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                Jam.open-one(root.past.jam);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { Jam.open-one(root.past.jam); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.past.when;
+                color: Theme.text;
+                font-size: 14px;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Text {
+                text: root.past.about;
+                color: root.past.on ? Theme.accent-bright : Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.chevron-right;
+                size: 16px;
+                tint: Theme.faint;
+            }
+        }
+    }
+}
+
+component PastPane inherits Scrolls {
+    for past in Jam.past-jams: PastRow { past: past; }
+    PastFoot {
+        nothing: Jam.past-jams.length == 0;
+        none: Jam.keep-history ? "No Jams yet. Once you have hosted one, it is listed here." : "No Jams here. Keeping a history of your Jams is switched off in Settings, under Account.";
+    }
+}
+
+component PastHeading inherits Text {
+    height: 30px;
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 600;
+    vertical-alignment: bottom;
+}
+
+component PastEntry inherits VerticalLayout {
+    in property <PastLine> line;
+    padding-bottom: 4px;
+    if root.line.kind == 0: PastHeading { text: root.line.first; }
+    if root.line.kind == 1: Text {
+        text: root.line.first;
+        color: Theme.text;
+        font-size: 14px;
+        overflow: elide;
+    }
+    if root.line.kind == 1: Text {
+        text: root.line.second;
+        color: Theme.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+    if root.line.kind == 2: HorizontalLayout {
+        spacing: 8px;
+        Text {
+            width: 58px;
+            text: root.line.first;
+            color: Theme.faint;
+            font-size: 12px;
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.line.second;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component OnePane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        if !Jam.past-gone: Text {
+            text: Jam.past-about;
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        Scrolls {
+            for line in Jam.past-lines: PastEntry { line: line; }
+            PastFoot {
+                nothing: Jam.past-lines.length == 0;
+                none: Jam.past-gone ? "This Jam is no longer on your server." : "Nobody joined, and nothing was asked for.";
+            }
+        }
+
+        if !Jam.past-gone: Rectangle { height: 1px; background: Theme.line; }
+        if Jam.past-trouble != "" && Jam.past-lines.length > 0: Text {
+            text: Jam.past-trouble;
+            color: Theme.danger;
+            font-size: 13px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+        if Jam.past-on: Note { text: "This Jam is on. Once it has ended it can be deleted here."; }
+        if !Jam.past-on && !Jam.past-gone: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: "Delete this Jam";
+                enabled: !Jam.past-busy;
+                clicked => { Jam.delete-one(); }
             }
         }
     }
@@ -624,6 +886,29 @@ component PicksPane inherits Rectangle {
     }
 }
 
+// The one thing that is there as long as a Jam of before is looked at, so it is where the
+// keyboard goes when what it was on is gone.
+component PastBack inherits VerticalLayout {
+    alignment: center;
+    property <int> moved: Jam.past-moved;
+    function take-keys() {
+        if Jam.has-keys && !Jam.strip-keys {
+            back.focus();
+        }
+    }
+    init => { self.take-keys(); }
+    changed moved => { self.take-keys(); }
+
+    back := IconButton {
+        keyboard: true;
+        icon: Icons.chevron-left;
+        label: "Back";
+        clicked => { Jam.past-back(); }
+        keys-gained => { Jam.has-keys = true; }
+        keys-lost => { Jam.has-keys = false; }
+    }
+}
+
 export component JamPanel inherits Rectangle {
     in property <bool> over;
     background: Theme.panel;
@@ -643,16 +928,30 @@ export component JamPanel inherits Rectangle {
         HorizontalLayout {
             height: 36px;
             spacing: 8px;
+            if Jam.past != 0: PastBack { }
             Text {
-                text: "Jam";
+                text: Jam.past == 0 ? "Jam" : Jam.past == 1 ? "Past Jams" : Jam.past-title;
                 color: Theme.text;
                 font-family: Theme.display;
-                font-size: 18px;
+                font-size: Jam.past == 2 ? 15px : 18px;
                 font-weight: 700;
                 horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
                 vertical-alignment: center;
             }
-            if Jam.on: VerticalLayout {
+            if Jam.on && Jam.past == 0: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.clock-3;
+                    label: "Past Jams";
+                    clicked => { Jam.open-past(); }
+                    keys-gained => { Jam.has-keys = true; }
+                    keys-lost => { Jam.has-keys = false; }
+                }
+            }
+            if Jam.on && Jam.past == 0: VerticalLayout {
                 horizontal-stretch: 0;
                 alignment: center;
                 JamButton {
@@ -673,9 +972,11 @@ export component JamPanel inherits Rectangle {
             }
         }
 
-        if !Jam.on: StartPane { }
+        if Jam.past == 1: PastPane { }
+        if Jam.past == 2: OnePane { vertical-stretch: 1; }
+        if !Jam.on && Jam.past == 0: StartPane { }
 
-        if Jam.on && (Jam.away || Jam.state != "" || Jam.asked-for != "" || Jam.ends != ""): VerticalLayout {
+        if Jam.on && Jam.past == 0 && (Jam.away || Jam.state != "" || Jam.asked-for != "" || Jam.ends != ""): VerticalLayout {
             spacing: 2px;
             if Jam.away: Text {
                 text: "Waiting for the connection to your server. Guests can’t ask for songs meanwhile.";
@@ -692,7 +993,7 @@ export component JamPanel inherits Rectangle {
             if Jam.ends != "": Note { text: Jam.ends; }
         }
 
-        if Jam.on: HorizontalLayout {
+        if Jam.on && Jam.past == 0: HorizontalLayout {
             height: 34px;
             spacing: 18px;
             alignment: start;
@@ -713,9 +1014,9 @@ export component JamPanel inherits Rectangle {
             }
         }
 
-        if Jam.on && Jam.pane == 0: SharePane { }
-        if Jam.on && Jam.pane == 1: PeoplePane { vertical-stretch: 1; }
-        if Jam.on && Jam.pane == 2: PicksPane { vertical-stretch: 1; }
+        if Jam.on && Jam.past == 0 && Jam.pane == 0: SharePane { }
+        if Jam.on && Jam.past == 0 && Jam.pane == 1: PeoplePane { vertical-stretch: 1; }
+        if Jam.on && Jam.past == 0 && Jam.pane == 2: PicksPane { vertical-stretch: 1; }
     }
 }
 
@@ -802,8 +1103,14 @@ export component JamStrip inherits Rectangle {
     accessible-action-default => { touch.clicked(); }
 
     keys := FocusScope {
-        focus-gained(reason) => { Jam.has-keys = true; }
-        focus-lost(reason) => { Jam.has-keys = false; }
+        focus-gained(reason) => {
+            Jam.has-keys = true;
+            Jam.strip-keys = true;
+        }
+        focus-lost(reason) => {
+            Jam.has-keys = false;
+            Jam.strip-keys = false;
+        }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 touch.clicked();
