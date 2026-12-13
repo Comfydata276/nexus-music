@@ -103,7 +103,8 @@ export global Jam {
     callback delete-one();
 }
 
-// What a history keeps and who can read it: said before Start, and beside the setting. With
+// What a history keeps and who can read it: said beside the setting, to which the words before
+// Start point. With
 // other words here the number the server keeps of them is another (`history::NOTICE`).
 export global Keeps {
     out property <string> words: "when it started and ended, guests’ nicknames and when they came and went, who asked for or took back which song, and what played. Whoever runs your server can read it.";
@@ -419,6 +420,13 @@ component StartPane inherits Rectangle {
                         font-size: 13px;
                         wrap: word-wrap;
                     }
+                    // (In sight in the lowest window, with nothing scrolled.)
+                    Text {
+                        text: Jam.keep-history ? "Your server keeps a history of this Jam, and whoever runs it can read it. You can switch that off in Settings." : "No history of this Jam is kept.";
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
                     Text {
                         text: "Anyone with the link can search every song title in your library.";
                         color: Theme.text;
@@ -427,12 +435,6 @@ component StartPane inherits Rectangle {
                     }
                     Text {
                         text: "The link " + WhoSees.words;
-                        color: Theme.text;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: Jam.keep-history ? "Your server keeps a history of this Jam: " + Keeps.words + " You can switch this off in Settings, under Account." : "No history of this Jam is kept.";
                         color: Theme.text;
                         font-size: 13px;
                         wrap: word-wrap;
