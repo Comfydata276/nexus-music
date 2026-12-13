@@ -334,12 +334,41 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
 After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
 `evidence/windows/`.
 
+## Jams: `walks/jam/run`
+
+A kit of its own, as a Jam needs no app, no music server and no Wine yet: a throwaway backend
+with `NEXUS_JAMS=on` behind nginx with **the proxy block cut from `server/README.md` itself**, on
+a Docker network made for it, with scripted hosts (they answer as the Windows app will) and
+guests (they say what the page says, and what it never would). Standard library alone.
+
+```
+NEXUS_SLICE=<slice> walks/jam/run [--port 8313] [--image <backend image>] [--only <case>,...] [--quick] [--keep]
+```
+
+One port, on loopback. It prints PASS or FAIL a case; `~/.cache/nexus-walk-jam-<slice>/result/report.json`
+holds them with the figures: how long a signed-in app's message and call took before any Jam,
+with 64 guests searching at their limits, and with forty hostile callers besides; and the
+server's memory (`anon` of its container) at each stage. About 35 minutes, as most counts are
+kept for a minute and one Jam must end by itself after fifteen; `--quick` leaves that one out.
+
+| File | Holds |
+|---|---|
+| `wire.py` | a WebSocket and an HTTP client small enough to misuse |
+| `people.py` | an app's line, a host, a guest |
+| `servers.py` | the containers, the accounts, the server's memory and all it has written |
+| `walk.py` | the cases, the flood, the measuring lines |
+| `page.py` | the page in a real browser, against a Jam the walk keeps open (`--only` as above) |
+
+The last case looks for every name, title, search, link and proof of the run in everything the
+two servers wrote: their output, the data folder, the store kept apart, and the admin's
+Diagnostics.
+
 ## Not covered (still a walk by an agent)
 
 Real Windows (not Wine), a real phone, a real head unit and Android Auto itself (the car set
 stands in with the car probe: what the car is given and what the phone does, not how a head unit
-draws it), sound quality, two PCs, downloads beyond one album, requests (Lidarr), jams,
-first-run screens, small window sizes (beyond the recap pictures), and anything that needs
+draws it), sound quality, two PCs, downloads beyond one album, requests (Lidarr), a Jam
+from the Windows app (it has none yet), first-run screens, small window sizes (beyond the recap pictures), and anything that needs
 looking at a picture to judge.
 
 ## House rules it keeps
