@@ -95,22 +95,40 @@ text!(
     Typed,
 );
 
-/// What two names that look alike have in common.
-fn key(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace() && !joiner(*c)).map(|c| match c {
-        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+/// The plain letter of a styled, ringed or boxed one: the same letter in other clothes.
+fn plain(c: char) -> char {
+    let at = c as u32;
+    let letter = |from: u32| char::from(b'a' + ((at - from) % 26) as u8);
+    match at {
+        0xFF01..=0xFF5E => char::from_u32(at - 0xFEE0).unwrap_or(c),
+        // Bold, italic, script, black-letter, double-struck, sans-serif and monospace: each
+        // a run of capitals and a run of small ones.
+        0x1D400..=0x1D6A3 => letter(0x1D400),
+        0x249C..=0x24B5 => letter(0x249C),
+        0x24B6..=0x24E9 => letter(0x24B6),
+        0x1F110..=0x1F129 => letter(0x1F110),
+        0x1F130..=0x1F149 => letter(0x1F130),
+        0x1F150..=0x1F169 => letter(0x1F150),
+        0x1F170..=0x1F189 => letter(0x1F170),
         _ => c,
-    }).flat_map(char::to_lowercase).map(|c| match c {
-        // The letters of "host", and the commonest of a short name, in two other alphabets.
+    }
+}
+
+/// What two names that look alike have in common: what a person sees, not what is stored.
+fn key(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !joiner(*c)).map(plain).flat_map(char::to_lowercase).map(|c| match c {
+        // The letters of "host", and the commonest of a short name, as other alphabets draw
+        // them. Each is here by its small letter, though for some only the capital is alike:
+        // the Cyrillic and Greek capitals of `н` and `η` are drawn as "H".
         'а' | 'α' => 'a',
         'е' | 'ε' => 'e',
-        'һ' => 'h',
+        'һ' | 'н' | 'η' | 'հ' | 'Ꮋ' | 'ꮋ' | 'ꓧ' | 'ⲏ' | 'ʜ' | 'ʰ' | 'ℋ' | 'ℌ' | 'ℍ' | 'ℎ' => 'h',
         'і' | 'ι' => 'i',
-        'о' | 'ο' => 'o',
+        'о' | 'ο' | 'օ' | 'ꓳ' | 'ⲟ' | 'ᴏ' | 'ᵒ' | 'ℴ' => 'o',
         'р' | 'ρ' => 'p',
         'с' => 'c',
-        'ѕ' => 's',
-        'т' | 'τ' => 't',
+        'ѕ' | 'Ꮪ' | 'ꮪ' | 'ꓢ' | 'ꜱ' | 'ˢ' | 'ſ' => 's',
+        'т' | 'τ' | 'Ꭲ' | 'ꭲ' | 'ꓔ' | 'ⲧ' | 'ᴛ' | 'ᵗ' => 't',
         'у' | 'υ' => 'y',
         'х' | 'χ' => 'x',
         _ => c,
@@ -122,7 +140,7 @@ impl Label {
     /// as the host's own label.
     pub fn typed(text: &str) -> Option<Self> {
         let name = clean(text, NAME_CHARS, NAME_BYTES);
-        let letters: String = key(&name).chars().filter(|c| c.is_alphanumeric()).collect();
+        let letters: String = key(&name).chars().filter(|c| c.is_alphanumeric()).map(|c| if c == '0' { 'o' } else { c }).collect();
         (!name.is_empty() && letters != "host").then_some(Self(name))
     }
 
