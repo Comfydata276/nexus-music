@@ -10,9 +10,10 @@ import base64
 import json
 import os
 import sys
+import time
 
 from people import ARTIST, TITLES, Guest, Host, fresh, until
-from servers import Rig, ready
+from servers import Rig, ready, sh
 
 LONG = "The Long Road Home Through the Valley of Small Hours and Other Unfinished Business (Live at the Old Boathouse)"
 RIGHT_TO_LEFT = "דרך ארוכה הביתה (Live)"
@@ -110,8 +111,9 @@ async def walk(phone, rig, account, beside):
     await page.get_by_label("Your name").fill("A name that is far too long for anybody")
     await phone.shown("That name is too long")
     await phone.look("02-name-too-long")
-    await phone.join("Host")
-    await phone.says("Pick another")
+    for name in ("Y o u", "Host"):
+        await phone.join(name)
+        await phone.says("Pick another")
     await phone.look("03-name-refused")
     await phone.join("Ottoline")
     await phone.says("You're in as Ottoline")
@@ -119,7 +121,7 @@ async def walk(phone, rig, account, beside):
     await phone.look("04-waiting")
     # All it keeps is the way back.
     kept = await page.evaluate("[localStorage.length, Object.keys(sessionStorage), sessionStorage.getItem('jam')]")
-    assert kept[:2] == [0, ["jam"]] and sorted(json.loads(kept[2])) == ["path", "proof"], kept[:2]
+    assert kept[:2] == [0, ["jam"]] and sorted(json.loads(kept[2])) == ["name", "path", "proof"], kept[:2]
     assert await phone.context.cookies() == []
 
     # ----- Finding, adding, taking back.
@@ -154,6 +156,20 @@ async def walk(phone, rig, account, beside):
     # The number that tells the two apart is there, whole, however narrow.
     number = page.locator("#people").get_by_text("(2)")
     assert await number.is_visible() and await number.evaluate("it => it.scrollWidth <= it.clientWidth || it.offsetWidth >= it.scrollWidth")
+    # ----- Two whose names would read as the page's own words: what is the page's is a mark.
+    posing = [await Guest(rig.front, host.link).join(name) for name in ("Ottoline · you", "Someone who left")]
+    picks, now = host.picks, dict(host.now)
+    host.picks = [picks[0], *({"pick": fresh(), "by": guest.me, "title": title, "artist": ARTIST} for guest, title in zip(posing, TITLES[4:]))]
+    host.now["by"] = posing[1].me
+    await host.publish()
+    await phone.so("theirs shown", "document.querySelectorAll('#picks li').length === 3")
+    marks = await page.evaluate("[...document.querySelectorAll('.me, .gone, .host')].filter(it => it.offsetParent).map(it => it.closest('section').id + ':' + it.textContent)")
+    assert sorted(marks) == [":Host", ":You", ":You"], marks
+    await phone.look("17-names-that-pose", whole=True)
+    host.picks, host.now = picks, now
+    await host.publish()
+    for guest in posing:
+        guest.close()
     # ----- On its side, and with the text at twice its size.
     width, height = phone.size
     await page.set_viewport_size({"width": height, "height": width})
@@ -198,6 +214,34 @@ async def walk(phone, rig, account, beside):
     await phone.says("You're in as Ottoline (3)")
     assert await page.locator("#picks button").count() == 0, "another's songs are not its own"
     if beside:
+        # ----- Away for longer than its place is held: back in with one press.
+        await phone.hide(True)
+        await asyncio.sleep(30 + 120 + 5)
+        await phone.hide(False)
+        await phone.says("You were away too long to keep your place", 10)
+        assert await page.get_by_label("Your name").input_value() == "Ottoline"
+        await phone.look("18-place-gone")
+        await phone.press("Join")
+        await phone.says("You're in as Ottoline")
+        # ----- Leave, on a line that is dead and that nobody has said is.
+        lines = len(phone.calls)
+        sh("docker", "pause", rig.name("front"))
+        try:
+            began = time.monotonic()
+            await phone.says("Reconnecting…", 7)
+            quiet = time.monotonic() - began
+            await phone.look("19-gone-quiet")
+            await phone.press("Leave")
+            await phone.says("You left the Jam.", 1)
+            assert await page.evaluate("sessionStorage.length") == 0
+        finally:
+            sh("docker", "unpause", rig.name("front"))
+        print(f"      a line gone quiet is said to be after {quiet:.1f} s")
+        await asyncio.sleep(15)
+        await phone.says("You left the Jam.", 1)
+        assert len(phone.calls) == lines, phone.calls[lines:]
+        await phone.join("Ottoline")
+        await phone.says("You're in as Ottoline")
         replaced = await host.ask("replace", "replaced", run=host.run, generation=host.generation)
         await phone.says("This link no longer works.")
         await phone.look("14-link-replaced")
