@@ -1,0 +1,693 @@
+//! Jams on the live line (`docs/JAMS.md`): a scripted host, speaking the app's side over a real
+//! socket, and guests let in at the server's own door (their page and socket come later). And
+//! the three things a server with Jams switched off must answer exactly as it did before them.
+
+use super::host::{HostLine, host_opening};
+use super::*;
+use nexus_core::nexus::jam::app::{
+    self, Apply, Applied, Ask, Attach, Attached, Change, EndRun, Ending, FromHost, HostView, Matches, Now, Pick, Playing,
+    Prepared, Publish, Pulse, Remove, Replace, Song, Start, Started, ToHost, Why,
+};
+use nexus_core::nexus::jam::Upto;
+use nexus_core::nexus::jam::guest::{self, Add, Closing, FromGuest, Join, Outcome, State, ToGuest, View, Welcome};
+use nexus_core::nexus::jam::ids::{Handle, Proof, RunId, SongId};
+use nexus_core::nexus::jam::limits;
+use nexus_core::nexus::jam::text::{Shown, Typed};
+use nexus_core::nexus::line::{Envelope, Sound};
+
+/// The reader of `hello` exactly as Windows 0.41.28 and phone 0.9.16 have it: lines cut whole
+/// from `core/src/nexus/proto.rs` at the tag `v0.41.28` (43c52ae3). The phone's pinned revision
+/// of the shared library, 35a4253a, has the same file. Never edit it.
+#[allow(dead_code)]
+#[path = "../fixtures/v0.41.28/hello_reader.rs"]
+mod v0_41_28;
+
+impl Rig {
+    async fn with_jams(name: &str, groups: &[usize]) -> Self {
+        let cap = groups.iter().sum::<usize>().max(1);
+        let config = Config::with_jams(cap, revisions, ORIGIN).unwrap();
+        Self::with_config(name, groups, false, Arc::new(|| NOW), Some(config), DATA_BUDGET_DEFAULT).await
+    }
+
+    fn jams(&self) -> &Arc<Jams> {
+        self.jams.as_ref().unwrap()
+    }
+
+    async fn open_jam(&self, index: usize) -> JamHost {
+        JamHost { line: self.open_host_with(index, &jam_opening(&self.devices[index].bearer)).await, asks: 0, view: waiting(), run: None }
+    }
+}
+
+fn jam_opening(bearer: &Session) -> String {
+    host_opening(bearer).replace("X-Nexus-Host: 1", "X-Nexus-Host: 1\r\nX-Nexus-Jam: 1")
+}
+
+fn shown(text: &str) -> Shown {
+    Shown::new(text)
+}
+
+fn waiting() -> HostView {
+    HostView { revision: 1, clock: 10, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none() }
+}
+
+fn now_playing(number: u8) -> Option<Now> {
+    Some(Now { song: SongId::from_bytes([number; 16]), title: shown("A song"), artist: shown("A band"), duration_ms: 1, position_ms: 0, age_ms: 0, sounding: true, by: None })
+}
+
+/// The app's side of a Jam.
+struct JamHost {
+    line: HostLine,
+    asks: u64,
+    view: HostView,
+    run: Option<Started>,
+}
+
+impl JamHost {
+    async fn say(&mut self, said: &FromHost) {
+        let envelope = Envelope::new(&said.encode().unwrap()).unwrap();
+        self.line.wire.client(ClientFrame::Jam(envelope)).await.unwrap();
+    }
+
+    /// The next Jam message, passing over what else a line is sent.
+    async fn told(&mut self) -> ToHost {
+        loop {
+            match self.line.wire.frame().await {
+                Some(ServerFrame::Jam(envelope)) => return ToHost::read(envelope.bytes()).unwrap(),
+                Some(ServerFrame::Host(word)) => self.line.last = Some(word),
+                Some(ServerFrame::Places(_) | ServerFrame::Heartbeat {}) => {}
+                other => panic!("a Jam message, not {other:?}"),
+            }
+        }
+    }
+
+    /// The answer to this, passing over the list of people.
+    async fn ask(&mut self, said: FromHost) -> ToHost {
+        self.say(&said).await;
+        loop {
+            match self.told().await {
+                ToHost::People(_) | ToHost::Show(_) => {}
+                answer => return answer,
+            }
+        }
+    }
+
+    async fn try_start(&mut self) -> Result<Started, Why> {
+        self.asks += 2;
+        let Prepared { draft, .. } = match self.ask(FromHost::Prepare(Ask { ask: self.asks })).await {
+            ToHost::Prepared(prepared) => prepared,
+            ToHost::No(no) => return Err(no.why),
+            other => panic!("{other:?}"),
+        };
+        match self.ask(FromHost::Start(Start { ask: self.asks + 1, draft, view: self.view.clone() })).await {
+            ToHost::Started(started) => {
+                self.run = Some(started.clone());
+                Ok(started)
+            }
+            ToHost::No(no) => Err(no.why),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn start(&mut self) -> Started {
+        self.try_start().await.unwrap()
+    }
+
+    fn run(&self) -> RunId {
+        self.run.as_ref().unwrap().run
+    }
+
+    async fn publish(&mut self, grant: u64, change: impl FnOnce(&mut HostView)) {
+        self.view.revision += 1;
+        change(&mut self.view);
+        let (run, view) = (self.run(), self.view.clone());
+        self.say(&FromHost::Publish(Publish { run, grant, view })).await;
+    }
+
+    async fn attach(&mut self, run: RunId, proof: Proof) -> Result<Attached, Why> {
+        let view = self.view.clone();
+        match self.ask(FromHost::Attach(Attach { ask: 99, run, proof, view })).await {
+            ToHost::Attached(attached) => Ok(attached),
+            ToHost::No(no) => Err(no.why),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn over(&mut self) -> Ending {
+        loop {
+            if let ToHost::Over(over) = self.told().await {
+                return over.why;
+            }
+        }
+    }
+
+    /// Whether the server says there is a Jam of this device's, as an app asks after any doubt.
+    async fn has_one(&mut self) -> bool {
+        match self.ask(FromHost::Read(Ask { ask: 98 })).await {
+            ToHost::Mine(mine) => mine.jam.is_some(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+struct Guest {
+    line: GuestLine,
+    welcome: Welcome,
+}
+
+impl Guest {
+    async fn join(rig: &Rig, run: &Started, name: &str) -> Self {
+        let line = rig.jams().open(&run.link.invitation()).unwrap();
+        line.say(FromGuest::Join(Join { name: Typed::new(name), terms: guest::TERMS }));
+        let Ok(ToGuest::Welcome(welcome)) = line.next().await else { panic!("a welcome") };
+        Self { line, welcome }
+    }
+
+    async fn told(&self) -> ToGuest {
+        timeout(WAIT, self.line.next()).await.expect("something said").expect("still open")
+    }
+
+    async fn view(&self, wanted: impl Fn(&View) -> bool) -> View {
+        loop {
+            if let ToGuest::View(view) = self.told().await
+                && wanted(&view)
+            {
+                return view;
+            }
+        }
+    }
+
+    async fn closed(&self) -> Closing {
+        timeout(WAIT, async {
+            loop {
+                if let Err(why) = self.line.next().await {
+                    return why;
+                }
+            }
+        }).await.expect("closed")
+    }
+
+    /// Search, be answered by the host with one song, and ask for it.
+    async fn ask_for(&self, host: &mut JamHost, n: u64, number: u8) -> Apply {
+        self.line.say(FromGuest::Search(guest::Ask { n, text: Typed::new("river") }));
+        let query = loop {
+            if let ToHost::Search(search) = host.told().await {
+                assert_eq!((search.text.as_str(), search.participant), ("river", self.welcome.participant));
+                break search.query;
+            }
+        };
+        let handle = Handle::from_bytes([number; 16]);
+        let found = Upto::new(vec![Song { handle, title: shown("River"), artist: shown("A band") }]);
+        let run = host.run();
+        host.say(&FromHost::Matches(Matches { run, query, library: 1, found })).await;
+        while !matches!(self.told().await, ToGuest::Matches(_)) {}
+        self.line.say(FromGuest::Add(Add { n, run, generation: self.welcome.generation, handle }));
+        loop {
+            if let ToHost::Apply(apply) = host.told().await {
+                return apply;
+            }
+        }
+    }
+}
+
+async fn applied(host: &mut JamHost, apply: &Apply, number: u8) {
+    let Change::Add(_) = apply.change else { panic!("an add") };
+    let pick = SongId::from_bytes([number; 16]);
+    let mut picks = host.view.picks.to_vec();
+    picks.push(Pick { pick, by: apply.participant, title: shown("River"), artist: shown("A band") });
+    host.view.revision += 1;
+    host.view.picks = Upto::new(picks).unwrap();
+    let (run, view) = (host.run(), host.view.clone());
+    host.say(&FromHost::Applied(Applied { run, op: apply.op, pick, view })).await;
+}
+
+// ----- Off -----------------------------------------------------------------------------------
+
+/// A whole answer as its bytes, less the clock.
+async fn raw(rig: &Rig, request: &str) -> String {
+    let mut wire = Wire::connect(rig.at, None).await;
+    wire.send(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    timeout(WAIT, wire.0.read_to_end(&mut bytes)).await.unwrap().unwrap();
+    String::from_utf8(bytes).unwrap().split("\r\n").filter(|line| !line.to_ascii_lowercase().starts_with("date:")).collect::<Vec<_>>().join("\r\n")
+}
+
+#[tokio::test]
+async fn off_the_jam_paths_are_paths_there_are_not() {
+    let rig = Rig::new("jam-off-paths", 1, &[1], false).await;
+    let id = "0123456789abcdef".repeat(3);
+    for method in ["GET", "HEAD", "POST", "OPTIONS"] {
+        for tail in ["", "/live", "/"] {
+            let request = |root: &str, extra: &str| format!("{method} /{root}/{id}{tail} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\n{extra}Connection: close\r\n\r\n");
+            let unknown = raw(&rig, &request("pam", "")).await;
+            assert_eq!(raw(&rig, &request("jam", "")).await, unknown, "{method} {tail}");
+            let socket = "Upgrade: websocket\r\nOrigin: https://fixture.invalid:8443\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+            assert_eq!(raw(&rig, &request("jam", socket)).await, raw(&rig, &request("pam", socket)).await, "{method} {tail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn off_a_jam_message_is_one_the_server_cannot_read() {
+    let rig = Rig::new("jam-off-frame", 4, &[2], false).await;
+    let frames = [r#"{"jam":{"v":1,"read":{"ask":1}}}"#, r#"{"pam":{"v":1,"read":{"ask":1}}}"#];
+    for text in frames {
+        // With the header or without it: off, it is a header the server does not know.
+        for head in [host_opening(&rig.devices[0].bearer), jam_opening(&rig.devices[0].bearer), jam_opening(&rig.devices[0].bearer).replace("Jam: 1", "Jam: 7")] {
+            let mut host = rig.open_host_with(0, &head).await;
+            let mut other = rig.open_host(1).await;
+            host.report(Some(1), true).await;
+            while other.word().await.device.is_none() {}
+            host.wire.masked(0x81, text.as_bytes()).await.unwrap();
+            host.closed().await;
+            let word = other.word().await;
+            // As after any frame it cannot read: no ten seconds, and nobody is the host.
+            assert_eq!((word.device, word.away), (None, false), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn on_a_line_that_did_not_ask_sees_nothing_new() {
+    let (off, on) = (Rig::new("jam-same-off", 3, &[3], false).await, Rig::with_jams("jam-same-on", &[3]).await);
+    let mut both = Vec::new();
+    for rig in [&off, &on] {
+        let mut heard = Vec::new();
+        // Another device of the account does host one, where it can.
+        let mut host = match &rig.jams {
+            Some(_) => {
+                let mut host = rig.open_jam(2).await;
+                host.start().await;
+                host.line
+            }
+            None => rig.open_host(2).await,
+        };
+        let (mut plain, ready) = rig.open(0).await;
+        let mut judged = rig.open_host(1).await;
+        heard.push(format!("{:?}", judged.last));
+        plain.client(peer(ready.place, 1, 10)).await.unwrap();
+        heard.push(format!("{:?}", judged.report(Some(1), true).await.n));
+        let sound = host.sound(None, false, false);
+        host.send(sound).await;
+        for wire in [&mut plain, &mut judged.wire] {
+            while let Ok(Some(frame)) = wire.frame_within(Duration::from_millis(200)).await {
+                heard.push(match frame {
+                    ServerFrame::Places(places) => format!("places {}", places.places.as_slice().len()),
+                    ServerFrame::Host(word) => format!("{word:?}"),
+                    other => format!("{other:?}").split(['(', ' ']).next().unwrap().to_owned(),
+                });
+            }
+        }
+        // And the message is refused it, as the same server refused it before.
+        judged.wire.masked(0x81, br#"{"jam":{"v":1,"read":{"ask":1}}}"#).await.unwrap();
+        judged.closed().await;
+        both.push(heard);
+    }
+    assert_eq!(both[0], both[1]);
+    assert_eq!(both[0].len(), 4, "{both:?}");
+}
+
+#[tokio::test]
+async fn todays_apps_read_the_new_hello_and_pass_the_word_over() {
+    let rig = Rig::with_jams("jam-hello", &[1]).await;
+    let mut wire = Wire::connect(rig.at, None).await;
+    let head = wire.request(&format!("GET {} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n", proto::HELLO)).await;
+    let body = wire.body(&head).await;
+    assert!(String::from_utf8_lossy(&body).contains(r#""jams""#));
+    let v0_41_28::Found::Backend(hello) = v0_41_28::classify(head.status, body.as_slice()) else { panic!("an app of today refuses it") };
+    assert!(hello.does("accounts") && hello.does("live"), "and signs in and links as before");
+}
+
+#[tokio::test]
+async fn on_the_header_is_read_strictly() {
+    let rig = Rig::with_jams("jam-header", &[1]).await;
+    let good = jam_opening(&rig.devices[0].bearer);
+    for bad in [
+        good.replace("X-Nexus-Jam: 1", "X-Nexus-Jam: 2"),
+        good.replace("X-Nexus-Jam: 1", "X-Nexus-Jam: 1\r\nX-Nexus-Jam: 1"),
+        good.replace("X-Nexus-Jam: 1", "X-Nexus-Jam: "),
+        good.replace("X-Nexus-Host: 1\r\n", ""),
+    ] {
+        assert_eq!(Wire::connect(rig.at, None).await.request(&bad).await.status, 400);
+    }
+    let mut host = rig.open_jam(0).await;
+    // Wrong inside, or not yet known here: an answer, and the line lives.
+    for text in [r#"{"jam":{"v":2,"read":{"ask":1}}}"#, r#"{"jam":{}}"#, r#"{"jam":{"v":1,"read":{"ask":1,"x":1}}}"#] {
+        host.line.wire.masked(0x81, text.as_bytes()).await.unwrap();
+        assert!(matches!(host.told().await, ToHost::No(no) if no.why == Why::Unreadable));
+    }
+    assert!(!host.has_one().await);
+}
+
+// ----- A Jam ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_jam_from_silence_to_the_first_song_and_its_end() {
+    let rig = Rig::with_jams("jam-whole", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    assert!(started.link.text().starts_with(&format!("{ORIGIN}/jam/")));
+    assert_eq!(host.try_start().await.err(), Some(Why::Already));
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    let view = sam.view(|_| true).await;
+    assert_eq!((view.state, view.open, view.here), (State::Waiting, true, 1));
+
+    let apply = sam.ask_for(&mut host, 1, 5).await;
+    assert_eq!((apply.name.as_str(), apply.mode), ("Sam", app::Mode::Waiting));
+    applied(&mut host, &apply, 5).await;
+    let view = sam.view(|view| view.picks.len() == 1).await;
+    assert_eq!((view.picks[0].name.as_str(), view.picks[0].by), ("Sam", sam.welcome.participant));
+    assert!(matches!(sam.told().await, ToGuest::Result(result) if result.n == 1 && result.outcome == Outcome::Added));
+
+    // The host starts its music: the seat first, then what plays.
+    let sound = host.line.sound(Some(1), true, false);
+    host.line.send(sound).await;
+    let grant = loop {
+        if let ToHost::Show(show) = host.told().await {
+            break show.grant;
+        }
+    };
+    assert_eq!(grant, 2);
+    host.publish(1, |view| (view.state, view.now) = (Playing::Playing, now_playing(8))).await;
+    host.publish(2, |view| (view.state, view.now) = (Playing::Playing, now_playing(9))).await;
+    // What was made before it had the seat is shown to nobody.
+    let view = sam.view(|view| view.state == State::Playing).await;
+    assert_eq!(view.now.unwrap().song, SongId::from_bytes([9; 16]));
+    // An older one, come late, changes nothing.
+    let (run, older) = (host.run(), HostView { revision: 2, ..waiting() });
+    host.say(&FromHost::Publish(Publish { run, grant: 2, view: older })).await;
+    // A newer one that never came is asked for, and the view is made afresh from it.
+    host.view.revision += 1;
+    host.view.now = now_playing(10);
+    let revision = host.view.revision;
+    host.say(&FromHost::Pulse(Pulse { run, grant: 2, revision, clock: 11 })).await;
+    assert!(matches!(host.told().await, ToHost::Show(show) if show.grant == 2));
+    let view = host.view.clone();
+    host.say(&FromHost::Publish(Publish { run, grant: 2, view })).await;
+    let view = sam.view(|_| true).await;
+    assert_eq!((view.state, view.now.unwrap().song), (State::Playing, SongId::from_bytes([10; 16])));
+
+    let invitation = started.link.invitation();
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 50, run })).await, ToHost::Done(done) if done.ask == 50));
+    assert_eq!(sam.closed().await, Closing::Ended);
+    assert!(matches!(rig.jams().open(&invitation), Err(guest::Why::Unavailable)));
+    assert_eq!(rig.jams().totals(), (0, 0));
+    // It touched nothing else: the device is the host still, and may begin another.
+    assert_eq!(host.line.report(Some(1), true).await.device, rig.device(0));
+    (host.view.picks, host.view.state, host.view.now) = (Upto::none(), Playing::Waiting, None);
+    let next = host.start().await;
+    assert!(next.run != run && next.link.invitation() != invitation);
+    assert!(matches!(rig.jams().open(&invitation), Err(guest::Why::Unavailable)));
+}
+
+#[tokio::test]
+async fn an_end_takes_back_what_was_on_its_way_to_the_host() {
+    let rig = Rig::with_jams("jam-end-first", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let (sam, ann) = (Guest::join(&rig, &started, "Sam").await, Guest::join(&rig, &started, "Ann").await);
+    let _out = sam.ask_for(&mut host, 1, 5).await;
+    let run = host.run();
+    // Ann's waits behind Sam's, at the server. The end comes before either is answered.
+    ann.line.say(FromGuest::Search(guest::Ask { n: 1, text: Typed::new("lake") }));
+    host.say(&FromHost::End(EndRun { ask: 50, run })).await;
+    for guest in [&sam, &ann] {
+        assert_eq!(guest.closed().await, Closing::Ended);
+        guest.line.say(FromGuest::Read(guest::Read { n: None }));
+        assert_eq!(guest.line.closed(), Some(Closing::Ended));
+    }
+    // After the word that it is done, nothing more of it.
+    while !matches!(host.told().await, ToHost::Done(_)) {}
+    assert!(!host.has_one().await);
+    let late = FromHost::Applied(Applied { run, op: 1, pick: SongId::from_bytes([5; 16]), view: HostView { revision: 9, ..waiting() } });
+    assert!(matches!(host.ask(late).await, ToHost::No(no) if no.why == Why::NoJam));
+}
+
+#[tokio::test]
+async fn managing_is_the_hosts_alone() {
+    let rig = Rig::with_jams("jam-manage", &[2, 1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let (sam, ann) = (Guest::join(&rig, &started, "Sam").await, Guest::join(&rig, &started, "Ann").await);
+    let run = host.run();
+    // Another device of the account, and another account, know of no Jam and manage none.
+    for index in [1, 2] {
+        let mut other = rig.open_jam(index).await;
+        assert!(!other.has_one().await);
+        for said in [FromHost::End(EndRun { ask: 1, run }), FromHost::Remove(Remove { ask: 1, run, participant: 1 }), FromHost::Replace(Replace { ask: 1, run, generation: 1 })] {
+            assert!(matches!(other.ask(said).await, ToHost::No(no) if no.why == Why::NoJam));
+        }
+        assert_eq!(other.attach(run, started.proof).await.err(), Some(Why::NoJam));
+    }
+    assert!(matches!(host.ask(FromHost::Remove(Remove { ask: 3, run, participant: sam.welcome.participant })).await, ToHost::Done(_)));
+    assert_eq!(sam.closed().await, Closing::Removed);
+    let ToHost::Replaced(replaced) = host.ask(FromHost::Replace(Replace { ask: 4, run, generation: 1 })).await else { panic!() };
+    assert_eq!(ann.closed().await, Closing::LinkReplaced);
+    assert!(rig.jams().open(&started.link.invitation()).is_err());
+    assert!(rig.jams().open(&replaced.link.invitation()).is_ok());
+}
+
+// ----- What ends it --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn another_owner_the_car_and_leaving_each_end_it() {
+    let rig = Rig::with_jams("jam-endings", &[2]).await;
+    let mut host = rig.open_jam(0).await;
+    let mut other = rig.open_host(1).await;
+    for (number, why) in [Ending::OtherDevice, Ending::Car, Ending::Left].into_iter().enumerate() {
+        let started = host.start().await;
+        let sam = Guest::join(&rig, &started, "Sam").await;
+        match why {
+            Ending::OtherDevice => {
+                other.report(Some(1), true).await;
+            }
+            // Neither has the seat: the app says these though nothing of its own plays.
+            why => {
+                let mut sound = host.line.sound(Some(number as u64), false, why == Ending::Car);
+                sound.leaving = why == Ending::Left;
+                host.line.send(sound).await;
+            }
+        }
+        assert_eq!(host.over().await, why);
+        assert_eq!(sam.closed().await, Closing::Ended, "and a guest is not told which");
+        if why == Ending::OtherDevice {
+            assert_eq!(host.try_start().await.err(), Some(Why::OtherDevice));
+            let sound = Sound { leaving: true, sounding: false, act: None, age_ms: None, ..other.sound(Some(1), false, false) };
+            other.send(sound).await;
+            while other.word().await.device.is_some() {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_and_a_restore_end_it_though_the_line_be_away() {
+    for away in [false, true] {
+        let rig = Rig::with_jams(&format!("jam-sign-out-{away}"), &[2]).await;
+        let mut host = rig.open_jam(0).await;
+        let started = host.start().await;
+        let sam = Guest::join(&rig, &started, "Sam").await;
+        let line = if away { drop(host); None } else { Some(host) };
+        if away {
+            sam.view(|view| view.state == State::HostAway).await;
+        }
+        rig.force_out(1, 0).await;
+        assert_eq!(sam.closed().await, Closing::Ended, "away: {away}");
+        assert_eq!(rig.jams().totals(), (0, 0));
+        drop(line);
+
+        let mut host = rig.open_jam(1).await;
+        let started = host.start().await;
+        let sam = Guest::join(&rig, &started, "Sam").await;
+        if away {
+            drop(host);
+            sam.view(|view| view.state == State::HostAway).await;
+        }
+        rig.registry().put_back();
+        assert_eq!(sam.closed().await, Closing::Ended, "away: {away}");
+        assert_eq!(rig.jams().totals(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
+    let rig = Rig::with_jams("jam-grace", &[2]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    let view = host.view.clone();
+    drop(host);
+    let away = sam.view(|view| view.state == State::HostAway).await;
+    assert!(!away.open);
+
+    let mut host = rig.open_jam(0).await;
+    host.view = view;
+    assert_eq!(host.attach(started.run, Proof::from_bytes([1; 32])).await.err(), Some(Why::NoJam));
+    let attached = host.attach(started.run, started.proof).await.unwrap();
+    assert_eq!((attached.jam.run, attached.jam.people.len(), attached.jam.generation), (started.run, 1, 1));
+    sam.view(|view| view.state == State::Waiting && view.open).await;
+
+    // A newer line of the same device, opened before the old one is known to be dead.
+    let mut newer = rig.open_jam(0).await;
+    newer.view = host.view.clone();
+    newer.attach(started.run, started.proof).await.unwrap();
+    sam.view(|view| view.open).await;
+
+    tokio::time::pause();
+    drop(newer);
+    sam.view(|view| view.state == State::HostAway).await;
+    tokio::time::advance(Duration::from_millis(limits::GRACE_MS - 1)).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!((sam.line.closed(), rig.jams().totals()), (None, (1, 1)), "not before ten seconds");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(sam.closed().await, Closing::Ended);
+    tokio::time::resume();
+    let mut late = rig.open_jam(0).await;
+    assert_eq!(late.attach(started.run, started.proof).await.err(), Some(Why::NoJam));
+    assert!(!late.has_one().await);
+}
+
+/// A report and a Jam message that come together are taken in the order they came.
+#[tokio::test]
+async fn what_the_line_said_just_before_counts() {
+    let rig = Rig::with_jams("jam-together", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    host.start().await;
+    let mut sound = host.line.sound(Some(1), false, false);
+    sound.leaving = true;
+    let read = Envelope::new(&FromHost::Read(Ask { ask: 7 }).encode().unwrap()).unwrap();
+    let mut together = Vec::new();
+    for frame in [ClientFrame::Sound(sound), ClientFrame::Jam(read)] {
+        together.extend(Wire::masked_bytes(0x81, frame.encode().unwrap().bytes()));
+    }
+    host.line.wire.send(&together).await.unwrap();
+    assert_eq!(host.over().await, Ending::Left);
+    assert!(matches!(host.told().await, ToHost::Mine(mine) if mine.ask == 7 && mine.jam.is_none()));
+}
+
+/// A line closed for what it sent gets no ten seconds.
+#[tokio::test]
+async fn a_host_the_server_had_to_close_has_no_way_back() {
+    let rig = Rig::with_jams("jam-no-grace", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    host.line.wire.masked(0x82, b"x").await.unwrap();
+    assert_eq!(sam.closed().await, Closing::Ended);
+}
+
+#[tokio::test]
+async fn time_alone_ends_one_nobody_speaks_for() {
+    let rig = Rig::with_jams("jam-silent", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    sam.view(|_| true).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(limits::FREEZE_MS)).await;
+    sam.view(|view| view.state == State::HostAway).await;
+    tokio::time::advance(Duration::from_millis(limits::EXPIRE_MS - limits::FREEZE_MS)).await;
+    assert_eq!(sam.closed().await, Closing::Ended);
+    tokio::time::resume();
+    assert_eq!(host.over().await, Ending::HostLost);
+    // The line itself is as it was.
+    assert_eq!(host.line.report(Some(1), true).await.device, rig.device(0));
+}
+
+// ----- Beside the line's own work ------------------------------------------------------------
+
+/// Both volume keys held, and a Jam as busy as it may be: nothing of the line's is lost, late
+/// or out of order, and the Jam goes on.
+#[tokio::test]
+async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
+    let rig = Rig::with_jams("jam-volume", &[2]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let place = host.line.ready.place;
+    let (mut phone, _) = rig.open(1).await;
+    let guests = {
+        let mut guests = Vec::new();
+        for number in 0..8 {
+            guests.push(Guest::join(&rig, &started, &format!("Guest {number}")).await);
+        }
+        guests
+    };
+    let (mut heard, mut searches, mut worst) = (0u8, 0, Duration::ZERO);
+    for turn in 0..40u8 {
+        let sent = Instant::now();
+        phone.client(peer(place, turn, 40)).await.unwrap();
+        for (index, guest) in guests.iter().enumerate() {
+            guest.line.say(FromGuest::Search(guest::Ask { n: u64::from(turn) + 1, text: Typed::new(&format!("song {index}")) }));
+            guest.line.say(FromGuest::Read(guest::Read { n: None }));
+        }
+        loop {
+            match host.line.wire.frame().await.unwrap() {
+                ServerFrame::Peer(peer) => {
+                    assert_eq!(peer.nonce, Nonce::from_bytes([turn; 16]), "in order");
+                    worst = worst.max(sent.elapsed());
+                    heard += 1;
+                    break;
+                }
+                ServerFrame::Jam(message) => searches += u32::from(matches!(ToHost::read(message.bytes()), Ok(ToHost::Search(_)))),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(55)).await;
+    }
+    assert_eq!(heard, 40);
+    assert!(searches >= 10, "the Jam was served too: {searches}");
+    assert!(worst < Duration::from_millis(500), "{worst:?}");
+    println!("held keys: worst {worst:?} from phone to host, beside {searches} searches");
+    assert!(rig.registry().is_current(rig.devices[0].account, rig.devices[0].device, place));
+}
+
+/// A host that stops reading keeps its place exactly as long as it would with no Jam.
+#[tokio::test]
+async fn a_full_jam_slot_takes_nothing_from_the_lines_own_room() {
+    let rig = Rig::with_jams("jam-full", &[2]).await;
+    let mut wire = Wire::connect(rig.at, Some(4096)).await;
+    assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
+    let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
+    let mut host = JamHost {
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+    };
+    let started = host.start().await;
+    let place = host.line.ready.place;
+    let mut guests = Vec::new();
+    for number in 0..limits::PLACES {
+        guests.push(Guest::join(&rig, &started, &format!("Guest number {number}")).await);
+    }
+    // It reads no more. Everybody comes and goes, searches and asks, for as long as the rates
+    // allow, and it keeps asking things of its own.
+    for round in 1..=12u64 {
+        for guest in &guests {
+            guest.line.say(FromGuest::Search(guest::Ask { n: round, text: Typed::new("anything") }));
+        }
+        let ask = FromHost::Read(Ask { ask: round });
+        host.say(&ask).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let device = &rig.devices[0];
+    assert!(rig.registry().is_current(device.account, device.device, place));
+    // The whole of its ordinary room is still there: fifteen frames and the one on the wire.
+    let (mut phone, _) = rig.open(1).await;
+    for marker in 0..14 {
+        phone.client(peer(place, marker, 1024)).await.unwrap();
+        assert!(phone.frame_within(NO_FRAME).await.is_err(), "taken, at {marker}");
+    }
+    assert!(rig.registry().is_current(device.account, device.device, place));
+    // And when it reads again, its own come in order and the Jam's are still whole.
+    let (mut own, mut jam) = (Vec::new(), 0);
+    while let Ok(Some(frame)) = host.line.wire.frame_within(Duration::from_millis(400)).await {
+        match frame {
+            ServerFrame::Peer(peer) => own.push(peer.nonce),
+            ServerFrame::Jam(message) => {
+                ToHost::read(message.bytes()).unwrap();
+                jam += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(own, (0..14).map(|marker| Nonce::from_bytes([marker; 16])).collect::<Vec<_>>());
+    assert!(jam >= 1, "{jam}");
+}

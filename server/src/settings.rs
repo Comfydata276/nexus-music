@@ -33,6 +33,9 @@ pub struct Settings {
     /// Advertise and serve device linking and its sharing routes (`NEXUS_LINKING`). Off
     /// pauses server-backed settings and saved queue sync for devices that have switched to it.
     pub linking: bool,
+    /// Jams (`NEXUS_JAMS`): off unless given as on, and only with linking and the public
+    /// origin, which their links are made of. Off, nothing of them is said or answered.
+    pub jams: bool,
     /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
     pub live_lines: usize,
     /// Lidarr as this container reaches it (`NEXUS_LIDARR`, design 16; step 3), e.g.
@@ -123,13 +126,20 @@ impl Settings {
             Some("off") => false,
             Some(_) => return Err("NEXUS_LINKING is wrong: give on or off (the default is on)".into()),
         };
+        let jams = match get("NEXUS_JAMS").as_deref() {
+            None | Some("off") => false,
+            Some("on") if !linking => return Err("NEXUS_JAMS is on and NEXUS_LINKING is off: a Jam needs linking, so give both as on, or NEXUS_JAMS as off".into()),
+            Some("on") if public_origin.is_none() => return Err("NEXUS_JAMS is on and NEXUS_PUBLIC_ORIGIN is missing: a Jam's link is made of it".into()),
+            Some("on") => true,
+            Some(_) => return Err("NEXUS_JAMS is wrong: give on or off (the default is off)".into()),
+        };
         let live_lines = match setting("NEXUS_LIVE_LINES") {
             None => crate::bounds::LIVE_LINES_DEFAULT,
             Some(value) => value.parse::<usize>().ok()
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, live_lines, lidarr })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, live_lines, lidarr })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -271,6 +281,7 @@ mod tests {
             data_budget: DATA_BUDGET_DEFAULT,
             recap_allowance: nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
             linking: true,
+            jams: false,
             live_lines: crate::bounds::LIVE_LINES_DEFAULT,
             lidarr: None,
         };
@@ -285,6 +296,23 @@ mod tests {
     fn read(pairs: &[(&str, &str)]) -> Result<Settings, String> {
         let table: HashMap<String, String> = pairs.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
         Settings::read(|name| table.get(name).cloned())
+    }
+
+    #[test]
+    fn jams_are_off_unless_said_and_need_what_they_stand_on() {
+        let origin = ("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
+        assert!(!read(BOTH).unwrap().jams);
+        assert!(!read(&with(&[("NEXUS_JAMS", "off")])).unwrap().jams);
+        assert!(read(&with(&[("NEXUS_JAMS", "on"), origin])).unwrap().jams);
+        for (pairs, why) in [
+            (with(&[("NEXUS_JAMS", "on")]), "NEXUS_PUBLIC_ORIGIN"),
+            (with(&[("NEXUS_JAMS", "on"), origin, ("NEXUS_LINKING", "off")]), "NEXUS_LINKING"),
+            (with(&[("NEXUS_JAMS", "yes"), origin]), "NEXUS_JAMS is wrong"),
+            (with(&[("NEXUS_JAMS", ""), origin]), "NEXUS_JAMS is wrong"),
+        ] {
+            let said = read(&pairs).unwrap_err();
+            assert!(said.starts_with("NEXUS_JAMS is ") && said.contains(why), "{said}");
+        }
     }
 
     const BOTH: &[(&str, &str)] = &[("NEXUS_MUSIC_SERVER", "http://navidrome:4533"), ("NEXUS_PROXY", "172.18.0.2")];

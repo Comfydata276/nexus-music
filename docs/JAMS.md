@@ -36,9 +36,18 @@ and random bytes by the caller.
 | `search.rs` | searches out at the host, and the result sets a member may pick from |
 | `room.rs` | one Jam: members, link generations, views |
 | `hall.rs` | all the Jams: admission, server-wide counters, one entry for each thing that happens |
-| `host.rs` | **empty; for the Windows slice**: occurrences mapped to queue entries, the silent waiting list, the carry across a replaced queue, the checks at Apply |
+| `host`, in `jam.rs` | **empty; for the Windows slice (J2)**: occurrences mapped to queue entries, the silent waiting list, the carry across a replaced queue, the checks at Apply |
 
-The server (`server/src/jam`) keeps locks, sockets and wiring.
+The server (`server/src/jam`) keeps locks, queues and wiring:
+
+| File | Holds |
+|---|---|
+| `mod.rs` | the Jams' one lock and clock: each thing that happens is one turn, and what it says is queued before the next |
+| `feed.rs` | what the account lines tell the Jams. The lines' lock never waits for the Jams' |
+| `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one |
+
+A line's Jam slot is in `server/src/live/mailbox.rs`, the opening's `X-Nexus-Jam` in
+`server/src/head.rs`.
 
 ## Common forms
 
@@ -141,6 +150,8 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   lost link is replaced.
 - `people`: `[{participant, name, here}]`; `here` false while a two-minute way back is held.
 - `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
+- `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached` or
+  `show`. Under an older one a `publish` is not shown: it may say what was so before.
 - `apply` is sent once. `op` rises for the run; the host keeps its own floor and never does one
   at or below it. `clock` is the latest it sent and `since_ms` how long ago that came: the host
   does nothing once its own clock is past `clock + since_ms + within_ms`.

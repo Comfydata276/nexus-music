@@ -12,7 +12,9 @@ use tokio::time::{Instant, sleep_until};
 
 use axum::body::Bytes;
 use nexus_core::nexus::account::{AccountId, DeviceId, Refusal, SessionId};
-use nexus_core::nexus::host::{self, Happened, Kept, LineId, Time};
+use nexus_core::nexus::host::{self, HEARD_WITHIN_MS, Happened, Kept, LineId, Time};
+use nexus_core::nexus::jam::hall::Who;
+use nexus_core::nexus::jam::seat::{self, Fact};
 use nexus_core::nexus::kept::Update;
 use nexus_core::nexus::kept::{Effects, SessionKind, Status};
 use nexus_core::nexus::line::{
@@ -20,8 +22,10 @@ use nexus_core::nexus::line::{
     Ready, Reply, Revisions, ServerFrame, Sound, ToPeer,
 };
 
+use crate::jam::{Jams, feed::Feed};
 use crate::store::keeper::Keeper;
-use mailbox::{Mailbox, OutputKind, Stop};
+pub(crate) use mailbox::Mailbox;
+use mailbox::{OutputKind, Stop};
 
 /// Read the account's committed watermarks in the same writer turn as the opening.
 pub type ReadRevisions = fn(&Keeper, AccountId) -> Result<Revisions, Refusal>;
@@ -30,11 +34,25 @@ pub type ReadRevisions = fn(&Keeper, AccountId) -> Result<Revisions, Refusal>;
 pub struct Config {
     pub registry: Arc<Registry>,
     pub read_revisions: ReadRevisions,
+    /// Only where Jams are switched on.
+    pub jams: Option<Arc<Jams>>,
 }
 
 impl Config {
     pub fn new(cap: usize, read_revisions: ReadRevisions) -> Self {
-        Self { registry: Arc::new(Registry::new(cap)), read_revisions }
+        Self { registry: Arc::new(Registry::new(cap)), read_revisions, jams: None }
+    }
+
+    /// As [`Self::new`], with Jams whose links are at `origin`. None if no link can be made
+    /// of it.
+    pub fn with_jams(cap: usize, read_revisions: ReadRevisions, origin: &str) -> Option<Self> {
+        let feed = Arc::new(Feed::default());
+        let mut registry = Registry::new(cap);
+        registry.feed = Some(feed.clone());
+        let clock = registry.clock;
+        let registry = Arc::new(registry);
+        let jams = Jams::new(origin, registry.clone(), feed, clock)?;
+        Some(Self { registry, read_revisions, jams: Some(Arc::new(jams)) })
     }
 }
 
@@ -45,20 +63,22 @@ pub struct Registry {
     /// Woken whenever an account's earliest deadline may have moved (4.3).
     wake: Arc<Notify>,
     timer: AtomicBool,
+    /// Where the Jams, if they are on, hear of an account's lines.
+    feed: Option<Arc<Feed>>,
 }
 
 /// The judge's time: milliseconds since this registry was made.
 #[derive(Clone, Copy)]
-struct Clock {
+pub(crate) struct Clock {
     base: Instant,
 }
 
 impl Clock {
-    fn at(&self, instant: Instant) -> Time {
+    pub fn at(&self, instant: Instant) -> Time {
         Time::try_from(instant.saturating_duration_since(self.base).as_millis()).unwrap_or(Time::MAX)
     }
 
-    fn instant(&self, at: Time) -> Instant {
+    pub fn instant(&self, at: Time) -> Instant {
         self.base + Duration::from_millis(u64::try_from(at).unwrap_or(0))
     }
 }
@@ -93,6 +113,7 @@ struct AccountLines {
     due: Option<Time>,
     clock: Clock,
     wake: Arc<Notify>,
+    feed: Option<(Arc<Feed>, AccountId)>,
 }
 
 struct Entry {
@@ -120,6 +141,16 @@ pub(crate) struct Registration {
     output: Arc<Mailbox>,
     /// The line asked for words with `X-Nexus-Host`.
     pub host: bool,
+}
+
+/// What an opening asks for beyond the line itself. One that asks for nothing is sent nothing
+/// new and may send nothing new.
+#[derive(Clone, Copy)]
+pub(crate) struct Asks {
+    /// With `X-Nexus-Host`, for the judge's words.
+    pub host: bool,
+    /// With `X-Nexus-Jam`, for Jams, where they are on.
+    pub jams: bool,
 }
 
 impl Drop for Registration {
@@ -160,7 +191,7 @@ impl Registry {
     pub fn new(cap: usize) -> Self {
         assert!((1..=MAX_LINES).contains(&cap));
         let clock = Clock { base: Instant::now() };
-        Self { cap, clock, state: Mutex::default(), wake: Arc::new(Notify::new()), timer: AtomicBool::new(false) }
+        Self { cap, clock, state: Mutex::default(), wake: Arc::new(Notify::new()), timer: AtomicBool::new(false), feed: None }
     }
 
     /// Start, once, the one task that keeps the accounts' deadlines (4.3): it sleeps until
@@ -282,6 +313,7 @@ impl Registry {
         }
         let clock = self.clock;
         let wake = self.wake.clone();
+        let feed = self.feed.clone().map(|feed| (feed, account));
         let parked = &mut state.parked;
         let lines = accounts.entry(account).or_insert_with(|| AccountLines {
             places: BTreeMap::new(),
@@ -290,6 +322,7 @@ impl Registry {
             due: None,
             clock,
             wake,
+            feed,
         });
         lines.revisions.record = lines.revisions.record.max(revisions.record);
         lines.revisions.queue = lines.revisions.queue.max(revisions.queue);
@@ -349,8 +382,33 @@ impl Registry {
         let Some(lines) = state.accounts.get_mut(&key.account) else { return true };
         let Some(entry) = lines.current(key) else { return true };
         let Some(line) = entry.host else { return false };
+        // Said though no seat is held, which the seat itself could not tell.
+        if sound.leaving {
+            lines.tell(Fact::Leaving(key.device));
+        } else if sound.car {
+            lines.tell(Fact::Car(key.device));
+        }
         lines.judge(Happened::Reported { line, sound });
         true
+    }
+
+    /// For a Jam message read on this line: the line as it is now, followed from now on, with
+    /// all that has happened to the lines before. None if the line has gone.
+    pub(crate) fn jam_line(&self, key: LineKey, feed: &Feed) -> Option<(Who, Arc<Mailbox>, Vec<(AccountId, Fact)>)> {
+        let state = self.state();
+        let lines = state.accounts.get(&key.account)?;
+        let entry = lines.current(key)?;
+        feed.watch(key.account, (key.device, key.session));
+        let who = Who {
+            account: key.account,
+            device: key.device,
+            session: key.session,
+            place: key.place,
+            // No frame is read from a judged line before its first word is written.
+            judged: entry.host.is_some(),
+            seat: lines.jam_seat(),
+        };
+        Some((who, entry.output.clone(), feed.take()))
     }
 
     fn deliver(&self, sender: &Registration, peer: ToPeer) {
@@ -431,6 +489,13 @@ impl Registry {
         let mut fence = SessionFence::default();
         for update in &effects.updates {
             let state = &update.apart_first.account;
+            // A Jam is its host's session's, though the line be away.
+            if let Some(feed) = &self.feed
+                && let Some((device, session)) = feed.host(state.id)
+                && !session_on(update, device, session)
+            {
+                feed.push(state.id, Fact::SignedOut(session));
+            }
             let Some(lines) = accounts.get_mut(&state.id) else { continue };
             let mut changed = false;
             let mut ended = Vec::new();
@@ -449,12 +514,12 @@ impl Registry {
                 };
                 entry.output.discard();
                 fence.endings.push((entry.output.clone(), reason));
-                ended.extend(entry.host.map(|line| (line, entry.output.last_heard())));
+                ended.push((entry.key, entry.host, entry.output.last_heard()));
                 changed = true;
                 false
             });
-            for (line, heard) in ended {
-                lines.judge_line_closed(line, Stop::Ended(End::SessionEnded), heard);
+            for (key, line, heard) in ended {
+                lines.line_closed(key, line, Stop::Ended(End::SessionEnded), heard);
             }
             // A seat held away for ten seconds carries its session: its ending clears it and
             // tells the followers (4.3).
@@ -481,10 +546,19 @@ impl Registry {
         fence
     }
 
+    /// A test fixture: as when the data is put back.
+    #[doc(hidden)]
+    pub fn put_back(&self) {
+        self.restore();
+    }
+
     pub(crate) fn restore(&self) {
         let mut state = self.state();
         let state = &mut *state;
         state.rates.clear();
+        if let Some(feed) = &self.feed {
+            feed.push_all(Fact::Restored);
+        }
         for (account, mut lines) in state.accounts.drain() {
             let places = std::mem::take(&mut lines.places);
             for entry in places.values() {
@@ -565,24 +639,46 @@ impl AccountLines {
                 return true;
             }
             entry.output.stop(Stop::Stalled);
-            stalled.extend(entry.host.map(|line| (line, entry.output.last_heard())));
+            stalled.push((entry.key, entry.host, entry.output.last_heard()));
             false
         });
-        for (line, heard) in stalled {
-            self.judge_line_closed(line, Stop::Stalled, heard);
+        for (key, line, heard) in stalled {
+            self.line_closed(key, line, Stop::Stalled, heard);
         }
         self.places.len() == before
     }
 
     fn judge_closed(&mut self, entry: &Entry, reason: Stop) {
-        if let Some(line) = entry.host {
-            self.judge_line_closed(line, reason, entry.output.last_heard());
+        self.line_closed(entry.key, entry.host, reason, entry.output.last_heard());
+    }
+
+    /// What a closing is to the judge, if it knew the line, and to a Jam hosted on it.
+    fn line_closed(&mut self, key: LineKey, line: Option<LineId>, reason: Stop, heard: Option<Instant>) {
+        let Some(line) = line else { return };
+        let heard_at = heard.map_or(Time::MIN, |at| self.clock.at(at));
+        let cause = reason.cause();
+        let lately = self.clock.at(Instant::now()).saturating_sub(heard_at) <= HEARD_WITHIN_MS;
+        self.tell(Fact::Closed { device: key.device, place: key.place, grace: cause.gives_ten_seconds() && lately });
+        self.judge(Happened::Closed { line, cause, heard_at });
+    }
+
+    /// Tell the Jams, if they are on: a step or two, however many there are.
+    fn tell(&self, fact: Fact) {
+        if let Some((feed, account)) = &self.feed {
+            feed.push(*account, fact);
         }
     }
 
-    fn judge_line_closed(&mut self, line: LineId, reason: Stop, heard: Option<Instant>) {
-        let heard_at = heard.map_or(Time::MIN, |at| self.clock.at(at));
-        self.judge(Happened::Closed { line, cause: reason.cause(), heard_at });
+    /// The judge's seat, as a Jam is told of it.
+    fn jam_seat(&self) -> Option<seat::Seat> {
+        self.judge.as_ref()?.seat().map(|seat| seat::Seat {
+            device: seat.device,
+            act: seat.act,
+            away: seat.line.is_none(),
+            sounding: seat.sounding,
+            car: seat.car,
+            quiet_since: seat.quiet_since.map(|at| u64::try_from(at).unwrap_or(0)),
+        })
     }
 
     /// Call the judge for this account, then put each word it makes in its line's slot.
@@ -591,16 +687,24 @@ impl AccountLines {
         let kept = self.judge.take().unwrap_or_default();
         let (kept, told) = host::judge(kept, happened, now);
         self.judge = Some(kept);
+        if self.feed.is_some() {
+            self.tell(Fact::Seat(self.jam_seat()));
+        }
         if told.exhausted {
             // The word counter has reached its end (4.2): the seat is gone, and the account's
             // judged lines are closed so that the devices rebuild it on new ones.
+            let mut closed = Vec::new();
             self.places.retain(|_, entry| {
                 if entry.host.is_none() {
                     return true;
                 }
                 entry.output.stop(Stop::Stalled);
+                closed.push(entry.key);
                 false
             });
+            for key in closed {
+                self.tell(Fact::Closed { device: key.device, place: key.place, grace: false });
+            }
             self.publish_places(None);
         }
         for (line, word) in told.words {

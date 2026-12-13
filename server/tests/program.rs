@@ -123,6 +123,8 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
         ("NEXUS_LISTEN", Some("everywhere"), "NEXUS_LISTEN is wrong"),
         ("NEXUS_LIDARR", Some("lidarr:8686"), "NEXUS_LIDARR is wrong"),
         ("NEXUS_LINKING", Some("false"), "NEXUS_LINKING is wrong"),
+        ("NEXUS_JAMS", Some("true"), "NEXUS_JAMS is wrong"),
+        ("NEXUS_JAMS", Some("on"), "NEXUS_JAMS is on and NEXUS_PUBLIC_ORIGIN is missing"),
         ("NEXUS_STATE", Some(inside.as_str()), "NEXUS_STATE is wrong"),
         ("NEXUS_DATA", Some(missing.as_str()), "NEXUS_DATA is wrong: there is no folder"),
         ("NEXUS_STATE", Some(missing.as_str()), "NEXUS_STATE is wrong: there is no folder"),
@@ -186,6 +188,35 @@ fn the_program_advertises_and_serves_linking_together() {
             settings.pop();
         }
     }
+}
+
+/// Jams are off unless the setting says on, and then `hello` is the same to the byte whether
+/// the setting was given or not. On, it is the same with one word more, at its end.
+#[test]
+fn hello_says_jams_only_where_they_are_switched_on() {
+    let folders = Folders::new("jams");
+    let port = free_port();
+    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    settings.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
+    let mut said = Vec::new();
+    for value in [None, Some("off"), Some("on")] {
+        settings.extend(value.map(|value| ("NEXUS_JAMS", value.into())));
+        let child = serve(&settings);
+        healthy(&settings);
+        let (status, body) = proxy_call(port, "GET", proto::HELLO);
+        let page = proxy_call(port, "GET", &format!("/jam/{}", "0".repeat(48)));
+        let unknown = proxy_call(port, "GET", &format!("/pam/{}", "0".repeat(48)));
+        stop(child);
+        assert_eq!((status, page), (200, unknown));
+        said.push(String::from_utf8(body).unwrap());
+        if value.is_some() {
+            settings.pop();
+        }
+    }
+    assert!(!said[0].contains("jam"));
+    assert_eq!(said[0], said[1]);
+    assert_eq!(said[2], said[0].replace("\"live\"]", "\"live\",\"jams\"]"));
+    assert_ne!(said[2], said[0]);
 }
 
 #[test]

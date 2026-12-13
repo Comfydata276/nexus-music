@@ -18,6 +18,7 @@ use nexus_core::nexus::{account, admin, diag, events, proto};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bounds::{BODY_MAX_BYTES, HEAD_MAX_BYTES, HEAD_MAX_HEADERS};
+use crate::live::Asks;
 use crate::serve::{Peer, Refusal};
 
 /// A request's head as it came, and the bytes read with it. Its `Debug` says how large each
@@ -253,10 +254,12 @@ pub const LIVE_ROUTE: Route = Route::new(nexus_core::nexus::line::LIVE, nexus_co
 
 /// The whole WebSocket opening is made before a live place is allocated. The flag is a
 /// device's `X-Nexus-Host: 1` (D2, 4.10): absent, the line is as it always was; once with
-/// that value, it asks for words; anything else is a bad opening.
-pub(crate) fn live_head(head: &Head) -> Option<(nexus_core::nexus::account::RequestHead, bool)> {
+/// that value, it asks for words; anything else is a bad opening. `X-Nexus-Jam: 1` is read the
+/// same way where `jams` are on, and only beside the first; where they are off it is a header
+/// the server does not know, and is passed over as any other.
+pub(crate) fn live_head(head: &Head, jams: bool) -> Option<(nexus_core::nexus::account::RequestHead, Asks)> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use nexus_core::nexus::line;
+    use nexus_core::nexus::{jam, line};
 
     fn one<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
         let mut values = head.all(name);
@@ -280,12 +283,19 @@ pub(crate) fn live_head(head: &Head) -> Option<(nexus_core::nexus::account::Requ
     {
         return None;
     }
-    let name = line::HOST_HEADER.to_ascii_lowercase();
-    let host = head.all(&name).next().is_some();
-    if host && one(head, &name)? != line::HOST_VALUE {
+    let asked = |name: &str, value: &str| {
+        let name = name.to_ascii_lowercase();
+        match head.all(&name).next() {
+            None => Some(false),
+            Some(_) => (one(head, &name)? == value).then_some(true),
+        }
+    };
+    let host = asked(line::HOST_HEADER, line::HOST_VALUE)?;
+    let jams = jams && asked(jam::JAM_HEADER, jam::JAM_VALUE)?;
+    if jams && !host {
         return None;
     }
-    Some((line::read_head(one(head, "x-nexus-speaks")?, one(head, "x-nexus-restore")?)?, host))
+    Some((line::read_head(one(head, "x-nexus-speaks")?, one(head, "x-nexus-restore")?)?, Asks { host, jams }))
 }
 
 /// Every path the backend answers, the one method each answers, and the largest body each

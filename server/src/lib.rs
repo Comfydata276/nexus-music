@@ -15,6 +15,7 @@ pub mod events;
 pub mod head;
 pub mod health;
 pub mod identity;
+pub mod jam;
 pub mod live;
 pub mod lyrics;
 pub mod music;

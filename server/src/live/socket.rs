@@ -15,9 +15,10 @@ use nexus_core::nexus::line::{
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
 
-use super::{Config, Registration, encode, mailbox::{Mailbox, Stop}};
+use super::{Asks, Config, Registration, encode, mailbox::{Mailbox, Stop}};
 use crate::accounts::admit::{Caller, Shown};
 use crate::accounts::session::{Accounts, refused};
+use crate::jam::Jams;
 use crate::bounds::{ANSWER_DEADLINE, LIVE_WRITE_DEADLINE};
 
 const HEARTBEAT: Duration = Duration::from_millis(HEARTBEAT_MS);
@@ -38,16 +39,20 @@ impl Live {
         hash: Fingerprint,
         shown: Shown,
         released: Arc<Notify>,
-        host: bool,
+        asks: Asks,
     ) -> Response<Body> {
         let (mut parts, _) = request.into_parts();
         let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
             return crate::serve::refusal(StatusCode::BAD_REQUEST);
         };
-        if host {
+        if asks.host {
             self.config.registry.keep_time();
         }
-        let opening = self.accounts.open_line(head, &hash, shown, &self.config, host);
+        let jams = self.config.jams.clone().filter(|_| asks.jams);
+        if let Some(jams) = &jams {
+            jams.keep_time();
+        }
+        let opening = self.accounts.open_line(head, &hash, shown, &self.config, asks.host);
         let (line, caller) = match timeout(ANSWER_DEADLINE, opening).await {
             Ok(Ok(line)) => line,
             Ok(Err(answer)) => return crate::serve::session_response(answer),
@@ -63,7 +68,7 @@ impl Live {
                 // Hyper must send the 101 before the socket becomes a line. The listener
                 // gives back both HTTP permits before waking us to send Ready.
                 released.notified().await;
-                serve_line(socket, line, &self.accounts, caller, hash).await;
+                serve_line(socket, line, &self.accounts, caller, hash, jams.as_deref()).await;
             })
     }
 }
@@ -74,9 +79,10 @@ async fn serve_line(
     accounts: &Accounts,
     caller: Caller,
     hash: Fingerprint,
+    jams: Option<&Jams>,
 ) {
     let mut stopped = line.output.subscribe();
-    let stop = run(&mut socket, &line, accounts, caller, hash, &mut stopped).await;
+    let stop = run(&mut socket, &line, accounts, caller, hash, jams, &mut stopped).await;
     line.registry.close(line.key, stop);
     match stop {
         Stop::Ended(reason) => {
@@ -132,6 +138,7 @@ async fn run(
     accounts: &Accounts,
     caller: Caller,
     hash: Fingerprint,
+    jams: Option<&Jams>,
     stopped: &mut watch::Receiver<Option<Stop>>,
 ) -> Stop {
     let opened = Instant::now();
@@ -222,6 +229,8 @@ async fn run(
                 }
                 let frame = match message {
                     Some(Ok(Message::Text(text))) => match ClientFrame::read(text.as_bytes()) {
+                        // To a line that did not ask for Jams, a word there is not.
+                        Ok(ClientFrame::Jam(_)) if jams.is_none() => return Stop::Unreadable,
                         Ok(frame) => frame,
                         Err(_) => return Stop::Unreadable,
                     },
@@ -256,6 +265,11 @@ async fn run(
                     ClientFrame::Sound(sound) => {
                         if !line.registry.report(line.key, sound) {
                             return Stop::Unreadable;
+                        }
+                    }
+                    ClientFrame::Jam(message) => {
+                        if let Some(jams) = jams {
+                            jams.host(line.key, &message);
                         }
                     }
                     ClientFrame::Heartbeat {} => {}

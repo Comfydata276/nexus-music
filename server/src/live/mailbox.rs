@@ -3,6 +3,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::body::Bytes;
 use nexus_core::nexus::host::Cause;
+use nexus_core::nexus::jam::app::Unsent;
+use nexus_core::nexus::jam::limits::{SEARCHES_OUT, SLOT_BYTES, SLOT_FRAMES, TO_HOST_MAX};
 use nexus_core::nexus::line::{End, MAX_WAITING_BYTES, MAX_WAITING_MESSAGES, ServerFrame};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -56,10 +58,16 @@ pub(super) enum OutputKind {
 
 /// One writer consumes a mailbox. Count its in-flight write along with the queue,
 /// even while the socket has stopped accepting bytes.
-pub(super) struct Mailbox {
+pub(crate) struct Mailbox {
     queue: Mutex<Queue>,
     ready: Notify,
     stop: watch::Sender<Option<Stop>>,
+}
+
+struct JamFrame {
+    lane: u8,
+    what: Option<Unsent>,
+    text: Bytes,
 }
 
 #[derive(Default)]
@@ -79,6 +87,12 @@ struct Queue {
     word_written: bool,
     /// A test fixture: host words wait in the slot and are not written while this is set.
     held: bool,
+    /// Jam messages, in the order they go (`docs/JAMS.md`): a slot of their own, outside the
+    /// budget above and written only when nothing else waits, so that they never cost the line
+    /// a place in it.
+    jam: VecDeque<JamFrame>,
+    jam_bytes: usize,
+    writing_jam: usize,
     /// When a frame was last read on the line.
     heard: Option<Instant>,
 }
@@ -108,6 +122,15 @@ impl Queue {
             self.push(OutputKind::FetchAll, fetch);
             self.fetch_pending = false;
         }
+    }
+}
+
+impl Queue {
+    fn take_back(&mut self, what: Unsent) -> bool {
+        let Some(at) = self.jam.iter().position(|frame| frame.what == Some(what)) else { return false };
+        let taken = self.jam.remove(at).map_or(0, |frame| frame.text.len());
+        self.jam_bytes = self.jam_bytes.saturating_sub(taken);
+        true
     }
 }
 
@@ -160,7 +183,7 @@ impl Mailbox {
         loop {
             {
                 let mut queue = self.queue();
-                if queue.writing.is_none() && !queue.writing_word {
+                if queue.writing.is_none() && !queue.writing_word && queue.writing_jam == 0 {
                     if queue.said_first
                         && !queue.held
                         && let Some(text) = queue.word.take()
@@ -172,6 +195,12 @@ impl Mailbox {
                         queue.writing = Some(text.len());
                         return text;
                     }
+                    if queue.word.is_none()
+                        && let Some(frame) = queue.jam.pop_front()
+                    {
+                        queue.writing_jam = frame.text.len();
+                        return frame.text;
+                    }
                 }
             }
             self.ready.notified().await;
@@ -182,17 +211,54 @@ impl Mailbox {
         let mut queue = self.queue();
         if std::mem::take(&mut queue.writing_word) {
             queue.word_written = true;
-            if !queue.waiting.is_empty() || queue.word.is_some() {
-                self.ready.notify_one();
-            }
         } else if let Some(bytes) = queue.writing.take() {
             queue.bytes = queue.bytes.saturating_sub(bytes);
             queue.said_first = true;
             queue.recover_notice();
-            if !queue.waiting.is_empty() || queue.word.is_some() {
-                self.ready.notify_one();
-            }
+        } else {
+            let bytes = std::mem::take(&mut queue.writing_jam);
+            queue.jam_bytes = queue.jam_bytes.saturating_sub(bytes);
         }
+        if !queue.waiting.is_empty() || queue.word.is_some() || !queue.jam.is_empty() {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Put a Jam message in the line's slot for them, behind those that go before it. One
+    /// list of people takes the place of another. False: the slot is full, and it is dropped;
+    /// the host asks again, or the change it carried runs out of time.
+    pub(crate) fn jam(&self, lane: u8, what: Option<Unsent>, text: Bytes) -> bool {
+        let mut queue = self.queue();
+        if queue.stopped {
+            return false;
+        }
+        if what == Some(Unsent::People) {
+            queue.take_back(Unsent::People);
+        }
+        // Answers leave room for the one change, the searches and the list, whose number is
+        // bounded where they are made.
+        let (frames, bytes) = match what {
+            Some(_) => (SLOT_FRAMES, SLOT_BYTES),
+            None => (SLOT_FRAMES - SEARCHES_OUT - 2, SLOT_BYTES - 2 * TO_HOST_MAX),
+        };
+        if queue.jam.len() + usize::from(queue.writing_jam != 0) >= frames || queue.jam_bytes + text.len() > bytes {
+            return false;
+        }
+        queue.jam_bytes += text.len();
+        let at = queue.jam.partition_point(|frame| frame.lane <= lane);
+        queue.jam.insert(at, JamFrame { lane, what, text });
+        self.ready.notify_one();
+        true
+    }
+
+    /// Take back a Jam message that is still waiting. One being written has gone.
+    pub(crate) fn take_back(&self, what: Unsent) -> bool {
+        self.queue().take_back(what)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_jam(&self) -> usize {
+        self.queue().jam.len()
     }
 
     /// Put a host word in the line's slot, in place of any word not yet written.
@@ -267,6 +333,75 @@ mod tests {
         output.stop(Stop::Transport);
         assert!(output.queue.lock().unwrap().waiting.is_empty());
         assert!(!output.fits(1));
+    }
+
+    /// Take and finish writes until nothing waits.
+    async fn written(output: &Mailbox) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while let Ok(text) = tokio::time::timeout(std::time::Duration::ZERO, output.next()).await {
+            bytes.push(text[0]);
+            output.sent();
+        }
+        bytes
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jam_message_goes_when_nothing_else_waits_and_takes_no_room() {
+        let output = Mailbox::default();
+        let text = |byte: u8, length: usize| Bytes::from(vec![byte; length]);
+        // A change on the wire, and the slot full behind it.
+        assert!(output.jam(1, Some(Unsent::Change(1)), text(b'c', TO_HOST_MAX)));
+        assert_eq!(output.next().await[0], b'c');
+        assert!(!output.take_back(Unsent::Change(1)), "it has gone");
+        for query in 1..=4 {
+            assert!(output.jam(2, Some(Unsent::Search(query)), text(b'0' + query as u8, 64)));
+        }
+        for _ in 0..500 {
+            assert!(output.jam(3, Some(Unsent::People), text(b'p', TO_HOST_MAX)), "one list, however often");
+            output.jam(0, None, text(b'a', 4_000));
+        }
+        let answers = output.queue().jam.iter().filter(|frame| frame.what.is_none()).count();
+        assert_eq!(answers, 4);
+        assert!(output.queue().jam_bytes <= SLOT_BYTES);
+        assert!(output.jam(1, Some(Unsent::Change(2)), text(b'C', 64)), "answers leave room for the change");
+        // The line's own budget is whole: sixteen messages, and all its bytes.
+        assert!(output.fits(MAX_WAITING_BYTES));
+        for _ in 0..MAX_WAITING_MESSAGES {
+            assert!(output.push(OutputKind::Other, text(b'.', MAX_WAITING_BYTES / MAX_WAITING_MESSAGES)));
+        }
+        output.word(text(b'w', 10));
+        assert!(output.take_back(Unsent::Search(2)) && !output.take_back(Unsent::Search(2)));
+        output.sent();
+        let order = written(&output).await;
+        // The word waits for the line's first frame, as ever, and then goes before the rest.
+        let mut expected = b".w".to_vec();
+        expected.extend([b'.'; MAX_WAITING_MESSAGES - 1]);
+        expected.extend(vec![b'a'; answers]);
+        expected.extend(b"C134p");
+        assert_eq!(String::from_utf8(order), String::from_utf8(expected));
+        let left = { let queue = output.queue(); (queue.jam_bytes, queue.bytes) };
+        assert_eq!(left, (0, 0));
+
+        // Each of the line's own that comes while a Jam message is written goes before the next.
+        for query in 1..=3 {
+            output.jam(2, Some(Unsent::Search(query)), text(b'0' + query as u8, 8));
+        }
+        assert_eq!(output.next().await[0], b'1');
+        output.push(OutputKind::Other, text(b'.', 8));
+        output.word(text(b'w', 8));
+        output.sent();
+        assert_eq!(written(&output).await, b"w.23");
+        // Nor does it pass a word that is held.
+        output.hold_words(true);
+        output.word(text(b'w', 8));
+        output.jam(0, None, text(b'a', 8));
+        assert_eq!(written(&output).await, b"");
+        output.hold_words(false);
+        assert_eq!(written(&output).await, b"wa");
+        output.jam(0, None, text(b'a', 8));
+        output.stop(Stop::Transport);
+        let left = output.queue().jam.len();
+        assert!(left == 0 && !output.jam(0, None, text(b'a', 8)));
     }
 
     #[tokio::test]

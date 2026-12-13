@@ -22,6 +22,7 @@ use nexus_music_server::accounts::{
     admit::Admission, check::PasswordWorkers, desk::Desk, music::MusicSide,
     session::{Accounts, Clock}, setup::{CodeKey, SetUpCode, dummy_salt_key, make_code},
 };
+use nexus_music_server::jam::{GuestLine, Jams};
 use nexus_music_server::live::{Config, Registry};
 use nexus_music_server::music::MusicClient;
 use nexus_music_server::serve::{self, Shell};
@@ -35,6 +36,8 @@ use tokio::time::{Instant, timeout};
 
 #[path = "live/host.rs"]
 mod host;
+#[path = "live/jam.rs"]
+mod jam;
 #[path = "live/queue.rs"]
 mod queue_routes;
 #[path = "live/record.rs"]
@@ -104,6 +107,8 @@ struct Rig {
     devices: Vec<Device>,
     code: Option<OneTimeCode>,
     root: PathBuf,
+    /// Where they are switched on.
+    jams: Option<Arc<Jams>>,
 }
 
 impl Rig {
@@ -120,6 +125,12 @@ impl Rig {
         name: &str, groups: &[usize], with_code: bool, clock: Clock,
         live: Option<(usize, nexus_music_server::live::ReadRevisions)>, budget: u64,
     ) -> Self {
+        let live = live.map(|(cap, revisions)| Config::new(cap, revisions));
+        Self::with_config(name, groups, with_code, clock, live, budget).await
+    }
+
+    async fn with_config(name: &str, groups: &[usize], with_code: bool, clock: Clock, live: Option<Config>, budget: u64) -> Self {
+        let jams = live.as_ref().and_then(|live| live.jams.clone());
         let root = std::env::temp_dir().join(format!("nexus-live-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
@@ -165,17 +176,17 @@ impl Rig {
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
         let at = listener.local_addr().unwrap();
-        let shell = if let Some((cap, revisions)) = live {
-            let hello = Hello::new(
-                nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
-            ).unwrap();
-            Shell::backend_with_live(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget, Config::new(cap, revisions))
+        let shell = if let Some(live) = live {
+            let mut has = vec![proto::HAS_ACCOUNTS, line::HAS_LIVE];
+            has.extend(live.jams.is_some().then_some(nexus_core::nexus::jam::HAS_JAMS));
+            let hello = Hello::new(nexus_music_server::version(), backend, SPEAKS, &has).unwrap();
+            Shell::backend_with_live(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget, live)
         } else {
             let hello = nexus_music_server::hello(backend);
             Shell::backend(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget)
         };
         let listener = tokio::spawn(serve::serve(listener, shell.clone(), false));
-        Self { at, shell, accounts, listener, devices, code, root }
+        Self { at, shell, accounts, listener, devices, code, root, jams }
     }
 
     fn registry(&self) -> &Registry {
@@ -352,6 +363,10 @@ impl Wire {
     }
 
     async fn masked(&mut self, opcode: u8, bytes: &[u8]) -> std::io::Result<()> {
+        self.send(&Self::masked_bytes(opcode, bytes)).await
+    }
+
+    fn masked_bytes(opcode: u8, bytes: &[u8]) -> Vec<u8> {
         let mask = [1, 4, 7, 9];
         let mut wire = vec![opcode];
         match bytes.len() {
@@ -367,7 +382,7 @@ impl Wire {
         }
         wire.extend_from_slice(&mask);
         wire.extend(bytes.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
-        self.send(&wire).await
+        wire
     }
 
     async fn client(&mut self, frame: ClientFrame) -> std::io::Result<()> {

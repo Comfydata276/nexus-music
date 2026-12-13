@@ -485,7 +485,7 @@ async fn connection(
         }
         Verdict::Serve(length) => {
             let opening = if let Some(live) = &shell.live && head.target == line::LIVE {
-                let Some(opening) = head::live_head(&head) else {
+                let Some(opening) = head::live_head(&head, live.config.jams.is_some()) else {
                     shell.count(Refusal::BadHead);
                     answer_bare(stream, StatusCode::BAD_REQUEST, false).await;
                     return;
@@ -545,10 +545,10 @@ async fn connection(
                     hyper::service::service_fn(move |request| {
                         let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
                         let backend = backend.clone();
-                        let (opening, host) = (account::RequestHead { speaks: opening.0.speaks, restore: opening.0.restore }, opening.1);
+                        let (opening, asks) = (account::RequestHead { speaks: opening.0.speaks, restore: opening.0.restore }, opening.1);
                         async move {
                             let mut response = match hash {
-                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released, host)).await,
+                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released, asks)).await,
                                 None => session_response(crate::accounts::session::refused(
                                     account::Refusal::NotSignedIn(account::NotSignedIn::SessionEnded),
                                 )),

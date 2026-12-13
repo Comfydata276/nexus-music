@@ -23,7 +23,7 @@ use nexus_music_server::music::MusicClient;
 use nexus_music_server::accounts::{rows, setup};
 use nexus_music_server::store::keeper::{self, Keeper};
 use nexus_music_server::store::copies;
-use nexus_core::nexus::{line::HAS_LIVE, proto::Hello};
+use nexus_core::nexus::{jam::HAS_JAMS, line::HAS_LIVE, proto::Hello};
 use nexus_music_server::{health, live, record, serve, settings::Settings};
 
 /// Milliseconds on this machine's clock. (Before 1970 is 0: every decision is made at the later
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     }));
     let settings = match Settings::read(|name| match std::env::var(name) {
         Ok(value) => Some(value),
-        Err(std::env::VarError::NotUnicode(_)) if name == "NEXUS_LINKING" => Some(String::new()),
+        Err(std::env::VarError::NotUnicode(_)) if matches!(name, "NEXUS_LINKING" | "NEXUS_JAMS") => Some(String::new()),
         Err(_) => None,
     }) {
         Ok(settings) => settings,
@@ -241,7 +241,13 @@ fn run(settings: Settings) -> ExitCode {
         if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
         let live = settings.linking.then(|| {
             capabilities.push(HAS_LIVE);
-            live::Config::new(settings.live_lines, record::revisions)
+            match settings.public_origin.as_deref().filter(|_| settings.jams) {
+                Some(origin) => {
+                    capabilities.push(HAS_JAMS);
+                    live::Config::with_jams(settings.live_lines, record::revisions, origin).expect("a public origin makes a link")
+                }
+                None => live::Config::new(settings.live_lines, record::revisions),
+            }
         });
         let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
         let shell = serve::Shell::with_lyrics(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(),

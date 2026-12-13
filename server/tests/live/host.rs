@@ -8,25 +8,29 @@ use super::*;
 use nexus_core::nexus::host::{AWAY_MS, LEASE_MS, QUIET_MS};
 use nexus_core::nexus::line::{Act, Sound, Word};
 
-fn host_opening(bearer: &Session) -> String {
+pub(super) fn host_opening(bearer: &Session) -> String {
     opening(bearer).replace("X-Nexus-Scheme: https", "X-Nexus-Scheme: https\r\nX-Nexus-Host: 1")
 }
 
 /// A line that asked for words, and what it has heard.
-struct HostLine {
-    wire: Wire,
-    ready: Ready,
-    seq: u64,
-    last: Option<Word>,
-    index: usize,
+pub(super) struct HostLine {
+    pub wire: Wire,
+    pub ready: Ready,
+    pub seq: u64,
+    pub last: Option<Word>,
+    pub index: usize,
     /// When each activation began, so that every report of it carries its true age.
-    started: std::collections::HashMap<u64, Instant>,
+    pub started: std::collections::HashMap<u64, Instant>,
 }
 
 impl Rig {
-    async fn open_host(&self, index: usize) -> HostLine {
+    pub(super) async fn open_host(&self, index: usize) -> HostLine {
+        self.open_host_with(index, &host_opening(&self.devices[index].bearer)).await
+    }
+
+    pub(super) async fn open_host_with(&self, index: usize, opening: &str) -> HostLine {
         let mut wire = Wire::connect(self.at, None).await;
-        let head = wire.request(&host_opening(&self.devices[index].bearer)).await;
+        let head = wire.request(opening).await;
         assert_eq!(head.status, 101);
         let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
         let mut line = HostLine { wire, ready, seq: 0, last: None, index, started: Default::default() };
@@ -35,7 +39,7 @@ impl Rig {
         line
     }
 
-    fn device(&self, index: usize) -> Option<DeviceId> {
+    pub(super) fn device(&self, index: usize) -> Option<DeviceId> {
         Some(self.devices[index].device)
     }
 }
@@ -85,7 +89,7 @@ fn act_of(index: usize, n: u64) -> Option<Act> {
 
 impl HostLine {
     /// The next word, passing over the other frames a line is sent.
-    async fn word(&mut self) -> Word {
+    pub async fn word(&mut self) -> Word {
         loop {
             match self.wire.frame().await {
                 Some(ServerFrame::Host(word)) => {
@@ -111,24 +115,24 @@ impl HostLine {
         }
     }
 
-    fn sound(&mut self, n: Option<u64>, sounding: bool, car: bool) -> Sound {
+    pub fn sound(&mut self, n: Option<u64>, sounding: bool, car: bool) -> Sound {
         self.seq += 1;
         let act = n.and_then(|n| act_of(self.index, n));
         let age_ms = n.map(|n| self.started.entry(n).or_insert_with(Instant::now).elapsed().as_millis() as u64);
         Sound { seq: self.seq, act, sounding, age_ms, car, deliberate: false, holding: false, leaving: false }
     }
 
-    async fn send(&mut self, sound: Sound) {
+    pub async fn send(&mut self, sound: Sound) {
         self.wire.client(ClientFrame::Sound(sound)).await.unwrap();
     }
 
-    async fn report(&mut self, n: Option<u64>, sounding: bool) -> Word {
+    pub async fn report(&mut self, n: Option<u64>, sounding: bool) -> Word {
         let sound = self.sound(n, sounding, false);
         self.send(sound).await;
         self.answer().await
     }
 
-    async fn closed(&mut self) {
+    pub async fn closed(&mut self) {
         loop {
             match self.wire.frame().await {
                 None => return,
