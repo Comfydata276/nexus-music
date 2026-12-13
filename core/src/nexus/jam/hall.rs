@@ -420,6 +420,7 @@ impl Hall {
                 }
                 Some(Conn::In { account, participant }) => {
                     let Some(room) = hall.rooms.get_mut(&account) else { return };
+                    room.heard(participant);
                     let counters = &mut hall.counters;
                     match said {
                         FromGuest::Join(_) | FromGuest::Resume(_) => turn.guest(conn, ToGuest::No(guest::No { why: guest::Why::OutOfOrder, n: None })),
@@ -475,7 +476,7 @@ impl Hall {
         let shown = shown.digest();
         let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
         // A way back that has run out is none, though its tick has yet to come.
-        if !room.members.values().any(|member| member.proof == shown && member.until.is_none_or(|until| now < until)) {
+        if !room.members.values().any(|member| member.holds(shown) && member.until.is_none_or(|until| now < until)) {
             // Counted as a link there is not is, against nobody in this Jam: whoever has the
             // link could otherwise shut it to everyone by making proofs up.
             return Err(if self.counters.attempts.take(now) { guest::Why::Unavailable } else { guest::Why::Busy });

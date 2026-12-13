@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 
 pub(super) struct Member {
     pub proof: Digest,
+    /// The one it came back by, good until it is heard from with the new: the answer that
+    /// carries that may be lost with its connection.
+    before: Option<Digest>,
     pub conn: Option<ConnId>,
     /// When its place and its way back go, while it has no connection.
     pub until: Option<Time>,
@@ -33,6 +36,7 @@ impl Member {
     fn new(proof: Digest, conn: ConnId, now: Time) -> Self {
         Self {
             proof,
+            before: None,
             conn: Some(conn),
             until: None,
             numbers: Numbers::default(),
@@ -42,6 +46,11 @@ impl Member {
             sets: Sets::default(),
             read_at: None,
         }
+    }
+
+    /// Whether `shown` is its way back.
+    pub fn holds(&self, shown: Digest) -> bool {
+        self.proof == shown || self.before == Some(shown)
     }
 }
 
@@ -408,11 +417,12 @@ impl Room {
     }
 
     /// The member whose proof this is, on a new connection. Its old one, if still open, is
-    /// closed in the same step, and the proof is used up.
+    /// closed in the same step. The proof shown is used up once the member is heard from
+    /// ([`Room::heard`]), and any other of its is at once.
     pub fn resume(&mut self, turn: &mut Turn<'_>, conn: ConnId, shown: Digest, proof: super::ids::Proof) -> Option<(u64, Option<ConnId>)> {
-        let (participant, member) = self.members.iter_mut().find(|(_, member)| member.proof == shown)?;
+        let (participant, member) = self.members.iter_mut().find(|(_, member)| member.holds(shown))?;
         let participant = *participant;
-        member.proof = proof.digest();
+        (member.proof, member.before) = (proof.digest(), Some(shown));
         member.until = None;
         let old = member.conn.replace(conn);
         if let Some(old) = old {
@@ -420,6 +430,13 @@ impl Room {
         }
         self.welcome(turn, conn, participant, proof);
         Some((participant, old))
+    }
+
+    /// The member said something on the connection it has: it has its newest proof.
+    pub fn heard(&mut self, participant: u64) {
+        if let Some(member) = self.members.get_mut(&participant) {
+            member.before = None;
+        }
     }
 
     fn welcome(&mut self, turn: &mut Turn<'_>, conn: ConnId, participant: u64, proof: super::ids::Proof) {

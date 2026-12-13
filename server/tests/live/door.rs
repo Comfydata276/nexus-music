@@ -693,8 +693,11 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     assert_eq!(sam.over().await, Closing::Replaced);
     assert_eq!((again.me().participant, again.me().name.as_str()), (first.participant, "Sam"));
     assert!(again.me().proof != first.proof, "a proof is used once");
+    again.say(&FromGuest::Read(Read { n: None })).await;
+    for _ in 0..2 {
+        again.view(|_| true).await;
+    }
     assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::Unavailable));
-    again.view(|view| view.here == 1).await;
     // Another by the same name is another, with nothing of the first's.
     let other = Browser::join(&rig, &started, "Sam").await;
     assert_ne!((other.me().participant, other.me().name.as_str()), (first.participant, "Sam"));
@@ -763,6 +766,82 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::Unavailable));
     Browser::join(&rig, &renewed, "Ann").await;
     assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run })).await, ToHost::Done(_)));
+}
+
+/// Ask for this link's page until the server will hear no more of it.
+async fn flood(rig: &Rig, id: Invitation) {
+    for _ in 0..limits::ATTEMPTS_PER_MINUTE + 1 {
+        let answer = get(rig, &path(id)).await;
+        if answer.status == 429 {
+            return answer.is_a_jams();
+        }
+    }
+    panic!("still answered");
+}
+
+/// Strangers with no link spend what is theirs to spend, and nothing that people who have one
+/// join or come back by.
+#[tokio::test]
+async fn a_flood_of_links_that_are_nobodys_keeps_no_guest_from_coming_back() {
+    let rig = Rig::with_jams("door-strangers", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    flood(&rig, unknown()).await;
+    let mut wire = Wire::connect(rig.at, None).await;
+    assert_eq!(wire.request(&socket_opening(unknown())).await.status, 429);
+    let (me, proof) = (sam.me().participant, sam.me().proof);
+    drop(sam);
+    let mut back = Browser::resume(&rig, &started, proof).await.expect("its place");
+    assert_eq!(back.me().participant, me);
+    back.view(|view| view.here == 1).await;
+    assert_eq!(get(&rig, &path(started.link.invitation())).await.status, 200);
+    Browser::join(&rig, &started, "Ann").await;
+}
+
+/// One person with the link who opens every place there is and says nothing: whoever joins or
+/// comes back takes the place of the oldest.
+#[tokio::test]
+async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
+    let rig = Rig::with_jams("door-silent-openings", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let proof = sam.me().proof;
+    drop(sam);
+    connected(&rig, 0).await;
+    let mut held = Vec::new();
+    for _ in 0..limits::OPENINGS {
+        held.push(Browser::open(&rig, started.link.invitation()).await);
+    }
+    connected(&rig, limits::OPENINGS).await;
+    let back = Browser::resume(&rig, &started, proof).await.expect("its place");
+    assert_eq!(held[0].over().await, Closing::TooSlow);
+    assert_eq!(rig.jams().here(), limits::OPENINGS);
+    drop(back);
+}
+
+/// The answer to a way back is lost with its connection: the proof it was asked for by, which
+/// is all the browser has, is still good.
+#[tokio::test]
+async fn a_way_back_whose_answer_was_lost_is_there_still() {
+    let rig = Rig::with_jams("door-lost", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let (me, proof) = (sam.me().participant, sam.me().proof);
+    drop(sam);
+    let unheard = Browser::resume(&rig, &started, proof).await.unwrap();
+    let never = unheard.me().proof;
+    drop(unheard);
+    let mut back = Browser::resume(&rig, &started, proof).await.expect("as good as before");
+    assert_eq!(back.me().participant, me);
+    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::Unavailable));
+    back.say(&FromGuest::Beat(Default::default())).await;
+    back.say(&FromGuest::Read(Read { n: None })).await;
+    back.view(|_| true).await;
+    back.view(|_| true).await;
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable), "and once it is heard, no more");
 }
 
 /// Until the server has seen the connections that are gone go.
