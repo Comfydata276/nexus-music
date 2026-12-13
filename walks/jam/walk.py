@@ -57,7 +57,7 @@ class Walk:
 
     async def end(self, host):
         if host.run and not host.closed:
-            await host.ask("end", "done", run=host.run, record=None)
+            await host.ask("end", "done", run=host.run, record=None, last=None)
         self.let_go(host)
 
     def let_go(self, host):

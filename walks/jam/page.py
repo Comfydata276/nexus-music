@@ -255,7 +255,7 @@ async def walk(phone, rig, account, beside):
     await phone.says("You left the Jam.")
     await phone.join("Ottoline")
     await phone.says("You're in as")
-    await host.ask("end", "done", run=host.run, record=None)
+    await host.ask("end", "done", run=host.run, record=None, last=None)
     await phone.says("The Jam has ended.")
     await phone.look("16-ended")
     assert await page.evaluate("sessionStorage.length") == 0
