@@ -549,6 +549,39 @@ test("Leave works whatever the connection is doing", () => {
   }
 });
 
+test("Leave is leaving, on a line that is dead and nobody has said so, and whatever is loaded again", () => {
+  // Nothing has been heard for a while, and to the browser the line is open still.
+  for (const quiet of [0, 1_000, 5_000, 9_000]) {
+    const kept = {};
+    const browser = new Browser({ kept }).joined();
+    browser.pass(quiet);
+    assert.equal(browser.sockets.length, 1);
+    browser.at.leave.onclick();
+    assert.deepEqual(kept, {}, "at the press");
+    assert.match(browser.said, /You left/);
+    assert.ok(browser.atDoor);
+    // Loaded again at once it is at the door.
+    const again = new Browser({ kept });
+    again.pass(10_000);
+    assert.ok(again.atDoor && again.sockets.length === 0);
+    // Nothing brings it back: not the clock, nor the network, nor being looked at, nor the old line.
+    browser.told({ beat: {} }, browser.sockets[0]);
+    browser.told({ over: { why: "silent" } }, browser.sockets[0]);
+    browser.event("online");
+    browser.hide();
+    browser.hide(false);
+    browser.pass(200_000);
+    assert.equal(browser.sockets.length, 1, String(quiet));
+    assert.ok(browser.atDoor);
+    // Its goodbye went, if the line took it, and the line is let go.
+    assert.deepEqual(browser.sockets[0].said.at(-1), { leave: {} });
+    assert.equal(browser.sockets[0].closes, 1);
+    browser.press("Ann");
+    browser.opened();
+    assert.deepEqual(browser.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  }
+});
+
 // ----- Finding -----------------------------------------------------------------------------
 
 test("a search goes after a pause in the typing, or at once when it is asked for", () => {

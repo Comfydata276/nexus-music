@@ -165,7 +165,7 @@ const CHANGE = {
 let socket = null, me = null, proof = null, view = null, art = null;
 let stage = "door";                       // door, joining, in, over
 let inside = false;                       // this very line has said welcome
-let leaving = false, stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
+let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
 let heard = 0, beaten = 0, seen = 0, since = 0, readAt = 0;
 let sending = [], pump = 0;
 let jobs = [], nextChange = 1, late = null;
@@ -464,7 +464,6 @@ function open() {
   line.onclose = () => {
     if (line !== socket) return;
     forget();
-    if (leaving) return out(OUT.left);
     if (proof) {
       // For as long as its place can be held; and, after a sleep, a few times whatever the clock says.
       if (++tries > 3 && Date.now() - lost > HELD) return out(OUT.lost);
@@ -734,7 +733,7 @@ at("door").onsubmit = event => {
     say(name ? "That name is too long. Use 24 characters or fewer." : "Type a name first.", true);
     return at("name").focus();
   }
-  [stage, leaving, stale, tries, lost] = ["joining", false, false, 0, 0];
+  [stage, stale, tries, lost] = ["joining", false, 0, 0];
   drawStage();
   say("Joining…", true);
   open();
@@ -743,11 +742,16 @@ at("search").onsubmit = event => { event.preventDefault(); typed(true); };
 at("find").oninput = () => typed(false);
 at("again").onclick = () => { [askTries, owed] = [0, true]; note("Searching…"); find(); };
 at("leave").onclick = () => {
-  if (!socket || socket.readyState !== 1) return out(OUT.left);
-  // It goes before anything else that waits to be said.
-  leaving = true;
-  sending = [{ leave: {} }];
-  if (!pump) flush();
+  // Whatever the line is doing, the person has left: nothing is kept and nothing of it is heard
+  // any more. The goodbye goes by itself, if the line takes it, before all else that waited.
+  const line = socket, wait = pump ? GAP : 0;
+  socket = null;
+  out(OUT.left);
+  if (!line) return;
+  setTimeout(() => {
+    if (line.readyState === 1) line.send(JSON.stringify({ leave: {} }));
+    line.close();
+  }, wait);
 };
 
 // Out of sight it lets go of the line after a little, and its place is held. In sight again it
