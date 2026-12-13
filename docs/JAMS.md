@@ -9,6 +9,11 @@ Off unless the server's `NEXUS_JAMS` is `on` (it also needs `NEXUS_LINKING` on a
 `NEXUS_PUBLIC_ORIGIN`). Off, nothing below exists: no word in `hello`, the envelope is a frame
 the server cannot read, `/jam/…` is a path there is not.
 
+On, `hello` has the word **`jams2`** in `has`, and an app offers Jams only beside that very word
+(`HAS_JAMS` in `core/src/nexus/jam.rs`). It is another word whenever what the two say to each other
+changes: an app or a server of another level then shows nothing of Jams, in place of a Start that is
+never answered. The word before it, `jams`, was that of builds that were never released.
+
 ## Who decides what
 
 | Decision | Decided by |
@@ -152,7 +157,7 @@ answered `busy`.
 | `remove` | `ask`, `run`, `participant` | `done` or `no` |
 | `replace` | `ask`, `run`, `generation` | `replaced` or `no` |
 | `record` | `run`, `n`, `notes` | none |
-| `end` | `ask`, `run`, `record` or null | `done` or `no` |
+| `end` | `ask`, `run`, `record` or null, `last` or null | `done` or `no` |
 
 `view` is the whole state each time, at most 32 KiB, numbered by a rising `revision`; a lower or
 equal one is dropped (an equal one still says that the state holds under its `grant`):
@@ -192,7 +197,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   and says that one is to be kept. Null: none is, whatever `record` says later.
 - `record` is sent only then, as it can be among the app's two frames a second, and never adds one:
   up to eight `notes`, as they happened, the first numbered `n`. `end` takes the last of them with
-  it. A number that is missing shows, and the history then says that it is not whole.
+  it, and says in `last` what number the newest of all there were had (0: there were none). A number
+  that is missing on the way or at the end shows, and the history then says that it is not whole.
+  `last` is null where the app can't say: something happened that it never made a note of.
   `{"what","pick","song","title","artist","by","before","after"}`: `what` is `number` (the
   library's number for a request, `song`), `moved` (with its places in the list, from 1),
   `host_removed`, `played` or `skipped`; `by` is who asked for it, or null.
@@ -213,7 +220,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 | `replaced` | `ask`, `run`, `generation`, `link` |
 | `no` | `ask` or null, `why` |
 | `over` | `run`, `why` |
-| `incomplete` | `run`: something of the history could not be written. Said once |
+| `incomplete` | `run`: something of the history could not be written. Once on each line the host attaches by; the app shows it once |
 
 - `jam`: `{run, grant, generation, revision, lasts_ms, quiet_ms, people}`. **Never the link**:
   the server keeps only its digest, so `started` and `replaced` are the only times it is said. The
@@ -256,8 +263,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 
 `GET /jam/<48 hex>` is the page; `GET /jam/<48 hex>/live` the WebSocket, which is bound to that
 link. Both are exactly that: no query, escape, other case, slash more, other method or body, no
-`Cookie`, no `Authorization`. The page says nothing of any Jam: it is the same for every link that
-is a Jam's, and opens the socket. Fetching it takes no place and is told to nobody.
+`Cookie`, no `Authorization`. The page says one thing of the Jam it is for: whether a history is kept.
+But for that line it is the same for every link that is a Jam's, and opens the socket. Fetching it
+takes no place and is told to nobody.
 
 | Asked for | Answer |
 |---|---|
@@ -476,7 +484,8 @@ meanwhile.
 - **The notes** for a history are found by looking at the list and the song the queue is on each
   time anything happens, so nobody who moves or removes a song has to say so. A song left with more
   than fifteen seconds still to come was `skipped`; one of the host's own that never sounded is not
-  mentioned. Sixty-four are held while there is no room on the line; past that the oldest goes.
+  mentioned, and a request that was taken back or cleared before it sounded is that and nothing more.
+  Sixty-four are held while there is no room on the line; past that the oldest goes.
 
 ## Limits
 
@@ -492,17 +501,18 @@ A count a minute is of any sixty seconds; a member's changes are two at once and
 six seconds pass, so eleven fit in one minute and ten in the next. A change or a search refused
 before the host hears of it (`busy`, `changed`, `too_fast`) uses up nothing of the member's own,
 and a search refused leaves the one before it as it was. The host's last word is its last
-`publish`, `pulse`, `applied`, `refused` or `matches`, whatever it said: no other message, and no
-heartbeat of the line's, keeps a run. Quiet is time in which the account's judge has not had the
+`publish`, `pulse`, `applied`, `refused`, `matches` or `record`, whatever it said: no other message,
+and no heartbeat of the line's, keeps a run. Quiet is time in which the account's judge has not had the
 host's device sounding: a silent start, a pause. Only sound ends it, and no guest, request, new
 queue or new link does. Addresses are neither counted nor kept.
 
 ## The history
 
 A history is kept of every Jam unless the host has switched off "Keep a history of my Jams" in the
-Windows app's settings. The setting is that PC's, is looked at when a Jam starts and is never
-sent by itself. Before Start the host reads what is kept and that whoever runs the server can read
-it, or that nothing is. Guests are not asked: the page says in one line that a history is kept,
+Windows app's settings. The setting is one account's on one PC, and on until that person switches it
+off there. It is looked at when a Jam starts and is never sent by itself. Before Start the host reads
+that a history is kept, that whoever runs the server can read it and that Settings switches it off,
+or that none is; what is in one stands beside the setting. Guests are not asked: the page says in one line that a history is kept,
 before they join, and that line is there only if one is.
 
 **What is kept**, in the server's data file (form 10, `server/src/store/data.rs`), and nowhere else:
@@ -514,7 +524,11 @@ before they join, and that line is there only if one is.
 | `jam_events` | one thing done | its number and time; added, withdrawn, moved, removed by the host, played, skipped, link replaced; who did it and whose request it was; the song's title, artist and library number; its places |
 
 No link, proof, address, search, device or picture of a song is kept, and nothing of it is in a log.
-Title and artist are what the host's app says of its song, up to 120 characters each. A Jam has
+Title and artist are what the host's app says of its song, up to 120 characters each. **Who asked for
+a song is the host's app's word too**: `added` is written when a song shows in the list the app
+publishes, by the guest the app names, and the server checks only that this guest has been there. What
+the server knows itself is who came and went, what a guest took back, and a link replaced. It is the
+host's own history, and nobody else reads it. A Jam has
 a number of its own here, which leads to neither its run nor its link.
 
 - **The times are the server's**, taken as each thing reaches it. What only the host knows (what
@@ -525,8 +539,13 @@ a number of its own here, which leads to neither its run nor its link.
   again: that Jam keeps no more history, the host is told once, and the Jam goes on.
 - **There is an end to it**: 1,000 people, past which only those already there are followed, and
   4,000 things done, past which nothing more of that Jam is written. `NEXUS_DATA_BUDGET` counts it.
-- **Whole** means that the Jam ended, and everything came. A server that stopped, or lost the
-  host for good before its last `record`, leaves one that says it is incomplete.
+- **Whole** means that the host's app ended the Jam itself, with `end`, and that every note up to the
+  `last` it named was written. Any other end leaves one that says it is incomplete, as the server can't
+  know what the app had still to say: the host lost, another device with the music, quiet, twelve
+  hours, signed out, a server that stopped. Once one line of a Jam has been refused for want of
+  room, none after it is taken.
+- **A word there that a version does not know** (how somebody went, what was done) is shown as
+  such, and the rest of the page with it.
 - **It is the account's, as its listening history is.** "Delete my listening data" deletes all of
   it in the same step, and ends a Jam that is keeping one first; what was on its way is refused, by
   the life each Jam was started in. An account that is removed takes it along, and nothing of it
@@ -539,7 +558,9 @@ a number of its own here, which leads to neither its run nor its link.
 
 The host reads it in the Jam panel, "Past Jams", by three calls of the signed-in kind
 (`POST`, with the account's own bearer). They are there only while Jams are on, only an app's
-session may use them, and they know of the caller's own Jams alone:
+session may use them, and they know of the caller's own Jams alone. **With Jams switched off again the
+histories stay** in the data, and can be neither seen nor deleted one by one; "Delete my listening
+data" takes them then too.
 
 | Path | Asked | Told |
 |---|---|---|
@@ -547,7 +568,8 @@ session may use them, and they know of the caller's own Jams alone:
 | `/nexus/api/jams/one` | `jam`, `people`, `events` | that Jam, the 50 people after that number and the 50 things done after that one; `more` |
 | `/nexus/api/jams/delete` | `jam` | done, whether it was there or not |
 
-One that is deleted while it is on stays deleted: nothing more of it is written.
+The app offers to delete one only once it has ended. The call itself takes one that is on as well: it
+stays deleted, and nothing more of it is written.
 
 ## What ends a run
 
