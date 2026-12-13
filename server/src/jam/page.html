@@ -123,10 +123,13 @@ li > button { flex: none; }
 <script>
 "use strict";
 // Times, in milliseconds. The server's own bounds are in docs/JAMS.md, "Limits".
-const TERMS = 1, GAP = 300, BEAT = 5000, STALE = 4000, DEAD = 12000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000;
+const TERMS = 1, GAP = 300, BEAT = 5000, STALE = 4000, DEAD = 12000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
 const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
+// Searches and changes are numbered apart, from one each, and a refusal names only the number. The
+// server asks of a search's that it rises: so they begin where no change's will come.
+const SEARCH_FROM = 1e9;
 const at = id => document.getElementById(id);
 
 const ENDS = { ended: "The Jam has ended.", link_replaced: "This link no longer works." };
@@ -166,7 +169,8 @@ let socket = null, me = null, proof = null, view = null, art = null;
 let stage = "door";                       // door, joining, in, over
 let inside = false;                       // this very line has said welcome
 let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
-let heard = 0, beaten = 0, seen = 0, since = 0, readAt = 0;
+let heard = 0, beaten = 0, seen = 0, since = 0, cameAt = 0;
+let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
 let jobs = [], nextChange = 1, late = null;
 const songs = new Map();                  // what each row of the search stands at, by its handle
@@ -405,9 +409,10 @@ function held() {
 function forget() {
   const line = socket;
   [socket, inside] = [null, false];
-  for (const timer of [later, hiding, pump, askLater]) clearTimeout(timer);
+  for (const timer of [later, hiding, pump, askLater, reading, ...jobs.map(job => job.wait)]) clearTimeout(timer);
   clearInterval(clock);
-  [later, hiding, pump, askLater, clock] = [0, 0, 0, 0, 0];
+  [later, hiding, pump, askLater, clock, reading, readFor] = [0, 0, 0, 0, 0, 0, null];
+  for (const job of jobs) job.wait = 0;
   sending = [];
   if (line && line.readyState < 2) line.close();
 }
@@ -440,7 +445,7 @@ function comeBack(soon) {
   drawStage();
   say("Reconnecting…", true);
   if (document.hidden) return;
-  later = setTimeout(open, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries, 15000)));
+  later = setTimeout(open, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries++, 15000)));
 }
 
 function open() {
@@ -466,7 +471,7 @@ function open() {
     forget();
     if (proof) {
       // For as long as its place can be held; and, after a sleep, a few times whatever the clock says.
-      if (++tries > 3 && Date.now() - lost > HELD) return out(OUT.lost);
+      if (tries > 3 && lost && Date.now() - lost > HELD) return out(OUT.lost);
       return comeBack(false);
     }
     // Another was let in to speak before this one had: it has joined nothing, and asks again. Any
@@ -514,20 +519,21 @@ function welcome(told) {
   const first = !me;
   me = told;
   keep(told.proof);
-  [stage, inside, stale, tries, lost, seen] = ["in", true, false, 0, 0, 0];
+  [stage, inside, stale, lost, seen, cameAt, readTries] = ["in", true, false, 0, 0, Date.now(), 0];
   nextChange = told.next;
-  nextSearch = told.next_search;
+  nextSearch = Math.max(told.next_search, SEARCH_FROM);
   // Being heard from says that the new proof has come, and ends the old one.
   beat();
   draw();
   drawStage();
   if (first) at("top").focus();
   say(first ? `You're in as ${told.name}.`.replace(TURNS, "") : "Connected again.");
-  // A change whose answer was lost: one the server never had is said again, with its number, and
-  // of one it had it is asked what became of it.
+  // A change whose answer was lost: one the server never had is said again, with the number it
+  // waits for, and of one it had it is asked what became of it.
+  if (late && late.n >= told.next) late = null;
   const job = jobs[0];
   if (job && job.n) {
-    if (told.next === job.n) job.n = 0;
+    if (told.next <= job.n) job.n = 0;
     else read(job.n);
   }
   work();
@@ -566,11 +572,14 @@ function beat() {
 }
 
 // The state again, and what became of one change: once a second at most.
-function read(n) {
-  const wait = readAt + 1100 - Date.now();
-  if (wait > 0) return void setTimeout(() => { if (live()) read(n); }, wait);
-  readAt = Date.now();
-  send({ read: { n } });
+function read(n, wait = 0) {
+  if (n !== null) readFor = n;
+  if (reading) return;
+  reading = setTimeout(() => {
+    [reading, readAt] = [0, Date.now()];
+    send({ read: { n: readFor } });
+    readFor = null;
+  }, Math.max(wait, readAt + 1100 - Date.now(), 0));
 }
 
 // Once a second. A line that does not answer is not shown as live, and soon is none.
@@ -589,7 +598,8 @@ function tick() {
     }
   } else if (now - beaten >= BEAT) beat();
   drawGone();
-  if (ask && !askLater && now - ask.at > UNANSWERED) slower();
+  if (tries && now - cameAt > STOOD) tries = 0;
+  if (ask && !askLater && live() && now - ask.at > UNANSWERED) slower();
 }
 
 // ----- Changes --------------------------------------------------------------------------------
@@ -705,11 +715,19 @@ function matched(told) {
 }
 
 function no({ why, n }) {
-  if (why === "read_again" || why === "out_of_order") {
-    // What became of it is no longer known; or the numbers are not the server's: the way back
-    // brings the right one.
-    return why === "read_again" ? changed(n, "unknown") : comeBack(true);
+  const job = jobs[0] && n !== null && jobs[0].n === n ? jobs[0] : null;
+  if (why === "out_of_order") {
+    // The numbers are not the server's. Coming back brings the right ones.
+    if (job && ++job.tries > AGAIN.length) changed(n, "unknown");
+    return comeBack(false);
   }
+  if (why === "too_fast" && (job || n === null)) {
+    // It was asked too soon for the list, or for what became of a change.
+    if (readTries < AGAIN.length) return read(n, spread(AGAIN[readTries++]));
+    readTries = 0;
+  }
+  // What became of it is no longer known, or not to be had.
+  if (job) return changed(n, "unknown");
   if (!ask || n !== ask.n) return;
   // Refused before the host heard of it: it counts for nothing.
   if (why === "busy" || why === "too_fast") askTimes.pop();
