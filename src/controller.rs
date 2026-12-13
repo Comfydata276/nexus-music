@@ -3690,6 +3690,11 @@ impl Controller {
         if search && let Ok(mut searches) = pages::SEARCHES.lock() {
             searches.started(&key, generation);
         }
+        if matches!(&route, Route::Search(query) if !query.is_empty()) {
+            // The UI owns the backstop. A stuck transport, dropped completion
+            // or lost worker cannot be responsible for ending its own page.
+            Self::search_deadline(key.clone(), generation, crate::requests::wire::READ_TURN_WAIT);
+        }
         let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
@@ -3710,12 +3715,17 @@ impl Controller {
             let page = match first {
                 Ok(page) => page,
                 Err(e) => {
-                    if let Ok(mut searches) = pages::SEARCHES.lock() {
-                        searches.finished(&key, generation);
-                    }
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
                     let offline_home = matches!(route, Route::Home) && network;
                     return post(move |ctl| {
+                        if search {
+                            if !pages::search_current(&key, generation) {
+                                return;
+                            }
+                            if let Ok(mut searches) = pages::SEARCHES.lock() {
+                                searches.finished(&key, generation);
+                            }
+                        }
                         crate::journal::search_results(search_ticket, 0, None);
                         if network && !ctl.settings.borrow().offline {
                             ctl.set_unreachable(true);
@@ -3751,6 +3761,9 @@ impl Controller {
                 let page = page.clone();
                 let key = key.clone();
                 post(move |ctl| {
+                    if search && !pages::search_current(&key, generation) {
+                        return;
+                    }
                     ctl.remember(&key, Instant::now(), page.clone());
                     ctl.observe_playlist(&page);
                     ctl.source_list_now(&key, &page.songs);
@@ -3789,38 +3802,31 @@ impl Controller {
             // Only the newest fetch of a search's words keeps its page, and only a finished
             // one: a search that stopped (nobody wanted it) is still "Looking…", and coming
             // back to its words must look again, not show that with nothing in flight.
-            let newest = !search || pages::SEARCHES.lock().map_or(true, |searches| searches.newest(&key, generation));
-            let unfinished = search && whole.offers_note.starts_with("Looking");
-            let keep = newest && !unfinished;
+            let unfinished = search && whole.outside_search.as_ref().is_some_and(|state| !state.done);
+            let keep = !search || (!unfinished && pages::search_current(&key, generation));
             if keep {
                 store_page(&file, &whole);
             }
             post(move |ctl| {
+                if search && !pages::search_current(&key, generation) {
+                    return;
+                }
                 let mut whole = whole;
                 let current = whole.search_session_current();
                 if let Some(old) = ctl.search_whole.borrow().as_ref() {
                     pages::carry_search_changes(&mut whole, old);
                 }
                 note_search_results(search_ticket, &whole);
+                if search && (unfinished || !current) {
+                    ctl.end_unanswered_search(&key, generation);
+                    return;
+                }
                 if keep && current {
                     ctl.remember(&key, Instant::now(), whole.clone());
-                } else if newest {
-                    // The first paint's copy, kept while this was looking, goes too.
-                    ctl.cache.borrow_mut().remove(&key);
                 }
                 ctl.observe_playlist(&whole);
                 ctl.source_list_now(&key, &whole.songs);
                 if current && on_screen(ctl) {
-                    if unfinished && let Some(mut shown) = ctl.search_whole.borrow().clone() {
-                        // Back to the same query after cancellation, before its
-                        // worker finished. Keep any cards and offer a retry.
-                        if let Some(state) = &mut shown.outside_search {
-                            state.done = true;
-                            shown.offers_retry = true;
-                            shown.offers_note = "The search was interrupted.".into();
-                            whole = shown;
-                        }
-                    }
                     ctl.apply_if_changed(whole);
                 }
                 if let Ok(mut searches) = pages::SEARCHES.lock() {
@@ -3828,6 +3834,36 @@ impl Controller {
                 }
             });
         });
+    }
+
+    fn search_deadline(key: String, generation: u64, delay: Duration) {
+        slint::Timer::single_shot(delay, move || {
+            with(|ctl| ctl.end_unanswered_search(&key, generation));
+        });
+    }
+
+    fn end_unanswered_search(self: &Rc<Self>, key: &str, generation: u64) {
+        let (visible, page) = {
+            let Ok(mut searches) = pages::SEARCHES.lock() else { return };
+            if !searches.newest(key, generation) {
+                return;
+            }
+            let visible = searches.wanted(generation, key);
+            (visible, searches.expire(key, generation, self.search_whole.borrow().as_ref()))
+        };
+        self.cache.borrow_mut().remove(key);
+        if !visible {
+            return;
+        }
+        let view = self.ui.global::<ui::View>();
+        if view.get_loading() {
+            // No first paint arrived. The view may still hold the previous
+            // query behind its loading screen. Never bring that page back.
+            view.set_loading(false);
+            view.set_error("The search couldn't finish.".into());
+        } else if let Some(page) = page {
+            self.apply_if_changed(page);
+        }
     }
 
     /// Narrows the search on screen to one kind of result (or back to all of them).
@@ -6462,4 +6498,42 @@ mod end_tests {
         });
         assert_eq!(now, Some(false), "the window went before the thread's values");
     }
+}
+
+#[test]
+fn outside_search_window_deadline_replaces_the_spinner_even_without_a_worker() {
+    let _event_loop = test_loop::take();
+    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("outside-search")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    let route = Route::Search("Lost answer".into());
+    let key = route.cache_key();
+    ctl.nav.borrow_mut().history.push(HistoryEntry { route, scroll: 0. });
+    let mut searches = pages::SEARCHES.lock().unwrap();
+    searches.shown(7, &key);
+    searches.started(&key, 7);
+    drop(searches);
+    let page = PageData {
+        context: "“Lost answer”".into(), outside_search: Some(Default::default()),
+        offers_note: "Looking for more matches…".into(), ..Default::default()
+    };
+    ctl.remember(&key, Instant::now(), page.clone());
+    ctl.apply_page(page, 0.);
+    let view = ctl.ui.global::<ui::View>();
+    assert!(view.get_looking_outside() && !view.get_offers_retry());
+    Controller::search_deadline(key.clone(), 7, Duration::ZERO);
+    slint::platform::update_timers_and_animations();
+    assert!(!view.get_looking_outside() && view.get_offers_retry());
+    assert!(!view.get_offers_note().starts_with("Looking"));
+    assert!(!ctl.cache.borrow().contains_key(&key));
+    assert!(!pages::search_wanted(7, &key));
+
+    // Losing the worker before its first paint uses the page's built-in retry.
+    pages::SEARCHES.lock().unwrap().started(&key, 8);
+    view.set_loading(true);
+    Controller::search_deadline(key, 8, Duration::ZERO);
+    slint::platform::update_timers_and_animations();
+    assert!(!view.get_loading() && !view.get_error().is_empty());
+    ctl.release_test_window();
+    drop(ctl);
+    let _ = std::fs::remove_dir_all(folder);
 }

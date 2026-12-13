@@ -410,11 +410,18 @@ impl Searches {
 
     /// Its page is on screen, or the same words are and it is their newest fetch.
     pub(crate) fn wanted(&self, generation: u64, key: &str) -> bool {
-        self.shown.0 == generation || (self.shown.1 == key && self.newest(key, generation))
+        // Finishing or expiring a search also fences late deliveries from
+        // that very generation, even if the window never navigated away.
+        self.shown.1 == key && self.newest(key, generation)
     }
 }
 
 pub(crate) static SEARCHES: std::sync::Mutex<Searches> = std::sync::Mutex::new(Searches::new());
+
+/// Whether it is still the latest unfinished fetch of this query.
+pub(crate) fn search_current(key: &str, generation: u64) -> bool {
+    SEARCHES.lock().is_ok_and(|searches| searches.newest(key, generation))
+}
 
 /// Whether the search fetched as `generation` for the words `key` is still wanted.
 pub(crate) fn search_wanted(generation: u64, key: &str) -> bool {
@@ -2088,6 +2095,80 @@ mod outside_search_tests {
             outside: Outside { note: "More".into(), songs: vec![(song, requested)], albums: vec![album], ..Default::default() },
             marks_ready: ready,
         }
+    }
+
+    #[test]
+    fn outside_search_ends_while_a_recording_body_is_still_held() {
+        use nexus_core::http::{Failure, Http, Request, Response};
+        use nexus_core::requests::{Library, Services, Snapshot, search_progressive};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        struct Held(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>);
+        impl Http for Held {
+            fn send(&self, request: &Request) -> Result<Response, Failure> {
+                if request.url.contains("/recording?") {
+                    let (began, body) = (self.0.clone(), self.1.clone());
+                    return Ok(Response::new(200, vec![], move || {
+                        began.send(()).unwrap();
+                        // Never reply. The test closes the socket only after the page has ended.
+                        let _ = body.lock().unwrap().recv();
+                        Err("closed".into())
+                    }));
+                }
+                Ok(Response::new(200, vec![], || Ok("[]".into())))
+            }
+        }
+        let (began, waiting) = mpsc::channel();
+        let (socket, body) = mpsc::channel();
+        let mut page = initial();
+        page.songs.push(Song { id: "local".into(), ..Default::default() });
+        let key = "search:Low Tide";
+        let state = Arc::new(Mutex::new(Searches::new()));
+        state.lock().unwrap().shown(7, key);
+        state.lock().unwrap().started(key, 7);
+        let active = state.clone();
+        let worker = std::thread::spawn(move || {
+            let http = Arc::new(Held(began, Arc::new(Mutex::new(body))));
+            let lidarr = nexus_core::lidarr::Lidarr::new("http://lidarr.test", "fixture", None, http.clone());
+            let listenbrainz = nexus_core::listenbrainz::ListenBrainz::new(http.clone());
+            let musicbrainz = nexus_core::musicbrainz::MusicBrainz::new(http, listenbrainz.clone());
+            search_progressive(
+                Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz },
+                &|| Arc::new(Snapshot::default()) as Arc<dyn Library>, &nexus_core::lidarr::Offers::new(), &|| true, &|| Some(vec![]),
+                Arc::new(move || active.lock().unwrap().wanted(7, key)), "Low Tide",
+                &mut |_| panic!("a lost answer published a result"),
+            )
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Fire the window's deadline without spending a real server turn in the test.
+        let failed = state.lock().unwrap().expire(key, 7, Some(&page)).unwrap();
+        assert!(failed.offers_retry && failed.outside_search.as_ref().unwrap().done);
+        assert!(!failed.offers_note.starts_with("Looking") && !failed.can_request("r"));
+        assert_eq!(failed.songs[0].id, "local");
+        assert!(!state.lock().unwrap().wanted(7, key));
+        assert!(!worker.is_finished());
+        drop(socket);
+        assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn outside_search_timeout_keeps_cards_and_cannot_end_a_retry_or_a_finished_page() {
+        let mut searches = Searches::new();
+        let page = search_update(&initial(), &snapshot(true, true), false);
+        let key = "search:Low Tide";
+        searches.shown(1, key);
+        searches.started(key, 1);
+        searches.shown(2, key);
+        searches.started(key, 2);
+        assert!(searches.expire(key, 1, Some(&page)).is_none());
+        let failed = searches.expire(key, 2, Some(&page)).unwrap();
+        assert!(same_search_slots(&search_view(&page, 0), &search_view(&failed, 0)));
+        assert!(!failed.can_request("r") && failed.offers_retry);
+        searches.shown(3, key);
+        searches.started(key, 3);
+        searches.finished(key, 3);
+        assert!(searches.expire(key, 3, Some(&page)).is_none());
     }
 
     #[test]

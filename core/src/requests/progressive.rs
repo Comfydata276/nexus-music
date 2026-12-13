@@ -51,7 +51,14 @@ impl Http for Guarded {
         if !(self.1)() {
             return Err(Failure::Stopped);
         }
-        self.0.send(request)
+        // ListenBrainz already gives its calls five seconds. A recording
+        // search otherwise limits only connection and headers, leaving its
+        // body unbounded. Give it the app's usual 45 s for a whole API read.
+        if request.patience.is_some() {
+            self.0.send(request)
+        } else {
+            self.0.send(&Request { patience: Some(std::time::Duration::from_secs(45)), ..request.clone() })
+        }
     }
 
     fn pause(&self, wait: std::time::Duration) -> Result<(), Failure> {
@@ -188,4 +195,20 @@ pub fn search_progressive(
         }
         Err(Stopped)
     })
+}
+
+#[test]
+fn progressive_recording_reads_are_bounded_without_extending_the_listen_limit() {
+    use std::time::Duration;
+    struct Limits;
+    impl Http for Limits {
+        fn send(&self, request: &Request) -> Result<Response, Failure> {
+            let expected = if request.url.ends_with("recording") { 45 } else { 5 };
+            assert_eq!(request.patience, Some(Duration::from_secs(expected)));
+            Ok(Response::new(200, vec![], || Ok(String::new())))
+        }
+    }
+    let http = Guarded(Arc::new(Limits), Arc::new(|| true));
+    http.send(&Request::get("https://example.invalid/recording")).unwrap();
+    http.send(&Request { patience: Some(Duration::from_secs(5)), ..Request::get("https://example.invalid/plays") }).unwrap();
 }
