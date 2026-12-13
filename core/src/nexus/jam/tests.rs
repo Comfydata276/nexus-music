@@ -2,6 +2,7 @@
 
 mod forms;
 mod guests;
+mod host;
 mod limits;
 mod runs;
 
@@ -9,7 +10,7 @@ use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, S
 use super::form::Upto;
 use super::guest::{self, Closing, FromGuest, Outcome, State, ToGuest, View, Welcome};
 use super::hall::{ConnId, Effect, Hall, Reach, Who};
-use super::ids::{Handle, Link, Pixels, Proof, RunId, SongId};
+use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
 use super::limits::*;
 use super::seat::{Fact, Seat};
 use super::text::{Label, Query, Shown, Typed};
@@ -186,7 +187,8 @@ impl Rig {
         self.next_conn += 1;
         let conn = ConnId(self.next_conn);
         let invitation = self.link.invitation();
-        self.hall.open(conn, &invitation, self.now).map(|()| conn)
+        self.seen.extend(self.hall.open(conn, &invitation, self.now)?);
+        Ok(conn)
     }
 
     fn say(&mut self, conn: ConnId, said: FromGuest) -> Vec<ToGuest> {

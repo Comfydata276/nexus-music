@@ -53,7 +53,10 @@ pub enum Effect {
 
 /// The counts over all Jams. None of them is of the host's own management.
 pub(super) struct Counters {
+    /// Pages and sockets asked for by a link that is a Jam's, and by one that is nobody's: a
+    /// flood of made-up links spends only the second.
     attempts: Window,
+    strangers: Window,
     joins: Window,
     pub(super) changes: Window,
     pub(super) searches: Window,
@@ -93,6 +96,7 @@ impl Hall {
             conns: HashMap::new(),
             counters: Counters {
                 attempts: Window::new(ATTEMPTS_PER_MINUTE, MINUTE),
+                strangers: Window::new(ATTEMPTS_PER_MINUTE, MINUTE),
                 joins: Window::new(ALL_JOINS_PER_MINUTE, MINUTE),
                 changes: Window::new(ALL_CHANGES_PER_MINUTE, MINUTE),
                 searches: Window::new(ALL_SEARCHES_PER_MINUTE, MINUTE),
@@ -361,9 +365,11 @@ impl Hall {
 
     // ----- Guests --------------------------------------------------------------------------
 
-    /// One page or socket was asked for, whatever its link. False: too many have been.
-    pub fn knock(&mut self, now: Time) -> bool {
-        self.counters.attempts.take(now)
+    /// One page or socket was asked for by this link. False: too many have been. Whose it is
+    /// is looked up first, which is one digest and holds nothing; that a link is refused later
+    /// than another gives nothing away, as none can be guessed.
+    pub fn knock(&mut self, invitation: &Invitation, now: Time) -> bool {
+        if self.live(invitation, now) { self.counters.attempts.take(now) } else { self.counters.strangers.take(now) }
     }
 
     /// Whether this link is a Jam's now. Looking takes no place and is told to nobody.
@@ -371,17 +377,24 @@ impl Hall {
         self.links.get(&invitation.digest()).and_then(|account| self.rooms.get(account)).is_some_and(|room| room.life.ended(now).is_none())
     }
 
-    /// A guest's socket is opening by this link. It has five seconds to join.
-    pub fn open(&mut self, conn: ConnId, invitation: &Invitation, now: Time) -> Result<(), guest::Why> {
+    /// A guest's socket is opening by this link. It has five seconds to join, and gives its
+    /// place to a newer one if there are too many: whoever comes to join, or to come back, says
+    /// so at once, and those who only hold a place open keep nobody out.
+    pub fn open(&mut self, conn: ConnId, invitation: &Invitation, now: Time) -> Result<Vec<Effect>, guest::Why> {
         if !self.live(invitation, now) {
             return Err(guest::Why::Unavailable);
         }
-        let link = invitation.digest();
-        if self.conns.values().filter(|conn| matches!(conn, Conn::Opening { until, .. } if now < *until)).count() >= OPENINGS {
-            return Err(guest::Why::Busy);
-        }
-        self.conns.insert(conn, Conn::Opening { link, until: now + JOIN_WITHIN_MS });
-        Ok(())
+        let open = || self.conns.iter().filter_map(|(conn, is)| match is {
+            Conn::Opening { until, .. } if now < *until => Some((*until, *conn)),
+            _ => None,
+        });
+        let oldest = if open().count() < OPENINGS { None } else { open().min() };
+        let closed = oldest.map(|(_, oldest)| {
+            self.conns.remove(&oldest);
+            Effect::Close { conn: oldest, why: Closing::TooSlow }
+        });
+        self.conns.insert(conn, Conn::Opening { link: invitation.digest(), until: now + JOIN_WITHIN_MS });
+        Ok(closed.into_iter().collect())
     }
 
     pub fn guest(&mut self, conn: ConnId, said: FromGuest, now: Time, reach: &mut dyn Reach) -> Vec<Effect> {
@@ -407,6 +420,7 @@ impl Hall {
                 }
                 Some(Conn::In { account, participant }) => {
                     let Some(room) = hall.rooms.get_mut(&account) else { return };
+                    room.heard(participant);
                     let counters = &mut hall.counters;
                     match said {
                         FromGuest::Join(_) | FromGuest::Resume(_) => turn.guest(conn, ToGuest::No(guest::No { why: guest::Why::OutOfOrder, n: None })),
@@ -462,7 +476,7 @@ impl Hall {
         let shown = shown.digest();
         let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
         // A way back that has run out is none, though its tick has yet to come.
-        if !room.members.values().any(|member| member.proof == shown && member.until.is_none_or(|until| now < until)) {
+        if !room.members.values().any(|member| member.holds(shown) && member.until.is_none_or(|until| now < until)) {
             // Counted as a link there is not is, against nobody in this Jam: whoever has the
             // link could otherwise shut it to everyone by making proofs up.
             return Err(if self.counters.attempts.take(now) { guest::Why::Unavailable } else { guest::Why::Busy });

@@ -649,13 +649,17 @@ async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
         }
         guests
     };
-    let (mut heard, mut searches, mut worst) = (0u8, 0, Duration::ZERO);
+    let (mut heard, mut searches, mut worst) = (0u8, [0; 2], Duration::ZERO);
     for turn in 0..40u8 {
         let sent = Instant::now();
         phone.client(peer(place, turn, 40)).await.unwrap();
+        // Each twice a second and no more: four messages a second are all a guest may send.
         for (index, guest) in guests.iter().enumerate() {
-            guest.line.say(FromGuest::Search(guest::Ask { n: u64::from(turn) + 1, text: Typed::new(&format!("song {index}")) }));
-            guest.line.say(FromGuest::Read(guest::Read { n: None }));
+            match (usize::from(turn) + index) % 12 {
+                0 => guest.line.say(FromGuest::Search(guest::Ask { n: u64::from(turn) + 1, text: Typed::new(&format!("song {index}")) })),
+                6 => guest.line.say(FromGuest::Read(guest::Read { n: None })),
+                _ => {}
+            }
         }
         loop {
             match host.line.wire.frame().await.unwrap() {
@@ -665,17 +669,22 @@ async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
                     heard += 1;
                     break;
                 }
-                ServerFrame::Jam(message) => searches += u32::from(matches!(ToHost::read(message.bytes()), Ok(ToHost::Search(_)))),
+                ServerFrame::Jam(message) => if let Ok(ToHost::Search(search)) = ToHost::read(message.bytes()) {
+                    searches[usize::from(turn >= 20)] += 1;
+                    let (run, library) = (host.run(), host.view.library);
+                    host.say(&FromHost::Matches(Matches { run, query: search.query, library, found: Some(Upto::none()) })).await;
+                },
                 _ => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(55)).await;
     }
     assert_eq!(heard, 40);
-    // (Three a second is the most a host is asked, and one that answers none has four out.)
-    assert!(searches >= 3, "the Jam was served too: {searches}");
+    // Three a second is the most a host is asked: the first three alone would say nothing of
+    // how the Jam fares beside the keys.
+    assert!(searches[0] >= 3 && searches[1] >= 3, "the Jam was served too: {searches:?}");
     assert!(worst < Duration::from_millis(500), "{worst:?}");
-    println!("held keys: worst {worst:?} from phone to host, beside {searches} searches");
+    println!("held keys: worst {worst:?} from phone to host, beside {searches:?} searches");
     assert!(rig.registry().is_current(rig.devices[0].account, rig.devices[0].device, place));
 }
 
@@ -790,6 +799,58 @@ async fn a_jam_message_that_cannot_be_written_does_not_cost_the_line() {
         }
     }
     assert!(host.has_one().await);
+}
+
+/// The same, with a host that goes on speaking while it does not read. Being heard from sets
+/// nothing more on its way behind a message of the Jam's that stands still, and the line's own
+/// next is given the time it would have had, however long the Jam's has stood there.
+#[tokio::test]
+async fn a_host_heard_from_while_its_way_stands_still_keeps_its_line() {
+    let rig = Rig::with_jams("jam-heard", &[2]).await;
+    let mut wire = Wire::connect(rig.at, Some(4096)).await;
+    assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
+    let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
+    let mut host = JamHost {
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+    };
+    let started = host.start().await;
+    let (place, device) = (host.line.ready.place, &rig.devices[0]);
+    let mut guests = Vec::new();
+    for number in 0..limits::PLACES {
+        guests.push(Guest::join(&rig, &started, &format!("Guest number {number} 👩🏽‍🎤👩🏽‍🎤")).await);
+    }
+    let from = Instant::now();
+    let mut round = 0u64;
+    while from.elapsed() < nexus_music_server::bounds::WRITE_DEADLINE + 2 * nexus_music_server::bounds::LIVE_WRITE_DEADLINE {
+        // It asks for the list of people three times a second and reads none of the answers.
+        let ask = FromHost::Read(Ask { ask: round });
+        host.say(&ask).await;
+        for guest in guests.iter().take(4) {
+            guest.line.say(FromGuest::Search(guest::Ask { n: round + 1, text: Typed::new("anything") }));
+        }
+        round += 1;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rig.registry().is_current(device.account, device.device, place), "closed after {:?}", from.elapsed());
+    }
+    // It reads again. What was on its way comes, the last of it only as far as the connection
+    // had taken it; with the next of its own the rest of that comes too, and the Jam goes on.
+    let (mut phone, _) = rig.open(1).await;
+    let speaks = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        phone.client(peer(place, 5, 1024)).await.unwrap();
+    };
+    let reads = async {
+        loop {
+            match host.line.wire.frame().await.expect("the line is open") {
+                ServerFrame::Peer(peer) => return assert_eq!(peer.nonce, Nonce::from_bytes([5; 16])),
+                ServerFrame::Jam(message) => drop(ToHost::read(message.bytes()).unwrap()),
+                _ => {}
+            }
+        }
+    };
+    tokio::join!(speaks, reads);
+    host.say(&FromHost::Read(Ask { ask: 7_000 })).await;
+    while !matches!(host.told().await, ToHost::Mine(mine) if mine.ask == 7_000) {}
 }
 
 /// The host's side of the same evening: it answers each press of a phone's held volume keys,

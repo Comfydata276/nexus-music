@@ -253,10 +253,27 @@ fn who_may_come_in() {
     assert_eq!(rig.closes(), [(slow, Closing::TooSlow)]);
     assert!(rig.say(slow, join(1)).is_empty());
 
-    for _ in 0..OPENINGS {
-        rig.open().unwrap();
+}
+
+/// Whoever holds every opening and says nothing keeps nobody out: one more takes the place of
+/// the oldest, and one coming back has its own.
+#[test]
+fn openings_that_say_nothing_keep_nobody_out() {
+    let mut rig = Rig::new();
+    let sam = rig.join("Sam");
+    rig.hall.gone(sam.conn, rig.now, &mut rig.world);
+    let mut proof = sam.welcome.proof;
+    for _ in 0..3 {
+        let held: Vec<ConnId> = (0..OPENINGS).map(|_| { rig.now += 1; rig.open().unwrap() }).collect();
+        rig.seen.clear();
+        let (conn, welcome) = resume(&mut rig, proof).expect("its place was held");
+        assert_eq!(rig.closes(), [(held[0], Closing::TooSlow)], "the oldest alone");
+        assert!(rig.say(held[0], FromGuest::Beat(Default::default())).is_empty());
+        rig.hall.gone(conn, rig.now, &mut rig.world);
+        proof = welcome.proof;
+        rig.now += JOIN_WITHIN_MS;
+        rig.pass(0, true);
     }
-    assert_eq!(rig.open().err(), Some(guest::Why::Busy));
 }
 
 #[test]
@@ -299,6 +316,14 @@ fn a_way_back_is_two_minutes_and_one_use() {
     rig.seen.clear();
     let (second, welcome) = resume(&mut rig, guest.welcome.proof).unwrap();
     assert_eq!((rig.closes(), welcome.participant, welcome.name.as_str()), (vec![(guest.conn, Closing::Replaced)], 1, "Sam"));
+    // Until it is heard on the new one, its answer may have been lost on the way: the proof it
+    // still has is good, and the one it never had gives way to another.
+    let lost = welcome.proof;
+    rig.hall.gone(second, rig.now, &mut rig.world);
+    let (second, welcome) = resume(&mut rig, guest.welcome.proof).expect("not used up yet");
+    assert_eq!((welcome.participant, rig.hall.totals()), (1, (1, 1)));
+    assert_eq!(resume(&mut rig, lost).err(), Some(guest::Why::Unavailable), "nobody's now");
+    rig.say(second, FromGuest::Beat(Default::default()));
     assert_eq!(resume(&mut rig, guest.welcome.proof).err(), Some(guest::Why::Unavailable), "used up");
     // The old connection's own end, coming late, is not the new one's.
     rig.hall.gone(guest.conn, rig.now, &mut rig.world);

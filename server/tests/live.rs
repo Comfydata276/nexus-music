@@ -177,6 +177,10 @@ impl Rig {
             lidarr: None,
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        if name == "jam-heard" {
+            // A way that fills soon, as a slow network's does.
+            socket2::SockRef::from(&listener).set_send_buffer_size(8 * 1024).unwrap();
+        }
         if name == "jam-stuck" {
             // What little the system holds for a line whose other end has stopped, so that a
             // write stands still where a large one would on a slow connection.

@@ -60,6 +60,10 @@ jobs:
       - name: Audit the borrows
         run: python3 scripts/borrow-audit.py --self-test && python3 scripts/borrow-audit.py
 
+      # The script of the page a Jam's guests open, as it is served (no packages installed).
+      - name: Test the guests' page
+        run: node --test server/tests/page.test.mjs
+
       - name: Build
         run: cargo build --locked --workspace
 

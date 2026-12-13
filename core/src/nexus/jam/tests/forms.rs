@@ -165,6 +165,15 @@ fn a_nickname_is_visible_short_and_never_the_host() {
 
 #[test]
 fn two_of_a_name_are_told_apart() {
+    // Only typing one is judged: the two sides are released apart, and a name one of them
+    // knows better than to allow must not make what the other sends unreadable.
+    let read = |name: &str| ToHost::read(&envelope(&format!(r#""people":{{"run":"{}","n":1,"people":[{{"participant":1,"name":"{name}","here":true}}]}}"#, "0".repeat(32))));
+    for name in ["Sam", "Host", "Hоst", "ᴴᵒˢᵗ"] {
+        assert!(matches!(&read(name), Ok(ToHost::People(people)) if people.people[0].name.as_str() == name), "{name}");
+    }
+    for name in ["", " Sam", "Sam\u{200b}", "a\u{202e}b", &"a".repeat(25)] {
+        assert!(read(name).is_err(), "{name}");
+    }
     let label = |text: &str| Label::typed(text).unwrap();
     let taken = [label("Sam"), label("Sam (2)"), label(&"w".repeat(24))];
     for (typed, seen) in [("Ann", "Ann"), ("sam", "sam (3)"), ("S a m", "S a m (3)"), ("Ｓam", "Ｓam (3)"), ("Sаm", "Sаm (3)")] {

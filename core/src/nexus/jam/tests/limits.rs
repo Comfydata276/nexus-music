@@ -65,8 +65,18 @@ fn a_flood_of_what_is_refused_for_nothing_costs_nobody_else() {
         assert!(rig.hall.open(ConnId(7_000), &super::super::ids::Invitation::from_bytes([200; 24]), rig.now).is_err());
     }
     assert!(rig.try_join("Ann").is_ok());
-    let knocks = (0..1_000).filter(|_| rig.hall.knock(rig.now)).count();
-    assert_eq!(knocks, ATTEMPTS_PER_MINUTE);
+}
+
+/// Links that are nobody's are counted apart from those that are a Jam's, so that only one who
+/// has a link can spend the attempts its guests come back by.
+#[test]
+fn a_flood_of_links_that_are_nobodys_shuts_nobody_out() {
+    let mut rig = Rig::new();
+    let (ours, nobodys) = (rig.link.invitation(), super::super::ids::Invitation::from_bytes([200; 24]));
+    let mut knocks = |link| (0..1_000).filter(|_| rig.hall.knock(&link, rig.now)).count();
+    assert_eq!(knocks(nobodys), ATTEMPTS_PER_MINUTE);
+    assert_eq!(knocks(ours), ATTEMPTS_PER_MINUTE);
+    assert_eq!((knocks(nobodys), knocks(ours)), (0, 0));
 }
 
 #[test]
@@ -272,6 +282,42 @@ fn whatever_happens_the_bounds_hold() {
         done += settled.values().filter(|outcome| **outcome == Outcome::Added).count();
     }
     assert!(long > 20 && done > 200, "too little happened to show anything: {long} {done}");
+}
+
+/// A newer search that is refused leaves the older one to its answer, and neither it nor a
+/// change that is refused costs a member any of its minute.
+#[test]
+fn what_is_refused_takes_nothing_from_the_member() {
+    let mut rig = Rig::new();
+    let mut sam = rig.join("Sam");
+    let mut others: Vec<Guest> = (0..2).map(|number| rig.join(&format!("Guest {number}"))).collect();
+    // The host has been asked all it may be in this second.
+    let mine = rig.search(&mut sam, "river").expect("sent");
+    for other in &mut others {
+        rig.search(other, "lake").expect("sent");
+    }
+    rig.world.unsent = vec![Unsent::Search(mine)];
+    for _ in 0..50 {
+        assert_eq!(rig.search(&mut sam, "river run"), None, "busy");
+    }
+    assert_eq!(rig.world.unsent, [Unsent::Search(mine)], "the older one still goes");
+    rig.seen.clear();
+    let (run, library, found) = (rig.run, 1, Upto::new(vec![Song { handle: handle(1), title: shown("x"), artist: shown("y") }]));
+    rig.host(FromHost::Matches(app::Matches { run, query: mine, library, found }));
+    assert!(matches!(&told(&rig.seen, sam.conn)[..], [ToGuest::Matches(matches)] if matches.n == 1), "and is answered");
+    // Fifty refusals later it has eleven left of its twelve, and its two changes at once.
+    for _ in 0..50 {
+        assert_eq!(outcomes(&rig.add(&mut sam, 99)), [Outcome::SearchAgain]);
+    }
+    rig.now += 1_000;
+    assert!(matches!(rig.add(&mut sam, 1)[0], ToGuest::Pending(_)));
+    let mut sent = 1;
+    for _ in 0..40 {
+        rig.now += 1_000;
+        rig.pulse();
+        sent += usize::from(rig.search(&mut sam, "again").is_some());
+    }
+    assert_eq!(sent, MEMBER_SEARCHES_PER_MINUTE);
 }
 
 /// A made-up way back is nobody's return: it is counted with the unknown links, over the whole

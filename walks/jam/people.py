@@ -239,6 +239,24 @@ class Guest:
         await self.line.send({"resume": {"proof": proof}})
         return await self.let_in()
 
+    async def come_back(self, seconds=110):
+        """As the page does: the same proof again, with longer and longer waits, until it is let
+        in. How many times it took."""
+        proof, until_, tries = self.welcome["proof"], time.monotonic() + seconds, 0
+        while time.monotonic() < until_:
+            self.welcome = None
+            with contextlib.suppress(Closed, OSError):
+                await self.connect()
+                await self.line.send({"resume": {"proof": proof}})
+                await self.let_in()
+                await self.beat()
+                return tries
+            self.close()
+            assert (self.last("no") or {}).get("why") != "unavailable", "its way back is gone"
+            await asyncio.sleep(min(2 ** tries, 15))
+            tries += 1
+        raise AssertionError(f"not let back in after {tries} tries")
+
     async def let_in(self):
         await until("a welcome", lambda: self.welcome or self.closed)
         if not self.welcome:

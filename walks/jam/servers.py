@@ -109,11 +109,12 @@ http {{
         sh("docker", "network", "rm", self.name("net"), check=False)
 
     # ---- what the server holds and has written ------------------------------------------------
-    def memory(self):
-        """The server's own memory in KiB: what it has allocated and touched, not the disk's cache."""
+    def memory(self, what="anon"):
+        """The server's own memory in KiB: what it has allocated and touched, not the disk's
+        cache; or with "sock", what the network holds for it."""
         inside = sh("docker", "inspect", "--format", "{{.Id}}", self.name("backend")).stdout.strip()
         stat = Path(f"/sys/fs/cgroup/system.slice/docker-{inside}.scope/memory.stat").read_text()
-        return int(re.search(r"^anon (\d+)$", stat, re.M)[1]) // 1024
+        return int(re.search(rf"^{what} (\d+)$", stat, re.M)[1]) // 1024
 
     def written(self):
         """Everything the servers have written: their output, the data and the store kept apart."""

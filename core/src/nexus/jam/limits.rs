@@ -157,10 +157,15 @@ impl Bucket {
         Self { every, full, holds: full, at: now }
     }
 
-    pub fn take(&mut self, now: Time) -> bool {
+    /// Whether one more would be taken now.
+    pub fn open(&mut self, now: Time) -> bool {
         self.holds = self.full.min(self.holds.saturating_add(now.saturating_sub(self.at)));
         self.at = self.at.max(now);
-        let enough = self.holds >= self.every;
+        self.holds >= self.every
+    }
+
+    pub fn take(&mut self, now: Time) -> bool {
+        let enough = self.open(now);
         if enough {
             self.holds -= self.every;
         }

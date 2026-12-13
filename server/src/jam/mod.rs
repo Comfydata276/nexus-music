@@ -196,18 +196,18 @@ impl Jams {
         let outbox = Arc::new(Outbox::default());
         let mut done = Err(guest::Why::Unavailable);
         self.turn(|inner, now| {
-            done = inner.hall.open(conn, invitation, now);
-            if done.is_ok() {
+            done = inner.hall.open(conn, invitation, now).map(|effects| {
                 inner.guests.insert(conn, outbox.clone());
-            }
+                inner.carry(effects, now, None);
+            });
         });
         done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
     }
 
-    /// Count one page or socket asked for. False: there have been too many.
-    fn knock(&self) -> bool {
+    /// Count one page or socket asked for by this link. False: there have been too many.
+    fn knock(&self, invitation: &Invitation) -> bool {
         let now = self.now();
-        self.inner().hall.knock(now)
+        self.inner().hall.knock(invitation, now)
     }
 
     /// Whether there is a Jam behind this link.

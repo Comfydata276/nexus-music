@@ -21,6 +21,7 @@ use crate::accounts::admit::{Caller, Shown};
 use crate::accounts::session::{Accounts, refused};
 use crate::jam::Jams;
 use crate::bounds::{ANSWER_DEADLINE, LIVE_WRITE_DEADLINE};
+use crate::serve::GivenUp;
 
 const HEARTBEAT: Duration = Duration::from_millis(HEARTBEAT_MS);
 const SILENCE: Duration = Duration::from_millis(SILENCE_MS);
@@ -39,7 +40,7 @@ impl Live {
         head: RequestHead,
         hash: Fingerprint,
         shown: Shown,
-        released: Arc<Notify>,
+        (released, given_up): (Arc<Notify>, GivenUp),
         asks: Asks,
     ) -> Response<Body> {
         let (mut parts, _) = request.into_parts();
@@ -70,7 +71,7 @@ impl Live {
                 // Hyper must send the 101 before the socket becomes a line. The listener
                 // gives back both HTTP permits before waking us to send Ready.
                 released.notified().await;
-                serve_line(socket, line, &self.accounts, caller, hash, jams.as_deref()).await;
+                serve_line(socket, line, &self.accounts, caller, hash, (jams.as_deref(), given_up)).await;
             })
     }
 }
@@ -81,7 +82,7 @@ async fn serve_line(
     accounts: &Accounts,
     caller: Caller,
     hash: Fingerprint,
-    jams: Option<&Jams>,
+    jams: (Option<&Jams>, GivenUp),
 ) {
     let mut stopped = line.output.subscribe();
     let stop = run(&mut socket, &line, accounts, caller, hash, jams, &mut stopped).await;
@@ -140,7 +141,7 @@ async fn run(
     accounts: &Accounts,
     caller: Caller,
     hash: Fingerprint,
-    jams: Option<&Jams>,
+    (jams, given_up): (Option<&Jams>, GivenUp),
     stopped: &mut watch::Receiver<Option<Stop>>,
 ) -> Stop {
     let opened = Instant::now();
@@ -211,8 +212,8 @@ async fn run(
                         Ok(Ok(())) => {}
                         // The socket holds what is left of a Jam message and goes on with it
                         // before whatever is next: the line's own next write says whether the
-                        // line is lost, as it would with no Jam.
-                        Err(_) if line.output.jam_is_stuck() => {}
+                        // line is lost, as it would with no Jam, and in the same time.
+                        Err(_) if line.output.jam_is_stuck() => given_up.say(),
                         _ => return Stop::Transport,
                     }
                 }

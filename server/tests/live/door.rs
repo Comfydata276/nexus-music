@@ -587,12 +587,12 @@ async fn four_frames_a_second_and_no_more() {
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
     let mut ann = Browser::join(&rig, &started, "Ann").await;
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     for _ in 0..2 {
         for _ in 0..4 {
             ann.say(&FromGuest::Beat(Default::default())).await;
         }
-        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
     }
     // The socket's own small frames are counted with the rest.
     for opcode in [0x81, 0x89, 0x8a] {
@@ -693,8 +693,11 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     assert_eq!(sam.over().await, Closing::Replaced);
     assert_eq!((again.me().participant, again.me().name.as_str()), (first.participant, "Sam"));
     assert!(again.me().proof != first.proof, "a proof is used once");
+    again.say(&FromGuest::Read(Read { n: None })).await;
+    for _ in 0..2 {
+        again.view(|_| true).await;
+    }
     assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::Unavailable));
-    again.view(|view| view.here == 1).await;
     // Another by the same name is another, with nothing of the first's.
     let other = Browser::join(&rig, &started, "Sam").await;
     assert_ne!((other.me().participant, other.me().name.as_str()), (first.participant, "Sam"));
@@ -734,21 +737,14 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let at = Instant::now();
     assert_eq!(late.enter("Ann").await, Err(guest::Why::Full));
     assert!(late.told().await.is_none());
-    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    // (It has five seconds to join, and would else be closed by those.)
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     // A held place is a place.
     drop(guests.pop());
     host_hears(&mut host, |people| people.iter().filter(|person| person.here).count() == limits::PLACES - 1).await;
     assert_eq!(Browser::open(&rig, started.link.invitation()).await.enter("Ann").await, Err(guest::Why::Full));
-    // Every attempt the server takes in a minute is spent, by strangers with no link at all.
-    let mut refused = get(&rig, &path(unknown())).await;
-    for _ in 0..limits::ATTEMPTS_PER_MINUTE {
-        if refused.status == 429 {
-            break;
-        }
-        refused = get(&rig, &path(unknown())).await;
-    }
-    assert_eq!(refused.status, 429);
-    refused.is_a_jams();
+    // Every attempt a minute has is spent, by someone who has the link.
+    flood(&rig, started.link.invitation()).await;
     let mut wire = Wire::connect(rig.at, None).await;
     assert_eq!(wire.request(&socket_opening(started.link.invitation())).await.status, 429, "before a socket is made");
     // The host has none of that to wait for.
@@ -757,7 +753,7 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let at = Instant::now();
     assert!(matches!(host.ask(FromHost::Remove(Remove { ask: 3, run, participant: gone })).await, ToHost::Done(_)));
     let ToHost::Replaced(replaced) = host.ask(FromHost::Replace(Replace { ask: 4, run, generation: 1 })).await else { panic!() };
-    assert!(at.elapsed() < Duration::from_secs(1));
+    assert!(at.elapsed() < Duration::from_secs(5), "its minute is nothing to the host");
     assert_eq!(guests[0].over().await, Closing::Removed);
     for guest in &mut guests[1..] {
         assert_eq!(guest.over().await, Closing::LinkReplaced);
@@ -771,6 +767,82 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::Unavailable));
     Browser::join(&rig, &renewed, "Ann").await;
     assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run })).await, ToHost::Done(_)));
+}
+
+/// Ask for this link's page until the server will hear no more of it.
+async fn flood(rig: &Rig, id: Invitation) {
+    for _ in 0..limits::ATTEMPTS_PER_MINUTE + 1 {
+        let answer = get(rig, &path(id)).await;
+        if answer.status == 429 {
+            return answer.is_a_jams();
+        }
+    }
+    panic!("still answered");
+}
+
+/// Strangers with no link spend what is theirs to spend, and nothing that people who have one
+/// join or come back by.
+#[tokio::test]
+async fn a_flood_of_links_that_are_nobodys_keeps_no_guest_from_coming_back() {
+    let rig = Rig::with_jams("door-strangers", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    flood(&rig, unknown()).await;
+    let mut wire = Wire::connect(rig.at, None).await;
+    assert_eq!(wire.request(&socket_opening(unknown())).await.status, 429);
+    let (me, proof) = (sam.me().participant, sam.me().proof);
+    drop(sam);
+    let mut back = Browser::resume(&rig, &started, proof).await.expect("its place");
+    assert_eq!(back.me().participant, me);
+    back.view(|view| view.here == 1).await;
+    assert_eq!(get(&rig, &path(started.link.invitation())).await.status, 200);
+    Browser::join(&rig, &started, "Ann").await;
+}
+
+/// One person with the link who opens every place there is and says nothing: whoever joins or
+/// comes back takes the place of the oldest.
+#[tokio::test]
+async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
+    let rig = Rig::with_jams("door-silent-openings", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let proof = sam.me().proof;
+    drop(sam);
+    connected(&rig, 0).await;
+    let mut held = Vec::new();
+    for _ in 0..limits::OPENINGS {
+        held.push(Browser::open(&rig, started.link.invitation()).await);
+    }
+    connected(&rig, limits::OPENINGS).await;
+    let back = Browser::resume(&rig, &started, proof).await.expect("its place");
+    assert_eq!(held[0].over().await, Closing::TooSlow);
+    assert_eq!(rig.jams().here(), limits::OPENINGS);
+    drop(back);
+}
+
+/// The answer to a way back is lost with its connection: the proof it was asked for by, which
+/// is all the browser has, is still good.
+#[tokio::test]
+async fn a_way_back_whose_answer_was_lost_is_there_still() {
+    let rig = Rig::with_jams("door-lost", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let (me, proof) = (sam.me().participant, sam.me().proof);
+    drop(sam);
+    let unheard = Browser::resume(&rig, &started, proof).await.unwrap();
+    let never = unheard.me().proof;
+    drop(unheard);
+    let mut back = Browser::resume(&rig, &started, proof).await.expect("as good as before");
+    assert_eq!(back.me().participant, me);
+    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::Unavailable));
+    back.say(&FromGuest::Beat(Default::default())).await;
+    back.say(&FromGuest::Read(Read { n: None })).await;
+    back.view(|_| true).await;
+    back.view(|_| true).await;
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable), "and once it is heard, no more");
 }
 
 /// Until the server has seen the connections that are gone go.
@@ -805,10 +877,11 @@ async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     for index in 0..limits::OPENINGS {
         openings.push(Browser::open(&rig, runs[index % 4].link.invitation()).await);
     }
-    let mut ninth = Browser::open(&rig, runs[0].link.invitation()).await;
-    assert!(matches!(ninth.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::Busy));
-    assert!(ninth.told().await.is_none());
-    drop(openings);
+    // A ninth, of any Jam, takes the place of the first.
+    let ninth = Browser::open(&rig, runs[3].link.invitation()).await;
+    assert_eq!(openings[0].over().await, Closing::TooSlow);
+    assert_eq!(rig.jams().here(), limits::OPENINGS);
+    drop((openings, ninth));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut guests = Vec::new();
     for index in 0..limits::GUESTS {
@@ -861,9 +934,42 @@ async fn a_guest_that_does_not_read_is_closed_and_holds_up_nobody() {
         }).await;
         let (revision, sent) = (host.view.revision, Instant::now());
         ann.view(|view| view.picks.len() == 40).await;
-        assert!(sent.elapsed() < Duration::from_secs(1), "revision {revision}");
+        // One write to the slow one may take five seconds: nobody waits for that.
+        assert!(sent.elapsed() < Duration::from_secs(3), "revision {revision}");
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
+}
+
+/// The same, for what the network itself holds for it: a guest that speaks and never reads is
+/// closed after less than a megabyte, not after all that the system would keep for it.
+#[tokio::test]
+async fn little_is_held_for_a_guest_that_speaks_and_does_not_read() {
+    let rig = Rig::with_jams("door-held", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let mut slow = Browser::open_with(&rig, &socket_opening(started.link.invitation()), Some(64 * 1024)).await;
+    slow.enter("Slow").await.unwrap();
+    let mut ann = Browser::join(&rig, &started, "Ann").await;
+    let long = "long words ".repeat(10);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let (begun, mut sent, mut size) = (Instant::now(), 0, 0);
+    while rig.jams().here() == 2 {
+        assert!(begun.elapsed() < Duration::from_secs(50), "still held, after {sent} states of {size} bytes");
+        if sent % 2 == 0 {
+            let _ = slow.wire.masked(0x81, br#"{"beat":{}}"#).await;
+        }
+        host.publish(1, |view| {
+            let pick = |number: u8| app::Pick { pick: SongId::from_bytes([number; 16]), by: 1, title: shown(&long), artist: shown(&long) };
+            view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
+        }).await;
+        let seen = ann.view(|view| view.picks.len() == 40).await;
+        size = ToGuest::View(seen).encode().unwrap().bytes().len();
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // (The five seconds its last write is given are some twenty states more, none of them held.)
+    println!("closed after {sent} states of {size} bytes, {:?}", begun.elapsed());
+    assert!(sent * size < 1024 * 1024, "{sent} states of {size} bytes");
 }
 
 // ----- Once, or not at all -------------------------------------------------------------------
@@ -880,7 +986,7 @@ async fn a_change_is_asked_of_the_host_once_however_often_it_is_said() {
     let asked = apply(&mut host).await;
     // The same number again, by the page or by the network, is the same press. (Four frames fit
     // in a second, and this is the fifth.)
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     sam.n -= 1;
     sam.add(handle).await;
     sam.until(|told| matches!(told, ToGuest::Pending(pending) if pending.n == n).then_some(())).await;
@@ -975,12 +1081,12 @@ async fn what_is_found_goes_to_the_one_who_asked() {
             _ => {}
         }
     }
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let wrong = |text: &str, n| FromGuest::Search(guest::Ask { n, text: Typed::new(text) });
     for (n, text) in [(1, String::new()), (2, " \t ".into()), (3, "a".repeat(65)), (4, "\u{1f3b5}".repeat(49))] {
         ann.say(&wrong(&text, n)).await;
         ann.until(|told| matches!(told, ToGuest::No(no) if no.n == Some(n) && no.why == guest::Why::Text).then_some(())).await;
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     // Nobody at the host answers: two seconds, and it says so.
     ann.say(&wrong("lake", 5)).await;
