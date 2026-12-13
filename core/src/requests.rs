@@ -558,7 +558,11 @@ fn search_inner(
         if bare.is_empty() {
             return Ok(found);
         }
-        publish(found);
+        if let Some(progress) = progress {
+            progress.listed(found);
+        } else {
+            publish(found);
+        }
         let asked: Vec<_> = bare
             .iter()
             .map(|artist| {

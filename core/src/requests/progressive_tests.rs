@@ -184,3 +184,25 @@ fn progressive_refused_words_do_not_even_start_history() {
     assert_eq!(done.outside.note, crate::nexus::requests::SEARCH_WORDS_REFUSED);
     assert!(!done.marks_ready);
 }
+
+#[test]
+fn progressive_final_instruction_does_not_wait_for_an_artist_picture() {
+    let run = Run::new("Low Tide");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    artists.send("[]").unwrap();
+    albums.send(ALBUM).unwrap();
+    assert!(!run.stage().marks_ready);
+    history.send("ok").unwrap();
+    assert!(run.stage().marks_ready);
+    let [songs] = run.group(["recording"]);
+    songs.send(SONG).unwrap();
+    assert_eq!(run.stage().outside.songs[0].0.title, "Low Tide");
+    let [plays] = run.group(["popularity/recording"]);
+    plays.send("[]").unwrap();
+    let listed = run.stage();
+    let [picture] = run.group(["artist/lookup"]);
+    picture.send(ARTIST).unwrap();
+    let done = run.finish().unwrap();
+    assert_eq!(listed.outside.note, done.outside.note);
+    assert!(listed.outside.note.starts_with("Request any"));
+}

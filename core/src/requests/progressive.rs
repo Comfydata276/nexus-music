@@ -19,6 +19,8 @@ type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
 enum Event {
     History(Option<Vec<Asked>>),
     Cards(Outside),
+    // All identities and the final instruction are known. Only pictures remain.
+    Listed(Outside),
     Done(Result<Outside, Stopped>),
 }
 
@@ -34,6 +36,10 @@ impl Progress {
 
     pub(super) fn cards(&self, found: Outside) {
         let _ = self.send.send(Event::Cards(found));
+    }
+
+    pub(super) fn listed(&self, found: Outside) {
+        let _ = self.send.send(Event::Listed(found));
     }
 }
 
@@ -136,6 +142,7 @@ pub fn search_progressive(
         });
 
         let mut history = None;
+        let mut listed = false;
         let mut finished = false;
         let mut accumulated = SearchUpdate::default();
         let mut previous = SearchUpdate::default();
@@ -148,24 +155,32 @@ pub fn search_progressive(
                     history = Some(rows.map(|rows| rows.into_iter().filter(|row| row.arrived == 0 && !row.album.is_empty()).map(|row| row.album).collect()));
                 }
                 Event::Cards(found) => accumulated.include(found),
+                Event::Listed(found) => {
+                    accumulated.include(found);
+                    listed = true;
+                }
                 Event::Done(found) => {
                     accumulated.include(found?);
+                    listed = true;
                     finished = true;
                 }
             }
             let mut next = accumulated.marked(history.as_ref().and_then(Option::as_ref));
             let page = &mut next.outside;
-            if finished && history.is_some() {
+            if listed && history.is_some() {
                 if !next.marks_ready {
                     page.failed = true;
                     page.note = "Couldn't check your previous requests. Try again to enable requesting.".into();
                 }
-                return Ok(next);
+                if finished {
+                    return Ok(next);
+                }
+            } else {
+                page.note = if listed { "Checking previous requests…" } else { "Looking for more matches…" }.into();
             }
             if page.artists.is_empty() && page.albums.is_empty() && page.songs.is_empty() {
                 continue;
             }
-            page.note = if finished { "Checking previous requests…" } else { "Looking for more matches…" }.into();
             if next != previous {
                 previous = next.clone();
                 publish(next);
