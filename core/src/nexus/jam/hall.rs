@@ -366,13 +366,17 @@ impl Hall {
         self.counters.attempts.take(now)
     }
 
+    /// Whether this link is a Jam's now. Looking takes no place and is told to nobody.
+    pub fn live(&self, invitation: &Invitation, now: Time) -> bool {
+        self.links.get(&invitation.digest()).and_then(|account| self.rooms.get(account)).is_some_and(|room| room.life.ended(now).is_none())
+    }
+
     /// A guest's socket is opening by this link. It has five seconds to join.
     pub fn open(&mut self, conn: ConnId, invitation: &Invitation, now: Time) -> Result<(), guest::Why> {
-        let link = invitation.digest();
-        let live = self.links.get(&link).and_then(|account| self.rooms.get(account)).is_some_and(|room| room.life.ended(now).is_none());
-        if !live {
+        if !self.live(invitation, now) {
             return Err(guest::Why::Unavailable);
         }
+        let link = invitation.digest();
         if self.conns.values().filter(|conn| matches!(conn, Conn::Opening { until, .. } if now < *until)).count() >= OPENINGS {
             return Err(guest::Why::Busy);
         }

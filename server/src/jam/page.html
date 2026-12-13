@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jam</title>
+<style>
+:root { color-scheme: light dark; font: 18px/1.5 system-ui, sans-serif; }
+body { margin: 0 auto; max-width: 32rem; padding: 1.5rem 1rem; }
+h1 { font-size: 1.5rem; }
+input, button { box-sizing: border-box; font: inherit; margin: .25rem 0; min-height: 3rem; padding: .5rem .75rem; width: 100%; }
+[hidden] { display: none; }
+li { overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Jam</h1>
+<p id="said" role="status">Pick a name to join. Everyone in the Jam sees it.</p>
+<form id="door">
+<label for="name">Your name</label>
+<input id="name" maxlength="24" autocomplete="off" autocapitalize="words" spellcheck="false" required>
+<button>Join</button>
+</form>
+<main id="jam" hidden>
+<p id="now"></p>
+<ol id="picks"></ol>
+<button id="leave" type="button">Leave</button>
+</main>
+<noscript><p>This page needs JavaScript.</p></noscript>
+<script>
+"use strict";
+// Who this is, for as long as the page is open and no longer: nothing is kept in the browser.
+const TERMS = 1, BEAT = 25000, SILENT = 60000;
+const at = id => document.getElementById(id);
+const WHY = {
+  unavailable: "This Jam isn't open. Ask for a new link.",
+  full: "This Jam is full.",
+  busy: "Too many people are joining. Try again in a minute.",
+  name: "Pick another name.",
+  terms: "This page is out of date. Load it again.",
+  ended: "The Jam has ended.",
+  removed: "The host removed you from the Jam.",
+  link_replaced: "The link was replaced. Ask the host for the new one.",
+  left: "You left the Jam.",
+  replaced: "You joined again somewhere else."
+};
+const STATE = {
+  waiting: "Nothing is playing yet.",
+  changing: "The music is changing.",
+  radio: "A radio station is playing.",
+  host_away: "The host is away."
+};
+let socket = null, proof = null, name = "", beat = 0, heard = 0, tries = 0, seen = 0;
+
+function say(text) { at("said").textContent = text; }
+
+function out(text) {
+  clearInterval(beat);
+  proof = null;
+  at("jam").hidden = true;
+  at("door").hidden = false;
+  say(text);
+}
+
+function show(view) {
+  if (view.n < seen) return;
+  seen = view.n;
+  const song = view.now;
+  at("now").textContent = song ? song.title + " – " + song.artist + (song.name ? ", picked by " + song.name : "") : STATE[view.state] || "";
+  at("picks").replaceChildren(...view.picks.map(pick => {
+    const item = document.createElement("li");
+    item.textContent = pick.title + " – " + pick.artist + (pick.name ? ", picked by " + pick.name : "");
+    return item;
+  }));
+}
+
+function open() {
+  const line = socket = new WebSocket("wss://" + location.host + location.pathname + "/live");
+  const send = said => { if (line.readyState === 1) line.send(JSON.stringify(said)); };
+  let done = false;
+  heard = Date.now();
+  line.onopen = () => send(proof ? { resume: { proof } } : { join: { name, terms: TERMS } });
+  line.onmessage = event => {
+    heard = Date.now();
+    const told = JSON.parse(event.data);
+    if (told.welcome) {
+      proof = told.welcome.proof;
+      tries = seen = 0;
+      at("door").hidden = true;
+      at("jam").hidden = false;
+      say("You're in the Jam as " + told.welcome.name + ".");
+    } else if (told.view) {
+      show(told.view);
+    } else if (told.over) {
+      if (WHY[told.over.why]) { done = true; out(WHY[told.over.why]); }
+    } else if (told.no && told.no.n === null && WHY[told.no.why]) {
+      done = true;
+      out(WHY[told.no.why]);
+      line.close();
+    }
+  };
+  line.onclose = () => {
+    clearInterval(beat);
+    if (done || line !== socket) return;
+    // Its place is held for two minutes.
+    if (proof && ++tries < 12) {
+      say("Connecting again…");
+      setTimeout(open, Math.min(1000 * 2 ** tries, 15000));
+    } else {
+      out("The connection was lost. Join again.");
+    }
+  };
+  clearInterval(beat);
+  beat = setInterval(() => {
+    if (Date.now() - heard > SILENT) line.close(); else send({ beat: {} });
+  }, BEAT);
+}
+
+at("door").onsubmit = event => {
+  event.preventDefault();
+  name = at("name").value;
+  proof = null;
+  say("Joining…");
+  open();
+};
+at("leave").onclick = () => { if (socket) socket.send(JSON.stringify({ leave: {} })); };
+</script>
+</body>
+</html>

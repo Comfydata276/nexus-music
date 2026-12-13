@@ -207,7 +207,12 @@ fn hello_says_jams_only_where_they_are_switched_on() {
         let page = proxy_call(port, "GET", &format!("/jam/{}", "0".repeat(48)));
         let unknown = proxy_call(port, "GET", &format!("/pam/{}", "0".repeat(48)));
         stop(child);
-        assert_eq!((status, page), (200, unknown));
+        assert_eq!(status, 200);
+        if value == Some("on") {
+            assert_eq!(page.0, 404, "a Jam's path, and no such Jam");
+        } else {
+            assert_eq!(page, unknown);
+        }
         said.push(String::from_utf8(body).unwrap());
         if value.is_some() {
             settings.pop();

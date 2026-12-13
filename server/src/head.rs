@@ -14,6 +14,7 @@
 //! request and closes the connection.
 
 use axum::http::StatusCode;
+use nexus_core::nexus::jam::ids::{self, Target};
 use nexus_core::nexus::{account, admin, diag, events, proto};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -166,6 +167,8 @@ pub enum Verdict {
     Refused(StatusCode, Refusal),
     /// Handed on, with a body of this many bytes (0 for none).
     Serve(usize),
+    /// A Jam guest's, where Jams are on: a lane of its own ([`crate::jam::door`]).
+    Guest(Target),
 }
 
 /// A path the backend answers: the one method it answers there, and the largest body that
@@ -252,33 +255,39 @@ impl From<(&'static str, &'static str)> for Route {
 /// Added to the ordinary table only when the live listener is enabled.
 pub const LIVE_ROUTE: Route = Route::new(nexus_core::nexus::line::LIVE, nexus_core::nexus::line::METHOD, 0);
 
+/// The value of a header that came exactly once, as text.
+pub(crate) fn one<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
+    let mut values = head.all(name);
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value).ok()
+}
+
+/// Whether the head asks, in the one way there is, for a WebSocket.
+pub(crate) fn asks_for_websocket(head: &Head) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    one(head, "upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        && one(head, "connection").is_some_and(|value| value.split(',').any(|word| word.trim().eq_ignore_ascii_case("upgrade")))
+        && one(head, "sec-websocket-version") == Some("13")
+        && one(head, "sec-websocket-key").and_then(|key| STANDARD.decode(key).ok()).is_some_and(|key| key.len() == 16)
+}
+
 /// The whole WebSocket opening is made before a live place is allocated. The flag is a
 /// device's `X-Nexus-Host: 1` (D2, 4.10): absent, the line is as it always was; once with
 /// that value, it asks for words; anything else is a bad opening. `X-Nexus-Jam: 1` is read the
 /// same way where `jams` are on, and only beside the first; where they are off it is a header
 /// the server does not know, and is passed over as any other.
 pub(crate) fn live_head(head: &Head, jams: bool) -> Option<(nexus_core::nexus::account::RequestHead, Asks)> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use nexus_core::nexus::{jam, line};
-
-    fn one<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
-        let mut values = head.all(name);
-        let value = values.next()?;
-        if values.next().is_some() {
-            return None;
-        }
-        std::str::from_utf8(value).ok()
-    }
 
     let request_line = format!("{} {} HTTP/1.1\r\n", line::METHOD, line::LIVE);
     if !head.read.starts_with(request_line.as_bytes()) || !head.body().is_empty()
         || ["cookie", "sec-websocket-extensions", "sec-websocket-protocol"]
             .iter().any(|name| head.all(name).next().is_some())
         || head.all("content-length").next().is_some_and(|length| length != b"0")
-        || !one(head, "upgrade")?.eq_ignore_ascii_case("websocket")
-        || !one(head, "connection")?.split(',').any(|word| word.trim().eq_ignore_ascii_case("upgrade"))
-        || one(head, "sec-websocket-version")? != "13"
-        || STANDARD.decode(one(head, "sec-websocket-key")?).ok()?.len() != 16
+        || !asks_for_websocket(head)
         || one(head, "host")?.is_empty()
     {
         return None;
@@ -363,12 +372,33 @@ pub fn marked_https(head: &Head) -> bool {
 /// order: the gate (who, and the proxy's mark); then the target exactly as it came; the
 /// method; and the body's framing and size.
 pub fn judge(peer: Peer, head: &Head, routes: &[Route]) -> Verdict {
+    judge_with(peer, head, routes, false)
+}
+
+/// Whether a target is under the path a Jam's two are, whatever else is wrong with it.
+pub fn is_a_jams(head: &Head) -> bool {
+    head.target.starts_with(ids::PATH)
+}
+
+/// As [`judge`], with a Jam's two paths there if `jams`. Everything else is judged as it is
+/// without them, and they are in no table: nothing of an account is asked of them.
+pub fn judge_with(peer: Peer, head: &Head, routes: &[Route], jams: bool) -> Verdict {
     // The gate. Until it has passed, nothing is written.
     match peer {
         Peer::Stranger => return Verdict::Unanswered(Refusal::Stranger),
         Peer::Proxy if !marked_https(head) => return Verdict::Unanswered(Refusal::NotMarked),
         Peer::Health if !(head.method == "GET" && head.target == proto::HELLO) => return Verdict::Unanswered(Refusal::NotHealth),
         _ => {}
+    }
+    if jams && is_a_jams(head) {
+        return match Target::read(&head.target) {
+            None => Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::NotPlain),
+            Some(_) if head.method != "GET" => Verdict::Refused(StatusCode::METHOD_NOT_ALLOWED, Refusal::NotAllowed),
+            Some(target) => match body_length(head, 0) {
+                Ok(_) => Verdict::Guest(target),
+                Err(refused) => refused,
+            },
+        };
     }
     // The target, every byte of it, before anything is made of it.
     let root_redirect = head.target == crate::admin::ROOT_REDIRECT && matches!(head.method.as_str(), "GET" | "HEAD");
@@ -381,25 +411,31 @@ pub fn judge(peer: Peer, head: &Head, routes: &[Route]) -> Verdict {
         }
         return Verdict::Refused(if head.method == "GET" { StatusCode::NOT_FOUND } else { StatusCode::METHOD_NOT_ALLOWED }, Refusal::NoSuchPath);
     };
-    // The body: counted, and no larger than its bound. The proxy sends every body with a
-    // Content-Length (experiment E2.4: it takes a chunked body whole and sends it counted),
-    // so no other framing is taken; nor `Expect`, which would have hyper ask for the body.
+    match body_length(head, body_max) {
+        Ok(length) => Verdict::Serve(length),
+        Err(refused) => refused,
+    }
+}
+
+/// The body: counted, and no larger than its bound. The proxy sends every body with a
+/// Content-Length (experiment E2.4: it takes a chunked body whole and sends it counted), so no
+/// other framing is taken; nor `Expect`, which would have hyper ask for the body.
+fn body_length(head: &Head, body_max: usize) -> Result<usize, Verdict> {
     if head.all("transfer-encoding").next().is_some() || head.all("expect").next().is_some() {
-        return Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::Framing);
+        return Err(Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::Framing));
     }
     let mut lengths = head.all("content-length");
-    let length = match (lengths.next(), lengths.next()) {
-        (None, _) => 0,
+    match (lengths.next(), lengths.next()) {
+        (None, _) => Ok(0),
         // Digits alone; a number too large to read is too large.
         (Some(length), None) if !length.is_empty() && length.iter().all(u8::is_ascii_digit) => {
             match std::str::from_utf8(length).ok().and_then(|length| length.parse::<u64>().ok()) {
-                Some(length) if length <= body_max.min(BODY_MAX_BYTES) as u64 => length as usize,
-                _ => return Verdict::Refused(StatusCode::PAYLOAD_TOO_LARGE, Refusal::TooLarge),
+                Some(length) if length <= body_max.min(BODY_MAX_BYTES) as u64 => Ok(length as usize),
+                _ => Err(Verdict::Refused(StatusCode::PAYLOAD_TOO_LARGE, Refusal::TooLarge)),
             }
         }
-        _ => return Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::Framing),
-    };
-    Verdict::Serve(length)
+        _ => Err(Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::Framing)),
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +494,56 @@ mod tests {
         for wrong in ["HEAD /nexus/api/hello HTTP/1.1\r\n\r\n", "GET /nexus/api/hello#x HTTP/1.1\r\n\r\n", "GET /nexus/api/hello/ HTTP/1.1\r\n\r\n"] {
             assert_eq!(judge_s1(Peer::Health, &head(wrong)), Verdict::Unanswered(Refusal::NotHealth), "{wrong}");
         }
+    }
+
+    /// Every way of writing a Jam's two paths but theirs, and what comes with them; and what is
+    /// not a Jam's is judged to the letter as it is with Jams off.
+    #[test]
+    fn a_jams_two_targets_and_nothing_near_them() {
+        let id = "0123456789abcdef".repeat(3);
+        let page = format!("/jam/{id}");
+        let on = |head: &Head| judge_with(Peer::Proxy, head, ROUTES, true);
+        let refused = |status, kind| Verdict::Refused(status, kind);
+        for target in [page.clone(), format!("{page}/live")] {
+            assert!(matches!(on(&get(&target, "")), Verdict::Guest(_)), "{target}");
+            assert!(matches!(on(&get(&target, "Content-Length: 0\r\n")), Verdict::Guest(_)));
+            assert_eq!(on(&get(&target, "Content-Length: 1\r\n")), refused(StatusCode::PAYLOAD_TOO_LARGE, Refusal::TooLarge));
+            for framing in ["Transfer-Encoding: chunked\r\n", "Content-Length: 0\r\nContent-Length: 0\r\n", "Content-Length: +0\r\n", "Expect: 100-continue\r\n"] {
+                assert_eq!(on(&get(&target, framing)), refused(StatusCode::BAD_REQUEST, Refusal::Framing), "{framing}");
+            }
+            for method in ["HEAD", "POST", "get", "OPTIONS"] {
+                let asked = head(&format!("{method} {target} HTTP/1.1\r\nHost: x\r\nX-Nexus-Scheme: https\r\n\r\n"));
+                assert_eq!(on(&asked), refused(StatusCode::METHOD_NOT_ALLOWED, Refusal::NotAllowed), "{method}");
+            }
+            // The gate comes first here too, and this machine asks hello alone.
+            assert_eq!(judge_with(Peer::Stranger, &get(&target, ""), ROUTES, true), Verdict::Unanswered(Refusal::Stranger));
+            assert_eq!(judge_with(Peer::Health, &get(&target, ""), ROUTES, true), Verdict::Unanswered(Refusal::NotHealth));
+            assert_eq!(on(&head(&format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n"))), Verdict::Unanswered(Refusal::NotMarked));
+        }
+        let upper = id.to_uppercase();
+        for target in [
+            "/jam/".into(), format!("/jam/{upper}"), format!("/jam/{}", &id[1..]), format!("/jam/{id}0"), format!("{page}/"), format!("{page}?"),
+            format!("{page}#"), format!("{page}/live/"), format!("{page}/live?x=1"), format!("{page}/LIVE"), format!("{page}/x"),
+            format!("/jam//{id}"), format!("/jam/../jam/{id}"), format!("/jam/%30{}", &id[1..]), format!("{page}%2Flive"),
+        ] {
+            assert_eq!(on(&get(&target, "")), refused(StatusCode::BAD_REQUEST, Refusal::NotPlain), "{target}");
+        }
+        // Off, all of them are targets like any other there is not; and on or off, nothing else
+        // is judged otherwise.
+        let mut others = vec![page.clone(), format!("{page}/live"), "/jam".into(), "/Jam/x".into(), format!("//jam/{id}"), "/nexus/jam/x".into(), format!("http://x{page}")];
+        others.extend(ROUTES.iter().map(|route| route.path.to_string()));
+        for target in &others {
+            for (method, extra) in [("GET", ""), ("POST", "Content-Length: 2\r\n"), ("HEAD", ""), ("POST", "Transfer-Encoding: chunked\r\n")] {
+                let asked = head(&format!("{method} {target} HTTP/1.1\r\nHost: x\r\nX-Nexus-Scheme: https\r\n{extra}\r\n"));
+                for peer in [Peer::Proxy, Peer::Health, Peer::Stranger] {
+                    assert_eq!(judge_with(peer, &asked, ROUTES, false), judge(peer, &asked, ROUTES));
+                    if !target.starts_with("/jam/") {
+                        assert_eq!(judge_with(peer, &asked, ROUTES, true), judge(peer, &asked, ROUTES), "{method} {target}");
+                    }
+                }
+            }
+        }
+        assert!(matches!(judge_s1(Peer::Proxy, &get(&page, "")), Verdict::Refused(..)), "off");
     }
 
     #[test]

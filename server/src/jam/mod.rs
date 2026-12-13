@@ -6,6 +6,7 @@
 //! then the account lines', then a queue's. The account lines never take the Jams': they write
 //! what happens to them in a [`feed::Feed`]. Nothing is written to a socket or a disk here.
 
+pub(crate) mod door;
 pub(crate) mod feed;
 mod outbox;
 
@@ -34,6 +35,7 @@ pub struct Jams {
     clock: Clock,
     conns: AtomicU64,
     timer: AtomicBool,
+    door: door::Door,
 }
 
 struct Inner {
@@ -109,7 +111,7 @@ impl Jams {
     /// None: no link can be made of `origin`.
     pub(crate) fn new(origin: &str, lines: Arc<Registry>, feed: Arc<Feed>, clock: Clock) -> Option<Self> {
         let inner = Inner { hall: Hall::new(origin)?, hosts: HashMap::new(), guests: HashMap::new(), due: None };
-        Some(Self { inner: Mutex::new(inner), lines, feed, clock, conns: AtomicU64::new(0), timer: AtomicBool::new(false) })
+        Some(Self { inner: Mutex::new(inner), lines, feed, clock, conns: AtomicU64::new(0), timer: AtomicBool::new(false), door: door::Door::new(origin) })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -200,6 +202,30 @@ impl Jams {
             }
         });
         done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
+    }
+
+    /// Count one page or socket asked for. False: there have been too many.
+    fn knock(&self) -> bool {
+        let now = self.now();
+        self.inner().hall.knock(now)
+    }
+
+    /// Whether there is a Jam behind this link.
+    fn live(&self, invitation: &Invitation) -> bool {
+        let now = self.now();
+        self.inner().hall.live(invitation, now)
+    }
+
+    /// How many guests are connected, over all Jams.
+    #[doc(hidden)]
+    pub fn here(&self) -> usize {
+        self.inner().guests.len()
+    }
+
+    /// Every place at the guests' own door, held until this is dropped.
+    #[doc(hidden)]
+    pub fn fill_door(&self) -> impl Drop + use<> {
+        self.door.fill()
     }
 
     /// The Jams there are, and the places taken in them.

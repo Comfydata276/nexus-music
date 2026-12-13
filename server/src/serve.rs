@@ -78,6 +78,7 @@ use crate::accounts::admit::{Admission, Shown};
 use crate::accounts::desk::{ADMITTED, Admitted};
 use crate::bounds::*;
 use crate::head::{self, Callers, NoHead, Route, Verdict};
+use crate::jam::door;
 use crate::live::{Config as LiveConfig, socket::Live};
 use crate::proxy::Proxy;
 
@@ -130,6 +131,7 @@ pub enum Refusal {
     Slow,
     Fault,
     Stalled,
+    Guests,
 }
 
 /// Requests calls answered at once, every account together (S13b): a slow Lidarr then
@@ -137,7 +139,7 @@ pub enum Refusal {
 /// line, statistics and the admin page's other calls do not take one.
 pub(crate) const REQUEST_ANSWERS: usize = 8;
 
-const REFUSALS: [(Refusal, &str); 16] = [
+const REFUSALS: [(Refusal, &str); 17] = [
     (Refusal::Stranger, "from an address other than the proxy's"),
     (Refusal::Full, "with every connection taken"),
     (Refusal::SlowHead, "with a head too slow"),
@@ -154,6 +156,7 @@ const REFUSALS: [(Refusal, &str); 16] = [
     (Refusal::Slow, "answered too slowly"),
     (Refusal::Fault, "with a fault in what answered"),
     (Refusal::Stalled, "whose caller stopped taking the answer"),
+    (Refusal::Guests, "for a Jam, with as many guests coming in as are let in at once"),
 ];
 
 /// The listener's own state: whom it answers, what answers, and its counts.
@@ -267,7 +270,7 @@ impl Shell {
         self.refused[kind as usize].load(Ordering::SeqCst)
     }
 
-    fn count(&self, kind: Refusal) {
+    pub(crate) fn count(&self, kind: Refusal) {
         self.refused[kind as usize].fetch_add(1, Ordering::SeqCst);
     }
 
@@ -473,7 +476,8 @@ async fn connection(
             return;
         }
     };
-    match head::judge(peer, &head, &shell.routes) {
+    let jams = shell.live.as_ref().and_then(|live| live.config.jams.clone());
+    match head::judge_with(peer, &head, &shell.routes, jams.is_some()) {
         Verdict::Unanswered(kind) => {
             if refused(kind) {
                 answer_bare(stream, GATE, false).await;
@@ -481,7 +485,15 @@ async fn connection(
         }
         Verdict::Refused(status, kind) => {
             shell.count(kind);
-            answer_bare(stream, status, head.target.starts_with(crate::admin::PAGE)).await;
+            match jams.filter(|_| head::is_a_jams(&head)) {
+                Some(jams) => door::refuse(&jams, stream, status).await,
+                None => answer_bare(stream, status, head.target.starts_with(crate::admin::PAGE)).await,
+            }
+        }
+        Verdict::Guest(target) => {
+            if let Some(jams) = jams {
+                door::serve(jams, target, head, stream, &shell, room).await;
+            }
         }
         Verdict::Serve(length) => {
             let opening = if let Some(live) = &shell.live && head.target == line::LIVE {
@@ -562,7 +574,7 @@ async fn connection(
                         }
                     })
                 };
-                let replay = Replay { ahead: head.read, at: 0, stream };
+                let replay = Replay::new(head.read, stream);
                 let _ = http1().serve_connection(TokioIo::new(replay), service).with_upgrades().await;
                 drop((serving, slot, room));
                 released.notify_one();
@@ -592,13 +604,13 @@ async fn connection(
             // hyper reads the same head again, from what was read already: a head that passed
             // every check above, so that hyper has nothing of its own to answer. However the
             // connection ends, nothing of it is written out.
-            let replay = Replay { ahead: head.read, at: 0, stream };
+            let replay = Replay::new(head.read, stream);
             let _ = http1().serve_connection(TokioIo::new(replay), service).await;
         }
     }
 }
 
-fn http1() -> http1::Builder {
+pub(crate) fn http1() -> http1::Builder {
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .keep_alive(false)
@@ -611,8 +623,14 @@ fn http1() -> http1::Builder {
 
 /// Writes a bare answer, and then discards whatever more comes, for a moment and up to a
 /// bound, so that closing does not reset the connection under the answer.
-async fn answer_bare(mut stream: Guarded, status: StatusCode, admin_path: bool) {
-    if stream.write_all(&bare_response(status, admin_path)).await.is_err() || stream.shutdown().await.is_err() {
+async fn answer_bare(stream: Guarded, status: StatusCode, admin_path: bool) {
+    answer_bytes(stream, &bare_response(status, admin_path), true).await;
+}
+
+/// The same with any whole answer. With nothing more to come (`more` false: a request without
+/// a body, read to its end) there is nothing to wait for.
+pub(crate) async fn answer_bytes(mut stream: Guarded, answer: &[u8], more: bool) {
+    if stream.write_all(answer).await.is_err() || stream.shutdown().await.is_err() || !more {
         return;
     }
     let _ = tokio::time::timeout(LINGER_DEADLINE, async {
@@ -805,10 +823,16 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
 }
 
 /// The bytes read with the head, given again ahead of the rest of the connection.
-struct Replay {
+pub(crate) struct Replay {
     ahead: Vec<u8>,
     at: usize,
     stream: Guarded,
+}
+
+impl Replay {
+    pub(crate) fn new(ahead: Vec<u8>, stream: Guarded) -> Self {
+        Replay { ahead, at: 0, stream }
+    }
 }
 
 impl AsyncRead for Replay {
@@ -848,7 +872,7 @@ impl AsyncWrite for Replay {
 
 /// A connection whose writes may make no progress for no longer than [`WRITE_DEADLINE`]:
 /// past it, the write fails, the connection is closed, and it is counted.
-struct Guarded {
+pub(crate) struct Guarded {
     stream: TcpStream,
     stalled: Option<Pin<Box<Sleep>>>,
     shell: Arc<Shell>,

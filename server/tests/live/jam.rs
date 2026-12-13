@@ -23,17 +23,17 @@ use nexus_core::nexus::line::{Envelope, Sound};
 mod v0_41_28;
 
 impl Rig {
-    async fn with_jams(name: &str, groups: &[usize]) -> Self {
+    pub(super) async fn with_jams(name: &str, groups: &[usize]) -> Self {
         let cap = groups.iter().sum::<usize>().max(1);
         let config = Config::with_jams(cap, revisions, ORIGIN).unwrap();
         Self::with_config(name, groups, false, Arc::new(|| NOW), Some(config), DATA_BUDGET_DEFAULT).await
     }
 
-    fn jams(&self) -> &Arc<Jams> {
+    pub(super) fn jams(&self) -> &Arc<Jams> {
         self.jams.as_ref().unwrap()
     }
 
-    async fn open_jam(&self, index: usize) -> JamHost {
+    pub(super) async fn open_jam(&self, index: usize) -> JamHost {
         JamHost { line: self.open_host_with(index, &jam_opening(&self.devices[index].bearer)).await, asks: 0, view: waiting(), run: None }
     }
 }
@@ -42,7 +42,7 @@ fn jam_opening(bearer: &Session) -> String {
     host_opening(bearer).replace("X-Nexus-Host: 1", "X-Nexus-Host: 1\r\nX-Nexus-Jam: 1")
 }
 
-fn shown(text: &str) -> Shown {
+pub(super) fn shown(text: &str) -> Shown {
     Shown::new(text)
 }
 
@@ -50,26 +50,26 @@ fn waiting() -> HostView {
     HostView { revision: 1, clock: 10, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none() }
 }
 
-fn now_playing(number: u8) -> Option<Now> {
+pub(super) fn now_playing(number: u8) -> Option<Now> {
     Some(Now { song: SongId::from_bytes([number; 16]), title: shown("A song"), artist: shown("A band"), duration_ms: 1, position_ms: 0, age_ms: 0, sounding: true, by: None })
 }
 
 /// The app's side of a Jam.
-struct JamHost {
-    line: HostLine,
-    asks: u64,
-    view: HostView,
-    run: Option<Started>,
+pub(super) struct JamHost {
+    pub line: HostLine,
+    pub asks: u64,
+    pub view: HostView,
+    pub run: Option<Started>,
 }
 
 impl JamHost {
-    async fn say(&mut self, said: &FromHost) {
+    pub async fn say(&mut self, said: &FromHost) {
         let envelope = Envelope::new(&said.encode().unwrap()).unwrap();
         self.line.wire.client(ClientFrame::Jam(envelope)).await.unwrap();
     }
 
     /// The next Jam message, passing over what else a line is sent.
-    async fn told(&mut self) -> ToHost {
+    pub async fn told(&mut self) -> ToHost {
         loop {
             match self.line.wire.frame().await {
                 Some(ServerFrame::Jam(envelope)) => return ToHost::read(envelope.bytes()).unwrap(),
@@ -81,7 +81,7 @@ impl JamHost {
     }
 
     /// The answer to this, passing over the list of people.
-    async fn ask(&mut self, said: FromHost) -> ToHost {
+    pub async fn ask(&mut self, said: FromHost) -> ToHost {
         self.say(&said).await;
         loop {
             match self.told().await {
@@ -91,7 +91,7 @@ impl JamHost {
         }
     }
 
-    async fn try_start(&mut self) -> Result<Started, Why> {
+    pub async fn try_start(&mut self) -> Result<Started, Why> {
         self.asks += 2;
         let Prepared { draft, .. } = match self.ask(FromHost::Prepare(Ask { ask: self.asks })).await {
             ToHost::Prepared(prepared) => prepared,
@@ -108,22 +108,22 @@ impl JamHost {
         }
     }
 
-    async fn start(&mut self) -> Started {
+    pub async fn start(&mut self) -> Started {
         self.try_start().await.unwrap()
     }
 
-    fn run(&self) -> RunId {
+    pub fn run(&self) -> RunId {
         self.run.as_ref().unwrap().run
     }
 
-    async fn publish(&mut self, grant: u64, change: impl FnOnce(&mut HostView)) {
+    pub async fn publish(&mut self, grant: u64, change: impl FnOnce(&mut HostView)) {
         self.view.revision += 1;
         change(&mut self.view);
         let (run, view) = (self.run(), self.view.clone());
         self.say(&FromHost::Publish(Publish { run, grant, view })).await;
     }
 
-    async fn attach(&mut self, run: RunId, proof: Proof) -> Result<Attached, Why> {
+    pub async fn attach(&mut self, run: RunId, proof: Proof) -> Result<Attached, Why> {
         let view = self.view.clone();
         match self.ask(FromHost::Attach(Attach { ask: 99, run, proof, view })).await {
             ToHost::Attached(attached) => Ok(attached),
@@ -132,7 +132,7 @@ impl JamHost {
         }
     }
 
-    async fn over(&mut self) -> Ending {
+    pub async fn over(&mut self) -> Ending {
         loop {
             if let ToHost::Over(over) = self.told().await {
                 return over.why;
@@ -141,7 +141,7 @@ impl JamHost {
     }
 
     /// Whether the server says there is a Jam of this device's, as an app asks after any doubt.
-    async fn has_one(&mut self) -> bool {
+    pub async fn has_one(&mut self) -> bool {
         match self.ask(FromHost::Read(Ask { ask: 98 })).await {
             ToHost::Mine(mine) => mine.jam.is_some(),
             other => panic!("{other:?}"),
@@ -209,7 +209,7 @@ impl Guest {
     }
 }
 
-async fn applied(host: &mut JamHost, apply: &Apply, number: u8) {
+pub(super) async fn applied(host: &mut JamHost, apply: &Apply, number: u8) {
     let Change::Add(_) = apply.change else { panic!("an add") };
     let pick = SongId::from_bytes([number; 16]);
     let mut picks = host.view.picks.to_vec();
@@ -672,7 +672,8 @@ async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
         tokio::time::sleep(Duration::from_millis(55)).await;
     }
     assert_eq!(heard, 40);
-    assert!(searches >= 10, "the Jam was served too: {searches}");
+    // (Three a second is the most a host is asked, and one that answers none has four out.)
+    assert!(searches >= 3, "the Jam was served too: {searches}");
     assert!(worst < Duration::from_millis(500), "{worst:?}");
     println!("held keys: worst {worst:?} from phone to host, beside {searches} searches");
     assert!(rig.registry().is_current(rig.devices[0].account, rig.devices[0].device, place));

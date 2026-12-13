@@ -295,14 +295,19 @@ async fn run(
 /// Why a read failed: the connection itself, or a frame the decoder would not take (bytes
 /// that are not UTF-8, a frame over the size limit, a protocol error).
 fn read_failure(error: &axum::Error) -> Stop {
+    if was_unreadable(error) { Stop::Unreadable } else { Stop::Transport }
+}
+
+/// Whether it was a frame that the decoder would not take.
+pub(crate) fn was_unreadable(error: &axum::Error) -> bool {
     use std::error::Error;
     use tungstenite::Error as Ws;
     use tungstenite::error::ProtocolError;
     match error.source().and_then(|inner| inner.downcast_ref::<Ws>()) {
         // The connection ending without a close frame is the connection failing.
-        Some(Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => Stop::Transport,
-        Some(Ws::Capacity(_) | Ws::Protocol(_) | Ws::Utf8(_) | Ws::AttackAttempt) => Stop::Unreadable,
-        _ => Stop::Transport,
+        Some(Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => false,
+        Some(Ws::Capacity(_) | Ws::Protocol(_) | Ws::Utf8(_) | Ws::AttackAttempt) => true,
+        _ => false,
     }
 }
 
