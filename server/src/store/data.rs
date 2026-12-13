@@ -530,6 +530,16 @@ pub fn why(error: &rusqlite::Error) -> String {
     }
 }
 
+/// Whether it was for want of room on the disk.
+pub fn full(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+}
+
+/// How large the data is, in bytes.
+pub fn size(connection: &Connection) -> rusqlite::Result<i64> {
+    connection.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], |row| row.get(0))
+}
+
 pub fn place(folder: &Path) -> PathBuf {
     folder.join(FILE)
 }
@@ -684,8 +694,13 @@ impl Data {
     fn migrate(&mut self, folder: &Path, form: i64, known: &[Migration], now: u64) -> Result<(), String> {
         let copy = crate::store::copies::before_form(folder, &self.connection, form, now)?;
         let what = format!("The data at {}", self.path.display());
-        let to = forward(&mut self.connection, form, known).map_err(|(step, error)| {
-            format!("{what} couldn't be brought from form {} to form {step}: {}. That step changed nothing; a copy made before is {}. Nothing is served.", step - 1, why(&error), copy.display())
+        let forwarded = forward(&mut self.connection, form, known);
+        let to = forwarded.map_err(|(step, error)| {
+            // The next start makes a copy of its own first, and a change may write as much again.
+            let room = size(&self.connection).ok().filter(|_| full(&error)).map_or_else(String::new, |size| format!(
+                " It needs {} MB free at {}: the next start makes another copy before it tries again.", crate::store::copies::megabytes(size * 2), folder.display(),
+            ));
+            format!("{what} couldn't be brought from form {} to form {step}: {}. That step changed nothing; a copy made before is {}.{room} Nothing is served.", step - 1, why(&error), copy.display())
         })?;
         println!("The data's form was brought forward from {form} to {to}; a copy made before is {}.", copy.display());
         Ok(())

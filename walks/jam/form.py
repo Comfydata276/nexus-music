@@ -171,11 +171,12 @@ def cut(home, exe, when):
 
 
 def no_room(home, image, size):
-    """The same program, in its container, on a disk of its own with no room for a copy."""
+    """The same program, in its container, on a disk of its own of so many KB: with no room for a
+    copy, or for the change that comes after it."""
     name = f"nexus-{os.environ.get('NEXUS_SLICE', 'jam')}-form"
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     subprocess.run(["docker", "volume", "rm", name], capture_output=True)
-    subprocess.run(["docker", "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", f"o=size={size}m,uid={os.getuid()}", name],
+    subprocess.run(["docker", "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", f"o=size={size}k,uid={os.getuid()}", name],
                    check=True, capture_output=True)
     try:
         # (It is there as long as something holds it.)
@@ -229,7 +230,7 @@ def main():
         assert (one.form(), one.made_first()) == (9, []) and one.left(), (one.form(), one.made_first(), one.left())
         print(f"PASS  killed in the copy, {mb(one.left()[0]):.0f} MB of it made: form 9, no copy taken for a whole one", flush=True)
         took, said = one.serves(new)
-        assert "jams" not in said["has"], "Jams are on"
+        assert not any("jam" in word for word in said["has"]), "Jams are on"
         assert (one.form(), len(one.made_first()), one.left()) == (10, 1, []), (one.form(), one.made_first(), one.left())
         assert one.ask("SELECT count(*) FROM listening_events") == plays and [one.ask(f"SELECT count(*) FROM {table}") for table in ("jams", "jam_people", "jam_events")] == [0, 0, 0]
         with contextlib.closing(sqlite3.connect(one.made_first()[0])) as first:
@@ -252,10 +253,21 @@ def main():
         one.gone()
 
         # No room.
-        said, same, files = no_room(big, asked.new, int(size * 1.4))
-        assert same and sorted(files) == ["/data/lock", f"/data/{FILE}"] and "needs" in said, (said, same, files)
+        said, same, files = no_room(big, asked.new, int(size * 1.4 * 1000))
+        assert same and sorted(files) == ["/data/lock", f"/data/{FILE}"] and f"the disk is full; it needs {int(size) + 1} MB free" in said, (said, same, files)
         print(f"PASS  a disk with {size * 0.4:.0f} MB free: not changed to the byte, nothing left on it. It says: {said}", flush=True)
         big.gone()
+
+        # Room for the copy, and none for the change: so little that it is looked for.
+        bytes_there = (small.data / FILE).stat().st_size
+        for spare in range(8, 400, 8):
+            said, same, files = no_room(small, asked.new, 2 * bytes_there // 1024 + spare)
+            if "couldn't be brought from form 9 to form 10" in said:
+                break
+        needs = 2 * bytes_there // 1_000_000 + 1
+        assert "the disk is full. That step changed nothing" in said and f"It needs {needs} MB free at /data: the next start makes another copy" in said, said
+        assert any("/before-form-10-9-" in file for file in files), files
+        print(f"PASS  a disk with room for the copy and {spare} KB: the change is not made. It says: {said}", flush=True)
 
         # Cut off in the change itself, which is some thousandths of a second: so many times.
         ends = {"before it": 0, "in it": 0, "after it": 0}

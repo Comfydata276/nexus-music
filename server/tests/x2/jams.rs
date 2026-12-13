@@ -38,7 +38,7 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
     let (dir, path) = (root.data(), data::place(&root.data()));
     let db = Connection::open(&path).unwrap();
     db.execute_batch(include_str!("../fixtures/remove-form-10-test-schema.sql")).unwrap();
-    db.execute_batch("PRAGMA user_version = 9; PRAGMA journal_mode = DELETE;").unwrap();
+    db.execute_batch("PRAGMA user_version = 9; PRAGMA journal_mode = DELETE; VACUUM;").unwrap();
     let nine = shape(&db);
     drop(db);
     let (old, step) = (&data::MIGRATIONS[..9], data::MIGRATIONS[9]);
@@ -54,12 +54,25 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
         let cut = format!("{}\nINSERT INTO missing_table VALUES (1);", &step.sql[..end]);
         let mut known = old.to_vec();
         known.push(Migration { form: 10, sql: cut.leak() });
-        assert!(Data::open_with(&dir, FROM + n as u64, &known).is_err());
+        let why = Data::open_with(&dir, FROM + n as u64, &known).err().unwrap();
+        assert!(why.contains("from form 9 to form 10") && why.contains("a copy made before is") && !why.contains("MB free"), "{why}");
         let db = Connection::open(&path).unwrap();
         assert_eq!((db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), shape(&db)), (9, nine.clone()));
         drop(db);
         fs::remove_dir_all(copies::folder(&dir)).unwrap();
     }
+
+    // With room for the copy and none for the change, it is said how much there must be: the next
+    // start makes another copy first.
+    let mut known = old.to_vec();
+    known.push(Migration { form: 10, sql: format!("PRAGMA max_page_count = 1;\n{}", step.sql).leak() });
+    let why = Data::open_with(&dir, FROM, &known).err().unwrap();
+    let most = fs::metadata(&path).unwrap().len() as i64 * 2 / 1_000_000 + 1;
+    assert!(why.contains("the disk is full. That step changed nothing") && why.contains(&format!("It needs {most} MB free at {}: the next start makes another copy", dir.display())), "{why}");
+    let db = Connection::open(&path).unwrap();
+    assert_eq!((form_of(&root), shape(&db)), (9, nine.clone()));
+    drop(db);
+    fs::remove_dir_all(copies::folder(&dir)).unwrap();
 
     // (What a start cut in its copy left goes before this one's is made: it is room that it needs.)
     let left = [".making-7-before-form-10-9-1.db", ".making-7-before-form-10-9-1.db-journal"].map(|name| copies::folder(&dir).join(name));
@@ -82,10 +95,12 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
     assert_eq!(before_form_copies(&root), 1);
 }
 
-/// No room for the copy that is made first: the form is not changed, and it is said how much
-/// room there must be. With room it goes on, whatever a start cut in its copy left behind.
+/// The copy that is made first can't be written: the form is not changed. This is no full disk
+/// (the program may write no more to one file), so no room is asked for; what is said of a full
+/// one is `copies`' own test and `walks/jam/form.py`'s. Then it goes on, whatever a start cut in
+/// its copy left behind.
 #[test]
-fn a_change_of_form_with_no_room_for_its_copy_says_how_much_it_needs() {
+fn a_change_of_form_whose_copy_fails_changes_nothing() {
     let root = Root::new("jams-no-room");
     a_deployed_world(&root);
     let size = fs::metadata(data::place(&root.data())).unwrap().len();
@@ -93,7 +108,7 @@ fn a_change_of_form_with_no_room_for_its_copy_says_how_much_it_needs() {
     let before = fs::read(data::place(&root.data())).unwrap();
     child("the form brought forward", &root, 0, 0, Some(64));
     let outcome = fs::read_to_string(root.path.join("outcome")).unwrap();
-    assert!(outcome.contains("form was not changed") && outcome.contains("it needs 1 MB free at"), "{outcome}");
+    assert!(outcome.contains("form was not changed") && outcome.contains("the disk failed to read or write") && !outcome.contains("MB free"), "{outcome}");
     assert_eq!((form_of(&root), before_form_copies(&root)), (1, 0));
     // All but the file's own first 100 bytes, which say how it is written to (its journal).
     assert!(fs::read(data::place(&root.data())).unwrap()[100..] == before[100..], "the file was changed");
