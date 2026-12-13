@@ -214,6 +214,10 @@ impl Shell {
             routes.push(head::LIVE_ROUTE);
             routes.extend(crate::record::ROUTES);
             routes.extend(crate::queue::ROUTES);
+            if let Some(jams) = &config.jams {
+                jams.keep_at(&accounts, data_budget);
+                routes.extend(crate::jam::history::ROUTES);
+            }
             Arc::new(Live { accounts: accounts.clone(), config })
         });
         let public_origin = public_origin.map(Arc::<str>::from);
@@ -228,7 +232,7 @@ impl Shell {
         } else {
             router
         };
-        let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.is_some());
+        let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.as_ref().map(|live| &live.config));
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
         Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })

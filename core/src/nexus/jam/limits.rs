@@ -93,7 +93,18 @@ pub const EXPIRE_MS: Time = 30_000;
 pub const GRACE_MS: Time = 10_000;
 pub const PULSE_MS: Time = 10_000;
 
+// A history.
+/// What one Jam may leave in the server's data. Past so many people only those already written
+/// are followed; past so many events nothing more of that Jam is.
+pub const HISTORY_PEOPLE: u64 = 1_000;
+pub const HISTORY_EVENTS: u64 = 4_000;
+/// What the host says of it in one message, and holds while there is no room for one.
+pub const NOTES_IN_ONE: usize = 8;
+pub const NOTES_HELD: usize = 64;
+
 // Text.
+/// A library's own number for a song, as long as any music server has them.
+pub const TRACK_BYTES: usize = 128;
 pub const NAME_CHARS: usize = 24;
 pub const NAME_BYTES: usize = 96;
 pub const SHOWN_CHARS: usize = 120;

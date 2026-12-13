@@ -4,10 +4,12 @@
 //! One thing is done at a time, under the Jams' own lock, and what it sends is put in each
 //! line's and each guest's own queue before the next. Locks are taken in one order: the Jams',
 //! then the account lines', then a queue's. The account lines never take the Jams': they write
-//! what happens to them in a [`feed::Feed`]. Nothing is written to a socket or a disk here.
+//! what happens to them in a [`feed::Feed`]. Nothing is written to a socket or a disk here:
+//! what a history keeps is put in its [`history::Book`], for the one thread that writes.
 
 pub(crate) mod door;
 pub(crate) mod feed;
+pub(crate) mod history;
 mod outbox;
 
 use std::collections::{HashMap, VecDeque};
@@ -38,6 +40,7 @@ pub struct Jams {
     conns: AtomicU64,
     timer: AtomicBool,
     door: door::Door,
+    book: Arc<history::Book>,
 }
 
 struct Inner {
@@ -47,6 +50,7 @@ struct Inner {
     guests: HashMap<ConnId, Arc<Outbox>>,
     /// The deadline the timer last knew of.
     due: Option<Time>,
+    book: Arc<history::Book>,
 }
 
 /// What a turn may ask for in its middle.
@@ -93,6 +97,11 @@ impl Inner {
                     }
                 }
                 Effect::Close { conn, why } => self.close(conn, why),
+                Effect::Keep { account, jam, entry } => {
+                    if !self.book.put(account, jam, entry) {
+                        effects.extend(self.run(|hall, reach| hall.unwritten(account, jam, true, now, reach)));
+                    }
+                }
             }
         }
     }
@@ -112,8 +121,12 @@ fn host_frame(say: &ToHost) -> Option<Bytes> {
 impl Jams {
     /// None: no link can be made of `origin`.
     pub(crate) fn new(origin: &str, lines: Arc<Registry>, feed: Arc<Feed>, clock: Clock) -> Option<Self> {
-        let inner = Inner { hall: Hall::new(origin)?, hosts: HashMap::new(), guests: HashMap::new(), due: None };
-        Some(Self { inner: Mutex::new(inner), lines, feed, clock, stopped: AtomicU64::new(0), conns: AtomicU64::new(0), timer: AtomicBool::new(false), door: door::Door::new(origin) })
+        let book = Arc::new(history::Book::default());
+        let inner = Inner { hall: Hall::new(origin)?, hosts: HashMap::new(), guests: HashMap::new(), due: None, book: book.clone() };
+        Some(Self {
+            inner: Mutex::new(inner), lines, feed, clock, stopped: AtomicU64::new(0), conns: AtomicU64::new(0), timer: AtomicBool::new(false),
+            door: door::Door::new(origin), book,
+        })
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -188,10 +201,12 @@ impl Jams {
         self.settle(&mut inner, now);
     }
 
-    /// Start, once, the one task that keeps the Jams' deadlines and hears of the lines.
+    /// Start, once, the task that keeps the Jams' deadlines and hears of the lines, and the one
+    /// that has their histories written.
     pub(crate) fn keep_time(self: &Arc<Self>) {
         if !self.timer.swap(true, Ordering::AcqRel) {
             tokio::spawn(run_timer(Arc::downgrade(self), self.feed.clone()));
+            tokio::spawn(history::run(Arc::downgrade(self), self.book.clone()));
         }
     }
 
@@ -231,10 +246,10 @@ impl Jams {
         self.inner().hall.knock(invitation, now)
     }
 
-    /// Whether there is a Jam behind this link.
-    fn live(&self, invitation: &Invitation) -> bool {
+    /// Whether the Jam behind this link keeps a history. None: there is no Jam behind it.
+    fn recorded(&self, invitation: &Invitation) -> Option<bool> {
         let now = self.now();
-        self.inner().hall.live(invitation, now)
+        self.inner().hall.is_recorded(invitation, now)
     }
 
     /// How many guests are connected, over all Jams.

@@ -4,7 +4,8 @@
 
 use super::app::{self, Ending, FromHost, Mode, Playing, ToHost, Unsent, Why};
 use super::guest::{self, Closing, FromGuest, ToGuest};
-use super::ids::{Digest, DraftId, Invitation, Link, Proof, RunId};
+use super::history::{Entry, Gone, History};
+use super::ids::{Digest, DraftId, Invitation, JamId, Link, Proof, RunId};
 use super::life::Life;
 use super::limits::*;
 use super::room::{Asked, Room, Turn};
@@ -49,6 +50,9 @@ pub enum Effect {
     Guests { to: Vec<ConnId>, say: ToGuest },
     /// Forget what waits for it, say why if that can be said at once, and close it.
     Close { conn: ConnId, why: Closing },
+    /// Write this in the account's history, after all that came before it. Nothing waits for it;
+    /// what becomes of it is said by [`Hall::unwritten`] if it could not be.
+    Keep { account: AccountId, jam: JamId, entry: Entry },
 }
 
 /// The counts over all Jams. None of them is of the host's own management.
@@ -164,7 +168,7 @@ impl Hall {
     fn end(&mut self, turn: &mut Turn<'_>, account: AccountId, why: Ending, tell: bool) {
         let Some(mut room) = self.rooms.remove(&account) else { return };
         self.links.remove(&room.link);
-        for conn in room.over(turn) {
+        for conn in room.over(turn, why) {
             self.conns.remove(&conn);
         }
         if tell {
@@ -268,6 +272,7 @@ impl Hall {
         }
         let (run, proof, invitation) = (RunId::from_bytes(random(turn)?), Proof::from_bytes(random(turn)?), self.invitation(turn)?);
         let link = Link::new(&self.origin, invitation).ok_or(Why::Busy)?;
+        let history = start.record.map(|_| random(turn)).transpose()?.map(|jam| History::new(JamId::from_bytes(jam)));
         let quiet = match who.seat {
             Some(seat) if seat.sounding => None,
             seat => Some(seat.and_then(|seat| seat.quiet_since).unwrap_or(now)),
@@ -285,7 +290,10 @@ impl Hall {
         };
         let digest = invitation.digest();
         self.links.insert(digest, who.account);
-        self.rooms.insert(who.account, Room::new(who.account, run, proof.digest(), digest, grant, life, view, now));
+        if let (Some(history), Some(notice)) = (&history, start.record) {
+            turn.out.push(Effect::Keep { account: who.account, jam: history.jam, entry: Entry::Began { notice } });
+        }
+        self.rooms.insert(who.account, Room::new(who.account, run, proof.digest(), digest, grant, life, view, history, now));
         Ok(Some(ToHost::Started(started)))
     }
 
@@ -315,7 +323,8 @@ impl Hall {
             FromHost::Publish(it) => (it.run, Some(&it.view)),
             FromHost::Applied(it) => (it.run, Some(&it.view)),
             FromHost::Refused(it) => (it.run, it.view.as_ref()),
-            FromHost::Pulse(app::Pulse { run, .. }) | FromHost::Cover(app::Cover { run, .. }) | FromHost::Matches(app::Matches { run, .. }) => (*run, None),
+            FromHost::Pulse(app::Pulse { run, .. }) | FromHost::Cover(app::Cover { run, .. }) | FromHost::Matches(app::Matches { run, .. })
+                | FromHost::Record(app::Record { run, .. }) => (*run, None),
             _ => return Ok(()),
         };
         let room = self.mine(&who, run)?;
@@ -327,6 +336,7 @@ impl Hall {
             FromHost::Applied(it) => room.applied(turn, it),
             FromHost::Refused(it) => room.refused(turn, it),
             FromHost::Matches(it) => room.matched(turn, it),
+            FromHost::Record(it) => room.noted(turn, it),
             _ => {}
         }
         if credited { Ok(()) } else { Err(Why::NoOne) }
@@ -334,7 +344,7 @@ impl Hall {
 
     fn remove(&mut self, turn: &mut Turn<'_>, who: Who, remove: app::Remove) -> Result<Option<ToHost>, Why> {
         let room = self.mine(&who, remove.run)?;
-        let conn = room.remove(turn, remove.participant, Closing::Removed).ok_or(Why::NoOne)?;
+        let conn = room.remove(turn, remove.participant, Gone::Removed).ok_or(Why::NoOne)?;
         conn.and_then(|conn| self.conns.remove(&conn));
         Ok(Some(ToHost::Done(app::Done { ask: remove.ask, run: remove.run })))
     }
@@ -358,7 +368,10 @@ impl Hall {
     }
 
     fn ended(&mut self, turn: &mut Turn<'_>, who: Who, end: app::EndRun) -> Result<Option<ToHost>, Why> {
-        self.mine(&who, end.run)?;
+        let room = self.mine(&who, end.run)?;
+        if let Some(record) = end.record {
+            room.noted(turn, record);
+        }
         self.end(turn, who.account, Ending::Ended, false);
         Ok(Some(ToHost::Done(app::Done { ask: end.ask, run: end.run })))
     }
@@ -374,7 +387,37 @@ impl Hall {
 
     /// Whether this link is a Jam's now. Looking takes no place and is told to nobody.
     pub fn live(&self, invitation: &Invitation, now: Time) -> bool {
-        self.links.get(&invitation.digest()).and_then(|account| self.rooms.get(account)).is_some_and(|room| room.life.ended(now).is_none())
+        self.is_recorded(invitation, now).is_some()
+    }
+
+    /// Whether the Jam this link leads to now keeps a history, which was settled at its start.
+    /// None: it leads to none.
+    pub fn is_recorded(&self, invitation: &Invitation, now: Time) -> Option<bool> {
+        let room = self.links.get(&invitation.digest()).and_then(|account| self.rooms.get(account))?;
+        room.life.ended(now).is_none().then(|| room.history.is_some())
+    }
+
+    // ----- The history ---------------------------------------------------------------------
+
+    /// Nothing more of this Jam can be written, and nothing more is given to write. `lost`:
+    /// something is missing from what there is, which its host is told once.
+    pub fn unwritten(&mut self, account: AccountId, jam: JamId, lost: bool, now: Time, reach: &mut dyn Reach) -> Vec<Effect> {
+        self.turn(now, reach, |hall, _| {
+            if let Some(history) = hall.rooms.get_mut(&account).and_then(|room| room.history.as_mut()).filter(|history| history.jam == jam) {
+                history.stopped = true;
+                history.holed |= lost;
+            }
+        })
+    }
+
+    /// The account's listening data has been deleted. A Jam that keeps a history is over with
+    /// it: it was begun to be kept, and that cannot change while it is on.
+    pub fn erased(&mut self, account: AccountId, now: Time, reach: &mut dyn Reach) -> Vec<Effect> {
+        self.turn(now, reach, |hall, turn| {
+            if hall.rooms.get(&account).is_some_and(|room| room.history.is_some()) {
+                hall.end(turn, account, Ending::Erased, true);
+            }
+        })
     }
 
     /// A guest's socket is opening by this link. It has five seconds to join. When there are too
@@ -448,7 +491,7 @@ impl Hall {
                         FromGuest::Withdraw(back) => room.change(turn, counters, conn, participant, back.n, back.run, back.generation, Asked::Withdraw(back.pick)),
                         FromGuest::Search(ask) => room.search(turn, counters, conn, participant, ask.n, ask.text.as_str()),
                         FromGuest::Leave(_) => {
-                            room.remove(turn, participant, Closing::Left);
+                            room.remove(turn, participant, Gone::Left);
                             hall.conns.remove(&conn);
                         }
                         // How the page knows, in seconds, that what it shows is still so.
@@ -524,6 +567,11 @@ impl Hall {
     /// The Jams, and the places taken in them, held ones too.
     pub fn totals(&self) -> (usize, usize) {
         (self.rooms.len(), self.rooms.values().map(|room| room.members.len()).sum())
+    }
+
+    /// The Jam of this account that is on, if it keeps a history.
+    pub fn jam_kept(&self, account: AccountId) -> Option<JamId> {
+        self.rooms.get(&account)?.history.as_ref().map(|history| history.jam)
     }
 
     #[cfg(test)]

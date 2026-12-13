@@ -55,12 +55,22 @@ macro_rules! words {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
         pub enum $name { $($(#[$attr])* #[serde(rename = $text)] $variant),+ }
 
-        impl $crate::nexus::wire::Value for $name {
-            fn read(raw: &serde_json::value::RawValue) -> Result<Self, $crate::nexus::wire::BadMessage> {
-                $crate::nexus::wire::read_text(raw, |text| Some(match text {
+        impl $name {
+            pub fn word(self) -> &'static str {
+                match self { $(Self::$variant => $text),+ }
+            }
+
+            pub fn of(word: &str) -> Option<Self> {
+                Some(match word {
                     $($text => Self::$variant,)+
                     _ => return None,
-                }))
+                })
+            }
+        }
+
+        impl $crate::nexus::wire::Value for $name {
+            fn read(raw: &serde_json::value::RawValue) -> Result<Self, $crate::nexus::wire::BadMessage> {
+                $crate::nexus::wire::read_text(raw, Self::of)
             }
         }
     };
@@ -124,7 +134,7 @@ impl<T, const MAX: usize> Upto<T, MAX> {
         Self(Vec::new())
     }
 
-    pub(super) fn each(&mut self) -> impl Iterator<Item = &mut T> {
+    pub fn each(&mut self) -> impl Iterator<Item = &mut T> {
         self.0.iter_mut()
     }
 }

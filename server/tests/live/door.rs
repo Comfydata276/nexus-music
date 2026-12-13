@@ -318,7 +318,7 @@ async fn a_link_unknown_ended_or_replaced_has_one_answer() {
     let started = host.start().await;
     let run = host.run();
     let ToHost::Replaced(replaced) = host.ask(FromHost::Replace(Replace { ask: 4, run, generation: 1 })).await else { panic!() };
-    host.ask(FromHost::End(EndRun { ask: 5, run })).await;
+    host.ask(FromHost::End(EndRun { ask: 5, run, record: None })).await;
     for id in [started.link.invitation(), replaced.link.invitation()] {
         assert_eq!(whole(&rig, format!("GET {} HTTP/1.1\r\n{MARK}\r\n", path(id)).as_bytes()).await, never);
         let mut socket = Browser::open(&rig, id).await;
@@ -769,7 +769,7 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let renewed = Started { link: replaced.link, ..started };
     assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::PlaceGone));
     Browser::join(&rig, &renewed, "Ann").await;
-    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run })).await, ToHost::Done(_)));
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run, record: None })).await, ToHost::Done(_)));
 }
 
 /// Ask for this link's page until the server will hear no more of it.
@@ -1194,6 +1194,6 @@ async fn the_host_away_and_the_end_are_told() {
     host.view.revision += 1;
     let view = host.view.clone();
     host.say(&FromHost::Publish(Publish { run, grant: 2, view })).await;
-    host.ask(FromHost::End(EndRun { ask: 9, run })).await;
+    host.ask(FromHost::End(EndRun { ask: 9, run, record: None })).await;
     assert_eq!(sam.over().await, Closing::Ended);
 }

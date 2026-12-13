@@ -210,7 +210,7 @@ fn whatever_happens_the_bounds_hold() {
                     let effects = rig.hall.gone(conn, rig.now, &mut rig.world);
                     assert_eq!(told(&effects, conn), []);
                     left = Some(conn);
-                    rig.seen.extend(effects);
+                    rig.saw(effects);
                 },
                 3 | 4 => if let Some(index) = one(&mut pick, guests.len()) {
                     queries.extend(rig.search(&mut guests[index], "anything"));
@@ -241,7 +241,7 @@ fn whatever_happens_the_bounds_hold() {
                     let now = rig.now;
                     if rig.hall.due(now).is_some_and(|due| due <= now) {
                         let effects = rig.hall.tick(now, &mut rig.world);
-                        rig.seen.extend(effects);
+                        rig.saw(effects);
                         assert!(rig.hall.due(now).is_none_or(|due| due > now), "a tick leaves nothing overdue");
                     }
                     rig.fact(Fact::Seat(Some(seat(1, act, true))));
@@ -271,6 +271,7 @@ fn whatever_happens_the_bounds_hold() {
                     Effect::Close { conn, .. } => {
                         closed.insert(*conn);
                     }
+                    Effect::Keep { .. } => panic!("no history is kept of this one"),
                 }
             }
             at = rig.seen.len();

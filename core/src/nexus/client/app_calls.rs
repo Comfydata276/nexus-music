@@ -1,7 +1,7 @@
 //! App-session features use the same checked origin, ask fence and receipt handling as sign-in.
 
 use super::*;
-use crate::nexus::{account::ReplyResult, line::{Kind, SharingPost}, queue, record, requests, write};
+use crate::nexus::{account::ReplyResult, jam::history::past, line::{Kind, SharingPost}, queue, record, requests, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -90,6 +90,9 @@ pub(super) enum Endpoint {
     Grant,
     Delete,
     Requests,
+    PastJams,
+    PastJam,
+    DeletePastJam,
     Sharing(SharingPost),
 }
 
@@ -101,6 +104,9 @@ impl Endpoint {
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
+            past::LIST_PATH => Self::PastJams,
+            past::ONE_PATH => Self::PastJam,
+            past::DELETE_PATH => Self::DeletePastJam,
             _ => Self::Sharing(
                 Kind::ALL.into_iter().map(SharingPost::Read)
                     .chain([SharingPost::RecordWrite, SharingPost::QueueSave])
@@ -116,6 +122,9 @@ impl Endpoint {
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
+            Self::PastJams => past::LIST_PATH,
+            Self::PastJam => past::ONE_PATH,
+            Self::DeletePastJam => past::DELETE_PATH,
             Self::Sharing(post) => post.path(),
         }
     }
@@ -124,7 +133,9 @@ impl Endpoint {
         match self {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
             Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
-            Self::Grant | Self::Delete => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
+            Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
+            Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
+            Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
             Self::Requests => (REQUESTS_WITHIN_MS, requests::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::RecordWrite) => (CALL_WITHIN_MS, record::WriteAnswer::MAX_DONE_BYTES),
@@ -151,6 +162,9 @@ impl Endpoint {
                 }
                 ask.head
             }
+            Self::PastJams => account::read::<past::List>(bytes)?.head,
+            Self::PastJam => account::read::<past::One>(bytes)?.head,
+            Self::DeletePastJam => account::read::<past::Delete>(bytes)?.head,
             Self::Requests => requests::read_call(bytes).map_err(account::BadMessage::from)?.head,
             Self::Sharing(SharingPost::Read(Kind::Record)) => account::read::<record::ReadRequest>(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Queue)) => account::read::<queue::ReadRequest>(bytes)?.head,
@@ -177,6 +191,9 @@ impl Endpoint {
             Self::StatsOverview => app_answer(events::stats::read_reply(status, body), scope, |_| None),
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
             Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
+            Self::PastJams => app_answer(account::read_reply::<past::Pasts>(status, body), scope, |_| None),
+            Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
+            Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
             Self::Requests => app_answer(requests::read_reply(status, body).map_err(account::BadMessage::from), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Record)) => app_answer(account::read_reply::<record::Page>(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Queue)) => app_answer(account::read_reply::<queue::ReadAnswer>(status, body), scope, |_| None),

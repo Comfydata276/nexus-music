@@ -15,6 +15,9 @@ use nexus_core::nexus::jam::limits;
 use nexus_core::nexus::jam::text::{Shown, Typed};
 use nexus_core::nexus::line::{Envelope, Sound};
 
+#[path = "jam_history.rs"]
+mod history;
+
 /// The reader of `hello` exactly as Windows 0.41.28 and phone 0.9.16 have it: lines cut whole
 /// from `core/src/nexus/proto.rs` at the tag `v0.41.28` (43c52ae3). The phone's pinned revision
 /// of the shared library, 35a4253a, has the same file. Never edit it.
@@ -34,7 +37,7 @@ impl Rig {
     }
 
     pub(super) async fn open_jam(&self, index: usize) -> JamHost {
-        JamHost { line: self.open_host_with(index, &jam_opening(&self.devices[index].bearer)).await, asks: 0, view: waiting(), run: None }
+        JamHost { line: self.open_host_with(index, &jam_opening(&self.devices[index].bearer)).await, asks: 0, view: waiting(), run: None, record: None }
     }
 }
 
@@ -60,6 +63,8 @@ pub(super) struct JamHost {
     pub asks: u64,
     pub view: HostView,
     pub run: Option<Started>,
+    /// The notice its person was shown, where a history is to be kept.
+    pub record: Option<u64>,
 }
 
 impl JamHost {
@@ -74,7 +79,7 @@ impl JamHost {
             match self.line.wire.frame().await {
                 Some(ServerFrame::Jam(envelope)) => return ToHost::read(envelope.bytes()).unwrap(),
                 Some(ServerFrame::Host(word)) => self.line.last = Some(word),
-                Some(ServerFrame::Places(_) | ServerFrame::Heartbeat {}) => {}
+                Some(ServerFrame::Places(_) | ServerFrame::Notice(_) | ServerFrame::Heartbeat {}) => {}
                 other => panic!("a Jam message, not {other:?}"),
             }
         }
@@ -98,7 +103,7 @@ impl JamHost {
             ToHost::No(no) => return Err(no.why),
             other => panic!("{other:?}"),
         };
-        match self.ask(FromHost::Start(Start { ask: self.asks + 1, draft, view: self.view.clone() })).await {
+        match self.ask(FromHost::Start(Start { ask: self.asks + 1, draft, view: self.view.clone(), record: self.record })).await {
             ToHost::Started(started) => {
                 self.run = Some(started.clone());
                 Ok(started)
@@ -387,7 +392,7 @@ async fn a_jam_from_silence_to_the_first_song_and_its_end() {
     assert_eq!((view.state, view.now.unwrap().song), (State::Playing, SongId::from_bytes([10; 16])));
 
     let invitation = started.link.invitation();
-    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 50, run })).await, ToHost::Done(done) if done.ask == 50));
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 50, run, record: None })).await, ToHost::Done(done) if done.ask == 50));
     assert_eq!(sam.closed().await, Closing::Ended);
     assert!(matches!(rig.jams().open(&invitation), Err(guest::Why::Unavailable)));
     assert_eq!(rig.jams().totals(), (0, 0));
@@ -409,7 +414,7 @@ async fn an_end_takes_back_what_was_on_its_way_to_the_host() {
     let run = host.run();
     // Ann's waits behind Sam's, at the server. The end comes before either is answered.
     ann.line.say(FromGuest::Search(guest::Ask { n: 1, text: Typed::new("lake") }));
-    host.say(&FromHost::End(EndRun { ask: 50, run })).await;
+    host.say(&FromHost::End(EndRun { ask: 50, run, record: None })).await;
     for guest in [&sam, &ann] {
         assert_eq!(guest.closed().await, Closing::Ended);
         guest.line.say(FromGuest::Read(guest::Read { n: None }));
@@ -433,7 +438,7 @@ async fn managing_is_the_hosts_alone() {
     for index in [1, 2] {
         let mut other = rig.open_jam(index).await;
         assert!(!other.has_one().await);
-        for said in [FromHost::End(EndRun { ask: 1, run }), FromHost::Remove(Remove { ask: 1, run, participant: 1 }), FromHost::Replace(Replace { ask: 1, run, generation: 1 })] {
+        for said in [FromHost::End(EndRun { ask: 1, run, record: None }), FromHost::Remove(Remove { ask: 1, run, participant: 1 }), FromHost::Replace(Replace { ask: 1, run, generation: 1 })] {
             assert!(matches!(other.ask(said).await, ToHost::No(no) if no.why == Why::NoJam));
         }
         assert_eq!(other.attach(run, started.proof).await.err(), Some(Why::NoJam));
@@ -697,7 +702,7 @@ async fn a_full_jam_slot_takes_nothing_from_the_lines_own_room() {
     assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
     let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
     let mut host = JamHost {
-        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None, record: None,
     };
     let started = host.start().await;
     let place = host.line.ready.place;
@@ -750,7 +755,7 @@ async fn a_jam_message_that_cannot_be_written_does_not_cost_the_line() {
     assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
     let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
     let mut host = JamHost {
-        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None, record: None,
     };
     let started = host.start().await;
     let (place, device) = (host.line.ready.place, &rig.devices[0]);
@@ -812,7 +817,7 @@ async fn a_host_heard_from_while_its_way_stands_still_keeps_its_line() {
     assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
     let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
     let mut host = JamHost {
-        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None, record: None,
     };
     let started = host.start().await;
     let (place, device) = (host.line.ready.place, &rig.devices[0]);

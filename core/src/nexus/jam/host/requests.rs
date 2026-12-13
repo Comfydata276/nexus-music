@@ -90,6 +90,11 @@ impl Requests {
         self.known.iter().find(|request| request.mark == mark)
     }
 
+    /// Whether this request is known still, and has had its turn.
+    pub(super) fn is_over(&self, pick: SongId) -> bool {
+        self.known.iter().find(|request| request.pick == pick).is_some_and(|request| request.over)
+    }
+
     /// Take the queue as it is now.
     pub(super) fn see(&mut self, queue: &Queue, sounding: bool) {
         // A mark on two entries: which was meant can no longer be told, so neither is.

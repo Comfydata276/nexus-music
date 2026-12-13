@@ -11,6 +11,7 @@ mod form;
 pub mod app;
 pub mod guest;
 pub mod hall;
+pub mod history;
 pub mod host;
 pub mod ids;
 pub mod life;

@@ -42,8 +42,8 @@ const STYLE: &str = "sha256-kY6s9cEYuNHJpY4NV9iDqv4gqEqPCONEuXjfzC44a1s=";
 /// The line beside Join about a Jam that is recorded, as the page has it: there, and not shown.
 const KEPT: &str = "<p id=\"kept\" class=\"soft\" hidden>";
 
-/// The page: the same for every Jam, but that one that is recorded says so before anybody
-/// joins. No Jam is recorded yet (`core`'s `host::Recorded` has no behaviour).
+/// The page: the same for every Jam, but that one that keeps a history says so before anybody
+/// joins.
 fn page(recorded: bool) -> Cow<'static, str> {
     if recorded { PAGE.replacen(KEPT, "<p id=\"kept\" class=\"soft\">", 1).into() } else { PAGE.into() }
 }
@@ -168,8 +168,10 @@ pub(crate) async fn serve<R: Send>(jams: Arc<Jams>, target: Target, head: Head, 
         StatusCode::TOO_MANY_REQUESTS
     } else if let Ok(lane) = door.lane.clone().try_acquire_owned() {
         match target {
-            Target::Page(invitation) if jams.live(&invitation) => return answer_bytes(stream, &door.answer(StatusCode::OK, &page(false)), false).await,
-            Target::Page(_) => {
+            Target::Page(invitation) => {
+                if let Some(recorded) = jams.recorded(&invitation) {
+                    return answer_bytes(stream, &door.answer(StatusCode::OK, &page(recorded)), false).await;
+                }
                 shell.count(Refusal::NoSuchPath);
                 return answer_bytes(stream, &door.words(StatusCode::NOT_FOUND), false).await;
             }

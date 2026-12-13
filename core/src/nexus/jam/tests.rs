@@ -2,6 +2,7 @@
 
 mod forms;
 mod guests;
+mod history;
 mod host;
 mod limits;
 mod runs;
@@ -10,6 +11,7 @@ use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, S
 use super::form::Upto;
 use super::guest::{self, Closing, FromGuest, Outcome, State, ToGuest, View, Welcome};
 use super::hall::{ConnId, Effect, Hall, Reach, Who};
+use super::history::Entry;
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
 use super::limits::*;
 use super::seat::{Fact, Seat};
@@ -56,6 +58,10 @@ struct Rig {
     next_conn: u64,
     /// Every effect since it was last looked at.
     seen: Vec<Effect>,
+    /// Everything there was to write in a history.
+    kept: Vec<Entry>,
+    /// What Start says of one.
+    record: Option<u64>,
 }
 
 fn shown(text: &str) -> Shown {
@@ -97,10 +103,14 @@ impl Rig {
     }
 
     fn starting(who: Who, view: HostView) -> Self {
+        Self::begun(who, view, None)
+    }
+
+    fn begun(who: Who, view: HostView, record: Option<u64>) -> Self {
         let mut rig = Self {
             hall: Hall::new(ORIGIN).unwrap(), world: World::default(), now: 1_000_000, who,
             run: RunId::from_bytes([0; 16]), proof: Proof::from_bytes([0; 32]), link: Link::parse(&format!("{ORIGIN}/jam/{}", "0".repeat(48))).unwrap(),
-            view, grant: 1, next_conn: 0, seen: Vec::new(),
+            view, grant: 1, next_conn: 0, seen: Vec::new(), kept: Vec::new(), record,
         };
         let started = rig.start(who, rig.view.clone()).expect("started");
         (rig.run, rig.proof, rig.link, rig.grant) = (started.run, started.proof, started.link, started.grant);
@@ -110,7 +120,7 @@ impl Rig {
 
     fn start(&mut self, who: Who, view: HostView) -> Result<app::Started, app::Why> {
         match self.ask(who, FromHost::Prepare(app::Ask { ask: 1 })) {
-            ToHost::Prepared(prepared) => match self.ask(who, FromHost::Start(app::Start { ask: 2, draft: prepared.draft, view })) {
+            ToHost::Prepared(prepared) => match self.ask(who, FromHost::Start(app::Start { ask: 2, draft: prepared.draft, view, record: self.record })) {
                 ToHost::Started(started) => Ok(started),
                 ToHost::No(no) => Err(no.why),
                 other => panic!("an answer to start, not {other:?}"),
@@ -120,6 +130,11 @@ impl Rig {
         }
     }
 
+    fn saw(&mut self, effects: Vec<Effect>) {
+        self.kept.extend(effects.iter().filter_map(|effect| if let Effect::Keep { entry, .. } = effect { Some(entry.clone()) } else { None }));
+        self.seen.extend(effects);
+    }
+
     /// Say something, and take the one answer it gets.
     fn ask(&mut self, who: Who, said: FromHost) -> ToHost {
         let effects = self.hall.host(who, said, self.now, &mut self.world);
@@ -127,13 +142,13 @@ impl Rig {
             Effect::Host { say, .. } if say.unsent().is_none() && !matches!(say, ToHost::Show(_)) => Some(say.clone()),
             _ => None,
         }).next().expect("an answer");
-        self.seen.extend(effects);
+        self.saw(effects);
         answer
     }
 
     fn host(&mut self, said: FromHost) {
         let effects = self.hall.host(self.who, said, self.now, &mut self.world);
-        self.seen.extend(effects);
+        self.saw(effects);
     }
 
     fn publish(&mut self, change: impl FnOnce(&mut HostView)) {
@@ -154,7 +169,7 @@ impl Rig {
                 self.grant = show.grant;
             }
         }
-        self.seen.extend(effects);
+        self.saw(effects);
     }
 
     /// Time passes, with each deadline met as it comes and the host pulsing, or not.
@@ -173,7 +188,7 @@ impl Rig {
                 self.pulse();
             } else {
                 let effects = self.hall.tick(self.now, &mut self.world);
-                self.seen.extend(effects);
+                self.saw(effects);
             }
         }
         self.now = until;
@@ -187,14 +202,15 @@ impl Rig {
         self.next_conn += 1;
         let conn = ConnId(self.next_conn);
         let invitation = self.link.invitation();
-        self.seen.extend(self.hall.open(conn, &invitation, self.now)?);
+        let effects = self.hall.open(conn, &invitation, self.now)?;
+        self.saw(effects);
         Ok(conn)
     }
 
     fn say(&mut self, conn: ConnId, said: FromGuest) -> Vec<ToGuest> {
         let effects = self.hall.guest(conn, said, self.now, &mut self.world);
         let told = told(&effects, conn);
-        self.seen.extend(effects);
+        self.saw(effects);
         told
     }
 
@@ -224,7 +240,7 @@ impl Rig {
         let library = self.view.library;
         let effects = self.hall.host(self.who, FromHost::Matches(app::Matches { run: self.run, query, library, found }), self.now, &mut self.world);
         let told = told(&effects, guest.conn);
-        self.seen.extend(effects);
+        self.saw(effects);
         told
     }
 

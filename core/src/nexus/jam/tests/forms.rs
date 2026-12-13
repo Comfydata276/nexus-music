@@ -10,11 +10,11 @@ fn envelope(inside: &str) -> Vec<u8> {
 
 #[test]
 fn the_words_of_the_document_are_the_words_on_the_wire() {
-    let start = FromHost::Start(app::Start { ask: 2, draft: crate::nexus::jam::ids::DraftId::from_bytes([10; 16]), view: HostView { state: Playing::Playing, now: playing(3), ..waiting_view() } });
+    let start = FromHost::Start(app::Start { ask: 2, draft: crate::nexus::jam::ids::DraftId::from_bytes([10; 16]), view: HostView { state: Playing::Playing, now: playing(3), ..waiting_view() }, record: Some(1) });
     let text = String::from_utf8(start.encode().unwrap().bytes().to_vec()).unwrap();
     assert_eq!(text, concat!(
         r#"{"v":1,"start":{"ask":2,"draft":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","view":{"revision":1,"clock":1000,"library":1,"search":true,"state":"playing","#,
-        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[]}}}"#,
+        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[]},"record":1}}"#,
     ));
     assert_eq!(FromHost::read(text.as_bytes()), Ok(start.clone()));
     // Through the line and back, the line reading none of it.

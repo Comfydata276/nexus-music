@@ -1,0 +1,392 @@
+//! What a Jam that is recorded leaves, as the server would be given it to write.
+
+use super::host::{Party, track};
+use super::*;
+use crate::model::Song as Track;
+use crate::nexus::jam::app::{Ending, Note, Noted, Record};
+use crate::nexus::jam::history::NOTICE;
+use crate::nexus::jam::host::Do;
+use crate::nexus::jam::host::ends::Event;
+
+/// The entries as one would read them out, each song by the letter it is known by here.
+fn read_out(kept: &[Entry]) -> Vec<String> {
+    let letter = |title: &Option<Shown>| title.as_ref().map_or(String::new(), |title| title.as_str().trim_start_matches("Title ").to_owned());
+    kept.iter().map(|entry| match entry {
+        Entry::Began { notice } => format!("began {notice}"),
+        Entry::Joined { participant, name } => format!("{participant} {} joined", name.as_str()),
+        Entry::Gone { participant, why } => format!("{participant} {why:?}"),
+        Entry::Number { song, .. } => format!("number {}", song.as_str()),
+        Entry::Over { why, whole } => format!("over {why:?}{}", if *whole { "" } else { ", not whole" }),
+        Entry::Event(event) => {
+            let who = |number: Option<u64>| number.map_or("-".into(), |number| number.to_string());
+            let places = event.before.or(event.after).map_or(String::new(), |_| format!(" {}>{}", who(event.before), who(event.after)));
+            format!("{:?} {} by {} for {}{places}", event.what, letter(&event.title), who(event.actor), who(event.participant))
+        }
+    }).collect()
+}
+
+impl Party {
+    fn recorded() -> Self {
+        let mut party = Self::idle();
+        party.recorded = true;
+        party.start();
+        party
+    }
+
+    /// What there is to write since the last time.
+    fn kept(&mut self) -> Vec<String> {
+        self.settle();
+        self.settle();
+        read_out(&std::mem::take(&mut self.rig.kept))
+    }
+
+    /// The host drags an entry of the queue to another place in it.
+    fn drags(&mut self, from: usize, to: usize) {
+        let entry = self.deck.entries.remove(self.deck.at + from);
+        self.deck.entries.insert(self.deck.at + to, entry);
+        self.changed();
+    }
+
+    /// The song has been sounding this far.
+    fn reaches(&mut self, position_ms: u64) {
+        let measure = super::super::host::Measure { position_ms, sounding: true, at: self.rig.now };
+        let todo = self.host.measured(measure, self.rig.now);
+        self.perform(todo);
+        self.settle();
+    }
+}
+
+#[test]
+fn an_evening_is_kept_as_it_was() {
+    let mut party = Party::recorded();
+    assert!(party.host.is_recorded());
+    assert_eq!(party.kept(), ["began 1"]);
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    party.add(&mut jo, "D");
+    party.add(&mut lee, "E");
+    party.add(&mut lee, "F");
+    assert_eq!(party.kept(), [
+        "1 Jo joined", "2 Lee joined", "Added D by 1 for 1 ->1", "number id-D", "Added E by 2 for 2 ->2", "number id-E", "Added F by 2 for 2 ->3", "number id-F",
+    ]);
+
+    // The host plays its own, which is followed by what was asked for.
+    party.play(&["A", "C"]);
+    assert_eq!(party.kept(), ["Played A by - for -"]);
+    party.drags(3, 1);
+    assert_eq!(party.kept(), ["Moved F by 0 for 2 3>1"]);
+    let f = party.pick(&lee, "F");
+    party.take_back(&mut lee, f);
+    assert_eq!(party.kept(), ["Withdrawn F by 2 for 2"]);
+    let e = party.pick(&lee, "E");
+    let todo = party.host.clear(e, party.rig.now);
+    party.perform(todo);
+    assert_eq!(party.kept(), ["HostRemoved E by 0 for 2"]);
+
+    // Heard to its end, and the next left in its middle.
+    party.reaches(190_000);
+    party.next();
+    assert_eq!(party.kept(), ["Played D by - for 1"]);
+    party.reaches(60_000);
+    party.next();
+    assert_eq!(party.kept(), ["Skipped D by - for 1", "Played C by - for -"]);
+
+    party.rig.say(lee.conn, FromGuest::Leave(Default::default()));
+    party.host.remove(1, party.rig.now);
+    assert_eq!(party.kept(), ["2 Left", "1 Removed"]);
+    let sam = party.join("Sam");
+    party.rig.hall.gone(sam.conn, party.rig.now, &mut party.rig.world);
+    party.pass(WAY_BACK_MS);
+    assert_eq!(party.kept(), ["3 Sam joined", "3 NotBack"]);
+    party.join("Ann");
+    party.host.replace_link(party.rig.now);
+    assert_eq!(party.kept(), ["4 Ann joined", "LinkReplaced  by 0 for -", "4 LinkReplaced"]);
+    let todo = party.host.happened(Event::Pressed, party.rig.now);
+    party.perform(todo);
+    assert_eq!(party.kept(), ["over Ended"]);
+    assert!(!party.host.is_recorded());
+}
+
+/// Settled at Start, by what the host was shown there.
+#[test]
+fn a_jam_that_is_not_recorded_leaves_nothing_and_says_nothing_more() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    party.next();
+    party.next();
+    let todo = party.host.happened(Event::Pressed, party.rig.now);
+    party.perform(todo);
+    party.settle();
+    assert!(party.rig.kept.is_empty() && !party.host.is_recorded());
+    let all = party.sent.concat();
+    assert!(all.contains(r#""record":null"#) && !all.contains(r#""record":{"#) && !all.contains("id-"));
+    assert!(!all.contains(&format!(r#""record":{NOTICE}"#)));
+
+    // Nor does what a host says unasked make it one.
+    let mut rig = Rig::new();
+    assert_eq!(rig.hall.is_recorded(&rig.link.invitation(), rig.now), Some(false));
+    rig.host(FromHost::Record(Record { run: rig.run, n: 1, notes: Upto::new(vec![played(1)]).unwrap() }));
+    assert!(rig.kept.is_empty() && rig.live());
+    let rig = Rig::begun(who(1), waiting_view(), Some(1));
+    assert_eq!(rig.hall.is_recorded(&rig.link.invitation(), rig.now), Some(true));
+}
+
+fn played(number: u8) -> Note {
+    Note { what: Noted::Played, pick: song(number), song: None, title: shown("A song"), artist: shown("A band"), by: None, before: None, after: None }
+}
+
+impl Rig {
+    fn recorded() -> Self {
+        Self::begun(who(1), waiting_view(), Some(1))
+    }
+
+    fn notes(&mut self, n: u64, notes: Vec<Note>) {
+        self.host(FromHost::Record(Record { run: self.run, n, notes: Upto::new(notes).unwrap() }));
+    }
+
+    /// How often the host has been told that it is not whole.
+    fn told_incomplete(&self) -> usize {
+        self.seen.iter().filter(|effect| matches!(effect, Effect::Host { say: ToHost::Incomplete(_), .. })).count()
+    }
+
+    fn end(&mut self) -> Vec<String> {
+        self.kept.clear();
+        self.host(FromHost::End(app::EndRun { ask: 9, run: self.run, record: None }));
+        read_out(&self.kept)
+    }
+}
+
+#[test]
+fn what_is_said_twice_is_written_once_and_what_is_missing_shows() {
+    let mut rig = Rig::recorded();
+    rig.kept.clear();
+    rig.notes(1, vec![played(1), played(2)]);
+    rig.notes(1, vec![played(1), played(2), played(3)]);
+    assert_eq!(rig.kept.len(), 3);
+    assert_eq!(rig.told_incomplete(), 0);
+    rig.notes(5, vec![played(5)]);
+    assert_eq!((rig.kept.len(), rig.told_incomplete()), (4, 1));
+    rig.notes(9, vec![played(9)]);
+    assert_eq!(rig.told_incomplete(), 1, "once");
+    assert_eq!(rig.end(), ["over Ended, not whole"]);
+
+    // One that names a guest there never was is left out.
+    let mut rig = Rig::recorded();
+    rig.join("Jo");
+    rig.kept.clear();
+    rig.notes(1, vec![Note { by: Some(1), ..played(1) }, Note { by: Some(2), ..played(2) }]);
+    assert_eq!((rig.kept.len(), rig.told_incomplete()), (1, 1));
+}
+
+/// The line may go with a note on it, or with the word that it is not whole.
+#[test]
+fn a_line_that_is_lost_hides_nothing() {
+    let mut rig = Rig::recorded();
+    rig.fact(Fact::Closed { device: DeviceId::new(1).unwrap(), place: place(1), grace: true });
+    rig.hall.unwritten(rig.who.account, jam(&rig), true, rig.now, &mut rig.world);
+    assert_eq!(rig.told_incomplete(), 0, "there is no line to say it on");
+    rig.who.place = place(2);
+    let (run, proof, view) = (rig.run, rig.proof, rig.view.clone());
+    rig.ask(rig.who, FromHost::Attach(app::Attach { ask: 3, run, proof, view }));
+    assert_eq!(rig.told_incomplete(), 1);
+
+    // A request is added when it is seen, whatever became of the answer that said so.
+    let mut rig = Rig::recorded();
+    let mut jo = rig.join("Jo");
+    rig.found(&mut jo, &[1]);
+    rig.now += 400;
+    rig.add(&mut jo, 1);
+    rig.kept.clear();
+    rig.publish(|view| view.picks = Upto::new(vec![Pick { pick: song(1), by: 1, title: shown("Title D"), artist: shown("Band") }]).unwrap());
+    rig.publish(|view| view.revision += 1);
+    assert_eq!(read_out(&rig.kept), ["Added D by 1 for 1 ->1"]);
+}
+
+fn jam(rig: &Rig) -> crate::nexus::jam::ids::JamId {
+    rig.hall.jam_kept(rig.who.account).expect("a recorded Jam")
+}
+
+/// A thousand people and four thousand events. Past the first only new people are left out;
+/// past the second nothing more is written, and the Jam goes on.
+#[test]
+fn a_full_history_stops_and_the_jam_does_not() {
+    let mut rig = Rig::recorded();
+    // (So that the quiet does not end it.)
+    rig.fact(Fact::Seat(Some(seat(1, 1, true))));
+    let first = rig.join("First");
+    for _ in 1..HISTORY_PEOPLE {
+        rig.now += 2_000;
+        let guest = rig.join("Jo");
+        rig.say(guest.conn, FromGuest::Leave(Default::default()));
+        if rig.now % 10_000 == 0 {
+            rig.pulse();
+        }
+    }
+    assert_eq!(rig.told_incomplete(), 0);
+    rig.kept.clear();
+    rig.seen.clear();
+    rig.now += 2_000;
+    let late = rig.join("Late");
+    rig.say(late.conn, FromGuest::Leave(Default::default()));
+    assert_eq!((read_out(&rig.kept).len(), rig.told_incomplete()), (0, 1));
+    rig.say(first.conn, FromGuest::Leave(Default::default()));
+    rig.notes(1, vec![played(1)]);
+    assert_eq!(read_out(&rig.kept), ["1 Left", "Played A song by - for -"]);
+    assert_eq!(rig.end(), ["over Ended, not whole"]);
+
+    let mut rig = Rig::recorded();
+    let jo = rig.join("Jo");
+    rig.kept.clear();
+    for n in (1..=HISTORY_EVENTS).step_by(NOTES_IN_ONE) {
+        rig.notes(n, (0..NOTES_IN_ONE).map(|at| played(at as u8)).collect());
+    }
+    assert_eq!((rig.kept.len() as u64, rig.told_incomplete()), (HISTORY_EVENTS, 0));
+    rig.notes(HISTORY_EVENTS + 1, vec![played(1)]);
+    rig.say(jo.conn, FromGuest::Leave(Default::default()));
+    assert_eq!((rig.kept.len() as u64, rig.told_incomplete()), (HISTORY_EVENTS, 1));
+    assert!(rig.live() && rig.try_join("Sam").is_ok());
+    assert!(rig.end().is_empty(), "it stays as one with no end");
+}
+
+/// One failed write, and nothing more of that Jam is written or tried.
+#[test]
+fn what_could_not_be_written_ends_the_history_and_not_the_jam() {
+    let mut rig = Rig::recorded();
+    let (account, jam) = (rig.who.account, jam(&rig));
+    let effects = rig.hall.unwritten(account, crate::nexus::jam::ids::JamId::from_bytes([77; 16]), true, rig.now, &mut rig.world);
+    assert!(effects.is_empty(), "another Jam's");
+    for _ in 0..2 {
+        let effects = rig.hall.unwritten(account, jam, true, rig.now, &mut rig.world);
+        rig.saw(effects);
+    }
+    assert_eq!(rig.told_incomplete(), 1);
+    rig.kept.clear();
+    rig.join("Jo");
+    rig.notes(1, vec![played(1)]);
+    assert!(rig.kept.is_empty() && rig.end().is_empty());
+
+    // One the host has deleted while it is on is not said to be missing anything.
+    let mut rig = Rig::recorded();
+    let effects = rig.hall.unwritten(account, self::jam(&rig), false, rig.now, &mut rig.world);
+    rig.saw(effects);
+    rig.kept.clear();
+    rig.join("Jo");
+    assert!(rig.kept.is_empty() && rig.told_incomplete() == 0);
+}
+
+#[test]
+fn deleting_the_listening_data_ends_a_jam_that_is_recorded_and_no_other() {
+    let mut rig = Rig::recorded();
+    let jo = rig.join("Jo");
+    rig.kept.clear();
+    let effects = rig.hall.erased(rig.who.account, rig.now, &mut rig.world);
+    rig.saw(effects);
+    assert_eq!((rig.over(), rig.live()), (Some(Ending::Erased), false));
+    assert_eq!(rig.closes(), [(jo.conn, Closing::Ended)]);
+    assert!(rig.kept.is_empty(), "there is nothing left to end");
+
+    let mut rig = Rig::new();
+    assert!(rig.hall.erased(rig.who.account, rig.now, &mut rig.world).is_empty() && rig.live());
+}
+
+#[test]
+fn the_host_is_told_once_that_it_is_not_whole() {
+    let mut party = Party::recorded();
+    let account = party.rig.who.account;
+    let jam = jam(&party.rig);
+    for line in 2..5 {
+        let effects = party.rig.hall.unwritten(account, jam, true, party.rig.now, &mut party.rig.world);
+        party.rig.saw(effects);
+        // The line goes and comes: the server says it again, and the host has heard it.
+        party.settle();
+        party.rig.fact(Fact::Closed { device: DeviceId::new(1).unwrap(), place: party.rig.who.place, grace: true });
+        let todo = party.host.disconnected(party.rig.now);
+        party.perform(todo);
+        party.rig.who.place = place(line);
+        let todo = party.host.connected(party.rig.now);
+        party.perform(todo);
+        party.settle();
+        assert!(party.host.is_on() && !party.host.is_away());
+    }
+    assert_eq!(party.news.iter().filter(|news| matches!(news, Do::Incomplete)).count(), 1);
+}
+
+/// Edits of the host's and of guests that would be mistaken for one another.
+#[test]
+fn nothing_is_made_up() {
+    // Chosen and not begun, refused by the player, and put in with a whole new queue.
+    let mut party = Party::recorded();
+    let mut jo = party.join("Jo");
+    party.play(&["A", "C"]);
+    party.kept();
+    party.deck.stuck = true;
+    party.add(&mut jo, "D");
+    assert!(party.kept().is_empty(), "it never came into the queue");
+    party.add(&mut jo, "E");
+    party.add(&mut jo, "F");
+    party.kept();
+    party.play(&["B", "C"]);
+    assert_eq!(party.kept(), ["Skipped A by - for -", "Played B by - for -"]);
+    party.falls_silent();
+    assert!(party.kept().is_empty());
+
+    // A station is no song. Coming back from it, what waited is where it was.
+    party.put(vec![Track { radio_url: "https://radio.example.org/live".into(), ..track("Station") }]);
+    assert_eq!(party.kept(), ["Skipped B by - for -"]);
+
+    // One that could not be begun is passed over.
+    let todo = party.host.measured(super::super::host::Measure::default(), party.rig.now);
+    party.perform(todo);
+    let at = party.deck.at + 1;
+    party.deck.turn_to(at);
+    let todo = party.host.player(party.deck.facts(), true, true, party.rig.now);
+    party.perform(todo);
+    party.next();
+    assert_eq!(party.kept(), ["Skipped E by - for 1", "Played F by - for 1"]);
+}
+
+#[test]
+fn the_last_of_it_goes_with_the_end() {
+    let mut party = Party::recorded();
+    party.play(&["A", "C"]);
+    party.kept();
+    party.deck.turn_to(1);
+    let todo = party.host.player(party.deck.facts(), true, false, party.rig.now);
+    party.perform(todo);
+    let todo = party.host.measured(super::super::host::Measure { position_ms: 1, sounding: true, at: party.rig.now }, party.rig.now);
+    party.perform(todo);
+    let todo = party.host.happened(Event::Quit, party.rig.now);
+    party.perform(todo);
+    let kept = party.kept();
+    assert_eq!(kept, ["Skipped A by - for -", "Played C by - for -", "over Ended"]);
+}
+
+/// A history adds no message to a second: what it has to say waits for those of the Jam's own
+/// that there is room for, several together.
+#[test]
+fn a_history_takes_no_room_on_the_line() {
+    let busiest = |recorded: bool| {
+        let mut party = Party::idle();
+        party.recorded = recorded;
+        party.play(&["A", "C"]);
+        party.start();
+        let mut jo = party.join("Jo");
+        for id in ["D", "E", "F", "G", "H"] {
+            party.add(&mut jo, id);
+        }
+        party.line.clear();
+        for _ in 0..30 {
+            let last = party.deck.at + 5;
+            party.deck.entries.swap(party.deck.at + 1, last);
+            let todo = party.host.player(party.deck.facts(), true, false, party.rig.now);
+            party.perform(todo);
+            party.pass(100);
+        }
+        party.pass(10_000);
+        let most = party.line.iter().map(|from| party.line.iter().filter(|at| (*from..from + 1_000).contains(at)).count()).max();
+        (most, party.rig.kept.len())
+    };
+    let ((plain, none), (recorded, some)) = (busiest(false), busiest(true));
+    assert!(none == 0 && some > 60, "{some}");
+    assert!(recorded <= plain, "{recorded:?} and {plain:?} without");
+}

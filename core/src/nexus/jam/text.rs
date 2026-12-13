@@ -1,6 +1,6 @@
 //! Text that strangers and tags supply: cleaned, bounded, and never shown in `Debug`.
 
-use super::limits::{NAME_BYTES, NAME_CHARS, QUERY_BYTES, QUERY_CHARS, SHOWN_BYTES, SHOWN_CHARS};
+use super::limits::{NAME_BYTES, NAME_CHARS, QUERY_BYTES, QUERY_CHARS, SHOWN_BYTES, SHOWN_CHARS, TRACK_BYTES};
 use crate::nexus::wire::{self, BadMessage, Value};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -93,6 +93,8 @@ text!(
     Query,
     /// What a person typed, not yet judged: bounded by its frame alone.
     Typed,
+    /// The library's own number for a song. Only a history has it, and no guest is sent it.
+    Track,
 );
 
 /// The plain letter of a styled, ringed or boxed one: the same letter in other clothes.
@@ -147,6 +149,11 @@ impl Label {
         (!name.is_empty() && !kept).then_some(Self(name))
     }
 
+    /// One that was taken once, as it is shown.
+    pub fn kept(text: &str) -> Option<Self> {
+        Some(Self(clean(text, NAME_CHARS, NAME_BYTES))).filter(|name| !name.0.is_empty())
+    }
+
     /// This name, or the same with the first free number after it: "Sam (2)". `taken` is
     /// asked about each with [`Label::alike`]'s reading.
     pub fn free<'a>(self, taken: impl Iterator<Item = &'a Label>) -> Self {
@@ -197,6 +204,14 @@ impl Query {
     }
 }
 
+impl Track {
+    /// None for what is no number a library would give.
+    pub fn new(id: &str) -> Option<Self> {
+        let fits = !id.is_empty() && id.len() <= TRACK_BYTES && !id.chars().any(|c| c.is_whitespace() || hidden(c));
+        fits.then(|| Self(id.to_owned()))
+    }
+}
+
 impl Typed {
     pub fn new(text: &str) -> Self {
         Self(text.to_owned())
@@ -213,7 +228,7 @@ fn read_clean<T>(raw: &RawValue, make: impl FnOnce(&str) -> Option<T>, text: imp
 /// guest must never make a whole message unreadable.
 impl Value for Label {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        read_clean(raw, |text| Some(Self(clean(text, NAME_CHARS, NAME_BYTES))).filter(|name| !name.0.is_empty()), Self::as_str)
+        read_clean(raw, Self::kept, Self::as_str)
     }
 }
 
@@ -226,6 +241,12 @@ impl Value for Shown {
 impl Value for Query {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         read_clean(raw, Self::typed, Self::as_str)
+    }
+}
+
+impl Value for Track {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::read_text(raw, Self::new)
     }
 }
 

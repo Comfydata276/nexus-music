@@ -2,7 +2,8 @@
 
 One signed-in device plays (the **host**). Friends nearby open a link in a phone browser (the
 **guests**), see what is playing, search, add songs and take their own back. The link carries no
-sound. The server routes and checks; it keeps a Jam in memory only, and stores nothing.
+sound. The server routes and checks; it keeps a Jam in memory only. What it stores of one, if the
+host has not switched that off, is its history, for the host alone ("The history", below).
 
 Off unless the server's `NEXUS_JAMS` is `on` (it also needs `NEXUS_LINKING` on and
 `NEXUS_PUBLIC_ORIGIN`). Off, nothing below exists: no word in `hello`, the envelope is a frame
@@ -15,6 +16,8 @@ the server cannot read, `/jam/…` is a path there is not.
 | Which device has the seat | the account's existing judge (`nexus/host.rs`), unchanged |
 | Who is in the Jam, what may be asked, the limits | the server's registry (`nexus/jam`, in memory) |
 | What entered the queue, what sounds | the host app's own player |
+| Whether a history is kept | the host's setting, as it stands at Start, for as long as that Jam lasts |
+| What a history says, and when there is too much of it | the server's registry (`nexus/jam/history`); it is written with the server's own clock |
 
 Nothing in a Jam (its end, its expiry, a refusal) touches playback.
 
@@ -43,6 +46,9 @@ and random bytes by the caller.
 | `host/shown.rs` | the state as it is published, from what the player says |
 | `host/pace.rs` | when a Jam frame may be sent, counting everything the device sends on its line |
 | `host/ends.rs` | what ends a Jam from the app's side, and the reason it gives |
+| `host/notes.rs` | what only this device knows of a Jam that keeps a history: found by comparing how things stand with how they stood |
+| `history.rs` | what a history keeps, and when nothing more is kept |
+| `history/past.rs` | the host's own three calls: the list, one of them, and that one deleted |
 
 The server (`server/src/jam`) keeps locks, queues and wiring:
 
@@ -51,6 +57,7 @@ The server (`server/src/jam`) keeps locks, queues and wiring:
 | `mod.rs` | the Jams' one lock and clock: each thing that happens is one turn, and what it says is queued before the next |
 | `feed.rs` | what the account lines tell the Jams. The lines' lock never waits for the Jams' |
 | `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one, and the picture goes before the guest does |
+| `history.rs` | what waits to be written, the one task that has it written, and the host's three calls |
 | `door.rs` | the guests' page and socket: their lane at the request gate, their headers, the socket's own limits |
 | `page.html` | the page, whole: its one script and one style are named by their digests in its policy. The script's rules are tested in `server/tests/page.test.mjs` |
 
@@ -133,7 +140,7 @@ answered `busy`.
 | Word | Members | Answer |
 |---|---|---|
 | `prepare` | `ask` | `prepared` or `no` |
-| `start` | `ask`, `draft`, `view` | `started` or `no` |
+| `start` | `ask`, `draft`, `view`, `record` or null | `started` or `no` |
 | `read` | `ask` | `mine` |
 | `attach` | `ask`, `run`, `proof`, `view` | `attached` or `no` |
 | `publish` | `run`, `grant`, `view` | none |
@@ -144,7 +151,8 @@ answered `busy`.
 | `matches` | `run`, `query`, `library`, `found` or null | none |
 | `remove` | `ask`, `run`, `participant` | `done` or `no` |
 | `replace` | `ask`, `run`, `generation` | `replaced` or `no` |
-| `end` | `ask`, `run` | `done` or `no` |
+| `record` | `run`, `n`, `notes` | none |
+| `end` | `ask`, `run`, `record` or null | `done` or `no` |
 
 `view` is the whole state each time, at most 32 KiB, numbered by a rising `revision`; a lower or
 equal one is dropped (an equal one still says that the state holds under its `grant`):
@@ -180,6 +188,15 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 `refused.why`: `already_waiting`, `playing`, `unavailable`, `full`, `gone`, `search_again`,
 `changed`, `expired`.
 
+- `start.record` is the number of the words about a history that the host was shown (1 today),
+  and says that one is to be kept. Null: none is, whatever `record` says later.
+- `record` is sent only then, as it can be among the app's two frames a second, and never adds one:
+  up to eight `notes`, as they happened, the first numbered `n`. `end` takes the last of them with
+  it. A number that is missing shows, and the history then says that it is not whole.
+  `{"what","pick","song","title","artist","by","before","after"}`: `what` is `number` (the
+  library's number for a request, `song`), `moved` (with its places in the list, from 1),
+  `host_removed`, `played` or `skipped`; `by` is who asked for it, or null.
+
 ### The host is told
 
 | Word | Members |
@@ -196,6 +213,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 | `replaced` | `ask`, `run`, `generation`, `link` |
 | `no` | `ask` or null, `why` |
 | `over` | `run`, `why` |
+| `incomplete` | `run`: something of the history could not be written. Said once |
 
 - `jam`: `{run, grant, generation, revision, lasts_ms, quiet_ms, people}`. **Never the link**:
   the server keeps only its digest, so `started` and `replaced` are the only times it is said. The
@@ -218,7 +236,8 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 - `no.why`: `unreadable`, `not_judged`, `no_seat`, `other_device`, `car`, `already`, `busy`,
   `draft_gone`, `no_jam`, `no_one`, `changed`.
 - `over.why`: `ended`, `other_device`, `host_lost`, `signed_out`, `restored`, `left`, `car`,
-  `quiet`, `twelve_hours`.
+  `quiet`, `twelve_hours`, `erased` (the host's listening data was deleted, and this Jam's history
+  with it).
 
 ### The exchanges
 
@@ -362,7 +381,7 @@ rising sequence of its own.
 - **Nothing before Join.** Loading it opens no socket and tells nobody; the name is sent when Join
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
   no box to tick. The line "This Jam keeps a history of who joined and what was picked" stands in the
-  page, hidden; `door.rs` (`page`) would serve it seen for a Jam that is recorded, and none is.
+  page, hidden; `door.rs` (`page`) serves it seen for a Jam that keeps one.
 - **What it keeps**: the link's path, the proof and the name that was typed, in the tab's session
   storage, so that a page the phone has thrown away and loads again is the same guest. No song or
   search is kept. All of it is taken out at the press of Leave, when the guest is removed, when
@@ -454,7 +473,10 @@ meanwhile.
   there is none to show. What ends a Jam while it is being started stops the Start, and is said.
 - **On a new line** the state goes first, with `attach`. What became of a change that was asked for
   on the old one is in that state, and is said by itself only if it is done after that.
-- **`record`** has its name (`host::Recorded`) and no behaviour: nothing is recorded.
+- **The notes** for a history are found by looking at the list and the song the queue is on each
+  time anything happens, so nobody who moves or removes a song has to say so. A song left with more
+  than fifteen seconds still to come was `skipped`; one of the host's own that never sounded is not
+  mentioned. Sixty-four are held while there is no room on the line; past that the oldest goes.
 
 ## Limits
 
@@ -475,11 +497,64 @@ heartbeat of the line's, keeps a run. Quiet is time in which the account's judge
 host's device sounding: a silent start, a pause. Only sound ends it, and no guest, request, new
 queue or new link does. Addresses are neither counted nor kept.
 
+## The history
+
+A history is kept of every Jam unless the host has switched off "Keep a history of my Jams" in the
+Windows app's settings. The setting is that PC's, is looked at when a Jam starts and is never
+sent by itself. Before Start the host reads what is kept and that whoever runs the server can read
+it, or that nothing is. Guests are not asked: the page says in one line that a history is kept,
+before they join, and that line is there only if one is.
+
+**What is kept**, in the server's data file (form 10, `server/src/store/data.rs`), and nowhere else:
+
+| Table | A row is | It has |
+|---|---|---|
+| `jams` | one Jam | when it started and ended, what ended it, whether the history is whole, the number of the words the host was shown, the life of the account's listening data at its start |
+| `jam_people` | one guest who joined | their number in that Jam, the name they typed, when they joined, when and how they went |
+| `jam_events` | one thing done | its number and time; added, withdrawn, moved, removed by the host, played, skipped, link replaced; who did it and whose request it was; the song's title, artist and library number; its places |
+
+No link, proof, address, search, device or picture of a song is kept, and nothing of it is in a log.
+Title and artist are what the host's app says of its song, up to 120 characters each. A Jam has
+a number of its own here, which leads to neither its run nor its link.
+
+- **The times are the server's**, taken as each thing reaches it. What only the host knows (what
+  sounded, what it moved) comes in `record`, some moments later.
+- **Nothing waits for it.** What is to be written is put in a list in memory (1,024 over all Jams),
+  and one task has it written by the thread that writes everything, in as few steps as there are
+  Jams in it. What can not be written (a full disk, the limit for data, that list full) is not tried
+  again: that Jam keeps no more history, the host is told once, and the Jam goes on.
+- **There is an end to it**: 1,000 people, past which only those already there are followed, and
+  4,000 things done, past which nothing more of that Jam is written. `NEXUS_DATA_BUDGET` counts it.
+- **Whole** means that the Jam ended, and everything came. A server that stopped, or lost the
+  host for good before its last `record`, leaves one that says it is incomplete.
+- **It is the account's, as its listening history is.** "Delete my listening data" deletes all of
+  it in the same step, and ends a Jam that is keeping one first; what was on its way is refused, by
+  the life each Jam was started in. An account that is removed takes it along, and nothing of it
+  goes to what is kept of removed accounts' plays. Data put back from a copy brings back no Jam that
+  was deleted with the listening data since, as each has the life it was started in; the rest are
+  there again (one deleted by itself too, as no note is kept of that). The nightly copies hold
+  what was deleted for seven nights more.
+- **It is not listening.** No play is counted from it, and the recap has nothing to do with it: the
+  songs a Jam plays are the host's plays, recorded as any others are.
+
+The host reads it in the Jam panel, "Past Jams", by three calls of the signed-in kind
+(`POST`, with the account's own bearer). They are there only while Jams are on, only an app's
+session may use them, and they know of the caller's own Jams alone:
+
+| Path | Asked | Told |
+|---|---|---|
+| `/nexus/api/jams/list` | `after` or null | 20 Jams, the newest first, and the `next` to go on `after` |
+| `/nexus/api/jams/one` | `jam`, `people`, `events` | that Jam, the 50 people after that number and the 50 things done after that one; `more` |
+| `/nexus/api/jams/delete` | `jam` | done, whether it was there or not |
+
+One that is deleted while it is on stays deleted: nothing more of it is written.
+
 ## What ends a run
 
 Another device taking the seat; the host's line lost for more than ten seconds, or closed for a
 reason that gets no grace; the host signed out or its account switched off; data put back; the
-host leaving on purpose or going to the car; the times above; `end`; the server stopping. The
+host leaving on purpose or going to the car; the times above; `end`; the host's listening data deleted,
+if the Jam keeps a history; the server stopping. The
 link, every member, every proof and every waiting change stop working in the same step, before
 anyone is told.
 
