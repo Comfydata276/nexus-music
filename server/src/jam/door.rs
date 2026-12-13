@@ -35,7 +35,7 @@ use crate::serve::{Guarded, Refusal, Replay, Shell, answer_bytes, http1};
 
 const PAGE: &str = include_str!("page.html");
 /// The page's one script and one style, as the policy names them; a test holds them to the page.
-const SCRIPT: &str = "sha256-3i3fJ2ku64EOkMjimWn7e+fnFmGGI6kf9tYGp0EFYjs=";
+const SCRIPT: &str = "sha256-gRmrvY29CdzitlQmaKsMOJ1yfzVGeRdX19/KSzy22g0=";
 const STYLE: &str = "sha256-63N0Kw0U+aEjxedOagE9DRb5uPf/ozPYF4y4m68X3XE=";
 
 /// What every answer under `/jam/` carries, the policy aside: a refusal too.
@@ -198,8 +198,7 @@ async fn socket(
                     .on_upgrade(move |socket| async move {
                         // The 101 goes first, and with it what the opening held.
                         opened.notified().await;
-                        talk(socket, line).await;
-                        drop(place);
+                        talk(socket, line, place).await;
                     }),
                 _ => {
                     let mut response = Response::new(Body::empty());
@@ -231,7 +230,7 @@ enum End {
     Gone,
 }
 
-async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
+async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>, place: tokio::sync::OwnedSemaphorePermit) {
     let end = match &line {
         Ok(line) => run(&mut socket, line).await,
         // Nothing to put right: the same for a link there never was as for one that has ended.
@@ -240,6 +239,9 @@ async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
             None => End::Gone,
         },
     };
+    // One that never came in gives up its socket's place before it is told so, and is not waited
+    // for: it may keep its end open for as long as it likes, and that holds nothing here.
+    let place = line.as_ref().is_ok_and(GuestLine::came_in).then_some(place);
     // Its place in the Jam is given up, or held for its way back, before it is told goodbye.
     drop(line);
     let last = match end {
@@ -254,7 +256,7 @@ async fn talk(mut socket: WebSocket, line: Result<GuestLine, Why>) {
         socket.send(Message::Close(None)).await?;
         // What it sent meanwhile is read and let go, so that closing does not take back the
         // last word with it.
-        while let Some(Ok(_)) = socket.recv().await {}
+        while place.is_some() && let Some(Ok(_)) = socket.recv().await {}
         Ok::<_, axum::Error>(())
     }).await;
 }

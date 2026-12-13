@@ -377,24 +377,43 @@ impl Hall {
         self.links.get(&invitation.digest()).and_then(|account| self.rooms.get(account)).is_some_and(|room| room.life.ended(now).is_none())
     }
 
-    /// A guest's socket is opening by this link. It has five seconds to join, and gives its
-    /// place to a newer one if there are too many: whoever comes to join, or to come back, says
-    /// so at once, and those who only hold a place open keep nobody out.
+    /// A guest's socket is opening by this link. It has five seconds to join. When there are too
+    /// many, the link with the most of them gives up its oldest: whoever comes to join, or to
+    /// come back, says so at once, and those who only hold a place open keep nobody out. A link
+    /// gives up none of its own for another of its own before that one has had its moment to
+    /// speak, and none at all for a link that has as many.
     pub fn open(&mut self, conn: ConnId, invitation: &Invitation, now: Time) -> Result<Vec<Effect>, guest::Why> {
         if !self.live(invitation, now) {
             return Err(guest::Why::Unavailable);
         }
-        let open = || self.conns.iter().filter_map(|(conn, is)| match is {
-            Conn::Opening { until, .. } if now < *until => Some((*until, *conn)),
-            _ => None,
-        });
-        let oldest = if open().count() < OPENINGS { None } else { open().min() };
-        let closed = oldest.map(|(_, oldest)| {
+        let own = invitation.digest();
+        let mut open: HashMap<Digest, Vec<(Time, ConnId)>> = HashMap::new();
+        for (conn, is) in &self.conns {
+            if let Conn::Opening { link, until } = is && now < *until {
+                open.entry(*link).or_default().push((*until, *conn));
+            }
+        }
+        let mut closed = Vec::new();
+        if open.values().map(Vec::len).sum::<usize>() >= OPENINGS {
+            let mine = open.remove(&own).unwrap_or_default();
+            let most = open.into_values().filter(|held| held.len() > mine.len() + 1).max_by_key(|held| held.len());
+            let (oldest, until) = match most {
+                Some(held) => held.into_iter().min().map(|(_, conn)| (conn, 0)),
+                None => mine.into_iter().min().map(|(until, conn)| (conn, until)),
+            }.ok_or(guest::Why::Busy)?;
+            if now + JOIN_WITHIN_MS < until.saturating_add(OPENING_KEPT_MS) {
+                return Err(guest::Why::Busy);
+            }
             self.conns.remove(&oldest);
-            Effect::Close { conn: oldest, why: Closing::TooSlow }
-        });
-        self.conns.insert(conn, Conn::Opening { link: invitation.digest(), until: now + JOIN_WITHIN_MS });
-        Ok(closed.into_iter().collect())
+            closed.push(Effect::Close { conn: oldest, why: Closing::TooSlow });
+        }
+        self.conns.insert(conn, Conn::Opening { link: own, until: now + JOIN_WITHIN_MS });
+        Ok(closed)
+    }
+
+    /// Whether this connection is a guest's that is in its Jam.
+    pub fn is_in(&self, conn: ConnId) -> bool {
+        matches!(self.conns.get(&conn), Some(Conn::In { .. }))
     }
 
     pub fn guest(&mut self, conn: ConnId, said: FromGuest, now: Time, reach: &mut dyn Reach) -> Vec<Effect> {
@@ -477,8 +496,8 @@ impl Hall {
         let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
         // A way back that has run out is none, though its tick has yet to come.
         if !room.members.values().any(|member| member.holds(shown) && member.until.is_none_or(|until| now < until)) {
-            // Counted as a link there is not is, against nobody in this Jam: whoever has the
-            // link could otherwise shut it to everyone by making proofs up.
+            // Counted as the opening it came by was, over all Jams, and not among this Jam's
+            // joins: whoever has the link could otherwise shut it to everyone by making proofs up.
             return Err(if self.counters.attempts.take(now) { guest::Why::Unavailable } else { guest::Why::Busy });
         }
         let proof = Proof::from_bytes(random(turn).map_err(|_| guest::Why::Busy)?);

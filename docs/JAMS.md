@@ -312,13 +312,28 @@ rising sequence of its own.
   connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
   again, within the same five seconds.
 - A way back (`resume`) whose proof is not one held is `unavailable`, and counts against the whole
-  server's attempts, not the Jam's joins: with the opening it came by, that is two.
+  server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
 - The `proof` in `welcome` takes the place of the one before it only when the guest is first heard
   from on the new connection, so it says `beat` at once. Until then either is good: a `welcome`
   lost on its way costs nobody their place.
-- Eight connections may be open that have not said who they are. One more does not wait for them:
-  the oldest is told `over`/`too_slow`. The server cannot know a guest that is coming back before
-  it speaks, so it is those that say nothing that give way.
+- Eight connections may be open that have not said who they are, over all Jams. For one more the
+  link that has the most of them gives up its oldest, which is told `over`/`too_slow`. The server
+  cannot know a guest that is coming back before it speaks, so it is those that say nothing that
+  give way. What that leaves a guest on a slow network, and what it leaves one who has a link and
+  means harm:
+  - **No Jam's door is closed by another's.** A link gives up none while another has more, so a
+    guest of any other Jam has its whole five seconds to speak in.
+  - In the same Jam an opening is safe for a second and a half. Until the oldest has had that, one
+    more by that link is told `busy`. So whoever has a link can keep newcomers and returning guests
+    waiting at that Jam's door, for as long as its openings last (below); the page asks again.
+  - An opening that is closed without having joined holds nothing from that moment: not one of the
+    80 sockets, however long the other end keeps it.
+  - **One link can still spend the 240 attempts a minute that are for all Jams' links together**,
+    and then every page, joining and return is refused until the minute has passed. The host sees
+    none of it, and can end it by replacing the link.
+- `too_slow` before `welcome` means that nothing was joined: the page says `join` again by itself,
+  after 2, 4 and 8 seconds, and then that too many are joining. Any other loss before `welcome` may
+  have been a joining whose answer was lost, and is left to the person.
 - Not every `search` is answered: one that a newer took the place of is not.
 - `unknown` may be followed by what it turned out to be, once, for the same `n`.
 - `no.why`: `unavailable` (an unknown link, or one that has ended or been replaced: the same
@@ -367,7 +382,7 @@ all, and answered with `edited` before anything else is told; nothing is edited 
 | Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
 | Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
-| Times | change 5 s; search 2 s; join 5 s after the opening; guest silent 60 s; way back 2 minutes; draft 30 s |
+| Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; way back 2 minutes; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each

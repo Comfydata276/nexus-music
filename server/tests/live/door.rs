@@ -816,10 +816,33 @@ async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
         held.push(Browser::open(&rig, started.link.invitation()).await);
     }
     connected(&rig, limits::OPENINGS).await;
+    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
     let back = Browser::resume(&rig, &started, proof).await.expect("its place");
     assert_eq!(held[0].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
     drop(back);
+}
+
+/// One that keeps its end open after it was sent away takes no room from anybody: as many as a
+/// link may open in a moment leave every place but the eight openings'.
+#[tokio::test]
+async fn openings_that_will_not_go_hold_no_room() {
+    let rig = Rig::with_jams("door-lingering", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Browser::join(&rig, &started, "Sam").await;
+    let mut held = Vec::new();
+    for number in 0..limits::GUESTS + 3 * limits::OPENINGS {
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request(&socket_opening(started.link.invitation())).await;
+        assert_eq!(head.status, 101, "the {number}th");
+        held.push(wire);
+    }
+    // And once the eight have had their moment, whoever comes is let in.
+    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
+    Browser::join(&rig, &started, "Ann").await;
+    assert_eq!(rig.jams().here(), 1 + limits::OPENINGS);
+    drop((sam, held));
 }
 
 /// The answer to a way back is lost with its connection: the proof it was asked for by, which
@@ -877,12 +900,13 @@ async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     for index in 0..limits::OPENINGS {
         openings.push(Browser::open(&rig, runs[index % 4].link.invitation()).await);
     }
-    // A ninth, of any Jam, takes the place of the first.
+    // A ninth takes the place of the first of its own Jam.
+    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
     let ninth = Browser::open(&rig, runs[3].link.invitation()).await;
-    assert_eq!(openings[0].over().await, Closing::TooSlow);
+    assert_eq!(openings[3].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
     drop((openings, ninth));
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    connected(&rig, 0).await;
     let mut guests = Vec::new();
     for index in 0..limits::GUESTS {
         guests.push(Browser::join(&rig, &runs[index / limits::PLACES], &format!("Guest {index}")).await);

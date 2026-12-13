@@ -266,13 +266,44 @@ fn openings_that_say_nothing_keep_nobody_out() {
     for _ in 0..3 {
         let held: Vec<ConnId> = (0..OPENINGS).map(|_| { rig.now += 1; rig.open().unwrap() }).collect();
         rig.seen.clear();
+        // Each has a moment to say who it is, whoever else comes.
+        assert_eq!(rig.open().err(), Some(guest::Why::Busy));
+        rig.now = rig.now + OPENING_KEPT_MS - OPENINGS as u64;
+        assert_eq!((rig.open().err(), rig.closes()), (Some(guest::Why::Busy), vec![]));
+        rig.now += 1;
         let (conn, welcome) = resume(&mut rig, proof).expect("its place was held");
         assert_eq!(rig.closes(), [(held[0], Closing::TooSlow)], "the oldest alone");
+        assert_eq!(rig.open().err(), None, "the one that came in has left an opening");
         assert!(rig.say(held[0], FromGuest::Beat(Default::default())).is_empty());
         rig.hall.gone(conn, rig.now, &mut rig.world);
         proof = welcome.proof;
         rig.now += JOIN_WITHIN_MS;
         rig.pass(0, true);
+    }
+}
+
+/// The openings of one Jam are no other's to lose: it is the link with the most of them that
+/// gives way, at once, and a guest of another has its whole five seconds.
+#[test]
+fn a_crowd_at_one_jams_door_is_not_at_anothers() {
+    let mut rig = Rig::new();
+    let ours = rig.link.clone();
+    let theirs = rig.start(who(2), waiting_view()).unwrap().link;
+    let crowd: Vec<ConnId> = (0..OPENINGS).map(|_| rig.open().unwrap()).collect();
+    rig.seen.clear();
+    rig.link = theirs;
+    let slow: Vec<ConnId> = (0..OPENINGS / 2).map(|_| rig.open().unwrap()).collect();
+    assert_eq!(rig.closes(), crowd[..OPENINGS / 2].iter().map(|conn| (*conn, Closing::TooSlow)).collect::<Vec<_>>());
+    // As many as the others have, and then it is their own that they wait for.
+    assert_eq!(rig.open().err(), Some(guest::Why::Busy));
+    // However many come and go at the first door meanwhile.
+    rig.link = ours;
+    for _ in 0..40 {
+        rig.now += JOIN_WITHIN_MS / 50;
+        let _ = rig.open();
+    }
+    for conn in slow {
+        assert!(matches!(rig.say(conn, FromGuest::Join(guest::Join { name: Typed::new("Ann"), terms: 1 }))[..], [ToGuest::Welcome(_), ..]));
     }
 }
 

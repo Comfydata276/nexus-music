@@ -67,6 +67,9 @@ pub const SEARCHES_OUT: usize = 4;
 pub const JAMS: usize = 8;
 pub const GUESTS: usize = 64;
 pub const OPENINGS: usize = 8;
+/// An opening is not closed for another by the same link before this: long enough for a slow
+/// network to bring its first message.
+pub const OPENING_KEPT_MS: Time = 1_500;
 pub const ATTEMPTS_PER_MINUTE: usize = 240;
 pub const ALL_JOINS_PER_MINUTE: usize = 120;
 pub const ALL_CHANGES_PER_MINUTE: usize = 240;

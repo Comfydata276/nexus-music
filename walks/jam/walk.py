@@ -214,6 +214,7 @@ async def slow_sockets(w):
     host = await w.jam()
     held = [await Guest(w.front, host.link).connect() for _ in range(8)]
     began = time.monotonic()
+    await asyncio.sleep(1.6)   # (each is safe for a second and a half)
     ninth = await Guest(w.front, host.link).connect()
     same(await gone(held[0], 3), "too_slow", "the oldest opening, for a ninth")
     assert not ninth.closed and not any(guest.closed for guest in held[1:]), "another was closed too"
@@ -238,11 +239,12 @@ async def slow_sockets(w):
 
 @case
 async def coming_back_past_silent_openings(w):
-    """A guest comes back while somebody holds all eight openings and says nothing, for a minute."""
+    """A guest comes back while somebody holds all eight openings and says nothing, for a minute;
+    and another joins whose network brings its name a second and more after its socket."""
     await w.minute("for the joins")
     host = await w.jam()
     guest = await w.guest(host, NAMES[5])
-    number, held, waits, stop = guest.me, [], [], asyncio.Event()
+    number, held, waits, late, stop = guest.me, [], [], [], asyncio.Event()
 
     async def hold():
         while not stop.is_set():
@@ -250,6 +252,20 @@ async def coming_back_past_silent_openings(w):
             while len(held) < 8:
                 held.append(await Guest(w.front, host.link).connect())
             await asyncio.sleep(0.05)
+
+    async def speaks_late(after):
+        """How often the page had to ask again before it was let in, as its waits are."""
+        for tries in range(4):
+            slow = await Guest(w.front, host.link).connect()
+            with contextlib.suppress(Closed, OSError):
+                await asyncio.sleep(after)
+                await slow.line.send({"join": {"name": NAMES[6], "terms": 1}})
+                await slow.let_in()
+                await slow.line.send({"leave": {}})
+                return tries
+            slow.close()
+            await asyncio.sleep(2 ** (tries + 1))
+        raise AssertionError("one whose name comes late was never let in")
     holding = asyncio.create_task(hold())
     try:
         await until("eight openings held", lambda: len(held) == 8)
@@ -260,6 +276,8 @@ async def coming_back_past_silent_openings(w):
             waits.append(time.monotonic() - began)
             same(guest.me, number, f"who came back, after {tries} tries")
             w.proofs.append(guest.welcome["proof"])
+            if len(waits) % 4 == 0:
+                late.append(await speaks_late(1.2))
             await asyncio.sleep(4)
     finally:
         stop.set()
@@ -267,7 +285,7 @@ async def coming_back_past_silent_openings(w):
     for each in (*held, guest):
         each.close()
     await w.end(host)
-    return f"twelve times back in its place, the slowest after {max(waits):.1f} s"
+    return f"twelve times back in its place, the slowest after {max(waits):.1f} s; one 1.2 s late with its name let in after {late} more tries"
 
 
 @case

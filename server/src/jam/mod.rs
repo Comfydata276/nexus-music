@@ -201,7 +201,7 @@ impl Jams {
                 inner.carry(effects, now, None);
             });
         });
-        done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
+        done.map(|()| GuestLine { jams: self.clone(), conn, outbox, came_in: AtomicBool::new(false) })
     }
 
     /// Count one page or socket asked for by this link. False: there have been too many.
@@ -241,6 +241,7 @@ pub struct GuestLine {
     jams: Arc<Jams>,
     conn: ConnId,
     outbox: Arc<Outbox>,
+    came_in: AtomicBool,
 }
 
 impl GuestLine {
@@ -248,7 +249,15 @@ impl GuestLine {
         self.jams.turn(|inner, now| {
             let effects = inner.run(|hall, reach| hall.guest(self.conn, said, now, reach));
             inner.carry(effects, now, None);
+            if inner.hall.is_in(self.conn) {
+                self.came_in.store(true, Ordering::Relaxed);
+            }
         });
+    }
+
+    /// Whether it has ever been in the Jam, and was not only an opening.
+    fn came_in(&self) -> bool {
+        self.came_in.load(Ordering::Relaxed)
     }
 
     /// The next thing it is told, as it is written; or why it is closed.

@@ -88,6 +88,7 @@ function show(view) {
 
 function open() {
   const line = socket = new WebSocket("wss://" + location.host + location.pathname + "/live");
+  let slow = false;
   const send = said => { if (line.readyState === 1) line.send(JSON.stringify(said)); };
   heard = Date.now();
   line.onopen = () => send(proof ? { resume: { proof } } : { join: { name, terms: TERMS } });
@@ -107,6 +108,7 @@ function open() {
       show(told.view);
     } else if (told.over) {
       if (WHY[told.over.why]) out(WHY[told.over.why]);
+      slow = told.over.why === "too_slow";
     } else if (told.no && told.no.n === null && WHY[told.no.why]) {
       // Busy says nothing of a place already held: it is asked for again as after any loss.
       if (!proof) out(WHY[told.no.why]);
@@ -123,6 +125,10 @@ function open() {
       // Its place is held for two minutes.
       say("Connecting again…");
       later = setTimeout(open, Math.min(1000 * 2 ** tries, 15000));
+    } else if (!proof && slow) {
+      // Another was let in to speak before this one had: it has joined nothing, and asks again.
+      if (++tries < 4) later = setTimeout(open, 1000 * 2 ** tries);
+      else out(WHY.busy);
     } else {
       out(LOST);
     }
@@ -139,6 +145,7 @@ at("door").onsubmit = event => {
   at("join").disabled = true;
   name = at("name").value;
   proof = null;
+  tries = 0;
   leaving = false;
   say("Joining…");
   open();

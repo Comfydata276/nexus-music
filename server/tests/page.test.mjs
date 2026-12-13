@@ -111,11 +111,48 @@ test("one press of Join is one socket, and refused it can be pressed again", () 
   assert.equal(browser.said, "Pick another name.");
   browser.press("Ann");
   assert.equal(browser.sockets.length, 2);
-  browser.told({ over: { why: "too_slow" } });
   browser.closed();
+  assert.equal(browser.said, "The connection was lost. Join again.");
   assert.equal(browser.at.door.hidden, false);
   browser.press("Ann");
   assert.equal(browser.sockets.length, 3);
+});
+
+// The server gave its opening to another before its name had come: nothing was joined, so it is
+// asked again, and nobody is told of a loss there was not.
+test("an opening that gave way is tried again, and then may be pressed again", () => {
+  const browser = new Browser();
+  const gaveWay = () => {
+    browser.opened();
+    browser.told({ over: { why: "too_slow" } });
+    browser.closed();
+  };
+  browser.press("Ann");
+  for (const [tries, wait] of [[1, 2_000], [2, 4_000], [3, 8_000]]) {
+    gaveWay();
+    assert.equal(browser.said, "Joining…");
+    assert.equal(browser.at.join.disabled, true);
+    browser.pass(wait - 1);
+    assert.equal(browser.sockets.length, tries);
+    browser.pass(1);
+    assert.equal(browser.sockets.length, tries + 1);
+  }
+  gaveWay();
+  assert.equal(browser.said, "Too many people are joining. Try again in a minute.");
+  assert.equal(browser.at.join.disabled, false);
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 4);
+  // Pressed again it has its tries again, and what it says is as it was.
+  browser.press("Ann");
+  gaveWay();
+  browser.pass(2_000);
+  browser.opened();
+  assert.deepEqual(browser.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  // A connection lost with no such word may have been a joining: it is not made twice.
+  browser.closed();
+  assert.equal(browser.said, "The connection was lost. Join again.");
+  browser.pass(60_000);
+  assert.equal(browser.sockets.length, 6);
 });
 
 test("a lost connection comes back as the same guest, and says at once that it has", () => {
