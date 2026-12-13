@@ -29,7 +29,7 @@ impl Kind {
         match say {
             ToGuest::View(_) => Self::View,
             ToGuest::Cover(_) => Self::Cover,
-            ToGuest::No(No { why: Why::Unavailable | Why::Full | Why::Busy, n: None }) => Self::Last,
+            ToGuest::No(No { why: Why::Unavailable | Why::PlaceGone | Why::Full | Why::Busy, n: None }) => Self::Last,
             _ => Self::Other,
         }
     }

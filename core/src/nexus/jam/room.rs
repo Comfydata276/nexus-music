@@ -179,6 +179,9 @@ impl Room {
             open,
             search: self.view.search,
             here: self.members.values().filter(|member| member.conn.is_some()).count() as u64,
+            people: Upto::new(self.members.iter().filter(|(_, member)| member.conn.is_some()).filter_map(|(participant, _)| {
+                Some(guest::Person { participant: *participant, name: name(*participant)? })
+            }).collect()).unwrap_or_else(Upto::none),
             now: playing.map(|song| guest::Now {
                 song: song.song,
                 title: song.title.clone(),

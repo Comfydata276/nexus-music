@@ -451,7 +451,8 @@ impl Hall {
                             room.remove(turn, participant, Closing::Left);
                             hall.conns.remove(&conn);
                         }
-                        FromGuest::Beat(_) => {}
+                        // How the page knows, in seconds, that what it shows is still so.
+                        FromGuest::Beat(_) => turn.guest(conn, ToGuest::Beat(Default::default())),
                     }
                 }
             }
@@ -498,12 +499,12 @@ impl Hall {
         if !room.members.values().any(|member| member.holds(shown) && member.until.is_none_or(|until| now < until)) {
             // Counted as the opening it came by was, over all Jams, and not among this Jam's
             // joins: whoever has the link could otherwise shut it to everyone by making proofs up.
-            return Err(if self.counters.attempts.take(now) { guest::Why::Unavailable } else { guest::Why::Busy });
+            return Err(if self.counters.attempts.take(now) { guest::Why::PlaceGone } else { guest::Why::Busy });
         }
         let proof = Proof::from_bytes(random(turn).map_err(|_| guest::Why::Busy)?);
         let room = self.admit(link, now)?;
         let account = room.account;
-        let (participant, old) = room.resume(turn, conn, shown, proof).ok_or(guest::Why::Unavailable)?;
+        let (participant, old) = room.resume(turn, conn, shown, proof).ok_or(guest::Why::PlaceGone)?;
         old.and_then(|old| self.conns.remove(&old));
         self.conns.insert(conn, Conn::In { account, participant });
         Ok(())

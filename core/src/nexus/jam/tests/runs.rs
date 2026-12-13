@@ -402,7 +402,7 @@ fn a_new_link_sends_everyone_home_and_keeps_the_music() {
     rig.link = replaced.link;
     let conn = rig.open().unwrap();
     let proof = guest.welcome.proof;
-    assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[..], [ToGuest::No(no)] if no.why == guest::Why::Unavailable));
+    assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[..], [ToGuest::No(no)] if no.why == guest::Why::PlaceGone));
     // Its pick stays, under its name, which the next of that name does not get.
     let next = rig.join("Sam");
     assert_eq!((next.welcome.name.as_str(), next.welcome.generation, next.welcome.participant), ("Sam (2)", 2, 2));
@@ -433,7 +433,7 @@ fn one_removed_is_gone_by_every_way_in() {
     assert!(!rig.seen.iter().any(|effect| matches!(effect, Effect::Host { say: ToHost::Apply(_), .. })));
     let conn = rig.open().unwrap();
     let proof = guest.welcome.proof;
-    assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[..], [ToGuest::No(no)] if no.why == guest::Why::Unavailable));
+    assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[..], [ToGuest::No(no)] if no.why == guest::Why::PlaceGone));
     assert!(matches!(rig.ask(rig.who, remove), ToHost::No(no) if no.why == app::Why::NoOne));
     let people = rig.seen.iter().rev().find_map(|effect| match effect {
         Effect::Host { say: ToHost::People(people), .. } => Some(people.people.iter().map(|person| person.name.as_str().to_owned()).collect::<Vec<_>>()),

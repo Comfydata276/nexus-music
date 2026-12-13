@@ -255,6 +255,26 @@ fn who_may_come_in() {
 
 }
 
+/// Everyone is told who is there now: not one whose place is only held, and the host not as one
+/// of them. A sign of life is answered, so that a page knows its line.
+#[test]
+fn guests_are_told_who_is_there() {
+    let mut rig = Rig::new();
+    let mut first = rig.join("Sam");
+    let second = rig.join("sam");
+    let people = |told: &[ToGuest]| told.iter().rev().find_map(|said| match said {
+        ToGuest::View(view) => Some((view.here, view.people.iter().map(|person| (person.participant, person.name.as_str().to_owned())).collect::<Vec<_>>())),
+        _ => None,
+    }).expect("a state");
+    let sam = (1, "Sam".to_owned());
+    assert_eq!(people(&told(&rig.seen, first.conn)), (2, vec![sam.clone(), (2, "sam (2)".into())]));
+    rig.hall.gone(second.conn, rig.now, &mut rig.world);
+    rig.found(&mut first, &[1]);
+    let read = rig.say(first.conn, FromGuest::Read(guest::Read { n: None }));
+    assert_eq!(people(&read), (1, vec![sam]));
+    assert!(matches!(&rig.say(first.conn, FromGuest::Beat(Default::default()))[..], [ToGuest::Beat(_)]));
+}
+
 /// Whoever holds every opening and says nothing keeps nobody out: one more takes the place of
 /// the oldest, and one coming back has its own.
 #[test]
@@ -353,9 +373,9 @@ fn a_way_back_is_two_minutes_and_one_use() {
     rig.hall.gone(second, rig.now, &mut rig.world);
     let (second, welcome) = resume(&mut rig, guest.welcome.proof).expect("not used up yet");
     assert_eq!((welcome.participant, rig.hall.totals()), (1, (1, 1)));
-    assert_eq!(resume(&mut rig, lost).err(), Some(guest::Why::Unavailable), "nobody's now");
+    assert_eq!(resume(&mut rig, lost).err(), Some(guest::Why::PlaceGone), "nobody's now");
     rig.say(second, FromGuest::Beat(Default::default()));
-    assert_eq!(resume(&mut rig, guest.welcome.proof).err(), Some(guest::Why::Unavailable), "used up");
+    assert_eq!(resume(&mut rig, guest.welcome.proof).err(), Some(guest::Why::PlaceGone), "used up");
     // The old connection's own end, coming late, is not the new one's.
     rig.hall.gone(guest.conn, rig.now, &mut rig.world);
     assert!(!rig.say(second, FromGuest::Read(guest::Read { n: None })).is_empty());
@@ -367,7 +387,7 @@ fn a_way_back_is_two_minutes_and_one_use() {
     rig.pass(WAY_BACK_MS - 1, true);
     rig.pulse();
     rig.now += 1;
-    assert_eq!(resume(&mut rig, welcome.proof).err(), Some(guest::Why::Unavailable), "its time is up, its tick or no");
+    assert_eq!(resume(&mut rig, welcome.proof).err(), Some(guest::Why::PlaceGone), "its time is up, its tick or no");
     rig.pass(0, false);
     assert_eq!(rig.hall.totals(), (1, 0));
 }

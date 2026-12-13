@@ -332,7 +332,7 @@ fn made_up_ways_back_do_not_shut_a_jam() {
         let mut made = [7; 32];
         made[..8].copy_from_slice(&(number as u64).to_le_bytes());
         match &rig.say(conn, FromGuest::Resume(guest::Resume { proof: Proof::from_bytes(made) }))[..] {
-            [ToGuest::No(no)] if no.why == guest::Why::Unavailable => refused += 1,
+            [ToGuest::No(no)] if no.why == guest::Why::PlaceGone => refused += 1,
             [ToGuest::No(no)] if no.why == guest::Why::Busy => busy += 1,
             other => panic!("{other:?}"),
         }
