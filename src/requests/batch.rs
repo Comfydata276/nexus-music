@@ -128,12 +128,12 @@ impl View {
             (_, true) => "Hide songs".into(),
             _ => format!("Show {} songs", grouped(count)),
         };
-        page.set_server_batch_lead(self.notice.lines().next().unwrap_or_default().into());
-        // Keep the original lead for suppressing duplicates from the queue and page.
         // A missed batch read alone can't tell us whether Requests is down.
         let shown = self.notice.strip_prefix(APP_UNAVAILABLE)
             .map(|rest| format!("Couldn't update this import. Nexus Music will retry.{rest}"));
-        page.set_server_batch_notice(shown.as_deref().unwrap_or(&self.notice).into());
+        let notice = shown.as_deref().unwrap_or(&self.notice);
+        page.set_server_batch_lead(notice.lines().next().unwrap_or_default().into());
+        page.set_server_batch_notice(notice.into());
         page.set_server_batch_counts(counts.into());
         page.set_server_batch_button(button.into());
         page.set_server_batch_expanded(expanded);
@@ -2014,6 +2014,36 @@ mod tests {
         include!("batch_c91_tests.rs");
     }
     #[test]
+    fn c95_a_missed_import_read_does_not_hide_a_separate_requests_outage() {
+        use crate::ui;
+        use slint::ComponentHandle;
+        let _events = crate::controller::test_loop::take();
+        let win = ui::MainWindow::new().unwrap();
+        win.window().set_size(slint::LogicalSize::new(820.0, 560.0));
+        win.show().unwrap();
+        let app = win.global::<ui::App>();
+        app.set_signed_in(true);
+        app.set_page(ui::Page::Search);
+        app.set_route("requests".into());
+        let page = win.global::<ui::View>();
+        let shot = || win.window().take_snapshot().unwrap().as_bytes().to_vec();
+        let healthy = shot();
+        View { notice: APP_UNAVAILABLE.into(), ..View::default() }.show(&page, false);
+        let retry = shot();
+        assert!(retry != healthy);
+        assert_eq!(page.get_server_batch_notice(), "Couldn't update this import. Nexus Music will retry.");
+        page.set_empty(APP_UNAVAILABLE.into());
+        let outage = shot();
+        assert!(outage != retry, "show the page outage beside the retry");
+        page.set_queue_error(APP_UNAVAILABLE.into());
+        assert!(shot() == outage, "only one outage sentence");
+        page.set_empty("".into());
+        assert!(shot() != retry, "the queue alone can report the outage");
+        page.set_queue_error("".into());
+        assert!(shot() == retry);
+    }
+
+    #[test]
     fn c95_a_retry_is_about_this_import_and_keeps_its_rows_and_the_other_result() {
         use slint::{ComponentHandle, Model};
         let _events = crate::controller::test_loop::take();
@@ -2026,7 +2056,7 @@ mod tests {
         };
         v.show(&page, false);
         assert_eq!(page.get_server_batch_notice().as_str(), format!("Couldn't update this import. Nexus Music will retry.\n{APP_BATCH_ANOTHER_FINISHED}"));
-        assert_eq!(page.get_server_batch_lead().as_str(), APP_UNAVAILABLE, "suppress a duplicate from the page or queue");
+        assert_eq!(page.get_server_batch_lead(), page.get_server_batch_notice().lines().next().unwrap());
         assert_eq!(page.get_server_batch_lines().row_count(), 1);
         v.notice = Completed::Batch.sentence().into();
         v.show(&page, false);
