@@ -925,7 +925,7 @@ async def main():
     words.add_argument("--only", default="")
     words.add_argument("--shots", type=Path)
     words.add_argument("--chromium", default="")
-    words.add_argument("--keep", action="store_true", help="leave it all up (and --only again finds it so)")
+    words.add_argument("--keep", action="store_true", help="leave it all up (and --only again finds it so; the_line_away needs a rig of its own run: it restarts a server that lives on that run's Python)")
     words.add_argument("--down", action="store_true")
     asked = words.parse_args()
     slice_name = os.environ.get("NEXUS_SLICE", "jam")
