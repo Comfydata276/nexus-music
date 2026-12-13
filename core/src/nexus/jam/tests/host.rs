@@ -1481,6 +1481,69 @@ fn a_list_on_its_way_while_the_music_changes_goes_in_once() {
     assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("X1 D E X2", "X1: D(Jo) E(Jo)"));
     assert_eq!(party.add(&mut jo, "F"), Outcome::Added, "nothing is left half done");
 }
+
+/// Remove and Replace link hold here from the press, whatever the server has still to say.
+#[test]
+fn the_door_is_shut_here_at_the_press() {
+    for replaced in [false, true] {
+        let shut = |party: &mut Party, jo: &Guest| if replaced { party.host.replace_link(party.rig.now) } else { party.host.remove(jo.welcome.participant, party.rig.now) };
+        // The server had sent Jo's song on before the press, and it comes after it.
+        let mut party = Party::playing();
+        let mut jo = party.join("Jo");
+        let handle = party.handle(&mut jo, "D");
+        shut(&mut party, &jo);
+        let todo = party.sent_on(&mut jo, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle }));
+        assert!(todo.is_empty());
+        party.settle();
+        assert_eq!(party.deck.order(), "A B C");
+        assert!(party.host.requests().is_empty());
+
+        // It was on its way to the player.
+        let mut party = Party::playing();
+        let mut jo = party.join("Jo");
+        let todo = party.adding(&mut jo, "D");
+        assert!(matches!(todo[..], [Do::Queue { .. }]));
+        shut(&mut party, &jo);
+        party.perform(todo);
+        party.settle();
+        assert_eq!(party.deck.order(), "A B C");
+        assert!(party.host.requests().is_empty());
+        // And only what it was meant for is shut.
+        if !replaced {
+            let mut lee = party.join("Lee");
+            assert_eq!(party.add(&mut lee, "E"), Outcome::Added);
+        }
+    }
+}
+
+/// If the server says that nothing came of it, they are in as they were.
+#[test]
+fn a_door_the_server_did_not_shut_is_opened_again() {
+    for replaced in [false, true] {
+        let mut party = Party::alone();
+        let finds = party.finds(1, 1);
+        let people = || Upto::new(vec![app::Person { participant: 1, name: Label::typed("Sam").unwrap(), here: true }]).unwrap();
+        party.host.told(ToHost::People(app::People { run: RunId::from_bytes(ALONE), n: 1, people: people() }), party.rig.now);
+        while party.host.due(party.rig.now).is_some_and(|due| due <= party.rig.now + 1_300) {
+            party.host.next(party.rig.now);
+            party.rig.now += 100;
+        }
+        if replaced { party.host.replace_link(party.rig.now) } else { party.host.remove(1, party.rig.now) }
+        let ask = match party.host.next(party.rig.now) {
+            Some(FromHost::Remove(it)) => it.ask,
+            Some(FromHost::Replace(it)) => it.ask,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(party.change(1, 1, &finds[0]), Err(WhyNot::Changed));
+        party.host.told(ToHost::No(app::No { ask: Some(ask), why: app::Why::Busy }), party.rig.now);
+        party.rig.now += 1_300;
+        let read = std::iter::from_fn(|| party.host.next(party.rig.now)).find_map(|said| if let FromHost::Read(it) = said { Some(it.ask) } else { None }).expect("read again");
+        assert_eq!(party.change(2, 1, &finds[0]), Err(WhyNot::Changed), "not before it is known");
+        let jam = app::Mine { run: RunId::from_bytes(ALONE), grant: 1, generation: 1, revision: 1, lasts_ms: LASTS_MS, quiet_ms: None, people: people() };
+        party.host.told(ToHost::Mine(app::ReadBack { ask: read, jam: Some(jam) }), party.rig.now);
+        assert!(party.change(3, 1, &finds[1]).is_ok());
+    }
+}
 // ----- With a server that checks nothing ---------------------------------------------------------
 
 const ALONE: [u8; 16] = [5; 16];

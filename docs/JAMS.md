@@ -379,6 +379,9 @@ meanwhile.
   goes when the guests would be shown something else, or the song is not where they would draw it;
   its answers go first, changes before searches. A search whose two seconds are over is not
   answered.
+- **Sent away at the press.** From Remove on nothing of that guest's is done, and from Replace on
+  nothing of anybody's, whatever the server had sent on already: it is `changed`. If the server
+  then says that the guest is there still, or that the link is the old one, they are let in again.
 - **Asked once.** Start, Remove, Replace and End are never said again for want of an answer. After
   five seconds without one to Start, Remove or Replace the app reads how things stand; after none
   to `prepare` it says that nothing was started, and after none to `end` it does nothing more, as

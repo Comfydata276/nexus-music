@@ -148,6 +148,11 @@ struct Run {
     /// guest it never had; whoever it then names may be.
     credit: Option<BTreeSet<u64>>,
     line: Line,
+    /// Removed here, from the press on: nothing more of theirs is done. They are let in again
+    /// only if the server says that they are there still.
+    shut: BTreeSet<u64>,
+    /// The link is being replaced, which is so for everybody.
+    replacing: bool,
     /// The quiet began then, as far as this device can tell. The server's own count decides.
     quiet_since: Option<Time>,
 }
@@ -170,7 +175,7 @@ enum What {
     Clear { again: bool },
     Attach,
     Read,
-    Remove,
+    Remove(u64),
     Replace,
 }
 
@@ -368,18 +373,35 @@ impl Host {
         }
     }
 
+    /// From here on nothing of this guest's is done, whatever the server has sent on already.
     pub fn remove(&mut self, participant: u64, now: Time) {
-        if self.is_up() {
-            let ask = self.asks(What::Remove, now);
+        if self.is_up() && let Some(run) = &mut self.run {
+            run.shut.insert(participant);
+            self.call_off(Some(participant));
+            let ask = self.asks(What::Remove(participant), now);
             self.wishes.push_back(Say::Remove(ask, participant));
         }
     }
 
-    /// A new link in place of the one there is, which sends everybody away.
+    /// A new link in place of the one there is, which sends everybody away, here at once.
     pub fn replace_link(&mut self, now: Time) {
-        if self.is_up() && !self.asked.iter().any(|asked| asked.what == What::Replace) {
+        if self.is_up() && !self.is_asked(What::Replace) && let Some(run) = &mut self.run {
+            run.replacing = true;
+            self.call_off(None);
             self.ask(What::Replace, now);
         }
+    }
+
+    /// A change of this guest's, or of anybody's, that the player has not come to is not made.
+    fn call_off(&mut self, whose: Option<u64>) {
+        let Some((_, Editing::Add { op, mark, .. } | Editing::Withdraw { op, mark, .. })) = self.editing else { return };
+        if whose.is_some_and(|who| self.requests.of(mark).is_none_or(|request| request.by != who)) {
+            return;
+        }
+        if matches!(self.editing.take(), Some((_, Editing::Add { .. }))) {
+            self.requests.drop(mark);
+        }
+        self.answer(Say::Refused(op, WhyNot::Changed));
     }
 
     /// The host takes a request off the list.
@@ -676,7 +698,7 @@ impl Host {
                 self.ask(What::Read, now);
                 Vec::new()
             }
-            What::Remove | What::Replace => {
+            What::Remove(_) | What::Replace => {
                 self.ask(What::Read, now);
                 vec![Do::Unconfirmed]
             }
@@ -713,11 +735,11 @@ impl Host {
             ToHost::Attached(it) => if self.answered(it.ask, |what| what == What::Attach).is_some() && self.is_run(it.jam.run) {
                 return self.mine(it.jam, now);
             },
-            ToHost::Done(it) => if let Some(What::Clear { again }) = self.answered(it.ask, |what| matches!(what, What::Clear { .. } | What::Remove)) {
+            ToHost::Done(it) => if let Some(What::Clear { again }) = self.answered(it.ask, |what| matches!(what, What::Clear { .. } | What::Remove(_))) {
                 return self.cleared(again, now);
             },
             ToHost::Replaced(it) => if self.answered(it.ask, |what| what == What::Replace).is_some() && let Some(run) = self.run.as_mut().filter(|run| run.id == it.run) {
-                (run.generation, run.link) = (it.generation, Some(it.link));
+                (run.generation, run.link, run.replacing) = (it.generation, Some(it.link), false);
                 self.finds.clear();
                 self.looking.clear();
             },
@@ -770,6 +792,8 @@ impl Host {
             cover_for: None,
             credit: None,
             line: Line::Up,
+            shut: BTreeSet::new(),
+            replacing: false,
             quiet_since: it.quiet_ms.map(|left| now.saturating_add(left).saturating_sub(QUIET_MS)),
         });
         self.settle(now)
@@ -796,6 +820,9 @@ impl Host {
         run.revision = run.revision.max(jam.revision);
         run.lasts_until = now.saturating_add(jam.lasts_ms);
         run.line = Line::Up;
+        // Whoever it has there still is there, unless it has yet to answer to that.
+        run.shut.retain(|who| self.asked.iter().any(|asked| asked.what == What::Remove(*who)));
+        run.replacing = self.asked.iter().any(|asked| asked.what == What::Replace);
         self.meet(jam.people);
         self.settle(now)
     }
@@ -833,7 +860,7 @@ impl Host {
                 Vec::new()
             }
             Some(What::Attach) => self.happened(Event::LineGone, now),
-            Some(What::Replace | What::Remove) => {
+            Some(What::Replace | What::Remove(_)) => {
                 self.ask(What::Read, now);
                 Vec::new()
             }
@@ -897,7 +924,7 @@ impl Host {
             return Err(WhyNot::Expired);
         }
         let still = run.line == Line::Up && it.grant == run.grant && it.generation == run.generation && it.revision >= run.from
-            && mode(self.state()) == Some(it.mode) && self.editing.is_none();
+            && mode(self.state()) == Some(it.mode) && self.editing.is_none() && self.lets_in(it.participant);
         if !still {
             return Err(WhyNot::Changed);
         }
@@ -934,7 +961,7 @@ impl Host {
     }
 
     fn search(&mut self, it: app::Search, now: Time) -> Vec<Do> {
-        if !self.run.as_ref().is_some_and(|run| run.id == it.run && run.generation == it.generation) {
+        if !self.run.as_ref().is_some_and(|run| run.id == it.run && run.generation == it.generation) || !self.lets_in(it.participant) {
             return Vec::new();
         }
         // A newer one takes the place of the last, even of what that found and is not yet said.
@@ -974,6 +1001,15 @@ impl Host {
 
     fn is_up(&self) -> bool {
         self.run.as_ref().is_some_and(|run| run.line == Line::Up)
+    }
+
+    /// The host has not sent this guest away.
+    fn lets_in(&self, participant: u64) -> bool {
+        self.run.as_ref().is_some_and(|run| !run.replacing && !run.shut.contains(&participant))
+    }
+
+    fn is_asked(&self, what: What) -> bool {
+        self.asked.iter().any(|asked| asked.what == what)
     }
 
     fn is_silent(&self) -> bool {
