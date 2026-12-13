@@ -44,7 +44,7 @@ pub enum Recorded {
 #[derive(Clone)]
 pub enum Do {
     /// Put these behind the last of the songs queued by hand, as they are: marked, and queued by
-    /// hand. All of them or none; then say [`Host::edited`], before anything else happens.
+    /// hand. All of them or none; then say [`Host::edited`]. [`Host::edits`] says whether it still may.
     Queue(Vec<Song>),
     /// Take the entry with this mark out of the queue, and say [`Host::edited`].
     Take(Mark),
@@ -202,8 +202,8 @@ enum Say {
 enum Editing {
     /// What waited while nothing played goes into the queue that now does.
     Place,
-    Add { op: u64, mark: Mark },
-    Withdraw { op: u64, mark: Mark },
+    Add { op: u64, mark: Mark, until: Time },
+    Withdraw { op: u64, mark: Mark, until: Time },
     Clear { mark: Mark },
 }
 
@@ -460,6 +460,17 @@ impl Host {
         self.player(queue, wants, false, now)
     }
 
+    /// Whether the edit asked for is still to be made: asked by the app at the player, at the
+    /// moment it would make it. A guest's has its time, and is not made after it: say
+    /// [`WhyNot::Expired`].
+    pub fn edits(&self, now: Time) -> bool {
+        match self.editing {
+            Some(Editing::Add { until, .. } | Editing::Withdraw { until, .. }) => now < until,
+            Some(Editing::Place | Editing::Clear { .. }) => true,
+            None => false,
+        }
+    }
+
     /// What became of the edit the last [`Do`] asked for, and the queue after it.
     pub fn edited(&mut self, did: Result<(), WhyNot>, queue: Queue, now: Time) -> Vec<Do> {
         self.take(queue, now);
@@ -467,7 +478,7 @@ impl Host {
         match (self.editing.take(), did) {
             (None, _) => {}
             (Some(Editing::Place), did) => self.unplaced = did.is_err(),
-            (Some(Editing::Add { op, mark }), did) => {
+            (Some(Editing::Add { op, mark, .. }), did) => {
                 // Where it went is asked of the queue, not believed of the app.
                 let placed = !self.requests.is_held(mark) && self.waiting().any(|request| request.mark == mark);
                 match (did, self.requests.of(mark).map(|request| request.pick)) {
@@ -478,7 +489,7 @@ impl Host {
                     }
                 }
             }
-            (Some(Editing::Withdraw { op, mark }), did) => match (did, self.requests.of(mark).map(|request| request.pick)) {
+            (Some(Editing::Withdraw { op, mark, .. }), did) => match (did, self.requests.of(mark).map(|request| request.pick)) {
                 (Ok(()), Some(pick)) => {
                     self.requests.drop(mark);
                     self.answer(Say::Applied(op, pick));
@@ -838,7 +849,7 @@ impl Host {
                     self.answer(Say::Applied(it.op, pick));
                     return Ok(None);
                 }
-                self.editing = Some(Editing::Add { op: it.op, mark });
+                self.editing = Some(Editing::Add { op: it.op, mark, until: it.ends() });
                 Ok(self.requests.of(mark).map(|request| Do::Queue(vec![request.song.clone()])))
             }
             // Whose it is is asked of the number the server gives, never of a name.
@@ -853,7 +864,7 @@ impl Host {
                     self.answer(Say::Applied(it.op, withdraw.pick));
                     return Ok(None);
                 }
-                self.editing = Some(Editing::Withdraw { op: it.op, mark });
+                self.editing = Some(Editing::Withdraw { op: it.op, mark, until: it.ends() });
                 Ok(Some(Do::Take(mark)))
             }
         }

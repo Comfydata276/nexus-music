@@ -1355,6 +1355,29 @@ fn the_host_leans_on_the_server_for_none_of_it() {
     assert_eq!((party.deck.order(), party.host.requests().len()), (before, 19));
 }
 
+/// The app's window may have been busy while the time a guest's change had went by.
+#[test]
+fn an_edit_the_app_comes_to_too_late_is_not_made() {
+    let mut party = Party::alone();
+    let finds = party.finds(1, 1);
+    party.settle();
+    assert!(!party.host.edits(party.rig.now), "none is asked for");
+    let apply = Apply {
+        run: RunId::from_bytes(ALONE), op: 1, grant: 1, generation: 1, participant: 1, name: Label::typed("Sam").unwrap(), mode: Mode::Playing,
+        change: finds[0].clone(), revision: 1 << 30, clock: 0, since_ms: party.rig.now - 100, within_ms: CHANGE_WITHIN_MS,
+    };
+    let todo = party.host.told(ToHost::Apply(apply), party.rig.now);
+    assert!(matches!(todo[..], [Do::Queue(_)]));
+    let last = party.rig.now - 100 + CHANGE_WITHIN_MS;
+    assert!(party.host.edits(party.rig.now) && party.host.edits(last - 1) && !party.host.edits(last));
+    party.rig.now = last;
+    let before = party.deck.facts();
+    let more = party.host.edited(Err(WhyNot::Expired), before, party.rig.now);
+    party.perform(more);
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::Refused(no)) if no.why == WhyNot::Expired));
+    assert!(party.host.requests().is_empty() && !party.host.edits(0));
+}
+
 #[test]
 fn no_forty_first_waits_whoever_asks() {
     let mut party = Party::alone();
