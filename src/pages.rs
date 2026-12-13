@@ -1474,6 +1474,13 @@ fn artist_offline(index: Option<&crate::search::Index>, downloads: &[Song], id: 
     }
 }
 
+impl PageData {
+    pub(crate) fn has_artist_album(&self, title: &str) -> bool {
+        self.shelves.iter().flat_map(|s| &s.cards)
+            .any(|card| card.kind == Kind::Album && crate::musicbrainz::same_words(&card.title, title))
+    }
+}
+
 /// Popular songs, biography and (with requests on) missing albums. The server gets popular
 /// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
 /// on screen long before.
@@ -1498,10 +1505,9 @@ fn missing_albums(name: &str, mbid: &str, page: &PageData) -> Option<ShelfData> 
         None => crate::musicbrainz::artist_albums(&artist.id).ok()?.1.into_iter().map(|album| (album, false)).collect(),
     };
     // What the page already lists is what the library has.
-    let have: Vec<&str> = page.shelves.iter().flat_map(|shelf| &shelf.cards).filter(|card| card.kind == Kind::Album).map(|card| card.title.as_str()).collect();
     let missing: Vec<nexus_core::offer::Offer> = albums
         .into_iter()
-        .filter(|(offer, arrived)| !arrived && !have.iter().any(|title| crate::musicbrainz::same_words(title, &offer.title)))
+        .filter(|(offer, arrived)| !arrived && !page.has_artist_album(&offer.title))
         .map(|(offer, _)| offer)
         .collect();
     if missing.is_empty() {

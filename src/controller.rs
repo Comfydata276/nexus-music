@@ -3812,7 +3812,11 @@ impl Controller {
                             if refreshing_artist
                                 && let Some(shelf) = ctl.page.borrow().shelves.iter().find(|s| s.title == "Not in your library")
                             {
-                                part.shelves.push(shelf.clone());
+                                let mut shelf = shelf.clone();
+                                shelf.cards.retain(|card| !part.has_artist_album(&card.title));
+                                if !shelf.cards.is_empty() {
+                                    part.shelves.push(shelf);
+                                }
                             }
                             ctl.apply_if_changed(part);
                         }
@@ -6620,7 +6624,13 @@ mod artist_revisit {
             label: "Artist".into(), title: "Acacia".into(), about: "Old bio".into(),
             tracks_title: "Popular".into(), tracks_route: "artist-songs:art".into(), tracks_action: "All songs".into(),
             songs: vec![Song { id: "old".into(), title: "Leaves".into(), ..Default::default() }],
-            shelves: vec![ShelfData { title: "Not in your library".into(), ..Default::default() }],
+            shelves: vec![ShelfData {
+                title: "Not in your library".into(),
+                cards: ["HOME", "Still away"].map(|title| CardData {
+                    kind: Kind::Request, title: title.into(), ..Default::default()
+                }).to_vec(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         let key = route.cache_key();
@@ -6636,6 +6646,10 @@ mod artist_revisit {
             let page = ctl.page.borrow();
             let outside = page.shelves.iter().find(|s| s.title == "Not in your library");
             frames.push((page.tracks_title.clone(), page.songs.len(), page.about.clone(), outside.is_some()));
+            if page.shelves.iter().any(|s| s.title == "Albums") && let Some(shelf) = outside {
+                assert!(!shelf.cards.iter().any(|c| c.title == "HOME"), "the newly owned album still has a plus");
+                assert!(shelf.cards.iter().any(|c| c.title == "Still away" || c.title == "New away"));
+            }
             if outside.is_some_and(|s| s.cards.iter().any(|c| c.title == "New away")) {
                 assert_eq!(page.songs[0].id, "new");
                 assert_eq!(page.about, "New bio");
