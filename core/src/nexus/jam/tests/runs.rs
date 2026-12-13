@@ -483,3 +483,63 @@ fn a_cover_is_the_playing_songs_and_said_once() {
     let after = rig.join("Bo");
     assert!(!told(&rig.seen, after.conn).iter().any(|told| matches!(told, ToGuest::Cover(_))));
 }
+
+/// A change is out at the host when its line goes. Whatever comes of it, it is asked for once,
+/// answered once, and the next has a number of its own.
+#[test]
+fn a_change_out_when_the_line_goes_is_done_at_most_once() {
+    // What the host did with the change before it lost its line, and when it says so.
+    for (done, late) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut rig = Rig::new();
+        let mut sam = rig.join("Sam");
+        rig.found(&mut sam, &[1, 2]);
+        rig.pass(1_000, true);
+        rig.seen.clear();
+        rig.add(&mut sam, 1);
+        let sent = rig.applies();
+        assert_eq!(sent.len(), 1);
+        let first = &sent[0];
+
+        rig.fact(Fact::Closed { device: rig.who.device, place: rig.who.place, grace: true });
+        rig.pass(if late { CHANGE_WITHIN_MS } else { 1_000 }, false);
+        // Nothing more goes to a line that is not there, and a change is not asked for again.
+        assert_eq!(rig.applies().len(), 0);
+        assert!(matches!(&rig.add(&mut sam, 2)[..], [ToGuest::Result(told)] if told.n == 2 && told.outcome == Outcome::HostAway));
+
+        rig.who.place = place(2);
+        if done {
+            let pick = Pick { pick: song(9), by: first.participant, title: shown("Found"), artist: shown("Band") };
+            rig.view.picks = Upto::new(vec![pick]).unwrap();
+            rig.view.revision += 1;
+        }
+        rig.seen.clear();
+        let attach = FromHost::Attach(app::Attach { ask: 9, run: rig.run, proof: rig.proof.clone(), view: rig.view.clone() });
+        let ToHost::Attached(attached) = rig.ask(rig.who, attach) else { panic!("attached") };
+        rig.grant = attached.jam.grant;
+        assert_eq!(rig.applies().len(), 0, "not sent again on the new line");
+        // The late word of the old line, on the new one; twice.
+        for again in [false, true] {
+            let (run, view) = (rig.run, rig.view.clone());
+            let answer = if done {
+                FromHost::Applied(app::Applied { run, op: first.op, pick: song(9), view })
+            } else {
+                FromHost::Refused(app::Refused { run, op: first.op, why: WhyNot::Expired, view: None })
+            };
+            rig.host(answer);
+            let wanted = if again { vec![] } else { vec![if done { Outcome::Added } else { Outcome::Changed }] };
+            assert_eq!(outcomes(&told(&rig.seen, sam.conn)), wanted, "{done} {late} {again}");
+            rig.seen.clear();
+        }
+        // Pressed again by its number, it is what it was; and the next has the next number.
+        let (run, generation) = (rig.run, sam.welcome.generation);
+        let repeat = rig.say(sam.conn, FromGuest::Add(guest::Add { n: 1, run, generation, handle: handle(1) }));
+        assert_eq!(outcomes(&repeat), [if done { Outcome::Added } else { Outcome::Changed }]);
+        assert_eq!(rig.applies().len(), 0);
+        rig.pass(6_000, true);
+        rig.add(&mut sam, 2);
+        let next = rig.applies();
+        assert_eq!(next.iter().map(|apply| (apply.op, apply.grant)).collect::<Vec<_>>(), [(first.op + 1, rig.grant)]);
+        rig.do_it(&next[0]);
+        assert_eq!((outcomes(&told(&rig.seen, sam.conn)), rig.view.picks.len()), (vec![Outcome::Added], 1 + usize::from(done)));
+    }
+}
