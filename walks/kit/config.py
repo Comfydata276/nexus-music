@@ -31,6 +31,7 @@ class Run:
         "NEXUS_WALKS_DIR", Path.home() / ".cache" / "nexus-walks")))
     server_image: str = ""
     wine_image: str = "nexus-music-w7b-wine:local"
+    jams: bool = False      # the backend offers Jams, and the front passes /jam/ (walks/jam/hosting.py)
     run_dir: Path = None    # one run's folder: its servers' logs, controls and evidence go there
 
     # -- ports (all on loopback) -------------------------------------------------------

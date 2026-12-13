@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""The app itself hosting a Jam: one or two copies of the Windows app under Wine, on one account,
+against the walk kit's servers with `NEXUS_JAMS=on` and the very proxy block `server/README.md`
+gives, with scripted guests and (with `--chromium`) the guests' page in a real browser.
+
+    walks/jam/hosting.py --windows <portable exe, one-host> [--image <backend image>]
+        [--only <scene>,…] [--shots <folder>] [--chromium <binary>] [--keep] | --down
+
+Every person, song and address is made up. Each scene starts with the Jam ended and says PASS or
+FAIL; what the host's line carried is in `<walk folder>/state/evidence/live.jsonl`."""
+import argparse
+import asyncio
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "kit")]
+import library  # noqa: E402
+import rig  # noqa: E402
+from config import NEXUS_HOST, Run  # noqa: E402
+from people import Guest, until  # noqa: E402
+from windows import Windows, until_true, wait_for  # noqa: E402
+from wire import Front  # noqa: E402
+
+LONG_SONG = "The Long Road Home Through the Valley of Small Hours and Other Unfinished Business (Live at the Old Boathouse)"
+LONG_ARTIST = "The Extraordinarily Long Winded Ensemble of Upper Marrow Lane and Friends"
+LONG_NAME = "Wilhelmina Featherstoneh"   # (the most a guest may type: 24)
+library.ALBUMS.append((LONG_ARTIST, "Long Names", 2021, [(LONG_SONG, 120, 1175), ("Short One", 120, 1318)]))
+# What no guest is ever to be sent (the names of the albums; the PC's and the account's).
+PRIVATE = ["Long Hours", "Copper Rooms", "Glasswork", "Long Names", "Porch", "Kitchen", "Wren", "wren@example.org", "tester"]
+
+
+class Copy(Windows):
+    """A copy of the app, with a hand for its Jam panel."""
+
+    def __init__(self, run, exe, label, name, number):
+        super().__init__(run, exe, label, name)
+        self.display = f":{run.base // 10 + number}"
+        self.size = (1143, 746)
+
+    def resize(self, width, height):
+        super().resize(width, height)
+        self.size = (width, height)
+
+    def panel_at(self):
+        """The panel's place on the screen: left, top, width, height."""
+        left, (width, height) = self.PLACE[0], self.size
+        return left + width - 308, self.PLACE[1] + 36, 308, height - 36 - 96
+
+    def asks(self, question):
+        """The question in the middle of the window is this one."""
+        left, top, (width, height) = *self.PLACE, self.size
+        wanted = question.casefold().replace(" ", "")
+        return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel((left + width // 2 - 220, top, 440, height)))
+
+    def panel(self, place=None):
+        """The panel's words, row by row: [(text, x, y, words)], read at twice the size and in
+        two ways: its scattered words, and as one page, which alone sees the main button's."""
+        left, top, width, height = place or self.panel_at()
+        rows = {}
+        image = self.cmd("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", "-colorspace", "Gray",
+                         "-negate", "-resize", "200%", "png:-", check=False).stdout
+        for way in ("11", "6"):
+            said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", way, "tsv"], input=image, capture_output=True).stdout.decode()
+            for word in csv.DictReader(io.StringIO(said), delimiter="\t"):
+                if (word.get("text") or "").strip() and float(word["conf"]) > 30:
+                    key = (way, word["block_num"], word["par_num"], word["line_num"])
+                    x, y, w, h = (int(word[k]) // 2 for k in ("left", "top", "width", "height"))
+                    rows.setdefault(key, []).append((x, y, w, h, word["text"].strip()))
+        found = []
+        for words in rows.values():
+            found.append((" ".join(w[4] for w in words), left + (words[0][0] + words[-1][0] + words[-1][2]) // 2,
+                          top + sum(w[1] + w[3] // 2 for w in words) // len(words), words))
+        found.sort(key=lambda row: row[2])
+        if place is None and not any("code" in row[0].casefold() for row in found) and any("https" in row[0].casefold() for row in found):
+            # (The squares of the code can spoil the reading of all about them: read without them.)
+            found = self.panel((left, top, width, min(height, 275)))
+        return found
+
+    def says(self, text):
+        wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then)
+        return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel())
+
+    def find(self, text, nth=0):
+        """Where these words stand in the panel."""
+        left = self.panel_at()[0]
+        places = []
+        for _, _, y, words in self.panel():
+            said = [w[4].casefold().strip(".,:") for w in words]
+            wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
+            for at in range(len(said)):
+                end = next((end for end in range(at, len(said)) if re.fullmatch(re.escape(wanted) + r"[\d!il|]*", "".join(said[at:end + 1]))), None)
+                if end is not None:
+                    places.append((left + (words[at][0] + words[end][0] + words[end][2]) // 2, y))
+        places.sort(key=lambda place: (place[1], place[0]))
+        # (The two readings' places of one word are a pixel or two apart.)
+        places = [place for at, place in enumerate(places) if not any(abs(place[0] - old[0]) < 12 and abs(place[1] - old[1]) < 8 for old in places[:at])]
+        return places[nth] if nth < len(places) else None
+
+    def press(self, text, seconds=8, nth=0):
+        place = wait_for(lambda: self.find(text, nth), seconds, 0.5)
+        assert place, f"no {text!r} in the panel: {[row[0] for row in self.panel()]}"
+        self.note(f"click {place} {text}")
+        self.cmd("xdotool", "mousemove", *place, "click", "1")
+        time.sleep(0.6)
+
+    def side(self, text):
+        place = wait_for(lambda: self.words(text, box=(0, 30, 260, 780)), 8, 0.5)
+        assert place, f"no {text!r} in the side bar"
+        self.click(place, text)
+        time.sleep(0.6)
+
+    def look(self, path):
+        self.shot(path)
+
+
+def same(got, wanted, what):
+    assert got == wanted, f"{what}: {got!r}, not {wanted!r}"
+
+
+class House:
+    def __init__(self, run, exe, shots):
+        self.run, self.shots, self.figures = run, shots, {}
+        self.pc, self.pc2 = Copy(run, exe, "pc", "Porch", 0), Copy(run, exe, "pc2", "Kitchen", 1)
+        self.front = Front(NEXUS_HOST, run.nexus_front, run.tls / "front.pem")
+        self.guests = []
+
+    # ---- what the line carried ----------------------------------------------------------------
+    def jam_words(self, side, since=0.0):
+        """(when, word, what) of each Jam message on the hosts' lines, "up" from the app."""
+        path, found = self.run.evidence / "live.jsonl", []
+        for line in path.read_text().splitlines() if path.exists() else ():
+            row = json.loads(line)
+            if row["event"] == "jam" and row["side"] == side and row["time"] >= since:
+                (word, what), = [pair for pair in row["said"].items() if pair[0] != "v"]
+                found.append((row["time"], word, what))
+        return found
+
+    async def link(self, since):
+        def told():
+            return next((what["link"] for _, word, what in reversed(self.jam_words("down", since)) if word in ("started", "replaced")), None)
+        return await until("a link", told, 15)
+
+    # ---- who is there --------------------------------------------------------------------------
+    async def guest(self, link, name):
+        guest = await Guest(self.front, link).join(name)
+        send = guest.line.send
+
+        async def unhurried(said):
+            """(A fifth message in a second would close it: no person is so quick.)"""
+            await asyncio.sleep(0.3)
+            await send(said)
+        guest.line.send = unhurried
+        self.guests.append(guest)
+        return guest
+
+    def let_go(self):
+        for guest in self.guests:
+            guest.close()
+        self.guests.clear()
+
+    async def wants(self, guest, title, others=()):
+        """`guest` asks for a song by its title; what it was told. Times the others' seeing it."""
+        found = await guest.search(title[:50])
+        handle = next(song["handle"] for song in found if song["title"] == title)
+        began = time.monotonic()
+        said = await guest.add(handle)
+        if said == "added":
+            for other in (guest, *others):
+                await until("the pick shown", lambda: any(p["title"] == title and p["by"] == guest.me for p in other.view["picks"]), 4)
+            self.figures.setdefault("ask to shown, s", []).append(round(time.monotonic() - began, 2))
+        return said
+
+    def picture(self, copy, name):
+        if self.shots:
+            copy.shot(self.shots / f"{name}-{copy.size[0]}x{copy.size[1]}.png")
+
+    def both_sizes(self, copy, name):
+        for size in ((820, 560), (1143, 746)):
+            copy.resize(*size)
+            self.picture(copy, name)
+
+    # ---- at the app -----------------------------------------------------------------------------
+    def opens(self, copy):
+        """The panel, if it is not open already (its entry in the side bar closes it again)."""
+        for words in ("Before you start", "Requests"):
+            if copy.says(words):
+                return
+        copy.side("Jam")
+
+    async def starts(self, copy, hide=True):
+        """Opens the panel and starts a Jam: its link."""
+        began = time.time()
+        self.opens(copy)
+        copy.press("Start a Jam")
+        link = await self.link(began)
+        assert until_true(lambda: copy.says("Hide code") or copy.says("Show code"), 8), "no Share panel: " + str([row[0] for row in copy.panel()])
+        if hide:
+            copy.press("Hide code")   # (the code's squares spoil the reading of the words about it)
+        return link
+
+    def emptied(self, copy):
+        """With nothing on and nothing queued: quit and started again without its queue, if it has one
+        (nor the songs it keeps, which it would play with no server)."""
+        if not copy.sounding(1.5) and not self.queue(copy):
+            return
+        copy.close()
+        for path in (copy.profile() / "config").glob("queue-*.json"):
+            path.unlink()
+        shutil.rmtree(copy.profile() / "cache" / "songs", ignore_errors=True)
+        copy.start(keep_home=True)
+        assert until_true(lambda: copy.words("Albums"), 60), "not in after the start"
+        assert not copy.sounding(1.5)
+
+    def ends(self, copy):
+        copy.press("End")
+        self.agree(copy, "End Jam", "End this")
+        assert until_true(lambda: copy.says("Before you start"), 8), "the panel still shows a Jam"
+
+    def agree(self, copy, button, question):
+        assert wait_for(lambda: copy.asks(question), 8, 0.5), f"no question before {button!r}"
+        self.picture(copy, "question-" + button.lower().replace(" ", "-"))
+        # (The question opens with the keyboard on Cancel.)
+        copy.key("Tab")
+        copy.key("Return", button)
+        time.sleep(1)
+
+    def board(self, guest):
+        return (guest.view["state"], (guest.view["now"] or {}).get("title"), [pick["title"] for pick in guest.view["picks"]])
+
+    async def shows(self, guest, wanted, what, seconds=12):
+        try:
+            await until(what, lambda: self.board(guest) == wanted, seconds)
+        except AssertionError:
+            same(self.board(guest), wanted, what)
+
+    async def sounds(self, copy, title, seconds=20):
+        assert await asyncio.to_thread(until_true, lambda: copy.song() == title, seconds), f"{copy.device_name} plays {copy.song()!r}, not {title!r}"
+
+    def queue(self, copy):
+        titles, at = copy.queue() or ([], 0)
+        return titles[at:]
+
+    async def queued(self, copy, wanted, what, seconds=10):
+        assert await asyncio.to_thread(until_true, lambda: self.queue(copy) == wanted, seconds), f"{what}: {self.queue(copy)}, not {wanted}"
+
+
+SCENES = []
+
+
+def scene(work):
+    SCENES.append(work)
+    return work
+
+
+@scene
+async def begun_in_silence(h):
+    """Nothing plays anywhere: what is asked for waits, and the first is played by a press."""
+    pc = h.pc
+    h.opens(pc)
+    h.both_sizes(pc, "1-start")
+    link = await h.starts(pc, hide=False)
+    pc.resize(820, 560)
+    h.picture(pc, "2-share")
+    pc.press("Show code")
+    h.picture(pc, "2-share-code")
+    pc.press("Hide code")
+    pc.resize(1143, 746)
+    h.picture(pc, "2-share")
+    pc.press("Hide code")
+    jo, long = await h.guest(link, "Jo"), await h.guest(link, LONG_NAME)
+    same(h.board(jo), ("waiting", None, []), "at first")
+    same([await h.wants(jo, title, [long]) for title in ("Glass Lantern", "Hour Two")], ["added"] * 2, "two songs")
+    same(await h.wants(long, LONG_SONG, [jo]), "added", "a long title")
+    assert not pc.sounding(1.5), "it began by itself"
+    pc.press("Requests")
+    assert pc.says("Play first request") and pc.says("Glass Lantern")
+    h.both_sizes(pc, "3-requests-waiting")
+    pick = next(p["pick"] for p in jo.view["picks"] if p["title"] == "Hour Two")
+    same((await long.withdraw(pick), await jo.withdraw(pick)), ("not_yours", "withdrawn"), "taken back by another, and by who asked")
+    assert until_true(lambda: not pc.says("Hour Two"), 4), "it is still in the panel"
+    pc.press("People")
+    h.both_sizes(pc, "4-people")
+    pc.press("Requests")
+    began = time.monotonic()
+    pc.press("Play first request")
+    await h.sounds(pc, "Glass Lantern")
+    took = time.monotonic() - began
+    await h.shows(jo, ("playing", "Glass Lantern", [LONG_SONG]), "the first played")
+    same(jo.view["now"]["by"], jo.me, "whose it is")
+    await h.queued(pc, ["Glass Lantern", LONG_SONG], "the queue")
+    h.both_sizes(pc, "5-requests-playing")
+    pc.key("Escape")
+    pc.key("ctrl+Right", "next")
+    await h.shows(jo, ("playing", LONG_SONG, []), "the second")
+    same(jo.view["now"]["by"], long.me, "whose it is")
+    h.picture(pc, "6-closed-hosting")
+    h.opens(pc)
+    h.ends(pc)
+    await until("told", lambda: jo.closed and long.closed)
+    same([guest.over["why"] for guest in (jo, long)], ["ended"] * 2, "why")
+    assert pc.sounding(1), "the music stopped with the Jam"
+    return f"silent till pressed ({took:.1f} s to the sound, the press and the reading in it); a withdrawn one not played; the music goes on after the end"
+
+
+@scene
+async def a_change_of_music(h):
+    """The host puts on other albums, here and from the other PC, while songs are asked for."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    jo, lee = await h.guest(link, "Jo"), await h.guest(link, "Lee")
+    await h.shows(jo, ("playing", "Hour One", []), "what plays, and nothing of what comes")
+    same([await h.wants(jo, "Copper Two", [lee]), await h.wants(lee, "Glass Harbour", [jo]), await h.wants(jo, "Copper Two")],
+         ["added", "added", "already_waiting"], "asked for")
+    await h.queued(pc, ["Hour One", "Copper Two", "Glass Harbour", "Hour Two", "Hour Three", "Hour Four"], "before the rest of the album")
+    # Another album, in which one of them comes again by itself.
+    await asyncio.to_thread(pc.play_album, "Copper Rooms")
+    await h.sounds(pc, "Copper One")
+    await h.queued(pc, ["Copper One", "Copper Two", "Glass Harbour", "Copper Two", "Copper Three", "Copper Four", "Copper Five"], "carried")
+    await h.shows(lee, ("playing", "Copper One", ["Copper Two", "Glass Harbour"]), "carried")
+    # From the other PC, which plays on this one.
+    await asyncio.to_thread(h.pc2.play_album, "Glasswork")
+    await h.sounds(pc, "Glass Harbour")
+    await h.shows(lee, ("playing", "Glass Harbour", ["Copper Two"]), "a queue that begins with a request is that request")
+    same(lee.view["now"]["by"], lee.me, "whose it is")
+    await h.queued(pc, ["Glass Harbour", "Copper Two", "Glass Lantern", "Glass Meadow"], "from the other PC")
+    assert not h.pc2.sounding()
+    pick = lee.view["picks"][0]["pick"]
+    same((await lee.withdraw(pick), await jo.withdraw(pick)), ("not_yours", "withdrawn"), "taken back after it was carried")
+    await h.queued(pc, ["Glass Harbour", "Glass Lantern", "Glass Meadow"], "taken back")
+    # Shuffled, with two waiting.
+    same([await h.wants(jo, "Hour Three", [lee]), await h.wants(lee, "Copper Five", [jo])], ["added"] * 2, "two more")
+    pc.key("Escape")
+    pc.click((487, 703), "shuffle")   # (in the player bar, above the strip)
+    await asyncio.sleep(3)
+    same(h.queue(pc)[:3], ["Glass Harbour", "Hour Three", "Copper Five"], "shuffled")
+    pc.key("ctrl+Right", "next")
+    await h.sounds(pc, "Hour Three")
+    await h.shows(jo, ("playing", "Hour Three", ["Copper Five"]), "its turn")
+    # Nothing a guest was sent tells of more than that.
+    told = json.dumps([guest.said for guest in (jo, lee)])
+    ids = set(rig.song_ids(h.run).values())
+    leaks = [word for word in (*PRIVATE, *ids, "Hour Four", "Glass Meadow") if word in told]
+    same(leaks, [], "told to a guest")
+    h.opens(pc)
+    h.ends(pc)
+    return "two in order through an album put on here, one from the other PC and a shuffle; one taken back after; nothing private told"
+
+
+@scene
+async def begun_beside_a_paused_queue(h):
+    """The host has an album paused since the app's last run: guests are told nothing of it, and what they ask for goes
+    behind its song when it goes on. Then, paused again, another PC begins to play by itself."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    pc.key("space", "pause")
+    assert until_true(lambda: not pc.sounding(1), 8), "not paused"
+    await asyncio.sleep(2)
+    await asyncio.to_thread(pc.close)
+    await asyncio.to_thread(pc.start, keep_home=True)
+    assert until_true(lambda: pc.words("Albums"), 60), "not in after the start"
+    same(h.queue(pc), ["Hour One", "Hour Two", "Hour Three", "Hour Four"], "the album it had")
+    link, began = await h.starts(pc), time.time()
+    jo = await h.guest(link, "Jo")
+    same(h.board(jo), ("waiting", None, []), "at first")
+    same([await h.wants(jo, "Hour One"), await h.wants(jo, "Copper Two")], ["added"] * 2, "asked for, one of them the song that is paused")
+    assert not pc.sounding(1.5), "it began by itself"
+    same([word for word in ("Hour Two", "Hour Three", "Long Hours") if word in json.dumps(jo.said)], [], "told of the paused album")
+    pc.key("Escape")
+    pc.key("space", "on")
+    await h.sounds(pc, "Hour One")
+    await h.queued(pc, ["Hour One", "Hour One", "Copper Two", "Hour Two", "Hour Three", "Hour Four"], "behind the song it goes on with")
+    await h.shows(jo, ("playing", "Hour One", ["Hour One", "Copper Two"]), "playing now")
+    pc.key("space", "pause")
+    await until("shown paused", lambda: jo.view["now"] and not jo.view["now"]["sounding"], 8)
+    # A PC that plays by itself while this one is paused takes the account's music with it.
+    h.pc2.close_connect()
+    await asyncio.to_thread(h.pc2.connect, "This computer")
+    if not await asyncio.to_thread(until_true, lambda: h.pc2.sounding(1), 6):
+        h.pc2.close_connect()
+        await asyncio.to_thread(h.pc2.play_album, "Glasswork")
+    await until("told", lambda: jo.closed, 20)
+    same((jo.over["why"], [what["why"] for _, word, what in h.jam_words("down", began) if word == "over"]), ("ended", ["other_device"]), "why, to a guest and to the host")
+    h.pc2.close_connect()
+    return "nothing told of the paused album; both behind the song it went on with; ended when the other PC took over"
+
+
+@scene
+async def a_request_that_will_not_begin(h):
+    """The music server refuses the songs: each is skipped as any song is, with the reason, and the
+    last, on which the player stands, goes on waiting and can be taken back."""
+    pc = h.pc
+    link = await h.starts(pc)
+    jo, lee = await h.guest(link, "Jo"), await h.guest(link, "Lee")
+    same([await h.wants(jo, "Glass Lantern", [lee]), await h.wants(lee, "Copper Two", [jo])], ["added"] * 2, "asked for")
+    refuse = h.run.controls / "refuse-stream"
+    refuse.touch()
+    try:
+        pc.press("Requests")
+        pc.press("Play first request")
+        await until("a go at it", lambda: any(word == "view" and view["state"] == "changing" for _, word, view in jo.said), 10)
+        await h.shows(jo, ("waiting", None, ["Copper Two"]), "the first is skipped, the last waits", 60)
+        h.picture(pc, "5-would-not-begin")   # (the reason is on it, in dark words the reader does not see)
+        assert pc.says("Play first request") and not pc.says("Glass Lantern"), str([row[0] for row in pc.panel()])
+        same(await lee.withdraw(lee.view["picks"][0]["pick"]), "withdrawn", "the one the player stands on, by who asked for it")
+        await h.shows(jo, ("waiting", None, []), "none waits")
+    finally:
+        refuse.unlink()
+    same(await h.wants(jo, "Copper Two", [lee]), "added", "asked for again")
+    pc.press("Play first request")
+    await h.sounds(pc, "Copper Two")
+    await h.shows(jo, ("playing", "Copper Two", []), "and it plays")
+    h.ends(pc)
+    return "refused by the music server the first is skipped and the last goes on waiting, can be taken back, and asked for again it plays"
+
+
+@scene
+async def keys_held_beside_guests(h):
+    """The volume of this PC held from the other one, while guests search and ask."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    guests = [await h.guest(link, f"Guest {number}") for number in range(5)]
+    began, said = time.time(), []
+    pc2.click((560, 300), "the window")
+    pc2.key("Escape")
+    stop = asyncio.Event()
+
+    async def hold():
+        while not stop.is_set():
+            for key in ("Down", "Up"):
+                pc2.cmd("xdotool", "keydown", f"ctrl+{key}", check=False)
+                await asyncio.sleep(2.5)
+                pc2.cmd("xdotool", "keyup", f"ctrl+{key}", check=False)
+                await asyncio.sleep(0.2)
+    holding = asyncio.create_task(hold())
+    try:
+        songs = ("Copper Two", "Copper Three", "Glass Harbour", "Glass Lantern", "Glass Meadow")
+        for _ in range(3):
+            said += await asyncio.gather(*(h.wants(guest, title) for guest, title in zip(guests, songs)))
+            await asyncio.sleep(4)
+    finally:
+        stop.set()
+        await holding
+    same(said[:5], ["added"] * 5, "asked for at once")
+    assert set(said) <= {"added", "already_waiting"}, said
+    most, own, jams = busiest(h.run, began)
+    assert most <= 20 and own >= 5, f"{most} in a second, {own} of them the line's own"
+    assert not any(word == "over" for _, word, _ in h.jam_words("down", began)), "the Jam ended"
+    h.figures["held keys: the busiest second"] = {"all": most, "the line's own": own, "the Jam's": jams, "searches tried again": sum(guest.turned_away for guest in guests)}
+    h.ends(pc)
+    return f"{most} messages in the busiest second of either line ({own} the most of the line's own, {jams} of the Jam's); nobody lost, five songs asked for at once all added"
+
+
+@scene
+async def the_music_moved_away(h):
+    """The device chooser asks first, and the Jam ends with the move."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+    same(await h.wants(jo, "Copper Two"), "added", "asked for")
+    pc.key("Escape")
+    await asyncio.to_thread(pc.connect, "Kitchen")
+    place = wait_for(lambda: pc.words("Move the"), 8, 0.5)
+    assert place, "it did not ask"
+    h.picture(pc, "7-move-question")
+    pc.key("Return", "Cancel (the first)")
+    await asyncio.sleep(3)
+    assert pc.sounding(1) and not jo.closed, "Cancel moved it"
+    await asyncio.to_thread(pc.connect, "Kitchen")
+    h.agree(pc, "Move and end Jam", "Move the")
+    await until("told", lambda: jo.closed, 15)
+    same(jo.over["why"], "ended", "why (the host said so)")
+    await h.sounds(h.pc2, "Hour One")
+    assert until_true(lambda: not pc.sounding(1), 8), "both play"
+    await h.queued(h.pc2, ["Hour One", "Copper Two", "Hour Two", "Hour Three", "Hour Four"], "the queue went along")
+    h.picture(pc, "8-moved")
+    pc.close_connect()
+    # And here the music is elsewhere now.
+    h.opens(pc)
+    assert until_true(lambda: pc.says("Choose a device"), 8), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "9-elsewhere")
+    pc.key("Escape")
+    await asyncio.to_thread(pc.connect, "This computer")
+    await h.sounds(pc, "Hour One")
+    pc.close_connect()
+    # Taken from the other PC, which knows nothing of a Jam and asks nothing.
+    link, began = await h.starts(pc), time.time()
+    jo = await h.guest(link, "Jo")
+    h.pc2.close_connect()
+    await asyncio.to_thread(h.pc2.connect, "This computer")
+    await until("told", lambda: jo.closed, 15)
+    same((jo.over["why"], [what["why"] for _, word, what in h.jam_words("down", began) if word == "over"]), ("ended", ["other_device"]), "why, to a guest and to the host")
+    await h.sounds(h.pc2, "Hour One")
+    h.pc2.close_connect()
+    h.picture(pc, "9-taken")
+    h.pc2.key("space", "pause")
+    return ("asked first, Cancel leaves all as it is, moved it ends for the guests; then the panel offers the device chooser; "
+            "taken from the other PC it ends too, and says why")
+
+
+@scene
+async def people_and_links(h):
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    link = await h.starts(pc)
+    jo, twin, long = [await h.guest(link, name) for name in ("Jo", "Jo", LONG_NAME)]
+    same(await h.wants(jo, "Copper Two", [long]), "added", "asked for")
+    pc.press("People")
+    h.both_sizes(pc, "10-people-three")
+    pc.press("Remove")
+    await until("removed", lambda: jo.closed)
+    same((jo.over["why"], twin.closed, long.closed), ("removed", False, False), "who went")
+    same(h.board(twin)[2], ["Copper Two"], "what they asked for stays")
+    began = time.time()
+    pc.press("Replace link")
+    h.agree(pc, "Replace link", "Replace the")
+    await until("all out", lambda: twin.closed and long.closed)
+    same({guest.over["why"] for guest in (twin, long)}, {"link_replaced"}, "why")
+    new = await h.link(began)
+    same((await h.front.ask("GET", link[len(h.front.origin):]))[0], 404, "the old link")
+    again = await h.guest(new, "Jo")
+    await h.shows(again, ("playing", "Hour One", ["Copper Two"]), "with the new link")
+    pc.press("Requests")
+    pc.press("Copper Two")      # (the pointer on the row shows its ×)
+    h.picture(pc, "11-request-hover")
+    h.ends(pc)
+    return "one removed by the button, the rest by a new link; the old is 404, the request stays, a new guest comes in by the new link"
+
+
+@scene
+async def the_line_away(h):
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+    same(await h.wants(jo, "Copper Two"), "added", "asked for")
+    began = time.time()
+    subprocess.run(["systemctl", "--user", "restart", h.run.name("tap") + ".service"], check=True)
+    await until("back with the same Jam", lambda: any(word == "attached" for _, word, _ in h.jam_words("down", began)), 10)
+    await h.shows(jo, ("playing", "Hour One", ["Copper Two"]), "as it was")
+    same(await h.wants(jo, "Copper Three"), "added", "and asked again")
+    # Gone for longer than ten seconds it is over, and says so.
+    (h.run.controls / "refuse-pc").touch()
+    subprocess.run(["systemctl", "--user", "restart", h.run.name("tap") + ".service"], check=True)
+    gone = time.monotonic()
+    try:
+        await asyncio.sleep(3)
+        h.picture(pc, "12-away")
+        await until("over", lambda: jo.closed, 20)
+        took = time.monotonic() - gone
+        assert until_true(lambda: pc.says("Before you start"), 15), str([row[0] for row in pc.panel()])
+        h.picture(pc, "13-host-lost")
+    finally:
+        (h.run.controls / "refuse-pc").unlink()
+    assert pc.sounding(1), "the music stopped"
+    return f"a second away and it is as it was; away for good the guests hear after {took:.0f} s, and the music goes on"
+
+
+@scene
+async def offline_and_quit(h):
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+    began = time.monotonic()
+    pc.key("Escape")
+    pc.key("alt+F4", "quit")
+    await until("told", lambda: jo.closed, 20)
+    took = time.monotonic() - began
+    same(jo.over["why"], "ended", "why")
+    same((await h.front.ask("GET", link[len(h.front.origin):]))[0], 404, "its link")
+    assert until_true(lambda: not pc.running(), 30), "it is still running"
+    pc.start(keep_home=True)
+    assert until_true(lambda: pc.words("Albums"), 60), "not in after the start"
+    h.opens(pc)
+    assert until_true(lambda: pc.says("Before you start"), 10), "a Jam after a start"
+    return f"the guests are told {took:.1f} s after Alt+F4, the link is gone, and the app started again has no Jam"
+
+
+@scene
+async def the_window_held(h):
+    """Guests are answered while the window asks a question, is dragged and is put away."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    link, began = await h.starts(pc), time.time()
+    jo = await h.guest(link, "Jo")
+    pc.press("End")
+    assert wait_for(lambda: pc.asks("End this"), 8, 0.5)
+    same(await h.wants(jo, "Copper Two"), "added", "with a question open")
+    pc.key("Escape")
+    await asyncio.sleep(1)
+    pc.cmd("xdotool", "mousemove", "250", "36", "mousedown", "1")
+    try:
+        for step in range(8):
+            pc.cmd("xdotool", "mousemove", str(252 + step * 6), str(37 + step * 4))
+        moved = (pc.window() or (0, 0, 0))[1:3] != pc.PLACE
+        same(await h.wants(jo, "Copper Three"), "added", "while it is dragged")
+        await asyncio.sleep(12)   # (a pulse goes every ten seconds, and the server waits no longer)
+        same(await h.wants(jo, "Copper Four"), "added", "and dragged on")
+    finally:
+        pc.cmd("xdotool", "mouseup", "1")
+    pc.pin()
+    window = pc.window()[0]
+    pc.cmd("xdotool", "windowunmap", window)
+    try:
+        await asyncio.sleep(12)
+        same(await h.wants(jo, "Glass Harbour"), "added", "with no window to be seen")
+    finally:
+        pc.cmd("xdotool", "windowmap", window)
+    await h.shows(jo, ("playing", "Hour One", ["Copper Two", "Copper Three", "Copper Four", "Glass Harbour"]), "all of them")
+    assert not any(word == "over" for _, word, _ in h.jam_words("down", began)), "the Jam ended"
+    await asyncio.sleep(1)
+    h.opens(pc)
+    h.ends(pc)
+    return f"four asked for and added: with a question open, {'while dragged' if moved else 'with its title bar held (it did not move: no window manager here)'}, after 12 s of that, and after 12 s unseen"
+
+
+@scene
+async def offline_mode(h):
+    """Offline mode, pressed while a Jam is on: it is over here at once, and no way into one is offered."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+
+    def switch(on):
+        def shown():
+            return pc.words("Settings", box=(260, 40, 600, 130))
+        if not shown():
+            pc.click((974, 32), "Settings")
+        assert wait_for(shown, 8, 0.5), "no Settings"
+        pc.click((594, 154), "Storage")   # (the chips are not always read)
+        time.sleep(1)
+        pc.click((789, 231), "Offline mode")   # (the first row's switch)
+        assert until_true(lambda: pc.settings().get("offline") is on, 10), "it did not switch"
+    await asyncio.to_thread(switch, True)
+    pressed = time.monotonic()
+    await until("told", lambda: jo.closed, 25)
+    told = time.monotonic() - pressed
+    await asyncio.sleep(2)
+    h.opens(pc)
+    h.picture(pc, "15-offline")
+    pc.press("Start a Jam")
+    await asyncio.sleep(1)
+    h.picture(pc, "15-offline-start")
+    assert not pc.says("Requests"), "a Jam begun offline"
+    pc.key("Escape")
+    await asyncio.to_thread(switch, False)
+    h.opens(pc)
+    assert until_true(lambda: pc.says("Start a Jam"), 30), str([row[0] for row in pc.panel()])
+    return f"the guests hear {max(told, 0):.0f} s after the press; none can be begun while offline; off again, one can"
+
+
+@scene
+async def seen_by_a_phone(h):
+    """The guests' own page in a real browser, beside a scripted guest, with the app as host."""
+    if not h.chromium:
+        return "NOT RUN: no --chromium"
+    from playwright.async_api import async_playwright
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Names")
+    link = await h.starts(pc)
+    async with async_playwright() as play:
+        browser = await play.chromium.launch(executable_path=h.chromium, args=[
+            f"--host-resolver-rules=MAP {NEXUS_HOST} 127.0.0.1, EXCLUDE localhost", "--no-sandbox"])
+        context = await browser.new_context(ignore_https_errors=True, viewport={"width": 360, "height": 640})
+        page = await context.new_page()
+        await page.goto(link)
+        await page.get_by_label("Your name").fill("Ottoline")
+        await page.get_by_role("button", name="Join").click()
+        await page.get_by_text("You're in the Jam as").first.wait_for(timeout=8000)
+        await page.get_by_text(LONG_SONG[:40]).first.wait_for(timeout=8000)
+        jo = await h.guest(link, "Jo")
+        same(await h.wants(jo, "Copper Two"), "added", "asked for")
+        await page.get_by_text("Copper Two").first.wait_for(timeout=4000)
+        pc.press("People")
+        assert pc.says("Ottoline"), str([row[0] for row in pc.panel()])
+        if h.shots:
+            await page.screenshot(path=str(h.shots / "14-page.png"))
+        await asyncio.to_thread(pc.play_album, "Copper Rooms")
+        await page.get_by_text("Copper One").first.wait_for(timeout=15000)
+        wide = await page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
+        assert not wide, "the page is wider than the phone"
+        h.opens(pc)
+        h.ends(pc)
+        await page.get_by_text("ended").first.wait_for(timeout=8000)
+        await browser.close()
+    return "joined, saw the song, a request and a change of album, and the end"
+
+
+async def main():
+    words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    words.add_argument("--windows", type=Path)
+    words.add_argument("--image", default="")
+    words.add_argument("--only", default="")
+    words.add_argument("--shots", type=Path)
+    words.add_argument("--chromium", default="")
+    words.add_argument("--keep", action="store_true", help="leave it all up (and --only again finds it so)")
+    words.add_argument("--down", action="store_true")
+    asked = words.parse_args()
+    slice_name = os.environ.get("NEXUS_SLICE", "jam")
+    run = Run(slice=slice_name, root=Path.home() / ".cache" / f"nexus-walk-hosting-{slice_name}", server_image=asked.image, jams=True)
+    run.run_dir = run.root / "state"
+    house = House(run, asked.windows or Path("none"), asked.shots)
+    house.chromium = asked.chromium
+    rows = []
+
+    def down():
+        for copy in (house.pc, house.pc2):
+            copy.close()
+        rig.down(run)
+        shutil.rmtree(run.homes, ignore_errors=True)
+    if asked.down:
+        down()
+        return 0
+    if asked.shots:
+        asked.shots.mkdir(parents=True, exist_ok=True)
+    try:
+        if house.pc.running():
+            house.pc.attach(), house.pc2.attach()
+        else:
+            rig.down(run)
+            rig.up(run)
+            (run.controls / "every-frame").touch()
+            for copy in (house.pc, house.pc2):
+                copy.start()
+                copy.sign_in()
+                assert until_true(lambda: (copy.library_copy() or (0,))[0] == sum(1 for _ in library.songs()), 90), f"{copy.device_name} has no library"
+        wanted = set(filter(None, asked.only.split(",")))
+        for work in SCENES:
+            if wanted and work.__name__ not in wanted:
+                continue
+            began = time.monotonic()
+            for copy in (house.pc, house.pc2):
+                copy.resize(1143, 746)
+            if house.pc.says("Requests"):   # (left on by a scene that failed)
+                house.pc.key("Escape") if house.pc.asks("Cancel") else None
+                house.ends(house.pc)
+            try:
+                for copy in (house.pc2, house.pc):
+                    await asyncio.to_thread(house.emptied, copy)
+                said, good = await work(house), True
+            except Exception as error:  # noqa: BLE001 - a scene that fails in any way has failed
+                line = next((f.lineno for f in reversed(traceback.extract_tb(error.__traceback__)) if f.filename.endswith("hosting.py")), 0)
+                said, good = f"{type(error).__name__}: {error} (hosting.py:{line})", False
+                if asked.shots:
+                    house.pc.shot(asked.shots / f"failed-{work.__name__}.png")
+            house.let_go()
+            rows.append(good)
+            print(f"{'PASS' if good else 'FAIL'}  {work.__name__} ({time.monotonic() - began:.0f} s): {said}", flush=True)
+            if not good:
+                break
+        print(json.dumps(house.figures))
+        print(f"the busiest second on a line, from the app: {busiest(run)} messages (all, the line's own, the Jam's)")
+    finally:
+        if not asked.keep:
+            down()
+    return 0 if rows and all(rows) else 1
+
+
+def busiest(run, since=0.0):
+    """The most messages one copy sent in any second (the line is closed at the twenty-first): of
+    all, of the line's own, and of the Jam's."""
+    times = {}
+    for line in (run.evidence / "live.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        if row["event"] == "frame" and row["side"] == "up" and row["time"] >= since:
+            times.setdefault(row["line"], []).append((row["time"], row["word"] == "jam"))
+
+    def most(wanted):
+        lines = [[at for at, jam in every if wanted(jam)] for every in times.values()]
+        return max((sum(1 for later in all_[at:at + 60] if later - began < 1) for all_ in lines for at, began in enumerate(all_)), default=0)
+    return most(lambda jam: True), most(lambda jam: not jam), most(lambda jam: jam)
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

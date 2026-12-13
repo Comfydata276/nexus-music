@@ -363,12 +363,33 @@ The last case looks for every name, title, search, link and proof of the run in 
 two servers wrote: their output, the data folder, the store kept apart, and the admin's
 Diagnostics.
 
+### The Windows app as the host: `walks/jam/hosting.py`
+
+```sh
+NEXUS_SLICE=<slice> walks/jam/hosting.py --windows <portable exe, built --one-host> \
+    --image <backend image> --shots <folder> --chromium <binary> [--only <scene>,...] [--keep]
+```
+
+Two copies of the app under Wine on one account, the kit's own servers with Jams on behind the proxy
+block `server/README.md` gives, and scripted guests; with `--chromium` the guests' page in a browser
+as wide as a phone too (Playwright for Python must be importable). Twelve scenes: begun in silence,
+beside a paused queue, a change of album here and from the other PC, a song the music server
+refuses, the volume keys held beside five guests, the music moved away, people and links, the line
+away, the app quit, guests answered while the window asks, is dragged and is unseen, Offline mode,
+and the page. It says PASS or FAIL for each, then how long a request took to be shown and the
+busiest second on an app's line. The panel is read off the screen, so a word the reading misses
+fails a scene that was right: its picture is in the folder. `--keep` leaves all of it up, and the
+next call finds it; `--down` takes it away.
+
+`walks/jam/without.py --windows <portable exe> --against <an older one> --image <backend image>`
+runs both against a server that offers no Jams, and passes if nothing of a Jam is seen, sent or
+asked for and both open the line with the same headers.
+
 ## Not covered (still a walk by an agent)
 
 Real Windows (not Wine), a real phone, a real head unit and Android Auto itself (the car set
 stands in with the car probe: what the car is given and what the phone does, not how a head unit
-draws it), sound quality, two PCs, downloads beyond one album, requests (Lidarr), a Jam
-from the Windows app (it has none yet), first-run screens, small window sizes (beyond the recap pictures), and anything that needs
+draws it), sound quality, two PCs, downloads beyond one album, requests (Lidarr), first-run screens, small window sizes (beyond the recap pictures), and anything that needs
 looking at a picture to judge.
 
 ## House rules it keeps

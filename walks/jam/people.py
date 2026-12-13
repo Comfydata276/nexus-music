@@ -206,7 +206,7 @@ class Guest:
         """The page's heartbeat."""
         while not self.closed:
             await asyncio.sleep(25)
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, AttributeError):   # (asyncio's own word for a socket just gone)
                 await self.beat()
 
     async def listen(self):
@@ -270,8 +270,8 @@ class Guest:
         return self.welcome["participant"]
 
     async def search(self, text="saltwhistle"):
-        """What the host found. A search is turned away when the whole Jam is at it at once, and
-        then a person tries again."""
+        """What the host found. A search is turned away when the whole Jam is at it at once, or
+        is not answered in time beside a held key, and then a person tries again."""
         while True:
             n, self.searching = self.searching, self.searching + 1
             await self.line.send({"search": {"n": n, "text": text}})
@@ -282,7 +282,7 @@ class Guest:
             why, found = await until("matches", answered)
             if why == "found":
                 return found
-            assert why == "busy", why
+            assert why in ("busy", "search_slow"), why
             self.turned_away += 1
             await asyncio.sleep(5)
 
