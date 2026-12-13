@@ -436,7 +436,8 @@ log reads. A log that is simply not there is started from Recently played.
 ## Building
 
 Everything builds inside one Docker image, including the Windows cross-compile, so the host
-needs only Docker.
+needs only Docker, and Node 18 or newer for `scripts/check` (and so for a release): it runs the
+tests of the Jam page's one script, and installs nothing.
 
 ```sh
 docker build -f docker/dev.Dockerfile -t nexus-music-dev docker   # once
