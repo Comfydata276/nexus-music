@@ -549,12 +549,11 @@ async def eight_jams_sixty_four_guests_and_a_flood(w):
 
 
 async def search_slowly(guest):
-    """Every search a guest is allowed, and its heartbeat."""
+    """Every search a guest is allowed."""
     while not guest.closed:
         n, guest.searching = guest.searching, guest.searching + 1
         await guest.line.send({"search": {"n": n, "text": SEARCH}})
         await asyncio.sleep(5.5)
-        await guest.beat()
 
 
 def flood_main(host, port, pem, link, stop, tally):
@@ -748,7 +747,8 @@ async def main():
         meter_process.start()
         await asyncio.sleep(25)
         walk.phase("before any Jam", began + 3)
-        quiet = None if asked.quick or asked.only else asyncio.create_task(quiet_jam(walk))
+        wanted = set(filter(None, asked.only.split(",")))
+        quiet = None if asked.quick or wanted and "a_quiet_jam" not in wanted else asyncio.create_task(quiet_jam(walk))
         if quiet:
             await asyncio.sleep(2)
 
@@ -764,11 +764,11 @@ async def main():
             print(f"{'PASS' if good else 'FAIL'}  {name}: {said}", flush=True)
 
         for work in CASES:
-            if asked.only and work.__name__ not in asked.only.split(","):
-                continue
+            # (The restart ends every Jam, so the quiet one is waited for first.)
             if work.__name__ == "a_restart" and quiet:
                 await run(quiet, "a_quiet_jam")
-            await run(work(walk), work.__name__)
+            if not wanted or work.__name__ in wanted:
+                await run(work(walk), work.__name__)
         stop.set()
         meter_process.join(15)
         await run(nothing_written(walk), "nothing_written")

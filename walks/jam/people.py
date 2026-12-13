@@ -197,7 +197,15 @@ class Guest:
         self.line = await self.front.socket(self.target, [f"Origin: {origin or self.front.origin}", *self.headers], receive)
         self.closed, self.over = False, None
         self.reader = asyncio.create_task(self.listen())
+        self.beats = asyncio.create_task(self.keep())
         return self
+
+    async def keep(self):
+        """The page's heartbeat."""
+        while not self.closed:
+            await asyncio.sleep(25)
+            with contextlib.suppress(OSError):
+                await self.beat()
 
     async def listen(self):
         try:
@@ -277,6 +285,7 @@ class Guest:
 
     def close(self):
         self.reader.cancel()
+        self.beats.cancel()
         self.line.close()
 
 
