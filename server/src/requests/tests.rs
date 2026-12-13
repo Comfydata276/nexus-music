@@ -103,7 +103,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
     let runtime = runtime();
     let endpoint = endpoint(address);
     let line = Line { endpoint: endpoint.clone(), runtime: runtime.handle().clone(), deadline: None,
-        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None };
+        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None, aside: Aside::default() };
     assert!(line.send(&http::Request::get(&trap_url)).is_err());
     let lidarr = endpoint.lidarr(runtime.handle().clone(), TEST_KEY, None);
     let error = lidarr.artist_numbers().unwrap_err();
@@ -279,6 +279,16 @@ struct LidarrState {
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
     monitored_order: Vec<i64>,
     calls: Vec<String>,
+    /// Every read answered this late.
+    read_delay_ms: u64,
+    /// Calls answered with this status and nothing else, each as many times as it is here.
+    failing: Vec<(&'static str, String, &'static str)>,
+    /// A change made, whose answer never comes: once.
+    unanswered: Option<(&'static str, &'static str)>,
+    /// How many markings are undone as soon as they are made.
+    undone: usize,
+    /// How many looks at the jobs find an artist being set up.
+    busy_looks: usize,
 }
 
 type HeldResponse = (Mutex<Option<(&'static str, &'static str)>>, Condvar);
@@ -352,11 +362,24 @@ impl MockLidarr {
                                     return;
                                 }
                             }
+                            let path = incoming.target.strip_prefix("/api/v1/").unwrap();
+                            let refused = {
+                                let mut s = lock(&available);
+                                let at = s.failing.iter().position(|(method, target, _)| incoming.method == *method && path == target);
+                                at.map(|at| {
+                                    s.calls.push(format!("{} {path}", incoming.method));
+                                    s.failing.remove(at).2
+                                })
+                            };
+                            if let Some(status) = refused {
+                                let _ = response(&mut socket, status, "", b"");
+                                return;
+                            }
                             let is_write = incoming.method != "GET";
                             if is_write && in_flight.fetch_add(1, Ordering::SeqCst) > 0 {
                                 overlap.store(true, Ordering::SeqCst);
                             }
-                            let delay = if is_write { lock(&available).mutation_delay_ms } else { 0 };
+                            let delay = if is_write { lock(&available).mutation_delay_ms } else { lock(&available).read_delay_ms };
                             if delay > 0 {
                                 thread::sleep(Duration::from_millis(delay));
                             }
@@ -370,6 +393,9 @@ impl MockLidarr {
                             }
                             if is_write {
                                 in_flight.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            if lock(&available).unanswered.take_if(|lost| *lost == (incoming.method.as_str(), path)).is_some() {
+                                return;
                             }
                             let _ = response(&mut socket, "200 OK", "Content-Type: application/json\r\n", body.to_string().as_bytes());
                         }));
@@ -559,6 +585,10 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
         }
         ("GET", "artist/5") => artist,
         ("GET", "artist/6") if state.second_artist => other_artist,
+        ("GET", "command") if state.busy_looks > 0 => {
+            state.busy_looks -= 1;
+            json!([{"name":"RefreshArtist","status":"started","body":{"artistId":5}}])
+        }
         ("GET", "command") => json!([]),
         ("GET", "metadataprofile") if state.single_mode => {
             let profile = |id, name, list: &[&str]| {
@@ -641,6 +671,13 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
                 assert_eq!(ids, [9]);
                 state.monitored = monitored;
                 if monitored { state.monitored_order.push(9); }
+            }
+            if monitored && state.undone > 0 {
+                state.undone -= 1;
+                for id in ids {
+                    if id == 9 { state.monitored = false; }
+                    state.extra_albums.iter_mut().filter(|(known, ..)| *known == id).for_each(|row| row.3 = false);
+                }
             }
             json!({})
         }
@@ -978,7 +1015,10 @@ fn authenticated_loopback_requests_keep_order_and_ownership_and_survive_the_clie
     // receipt belong to the server and finish without that connection.
     assert_eq!(server.done(&first, job), Completed::Requested { placed: true });
     assert_eq!(begun(server.call(&first, begin(1, change.clone()))), job);
-    assert_eq!(lidarr.take_calls(), [
+    let mut calls = lidarr.take_calls();
+    // The two looks after the marking are made together: either may arrive first.
+    calls[6..8].sort();
+    assert_eq!(calls, [
         "GET album/lookup?term=Glass%20Orchard",
         "GET artist",
         "GET album?artistId=5",
@@ -4166,4 +4206,427 @@ fn c91_single_keeps_its_turn_before_a_second_devices_import_while_first_waits() 
     assert!(matches!(server.call(&a, Call::ResolveBatchLine { job: first, index: 1, release: None }), Answer::BatchResolutionAccepted));
     assert_eq!(server.done(&a, first), Completed::Batch);
     lidarr.assert_no_write_overlap();
+}
+
+// ---- S19: two reads side by side, and what each step took --------------------------------
+
+const MISSING: &str = "/api/v1/wanted/missing?includeArtist=true&page=1&pageSize=500";
+const MISSING_CALL: &str = "GET wanted/missing?includeArtist=true&page=1&pageSize=500";
+const DOWNLOADS: &str = "/api/v1/queue?page=1&pageSize=500";
+const DOWNLOADS_CALL: &str = "GET queue?page=1&pageSize=500";
+
+fn pending() -> Call {
+    Call::Pending { after: None }
+}
+
+#[test]
+fn s19_the_two_reads_of_pending_are_at_lidarr_together() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-pending", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+    lidarr.take_calls();
+    // Whichever is held, the other comes: neither waits for the other's answer.
+    for (held, other) in [(MISSING, DOWNLOADS_CALL), (DOWNLOADS, MISSING_CALL)] {
+        lidarr.hold_response(Some(("GET", held)));
+        let asked = server.send(&member, pending());
+        lidarr.wait_for_call(other);
+        lidarr.hold_response(None);
+        let Ok(Answer::Pending { albums, next: None }) = answered(asked) else { panic!("pending was not read") };
+        assert_eq!(albums.iter().map(|album| (album.album.as_str(), album.progress)).collect::<Vec<_>>(), [(ALBUM, Some(73))]);
+        let mut calls = lidarr.take_calls();
+        calls.sort();
+        assert_eq!(calls, [DOWNLOADS_CALL, MISSING_CALL]);
+    }
+    let rooms = requests_of(&server).rooms.clone();
+    assert_eq!(lock(&rooms).places(), 0);
+}
+
+#[test]
+fn s19_two_reads_that_would_run_out_in_turn_are_in_time_together() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-in-time", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    // Two of these are longer than the eight seconds a read has.
+    lock(&lidarr.state).read_delay_ms = 4_500;
+    assert!(matches!(server.call(&member, pending()), Answer::Pending { .. }));
+}
+
+#[test]
+fn s19_one_failed_read_of_pending_is_the_whole_answer_and_waits_for_no_other() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-fails", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let rooms = requests_of(&server).rooms.clone();
+    let fails = |call: &str| lock(&lidarr.state).failing.push(("GET", call.strip_prefix("GET ").unwrap().into(), "500 Internal Server Error"));
+    let refused = |reason| assert!(matches!(server.call(&member, pending()), Answer::Refused { reason: said } if said == reason));
+
+    fails(DOWNLOADS_CALL);
+    refused(Refusal::LidarrRefused);
+    waiting_for("every place given back", || lock(&rooms).places() == 0);
+
+    // The other is still held at Lidarr when the failure is answered, and keeps its place
+    // there until it ends.
+    fails(MISSING_CALL);
+    lidarr.hold_response(Some(("GET", DOWNLOADS)));
+    refused(Refusal::LidarrRefused);
+    assert_eq!(lock(&rooms).places(), 1);
+    lidarr.hold_response(None);
+    waiting_for("the read left behind ending", || lock(&rooms).places() == 0);
+}
+
+#[test]
+fn s19_a_read_of_pending_past_its_time_ends_both_and_gives_back_their_places() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-slow", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let rooms = requests_of(&server).rooms.clone();
+    for held in [MISSING, DOWNLOADS] {
+        lidarr.hold_response(Some(("GET", held)));
+        let since = Instant::now();
+        assert!(matches!(answered(server.send(&member, pending())), Ok(Answer::Refused { reason: Refusal::LidarrUnavailable })));
+        // One time for the two of them.
+        assert!(since.elapsed() >= UPSTREAM_TIMEOUT && since.elapsed() < UPSTREAM_TIMEOUT + Duration::from_secs(3), "{:?}", since.elapsed());
+        lidarr.hold_response(None);
+        waiting_for("every place given back", || lock(&rooms).places() == 0);
+    }
+    // A caller who hangs up while both are out leaves nothing held either.
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", MISSING)));
+    let leaving = server.send(&member, pending());
+    lidarr.wait_for_call(DOWNLOADS_CALL);
+    drop(leaving);
+    lidarr.hold_response(None);
+    waiting_for("every place given back", || lock(&rooms).places() == 0);
+    assert!(matches!(server.call(&member, pending()), Answer::Pending { .. }));
+}
+
+#[test]
+fn s19_with_every_place_taken_the_two_reads_are_made_in_turn() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-full", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let rooms = requests_of(&server).rooms.clone();
+    let _others: Vec<_> = (50..53).map(|account| Place::upstream(rooms.clone(), account).unwrap()).collect();
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", MISSING)));
+    let asked = server.send(&member, pending());
+    lidarr.wait_for_call(MISSING_CALL);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(lidarr.take_calls(), [MISSING_CALL], "five calls were at Lidarr");
+    lidarr.hold_response(None);
+    assert!(matches!(answered(asked), Ok(Answer::Pending { .. })));
+    assert_eq!(lidarr.take_calls(), [DOWNLOADS_CALL]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn s19_a_place_beside_is_only_ever_a_spare_one() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let beside = |account| Place::beside(rooms.clone(), account);
+    let first = read(&rooms, 1).await;
+    let second = beside(1).unwrap();
+    assert_eq!(lock(&rooms).places(), 2);
+    // An account has one; and it does not count against the account's own next read.
+    assert!(beside(1).is_none());
+    let next = read(&rooms, 1).await;
+    assert_eq!(lock(&rooms).places(), 3);
+    // The last place is another account's, whatever account one does.
+    let other = read(&rooms, 2).await;
+    assert!(beside(2).is_none());
+    // Someone waiting for a place has it before any second read does.
+    let waiting = waiter(&rooms, 3);
+    settle().await;
+    drop(second);
+    assert!(beside(2).is_none());
+    settle().await;
+    let waited = waiting.await.unwrap().unwrap();
+    drop((first, next, other, waited));
+    // A job's second look is beside its own place, and one waiting job does not stop it.
+    let job = Place::take_upstream(rooms.clone(), 4, Some(7)).unwrap();
+    let held = waiter(&rooms, 4);
+    settle().await;
+    let look = beside(4).unwrap();
+    drop((look, job));
+    settle().await;
+    drop(held.await.unwrap().unwrap());
+    assert_eq!(lock(&rooms).places(), 0);
+    assert!(lock(&rooms).beside.is_empty());
+}
+
+#[test]
+fn s19_the_two_looks_after_marking_are_together_and_the_search_waits_for_both() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 1);
+    let (server, [admin, member, _]) = TestServer::start("s19-looks", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = offers_extra(&server, &member).remove(0);
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", "/api/v1/album/101")));
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    lidarr.wait_for_call("GET album/101");
+    // The artist is looked at before the marking, and again beside the album after it.
+    lidarr.wait_for_calls("GET artist/5", 2);
+    assert!(!lock(&lidarr.state).calls.iter().any(|call| call == "POST command"));
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+    let calls = lidarr.take_calls();
+    let mut looks = calls[calls.len() - 3..calls.len() - 1].to_vec();
+    looks.sort();
+    assert_eq!(looks, ["GET album/101", "GET artist/5"]);
+    assert_eq!(calls[..calls.len() - 3], ["GET artist", "GET album?artistId=5", "GET command", "GET artist/5", "PUT album/monitor"]);
+    assert_eq!(calls.last().unwrap(), "POST command");
+}
+
+#[test]
+fn s19_a_marking_that_is_undone_a_busy_artist_and_a_failed_look_end_as_they_did() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("s19-ends", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+    let writes = || lidarr.take_calls().into_iter().filter(|call| !call.starts_with("GET")).collect::<Vec<_>>();
+    let request = |number: u64, at: usize| {
+        lidarr.take_calls();
+        let job = begun(server.call(&member, begin(number, Change::Request { offer: offers[at].clone() })));
+        let mut ended = None;
+        waiting_twice("the request ending", || {
+            ended = match server.call(&member, Call::After { job }) {
+                Answer::Done { result } => Some(Ok(result)),
+                Answer::Failed { reason } => Some(Err(reason)),
+                _ => None,
+            };
+            ended.is_some()
+        });
+        ended.unwrap()
+    };
+    // Undone once: marked again, and searched for only after it held.
+    lock(&lidarr.state).undone = 1;
+    assert_eq!(request(1, 0), Ok(Completed::Requested { placed: true }));
+    assert_eq!(writes(), ["PUT album/monitor", "PUT album/monitor", "POST command"]);
+    // Lidarr still setting the artist up: nothing is marked before it has finished.
+    lock(&lidarr.state).busy_looks = 2;
+    assert_eq!(request(2, 1), Ok(Completed::Requested { placed: true }));
+    let calls = lidarr.take_calls();
+    let at = |name: &str| calls.iter().position(|call| call == name).unwrap();
+    assert_eq!(calls.iter().filter(|call| *call == "GET command").count(), 3);
+    assert!(calls.iter().rposition(|call| call == "GET command").unwrap() < at("PUT album/monitor"));
+    // Either look failing: what is on the list is found to be there, and nothing is sent twice.
+    for (number, at, look) in [(3, 2, "album/103"), (4, 3, "artist/5")] {
+        if look == "artist/5" {
+            // The look at the artist before the marking answers; the one after it doesn't.
+            lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+        } else {
+            lock(&lidarr.state).failing.push(("GET", look.into(), "504 Gateway Timeout"));
+        }
+        thread::scope(|scope| {
+            if look == "artist/5" {
+                scope.spawn(|| {
+                    lidarr.wait_for_call("PUT album/monitor");
+                    lock(&lidarr.state).failing.push(("GET", look.into(), "504 Gateway Timeout"));
+                    lidarr.hold_response(None);
+                });
+            }
+            assert_eq!(request(number, at), Ok(Completed::Requested { placed: true }), "{look}");
+        });
+        assert_eq!(writes(), ["PUT album/monitor"], "{look}");
+        assert!(lock(&lidarr.state).failing.is_empty());
+    }
+    let rooms = requests_of(&server).rooms.clone();
+    waiting_for("every place given back", || lock(&rooms).places() == 0);
+}
+
+/// As `waiting_for`, for a request that checks its marking more than once.
+fn waiting_twice(what: &str, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < until, "{what} did not happen");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn s19_a_lost_answer_to_any_change_is_never_sent_again() {
+    for (name, lost, sent, outcome) in [
+        // Marked, and found to be: done as it always was, without a second marking.
+        ("mark", ("PUT", "album/monitor"), vec!["PUT album/monitor"], Ok(Completed::Requested { placed: true })),
+        ("search", ("POST", "command"), vec!["PUT album/monitor", "POST command"], Ok(Completed::Requested { placed: true })),
+        // Nothing shows that the album was marked: said so, and not tried again.
+        ("add", ("POST", "artist"), vec!["POST artist"], Err(Refusal::LidarrUnavailable)),
+    ] {
+        let lidarr = MockLidarr::start();
+        seed_extra(&lidarr, 1);
+        lock(&lidarr.state).new_artist_albums = Some((false, vec![(201, extra_mbid(1), "Album 1".into(), false)]));
+        let (server, [admin, member, _]) = TestServer::start(&format!("s19-lost-{name}"), Some(endpoint(lidarr.address)));
+        server.configure(&server.redeem(admin, 1, TEST_PAGE));
+        let member = server.redeem(member, 2, "");
+        let offer = if name == "add" {
+            let Answer::FoundAny { albums, .. } = server.call(&member, Call::FindAny { search: Search::new("Cinder").unwrap(), after: None }) else { panic!("no offer") };
+            albums[0].album.clone()
+        } else {
+            offers_extra(&server, &member).remove(0)
+        };
+        lidarr.take_calls();
+        lock(&lidarr.state).unanswered = Some(lost);
+        let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+        assert_eq!(server.outcome(&member, job), outcome, "{name}");
+        let writes: Vec<_> = lidarr.take_calls().into_iter().filter(|call| !call.starts_with("GET")).collect();
+        assert_eq!(writes, sent, "{name}");
+    }
+}
+
+fn kept_lines(server: &TestServer) -> Arc<Mutex<Vec<String>>> {
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = lines.clone();
+    *lock(&requests_of(server).say) = Arc::new(move |line: &str| lock(&kept).push(line.to_owned()));
+    lines
+}
+
+/// A line without its milliseconds, which must be there.
+fn shape(line: &str) -> String {
+    let parts: Vec<_> = line.split(", ").collect();
+    assert_eq!(parts.iter().filter(|part| part.strip_suffix(" ms").is_some_and(|ms| ms.parse::<u64>().is_ok())).count(), 1, "{line}");
+    parts.into_iter().filter(|part| !part.ends_with(" ms")).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn s19_each_step_of_a_request_and_an_imports_group_is_one_line_that_names_nothing_asked_for() {
+    let lidarr = MockLidarr::start();
+    {
+        let mut state = lock(&lidarr.state);
+        state.second_artist = true;
+        state.new_artist_albums = Some((false, vec![(731, extra_mbid(1), "Album 1".into(), false)]));
+    }
+    let (server, [admin, member, _]) = TestServer::start("s19-lines", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let lines = kept_lines(&server);
+    let taken = || std::mem::take(&mut *lock(&lines));
+    let Answer::FoundAny { albums, .. } = server.call(&member, Call::FindAny { search: Search::new("Cinder").unwrap(), after: None }) else { panic!("no offer") };
+    // A search and the pages are not steps of a request.
+    assert!(matches!(server.call(&member, pending()), Answer::Pending { .. }));
+    assert!(lock(&lines).is_empty());
+
+    let job = begun(server.call(&member, begin(1, Change::Request { offer: albums[0].album.clone() })));
+    assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+    let single = taken();
+    let mut shapes: Vec<_> = single.iter().map(|line| shape(line)).collect();
+    shapes[9..11].sort();
+    let expected = ["in line, ok", "read artists, ok", "read folder, ok", "add artist, ok", "read albums, ok",
+        "wait until idle, ok, 1 look", "read artist, ok", "mark albums, ok", "wait, ok", "read album, ok", "read artist, ok",
+        "start search, ok", "own records, ok", "from asking to here, done"];
+    assert_eq!(shapes, expected.map(|step| format!("Requests: request 1, {step}")));
+    // The deliberate pause is told from Lidarr's own time.
+    let paused = single.iter().find(|line| line.contains(" wait, ")).unwrap();
+    assert!(paused.split(", ").any(|part| part.strip_suffix(" ms").is_some_and(|ms| (3_000..4_000).contains(&ms.parse().unwrap()))), "{paused}");
+
+    let glass = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let coast = BatchLine { artist: "Paper Tides".into(), album: "Quiet Coast".into(), song: "Still Water".into() };
+    let batch = begun(server.call(&member, begin(2, Change::Batch { singles: false, lines: vec![glass, coast] })));
+    assert_eq!(server.done(&member, batch), Completed::Batch);
+    let import = taken();
+    let shapes: Vec<_> = import.iter().map(|line| shape(line)).collect();
+    let group = |n: u32| ["read artists, ok", "read albums, ok", "read artist, ok", "mark albums, ok", "start search, ok", "all of it, ok"]
+        .map(|step| format!("group {n} of 2, {step}"));
+    let mut expected = vec!["in line, ok".to_owned()];
+    expected.extend(["look up, ok", "look up, ok", "all of it, ok"].map(|step| format!("look-ups, {step}")));
+    expected.extend(group(1));
+    expected.extend(group(2));
+    expected.extend(["settling, all of it, ok", "own records, ok", "from asking to here, done"].map(String::from));
+    assert_eq!(shapes, expected.into_iter().map(|step| format!("Requests: import 2, {step}")).collect::<Vec<_>>());
+
+    // Lidarr away before anything was changed: back in line, then through, under one number.
+    lock(&lidarr.state).fail_artist_list_count = 1;
+    lock(&lidarr.state).monitored = false;
+    let offer = server.offer(&member);
+    let removal = begun(server.call(&member, begin(3, Change::Request { offer })));
+    waiting_for("back in line", || lock(&lines).iter().any(|line| line.ends_with("back in line")));
+    probe_now(&server);
+    assert!(server.outcome(&member, removal).is_ok());
+    let away = taken();
+    let shapes: Vec<_> = away.iter().map(|line| shape(line)).collect();
+    assert_eq!(shapes[..4], ["in line, ok", "read artists, no answer", "own records, ok", "from asking to here, back in line"]
+        .map(|step| format!("Requests: request 3, {step}")));
+    assert_eq!(shapes[4], "Requests: request 3, in line, ok");
+    assert_eq!(shapes.last().unwrap(), "Requests: request 3, from asking to here, done");
+
+    // Nothing of what was asked for, of who asked, of where Lidarr is or of its own numbers.
+    let host = lidarr.address.to_string();
+    for line in single.iter().chain(&import).chain(&away) {
+        let words = line.split(", ").map(|part| if part.ends_with(" ms") { "" } else { part }).collect::<Vec<_>>().join(" ");
+        for secret in ["Quillon", "Vane", "Glass", "Orchard", "Paper", "Tides", "Coast", "Light", "Water", "Cinder", "Harbor", "Album 1",
+            "0000", "person", "example", "@", "731", "http", "/", "%", "?", TEST_KEY, &host]
+        {
+            assert!(!words.contains(secret), "{secret} in {line}");
+        }
+        assert!(words.bytes().filter(u8::is_ascii_digit).count() <= 5, "{line}");
+    }
+}
+
+#[test]
+fn s19_a_request_waiting_for_lidarr_goes_soon_after_it_is_back() {
+    let lidarr = MockLidarr::start();
+    seed_extra(&lidarr, 2);
+    let (server, [admin, member, _]) = TestServer::start("s19-back", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offers = offers_extra(&server, &member);
+    lock(&lidarr.state).status_down = true;
+    probe_now(&server);
+    lidarr.take_calls();
+    let looks = || lock(&lidarr.state).calls.iter().filter(|call| *call == "GET system/status").count();
+    // Nobody waits: nobody looks before the minute is up.
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(looks(), 0);
+    let job = begun(server.call(&member, begin(1, Change::Request { offer: offers[0].clone() })));
+    let another = begun(server.call(&member, begin(2, Change::Request { offer: offers[1].clone() })));
+    lidarr.wait_for_call("GET system/status");
+    // Two requests in a row are not two looks in a row.
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(looks(), 1);
+    assert!(matches!(server.call(&member, Call::After { job }), Answer::Working));
+    lock(&lidarr.state).status_down = false;
+    let until = Instant::now() + Duration::from_secs(25);
+    for job in [job, another] {
+        while !matches!(server.call(&member, Call::After { job }), Answer::Done { .. }) {
+            assert!(Instant::now() < until, "the request still waits for a look at Lidarr");
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    assert_eq!(lock(&lidarr.state).monitored_order, [101, 102]);
+}
+
+#[test]
+fn s19_a_request_lidarr_failed_twice_while_it_looked_well_waits_a_minute_as_before() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-patient", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let requests = requests_of(&server);
+    let offer = server.offer(&member);
+    let waits = || runtime().block_on(requests.waits_for_lidarr());
+    assert!(!waits(), "nobody waits");
+    lidarr.take_calls();
+    lock(&lidarr.state).fail_artist_list = true;
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    let back = || waiting_for("the request back in line", || lock(&requests.rooms).jobs.is_empty()
+        && queue_of(&server, &member).iter().any(|item| item.job == job && item.state == QueueState::Queued));
+    lidarr.wait_for_calls("GET artist", 1);
+    back();
+    assert!(waits(), "its second try comes soon");
+    probe_now(&server);
+    lidarr.wait_for_calls("GET artist", 2);
+    back();
+    assert!(!waits(), "its last tries were used up in seconds");
+    // Taken back, nobody waits at all.
+    assert!(matches!(server.call(&member, Call::CancelQueued { job }), Answer::QueueCancelled));
+    assert!(!waits());
 }

@@ -94,25 +94,28 @@ impl Endpoint {
     }
 
     fn lidarr(&self, runtime: Handle, key: &str, deadline: Option<Instant>) -> Lidarr {
-        self.lidarr_with(runtime, key, deadline, None, None)
+        self.lidarr_with(runtime, key, deadline, None, None, Aside::default())
     }
 
     fn lidarr_with(
         &self, runtime: Handle, key: &str, deadline: Option<Instant>,
         before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>, batch_outage: Option<Arc<AtomicBool>>,
+        aside: Aside,
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, aside,
         }))
     }
 
     /// A read's line, which says when an exchange's time ran out.
-    fn lidarr_timed(&self, runtime: Handle, key: &str, deadline: Instant, ran_out: Arc<AtomicBool>) -> Lidarr {
+    fn lidarr_timed(
+        &self, runtime: Handle, key: &str, deadline: Instant, ran_out: Arc<AtomicBool>, aside: Aside,
+    ) -> Lidarr {
         let within = deadline.saturating_duration_since(Instant::now());
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
             endpoint: self.clone(), runtime, deadline: Some(deadline), within, before_write: None,
-            batch_outage: None, ran_out: Some(ran_out),
+            batch_outage: None, ran_out: Some(ran_out), aside,
         }))
     }
 
@@ -199,6 +202,15 @@ struct Line {
     batch_outage: Option<Arc<AtomicBool>>,
     /// Set when an exchange ended because its time ran out.
     ran_out: Option<Arc<AtomicBool>>,
+    aside: Aside,
+}
+
+/// What a line may do besides sending: the account whose reads may go out in pairs, and
+/// where its calls are timed. Neither changes what is sent.
+#[derive(Clone, Default)]
+struct Aside {
+    pairs: Option<(Arc<Mutex<Rooms>>, u64)>,
+    steps: Option<Arc<Steps>>,
 }
 
 impl Line {
@@ -216,7 +228,18 @@ impl http::Http for Line {
             return Err(unreachable());
         }
         let request = self.endpoint.request(question).ok_or_else(unreachable)?;
+        let since = Instant::now();
+        let timed = self.aside.steps.as_ref().map(|steps| {
+            let path = request.uri().path();
+            (steps, request.method().clone(), path.strip_prefix(&self.endpoint.api).unwrap_or_default().to_owned())
+        });
+        let said = |went| {
+            if let Some((steps, method, path)) = &timed {
+                steps.call(method, path, since, went);
+            }
+        };
         if request.method() != Method::GET && self.before_write.as_ref().is_some_and(|keep| !keep()) {
+            said(Went::NotSent);
             return Err(unreachable());
         }
         let within = question.patience.unwrap_or(self.within).min(self.within);
@@ -226,10 +249,17 @@ impl http::Http for Line {
                 outage.store(true, Ordering::Relaxed);
             }
             self.ran_out();
+            said(Went::OutOfTime);
             return Err(unreachable());
         }
         let answer = self.runtime.block_on(async {
             tokio::time::timeout(within, self.endpoint.ask(request)).await
+        });
+        said(match &answer {
+            Err(_) => Went::OutOfTime,
+            Ok(None) => Went::NoAnswer,
+            Ok(Some((200..=299, _))) => Went::Ok,
+            Ok(Some((status, _))) => Went::Answered(*status),
         });
         let answer = answer.unwrap_or_else(|_| {
             self.ran_out();
@@ -243,6 +273,20 @@ impl http::Http for Line {
         }
         let (status, body) = answer.ok_or_else(unreachable)?;
         Ok(http::Response::new(status, Vec::new(), move || Ok(body)))
+    }
+
+    fn pause(&self, wait: Duration) -> Result<(), http::Failure> {
+        let since = Instant::now();
+        std::thread::sleep(wait);
+        if let Some(steps) = &self.aside.steps {
+            steps.paused(since);
+        }
+        Ok(())
+    }
+
+    fn beside(&self) -> Option<Box<dyn Send>> {
+        let (rooms, account) = self.aside.pairs.as_ref()?;
+        Some(Box::new(Place::beside(rooms.clone(), *account)?))
     }
 }
 
@@ -270,20 +314,31 @@ impl Drop for ConnectionDriver {
     }
 }
 
+mod pace;
+mod steps;
 #[cfg(test)]
 mod tests;
+
+use steps::{Ended, Say, Steps, Went};
 
 const MAX_BOOKS: usize = 64;
 const BOOKS_PER_ACCOUNT: usize = 4;
 const MAX_SNAPSHOTS: usize = 16;
 const ACCOUNT_SLOT_MAX: usize = 24;
-const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Health {
     restore: u64,
     revision: u64,
     stamp: [u8; 32],
     reachable: bool,
+}
+
+#[derive(Clone, Copy)]
+struct InLineSince {
+    number: u64,
+    asked: Instant,
+    /// Since it was asked for, or last put back.
+    since: Instant,
 }
 
 pub(crate) struct Requests {
@@ -295,6 +350,15 @@ pub(crate) struct Requests {
     wake: Arc<Notify>,
     mutation: Arc<tokio::sync::Mutex<()>>,
     health: Arc<Mutex<Option<Health>>>,
+    /// Told when someone begins to wait for Lidarr (see `pace`).
+    look: Arc<Notify>,
+    /// When a worker last found Lidarr away: as good as a look.
+    found_away: Mutex<Option<tokio::time::Instant>>,
+    /// For the log's lines alone (see `steps`): where they go, how many requests there have
+    /// been since the start, and when each still in line was asked for.
+    say: Mutex<Say>,
+    counted: std::sync::atomic::AtomicU64,
+    in_line: Mutex<HashMap<i64, InLineSince>>,
     /// [`READ_WAIT`] and [`READ_ANSWER_WITHIN`], shorter in tests that see a read told
     /// "busy" after them.
     read_wait_ms: std::sync::atomic::AtomicU64,
@@ -313,6 +377,11 @@ impl Requests {
             wake: Arc::new(Notify::new()),
             mutation: Arc::default(),
             health: Arc::default(),
+            look: Arc::new(Notify::new()),
+            found_away: Mutex::default(),
+            say: Mutex::new(steps::log()),
+            counted: Default::default(),
+            in_line: Mutex::default(),
             read_wait_ms: std::sync::atomic::AtomicU64::new(READ_WAIT.as_millis() as u64),
             read_answer_within_ms: std::sync::atomic::AtomicU64::new(READ_ANSWER_WITHIN.as_millis() as u64),
         })
@@ -489,7 +558,8 @@ const _: () = {
     assert!(READS_IN_LINE + 2 <= crate::serve::REQUEST_ANSWERS);
     assert!(CALLS_PER_ACCOUNT < crate::serve::REQUEST_ANSWERS);
     assert!(READS_AT_LIDARR <= READS_PER_ACCOUNT && READS_PER_ACCOUNT + 2 <= CALLS_PER_ACCOUNT);
-    assert!(READS_AT_LIDARR < wire::RUNNING_MAX);
+    // Nor every place at Lidarr, with the second of two reads made side by side.
+    assert!(READS_AT_LIDARR + 1 < wire::RUNNING_MAX);
 };
 
 #[derive(Default)]
@@ -501,6 +571,8 @@ struct Rooms {
     upstream: HashSet<u64>,
     /// Places at Lidarr taken by reads, by account.
     reading: HashMap<u64, usize>,
+    /// Places at Lidarr taken by the second of two reads made side by side, by account.
+    beside: HashMap<u64, usize>,
     /// Who waits for a place at Lidarr, in the order they came.
     line: VecDeque<Waiter>,
     tickets: u64,
@@ -527,7 +599,7 @@ struct Waiter {
 
 impl Rooms {
     fn places(&self) -> usize {
-        self.upstream.len() + self.reading.values().sum::<usize>()
+        self.upstream.len() + self.reading.values().sum::<usize>() + self.beside.values().sum::<usize>()
     }
 
     fn reading(&self, account: u64) -> usize {
@@ -747,6 +819,7 @@ enum Held {
     Call,
     Alone,
     Read,
+    Beside,
 }
 
 struct Place {
@@ -785,6 +858,20 @@ impl Place {
         drop(held);
         Some(Self { rooms, account, held: Held::Alone, job })
     }
+
+    /// One of the four places for the second of two reads made side by side, only if it is
+    /// free now and nobody in line could have it. It is never waited for, so nothing that
+    /// holds a place waits for another: without it the reads are made in turn.
+    fn beside(rooms: Arc<Mutex<Rooms>>, account: u64) -> Option<Self> {
+        let mut held = lock(&rooms);
+        let beside = held.beside.get(&account).copied().unwrap_or(0);
+        if held.places() >= wire::RUNNING_MAX || held.first_ready().is_some() || held.reading(account) + beside >= READS_AT_LIDARR {
+            return None;
+        }
+        held.beside.insert(account, beside + 1);
+        drop(held);
+        Some(Self { rooms, account, held: Held::Beside, job: None })
+    }
 }
 
 impl Drop for Place {
@@ -807,6 +894,14 @@ impl Drop for Place {
                     *reads -= 1;
                     if *reads == 0 {
                         held.reading.remove(&self.account);
+                    }
+                }
+            }
+            Held::Beside => {
+                if let Some(reads) = held.beside.get_mut(&self.account) {
+                    *reads -= 1;
+                    if *reads == 0 {
+                        held.beside.remove(&self.account);
                     }
                 }
             }
@@ -1290,6 +1385,7 @@ struct Job {
     change: Change,
     plan: Plan,
     recovering: bool,
+    steps: Arc<Steps>,
 }
 
 fn existing_job(db: &Connection, actor: Actor, request: wire::RequestId, change: &[u8]) -> Result<Option<JobId>, Refusal> {
@@ -1878,9 +1974,10 @@ async fn call(
                     let shortened = turn == Turn::Waited && deadline < own;
                     let ran_out = Arc::new(AtomicBool::new(false));
                     let timed = ran_out.clone();
+                    let aside = Aside { pairs: Some((service.rooms.clone(), actor.account.get())), steps: None };
                     let found = tokio::task::spawn_blocking(move || {
                         let _place = place;
-                        let lidarr = endpoint.lidarr_timed(runtime, credential.key.expose(), deadline, timed);
+                        let lidarr = endpoint.lidarr_timed(runtime, credential.key.expose(), deadline, timed, aside);
                         for_read.ask(&lidarr).map_err(|error| wire::refusal_for(&error, None))
                     }).await.unwrap_or(Err(Refusal::NotDealtWith));
                     match found {
@@ -1966,7 +2063,11 @@ impl Requests {
                 }
                 let work = Plan::resolve(&change, &lock(&self.books), actor, binding, credential.revision)?;
                 let job = enqueue(keeper, actor, request_id, &change, &change_bytes, &work)?;
+                let now = Instant::now();
+                let number = self.counted.fetch_add(1, Ordering::Relaxed) + 1;
+                lock(&self.in_line).insert(row_id(job)?, InLineSince { number, asked: now, since: now });
                 self.wake.notify_one();
+                self.look.notify_one();
                 Answer::Begun { job }
             }
             Call::After { job } => after_job(db, actor, job, &self.rooms)?,
@@ -1983,11 +2084,13 @@ impl Requests {
             }
             Call::CancelQueued { job } => {
                 cancel_queued(keeper, actor, job)?;
+                lock(&self.in_line).remove(&row_id(job)?);
                 Answer::QueueCancelled
             }
             Call::ResolveBatchLine { job, index, release } => {
                 resolve_batch_line(keeper, actor, job, index, release)?;
                 self.wake.notify_one();
+                self.look.notify_one();
                 Answer::BatchResolutionAccepted
             }
             Call::AskedHistory { after } => {
@@ -2029,14 +2132,7 @@ impl Requests {
         }
         self.probe_health().await;
         let service = Arc::downgrade(self);
-        let health = service.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(HEALTH_INTERVAL).await;
-                let Some(state) = health.upgrade() else { return };
-                state.probe_health().await;
-            }
-        });
+        tokio::spawn(pace::watch(service.clone(), self.look.clone()));
         let wake = self.wake.clone();
         tokio::spawn(async move {
             loop {
@@ -2082,7 +2178,7 @@ impl Requests {
         let Some(place) = Place::upstream(self.rooms.clone(), 0) else { return };
         let runtime = Handle::current();
         let journal = Journal {
-            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: 0, artist: None,
+            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: 0, artist: None, steps: None,
         };
         let _ = tokio::task::spawn_blocking(move || {
             let _place = place;
@@ -2174,6 +2270,7 @@ impl Requests {
             Ok(allowed) => allowed,
             Err(reason) => {
                 finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)?;
+                self.steps(row, change).ended(Ended::Failed(reason));
                 self.wake.notify_one();
                 return Ok(Some(None));
             }
@@ -2200,7 +2297,30 @@ impl Requests {
             change: change.clone(),
             plan,
             recovering: stage == MAY_HAVE_CHANGED,
+            steps: Arc::new(self.steps(row, change)),
         }, reservation, key))))
+    }
+
+    /// The timing of a request as a worker takes it out of the line. One asked for before
+    /// the server last started is counted now, without how long ago that was.
+    fn steps(&self, row: i64, change: &Change) -> Steps {
+        let known = lock(&self.in_line).remove(&row);
+        let number = known.map_or_else(|| self.counted.fetch_add(1, Ordering::Relaxed) + 1, |known| known.number);
+        Steps::new(steps::kind(change), number, known.map(|known| (known.asked, known.since)), lock(&self.say).clone())
+    }
+
+    /// Lidarr was away: the request waits in line again, and Lidarr is looked for sooner.
+    fn back_in_line(&self, job: &Job) {
+        job.steps.ended(Ended::BackInLine);
+        self.keep_number(job);
+        *lock(&self.found_away) = Some(tokio::time::Instant::now());
+        self.look.notify_one();
+    }
+
+    fn keep_number(&self, job: &Job) {
+        if let Some((number, asked)) = job.steps.asked() {
+            lock(&self.in_line).insert(job.row, InLineSince { number, asked, since: Instant::now() });
+        }
     }
 
     async fn upstream_for_job(&self, job: &Job) -> Place {
@@ -2212,18 +2332,25 @@ impl Requests {
             let waiting = self.mutation.clone().lock_owned();
             #[cfg(test)]
             let waiting = tests::observe_mutation_wait(waiting, self.accounts.backend, job.row);
+            let since = Instant::now();
             let turn = waiting.await;
+            job.steps.waited("wait for turn", since);
+            let since = Instant::now();
             let upstream = self.upstream_for_job(job).await;
+            job.steps.waited("wait for place", since);
             MutationTurn { _upstream: upstream, _turn: turn }
         })
     }
 
     fn run(self: &Arc<Self>, mut job: Job, credential: Credential, runtime: Handle) {
         let Some(endpoint) = &self.endpoint else { return };
+        job.steps.in_line();
+        let aside = Aside { pairs: Some((self.rooms.clone(), job.account.get())), steps: Some(job.steps.clone()) };
         let journal = Journal {
             service: self.clone(), runtime: runtime.clone(), binding: job.plan.binding,
             restore: job.restore, row: job.row,
             artist: job.plan.offers.first().and_then(|offer| offer.artist_id.clone()),
+            steps: Some(job.steps.clone()),
         };
         let ready = Arc::new(AtomicBool::new(job.recovering));
         let denied = Arc::new(Mutex::new(None));
@@ -2265,7 +2392,7 @@ impl Requests {
             })
         };
         let outage = batch.then(|| Arc::new(AtomicBool::new(false)));
-        let lidarr = endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, Some(pre_write), outage.clone());
+        let lidarr = endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, Some(pre_write), outage.clone(), aside.clone());
         if let Change::Batch { singles, lines } = &job.change {
             let outage = outage.expect("batch has an outage guard");
             let result = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied, &outage);
@@ -2280,16 +2407,31 @@ impl Requests {
                     finish_job(keeper, now, row, &JobResult::Failed(Refusal::NotDealtWith), &[], None)?;
                     Ok(false)
                 });
-                if matches!(returned, Ok(true)) { remember_health(&self.health, &credential, false); }
-            } else if let Err(reason) = result {
-                let _ = journal.ask(move |keeper, now, row| {
-                    finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
+                if matches!(returned, Ok(true)) {
+                    remember_health(&self.health, &credential, false);
+                    self.back_in_line(&job);
+                } else {
+                    job.steps.ended(Ended::Failed(Refusal::NotDealtWith));
+                }
+            } else {
+                if let Err(reason) = result {
+                    let _ = journal.ask(move |keeper, now, row| {
+                        finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
+                    });
+                }
+                if matches!(result, Ok(Left::ForItsDevice)) {
+                    self.keep_number(&job);
+                }
+                job.steps.ended(match result {
+                    Ok(Left::Finished(None)) => Ended::Done,
+                    Ok(Left::Finished(Some(reason))) | Err(reason) => Ended::Failed(reason),
+                    Ok(Left::ForItsDevice) => Ended::ForItsDevice,
                 });
             }
             return;
         }
         let _turn = self.mutation_turn(&job, &runtime);
-        let cleaned = journal.restore_pending(&endpoint.lidarr(runtime, credential.key.expose(), None));
+        let cleaned = journal.restore_pending(&endpoint.lidarr_with(runtime, credential.key.expose(), None, None, None, aside));
         let mut result = cleaned.and_then(|()| {
             if job.recovering {
                 return job.recover(&lidarr);
@@ -2316,6 +2458,7 @@ impl Requests {
         {
             remember_health(&self.health, &credential, false);
             if matches!(journal.ask(move |keeper, now, row| return_job(keeper, now, row, false)), Ok(true)) {
+                self.back_in_line(&job);
                 return;
             }
         }
@@ -2327,14 +2470,20 @@ impl Requests {
             Ok((done, releases, removed)) => (JobResult::Done(done), releases, removed),
             Err(reason) => (JobResult::Failed(reason), Vec::new(), None),
         };
-        let _ = journal.ask(move |keeper, now, row| {
+        let ended = journal.ask(move |keeper, now, row| {
             if fresh_only && matches!(result, JobResult::Done(_)) {
                 if let Err(reason) = check_job_actor(keeper, account.get(), session, false, now) {
-                    return finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None);
+                    finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)?;
+                    return Ok(Ended::Failed(reason));
                 }
             }
-            finish_job(keeper, now, row, &result, &adds, Some((binding, account, removed)))
+            finish_job(keeper, now, row, &result, &adds, Some((binding, account, removed)))?;
+            Ok(match result {
+                JobResult::Done(_) => Ended::Done,
+                JobResult::Failed(reason) => Ended::Failed(reason),
+            })
         });
+        job.steps.ended(ended.unwrap_or_else(Ended::Failed));
     }
 }
 
@@ -2476,6 +2625,7 @@ struct Journal {
     restore: u64,
     row: i64,
     artist: Option<MusicBrainzId>,
+    steps: Option<Arc<Steps>>,
 }
 
 impl Journal {
@@ -2486,12 +2636,17 @@ impl Journal {
         let clock = self.service.accounts.clock.clone();
         let row = self.row;
         let restore = self.restore;
-        self.runtime.block_on(self.service.accounts.desk.ask(move |keeper| {
+        let since = Instant::now();
+        let answer = self.runtime.block_on(self.service.accounts.desk.ask(move |keeper| {
             if keeper.restore() != restore {
                 return Err(Refusal::StartAgain);
             }
             step(keeper, clock(), row)
-        })).map_err(|_| Refusal::Busy)?
+        }));
+        if let Some(steps) = &self.steps {
+            steps.records(since);
+        }
+        answer.map_err(|_| Refusal::Busy)?
     }
 
     fn read_plan(&self) -> Result<Plan, Refusal> {
@@ -2866,19 +3021,21 @@ fn check_pending_target(lidarr: &Lidarr, album: LidarrNumber, release: &MusicBra
 impl Requests {
     fn run_batch(
         &self, job: &Job, journal: &Journal, lidarr: &Lidarr, lidarr_key: &str, singles: bool, lines: &[BatchLine], denied: &Mutex<Option<Refusal>>, outage: &Arc<AtomicBool>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Left, Refusal> {
+        let aside = || Aside { pairs: None, steps: Some(job.steps.clone()) };
         let desk = BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
         let batch = if let Some(payload) = &job.plan.prepared_batch {
             loaded_bulk(payload, desk)?
         } else {
             let mut wants = Vec::with_capacity(lines.len());
             let mut waiting = Vec::new();
+            job.steps.looking_up();
             for (index, line) in lines.iter().enumerate() {
                 let index = index as u16;
                 let _place = journal.runtime.block_on(self.upstream_for_job(job));
                 let deadline = Instant::now() + SEARCH_TIMEOUT;
                 let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-                let lookup = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, Some(deadline), None, Some(outage.clone()));
+                let lookup = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, Some(deadline), None, Some(outage.clone()), aside());
                 match prepare_line(journal, &lookup, index, line, singles, outage)? {
                     Some(want) => wants.push(want),
                     None => waiting.push(BatchLineView { index, placed: false, progress: BatchLineProgress::NeedsResolution }),
@@ -2889,7 +3046,8 @@ impl Requests {
                     keeper.write_data(now, |tx| {
                         tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3",
                             params![PARKED, row, STARTED]).map(|count| ((), count != 0))
-                    }).map_err(|_| Refusal::NotDealtWith)
+                    }).map_err(|_| Refusal::NotDealtWith)?;
+                    Ok(Left::ForItsDevice)
                 });
             }
             let batch = bulk::Job::new(desk);
@@ -2902,7 +3060,7 @@ impl Requests {
             let account = job.account.get();
             if let Some(reason) = journal.ask(move |keeper, now, _| Ok(check_job_actor(keeper, account, 0, true, now).err()))? {
                 let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-                let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()));
+                let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
                 if job.plan.prepared_batch.is_some() {
                     let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
                     if indexed.iter().any(|line| line.before_effect && line.placement.is_some()) {
@@ -2911,13 +3069,14 @@ impl Requests {
                         control.publish(None, indexed, Some(reason), false)?;
                     }
                 }
-                return journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None));
+                journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None))?;
+                return Ok(Left::Finished(Some(reason)));
             }
         }
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-            let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()));
+            let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
             journal.restore_pending(&recovery)?;
             if job.plan.prepared_batch.is_some() {
                 // Startup and other workers can restore a cut job's durable settings.
@@ -2960,10 +3119,16 @@ impl Requests {
         let _turn = control.turn()?;
         let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
         control.publish(None, indexed, refusal, true)?;
-        journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &result, &[], None))
+        journal.ask(move |keeper, now, row| finish_job(keeper, now, row, &result, &[], None))?;
+        Ok(Left::Finished(refusal))
     }
 }
 
+/// How an import's worker left it.
+enum Left {
+    Finished(Option<Refusal>),
+    ForItsDevice,
+}
 
 struct BatchControl<'a> {
     job: &'a Job,
@@ -3026,6 +3191,10 @@ impl BatchControl<'_> {
 impl PreparedBatch for BatchControl<'_> {
     fn turn(&self) -> Result<Box<dyn lidarr::Turn + '_>, Refusal> {
         Ok(Box::new(self.journal.service.mutation_turn(self.job, &self.journal.runtime)))
+    }
+
+    fn stage(&self, stage: bulk::PreparedStage) {
+        self.job.steps.stage(Some(stage));
     }
 
     fn check_access(&self) -> Result<(), Refusal> {
