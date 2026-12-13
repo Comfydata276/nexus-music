@@ -70,7 +70,7 @@ holds exactly; the numbers it only compares with its own (`grant`, `op`, `query`
 | `proof` | 64 lower-case hex digits (32 random bytes) |
 | `link` | `https://<public origin>/jam/<48 lower-case hex digits>` |
 | `participant` | from 1, rising, never used again in a run |
-| `name` | 24 characters and 96 bytes at most, clean. The server refuses one that reads as "Host" when it is typed; whoever reads it in a message asks only that it is clean, as two releases may know different look-alikes. The app and the page therefore mark the host by its own style, never by a name |
+| `name` | 24 characters and 96 bytes at most, clean. The server refuses one that reads as "Host" or as "You" when it is typed; whoever reads it in a message asks only that it is clean, as two releases may know different look-alikes. The app and the page therefore mark the host, and the page whoever is looking at it, by a style of their own, never by a name |
 | `title`, `artist` | 120 characters and 240 bytes at most, no control or direction characters |
 | `grant` | rises whenever the host's line, seat or activation changes |
 | `generation` | the link's number, from 1; rises when the link is replaced |
@@ -320,7 +320,8 @@ rising sequence of its own.
   word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
   connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
-  again, within the same five seconds.
+  again, within the same five seconds. (The page does not: it closes, and joins anew when Join is
+  pressed again.)
 - A way back (`resume`) whose proof is not one held is `place_gone`: the link is good, as
   the page's own answer by it shows anybody, and joining again will do. By a link that is nobody's it
   is `unavailable`, as joining is. It counts against the whole server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
@@ -362,24 +363,45 @@ rising sequence of its own.
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
   no box to tick. The line "This Jam keeps a history of who joined and what was picked" stands in the
   page, hidden; `door.rs` (`page`) would serve it seen for a Jam that is recorded, and none is.
-- **What it keeps**: the link's path and the proof, in the tab's session storage, so that a page the
-  phone has thrown away and loads again is the same guest. Taken out when it leaves, is removed or
-  the Jam ends, and gone with the tab. No name, song or search is kept.
-- **Is the line there?** In sight it says `beat` every 5 s. After 4 s without a word it says
-  "Reconnecting…", draws nothing on, and calls the song "Was playing"; after 12 s it opens another.
-- **Out of sight** for 30 s it lets go of its socket, so its place is held for the two minutes. In
-  sight again it comes back within a second, each page at a moment of its own.
-- **Trying again**: after a lost line, 1, 2, 4, 8 and then 15 s apart, for as long as its place may be
-  held; the same for a search that was `busy`, `search_slow` or never answered, and for a change that was
-  `busy` or `changed`, after 2, 4, 8, 8 and 8 s; `too_fast`, 6 s. Every wait is a quarter more or
-  less, by chance. Then one sentence, and for a search a button. A change that is `unknown` is never
-  made again by itself: the list is read instead, as after `unavailable`.
-- **A change lost with the line**: if the `next` of the new `welcome` is its number, the server never
-  had it and it is said again; if not, `read` asks what became of it.
-- **Searches** go half a second after the last key, the newest only, twelve a minute at most.
-- **Limits are said first**: one's five songs and the list's forty, what is on its way counted.
+- **What it keeps**: the link's path, the proof and the name that was typed, in the tab's session
+  storage, so that a page the phone has thrown away and loads again is the same guest. No song or
+  search is kept. All of it is taken out at the press of Leave, when the guest is removed, when
+  the Jam ends or its link is replaced, and it is gone with the tab.
+- **Away for longer than its place is held** (two minutes), and the Jam goes on: the proof is taken
+  out, and the name stands in its field, so that coming back is one press of Join. It is a new
+  guest: the songs asked for before stay in the list under the name they were asked for by, and
+  only the host can take those away.
+- **Is the line there?** In sight it says `beat` every 2 s. After 2 s without an answer, so some four
+  seconds after the last word, it says "Reconnecting…", draws nothing on, and calls the song "Was
+  playing"; after 10 s without one it opens another line.
+- **Out of sight** for 30 s, once it is in, it lets go of its socket, so its place is held for the
+  two minutes. In sight again it comes back within a second, each page at a moment of its own.
+- **Leave** is leaving at the press, whatever the line is doing: the goodbye is said if the line
+  takes it, and nothing of that line is heard any more. If it did not, the server holds the place
+  for its two minutes and nobody comes for it.
+- **Trying again.** Every wait is a quarter more or less, by chance.
+  - A lost line: 1, 2, 4, 8 and then 15 s apart, for as long as the place may be held. It begins
+    at 1 s again only once a line has stood for 20 s, so a server that lets it in and cuts it off,
+    or says `out_of_order`, is not asked any faster.
+  - A search: after `busy`, `too_fast` or `search_slow`, or 5 s without an answer, 2, 4, 8, 8 and 8 s.
+    Then a sentence and a button. While the line is away no try is used up.
+  - A change that was `busy` or `changed`: the same waits; `too_fast`, 6 s each time. Then a
+    sentence. One that is `unknown` is never made again by itself: the list is read instead, as
+    after `unavailable`.
+  - A `read` that came too fast: the same waits.
+- **A change lost with the line**: if the `next` of the new `welcome` is its number or a lower one,
+  the server never had it and it is said again; if not, `read` asks what became of it.
+- **Numbers.** `no` names a number and not what it was of, so the page's searches begin at
+  1,000,000,000, which the rising sequence allows, and no change ever has the number of one.
+- **Searches** go half a second after the last key, the newest only, and no more than twelve a minute
+  are asked of the host: one refused before that (`busy`, `too_fast`) is not counted.
+- **Limits are said first**: one's five songs always, and the list's forty from the thirty-fifth, what
+  is on its way counted.
 - **The end** is "The Jam has ended.", whatever ended it. A page that comes back by a link that is
   nobody's cannot know which it was: "The Jam has ended, or its link was replaced."
+- **"Host", "You" and "Someone who left" are marks**, each an element with a look of its own, and no
+  name is ever in one. For those who hear the page every other guest's name has "guest" before it,
+  unseen.
 - What people typed and what files say of themselves is text in an element of its own, with its own
   direction; what turns the direction of text is taken out here too. Of "Sam (2)" the number has its
   own element, which is never cut off.
@@ -476,6 +498,13 @@ Jam ends or the link is replaced.
   link is in its log. Without that line its ordinary access log holds every one in full.
 - A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
   may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
+
+- **The page shares its origin with the Nexus admin page**, so in one tab the two share their session
+  storage: a fault in either script could read what the other keeps there, the admin's session or
+  a guest's way back. Today neither can be made to: each names its one script by its digest, loads
+  nothing else, and writes what people typed as text alone. Nothing else is ever to be served from
+  the public origin, by the server or by the proxy, without reading this first; and an admin opens
+  a Jam's link best in another tab than the admin page's.
 
 The app says so in one line before Start, and again wherever it shows the link or its code. It
 cannot know what stands there, so it says "whatever".
