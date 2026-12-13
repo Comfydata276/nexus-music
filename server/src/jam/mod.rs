@@ -228,7 +228,7 @@ impl GuestLine {
     /// The next thing it is told, as it is written; or why it is closed.
     pub async fn next(&self) -> Result<ToGuest, Closing> {
         let text = self.outbox.next().await?;
-        Ok(ToGuest::read(&text).expect("the server's own frame"))
+        Ok(ToGuest::read(&text.text).expect("the server's own frame"))
     }
 
     pub fn closed(&self) -> Option<Closing> {

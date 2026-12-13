@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use axum::body::Bytes;
-use nexus_core::nexus::jam::guest::{Closing, ToGuest};
+use nexus_core::nexus::jam::guest::{Closing, No, ToGuest, Why};
 use nexus_core::nexus::jam::limits::GUEST_OUT_MAX;
 use tokio::sync::Notify;
 
@@ -16,8 +16,12 @@ const FRAMES: usize = 64;
 pub(super) enum Kind {
     /// Takes the place of any unsent one, where that one stood.
     View,
+    /// A picture, which a guest may do without.
     Cover,
     Other,
+    /// What one who has not come in is told when there is nothing to put right. It may try
+    /// again, on another connection: there are few that have not joined, and they are wanted.
+    Last,
 }
 
 impl Kind {
@@ -25,9 +29,18 @@ impl Kind {
         match say {
             ToGuest::View(_) => Self::View,
             ToGuest::Cover(_) => Self::Cover,
+            ToGuest::No(No { why: Why::Unavailable | Why::Full | Why::Busy, n: None }) => Self::Last,
             _ => Self::Other,
         }
     }
+}
+
+/// One frame, as it is written.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Frame {
+    pub text: Bytes,
+    /// Nothing comes after it.
+    pub last: bool,
 }
 
 #[derive(Default)]
@@ -56,11 +69,27 @@ impl Outbox {
         if waiting.over.is_some() {
             return true;
         }
-        let older = (kind != Kind::Other).then(|| waiting.frames.iter().position(|(other, _)| *other == kind)).flatten();
-        let freed = older.map_or(0, |at| waiting.frames[at].1.len());
-        if waiting.bytes - freed + text.len() > GUEST_OUT_MAX || older.is_none() && waiting.frames.len() >= FRAMES {
-            return false;
+        let place = |waiting: &Waiting, kind| waiting.frames.iter().position(|(other, _)| *other == kind);
+        let mut older = matches!(kind, Kind::View | Kind::Cover).then(|| place(&waiting, kind)).flatten();
+        let fits = |waiting: &Waiting, older: Option<usize>| {
+            let freed = older.map_or(0, |at| waiting.frames[at].1.len());
+            waiting.bytes - freed + text.len() <= GUEST_OUT_MAX && (older.is_some() || waiting.frames.len() < FRAMES)
+        };
+        if !fits(&waiting, older) {
+            // The picture is the first thing to go: the one that has no room, or the one that
+            // is in the way.
+            if kind == Kind::Cover {
+                return true;
+            }
+            if let Some(at) = place(&waiting, Kind::Cover) && let Some((_, cover)) = waiting.frames.remove(at) {
+                waiting.bytes -= cover.len();
+                older = older.map(|older| older - usize::from(at < older));
+            }
+            if !fits(&waiting, older) {
+                return false;
+            }
         }
+        let freed = older.map_or(0, |at| waiting.frames[at].1.len());
         waiting.bytes = waiting.bytes - freed + text.len();
         match older {
             Some(at) => waiting.frames[at].1 = text,
@@ -84,7 +113,7 @@ impl Outbox {
     }
 
     /// The next frame, or why there is no other. The one before has been written.
-    pub async fn next(&self) -> Result<Bytes, Closing> {
+    pub async fn next(&self) -> Result<Frame, Closing> {
         loop {
             {
                 let mut waiting = self.waiting();
@@ -92,9 +121,9 @@ impl Outbox {
                 if let Some(why) = waiting.over {
                     return Err(why);
                 }
-                if let Some((_, text)) = waiting.frames.pop_front() {
+                if let Some((kind, text)) = waiting.frames.pop_front() {
                     waiting.writing = text.len();
-                    return Ok(text);
+                    return Ok(Frame { text, last: kind == Kind::Last });
                 }
             }
             self.ready.notified().await;
@@ -121,7 +150,7 @@ mod tests {
             assert!(outbox.push(kind, text(byte, 4)));
         }
         for byte in [4, 2, 3, 5] {
-            assert_eq!(outbox.next().await.unwrap()[0], byte);
+            assert_eq!(outbox.next().await.unwrap().text[0], byte);
         }
         outbox.push(Kind::Other, text(6, 4));
         outbox.close(Closing::Removed);
@@ -147,5 +176,40 @@ mod tests {
             assert!(small.push(Kind::Other, text(1, 1)));
         }
         assert!(!small.push(Kind::Other, text(1, 1)));
+    }
+
+    /// A slow guest loses the picture before its place.
+    #[tokio::test]
+    async fn the_picture_goes_before_the_guest_does() {
+        let outbox = Outbox::default();
+        assert!(outbox.push(Kind::Other, text(1, 4)));
+        assert!(outbox.push(Kind::Cover, text(2, 16 * 1024)));
+        assert!(outbox.push(Kind::View, text(3, 1024)));
+        // It stays for as long as there is room for it.
+        assert!(outbox.push(Kind::Other, text(4, GUEST_OUT_MAX - 17 * 1024 - 4)));
+        assert!(outbox.push(Kind::View, text(5, 2 * 1024)), "in place of the one before, which came after the picture");
+        assert!(outbox.push(Kind::Cover, text(6, 16 * 1024)), "no room for it, and nothing lost by that");
+        assert!(outbox.push(Kind::Other, text(7, 15 * 1024)));
+        assert!(!outbox.push(Kind::Other, text(8, 1)));
+        for byte in [1, 5, 4, 7] {
+            assert_eq!(outbox.next().await.unwrap().text[0], byte);
+        }
+        // By their number too.
+        let small = Outbox::default();
+        assert!(small.push(Kind::Cover, text(2, 1)));
+        for _ in 0..FRAMES {
+            assert!(small.push(Kind::Other, text(1, 1)));
+        }
+        assert!(!small.push(Kind::View, text(3, 1)));
+    }
+
+    #[tokio::test]
+    async fn one_who_cannot_come_in_is_told_once() {
+        let outbox = Outbox::default();
+        let no = |why, n| ToGuest::No(No { why, n });
+        for (say, last) in [(no(Why::Name, None), false), (no(Why::Busy, Some(1)), false), (no(Why::Unavailable, None), true), (no(Why::Full, None), true), (no(Why::Busy, None), true)] {
+            assert!(outbox.push(Kind::of(&say), encode(&say).unwrap()));
+            assert_eq!(outbox.next().await.unwrap(), Frame { text: encode(&say).unwrap(), last }, "{say:?}");
+        }
     }
 }
