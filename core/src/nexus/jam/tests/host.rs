@@ -621,7 +621,6 @@ fn a_request_that_could_not_be_begun_can_be_taken_back_and_cleared() {
         party.perform(todo);
         assert_eq!(party.board(&jo), "Changing: D(Jo) E(Jo)");
         let d = party.pick(&jo, "D");
-        assert!(party.host.clear(d, party.rig.now).is_empty(), "it is being begun");
         party.falls_silent();
         for (pick, left) in [(d, "E(Jo)"), (party.pick(&jo, "E"), "")] {
             if cleared {
@@ -1581,6 +1580,47 @@ fn a_paused_song_is_told_to_nobody_until_the_host_makes_a_sound() {
         assert_eq!(party.board(&jo), if mine { "A: D(Jo)" } else { "Waiting: D(Jo)" });
     }
 }
+
+/// The host's press on a request's cross waits for what is being done to the queue, and is done.
+#[test]
+fn a_request_cleared_while_another_is_on_its_way_is_cleared() {
+    let mut party = Party::playing();
+    let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+    party.add(&mut jo, "D");
+    party.add(&mut jo, "F");
+    let (d, f) = (party.pick(&jo, "D"), party.pick(&jo, "F"));
+    let todo = party.adding(&mut lee, "E");
+    for pick in [d, f, d] {
+        assert!(party.host.clear(pick, party.rig.now).is_empty(), "one edit at a time");
+    }
+    party.perform(todo);
+    assert_eq!(party.deck.order(), "A B E C");
+    assert_eq!(party.board(&jo), "A: E(Lee)");
+}
+
+/// Pressed while the song is being begun: done if it comes to nothing, and said if it plays.
+#[test]
+fn a_request_cleared_while_it_is_begun_is_cleared_or_the_host_is_told() {
+    for plays in [false, true] {
+        let mut party = Party::new();
+        let mut jo = party.join("Jo");
+        for id in ["D", "E"] {
+            party.add(&mut jo, id);
+        }
+        let Carry { first, songs } = party.host.carry(&track("D"));
+        party.deck.entries = vec![Track { request: first, ..track("D") }];
+        party.deck.entries.extend(songs);
+        party.deck.turn_to(0);
+        let todo = party.host.carried(party.deck.facts(), true, party.rig.now);
+        party.perform(todo);
+        let d = party.pick(&jo, "D");
+        assert!(party.host.clear(d, party.rig.now).is_empty());
+        if plays { party.sounds() } else { party.falls_silent() }
+        assert_eq!(party.board(&jo), if plays { "D(Jo): E(Jo)" } else { "Waiting: E(Jo)" });
+        assert!(if plays { matches!(party.news[..], [Do::Begun]) } else { party.news.is_empty() });
+    }
+}
+
 // ----- With a server that checks nothing ---------------------------------------------------------
 
 const ALONE: [u8; 16] = [5; 16];

@@ -50,6 +50,8 @@ pub enum Do {
     /// Take the entry with this mark out of the queue, on the same terms. It may be the one the
     /// queue is on, if that could not be begun: the queue is then on the next, as silent.
     Take { edit: u64, mark: Mark },
+    /// The host cleared a request while it was being begun, and it plays: it was too late.
+    Begun,
     /// The host chose this waiting song: play it as any choice of its own.
     Play(Box<Song>),
     /// The host chose the entry with this mark: play it from the queue.
@@ -240,6 +242,8 @@ pub struct Host {
     /// By its number: what the app comes to after that edit was settled otherwise is not made.
     editing: Option<(u64, Editing)>,
     last_edit: u64,
+    /// Requests the host has cleared, and the player has not come to.
+    clearing: Vec<SongId>,
     /// The app could not put the waiting list in the queue. It is not asked again and again.
     unplaced: bool,
     finds: Finds,
@@ -283,6 +287,7 @@ impl Host {
             requests: Requests::default(),
             editing: None,
             last_edit: 0,
+            clearing: Vec::new(),
             unplaced: false,
             finds: Finds::default(),
             looking: Vec::new(),
@@ -409,18 +414,30 @@ impl Host {
         self.answer(Say::Refused(op, WhyNot::Changed));
     }
 
-    /// The host takes a request off the list.
+    /// The host takes a request off the list. While another change is being made, or the player is
+    /// beginning that very song, the press is kept, and done if it still can be.
     pub fn clear(&mut self, pick: SongId, now: Time) -> Vec<Do> {
-        let Some(mark) = self.waiting().find(|request| request.pick == pick).map(|request| request.mark) else { return Vec::new() };
-        if self.editing.is_some() || self.is_begun(mark) {
-            return Vec::new();
+        if !self.clearing.contains(&pick) && self.waiting().any(|request| request.pick == pick) {
+            self.clearing.push(pick);
         }
-        if self.requests.is_held(mark) {
-            self.requests.drop(mark);
-            return self.settle(now);
+        self.settle(now)
+    }
+
+    /// The next of what the host has cleared that can be done now.
+    fn clear_next(&mut self, todo: &mut Vec<Do>) {
+        for pick in std::mem::take(&mut self.clearing) {
+            let mark = self.waiting().find(|request| request.pick == pick).map(|request| request.mark);
+            match mark {
+                None if self.number() == Some(pick) => todo.push(Do::Begun),
+                None => {}
+                Some(mark) if self.requests.is_held(mark) && self.editing.is_none() => self.requests.drop(mark),
+                Some(mark) if self.editing.is_none() && !self.is_begun(mark) => {
+                    let edit = self.edit(Editing::Clear { mark });
+                    todo.push(Do::Take { edit, mark });
+                }
+                Some(_) => self.clearing.push(pick),
+            }
         }
-        let edit = self.edit(Editing::Clear { mark });
-        vec![Do::Take { edit, mark }]
     }
 
     fn edit(&mut self, editing: Editing) -> u64 {
@@ -457,6 +474,7 @@ impl Host {
         self.requests.forget();
         self.finds.clear();
         self.looking.clear();
+        self.clearing.clear();
         self.editing = None;
         vec![Do::Over(end.why)]
     }
@@ -1081,6 +1099,8 @@ impl Host {
             self.song = pick.or_else(|| self.draw().map(SongId::from_bytes)).map(|song| (turn, song));
         }
         let (state, song) = (self.state(), self.number());
+        let mut todo = Vec::new();
+        self.clear_next(&mut todo);
         let sounds = self.is_heard();
         let Some(run) = &mut self.run else { return Vec::new() };
         if sounds {
@@ -1088,7 +1108,6 @@ impl Host {
         } else {
             run.quiet_since.get_or_insert(now);
         }
-        let mut todo = Vec::new();
         let sought = run.cover_for;
         if matches!(mode(state), Some(Mode::Playing)) {
             let songs = self.requests.held();

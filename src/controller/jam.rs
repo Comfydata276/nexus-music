@@ -245,6 +245,7 @@ impl Controller {
                 ctl.next_changed();
                 Ok(())
             }),
+            Do::Begun => self.toast("That song has already begun."),
             Do::Play(song) => self.play_songs(vec![*song], 0, "", false),
             Do::Jump(mark) => {
                 let at = self.jam_entry(mark);
