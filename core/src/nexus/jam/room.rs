@@ -533,7 +533,7 @@ impl Room {
                 Gone::Left | Gone::NotBack => Closing::Left,
                 Gone::Removed => Closing::Removed,
                 Gone::LinkReplaced => Closing::LinkReplaced,
-                Gone::Ended => Closing::Ended,
+                Gone::Ended | Gone::Other => Closing::Ended,
             });
         }
         self.keep(turn, |history| history.gone(participant, why));

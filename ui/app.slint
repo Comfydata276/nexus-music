@@ -14,9 +14,9 @@ import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStri
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay } from "listening.slint";
-import { Jam, JamPerson, JamPick, PastJam, PastPerson, PastEvent, JamPanel, JamStrip } from "jam.slint";
+import { Jam, JamPerson, JamPick, PastJam, PastLine, JamPanel, JamStrip } from "jam.slint";
 
-export { Theme, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastPerson, PastEvent }
+export { Theme, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastLine }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
@@ -415,13 +415,20 @@ export component MainWindow inherits Window {
     }
     property <int> jam-shape: Jam.pane + (Jam.on ? 10 : 0) + (Jam.elsewhere ? 20 : 0) + (Jam.silent ? 40 : 0) + (Jam.link == "" ? 80 : 0);
     changed jam-shape => {
-        if Jam.has-keys {
+        if Jam.has-keys && (Jam.past == 0 || Jam.strip-keys) {
+            root.take-keys();
+        }
+    }
+    // (While Jams of before are shown, "Back" among them takes it.)
+    property <int> jam-past: Jam.past;
+    changed jam-past => {
+        if self.jam-past == 0 && Jam.has-keys {
             root.take-keys();
         }
     }
     property <int> jam-gone: Jam.gone;
     changed jam-gone => {
-        if Jam.has-keys {
+        if Jam.has-keys && Jam.past == 0 {
             root.take-keys();
         }
     }
@@ -442,6 +449,7 @@ export component MainWindow inherits Window {
         KeyHome.on-strip = false;
         KeyHome.on-offer = false;
         Jam.has-keys = false;
+        Jam.strip-keys = false;
         keys.focus();
     }
     // The Rust side bumps this to return the keyboard to the window's shortcuts.
@@ -462,7 +470,12 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if root.jam-open && !Linked.open && !Menu.open && event.text == Key.Escape {
-                Jam.open = false;
+                // One step at a time out of the Jams of before.
+                if Jam.past != 0 {
+                    Jam.past-back();
+                } else {
+                    Jam.open = false;
+                }
                 return accept;
             }
             if Linked.has-connect && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {

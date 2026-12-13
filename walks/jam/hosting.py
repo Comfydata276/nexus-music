@@ -782,12 +782,15 @@ def keeps(h, pc, on):
     assert row(), "no such setting"
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
-    h.picture(pc, f"1-setting-{'on' if pc.settings().get('jam_history', True) else 'off'}")
-    if pc.settings().get("jam_history", True) is not on:
+    def is_on():
+        """Switched off, the file names the account that did."""
+        return not pc.settings().get("jam_history_off")
+    h.picture(pc, f"1-setting-{'on' if is_on() else 'off'}")
+    if is_on() is not on:
         # (Its switch is at the end of the row, which the queue beside it makes shorter.)
         beside = pc.words("Queue", box=(842, 70, 930, 115))
         pc.click((790 if beside else 1095, row()[1] + 36), "Keep a history of my Jams")
-        assert until_true(lambda: pc.settings().get("jam_history") is on, 10), "it did not switch"
+        assert until_true(lambda: is_on() is on, 10), "it did not switch"
         time.sleep(0.5)
         pc.resize(820, 560)
         for _ in range(8):
@@ -830,8 +833,26 @@ async def the_history_of_one(h):
     h.opens(pc)
     pc.resize(1143, 746)
     h.picture(pc, "3-while-on")
+
+    def newest(copy):
+        """The first of the list, opened."""
+        place = copy.panel_at()
+        copy.click((place[0] + 120, place[1] + 78), "the newest")
+        assert until_true(lambda: copy.says("What was done"), 10), str([row[0] for row in copy.panel()])
+    # The other PC looks at it while it is on: it is not offered to be deleted, and once it has ended
+    # the list there says so.
+    h.opens(h.pc2)
+    h.pc2.press("Past Jams")
+    assert until_true(lambda: h.pc2.says("On now"), 10), str([row[0] for row in h.pc2.panel()])
+    newest(h.pc2)
+    assert h.pc2.says("This Jam is on") and not h.pc2.find("Delete this Jam"), str([row[0] for row in h.pc2.panel()])
     h.ends(pc)
     await until("told", lambda: jo.closed)
+    await asyncio.sleep(1)
+    h.pc2.key("Escape", "back to the list")
+    assert until_true(lambda: h.pc2.says("requests") and not h.pc2.says("On now"), 10), str([row[0] for row in h.pc2.panel()])
+    h.pc2.key("Escape", "back to the panel")
+    assert until_true(lambda: h.pc2.says("Before you start"), 5), str([row[0] for row in h.pc2.panel()])
     await asyncio.sleep(1)
     after = kept(h.run)
     same(after[0] - before[0], 1, "one Jam more")
@@ -842,9 +863,7 @@ async def the_history_of_one(h):
         copy.press("Past Jams")
         assert until_true(lambda: copy.says("requests"), 10), str([row[0] for row in copy.panel()])
         h.both_sizes(copy, f"4-past-jams-{name}")
-    place = pc.panel_at()
-    pc.click((place[0] + 120, place[1] + 78), "the newest")
-    assert until_true(lambda: pc.says("What was done"), 10), str([row[0] for row in pc.panel()])
+    newest(pc)
     assert pc.says("Copper Two"), str([row[0] for row in pc.panel()])
     h.both_sizes(pc, "5-one-jam")
     pc.press("Delete this Jam")
@@ -855,12 +874,22 @@ async def the_history_of_one(h):
     assert until_true(lambda: pc.says("Past Jams"), 8)
     h.picture(pc, "7-deleted")
     same(kept(h.run), before, "nothing of it is left")
+    # The other PC has it in its list still.
+    place = h.pc2.panel_at()
+    h.pc2.click((place[0] + 120, place[1] + 78), "the one that is gone")
+    assert until_true(lambda: h.pc2.says("no longer on your server"), 10), str([row[0] for row in h.pc2.panel()])
+    assert not h.pc2.find("Try again") and not h.pc2.find("Delete this Jam"), str([row[0] for row in h.pc2.panel()])
+    h.both_sizes(h.pc2, "7-deleted-elsewhere")
+    h.pc2.key("Escape", "back to the list")
+    h.pc2.key("Escape", "back to the panel")
+    h.pc2.key("Escape", "closed")
     said = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True, check=True)
     said = (said.stdout + said.stderr).decode().casefold()
     assert said and not [word for word in (LONG_NAME[:12], "Copper Two", LONG_SONG[:20], link.rsplit("/", 1)[1]) if word.casefold() in said], "a guest is in the server's output"
 
     # Switched off: nothing is kept, and the page has no such line.
-    pc.key("Escape")
+    pc.key("Escape", "back to the panel")
+    pc.key("Escape", "closed")
     await asyncio.to_thread(keeps, h, pc, False)
     h.opens(pc)
     assert pc.says("No history of this Jam"), str([row[0] for row in pc.panel()])

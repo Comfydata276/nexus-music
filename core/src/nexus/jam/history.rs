@@ -25,7 +25,9 @@ words!(
         NotBack => "not_back",
         /// They were there at the end.
         Ended => "ended",
-    }
+        /// In a way that only a newer version knows. Read, and never written.
+        Other => "other",
+    } any other => Other
 );
 
 words!(
@@ -38,7 +40,9 @@ words!(
         Played => "played",
         Skipped => "skipped",
         LinkReplaced => "link_replaced",
-    }
+        /// What only a newer version knows. Read, and never written.
+        Other => "other",
+    } any other => Other
 );
 
 /// One event, numbered in its Jam from 1.

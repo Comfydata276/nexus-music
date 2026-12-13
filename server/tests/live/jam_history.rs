@@ -175,6 +175,17 @@ async fn an_evening_is_kept_and_its_host_reads_it() {
     })).await.unwrap();
     assert_eq!(listened, [0, 0]);
 
+    // Words that only a newer server knows, left by one that was gone back from: the rest of the
+    // page is read as it was.
+    rig.accounts.desk.ask(|keeper| keeper.write_data(NOW, |tx| {
+        tx.execute("UPDATE jam_people SET gone = 'carried_off' WHERE participant = 1", params![])?;
+        tx.execute("UPDATE jam_events SET what = 'danced' WHERE n = 1", params![])?;
+        Ok(((), true))
+    }).unwrap()).await.unwrap();
+    let told = one(&rig, 0, past.jam, 0, 0).await;
+    assert_eq!(told.people.iter().map(|one| one.gone.unwrap()).collect::<Vec<_>>(), [Gone::Other, Gone::Ended]);
+    assert_eq!(told.events.iter().map(|done| done.what).collect::<Vec<_>>(), [Did::Other, Did::Played]);
+
     delete(&rig, 0, past.jam).await;
     delete(&rig, 0, past.jam).await;
     assert!(list(&rig, 0).await.is_empty());

@@ -50,7 +50,7 @@ macro_rules! object {
 
 /// One of a closed list of words.
 macro_rules! words {
-    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$attr:meta])* $variant:ident => $text:literal),+ $(,)? } $(any other => $other:ident)?) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
         pub enum $name { $($(#[$attr])* #[serde(rename = $text)] $variant),+ }
@@ -63,6 +63,7 @@ macro_rules! words {
             pub fn of(word: &str) -> Option<Self> {
                 Some(match word {
                     $($text => Self::$variant,)+
+                    $(text if !text.is_empty() => Self::$other,)?
                     _ => return None,
                 })
             }

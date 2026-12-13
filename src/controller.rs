@@ -3235,6 +3235,8 @@ impl Controller {
         let carried = self.legacy_folder();
         let cleared = chrono::Utc::now().timestamp();
         self.history_cleared_at.set(cleared);
+        // The Jams went with it on the server.
+        self.forget_past_jams();
         // Fence released exchanges already on their way before clearing the local copy.
         self.let_go();
         self.history.borrow_mut().clear();

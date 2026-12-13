@@ -241,6 +241,26 @@ fn a_picture_is_exactly_its_size() {
     }
 }
 
+/// A word that a newer version has written into a history is read as one, and the rest of the
+/// page with it.
+#[test]
+fn a_word_of_a_newer_version_in_a_history_is_read() {
+    use crate::nexus::jam::history::{Did, Gone, past::{Done, Person}};
+    use crate::nexus::wire::Value;
+    let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
+    let done = |what: &str| Done::read(&raw(&format!(
+        r#"{{"n":1,"at_ms":5,"what":{what},"actor":null,"participant":null,"name":null,"title":null,"artist":null,"before":null,"after":null}}"#,
+    )));
+    let person = |gone: &str| Person::read(&raw(&format!(r#"{{"participant":1,"name":"Sam","joined_ms":5,"gone_ms":6,"gone":{gone}}}"#)));
+    assert_eq!(done(r#""played""#).unwrap().what, Did::Played);
+    assert_eq!(done(r#""danced""#).unwrap().what, Did::Other);
+    assert_eq!(person(r#""left""#).unwrap().gone, Some(Gone::Left));
+    assert_eq!(person(r#""carried_off""#).unwrap().gone, Some(Gone::Other));
+    for bad in [r#""""#, "1", "{}"] {
+        assert!(done(bad).is_err() && person(bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn an_envelope_is_one_bounded_object() {
     for bad in ["[]", "1", "null", r#"{"a":{"a":1,"a":1}}"#] {
