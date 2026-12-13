@@ -112,10 +112,16 @@ one answer to each `apply` and `search`, of which the server sends at most three
 `show` is not among those three, and is answered by a `publish`, one of the app's two; `people`
 is not either, and has no answer.
 
-With held volume keys (fifteen ordinary frames at the most) that is the whole twenty, so the app
-also counts what it sends, ordinary frames included, and holds Jam frames back while the last
-second has had sixteen: an answer may wait, as a change has five seconds and a search two. The
-server cannot count this for it: answers that were late and go all at once are the app's to space.
+What the line is about to need cannot be counted: a volume key held is fifteen ordinary frames in
+the next second, and a sign of life and a report of the sound may be among them. That leaves three.
+So the app counts every frame it sends, ordinary ones included, and of the Jam's, whatever they
+are, it sends at most **three in any second and a quarter, two of them within four tenths of a
+second**, and two instead of three once eight frames of any kind have gone in that time. (The
+quarter is because what is sent evenly may arrive closer together.) It also holds them back while
+the last second has had sixteen frames, or the last second and a quarter twenty. An answer may
+wait, as a change has five seconds and a search two; a search that nobody waits for any more is not
+answered. The server cannot count this for it: answers that were late and go all at once are the
+app's to space. Only `end` may be the third at once, as the line may close behind it.
 Changes wait their turn for the three a second, and go before searches; a search past them is
 answered `busy`.
 

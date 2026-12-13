@@ -5,7 +5,7 @@ use super::*;
 use crate::model::Song as Track;
 use crate::nexus::jam::host::ends::{Event, ends};
 use crate::nexus::jam::host::finds::may_be_found;
-use crate::nexus::jam::host::pace::{HELD_BACK_AT, Kind, Pace};
+use crate::nexus::jam::host::pace::{HELD_BACK_AT, JAM_IN_ALL, Kind, Pace};
 use crate::nexus::jam::host::{Ahead, Blocked, Carry, Current, Do, Host, Measure, NotStarted, Queue, Ready, Seat as Place};
 use crate::nexus::line::MAX_MESSAGES_PER_SECOND;
 
@@ -897,8 +897,10 @@ fn busiest(times: &[Time], span: Time) -> usize {
 
 /// The sequence the server cannot space for the host: four searches and a change, all answered
 /// late and in the same moment as the song changes, with so many of the line's own in each
-/// fifth of a second. What went in all, what of the Jam's, and how many of the five answers.
-fn late_and_at_once(of_its_own: usize) -> (Vec<Time>, Vec<Time>, usize) {
+/// fifth of a second from `held` milliseconds after that moment on, a sign of life and a report
+/// of the sound among the first. What went in all, what of the Jam's, and how many of the five
+/// answers.
+fn late_and_at_once(of_its_own: usize, held: i64) -> (Vec<Time>, Vec<Time>, usize) {
     let mut party = Party::playing();
     let mut guests: Vec<Guest> = (0..5).map(|number| party.join(&format!("Guest {number}"))).collect();
     let handle = party.handle(&mut guests[4], "D");
@@ -920,11 +922,19 @@ fn late_and_at_once(of_its_own: usize) -> (Vec<Time>, Vec<Time>, usize) {
     let (mut own, mut answered) = (Vec::new(), 0);
     for step in 0..6_000u64 {
         party.rig.now = begins + step;
-        if step % 200 == 0 {
-            for _ in 0..of_its_own {
-                party.host.line_sent(party.rig.now);
-                own.push(party.rig.now);
-            }
+        let of_the_keys = step.checked_sub((1_000 + held) as u64);
+        let of_its_own = match of_the_keys {
+            Some(0) if of_its_own > 0 => of_its_own + 2,
+            Some(on) if on % 200 == 0 => of_its_own,
+            _ => 0,
+        };
+        let keys = |party: &mut Party, own: &mut Vec<Time>| for _ in 0..of_its_own {
+            party.host.line_sent(party.rig.now);
+            own.push(party.rig.now);
+        };
+        // The same moment has two orders: here the keys come after it.
+        if held < 0 {
+            keys(&mut party, &mut own);
         }
         if step == 1_000 {
             party.deck.entries.insert(1, track("H"));
@@ -937,6 +947,9 @@ fn late_and_at_once(of_its_own: usize) -> (Vec<Time>, Vec<Time>, usize) {
             answered += usize::from(matches!(said, FromHost::Matches(_) | FromHost::Applied(_)));
             party.line.push(party.rig.now);
         }
+        if held >= 0 {
+            keys(&mut party, &mut own);
+        }
     }
     assert_eq!(party.deck.order(), "H B D C");
     (own.iter().chain(&party.line).copied().collect(), party.line, answered)
@@ -944,12 +957,41 @@ fn late_and_at_once(of_its_own: usize) -> (Vec<Time>, Vec<Time>, usize) {
 
 #[test]
 fn answers_that_are_late_and_come_at_once_never_close_the_line() {
-    // Beside keys held as hard as they may be there is room for one a second: the change.
-    for (own, least) in [(0, 5), (2, 5), (3, 1)] {
-        let (all, jam, answered) = late_and_at_once(own);
-        assert!(answered >= least, "{answered} answered beside {own}");
-        assert!(busiest(&all, 1_000) <= MAX_MESSAGES_PER_SECOND - HOST_FRAMES_PER_SECOND, "{} beside {own}", busiest(&all, 1_000));
-        assert!(busiest(&jam, 1_000) <= HOST_FRAMES_PER_SECOND + HOST_ASKED_PER_SECOND);
+    // A search that nobody waits for any more is not answered; the change always is.
+    for (own, held, least) in [(0, 0, 3), (2, -1_000, 2), (3, -1_000, 1), (3, 0, 2), (3, 100, 2), (3, 300, 2), (3, 500, 2)] {
+        let (all, jam, answered) = late_and_at_once(own, held);
+        assert!(answered >= least, "{answered} answered beside {own} from {held}");
+        assert!(busiest(&all, 1_000) < MAX_MESSAGES_PER_SECOND, "{} beside {own} from {held}", busiest(&all, 1_000));
+        assert!(busiest(&jam, 1_000) <= JAM_IN_ALL);
+    }
+}
+
+/// The order that closes a line: the Jam's go first, on a line that was idle, and then the keys
+/// are held, with a sign of life and a report of the sound beside them. Whenever that begins,
+/// and however unevenly, the line stays.
+#[test]
+fn keys_held_after_a_burst_of_the_jams_own_never_close_the_line() {
+    for begins in (0..2_500).step_by(10) {
+        for (each, every) in [(1, 67), (3, 200), (15, 1_000)] {
+            let (mut pace, mut all, mut jam, mut waiting) = (Pace::default(), Vec::new(), 0, 12);
+            for now in 10_000..15_000u64 {
+                while waiting > 0 && pace.opens(Kind::Answer, now) <= now {
+                    pace.sent(Kind::Answer, now);
+                    all.push(now);
+                    (waiting, jam) = (waiting - 1, jam + 1);
+                }
+                let Some(on) = now.checked_sub(10_000 + begins) else { continue };
+                let others = usize::from(on == 1) * 2;
+                for _ in 0..others + if on % every == 0 { each } else { 0 } {
+                    pace.sent(Kind::Line, now);
+                    all.push(now);
+                }
+            }
+            // One to spare for a key held, as what is sent evenly may arrive closer together.
+            let most = if each == 1 { MAX_MESSAGES_PER_SECOND - 1 } else { MAX_MESSAGES_PER_SECOND };
+            assert!(busiest(&all, 1_000) <= most, "{} with {each} every {every} from {begins}", busiest(&all, 1_000));
+            assert!(jam >= 4, "{jam} of the Jam's got through with {each} every {every} from {begins}");
+        }
     }
 }
 
@@ -965,18 +1007,26 @@ fn a_jam_message_waits_for_room_and_the_lines_own_never_do() {
     assert_eq!(pace.opens(Kind::Line, 10_100), 10_100);
     assert_eq!(pace.opens(Kind::Answer, 11_000), 11_000);
 
-    // Two a second of the host's own, and five in all.
+    // Two a second of the host's own, two of any of the Jam's together, and three in all.
     let mut pace = Pace::default();
     for at in [0, 100] {
         assert_eq!(pace.opens(Kind::Own, at), at);
         pace.sent(Kind::Own, at);
     }
-    assert_eq!(pace.opens(Kind::Own, 200), 1_000);
-    for at in [200, 300, 400] {
-        assert_eq!(pace.opens(Kind::Answer, at), at);
+    assert_eq!((pace.opens(Kind::Own, 200), pace.opens(Kind::Answer, 200)), (1_000, 400));
+    pace.sent(Kind::Answer, 400);
+    assert_eq!(pace.opens(Kind::Answer, 800), 1_250);
+    // And two beside a line in use, however long ago the first of that was.
+    let mut pace = Pace::default();
+    for at in [0, 500] {
         pace.sent(Kind::Answer, at);
     }
-    assert_eq!(pace.opens(Kind::Answer, 500), 1_250);
+    for at in 600..605 {
+        pace.sent(Kind::Line, at);
+    }
+    assert_eq!(pace.opens(Kind::Answer, 1_000), 1_000);
+    pace.sent(Kind::Line, 1_000);
+    assert_eq!(pace.opens(Kind::Answer, 1_000), 1_250);
 }
 
 #[test]

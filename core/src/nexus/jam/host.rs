@@ -583,7 +583,7 @@ impl Host {
         }
         // What nobody waits for any more is not worth its place on the line.
         self.answers.retain(|say| !matches!(say, Say::Matches { until, .. } if now >= *until));
-        let kind = if self.has_answer() { Kind::Answer } else { Kind::Own };
+        let kind = self.kind();
         if self.pace.opens(kind, now) > now {
             return None;
         }
@@ -595,9 +595,13 @@ impl Host {
         Some(said)
     }
 
-    /// The word that the Jam is over goes at once too: the line may close behind it.
-    fn has_answer(&self) -> bool {
-        !self.answers.is_empty() || matches!(self.wishes.front(), Some(Say::End(..)))
+    /// What the next message is, if there is one.
+    fn kind(&self) -> Kind {
+        match self.wishes.front() {
+            _ if !self.answers.is_empty() => Kind::Answer,
+            Some(Say::End(..)) => Kind::Last,
+            _ => Kind::Own,
+        }
     }
 
     /// When there is next anything to do, by [`Host::tick`] or [`Host::next`].
@@ -606,11 +610,10 @@ impl Host {
             Line::Up => None,
             Line::Back(until) | Line::Down(until) => Some(until),
         });
-        let answer = self.has_answer().then(|| self.pace.opens(Kind::Answer, now));
-        let own = !self.wishes.is_empty() || self.is_up() && (self.is_stale() || self.has_cover());
-        let own = own.then(|| self.pace.opens(Kind::Own, now));
+        let word = !self.answers.is_empty() || !self.wishes.is_empty() || self.is_up() && (self.is_stale() || self.has_cover());
+        let word = word.then(|| self.pace.opens(self.kind(), now));
         let pulse = self.run.as_ref().filter(|_| self.is_up()).map(|run| run.pulse_at.max(self.pace.opens(Kind::Own, now)));
-        let said = [answer, own, pulse].into_iter().flatten().min().filter(|_| self.connected);
+        let said = [word, pulse].into_iter().flatten().min().filter(|_| self.connected);
         self.asked.iter().map(|asked| asked.until).chain(line).chain(said).min()
     }
 
