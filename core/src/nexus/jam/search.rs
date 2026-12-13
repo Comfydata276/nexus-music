@@ -30,8 +30,9 @@ impl Searches {
         Some(self.out.remove(at))
     }
 
-    pub fn full(&self) -> bool {
-        self.out.len() >= SEARCHES_OUT
+    /// Whether the member's next would be one too many. Its own older one makes room.
+    pub fn full(&self, participant: u64) -> bool {
+        self.out.iter().filter(|out| out.participant != participant).count() >= SEARCHES_OUT
     }
 
     pub fn send(&mut self, participant: u64, n: u64, generation: u64, now: Time) -> u64 {

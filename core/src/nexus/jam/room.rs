@@ -552,7 +552,7 @@ impl Room {
         let (state, open) = self.showing(now);
         let refuse = 'checks: {
             let Some(member) = self.members.get_mut(&participant) else { return };
-            if !member.changes.take(now) {
+            if !member.changes.open(now) {
                 break 'checks Outcome::TooFast;
             }
             if run != self.run || generation != self.generation {
@@ -568,13 +568,14 @@ impl Room {
                 Ok(change) => change,
                 Err(outcome) => break 'checks outcome,
             };
-            // Counted last, so that what can be refused for nothing spends nobody else's share.
+            // Counted last, so that what is refused spends nobody's share, its own included.
             if !self.changes_rate.open(now) || !counters.changes.take(now) {
                 break 'checks Outcome::Busy;
             }
             self.changes_rate.take(now);
             self.changes.ask(from, change, now);
             if let Some(member) = self.members.get_mut(&participant) {
+                member.changes.take(now);
                 member.numbers.wait(n);
             }
             turn.guest(conn, ToGuest::Pending(guest::Number { n }));
@@ -661,21 +662,23 @@ impl Room {
                 break 'checks guest::Why::OutOfOrder;
             }
             member.last_search = n;
-            if !member.searches.take(now) {
+            if !member.searches.open(now) {
                 break 'checks guest::Why::TooFast;
             }
             let Some(text) = Query::typed(text) else { break 'checks guest::Why::Text };
-            // A newer search takes the place of the older, which is answered no more.
-            if let Some(older) = self.searches.newer(participant) {
-                self.take_back(turn, Unsent::Search(older.query));
-            }
             if frozen || !self.view.search {
                 break 'checks guest::Why::SearchUnavailable;
             }
             // A change that waits for the host goes before any search.
             let asked = self.asked.left(now) <= usize::from(self.changes.ready());
-            if self.searches.full() || asked || !self.searches_rate.open(now) || !counters.searches.take(now) {
+            if self.searches.full(participant) || asked || !self.searches_rate.open(now) || !counters.searches.take(now) {
                 break 'checks guest::Why::Busy;
+            }
+            // Only now, when it is sure to go, does it take the place of the member's older
+            // one, which is answered no more, and count.
+            member.searches.take(now);
+            if let Some(older) = self.searches.newer(participant) {
+                self.take_back(turn, Unsent::Search(older.query));
             }
             self.searches_rate.take(now);
             self.asked.take(now);
