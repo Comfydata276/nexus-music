@@ -25,6 +25,8 @@ pub const MAX_PLACES: usize = 12;
 pub const PLACE_BYTES: usize = 16;
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_DEPTH: usize = super::proto::HELLO_MAX_DEPTH;
+/// The most of one frame a Jam message may be.
+pub const JAM_MAX_BYTES: usize = super::jam::limits::FROM_HOST_MAX;
 pub const MAX_MESSAGES_PER_SECOND: usize = 20;
 pub const MAX_WAITING_MESSAGES: usize = 16;
 pub const MAX_WAITING_BYTES: usize = 512 * 1024;
@@ -358,6 +360,38 @@ impl Value for Word {
     }
 }
 
+/// A Jam message (`docs/JAMS.md`), which the line carries and does not read: one object,
+/// bounded, its keys and depth checked with the whole frame's. [`super::jam::app`] reads what
+/// is in it, so that nothing wrong there costs the line its place.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub struct Envelope(Payload);
+
+impl Envelope {
+    pub fn new(message: &WireBody) -> Result<Self, BadMessage> {
+        <Self as Value>::read(wire::read_raw(message.bytes(), JAM_MAX_BYTES)?)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Envelope(..)")
+    }
+}
+
+impl Value for Envelope {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        if raw.get().len() > JAM_MAX_BYTES {
+            return Err(BadMessage::TooLarge);
+        }
+        <Payload as Value>::read(raw).map(Self)
+    }
+}
+
 impl ToPeer {
     /// Call after admission and target lookup, with the source from the server registry.
     pub fn forward(self, source: &Place) -> FromPeer {
@@ -372,6 +406,8 @@ pub enum ClientFrame {
     Heartbeat {},
     /// Only on a line opened with [`HOST_HEADER`], and only after the first word on it.
     Sound(Sound),
+    /// Only on a line opened with [`super::jam::JAM_HEADER`].
+    Jam(Envelope),
 }
 
 #[derive(Debug, Serialize)]
@@ -387,6 +423,8 @@ pub enum ServerFrame {
     Heartbeat {},
     /// Only on a line opened with [`HOST_HEADER`].
     Host(Word),
+    /// Only on a line opened with [`super::jam::JAM_HEADER`].
+    Jam(Envelope),
 }
 
 fn peer_number(kind: PeerKind, number: Option<RequestId>) -> Result<(), BadMessage> {
@@ -395,10 +433,11 @@ fn peer_number(kind: PeerKind, number: Option<RequestId>) -> Result<(), BadMessa
 
 impl Value for ClientFrame {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let (word, value) = exact(raw, 1)?.select(&["peer", "heartbeat", "sound"])?;
+        let (word, value) = exact(raw, 1)?.select(&["peer", "heartbeat", "sound", "jam"])?;
         match word {
             "peer" => ToPeer::read(value).map(Self::Peer),
             "sound" => Sound::read(value).map(Self::Sound),
+            "jam" => Envelope::read(value).map(Self::Jam),
             _ => { exact(value, 0)?; Ok(Self::Heartbeat {}) }
         }
     }
@@ -406,7 +445,7 @@ impl Value for ClientFrame {
     fn check(&self) -> Result<(), BadMessage> {
         match self {
             Self::Peer(peer) => peer_number(peer.kind, peer.number),
-            Self::Heartbeat {} => Ok(()),
+            Self::Heartbeat {} | Self::Jam(_) => Ok(()),
             Self::Sound(sound) => sound.check(),
         }
     }
@@ -414,7 +453,7 @@ impl Value for ClientFrame {
 
 impl Value for ServerFrame {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        const WORDS: &[&str] = &["ready", "notice", "places", "fetch_all", "peer", "reply", "end", "heartbeat", "host"];
+        const WORDS: &[&str] = &["ready", "notice", "places", "fetch_all", "peer", "reply", "end", "heartbeat", "host", "jam"];
         let (word, value) = exact(raw, 1)?.select(WORDS)?;
         match word {
             "ready" => Ready::read(value).map(Self::Ready),
@@ -424,6 +463,7 @@ impl Value for ServerFrame {
             "reply" => Reply::read(value).map(Self::Reply),
             "end" => End::read(value).map(Self::End),
             "host" => Word::read(value).map(Self::Host),
+            "jam" => Envelope::read(value).map(Self::Jam),
             "fetch_all" => { exact(value, 0)?; Ok(Self::FetchAll {}) }
             _ => { exact(value, 0)?; Ok(Self::Heartbeat {}) }
         }

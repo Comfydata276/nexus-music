@@ -1,0 +1,212 @@
+//! The counters, what is counted against whom, and a long run of anything at all.
+
+use super::*;
+use super::super::ops::{Numbers, Taken};
+use std::collections::{HashMap, HashSet};
+
+#[test]
+fn a_window_is_any_sixty_seconds() {
+    let mut window = Window::new(3, MINUTE);
+    assert!(window.take(0) && window.take(50_000) && window.take(59_999));
+    assert!(!window.take(59_999));
+    assert!(window.open(60_000) && window.open(60_000), "looking costs nothing");
+    assert!(window.take(60_000) && !window.take(109_999) && window.take(110_000));
+}
+
+#[test]
+fn a_bucket_is_two_at_once_and_ten_a_minute() {
+    let mut bucket = Bucket::new(10, 2, 1_000);
+    assert!(bucket.take(1_000) && bucket.take(1_000) && !bucket.take(1_000));
+    assert!(!bucket.take(6_999) && bucket.take(7_000) && !bucket.take(7_000));
+    let mut taken = 0;
+    for now in 100_000..160_000 {
+        taken += u32::from(bucket.take(now));
+    }
+    assert_eq!(taken, 11, "ten, and the one it was ahead");
+    // A clock that steps back gives nothing away.
+    assert!(!bucket.take(0) && !bucket.take(160_000 - 1));
+}
+
+#[test]
+fn numbers_and_outcomes_do_not_grow() {
+    let mut numbers = Numbers::default();
+    for n in 1..=100 {
+        assert_eq!(numbers.take(n, n), Taken::Fresh);
+        numbers.settle(n, Outcome::Added, n);
+    }
+    assert_eq!(numbers.look(68, 100), Taken::Old);
+    assert_eq!(numbers.look(69, 100), Taken::Was(Outcome::Added));
+    assert_eq!(numbers.look(100, 100 + OUTCOMES_FOR_MS), Taken::Old);
+    assert_eq!(numbers.take(100, 100), Taken::Old);
+    assert_eq!(numbers.next(), 101);
+}
+
+#[test]
+fn a_flood_of_what_is_refused_for_nothing_costs_nobody_else() {
+    let mut rig = Rig::new();
+    let (mut flood, mut sam) = (rig.join("Flood"), rig.join("Sam"));
+    rig.found(&mut sam, &[1]);
+    for number in 0..500 {
+        rig.add(&mut flood, 99);
+        rig.search(&mut flood, "anything");
+        rig.now += 10;
+        if number % 100 == 0 {
+            rig.pulse();
+        }
+    }
+    rig.pulse();
+    assert!(matches!(rig.add(&mut sam, 1)[0], ToGuest::Pending(_)));
+    assert!(rig.search(&mut sam, "anything").is_some());
+    let searches = MEMBER_SEARCHES_PER_MINUTE + 1;
+    let noisy = rig.seen.iter().filter(|effect| matches!(effect, Effect::Host { say: ToHost::Search(search), .. } if search.participant == 1)).count();
+    assert!(noisy < searches, "{noisy}");
+    // Unknown links spend the openings' count alone, and no join's.
+    for _ in 0..1_000 {
+        assert!(rig.hall.open(ConnId(7_000), &super::super::ids::Invitation::from_bytes([200; 24]), rig.now).is_err());
+    }
+    assert!(rig.try_join("Ann").is_ok());
+    let knocks = (0..1_000).filter(|_| rig.hall.knock(rig.now)).count();
+    assert_eq!(knocks, ATTEMPTS_PER_MINUTE);
+}
+
+#[test]
+fn forty_come_in_a_minute_and_no_more() {
+    let mut rig = Rig::new();
+    let mut joined = 0;
+    for _ in 0..60 {
+        if let Ok(guest) = rig.try_join("Sam") {
+            joined += 1;
+            rig.say(guest.conn, FromGuest::Leave(super::super::form::Nothing {}));
+        }
+    }
+    assert_eq!(joined, JOINS_PER_MINUTE);
+    rig.pass(MINUTE, true);
+    assert!(rig.try_join("Sam").is_ok());
+}
+
+#[test]
+fn names_of_people_long_gone_are_let_go() {
+    let mut rig = Rig::starting(Who { seat: Some(seat(1, 1, true)), ..who(1) }, waiting_view());
+    let mut keeper = rig.join("Keeper");
+    rig.pick(&mut keeper, 1);
+    rig.say(keeper.conn, FromGuest::Leave(super::super::form::Nothing {}));
+    for _ in 0..600 {
+        let guest = rig.join("Sam");
+        rig.say(guest.conn, FromGuest::Leave(super::super::form::Nothing {}));
+        rig.now += 2_000;
+        rig.pulse();
+        rig.seen.clear();
+    }
+    let guest = rig.join("Last");
+    assert_eq!(rig.views(guest.conn).pop().unwrap().picks[0].name.as_str(), "Keeper");
+    assert!(rig.hall.names_kept() <= NAMES_KEPT + 1);
+}
+
+/// Anything, in any order, for a long time: nothing is done twice, answered twice, said to
+/// one who has gone, or left without an end.
+#[test]
+fn whatever_happens_the_bounds_hold() {
+    let (mut long, mut done) = (0, 0);
+    for seed in 1..=40u64 {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut pick = move |of: u64| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 11) % of
+        };
+        let mut rig = Rig::new();
+        let mut guests: Vec<Guest> = Vec::new();
+        let mut open: Vec<Apply> = Vec::new();
+        let mut queries: Vec<u64> = Vec::new();
+        let (mut ops, mut settled, mut closed) = (HashSet::new(), HashMap::new(), HashSet::new());
+        let (mut at, mut heard) = (0, rig.now);
+        for step in 0..1_500 {
+            long += usize::from(step == 1_499);
+            rig.now += pick(2_500);
+            let mut left = None;
+            if rig.now - heard > 15_000 {
+                heard = rig.now;
+                rig.pulse();
+            }
+            let one = |pick: &mut dyn FnMut(u64) -> u64, len: usize| (len > 0).then(|| pick(len as u64) as usize);
+            match pick(14) {
+                0 | 1 => guests.extend(rig.try_join("Sam").ok()),
+                2 => if let Some(index) = one(&mut pick, guests.len()) {
+                    let conn = guests.swap_remove(index).conn;
+                    let effects = rig.hall.gone(conn, rig.now, &mut rig.world);
+                    assert_eq!(told(&effects, conn), []);
+                    left = Some(conn);
+                    rig.seen.extend(effects);
+                },
+                3 | 4 => if let Some(index) = one(&mut pick, guests.len()) {
+                    queries.extend(rig.search(&mut guests[index], "anything"));
+                },
+                5 | 6 | 7 => if let Some(index) = one(&mut pick, guests.len()) {
+                    let number = pick(4) as u8 + 1;
+                    rig.add(&mut guests[index], number);
+                },
+                8 => if let (Some(index), Some(song)) = (one(&mut pick, guests.len()), one(&mut pick, rig.view.picks.len())) {
+                    let song = rig.view.picks[song].pick;
+                    rig.withdraw(&mut guests[index], song);
+                },
+                // Sometimes long after it was given up on, and said twice.
+                9 => if let Some(index) = one(&mut pick, open.len()) && rig.view.picks.len() < PICKS {
+                    let apply = open.swap_remove(index);
+                    rig.do_it(&apply);
+                    let (run, view) = (rig.run, rig.view.clone());
+                    rig.host(FromHost::Applied(app::Applied { run, op: apply.op, pick: song(1), view }));
+                },
+                10 | 11 => if let Some(query) = queries.pop() {
+                    let found = Upto::new((1..4).map(|number| Song { handle: handle(number), title: shown("x"), artist: shown("y") }).collect());
+                    let run = rig.run;
+                    rig.host(FromHost::Matches(app::Matches { run, query, library: 1, found }));
+                },
+                12 => rig.pulse(),
+                _ => {
+                    let act = pick(3) + 1;
+                    let now = rig.now;
+                    if rig.hall.due(now).is_some_and(|due| due <= now) {
+                        let effects = rig.hall.tick(now, &mut rig.world);
+                        rig.seen.extend(effects);
+                        assert!(rig.hall.due(now).is_none_or(|due| due > now), "a tick leaves nothing overdue");
+                    }
+                    rig.fact(Fact::Seat(Some(seat(1, act, true))));
+                    if pick(4) != 0 {
+                        rig.publish(|_| {});
+                    }
+                }
+            }
+            if !rig.live() {
+                break;
+            }
+            for effect in &rig.seen[at..] {
+                match effect {
+                    Effect::Host { say: ToHost::Apply(apply), .. } => {
+                        assert!(ops.insert(apply.op), "sent twice");
+                        open.push(apply.clone());
+                    }
+                    Effect::Host { say, .. } => assert!(say.encode().is_ok()),
+                    Effect::Guests { to, say } => {
+                        assert!(to.iter().all(|conn| !closed.contains(conn)), "said to one who has gone");
+                        assert!(say.encode().is_ok());
+                        if let ToGuest::Result(result) = say {
+                            let was = settled.insert((to[0], result.n), result.outcome);
+                            assert!(was.is_none_or(|was| was == result.outcome || was == Outcome::Unknown), "two answers to one change");
+                        }
+                    }
+                    Effect::Close { conn, .. } => {
+                        closed.insert(*conn);
+                    }
+                }
+            }
+            at = rig.seen.len();
+            closed.extend(left);
+            guests.retain(|guest| !closed.contains(&guest.conn));
+            let (_, members) = rig.hall.totals();
+            assert!(members <= PLACES && guests.len() <= members);
+        }
+        done += settled.values().filter(|outcome| **outcome == Outcome::Added).count();
+    }
+    assert!(long > 20 && done > 200, "too little happened to show anything: {long} {done}");
+}

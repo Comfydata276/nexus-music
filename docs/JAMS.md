@@ -97,7 +97,7 @@ newest unsent `publish`.
 | `end` | `ask`, `run` | `done` or `no` |
 
 `view` is the whole state each time, at most 32 KiB, numbered by a rising `revision`; a lower or
-equal one is dropped:
+equal one is dropped (an equal one still says that the state holds under its `grant`):
 
 ```
 {"revision":7,"clock":123456,"library":3,"search":true,"state":"playing",
@@ -175,7 +175,7 @@ link. Text frames, `{"<word>":{…}}`, at most 2 KiB and four a second from the 
 |---|---|
 | `join` | `name`, `terms` (the version of the notice it agreed to; 1) |
 | `resume` | `proof` |
-| `read` | `n` or null: the state again, and what became of change `n` |
+| `read` | `n` or null: the state again, and what became of change `n`; once a second |
 | `add` | `n`, `run`, `generation`, `handle` |
 | `withdraw` | `n`, `run`, `generation`, `pick` |
 | `search` | `n`, `text` (1 to 64 characters, 192 bytes) |
@@ -209,6 +209,7 @@ rising sequence of its own.
 - Always the whole state; `n` rises; a lower one is dropped. Unsent ones are replaced by the
   newest. One body serves every guest: **a pick may be taken back by the guest whose
   `participant` is its `by`**. A copied nickname gives nothing, and the server checks again.
+- `now` is there only while `playing`.
 - `state`: as the host's, and `host_away` (no fresh word from the host: changes are closed).
   `open` is whether a change can be asked for now.
 - Progress may be drawn on from `position_ms + ago_ms` only while `sounding`, up to
@@ -217,10 +218,10 @@ rising sequence of its own.
   `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed`, `host_away`,
   `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
 - `no.why`: `unavailable` (an unknown link, or one that has ended or been replaced: the same
-  answer), `full`, `busy`, `name`, `terms`, `too_fast`, `search_unavailable`, `search_slow`,
-  `read_again`, `out_of_order`.
+  answer), `full`, `busy`, `name`, `terms`, `too_fast`, `text` (nothing in it to search for, or too long),
+  `search_unavailable`, `search_slow`, `read_again`, `out_of_order`.
 - `over.why`: `ended`, `removed`, `link_replaced`, `left`, `replaced` (this browser came back on
-  another connection), `too_many`, `too_slow`, `silent`.
+  another connection), `unreadable`, `too_many`, `too_slow`, `silent`.
 
 ## Limits
 

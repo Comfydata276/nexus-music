@@ -1698,6 +1698,8 @@ impl Client {
             ServerFrame::Reply(reply) if peer_ready => update.effects.push(LineEffect::Delivery { line: id, reply }),
             ServerFrame::Reply(_) => {}
             ServerFrame::End(_) | ServerFrame::Heartbeat {} => {}
+            // This client never asks for Jams, so it is sent none (the Windows slice opts in).
+            ServerFrame::Jam(_) => self.line.lost(given, Lost::Failed, 0),
         }
     }
 

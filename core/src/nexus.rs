@@ -16,6 +16,7 @@ pub mod compare;
 pub mod diag;
 pub mod events;
 pub mod host;
+pub mod jam;
 pub mod kept;
 pub mod line;
 pub mod lyrics;

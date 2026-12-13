@@ -1,0 +1,377 @@
+//! The app line's Jam envelope: what a hosting app says ([`FromHost`]) and is told
+//! ([`ToHost`]). The line carries each as one bounded object it does not read
+//! ([`crate::nexus::line::Envelope`]), so that nothing wrong inside one costs a line its place.
+
+use super::form::{Says, Upto, exact, sure, whole};
+use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
+use super::limits::*;
+use super::text::{Label, Query, Shown};
+use crate::nexus::wire::{self, BadMessage, Fields, Message, Value, WireBody};
+use serde::Serialize;
+use serde_json::value::RawValue;
+use std::collections::HashSet;
+
+/// The envelope's own version.
+pub const VERSION: u64 = 1;
+
+words!(
+    /// What the host's player is doing, as far as a guest may know.
+    Playing {
+        /// A silent start: requests wait for the first song.
+        Waiting => "waiting",
+        /// The music is being replaced.
+        Changing => "changing",
+        Playing => "playing",
+        /// A station, whose songs are not shown and which has no end to queue behind.
+        Radio => "radio",
+    }
+);
+
+words!(
+    /// Where an edit lands: the silent waiting list, or the queue.
+    Mode { Waiting => "waiting", Playing => "playing" }
+);
+
+object!(
+    /// The song playing, as measured at the player.
+    Now {
+        song: SongId,
+        title: Shown,
+        artist: Shown,
+        duration_ms: u64,
+        position_ms: u64,
+        /// How old the measure was when this was written.
+        age_ms: u64,
+        sounding: bool,
+        by: Option<u64>,
+    }
+    check(now) { whole(&[now.duration_ms, now.position_ms, now.age_ms]) }
+);
+
+object!(
+    /// One request waiting to play.
+    Pick { pick: SongId, by: u64, title: Shown, artist: Shown }
+);
+
+/// The whole of what the host publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HostView {
+    pub revision: u64,
+    pub clock: u64,
+    pub library: u64,
+    pub search: bool,
+    pub state: Playing,
+    pub now: Option<Now>,
+    pub picks: Upto<Pick, PICKS>,
+}
+
+impl Value for HostView {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        if raw.get().len() > HOST_VIEW_MAX {
+            return Err(BadMessage::TooLarge);
+        }
+        let fields = exact(raw, 7)?;
+        let view = Self {
+            revision: fields.get("revision")?,
+            clock: fields.get("clock")?,
+            library: fields.get("library")?,
+            search: fields.get("search")?,
+            state: fields.get("state")?,
+            now: fields.get("now")?,
+            picks: fields.get("picks")?,
+        };
+        view.check()?;
+        Ok(view)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        whole(&[self.revision, self.clock, self.library])?;
+        self.now.as_ref().map_or(Ok(()), Value::check)?;
+        self.picks.check()?;
+        let mut songs = HashSet::new();
+        let once = self.now.iter().map(|now| now.song).chain(self.picks.iter().map(|pick| pick.pick)).all(|song| songs.insert(song));
+        sure(self.revision != 0 && once && self.now.is_some() == (self.state == Playing::Playing))
+    }
+}
+
+impl Message for HostView {
+    const MAX_BYTES: usize = HOST_VIEW_MAX;
+}
+
+impl HostView {
+    /// The same state within its size, its longest titles cut if they must be. Nothing but
+    /// what is shown is ever shortened.
+    pub fn fitted(mut self) -> Self {
+        fit(HOST_VIEW_MAX, &mut self, |view, bytes| {
+            for pick in view.picks.each() {
+                pick.title.cut(bytes);
+                pick.artist.cut(bytes);
+            }
+            if let Some(now) = &mut view.now {
+                now.title.cut(bytes);
+                now.artist.cut(bytes);
+            }
+        });
+        self
+    }
+}
+
+/// Shorten what is shown, a third at a time, until the whole fits in `max`.
+pub(super) fn fit<T: Serialize>(max: usize, it: &mut T, mut cut: impl FnMut(&mut T, usize)) {
+    let mut bytes = SHOWN_BYTES;
+    while bytes > 8 && serde_json::to_vec(&*it).is_ok_and(|text| text.len() > max) {
+        bytes = bytes * 2 / 3;
+        cut(it, bytes);
+    }
+}
+
+object!(Ask { ask: u64 } check(it) { whole(&[it.ask]) });
+object!(Start { ask: u64, draft: DraftId, view: HostView } check(it) { whole(&[it.ask]) });
+object!(Attach { ask: u64, run: RunId, proof: Proof, view: HostView } check(it) { whole(&[it.ask]) });
+object!(Publish { run: RunId, grant: u64, view: HostView });
+object!(Pulse { run: RunId, grant: u64, revision: u64, clock: u64 } check(it) { whole(&[it.revision, it.clock]) });
+object!(Cover { run: RunId, song: SongId, pixels: Pixels });
+object!(Applied { run: RunId, op: u64, pick: SongId, view: HostView });
+object!(Refused { run: RunId, op: u64, why: WhyNot, view: Option<HostView> });
+object!(
+    /// One song a search found.
+    Song { handle: Handle, title: Shown, artist: Shown }
+);
+object!(
+    /// `found` is null when the library could not be searched.
+    Matches { run: RunId, query: u64, library: u64, found: Option<Upto<Song, FOUND_MAX>> }
+    check(it) {
+        let mut handles = HashSet::new();
+        sure(it.library <= WHOLE_MAX && it.found.iter().flat_map(|found| found.iter()).all(|song| handles.insert(song.handle)))
+    }
+);
+object!(Remove { ask: u64, run: RunId, participant: u64 } check(it) { whole(&[it.ask]) });
+object!(Replace { ask: u64, run: RunId, generation: u64 } check(it) { whole(&[it.ask]) });
+object!(EndRun { ask: u64, run: RunId } check(it) { whole(&[it.ask]) });
+
+words!(
+    /// Why the host did not do it.
+    WhyNot {
+        AlreadyWaiting => "already_waiting",
+        Playing => "playing",
+        Unavailable => "unavailable",
+        Full => "full",
+        Gone => "gone",
+        SearchAgain => "search_again",
+        Changed => "changed",
+        Expired => "expired",
+    }
+);
+
+says!(
+    /// What the hosting app says.
+    FromHost {
+        Prepare(Ask) => "prepare",
+        Start(Start) => "start",
+        Read(Ask) => "read",
+        Attach(Attach) => "attach",
+        Publish(Publish) => "publish",
+        Pulse(Pulse) => "pulse",
+        Cover(Cover) => "cover",
+        Applied(Applied) => "applied",
+        Refused(Refused) => "refused",
+        Matches(Matches) => "matches",
+        Remove(Remove) => "remove",
+        Replace(Replace) => "replace",
+        End(EndRun) => "end",
+    }
+);
+
+object!(Prepared { ask: u64, draft: DraftId, mode: Mode, within_ms: u64 });
+object!(Started {
+    ask: u64,
+    run: RunId,
+    proof: Proof,
+    grant: u64,
+    generation: u64,
+    link: Link,
+    lasts_ms: u64,
+    quiet_ms: Option<u64>,
+});
+object!(Person { participant: u64, name: Label, here: bool });
+object!(
+    /// What the server knows of the app's own Jam. The link is not in it: only its digest is
+    /// kept.
+    Mine {
+        run: RunId,
+        grant: u64,
+        generation: u64,
+        revision: u64,
+        lasts_ms: u64,
+        quiet_ms: Option<u64>,
+        people: Upto<Person, PLACES>,
+    }
+);
+object!(ReadBack { ask: u64, jam: Option<Mine> });
+object!(Attached { ask: u64, jam: Mine });
+object!(Show { run: RunId, grant: u64 });
+object!(People { run: RunId, n: u64, people: Upto<Person, PLACES> });
+object!(
+    /// The one search result to queue. The host checks that it made `handle` for this query of
+    /// this participant, under this link and this state of its library.
+    AddSong { handle: Handle, query: u64, library: u64 }
+);
+object!(Withdraw { pick: SongId });
+says!(Change { Add(AddSong) => "add", Withdraw(Withdraw) => "withdraw" });
+object!(
+    /// One change, sent once. Every member is a condition the host checks at its player.
+    Apply {
+        run: RunId,
+        op: u64,
+        grant: u64,
+        generation: u64,
+        participant: u64,
+        name: Label,
+        mode: Mode,
+        change: Change,
+        revision: u64,
+        clock: u64,
+        since_ms: u64,
+        within_ms: u64,
+    }
+);
+
+impl Apply {
+    /// Whether the host's own `clock`, which counts through sleep, is still inside the time
+    /// this may be done in.
+    pub fn in_time(&self, clock: u64) -> bool {
+        clock >= self.clock && clock < self.clock.saturating_add(self.since_ms).saturating_add(self.within_ms)
+    }
+}
+
+object!(Search { run: RunId, query: u64, generation: u64, participant: u64, text: Query, within_ms: u64 });
+object!(Done { ask: u64, run: RunId });
+object!(Replaced { ask: u64, run: RunId, generation: u64, link: Link });
+object!(No { ask: Option<u64>, why: Why });
+object!(Over { run: RunId, why: Ending });
+
+words!(
+    /// Why the host was refused.
+    Why {
+        Unreadable => "unreadable",
+        /// The line did not ask for the judge's words.
+        NotJudged => "not_judged",
+        /// The state said to be playing, with no seat.
+        NoSeat => "no_seat",
+        OtherDevice => "other_device",
+        Car => "car",
+        Already => "already",
+        Busy => "busy",
+        DraftGone => "draft_gone",
+        NoJam => "no_jam",
+        NoOne => "no_one",
+        Changed => "changed",
+    }
+);
+
+words!(
+    /// Why a run is over.
+    Ending {
+        Ended => "ended",
+        OtherDevice => "other_device",
+        HostLost => "host_lost",
+        SignedOut => "signed_out",
+        Restored => "restored",
+        Left => "left",
+        Car => "car",
+        Quiet => "quiet",
+        TwelveHours => "twelve_hours",
+    }
+);
+
+says!(
+    /// What the hosting app is told.
+    ToHost {
+        Prepared(Prepared) => "prepared",
+        Started(Started) => "started",
+        Mine(ReadBack) => "mine",
+        Attached(Attached) => "attached",
+        Show(Show) => "show",
+        People(People) => "people",
+        Apply(Apply) => "apply",
+        Search(Search) => "search",
+        Done(Done) => "done",
+        Replaced(Replaced) => "replaced",
+        No(No) => "no",
+        Over(Over) => "over",
+    }
+);
+
+impl ToHost {
+    /// Which unsent frame goes first: answers and endings, then the change, then a search,
+    /// then the list of people.
+    pub fn lane(&self) -> u8 {
+        match self {
+            Self::Apply(_) => 1,
+            Self::Search(_) => 2,
+            Self::People(_) => 3,
+            _ => 0,
+        }
+    }
+
+    /// What an unsent frame can be taken back, or replaced, by.
+    pub fn unsent(&self) -> Option<Unsent> {
+        match self {
+            Self::Apply(apply) => Some(Unsent::Change(apply.op)),
+            Self::Search(search) => Some(Unsent::Search(search.query)),
+            Self::People(_) => Some(Unsent::People),
+            _ => None,
+        }
+    }
+}
+
+/// A frame that may still be waiting in the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unsent {
+    Change(u64),
+    Search(u64),
+    People,
+}
+
+/// `{"v":1,"<word>":{…}}`.
+#[derive(Serialize)]
+struct Versioned<T> {
+    v: u64,
+    #[serde(flatten)]
+    said: T,
+}
+
+impl<T: Says + Value> Value for Versioned<T> {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields: Fields<'_> = exact(raw, 2)?;
+        sure(fields.get::<u64>("v")? == VERSION)?;
+        Ok(Self { v: VERSION, said: T::said(&fields)? })
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        self.said.check()
+    }
+}
+
+impl<T: Says + Value + Serialize> Message for Versioned<T> {
+    const MAX_BYTES: usize = FROM_HOST_MAX;
+}
+
+macro_rules! envelope {
+    ($name:ident, $max:expr) => {
+        impl $name {
+            /// Reads an envelope's inside: complete, of this version, one word, every form exact.
+            pub fn read(body: &[u8]) -> Result<Self, BadMessage> {
+                wire::read_bounded::<Versioned<Self>>(body, $max).map(|it| it.said)
+            }
+
+            pub fn encode(&self) -> Result<WireBody, BadMessage> {
+                let body = wire::encode(&Versioned { v: VERSION, said: self.clone() })?;
+                if body.bytes().len() > $max { Err(BadMessage::TooLarge) } else { Ok(body) }
+            }
+        }
+    };
+}
+
+envelope!(FromHost, FROM_HOST_MAX);
+envelope!(ToHost, TO_HOST_MAX);

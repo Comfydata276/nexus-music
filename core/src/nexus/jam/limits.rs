@@ -1,0 +1,150 @@
+//! Every bound of a Jam in one place (the plan's table, less the row that waits for a later
+//! decision), and the two counters that hold them.
+
+use super::Time;
+use std::collections::VecDeque;
+
+pub const MINUTE: Time = 60_000;
+
+// The app line.
+/// The whole envelope from the app, and the state inside it.
+pub const FROM_HOST_MAX: usize = 36 * 1024;
+pub const HOST_VIEW_MAX: usize = 32 * 1024;
+/// What the server sends the host in one frame.
+pub const TO_HOST_MAX: usize = 8 * 1024;
+/// The server's slot for a line's unsent Jam frames.
+pub const SLOT_FRAMES: usize = 16;
+pub const SLOT_BYTES: usize = 64 * 1024;
+/// What the app may send a second, after its ordinary frames.
+pub const HOST_FRAMES_PER_SECOND: usize = 2;
+
+// The guest socket.
+pub const FROM_GUEST_MAX: usize = 2 * 1024;
+pub const FROM_GUEST_DEPTH: usize = 3;
+pub const GUEST_FRAMES_PER_SECOND: usize = 4;
+pub const GUEST_VIEW_MAX: usize = 40 * 1024;
+/// Everything waiting for one guest, the frame being written included.
+pub const GUEST_OUT_MAX: usize = 192 * 1024;
+pub const BEAT_MS: Time = 25_000;
+pub const GUEST_SILENT_MS: Time = 60_000;
+pub const JOIN_WITHIN_MS: Time = 5_000;
+pub const WAY_BACK_MS: Time = 2 * MINUTE;
+
+// A member.
+pub const MEMBER_PICKS: usize = 5;
+pub const MEMBER_CHANGES_PER_MINUTE: u32 = 10;
+pub const MEMBER_CHANGES_AT_ONCE: u32 = 2;
+pub const MEMBER_SEARCHES_PER_MINUTE: usize = 12;
+/// The whole state is asked for again no more often than this.
+pub const READ_EVERY_MS: Time = 1_000;
+pub const OUTCOMES_KEPT: usize = 32;
+pub const OUTCOMES_FOR_MS: Time = 2 * MINUTE;
+/// A member whose numbers get this far joins again. Far inside what a browser counts exactly.
+pub const NUMBERS_END: u64 = 1 << 40;
+
+// A Jam.
+pub const PLACES: usize = 20;
+pub const PICKS: usize = 40;
+pub const JOINS_PER_MINUTE: usize = 40;
+/// Names of people who have left are kept for their picks; past this many, only for those.
+pub const NAMES_KEPT: usize = 256;
+pub const CHANGES_PER_MINUTE: usize = 60;
+pub const SEARCHES_PER_MINUTE: usize = 45;
+pub const CHANGES_WAITING: usize = 8;
+pub const CHANGE_WITHIN_MS: Time = 5_000;
+pub const SEARCHES_OUT: usize = 4;
+
+// The server.
+pub const JAMS: usize = 8;
+pub const GUESTS: usize = 64;
+pub const OPENINGS: usize = 8;
+pub const ATTEMPTS_PER_MINUTE: usize = 240;
+pub const ALL_JOINS_PER_MINUTE: usize = 120;
+pub const ALL_CHANGES_PER_MINUTE: usize = 240;
+pub const ALL_SEARCHES_PER_MINUTE: usize = 180;
+
+// A search.
+pub const QUERY_CHARS: usize = 64;
+pub const QUERY_BYTES: usize = 192;
+pub const FOUND_MAX: usize = 10;
+pub const FOUND_BYTES: usize = 8 * 1024;
+pub const SEARCH_WITHIN_MS: Time = 2_000;
+pub const SETS_KEPT: usize = 2;
+pub const SET_FOR_MS: Time = 60_000;
+
+// A run.
+pub const DRAFT_FOR_MS: Time = 30_000;
+pub const QUIET_MS: Time = 15 * MINUTE;
+pub const LASTS_MS: Time = 12 * 60 * MINUTE;
+pub const FREEZE_MS: Time = 20_000;
+pub const EXPIRE_MS: Time = 30_000;
+pub const GRACE_MS: Time = 10_000;
+pub const PULSE_MS: Time = 10_000;
+
+// Text.
+pub const NAME_CHARS: usize = 24;
+pub const NAME_BYTES: usize = 96;
+pub const SHOWN_CHARS: usize = 120;
+pub const SHOWN_BYTES: usize = 240;
+
+/// The largest whole number a browser holds exactly.
+pub const WHOLE_MAX: u64 = (1 << 53) - 1;
+
+/// At most `limit` in any `span`: the times of those counted, so never more than `limit` of
+/// them, and room comes back as each grows old.
+#[derive(Debug, Clone)]
+pub struct Window {
+    limit: usize,
+    span: Time,
+    times: VecDeque<Time>,
+}
+
+impl Window {
+    pub fn new(limit: usize, span: Time) -> Self {
+        Self { limit, span, times: VecDeque::new() }
+    }
+
+    /// Whether one more would be taken now.
+    pub fn open(&mut self, now: Time) -> bool {
+        while self.times.front().is_some_and(|at| now.saturating_sub(*at) >= self.span) {
+            self.times.pop_front();
+        }
+        self.times.len() < self.limit
+    }
+
+    pub fn take(&mut self, now: Time) -> bool {
+        let open = self.open(now);
+        if open {
+            self.times.push_back(now);
+        }
+        open
+    }
+}
+
+/// `at_once` together, and then one as each share of a minute passes.
+#[derive(Debug, Clone)]
+pub struct Bucket {
+    every: Time,
+    full: Time,
+    /// What is in it, in milliseconds' worth.
+    holds: Time,
+    at: Time,
+}
+
+impl Bucket {
+    pub fn new(per_minute: u32, at_once: u32, now: Time) -> Self {
+        let every = MINUTE / Time::from(per_minute.max(1));
+        let full = every * Time::from(at_once);
+        Self { every, full, holds: full, at: now }
+    }
+
+    pub fn take(&mut self, now: Time) -> bool {
+        self.holds = self.full.min(self.holds.saturating_add(now.saturating_sub(self.at)));
+        self.at = self.at.max(now);
+        let enough = self.holds >= self.every;
+        if enough {
+            self.holds -= self.every;
+        }
+        enough
+    }
+}
