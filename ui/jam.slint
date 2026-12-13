@@ -65,6 +65,11 @@ export global Jam {
     callback play-first(pick: string);
 }
 
+// Who else sees the link: said before Start, and beside the link and its code.
+global WhoSees {
+    out property <string> words: "passes through whatever stands in front of your server, such as a proxy or Cloudflare, and they can see it.";
+}
+
 component JamButton inherits TextButton {
     horizontal-stretch: 0;
     keyboard: true;
@@ -376,6 +381,12 @@ component StartPane inherits Rectangle {
                         font-size: 13px;
                         wrap: word-wrap;
                     }
+                    Text {
+                        text: "The link " + WhoSees.words;
+                        color: Theme.text;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
                     Note {
                         text: "It ends when you end it, when the music moves to another device, after 15 minutes with nothing playing, or after 12 hours.";
                     }
@@ -436,7 +447,7 @@ component SharePane inherits Scrolls {
     if Jam.link != "": VerticalLayout {
         spacing: 8px;
         if !root.code-alone: Text {
-            text: "Anyone you give this link to can join. It passes through your server’s proxy and Cloudflare on the way, as your server’s other addresses do.";
+            text: "Anyone you give this link to can join. It " + WhoSees.words;
             color: Theme.muted;
             font-size: 12px;
             wrap: word-wrap;
@@ -514,7 +525,7 @@ component SharePane inherits Scrolls {
         if root.code-shown: HorizontalLayout {
             alignment: center;
             Rectangle {
-                property <length> side: min(root.width - 14px, 240px, root.code-alone ? root.height - 52px : 240px);
+                property <length> side: min(root.width - 14px, 240px, root.code-alone ? root.height - 52px - seen.preferred-height - 8px : 240px);
                 width: self.side;
                 height: self.side;
                 border-radius: 8px;
@@ -532,6 +543,11 @@ component SharePane inherits Scrolls {
         if root.code-shown && !root.code-alone: Note {
             horizontal-alignment: center;
             text: "Point a phone’s camera at this.";
+        }
+        seen := Note {
+            visible: root.code-alone;
+            height: root.code-alone ? self.preferred-height : 0px;
+            text: "The link " + WhoSees.words;
         }
     }
 }

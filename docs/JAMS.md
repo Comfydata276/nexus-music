@@ -430,11 +430,12 @@ A link is in the address of every request a guest makes, the page and the socket
 thing between the guest and the server sees the whole of it, and whoever has it can join until the
 Jam ends or the link is replaced.
 
-- **Cloudflare**, where it stands in front, sees every link, and with it what the guests and the
-  server say to each other.
+- **Whatever stands in front of the server**, such as Cloudflare, sees every link, and with it
+  what the guests and the server say to each other.
 - **The proxy.** With the block `server/README.md` gives (`access_log off`, errors to nowhere) no
   link is in its log. Without that line its ordinary access log holds every one in full.
 - A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
   may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
 
-The app says so in one line before the link is shown.
+The app says so in one line before Start, and again wherever it shows the link or its code. It
+cannot know what stands there, so it says "whatever".
