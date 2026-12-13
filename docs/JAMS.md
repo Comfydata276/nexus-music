@@ -326,11 +326,14 @@ rising sequence of its own.
   cannot know a guest that is coming back before it speaks, so it is those that say nothing that
   give way. What that leaves a guest on a slow network, and what it leaves one who has a link and
   means harm:
-  - **No Jam's door is closed by another's.** A link gives up none while another has more, so a
-    guest of any other Jam has its whole five seconds to speak in.
-  - In the same Jam an opening is safe for a second and a half. Until the oldest has had that, one
-    more by that link is told `busy`. So whoever has a link can keep newcomers and returning guests
-    waiting at that Jam's door, for as long as its openings last (below); the page asks again.
+  - **No Jam's door is closed by another's.** A link gives up one to another only if it would
+    still have as many as that other then has, so a guest who is alone at its Jam's door has its
+    whole five seconds to speak in.
+  - Put out by a newcomer of its own Jam, an opening has been safe for a second and a half. Until
+    the oldest has had that, one more by that link is told `busy`. Put out by another Jam's, as its
+    link had the most, it may have had no time at all. So whoever has a link can keep newcomers and
+    returning guests waiting at that Jam's door, for as long as its openings last (below), and can
+    have them put out there; the page asks again.
   - An opening that is closed without having joined holds nothing from that moment: not one of the
     80 sockets, however long the other end keeps it.
   - **One link can still spend the 240 attempts a minute that are for all Jams' links together**,
