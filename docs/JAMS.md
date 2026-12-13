@@ -76,9 +76,12 @@ opening, always with `X-Nexus-Host: 1`. Both directions then use one more frame:
 {"jam":{"v":1,"<word>":{…}}}
 ```
 
-The frame is at most 36 KiB; what the server sends is at most 8 KiB. An envelope whose inside
-cannot be read is answered `no`/`unreadable` and costs nothing else: never the line. On a line
-that did not ask, the frame is one the server cannot read, as it was before Jams.
+The frame is at most 36 KiB; what the server sends is at most 8 KiB. An envelope that cannot be
+read, however badly it is made (a member twice, too deep, over the 36 KiB, not an object), is
+answered `no`/`unreadable` with `ask` null and costs nothing else: never the line. That is a
+frame whose one member is `jam`; one that is not whole JSON, has another member beside it, or is
+over the line's own 256 KiB closes the line as it always did. On a line that did not ask, the
+frame is one the server cannot read, as it was before Jams.
 
 Jam frames have the line's lowest place: in the server they are written only when no host word
 and no ordinary frame waits, from a slot of their own (16 frames, 64 KiB) that takes nothing from

@@ -9,7 +9,7 @@ use hyper::body::Incoming;
 use nexus_core::nexus::account::{NotSignedIn, Refusal, RequestHead};
 use nexus_core::nexus::kept::Fingerprint;
 use nexus_core::nexus::line::{
-    ClientFrame, End, HEARTBEAT_MS, MAX_TEXT_BYTES, REVALIDATE_MS,
+    ClientFrame, End, Envelope, HEARTBEAT_MS, MAX_TEXT_BYTES, REVALIDATE_MS,
     SILENCE_MS, ServerFrame,
 };
 use tokio::sync::{Notify, watch};
@@ -231,7 +231,9 @@ async fn run(
                     Some(Ok(Message::Text(text))) => match ClientFrame::read(text.as_bytes()) {
                         // To a line that did not ask for Jams, a word there is not.
                         Ok(ClientFrame::Jam(_)) if jams.is_none() => return Stop::Unreadable,
-                        Ok(frame) => frame,
+                        Ok(frame) => Some(frame),
+                        // One badly made is the Jam's to answer, and costs the line nothing.
+                        Err(_) if jams.is_some() && Envelope::meant(text.as_bytes()) => None,
                         Err(_) => return Stop::Unreadable,
                     },
                     // Tungstenite handles the protocol pong as the next read/write is polled.
@@ -259,20 +261,25 @@ async fn run(
                     }
                 }
                 match frame {
-                    ClientFrame::Peer(peer) => line.registry.deliver(line, peer),
+                    Some(ClientFrame::Peer(peer)) => line.registry.deliver(line, peer),
                     // A line that did not ask for words may not report: as a frame the server
                     // cannot read, the way it was before reports existed.
-                    ClientFrame::Sound(sound) => {
+                    Some(ClientFrame::Sound(sound)) => {
                         if !line.registry.report(line.key, sound) {
                             return Stop::Unreadable;
                         }
                     }
-                    ClientFrame::Jam(message) => {
+                    Some(ClientFrame::Jam(message)) => {
                         if let Some(jams) = jams {
-                            jams.host(line.key, &message);
+                            jams.host(line.key, Some(&message));
                         }
                     }
-                    ClientFrame::Heartbeat {} => {}
+                    Some(ClientFrame::Heartbeat {}) => {}
+                    None => {
+                        if let Some(jams) = jams {
+                            jams.host(line.key, None);
+                        }
+                    }
                 }
             }
         }

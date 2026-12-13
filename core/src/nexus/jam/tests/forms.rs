@@ -233,4 +233,15 @@ fn an_envelope_is_one_bounded_object() {
     let large = |bytes: usize| format!(r#"{{"jam":{{"x":"{}"}}}}"#, "a".repeat(bytes));
     assert!(ClientFrame::read(large(FROM_HOST_MAX - 8).as_bytes()).is_ok());
     assert!(ClientFrame::read(large(FROM_HOST_MAX).as_bytes()).is_err());
+
+    // Which of those the line passes over, as a Jam's and nothing else's.
+    for meant in [r#"{"jam":[]}"#, r#"{"jam":{"a":{"a":1,"a":1}}}"#, r#" { "jam" : null } "#, &large(FROM_HOST_MAX), &format!(r#"{{"jam":{}{}}}"#, "[".repeat(100_000), "]".repeat(100_000))] {
+        assert!(Envelope::meant(meant.as_bytes()), "{}", &meant[..20.min(meant.len())]);
+    }
+    for not in [
+        "", "{}", "null", "[]", r#""jam""#, r#"{"jam":1"#, r#"{"jam":1}x"#, r#"{"jam":1}{"jam":1}"#, r#"{"jam":1,"jam":1}"#, r#"{"jam":1,"peer":1}"#, r#"{"peer":1,"jam":1}"#,
+        r#"{"peer":{"jam":1}}"#, r#"{"Jam":1}"#, r#"{"jam":tru}"#, r#"{"jam":"\u{1}"}"#,
+    ] {
+        assert!(!Envelope::meant(not.as_bytes()), "{not}");
+    }
 }

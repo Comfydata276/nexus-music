@@ -565,6 +565,43 @@ async fn what_the_line_said_just_before_counts() {
     assert!(matches!(host.told().await, ToHost::Mine(mine) if mine.ask == 7 && mine.jam.is_none()));
 }
 
+/// A Jam message that cannot be read is answered, however badly it is made, and the line, the
+/// seat and the Jam go on. What is no Jam message closes the line as it always did.
+#[tokio::test]
+async fn a_badly_made_jam_message_does_not_cost_the_line() {
+    let rig = Rig::with_jams("jam-badly-made", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let deep = format!(r#"{{"jam":{{"v":1,"publish":{}1{}}}}}"#, r#"{"a":"#.repeat(40), "}".repeat(40));
+    let large = format!(r#"{{"jam":{{"v":1,"publish":"{}"}}}}"#, "a".repeat(limits::FROM_HOST_MAX));
+    let huge = format!(r#"{{"jam":{{"v":1,"publish":"{}"}}}}"#, "a".repeat(line::MAX_TEXT_BYTES - 64));
+    for bad in [
+        r#"{"jam":{"v":1,"read":{"ask":1},"read":{"ask":1}}}"#, r#"{"jam":{"v":1,"v":1,"read":{"ask":1}}}"#, r#"{"jam":[]}"#, r#"{"jam":7}"#, r#"{"jam":null}"#,
+        r#"{"jam":{"v":2,"read":{"ask":1}}}"#, r#"{"jam":{"v":1}}"#, r#"{"jam":{}}"#, r#"{"jam":{"v":1,"read":{"ask":1.5}}}"#, &deep, &large, &huge,
+    ] {
+        host.line.wire.masked(0x81, bad.as_bytes()).await.unwrap();
+        let told = host.told().await;
+        assert!(matches!(&told, ToHost::No(no) if no.ask.is_none() && no.why == Why::Unreadable), "{told:?} to {}", &bad[..bad.len().min(60)]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(host.has_one().await);
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    sam.view(|view| view.open).await;
+
+    for other in [
+        r#"{"jam":{"v":1,"read":{"ask":1}},"heartbeat":{}}"#, r#"{"jam":{"v":1,"read":{"ask":1}},"jam":{"v":1,"read":{"ask":1}}}"#, r#"{"jam":{"v":1,"read":{"ask":1}}"#,
+        r#"{"jam":{}} x"#, r#"["jam"]"#, r#"{"Jam":{}}"#, "", r#"{"sound":{"jam":{}}}"#,
+    ] {
+        let rig = Rig::with_jams("jam-not-one", &[1]).await;
+        let mut host = rig.open_jam(0).await;
+        host.start().await;
+        host.line.wire.masked(0x81, other.as_bytes()).await.unwrap();
+        host.line.closed().await;
+        let device = &rig.devices[0];
+        assert!(!rig.registry().is_current(device.account, device.device, host.line.ready.place), "{other}");
+    }
+}
+
 /// A line closed for what it sent gets no ten seconds.
 #[tokio::test]
 async fn a_host_the_server_had_to_close_has_no_way_back() {

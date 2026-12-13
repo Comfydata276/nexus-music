@@ -375,6 +375,31 @@ impl Envelope {
     pub fn bytes(&self) -> &[u8] {
         self.0.bytes()
     }
+
+    /// Whether `frame`, which could not be read, is a Jam's all the same: one JSON object with
+    /// one member, `jam`, whatever is in it. Only who it is for is looked at, and nothing of it
+    /// is kept.
+    pub fn meant(frame: &[u8]) -> bool {
+        struct Only;
+        impl<'de> serde::de::Visitor<'de> for Only {
+            type Value = bool;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                let mut words = 0;
+                let mut jam = true;
+                while let Some(word) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    jam &= word == "jam";
+                    words += 1;
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                Ok(jam && words == 1)
+            }
+        }
+        let mut reader = serde_json::Deserializer::from_slice(frame);
+        serde::Deserializer::deserialize_map(&mut reader, Only).is_ok_and(|jam| jam && reader.end().is_ok())
+    }
 }
 
 impl fmt::Debug for Envelope {

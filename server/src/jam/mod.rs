@@ -149,16 +149,17 @@ impl Jams {
 
     /// A Jam message read on an account's line. What cannot be read is answered, and costs
     /// nothing else.
-    pub(crate) fn host(&self, key: LineKey, message: &Envelope) {
-        let said = FromHost::read(message.bytes());
+    /// What came on a line that asked for Jams; none, if it could not even be read that far.
+    pub(crate) fn host(&self, key: LineKey, message: Option<&Envelope>) {
+        let said = message.and_then(|message| FromHost::read(message.bytes()).ok());
         let mut inner = self.inner();
         // The line as it is now, with all that led to it, in one look at the lines.
         let Some((who, output, facts)) = self.lines.jam_line(key, &self.feed) else { return };
         let now = self.now();
         self.catch_up(&mut inner, facts, now);
         let effects = match said {
-            Ok(said) => inner.run(|hall, reach| hall.host(who, said, now, reach)),
-            Err(_) => inner.hall.unreadable(who),
+            Some(said) => inner.run(|hall, reach| hall.host(who, said, now, reach)),
+            None => inner.hall.unreadable(who),
         };
         inner.carry(effects, now, Some((who.place, &output)));
         if inner.hall.host_of(who.account).is_some_and(|(.., place)| place == who.place) {
