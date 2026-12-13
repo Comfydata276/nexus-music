@@ -3695,6 +3695,10 @@ impl Controller {
             // or lost worker cannot be responsible for ending its own page.
             Self::search_deadline(key.clone(), generation, crate::requests::wire::READ_TURN_WAIT);
         }
+        // Both a stale copy and a refresh can leave a complete artist on
+        // screen. The latter bypasses the cache, so "shown" alone misses it.
+        let refreshing_artist = (shown || force) && !view.get_loading()
+            && matches!(&route, Route::Artist(id) if self.page.borrow().tracks_route == format!("artist-songs:{id}"));
         let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
@@ -3756,7 +3760,7 @@ impl Controller {
                 });
                 return;
             }
-            if !shown {
+            if !shown && !refreshing_artist {
                 // First paint as soon as the essentials are in; extras follow.
                 let page = page.clone();
                 let key = key.clone();
@@ -3789,10 +3793,19 @@ impl Controller {
             let on_screen = std::sync::Arc::new(on_screen);
             let mut publish = {
                 let on_screen = on_screen.clone();
-                move |part: PageData| {
+                move |mut part: PageData| {
                     let on_screen = on_screen.clone();
                     post(move |ctl| {
                         if on_screen(ctl) && part.search_session_current() {
+                            // Biography and popular tracks are ready. The missing
+                            // albums are still being looked up. Keep the live
+                            // shelf, including any request marks changed since
+                            // the refresh began, until the final page replaces it.
+                            if refreshing_artist
+                                && let Some(shelf) = ctl.page.borrow().shelves.iter().find(|s| s.title == "Not in your library")
+                            {
+                                part.shelves.push(shelf.clone());
+                            }
                             ctl.apply_if_changed(part);
                         }
                     });
@@ -3995,7 +4008,9 @@ impl Controller {
             Some((_, id)) => self.stars.borrow().get(id).copied().unwrap_or(data.starred),
             None => false,
         });
-        view.set_tracks_title(data.tracks_title.as_str().into());
+        // An artist can link to All songs even without any popular tracks.
+        let empty_artist = data.songs.is_empty() && data.tracks_route.starts_with("artist-songs:");
+        view.set_tracks_title(if empty_artist { "" } else { &data.tracks_title }.into());
         view.set_show_album(data.show_album);
         view.set_show_cover(data.show_cover);
         view.set_show_number(data.show_number);
@@ -6536,4 +6551,95 @@ fn outside_search_window_deadline_replaces_the_spinner_even_without_a_worker() {
     ctl.release_test_window();
     drop(ctl);
     let _ = std::fs::remove_dir_all(folder);
+}
+
+#[cfg(test)]
+mod artist_revisit {
+    use super::*;
+    use crate::pages::ShelfData;
+    use crate::subsonic::fake;
+
+    #[test]
+    fn an_empty_artist_track_list_keeps_all_songs_without_a_heading() {
+        let _event_loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-heading")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Artist("art".into()), scroll: 0. });
+        ctl.apply_page(PageData {
+            tracks_title: "Songs".into(), tracks_route: "artist-songs:art".into(), tracks_action: "All songs".into(),
+            ..Default::default()
+        }, 0.);
+        let view = ctl.ui.global::<ui::View>();
+        assert_eq!(view.get_tracks_action(), "All songs");
+        assert_eq!(view.get_tracks_route(), "artist-songs:art");
+        assert!(view.get_tracks_title().is_empty());
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn an_artist_refresh_never_paints_the_library_only_or_drops_the_outside_shelf() {
+        check_refresh(true);
+    }
+
+    #[test]
+    fn an_old_artist_page_keeps_its_sections_until_the_new_ones_arrive() {
+        check_refresh(false);
+    }
+
+    fn check_refresh(force: bool) {
+        let _scene = crate::pins::Scene::new()
+            .answer("GET lidarr.test/api/v1/artist", "[]")
+            .answer(
+                "GET musicbrainz.org/ws/2/release-group?artist=acacia-id",
+                r#"{"release-groups":[{"id":"missing","title":"New away","primary-type":"Album","first-release-date":"2024-05-01"}]}"#,
+            ).enter();
+        let server = fake::server(|target, _, stream| {
+            let reply = match target.split('?').next().unwrap() {
+                "/rest/getArtist" => r#""artist":{"id":"art","name":"Acacia","album":[{"id":"own","name":"Home","artist":"Acacia","artistId":"art"}]}"#,
+                "/rest/getArtistInfo2" => r#""artistInfo2":{"biography":"New bio","musicBrainzId":"acacia-id"}"#,
+                "/rest/getTopSongs" => r#""topSongs":{"song":[{"id":"new","title":"Shade","artistId":"art","artist":"Acacia"}]}"#,
+                _ => "",
+            };
+            fake::ok(stream, reply);
+        });
+        let event_loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-revisit")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        let route = Route::Artist("art".into());
+        let data = PageData {
+            label: "Artist".into(), title: "Acacia".into(), about: "Old bio".into(),
+            tracks_title: "Popular".into(), tracks_route: "artist-songs:art".into(), tracks_action: "All songs".into(),
+            songs: vec![Song { id: "old".into(), title: "Leaves".into(), ..Default::default() }],
+            shelves: vec![ShelfData { title: "Not in your library".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let key = route.cache_key();
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: route.clone(), scroll: 0. });
+        ctl.remember(&key, Instant::now() - FRESH_FOR, data.clone());
+        if force {
+            ctl.apply_page(data, 0.);
+        }
+        ctl.show(route, 0., force, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frames = Vec::new();
+        loop {
+            let page = ctl.page.borrow();
+            let outside = page.shelves.iter().find(|s| s.title == "Not in your library");
+            frames.push((page.tracks_title.clone(), page.songs.len(), page.about.clone(), outside.is_some()));
+            if outside.is_some_and(|s| s.cards.iter().any(|c| c.title == "New away")) {
+                assert_eq!(page.songs[0].id, "new");
+                assert_eq!(page.about, "New bio");
+                break;
+            }
+            drop(page);
+            let job = event_loop.jobs.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("new artist page");
+            job();
+        }
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(folder);
+        assert!(frames.iter().all(|(title, count, bio, outside)| title == "Popular" && *count > 0 && !bio.is_empty() && *outside), "{frames:?}");
+    }
 }

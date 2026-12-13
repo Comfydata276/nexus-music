@@ -1264,7 +1264,7 @@ export component StackPage inherits Rectangle {
                 shelf: shelf;
             }
 
-            if (View.tracks.length > 0 || View.tracks-route != "") && View.tracks-title != "": SectionTitle {
+            if View.tracks-route != "" || (View.tracks.length > 0 && View.tracks-title != ""): SectionTitle {
                 text: View.tracks-title;
                 route: View.tracks-route;
                 route-label: View.tracks-action;
