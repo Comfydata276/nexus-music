@@ -149,6 +149,20 @@ pub trait PreparedBatch {
     /// accepted work still settling. Read under the turn for the given artist. These
     /// are kept during the first-artist proof and cannot prove this batch's placement.
     fn protected_releases(&self, artist: &str) -> Result<HashSet<String>, Refusal>;
+    /// Where the batch has got to, said as each part begins, for a caller that says how long
+    /// things take. Nothing depends on what is done with it.
+    fn stage(&self, _stage: PreparedStage) {}
+}
+
+/// A part of a prepared batch's work, by its place in the batch alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedStage {
+    /// Asking for one artist's releases, from waiting for the turn to giving it back.
+    Asking { group: usize, of: usize },
+    /// Watching Lidarr read in that group's artist, the first it was given.
+    Watching { group: usize, of: usize },
+    /// Seeing Lidarr through every artist it was given.
+    Settling,
 }
 
 pub struct PreparedCheckpoint {
@@ -1295,9 +1309,13 @@ impl Job {
         let mut known = if control.is_some() { HashMap::new() } else { twice(lidarr, || lidarr.artist_numbers())? };
         let mut setup: Option<Setup> = None;
         let mut errors = 0;
-        for (artist, places) in groups {
+        let of = groups.len();
+        for (group, (artist, places)) in (1..).zip(groups) {
             if self.stopping() {
                 break;
+            }
+            if let Some(control) = control {
+                control.stage(PreparedStage::Asking { group, of });
             }
             let turn = prepared_turn(control)?;
             // Endpoint state and root defaults may have changed while another job had the turn.
@@ -1408,6 +1426,9 @@ impl Job {
                 }
                 self.watching.store(true, Ordering::SeqCst);
                 tell(Event::Changed);
+                if let Some(control) = control {
+                    control.stage(PreparedStage::Watching { group, of });
+                }
                 let seen = self.watch(lidarr, number, &offers, control);
                 self.watching.store(false, Ordering::SeqCst);
                 match seen {
@@ -1611,6 +1632,9 @@ impl Job {
         let mut moved = Instant::now();
         let mut jobs = 0;
         let mut errors = 0;
+        if let Some(control) = control {
+            control.stage(PreparedStage::Settling);
+        }
         loop {
             let waiting: HashSet<i64> = self.with(|batch| {
                 batch.wants.iter().filter(|want| want.state == State::Asked).map(|want| want.lidarr_artist).chain(batch.restore.iter().filter(|back| back.for_lidarr(&lidarr.way_back_address())).map(|back| back.artist)).collect()

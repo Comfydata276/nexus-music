@@ -196,6 +196,10 @@ impl Http for SeeingThrough {
     fn keep_going(&self) {
         self.http.keep_going()
     }
+
+    fn beside(&self) -> Option<Box<dyn Send>> {
+        self.http.beside()
+    }
 }
 
 /// Said when Lidarr can't be reached without signing in.
@@ -812,6 +816,34 @@ impl Lidarr {
         self.send("GET", path, None)
     }
 
+    /// Two reads that don't depend on one another, side by side if the app has room for the
+    /// second (`Http::beside`), else one after the other. What is said is as if they were
+    /// made in turn: a first that fails is the answer at once, without waiting for the
+    /// second (which changes nothing, and ends by itself within its own time).
+    fn both<A, B: Send + 'static>(
+        &self, first: impl FnOnce(&Lidarr) -> Result<A, String>,
+        second: impl Fn(&Lidarr) -> Result<B, String> + Send + Sync + 'static,
+    ) -> Result<(A, B), String> {
+        let second = Arc::new(second);
+        let started = self.http.beside().and_then(|room| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            let (lidarr, second) = (self.clone(), second.clone());
+            std::thread::Builder::new().name("lidarr-read".into()).spawn(move || {
+                let read = second(&lidarr);
+                // Given back before the answer is used: whoever comes next finds it free.
+                drop(room);
+                let _ = answer.send(read);
+            }).ok().map(|_| answered)
+        });
+        let Some(answered) = started else {
+            let first = first(self)?;
+            return Ok((first, second(self)?));
+        };
+        let first = first(self)?;
+        let second = answered.recv().map_err(|_| "Couldn't reach Lidarr. The read was cut short.".to_owned())??;
+        Ok((first, second))
+    }
+
     /// Checks the address and key by asking Lidarr which version it is.
     pub fn version(&self) -> Result<String, String> {
         #[derive(Deserialize)]
@@ -1384,8 +1416,10 @@ impl Lidarr {
             let _: serde_json::Value =
                 self.send("PUT", "album/monitor", Some(serde_json::json!({ "albumIds": [album], "monitored": true })))?;
             self.pause(Duration::from_secs(3))?;
-            let now: AlbumRes = self.get(&format!("album/{album}"))?;
-            let watching: serde_json::Value = self.get(&format!("artist/{artist}"))?;
+            let (now, watching) = self.both(
+                |lidarr| lidarr.get::<AlbumRes>(&format!("album/{album}")),
+                move |lidarr| lidarr.get::<serde_json::Value>(&format!("artist/{artist}")),
+            )?;
             if now.monitored && watching.get("monitored").and_then(|m| m.as_bool()) == Some(true) {
                 let _: serde_json::Value =
                     self.send("POST", "command", Some(serde_json::json!({ "name": "AlbumSearch", "albumIds": [album] })))?;
@@ -1429,8 +1463,10 @@ impl Lidarr {
 
     /// The albums on Lidarr's list that haven't fully arrived, those being downloaded first.
     pub fn pending(&self) -> Result<Vec<Pending>, String> {
-        let wanted: Vec<AlbumRes> = self.every("wanted/missing?includeArtist=true")?;
-        let queue: Vec<QueueItem> = self.every("queue")?;
+        let (wanted, queue) = self.both(
+            |lidarr| lidarr.every::<AlbumRes>("wanted/missing?includeArtist=true"),
+            |lidarr| lidarr.every::<QueueItem>("queue"),
+        )?;
         let mut progress: HashMap<i64, u8> = HashMap::new();
         for item in queue.iter().filter(|item| item.size > 0.0) {
             let done = (((item.size - item.sizeleft) / item.size) * 100.0).clamp(0.0, 100.0) as u8;
@@ -2051,5 +2087,233 @@ pub(crate) mod tests {
         let (done, asked) = requested("GET album?artistId=5");
         assert_eq!(done, Err(STOPPED.to_string()));
         assert!(asked.iter().all(|line| line.starts_with("GET ")), "{asked:?}");
+    }
+
+    /// A Lidarr whose answers can be held, behind an app with or without room for a second
+    /// read beside the first. `rooms` is how much room there is, and how much is out.
+    struct Beside {
+        rooms: Arc<std::sync::Mutex<(usize, usize)>>,
+        /// Paths (their beginnings) not answered until the call beside them has arrived.
+        together: std::sync::Mutex<Vec<&'static str>>,
+        arrived: std::sync::Condvar,
+        waiting: std::sync::Mutex<usize>,
+        /// Paths answered with an error, and one never answered until `let_go`.
+        failing: Vec<&'static str>,
+        held: std::sync::Mutex<Option<&'static str>>,
+        freed: std::sync::Condvar,
+        /// How many times the marking is undone before it is looked at.
+        undone: std::sync::Mutex<usize>,
+        pages: usize,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Beside {
+        fn new(room: usize) -> Beside {
+            Beside {
+                rooms: Arc::new(std::sync::Mutex::new((room, 0))), together: Default::default(), arrived: Default::default(),
+                waiting: Default::default(), failing: Vec::new(), held: Default::default(), freed: Default::default(),
+                undone: Default::default(), pages: 1, asked: Default::default(),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn let_go(&self) {
+            *self.held.lock().unwrap() = None;
+            self.freed.notify_all();
+        }
+
+        /// Waits until the other of the pair is here too; says whether it came.
+        fn meets(&self) -> bool {
+            let mut waiting = self.waiting.lock().unwrap();
+            *waiting += 1;
+            let mine = waiting.div_ceil(2);
+            self.arrived.notify_all();
+            let (waiting, out) = self.arrived.wait_timeout_while(waiting, Duration::from_secs(5), |now| *now / 2 < mine).unwrap();
+            drop(waiting);
+            !out.timed_out()
+        }
+    }
+
+    struct Room(Arc<std::sync::Mutex<(usize, usize)>>);
+
+    impl Drop for Room {
+        fn drop(&mut self) {
+            let mut rooms = self.0.lock().unwrap();
+            *rooms = (rooms.0 + 1, rooms.1 - 1);
+        }
+    }
+
+    impl Http for Beside {
+        fn send(&self, request: &Request) -> Result<crate::http::Response, Failure> {
+            let path = request.url.trim_start_matches("http://lidarr.test/api/v1/").to_string();
+            let method = match request.method { Method::Get => "GET", Method::Post(_) => "POST", Method::Put(_) => "PUT" };
+            self.asked.lock().unwrap().push(format!("{method} {path}"));
+            if method == "GET" && self.together.lock().unwrap().iter().any(|known| path.starts_with(known)) {
+                assert!(self.meets(), "{path} was asked for by itself");
+            }
+            let held = self.held.lock().unwrap();
+            drop(self.freed.wait_while(held, |held| held.is_some_and(|held| method == "GET" && path.starts_with(held))).unwrap());
+            if self.failing.iter().any(|known| path.starts_with(known)) {
+                return Ok(crate::http::Response::new(500, Vec::new(), || Ok(String::new())));
+            }
+            if path == "album/monitor" {
+                let mut undone = self.undone.lock().unwrap();
+                *undone = undone.saturating_sub(1);
+            }
+            let page = |records: Vec<serde_json::Value>| {
+                let total = records.len() * self.pages;
+                serde_json::json!({ "records": records, "totalRecords": total }).to_string()
+            };
+            let number = path.split("page=").nth(1).and_then(|rest| rest.split('&').next()).and_then(|n| n.parse::<i64>().ok()).unwrap_or(1);
+            let answer = match path.as_str() {
+                "artist" => r#"[{"id":5,"artistName":"Someone","foreignArtistId":"ar1"}]"#.to_string(),
+                "album?artistId=5" => r#"[{"id":9,"title":"First","foreignAlbumId":"al1","albumType":"Album"}]"#.into(),
+                "command" => "[]".into(),
+                "artist/5" => r#"{"id":5,"monitored":true}"#.into(),
+                "album/9" => serde_json::json!({ "id": 9, "monitored": *self.undone.lock().unwrap() == 0 }).to_string(),
+                _ if path.starts_with("wanted/missing") => page((0..PAGE as i64).map(|n| serde_json::json!({ "id": number * 1000 + n, "title": format!("{number:02} {n:03}"), "foreignAlbumId": format!("al{number}-{n}") })).collect()),
+                _ if path.starts_with("queue") => page((0..PAGE as i64).map(|n| serde_json::json!({ "albumId": number * 1000 + n, "size": 10.0, "sizeleft": 5.0 })).collect()),
+                _ => "{}".into(),
+            };
+            Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer)))
+        }
+
+        fn pause(&self, _: Duration) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn beside(&self) -> Option<Box<dyn Send>> {
+            let mut rooms = self.rooms.lock().unwrap();
+            if rooms.0 == 0 {
+                return None;
+            }
+            *rooms = (rooms.0 - 1, rooms.1 + 1);
+            Some(Box::new(Room(self.rooms.clone())))
+        }
+    }
+
+    fn beside(http: Beside) -> (Arc<Beside>, Lidarr) {
+        let http = Arc::new(http);
+        (http.clone(), Lidarr::new("http://lidarr.test", "key", None, http))
+    }
+
+    fn first_album() -> Offer {
+        Offer { album: "al1".into(), artist_id: "ar1".into(), title: "First".into(), artist: "Someone".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn what_is_missing_and_what_is_downloading_are_read_side_by_side_each_page_by_page() {
+        let mut http = Beside::new(1);
+        http.pages = 2;
+        http.together = vec!["wanted/missing", "queue"].into();
+        let (http, lidarr) = beside(http);
+        let pending = lidarr.pending().unwrap();
+        // Both lists to their ends, put together as ever.
+        assert_eq!(pending.len(), 2 * PAGE);
+        assert!(pending.iter().all(|album| album.progress == Some(50)));
+        let asked = http.asked();
+        for list in ["GET wanted/missing?includeArtist=true&page=", "GET queue?page="] {
+            let of: Vec<_> = asked.iter().filter(|call| call.starts_with(list)).cloned().collect();
+            assert_eq!(of, [format!("{list}1&pageSize=500"), format!("{list}2&pageSize=500")]);
+        }
+        assert_eq!(asked.len(), 4);
+        assert_eq!(*http.rooms.lock().unwrap(), (1, 0), "the room was not given back");
+    }
+
+    #[test]
+    fn with_no_room_the_two_reads_are_made_in_turn_as_before() {
+        let (http, lidarr) = beside(Beside::new(0));
+        assert_eq!(lidarr.pending().unwrap().len(), PAGE);
+        assert_eq!(http.asked(), ["GET wanted/missing?includeArtist=true&page=1&pageSize=500", "GET queue?page=1&pageSize=500"]);
+        // The first fails: the second is never asked for.
+        let mut failing = Beside::new(0);
+        failing.failing = vec!["wanted/missing"];
+        let (http, lidarr) = beside(failing);
+        assert_eq!(lidarr.pending().unwrap_err(), "Lidarr answered with an error (500).");
+        assert_eq!(http.asked().len(), 1);
+    }
+
+    #[test]
+    fn one_of_the_two_reads_failing_is_the_answer_and_a_first_that_fails_waits_for_nobody() {
+        let mut failing = Beside::new(1);
+        failing.failing = vec!["queue"];
+        let (http, lidarr) = beside(failing);
+        assert_eq!(lidarr.pending().unwrap_err(), "Lidarr answered with an error (500).");
+        assert_eq!(*http.rooms.lock().unwrap(), (1, 0));
+
+        let mut failing = Beside::new(1);
+        failing.failing = vec!["wanted/missing"];
+        failing.held = Some("queue").into();
+        let (http, lidarr) = beside(failing);
+        // The second is still held when the first's failure is answered.
+        assert_eq!(lidarr.pending().unwrap_err(), "Lidarr answered with an error (500).");
+        assert_eq!(*http.rooms.lock().unwrap(), (0, 1), "its room is its own until it ends");
+        http.let_go();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while *http.rooms.lock().unwrap() != (1, 0) {
+            assert!(std::time::Instant::now() < until, "the read left behind never gave its room back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_two_looks_after_marking_an_album_are_side_by_side_and_the_search_waits_for_both() {
+        let mut http = Beside::new(1);
+        http.together = vec!["album/9"].into();
+        // The look at the artist before the marking is by itself; only the one after it meets.
+        let (http, lidarr) = beside(http);
+        let meeting = std::thread::spawn({
+            let http = http.clone();
+            move || {
+                // Stands in for the artist's read arriving while the album's is still out.
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                let count = |call: &str| http.asked().iter().filter(|asked| *asked == call).count();
+                while count("GET album/9") < 1 || count("GET artist/5") < 2 {
+                    assert!(std::time::Instant::now() < until, "the two looks were not out together: {:?}", http.asked());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(!http.asked().iter().any(|call| call == "POST command"), "searched before both had answered");
+                http.meets();
+            }
+        });
+        lidarr.request(&first_album(), &Noted::default()).unwrap();
+        meeting.join().unwrap();
+        let mut asked = http.asked();
+        asked[5..7].sort();
+        assert_eq!(asked, [
+            "GET artist", "GET album?artistId=5", "GET command", "GET artist/5", "PUT album/monitor",
+            // (what the app's pause stands between)
+            "GET album/9", "GET artist/5", "POST command",
+        ].map(String::from));
+    }
+
+    #[test]
+    fn a_marking_lidarr_undid_is_made_again_and_never_searched_for_before_it_holds() {
+        let http = Beside::new(1);
+        // Undone the first time it's looked at, kept the second.
+        *http.undone.lock().unwrap() = 2;
+        let (http, lidarr) = beside(http);
+        lidarr.request(&first_album(), &Noted::default()).unwrap();
+        let asked = http.asked();
+        let writes: Vec<_> = asked.iter().filter(|call| !call.starts_with("GET")).map(String::as_str).collect();
+        assert_eq!(writes, ["PUT album/monitor", "PUT album/monitor", "POST command"]);
+        assert_eq!(asked.iter().filter(|call| *call == "GET album/9").count(), 2);
+        assert_eq!(asked.last().map(String::as_str), Some("POST command"));
+        assert_eq!(*http.rooms.lock().unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn neither_look_failing_leads_to_a_search() {
+        for failing in ["album/9", "artist/5"] {
+            let mut http = Beside::new(1);
+            // The artist is read once before the marking too, so that one fails the request there.
+            http.failing = vec![failing];
+            let (http, lidarr) = beside(http);
+            assert!(lidarr.request(&first_album(), &Noted::default()).is_err());
+            assert!(!http.asked().iter().any(|call| call == "POST command"), "{failing}");
+        }
     }
 }

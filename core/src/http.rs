@@ -181,6 +181,14 @@ pub trait Http: Send + Sync {
     /// told to stop lets this one's requests and waits run to their end rather than saying
     /// `Failure::Stopped`. One that never stops (the Windows app) has nothing to do.
     fn keep_going(&self) {}
+
+    /// Asked just before two reads that don't depend on one another: room for the second to
+    /// be out at the same time as the first, held until the second is answered. With it, the
+    /// second is sent from a thread the library starts. An app that says nothing here has
+    /// them one after the other, on the thread that asked, as always.
+    fn beside(&self) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 #[cfg(test)]
