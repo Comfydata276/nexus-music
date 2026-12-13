@@ -789,6 +789,15 @@ def keeps(h, pc, on):
         pc.click((790 if beside else 1095, row()[1] + 36), "Keep a history of my Jams")
         assert until_true(lambda: pc.settings().get("jam_history") is on, 10), "it did not switch"
         time.sleep(0.5)
+        pc.resize(820, 560)
+        for _ in range(8):
+            place = pc.words("Keep a history of my Jams", box=(240, 60, 820, 400))
+            if place:
+                break
+            pc.cmd("xdotool", "mousemove", "400", "300", "click", "5")
+            time.sleep(0.4)
+        h.picture(pc, f"1-setting-{'on' if on else 'off'}")
+        pc.resize(1143, 746)
         h.picture(pc, f"1-setting-{'on' if on else 'off'}")
 
 
