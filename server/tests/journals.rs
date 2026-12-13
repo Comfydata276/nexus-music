@@ -1815,6 +1815,7 @@ mod listening {
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
         let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-10-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-9-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-8-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-6-test-columns.sql")).unwrap();
@@ -2210,7 +2211,7 @@ fn recap_form_nine_is_atomic_at_each_schema_step_and_refused_by_the_form_eight_o
         assert!(still_old.connection().prepare("SELECT raw_event FROM listening_events").is_err());
         still_old.close();
     }
-    let Opened::Open(new) = Data::open(&root, 9000).unwrap() else { panic!("missing data"); };
+    let Opened::Open(new) = Data::open_with(&root, 9000, &MIGRATIONS[..9]).unwrap() else { panic!("missing data"); };
     assert_eq!(new.form().unwrap(), 9);
     new.close();
     let before = std::fs::read(root.join("nexus.db")).unwrap();

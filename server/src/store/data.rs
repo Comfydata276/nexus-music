@@ -291,7 +291,71 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { form: 7, sql: "" },
     Migration { form: 8, sql: FORM_8 },
     Migration { form: 9, sql: FORM_9 },
+    Migration { form: 10, sql: FORM_10 },
 ];
+
+/// Form 10: the history of the Jams an account has hosted (`docs/JAMS.md`). One row of
+/// `jams` for each, who came and went, and what was done, in order.
+///
+/// Written only while a Jam that keeps a history is on, by `jam::history`, with the server's own
+/// clock; read and deleted by the host alone. `life` is the account's at the Jam's start: what
+/// comes late from before a deletion is refused by it. `notice` is the number of the words the
+/// host was shown. `complete` is 1 only once the Jam is over and nothing of it is missing. The
+/// words in `ended`, `gone` and `what` have no rule here: they are the shared library's, and one
+/// more of them needs no new form. `actor` is 0 for the host and nobody's number when the player
+/// went on by itself; `participant` is whose pick it was; `pick` is the Jam's own number for it,
+/// which ties its events together, and `song` the library's.
+const FORM_10: &str = "
+CREATE TABLE jams (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    jam BLOB NOT NULL CHECK (length(jam) = 16),
+    life INTEGER NOT NULL,
+    notice INTEGER NOT NULL CHECK (notice > 0),
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
+    ended TEXT,
+    complete INTEGER NOT NULL DEFAULT 0 CHECK (complete IN (0, 1)),
+    PRIMARY KEY (account, jam),
+    CHECK ((ended_ms IS NULL) = (ended IS NULL)),
+    CHECK (complete = 0 OR ended IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX jams_by_time ON jams (account, started_ms DESC, jam DESC);
+CREATE TABLE jam_people (
+    account INTEGER NOT NULL,
+    jam BLOB NOT NULL,
+    participant INTEGER NOT NULL CHECK (participant > 0),
+    name TEXT NOT NULL,
+    joined_ms INTEGER NOT NULL,
+    gone_ms INTEGER,
+    gone TEXT,
+    PRIMARY KEY (account, jam, participant),
+    FOREIGN KEY (account, jam) REFERENCES jams (account, jam) ON DELETE CASCADE,
+    CHECK ((gone_ms IS NULL) = (gone IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE TABLE jam_events (
+    account INTEGER NOT NULL,
+    jam BLOB NOT NULL,
+    n INTEGER NOT NULL CHECK (n > 0),
+    at_ms INTEGER NOT NULL,
+    what TEXT NOT NULL,
+    actor INTEGER CHECK (actor >= 0),
+    participant INTEGER CHECK (participant > 0),
+    pick BLOB CHECK (length(pick) = 16),
+    song TEXT,
+    title TEXT,
+    artist TEXT,
+    place_before INTEGER,
+    place_after INTEGER,
+    PRIMARY KEY (account, jam, n),
+    FOREIGN KEY (account, jam) REFERENCES jams (account, jam) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER jams_erase_life AFTER UPDATE OF life ON accounts
+WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
+    DELETE FROM jam_events WHERE account = NEW.number;
+    DELETE FROM jam_people WHERE account = NEW.number;
+    DELETE FROM jams WHERE account = NEW.number;
+END;
+";
 
 const FORM_9: &str = "
 ALTER TABLE listening_events ADD COLUMN raw_event TEXT;
@@ -938,6 +1002,8 @@ pub enum Change<'a> {
     /// Erase the live account; retain only projected Starts when its life still matches.
     Erase { account: u64, retain_life: Option<u64> },
     EraseRemovedPlays { listener: u64 },
+    /// After data was put back: the Jams of a history that has been deleted since.
+    DropOldJams,
     /// An account's password (or none: it waits for one to be chosen).
     Password { account: u64, password: Option<&'a Password> },
     /// The live one-time code's keyed fingerprint, by the number C3r gave it, good until
@@ -972,6 +1038,7 @@ impl std::fmt::Debug for Change<'_> {
             Change::Heard { device, at } => f.debug_struct("Heard").field("device", device).field("at", at).finish(),
             Change::Erase { .. } => f.debug_struct("Erase").finish_non_exhaustive(),
             Change::EraseRemovedPlays { .. } => f.debug_struct("EraseRemovedPlays").finish_non_exhaustive(),
+            Change::DropOldJams => f.write_str("DropOldJams"),
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
             Change::Codes { account, keep } => f.debug_struct("Codes").field("account", account).field("keep", keep).finish(),
@@ -1067,8 +1134,10 @@ fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountStat
     if !state.history_held {
         let moves_on = "EXISTS (SELECT 1 FROM accounts WHERE number = ?1 AND life < ?2)";
         let at = params![number(account)?, number(state.life)?];
-        step.execute(&format!("DELETE FROM listening_events WHERE account = ?1 AND {moves_on}"), at)?;
-        step.execute(&format!("DELETE FROM listening_totals WHERE account = ?1 AND {moves_on}"), at)?;
+        // The account's Jams go with them, for the same reasons (`jams_erase_life`, form 10).
+        for table in ["listening_events", "listening_totals", "jam_events", "jam_people", "jams"] {
+            step.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND {moves_on}"), at)?;
+        }
     }
     step.execute(
         "UPDATE accounts SET email = ?2, life = ?3, status = ?4, password_changes = ?5, reset_required = ?6, code_number = ?7, code_used = ?8, admin = ?9, music_login = ?10, music_managed = ?11, music_recovery = ?12, history_held = ?13, revision = ?14, code_expires = ?15 WHERE number = ?1",
@@ -1171,7 +1240,7 @@ impl Change<'_> {
                 }
                 // S22: remove the large child tables with plain deletes before
                 // the account's foreign key cascades remove the remaining rows.
-                for table in ["listening_events", "listening_totals", "diagnostic_reports"] {
+                for table in ["listening_events", "listening_totals", "diagnostic_reports", "jam_events", "jam_people", "jams"] {
                     step.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
                 }
                 step.execute("DELETE FROM accounts WHERE number = ?1", [account])?;
@@ -1180,6 +1249,14 @@ impl Change<'_> {
                 let listener = number(listener)?;
                 step.execute("DELETE FROM removed_plays WHERE listener = ?1", [listener])?;
                 step.execute("DELETE FROM removed_listeners WHERE id = ?1", [listener])?;
+            }
+            Change::DropOldJams => {
+                // Each has the life it was started in, so which are older than the deletion is
+                // known, and only those go. (Of what was listened to it is not: that is held.)
+                let old = "SELECT jams.account, jams.jam FROM jams JOIN accounts ON accounts.number = jams.account WHERE jams.life < accounts.life";
+                for table in ["jam_events", "jam_people", "jams"] {
+                    step.execute(&format!("DELETE FROM {table} WHERE (account, jam) IN ({old})"), [])?;
+                }
             }
             Change::Password { account, password } => {
                 let (hash, salt, memory, passes, lanes) = match password {

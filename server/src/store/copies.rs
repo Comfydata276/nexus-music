@@ -155,6 +155,11 @@ pub fn prune(data: &Path) {
     for old in all.iter().take(all.len().saturating_sub(KEPT)) {
         let _ = fs::remove_file(&old.path);
     }
+    unmade(data);
+}
+
+/// Removes what a cut copy left.
+fn unmade(data: &Path) {
     if let Ok(entries) = fs::read_dir(folder(data)) {
         for entry in entries.flatten() {
             if entry.file_name().to_str().is_some_and(|name| name.starts_with(MAKING)) {
@@ -192,8 +197,15 @@ fn prune_before_forms(data: &Path, now: u64) {
 pub fn before_form(data: &Path, source: &Connection, form: i64, now: u64) -> Result<PathBuf, String> {
     let failed = |why: String| format!("The data's form was not changed: the copy made first couldn't be made ({why}).");
     let copies = make_folder(data).map_err(failed)?;
+    // A start before this one may have been cut in the middle of its copy: that is room this
+    // one needs, and nothing else copies while the program starts.
+    unmade(data);
     let path = copies.join(format!("{BEFORE_FORM}{}-{form}-{now}.db", form + 1));
-    copy(source, &path).map_err(failed)?;
+    copy(source, &path).map_err(|why| {
+        let size = source.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], |row| row.get::<_, i64>(0));
+        let needs = size.map_or_else(|_| String::new(), |size| format!("; it needs {} MB free at {}", size / 1_000_000 + 1, copies.display()));
+        failed(why + &needs)
+    })?;
     Ok(path)
 }
 

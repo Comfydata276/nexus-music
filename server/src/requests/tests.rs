@@ -1125,6 +1125,7 @@ fn a_request_works_after_upgrading_the_deployed_form() {
     keeper.close();
 
     let db = Connection::open(root.join("data/nexus.db")).unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/remove-form-10-test-schema.sql")).unwrap();
     db.execute_batch(include_str!("../../tests/fixtures/remove-form-9-test-schema.sql")).unwrap();
     db.execute_batch(include_str!("../../tests/fixtures/remove-form-8-test-schema.sql")).unwrap();
     db.execute_batch(include_str!("../../tests/fixtures/remove-form-6-test-columns.sql")).unwrap();
