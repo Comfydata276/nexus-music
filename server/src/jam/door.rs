@@ -56,6 +56,9 @@ const LANE: usize = 8;
 const SOCKETS: usize = GUESTS + 2 * OPENINGS;
 const BEAT: Duration = Duration::from_millis(BEAT_MS);
 const SILENT: Duration = Duration::from_millis(GUEST_SILENT_MS);
+/// What the system may hold for a guest of what is written and not yet taken. Without a bound
+/// it is megabytes, and one that does not read is found out only once they are full.
+const HELD: u32 = 128 * 1024;
 /// What one frame to a guest may take, and what its last word may.
 const WRITE: Duration = Duration::from_secs(5);
 const LAST: Duration = Duration::from_secs(2);
@@ -176,6 +179,7 @@ pub(crate) async fn serve<R: Send>(jams: Arc<Jams>, target: Target, head: Head, 
 async fn socket(
     jams: Arc<Jams>, line: Result<GuestLine, Why>, head: Head, stream: Guarded, held: impl Send, place: tokio::sync::OwnedSemaphorePermit,
 ) {
+    stream.hold_at_most(HELD);
     let opened = Arc::new(Notify::new());
     let guest = Mutex::new(Some((line, place, opened.clone())));
     let service = hyper::service::service_fn(move |request: Request<Incoming>| {

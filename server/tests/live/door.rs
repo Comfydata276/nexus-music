@@ -938,6 +938,38 @@ async fn a_guest_that_does_not_read_is_closed_and_holds_up_nobody() {
     }
 }
 
+/// The same, for what the network itself holds for it: a guest that speaks and never reads is
+/// closed after less than a megabyte, not after all that the system would keep for it.
+#[tokio::test]
+async fn little_is_held_for_a_guest_that_speaks_and_does_not_read() {
+    let rig = Rig::with_jams("door-held", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let mut slow = Browser::open_with(&rig, &socket_opening(started.link.invitation()), Some(64 * 1024)).await;
+    slow.enter("Slow").await.unwrap();
+    let mut ann = Browser::join(&rig, &started, "Ann").await;
+    let long = "long words ".repeat(10);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let (begun, mut sent, mut size) = (Instant::now(), 0, 0);
+    while rig.jams().here() == 2 {
+        assert!(begun.elapsed() < Duration::from_secs(50), "still held, after {sent} states of {size} bytes");
+        if sent % 2 == 0 {
+            let _ = slow.wire.masked(0x81, br#"{"beat":{}}"#).await;
+        }
+        host.publish(1, |view| {
+            let pick = |number: u8| app::Pick { pick: SongId::from_bytes([number; 16]), by: 1, title: shown(&long), artist: shown(&long) };
+            view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
+        }).await;
+        let seen = ann.view(|view| view.picks.len() == 40).await;
+        size = ToGuest::View(seen).encode().unwrap().bytes().len();
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // (The five seconds its last write is given are some twenty states more, none of them held.)
+    println!("closed after {sent} states of {size} bytes, {:?}", begun.elapsed());
+    assert!(sent * size < 1024 * 1024, "{sent} states of {size} bytes");
+}
+
 // ----- Once, or not at all -------------------------------------------------------------------
 
 #[tokio::test]
