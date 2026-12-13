@@ -418,6 +418,11 @@ async fn the_page_is_asked_for_plainly_or_refused() {
         assert_eq!((answer.status, answer.body.len()), (400, 0), "{head}");
         answer.is_a_jams();
     }
+    // The request line itself, to the letter.
+    for before in [format!("GET {} HTTP/1.0\r\n", path(id)), format!("\r\nGET {} HTTP/1.1\r\n", path(id)), format!("GET {} HTTP/1.1\n", path(id))] {
+        let answer = ask(&rig, &format!("{before}{MARK}\r\n")).await;
+        assert_eq!((answer.status, answer.body.len()), (400, 0), "{before:?}");
+    }
 }
 
 #[tokio::test]
@@ -601,6 +606,8 @@ async fn four_frames_a_second_and_no_more() {
                 Some((0x81, text)) => {
                     if let ToGuest::Over(over) = ToGuest::read(&text).unwrap() {
                         assert_eq!(over.why, Closing::TooMany);
+                        // Its place is held, and its connection let go, before it is told.
+                        assert_eq!(rig.jams().here(), 1);
                         break;
                     }
                 }
@@ -722,7 +729,12 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     for _ in 0..limits::PLACES {
         guests.push(Browser::join(&rig, &started, "Sam").await);
     }
-    assert_eq!(Browser::open(&rig, started.link.invitation()).await.enter("Ann").await, Err(guest::Why::Full));
+    // Turned away, and the socket closed at once: there are few that may wait to join.
+    let mut late = Browser::open(&rig, started.link.invitation()).await;
+    let at = Instant::now();
+    assert_eq!(late.enter("Ann").await, Err(guest::Why::Full));
+    assert!(late.told().await.is_none());
+    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
     // A held place is a place.
     drop(guests.pop());
     host_hears(&mut host, |people| people.iter().filter(|person| person.here).count() == limits::PLACES - 1).await;
