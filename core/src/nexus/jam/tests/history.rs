@@ -287,6 +287,23 @@ fn what_the_app_lost_shows_at_the_end() {
         assert_eq!(end(&mut party), whole, "{many}");
     }
 
+    // A song was taken back, and the host ended it before that was answered.
+    let mut party = Party::recorded();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    let pick = party.host.requests()[0].pick;
+    party.kept();
+    party.rig.seen.clear();
+    party.rig.say(jo.conn, FromGuest::Withdraw(guest::TakeBack { n: jo.n + 1, run: jo.welcome.run, generation: jo.welcome.generation, pick }));
+    for effect in std::mem::take(&mut party.rig.seen) {
+        if let Effect::Host { say, .. } = effect {
+            let todo = party.host.told(say, party.rig.now);
+            party.perform(todo);
+        }
+    }
+    assert!(party.host.requests().is_empty(), "it is off the list");
+    assert_eq!(end(&mut party), "over Ended, not whole");
+
     // The last thing there was to say went on a line that was dead already.
     let mut party = Party::recorded();
     party.play(&["A", "C"]);
