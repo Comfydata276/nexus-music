@@ -644,6 +644,34 @@ fn a_request_that_could_not_be_begun_can_be_taken_back_and_cleared() {
     }
 }
 
+/// One the player went past without being able to play it does not wait again, also when the
+/// player comes to stand on it once more because the one after it was taken back.
+#[test]
+fn a_request_that_was_skipped_never_waits_again() {
+    let mut party = Party::new();
+    let mut jo = party.join("Jo");
+    for id in ["D", "E"] {
+        party.add(&mut jo, id);
+    }
+    let Carry { first, songs } = party.host.carry(&track("D"));
+    party.deck.entries = vec![Track { request: first, ..track("D") }];
+    party.deck.entries.extend(songs);
+    party.deck.turn_to(0);
+    let todo = party.host.carried(party.deck.facts(), true, party.rig.now);
+    party.perform(todo);
+    let d = party.pick(&jo, "D");
+    party.deck.turn_to(1);   // (skipped, unheard)
+    party.falls_silent();
+    assert_eq!(party.board(&jo), "Waiting: E(Jo)");
+    let e = party.pick(&jo, "E");
+    assert_eq!(party.take_back(&mut jo, e), Outcome::Withdrawn);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("D", "Waiting: "));
+    assert!(party.host.play(d).is_none());
+    // Asked for again it is a request again, and the host's own going back to it is its own.
+    party.add(&mut jo, "D");
+    assert_eq!(party.board(&jo), "Waiting: D(Jo)");
+}
+
 #[test]
 fn a_list_the_player_will_not_take_is_asked_of_it_once() {
     let mut party = Party::new();

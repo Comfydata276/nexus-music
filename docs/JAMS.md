@@ -362,7 +362,8 @@ all, and answered with `edited` before anything else is told; nothing is edited 
   paused queue is neither shown nor hinted at. Once the device has the seat and a song, the list
   goes behind what the host has queued by hand. A request that was begun and never heard is still
   the first of them, and can be taken back or cleared as the others can: the player then stands on
-  the next, as silent as before. While it is being begun, and once it plays, it can not.
+  the next, as silent as before. While it is being begun, and once it plays, it can not. One that
+  cannot be played is skipped as any song is, and does not wait again.
 - **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
   place (`carried`): the waiting requests go straight behind its first song, in order. If that song
   is itself a waiting request it is that one, once. A state goes out after it even if it looks the
