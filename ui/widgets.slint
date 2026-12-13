@@ -1299,7 +1299,7 @@ export component MediaCard inherits Rectangle {
             }
 
             // An album that isn't in the library gets a button to ask for it.
-            if root.card.kind == CardKind.request: PlayButton {
+            if root.card.kind == CardKind.request && !View.marks-pending && !root.card.requested: PlayButton {
                 x: parent.width - self.width - 8px;
                 y: touch.has-hover ? parent.height - self.height - 8px : parent.height - self.height;
                 size: 44px;

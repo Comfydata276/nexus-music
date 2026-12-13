@@ -39,6 +39,7 @@ export struct Track {
 }
 
 export struct Card {
+    requested: bool,
     kind: CardKind,
     id: string,
     title: string,
@@ -356,6 +357,9 @@ export global View {
     callback action-clicked();
     // Music that isn't in the library: a heading for the section, songs that could be asked
     // for, and shelves that go beneath them.
+    in property <bool> outside-search;
+    in property <bool> looking-outside;
+    in property <bool> marks-pending;
     in property <string> offers-title;
     // That section goes at the top of the page (what couldn't be asked for), not the foot.
     in property <bool> offers-first;

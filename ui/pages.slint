@@ -673,7 +673,8 @@ component OfferRow inherits Rectangle {
                 width: 36px;
                 height: 36px;
                 // A row that only says what couldn't be asked for has nothing to add.
-                visible: root.offer.album != "" || root.offer.song != "";
+                visible: (root.offer.album != "" || root.offer.song != "") && !View.marks-pending;
+                enabled: !View.outside-search || !root.offer.requested;
                 icon: root.offer.requested ? Icons.check : Icons.plus;
                 icon-size: 20px;
                 tint: root.offer.requested ? Theme.accent-bright : Theme.muted;
@@ -693,7 +694,7 @@ component ShelfView inherits Rectangle {
     property <int> cols: self.genres ? max(2, floor(self.avail / 220px))
         : self.avail < 564px ? max(2, floor(self.avail / 160px)) : floor(self.avail / 188px);
     property <length> card-width: floor(self.avail / self.cols / 1px) * 1px;
-    property <int> rows: self.shelf.wrap ? ceil(self.shelf.cards.length / self.cols) : 1;
+    property <int> rows: self.shelf.wrap ? max(1, ceil(self.shelf.cards.length / self.cols)) : 1;
     property <length> row-height: self.genres ? 96px : self.card-width - 24px + 78px;
 
     height: 44px + self.rows * self.row-height + 4px;
@@ -702,6 +703,14 @@ component ShelfView inherits Rectangle {
         y: 0;
         text: root.shelf.title;
         route: root.shelf.route;
+    }
+
+    if View.outside-search && root.shelf.cards.length == 0: Text {
+        x: Theme.page-pad;
+        y: 56px;
+        text: View.looking-outside ? "Looking…" : View.offers-retry ? "Results unavailable" : "No matches";
+        color: Theme.muted;
+        font-size: 13px;
     }
 
     for card[index] in root.shelf.cards: Rectangle {
@@ -799,6 +808,91 @@ component TileGrid inherits Rectangle {
     }
 }
 
+// Two fixed slots per shelf on All. The complete grid lives on the kind's tab.
+// Both slots and their labels keep their geometry while the other calls finish.
+component OutsideColumn inherits Rectangle {
+    in property <Shelf> shelf;
+    height: 148px;
+
+    SectionTitle {
+        y: 0;
+        text: root.shelf.title;
+        route: root.shelf.route;
+    }
+
+    for index in 2: Rectangle {
+        x: Theme.page-pad - 6px;
+        y: 44px + index * 52px;
+        width: parent.width - 2 * self.x;
+        height: 52px;
+        if index < root.shelf.cards.length: Rectangle {
+            property <Card> item: root.shelf.cards[index];
+            property <bool> album: self.item.kind == CardKind.request;
+            border-radius: 6px;
+            background: open.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: self.item.title + ", " + self.item.subtitle;
+            accessible-action-default => { View.card-activated(self.item); }
+            open := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { View.card-activated(parent.item); }
+            }
+            Cover {
+                x: 6px;
+                width: 40px;
+                height: 40px;
+                art: parent.item.cover;
+                round: !parent.album;
+                placeholder: parent.album ? Icons.disc-3 : Icons.user-round;
+                detail: 48px;
+            }
+            Text {
+                x: 56px;
+                y: 7px;
+                width: parent.width - self.x - (parent.album ? 40px : 6px);
+                text: parent.item.title;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text;
+                overflow: elide;
+            }
+            Text {
+                x: 56px;
+                y: 27px;
+                width: parent.width - self.x - (parent.album ? 40px : 6px);
+                text: parent.item.subtitle;
+                font-size: 13px;
+                color: Theme.muted;
+                overflow: elide;
+            }
+            if self.album && !View.marks-pending: IconButton {
+                x: parent.width - self.width - 2px;
+                icon: parent.item.requested ? Icons.check : Icons.plus;
+                tint: parent.item.requested ? Theme.accent-bright : Theme.muted;
+                enabled: !parent.item.requested;
+                keyboard: true;
+                label: parent.item.requested ? "Already requested" : "Request " + parent.item.title;
+                clicked => { View.card-play(parent.item, true); }
+            }
+        }
+        if index >= root.shelf.cards.length && View.looking-outside: Rectangle {
+            x: 6px;
+            width: parent.width - 12px;
+            height: 38px;
+            border-radius: 6px;
+            background: #ffffff07;
+        }
+    }
+
+    if root.shelf.cards.length == 0 && !View.looking-outside: Text {
+        x: Theme.page-pad;
+        y: 56px;
+        text: View.offers-retry ? "Results unavailable" : "No matches";
+        color: Theme.muted;
+        font-size: 13px;
+    }
+}
+
 // Music that isn't in the library: what could be asked for, or (on Requests) couldn't be.
 component OffersBlock inherits VerticalLayout {
     // A line above it, when it follows something.
@@ -826,14 +920,34 @@ component OffersBlock inherits VerticalLayout {
             vertical-alignment: bottom;
         }
 
-        Text {
+        if View.outside-search: HorizontalLayout {
+            height: 36px;
+            spacing: 12px;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: View.offers-note;
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+                overflow: elide;
+                vertical-alignment: top;
+            }
+            if View.offers-retry: LinkText {
+                text: "Try again";
+                font-weight: 600;
+                keyboard: true;
+                clicked => { View.offers-refresh(); }
+            }
+        }
+        if !View.outside-search: Text {
             text: View.offers-note;
             color: Theme.muted;
             font-size: 13px;
             wrap: word-wrap;
         }
 
-        if View.offers-retry: HorizontalLayout {
+        if View.offers-retry && !View.outside-search: HorizontalLayout {
             alignment: start;
             LinkText {
                 text: "Try again";
@@ -844,9 +958,29 @@ component OffersBlock inherits VerticalLayout {
         }
     }
 
-    if View.offers.length > 0: SectionTitle {
+    if View.outside-search && View.kind == 0: HorizontalLayout {
+        for shelf in View.tail: OutsideColumn {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            shelf: shelf;
+        }
+    }
+
+    if View.offers.length > 0 || (View.outside-search && View.kind <= 1): SectionTitle {
         text: View.offers-heading != "" ? View.offers-heading : "Songs";
         route: View.offers-route;
+    }
+
+    if View.outside-search && View.kind <= 1 && View.offers.length == 0: Rectangle {
+        height: 56px;
+        if View.looking-outside: SkeletonRows { rows: 1; }
+        if !View.looking-outside: Text {
+            x: Theme.page-pad;
+            text: View.offers-retry ? "Results unavailable" : "No matching songs";
+            font-size: 13px;
+            color: Theme.muted;
+        }
     }
 
     for offer[index] in View.offers: HorizontalLayout {
@@ -1176,8 +1310,11 @@ export component StackPage inherits Rectangle {
                 ruled: true;
             }
 
-            for shelf in View.tail: ShelfView {
-                shelf: shelf;
+            if View.tail.length > 0 && (!View.outside-search || View.kind != 0): VerticalLayout {
+                spacing: 8px;
+                for shelf in View.tail: ShelfView {
+                    shelf: shelf;
+                }
             }
 
             if View.about != "": VerticalLayout {

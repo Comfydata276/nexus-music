@@ -11,6 +11,9 @@ use crate::subsonic::{Album, AlbumList, ApiResult, Artist, Client, Playlist, Son
 use crate::ui;
 
 mod stats;
+mod outside_search;
+use outside_search::{OutsideSearch, begin_outside, search_update};
+pub(crate) use outside_search::{carry_search_changes, same_search_slots};
 pub(crate) use nexus_core::nexus::events::stats::{Overview as StatsOverview, PERIODS as STATS_PERIODS};
 
 pub(crate) fn stats_page(
@@ -124,6 +127,7 @@ impl CardData {
     pub fn to_ui(&self) -> ui::Card {
         ui::Card {
             kind: self.kind.to_ui(),
+            requested: false,
             id: self.id.as_str().into(),
             title: self.title.as_str().into(),
             subtitle: self.subtitle.as_str().into(),
@@ -238,6 +242,8 @@ pub struct PageData {
     pub request_page: bool,
     /// Music that isn't in the library: the section's heading, songs that could be asked
     /// for, and the shelves beneath them.
+    #[serde(skip)]
+    pub(crate) outside_search: Option<OutsideSearch>,
     pub offers_title: String,
     pub offers_note: String,
     /// What's beyond the library couldn't all be looked up (core's `Outside.failed`): the
@@ -443,6 +449,7 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
                 }
             }
         }
+        outside_search::reserve(&mut page, 0);
         return page;
     }
     // Every card of the kind chosen, on as many rows as they need.
@@ -459,6 +466,10 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
         page.tail = of(&whole.tail, title);
         page.songs.clear();
         page.offers.clear();
+    }
+    outside_search::reserve(&mut page, filter);
+    if page.outside_search.is_some() {
+        return page;
     }
     let outside = !page.offers.is_empty() || !page.tail.is_empty();
     // A lookup that failed is said to have failed, with "Try again", never left out.
@@ -477,6 +488,9 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
 
 /// Update the search rows that represent an album whose request just changed.
 pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, card: Option<&CardData>) {
+    if let Some(state) = &mut page.outside_search {
+        state.changed(album, requested);
+    }
     for offer in page.offers.iter_mut().filter(|offer| offer.album == album) {
         offer.requested = requested;
     }
@@ -485,20 +499,6 @@ pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, card
             .filter(|old| old.kind == Kind::Request && old.id == album)
         {
             old.subtitle.clone_from(&card.subtitle);
-        }
-    }
-}
-
-/// Search enrichment may finish after a request was changed on the window.
-pub fn reconcile_search_requests(page: &mut PageData, known: &nexus_core::lidarr::Offers) {
-    for row in &mut page.offers {
-        if let Some(offer) = known.offered(&row.album) {
-            row.requested = offer.requested;
-        }
-    }
-    for card in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards).filter(|card| card.kind == Kind::Request) {
-        if let Some(offer) = known.offered(&card.id) {
-            card.subtitle = request_card(&offer).subtitle;
         }
     }
 }
@@ -562,39 +562,40 @@ fn library() -> std::sync::Arc<dyn nexus_core::requests::Library> {
     }
 }
 
-/// Songs, artists and albums matching a search that aren't in the library, if requests are
-/// switched on (see `nexus_core::requests::search`). `publish` is handed the page each time
-/// more of it is known, so what's found shows as it arrives; the finished page is returned.
+/// The submitted query owns one request history read. Leave local results
+/// alone when Requests is unavailable or the account has changed.
 fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
-    // The search's own client: its waits for the server's turn end once nobody wants it.
     let connection = crate::requests::current()?.for_search(wanted.clone());
-    let history = std::cell::OnceCell::new();
-    let asked = || if connection.server().is_some() {
-        history.get_or_init(|| connection.asked_once()).clone()
-    } else {
-        connection.asked()
+    // The original direct-Lidarr fixtures pin the old entry point and wire order.
+    #[cfg(test)]
+    if matches!(connection, crate::requests::Connection::Fixture(_)) {
+        let found = nexus_core::requests::search(
+            services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, &|| connection.asked(), query,
+            &mut |stage| publish(with_outside(page, &stage)),
+        ).ok()?;
+        return Some(with_outside(page, &found));
+    }
+    if page.outside_search.is_none() || connection.server()?.2 != page.request_connection {
+        return None;
+    }
+    let live: crate::requests::Wanted = {
+        let selected = connection.clone();
+        let wanted = wanted.clone();
+        std::sync::Arc::new(move || wanted() && selected.still_selected())
     };
-    let mut base = page.clone();
-    base.local |= connection.server().is_some();
-    let found = nexus_core::requests::search(
-        services(connection.lidarr()),
-        &library,
-        connection.offers(),
-        &crate::requests::singles,
-        &asked,
-        query,
-        &mut |found| {
-            if connection.still_selected() {
-                publish(with_outside(&base, &found));
+    let found = nexus_core::requests::search_progressive(
+        services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, &|| connection.asked_once(), live.clone(), query,
+        &mut |stage| {
+            if live() {
+                publish(search_update(page, &stage, false));
             }
         },
-    );
-    let found = found.ok().filter(|_| connection.still_selected())?;
-    let mut page = with_outside(&base, &found);
+    ).ok().filter(|_| live())?;
+    let mut page = search_update(page, &found, true);
     // A lasting refusal is said for what it is, with nothing to try again; switched off or
     // Lidarr not set up goes where the Requests page sends it.
     use nexus_core::nexus::requests::Refusal;
-    match connection.last_refusal().filter(|_| found.failed) {
+    match connection.last_refusal().filter(|_| found.outside.failed) {
         Some(Refusal::SwitchedOff | Refusal::LidarrNotSetUp) => {
             if let Some((context, ..)) = connection.server() {
                 crate::requests::switched_off(context);
@@ -1043,12 +1044,7 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
     } else {
         String::new()
     };
-    // With requests switched on, more is on its way from beyond the library.
-    let (offers_title, offers_note) = match crate::requests::current() {
-        Some(_) => ("Not in your library".to_string(), "Looking for songs, artists and albums beyond your library…".to_string()),
-        None => Default::default(),
-    };
-    Ok(PageData {
+    let mut page = PageData {
         tracks_title: "Songs".into(),
         songs: found.songs,
         show_album: true,
@@ -1056,12 +1052,16 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
         show_number: false,
         shelves,
         lead,
-        offers_title,
-        offers_note,
         empty,
         context: format!("“{query}”"),
         ..Default::default()
-    })
+    };
+    if let Some(connection) = crate::requests::current()
+        && let Some((_, _, number)) = connection.server()
+    {
+        begin_outside(&mut page, number);
+    }
+    Ok(page)
 }
 
 fn release_kind(album: &Album) -> &'static str {
@@ -2067,5 +2067,95 @@ mod tests {
         assert!(page.local && !page.can_play);
         assert!(page.shelves.is_empty() && page.tracks_route.is_empty());
         assert!(page.empty.contains("Nothing by this artist"), "page's own words: {}", page.empty);
+    }
+}
+
+#[cfg(test)]
+mod outside_search_tests {
+    use super::*;
+    use nexus_core::requests::{Outside, SearchUpdate};
+
+    fn initial() -> PageData {
+        let mut page = PageData { context: "“Low Tide”".into(), empty: "No local matches".into(), ..Default::default() };
+        begin_outside(&mut page, 42);
+        page
+    }
+
+    fn snapshot(ready: bool, requested: bool) -> SearchUpdate {
+        let song = crate::musicbrainz::SongOffer { album: "r".into(), title: "Low Tide".into(), ..Default::default() };
+        let album = nexus_core::offer::Offer { album: "r".into(), title: "Rain".into(), requested, ..Default::default() };
+        SearchUpdate {
+            outside: Outside { note: "More".into(), songs: vec![(song, requested)], albums: vec![album], ..Default::default() },
+            marks_ready: ready,
+        }
+    }
+
+    #[test]
+    fn outside_search_reserves_both_shelves_and_keeps_the_local_items() {
+        let mut base = initial();
+        assert!(base.empty.is_empty());
+        base.songs.push(Song { id: "local".into(), ..Default::default() });
+        let first = search_view(&base, 0);
+        let album = search_update(&base, &snapshot(false, false), false);
+        let second = search_view(&album, 0);
+        let mut found = snapshot(true, false);
+        found.outside.artists.push(nexus_core::lidarr::ArtistOffer { id: "ck".into(), ..Default::default() });
+        let last = search_view(&search_update(&base, &found, true), 0);
+        for page in [&first, &second, &last] {
+            assert_eq!(page.tail.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Artists", "Albums"]);
+            assert_eq!(page.songs[0].id, "local");
+            assert!(page.empty.is_empty());
+        }
+        assert!(first.tail[1].cards.is_empty());
+        assert_eq!(second.tail[1].cards[0].id, "r");
+        assert_eq!(last.tail[1].cards[0].id, "r");
+        assert_eq!(last.tail[0].cards[0].id, "ck");
+        assert!(same_search_slots(&second, &last));
+        let mut replaced = last.clone();
+        replaced.tail[1].cards[0].id = "other".into();
+        assert!(!same_search_slots(&last, &replaced));
+        assert_eq!(search_view(&base, 2).tail[0].title, "Artists");
+        assert_eq!(search_view(&base, 3).tail[0].title, "Albums");
+        assert!(search_view(&base, 4).offers_title.is_empty());
+    }
+
+    #[test]
+    fn outside_search_requires_confirmed_marks_and_preserves_a_later_change() {
+        let base = initial();
+        let pending = search_update(&base, &snapshot(false, false), false);
+        assert!(!pending.can_request("r"));
+        let mut confirmed = search_update(&base, &snapshot(true, false), false);
+        assert!(confirmed.can_request("r"));
+        let asked = search_update(&base, &snapshot(true, true), true);
+        assert!(!asked.can_request("r") && asked.offers[0].requested);
+        let mut missed = snapshot(false, false);
+        missed.outside.failed = true;
+        let failed = search_update(&base, &missed, true);
+        assert!(failed.offers_retry && !failed.can_request("r"));
+        mark_search_album(&mut confirmed, "r", true, None);
+        let mut final_page = search_update(&base, &snapshot(true, false), true);
+        carry_search_changes(&mut final_page, &confirmed);
+        assert!(final_page.offers[0].requested && !final_page.can_request("r"));
+        let mut another = search_update(&base, &snapshot(true, false), true);
+        another.request_connection = 99;
+        carry_search_changes(&mut another, &confirmed);
+        assert!(another.can_request("r"));
+        assert!(!serde_json::to_value(another).unwrap().as_object().unwrap().contains_key("outside_search"));
+    }
+
+    #[test]
+    fn outside_search_empty_and_error_states_keep_the_same_slots() {
+        let base = initial();
+        for failed in [false, true] {
+            let update = SearchUpdate { outside: Outside { failed, ..Default::default() }, marks_ready: true };
+            let page = search_update(&base, &update, true);
+            for filter in 0..=3 {
+                let first = search_view(&base, filter);
+                let last = search_view(&page, filter);
+                assert!(last.empty.is_empty() && same_search_slots(&first, &last));
+                assert_eq!(first.offers_title, last.offers_title);
+                assert_eq!(last.offers_retry, failed);
+            }
+        }
     }
 }

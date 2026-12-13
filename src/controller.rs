@@ -2432,6 +2432,9 @@ impl Controller {
     /// Asks whether to request an album that isn't in the library. `song` is the song that
     /// led here, if it was one: the album is what gets fetched, and that's said.
     pub fn prompt_request(self: &Rc<Self>, album: &str, title: &str, by: &str, song: &str, kind: &str) {
+        if !self.page.borrow().can_request(album) {
+            return;
+        }
         let Some(connection) = crate::requests::current() else { return };
         use crate::requests::wire::{Change, MusicBrainzId, OfferName};
         if let Some((_, _, number)) = connection.server()
@@ -2489,6 +2492,7 @@ impl Controller {
                 for (index, mut row) in shelf.cards.iter().enumerate() {
                     if row.kind == ui::CardKind::Request && row.id == album {
                         row.subtitle = card.subtitle.as_str().into();
+                        row.requested = requested;
                         shelf.cards.set_row_data(index, row);
                     }
                 }
@@ -3647,7 +3651,12 @@ impl Controller {
             _ => None,
         };
         // A search whose outside lookups failed is looked up again, never shown as kept.
-        let cached = if force { None } else { self.cached_page(&key).filter(|(_, data)| !data.offers_retry) };
+        // Do not draw a stale search before its new first stage. It could
+        // supply different identities in the same slots and stale marks.
+        let cached = if force { None } else {
+            self.cached_page(&key).filter(|(age, data)| !data.offers_retry && (data.outside_search.is_none()
+                || (*age < FRESH_FOR && data.search_session_current())))
+        };
         // Something to draw immediately: a stored copy, or failing that the hint.
         let shown = match cached {
             Some((age, data)) => {
@@ -3770,7 +3779,7 @@ impl Controller {
                 move |part: PageData| {
                     let on_screen = on_screen.clone();
                     post(move |ctl| {
-                        if on_screen(ctl) {
+                        if on_screen(ctl) && part.search_session_current() {
                             ctl.apply_if_changed(part);
                         }
                     });
@@ -3787,8 +3796,13 @@ impl Controller {
                 store_page(&file, &whole);
             }
             post(move |ctl| {
+                let mut whole = whole;
+                let current = whole.search_session_current();
+                if let Some(old) = ctl.search_whole.borrow().as_ref() {
+                    pages::carry_search_changes(&mut whole, old);
+                }
                 note_search_results(search_ticket, &whole);
-                if keep {
+                if keep && current {
                     ctl.remember(&key, Instant::now(), whole.clone());
                 } else if newest {
                     // The first paint's copy, kept while this was looking, goes too.
@@ -3796,7 +3810,17 @@ impl Controller {
                 }
                 ctl.observe_playlist(&whole);
                 ctl.source_list_now(&key, &whole.songs);
-                if on_screen(ctl) {
+                if current && on_screen(ctl) {
+                    if unfinished && let Some(mut shown) = ctl.search_whole.borrow().clone() {
+                        // Back to the same query after cancellation, before its
+                        // worker finished. Keep any cards and offer a retry.
+                        if let Some(state) = &mut shown.outside_search {
+                            state.done = true;
+                            shown.offers_retry = true;
+                            shown.offers_note = "The search was interrupted.".into();
+                            whole = shown;
+                        }
+                    }
                     ctl.apply_if_changed(whole);
                 }
                 if let Ok(mut searches) = pages::SEARCHES.lock() {
@@ -3836,7 +3860,7 @@ impl Controller {
             }
         }
         let scroll = self.ui.global::<ui::View>().get_scroll_y();
-        self.apply_page(data, scroll);
+        self.draw_page(data, scroll, true);
     }
 
     /// Offline mode switched on or off by the person: from Settings' switch or from the
@@ -3854,14 +3878,18 @@ impl Controller {
         }
     }
 
-    pub fn apply_page(self: &Rc<Self>, mut data: PageData, scroll: f32) {
+    pub fn apply_page(self: &Rc<Self>, data: PageData, scroll: f32) {
+        self.draw_page(data, scroll, false);
+    }
+
+    fn draw_page(self: &Rc<Self>, mut data: PageData, scroll: f32, updating: bool) {
         let view = self.ui.global::<ui::View>();
         // A search is shown through whichever of its chips is chosen; everything it found is
         // kept, so choosing another needs no new search.
         let data = match self.current_route() {
             Some(Route::Search(query)) if !query.is_empty() => {
-                if let Some(connection) = crate::requests::current() {
-                    pages::reconcile_search_requests(&mut data, connection.offers());
+                if let Some(old) = self.search_whole.borrow().as_ref() {
+                    pages::carry_search_changes(&mut data, old);
                 }
                 if *self.search_filter_query.borrow() != query {
                     self.search_filter.set(0);
@@ -3888,6 +3916,9 @@ impl Controller {
                 data
             }
         };
+        // When every item retains its slot, keep the live viewport and the
+        // models backing the controls under the pointer and keyboard focus.
+        let anchored = updating && pages::same_search_slots(&self.page.borrow(), &data);
         // The finer choices under the chosen chip, where the page has any.
         let filters: Vec<SharedString> = data.filters.iter().map(|(name, _)| name.as_str().into()).collect();
         if filters.len() != view.get_sub_kinds().row_count() || filters.iter().zip(view.get_sub_kinds().iter()).any(|(a, b)| *a != b) {
@@ -3985,32 +4016,65 @@ impl Controller {
             view.set_shelves(shelves_model(&data.shelves));
         }
         view.set_action(data.action.as_str().into());
+        view.set_outside_search(data.outside_search.is_some());
+        view.set_looking_outside(data.outside_search.as_ref().is_some_and(|s| !s.done));
+        view.set_marks_pending(data.outside_search.as_ref().is_some_and(|s| !s.marks_ready));
         view.set_offers_first(data.offers_first);
         view.set_offers_title(data.offers_title.as_str().into());
         view.set_offers_heading(data.offers_heading.as_str().into());
         view.set_offers_note(data.offers_note.as_str().into());
         view.set_offers_retry(data.offers_retry);
         if self.page.borrow().offers != data.offers || data.offers.is_empty() {
-            view.set_offers(ModelRc::new(VecModel::from(
-                data.offers
-                    .iter()
-                    .map(|offer| ui::Offer {
-                        album: offer.album.as_str().into(),
-                        album_title: offer.album_title.as_str().into(),
-                        title: offer.title.as_str().into(),
-                        artist: offer.artist.as_str().into(),
-                        artist_id: offer.artist_id.as_str().into(),
-                        artist_name: offer.artist_name.as_str().into(),
-                        about: offer.about.as_str().into(),
-                        cover: offer.cover.as_str().into(),
-                        duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
-                        requested: offer.requested,
-                        song: offer.song.as_str().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            )));
+            let offers = data.offers
+                .iter()
+                .map(|offer| ui::Offer {
+                    album: offer.album.as_str().into(),
+                    album_title: offer.album_title.as_str().into(),
+                    title: offer.title.as_str().into(),
+                    artist: offer.artist.as_str().into(),
+                    artist_id: offer.artist_id.as_str().into(),
+                    artist_name: offer.artist_name.as_str().into(),
+                    about: offer.about.as_str().into(),
+                    cover: offer.cover.as_str().into(),
+                    duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
+                    requested: offer.requested,
+                    song: offer.song.as_str().into(),
+                })
+                .collect::<Vec<_>>();
+            if !anchored || !update_slots(&view.get_offers(), &offers) {
+                view.set_offers(ModelRc::new(VecModel::from(offers)));
+            }
         }
-        if self.page.borrow().tail != data.tail || data.tail.is_empty() {
+        if data.outside_search.is_some() {
+            let tail = view.get_tail();
+            let mut shelves = Vec::new();
+            for (index, shelf) in data.tail.iter().enumerate() {
+                let cards = shelf.cards.iter().map(|card| {
+                    let mut row = card.to_ui();
+                    row.requested = card.kind == Kind::Request && data.requested(&card.id);
+                    row
+                }).collect::<Vec<_>>();
+                if anchored && let Some(mut old) = tail.row_data(index) {
+                    if !update_slots(&old.cards, &cards) {
+                        old.cards = ModelRc::new(VecModel::from(cards));
+                    } else if old.route.as_str() == shelf.route {
+                        continue;
+                    }
+                    old.route = shelf.route.as_str().into();
+                    tail.set_row_data(index, old);
+                } else {
+                    shelves.push(ui::Shelf {
+                        title: shelf.title.as_str().into(),
+                        route: shelf.route.as_str().into(),
+                        wrap: shelf.wrap,
+                        cards: ModelRc::new(VecModel::from(cards)),
+                    });
+                }
+            }
+            if !anchored {
+                view.set_tail(ModelRc::new(VecModel::from(shelves)));
+            }
+        } else if self.page.borrow().tail != data.tail || data.tail.is_empty() {
             view.set_tail(shelves_model(&data.tail));
         }
         if self.page.borrow().lead != data.lead || data.lead.is_empty() {
@@ -4037,7 +4101,9 @@ impl Controller {
 
         view.set_error("".into());
         view.set_loading(false);
-        view.set_scroll_y(scroll);
+        if !anchored {
+            view.set_scroll_y(scroll);
+        }
     }
 
     /// Rebuilds the song rows from the page's songs, as filtered and sorted.
@@ -5767,6 +5833,20 @@ fn file_name(key: &str) -> String {
     let digest = Md5::digest(key.as_bytes());
     let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{}.{hash}.json", file_stem(key))
+}
+
+/// Only append or change a row in its existing slot. Replacing a model
+/// would tear down controls while the user is pressing them.
+fn update_slots<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: &[T]) -> bool {
+    let Some(current) = model.as_any().downcast_ref::<VecModel<T>>() else { return false };
+    for (at, row) in rows.iter().enumerate() {
+        if at >= current.row_count() {
+            current.push(row.clone());
+        } else if current.row_data(at).as_ref() != Some(row) {
+            current.set_row_data(at, row.clone());
+        }
+    }
+    true
 }
 
 fn cards_model(cards: &[CardData]) -> ModelRc<ui::Card> {
