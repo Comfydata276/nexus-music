@@ -310,7 +310,9 @@ rising sequence of its own.
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
 six seconds pass, so eleven fit in one minute and ten in the next. The host's last word is its last
 `publish`, `pulse`, `applied`, `refused` or `matches`, whatever it said: no other message, and no
-heartbeat of the line's, keeps a run. Addresses are neither counted nor kept.
+heartbeat of the line's, keeps a run. Quiet is time in which the account's judge has not had the
+host's device sounding: a silent start, a pause. Only sound ends it, and no guest, request, new
+queue or new link does. Addresses are neither counted nor kept.
 
 ## What ends a run
 

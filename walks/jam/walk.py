@@ -42,13 +42,13 @@ class Walk:
         self.links, self.proofs, self.open, self.figures = [], [], [], {}
         self.free = list(range(len(accounts)))
 
-    async def jam(self):
+    async def jam(self, silent=False):
         """A host with a Jam, on an account that has none."""
         index = self.free.pop(0)
         host = Host(self.front, self.accounts[index])
         host.index = index
         await host.open()
-        await host.start()
+        await host.start(silent)
         self.links.append(host.link)
         self.proofs.append(host.proof)
         self.open.append(host)
@@ -638,7 +638,8 @@ async def a_restart(w):
 
 
 async def quiet_jam(w):
-    host = await w.jam()
+    """Started in silence, and nothing played: the host's app speaks all the while."""
+    host = await w.jam(silent=True)
     began = time.monotonic()
     while not any(word == "over" for word, _ in host.told):
         await asyncio.sleep(1)

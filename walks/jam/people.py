@@ -122,8 +122,10 @@ class Host(App):
         assert name == answer, f"{word}: {name} {got.get('why')}"
         return got
 
-    async def start(self):
-        await self.take_seat()
+    async def start(self, silent=False):
+        """`silent`: with nothing playing anywhere, and no seat taken."""
+        if not silent:
+            await self.take_seat()
         draft = (await self.ask("prepare", "prepared"))["draft"]
         started = await self.ask("start", "started", draft=draft, view=self.view())
         self.run, self.grant, self.proof, self.generation = (started[k] for k in ("run", "grant", "proof", "generation"))
