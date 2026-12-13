@@ -53,7 +53,10 @@ pub enum Effect {
 
 /// The counts over all Jams. None of them is of the host's own management.
 pub(super) struct Counters {
+    /// Pages and sockets asked for by a link that is a Jam's, and by one that is nobody's: a
+    /// flood of made-up links spends only the second.
     attempts: Window,
+    strangers: Window,
     joins: Window,
     pub(super) changes: Window,
     pub(super) searches: Window,
@@ -93,6 +96,7 @@ impl Hall {
             conns: HashMap::new(),
             counters: Counters {
                 attempts: Window::new(ATTEMPTS_PER_MINUTE, MINUTE),
+                strangers: Window::new(ATTEMPTS_PER_MINUTE, MINUTE),
                 joins: Window::new(ALL_JOINS_PER_MINUTE, MINUTE),
                 changes: Window::new(ALL_CHANGES_PER_MINUTE, MINUTE),
                 searches: Window::new(ALL_SEARCHES_PER_MINUTE, MINUTE),
@@ -361,9 +365,11 @@ impl Hall {
 
     // ----- Guests --------------------------------------------------------------------------
 
-    /// One page or socket was asked for, whatever its link. False: too many have been.
-    pub fn knock(&mut self, now: Time) -> bool {
-        self.counters.attempts.take(now)
+    /// One page or socket was asked for by this link. False: too many have been. Whose it is
+    /// is looked up first, which is one digest and holds nothing; that a link is refused later
+    /// than another gives nothing away, as none can be guessed.
+    pub fn knock(&mut self, invitation: &Invitation, now: Time) -> bool {
+        if self.live(invitation, now) { self.counters.attempts.take(now) } else { self.counters.strangers.take(now) }
     }
 
     /// Whether this link is a Jam's now. Looking takes no place and is told to nobody.

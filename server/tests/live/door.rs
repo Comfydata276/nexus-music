@@ -739,16 +739,8 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     drop(guests.pop());
     host_hears(&mut host, |people| people.iter().filter(|person| person.here).count() == limits::PLACES - 1).await;
     assert_eq!(Browser::open(&rig, started.link.invitation()).await.enter("Ann").await, Err(guest::Why::Full));
-    // Every attempt the server takes in a minute is spent, by strangers with no link at all.
-    let mut refused = get(&rig, &path(unknown())).await;
-    for _ in 0..limits::ATTEMPTS_PER_MINUTE {
-        if refused.status == 429 {
-            break;
-        }
-        refused = get(&rig, &path(unknown())).await;
-    }
-    assert_eq!(refused.status, 429);
-    refused.is_a_jams();
+    // Every attempt a minute has is spent, by someone who has the link.
+    flood(&rig, started.link.invitation()).await;
     let mut wire = Wire::connect(rig.at, None).await;
     assert_eq!(wire.request(&socket_opening(started.link.invitation())).await.status, 429, "before a socket is made");
     // The host has none of that to wait for.

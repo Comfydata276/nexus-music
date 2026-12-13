@@ -145,10 +145,10 @@ pub(crate) async fn serve<R: Send>(jams: Arc<Jams>, target: Target, head: Head, 
         shell.count(Refusal::BadHead);
         return refuse(&jams, stream, status).await;
     }
-    // Counted before anything is looked up or held, and before it is known whether there is
-    // such a link: guessing costs the same either way.
+    // Counted before anything is held or made for it, those by a link that is nobody's apart.
     let door = &jams.door;
-    let status = if !jams.knock() {
+    let (Target::Page(invitation) | Target::Live(invitation)) = &target;
+    let status = if !jams.knock(invitation) {
         StatusCode::TOO_MANY_REQUESTS
     } else if let Ok(lane) = door.lane.clone().try_acquire_owned() {
         match target {

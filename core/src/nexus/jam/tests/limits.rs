@@ -65,8 +65,18 @@ fn a_flood_of_what_is_refused_for_nothing_costs_nobody_else() {
         assert!(rig.hall.open(ConnId(7_000), &super::super::ids::Invitation::from_bytes([200; 24]), rig.now).is_err());
     }
     assert!(rig.try_join("Ann").is_ok());
-    let knocks = (0..1_000).filter(|_| rig.hall.knock(rig.now)).count();
-    assert_eq!(knocks, ATTEMPTS_PER_MINUTE);
+}
+
+/// Links that are nobody's are counted apart from those that are a Jam's, so that only one who
+/// has a link can spend the attempts its guests come back by.
+#[test]
+fn a_flood_of_links_that_are_nobodys_shuts_nobody_out() {
+    let mut rig = Rig::new();
+    let (ours, nobodys) = (rig.link.invitation(), super::super::ids::Invitation::from_bytes([200; 24]));
+    let mut knocks = |link| (0..1_000).filter(|_| rig.hall.knock(&link, rig.now)).count();
+    assert_eq!(knocks(nobodys), ATTEMPTS_PER_MINUTE);
+    assert_eq!(knocks(ours), ATTEMPTS_PER_MINUTE);
+    assert_eq!((knocks(nobodys), knocks(ours)), (0, 0));
 }
 
 #[test]

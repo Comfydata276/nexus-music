@@ -204,10 +204,10 @@ impl Jams {
         done.map(|()| GuestLine { jams: self.clone(), conn, outbox })
     }
 
-    /// Count one page or socket asked for. False: there have been too many.
-    fn knock(&self) -> bool {
+    /// Count one page or socket asked for by this link. False: there have been too many.
+    fn knock(&self, invitation: &Invitation) -> bool {
         let now = self.now();
-        self.inner().hall.knock(now)
+        self.inner().hall.knock(invitation, now)
     }
 
     /// Whether there is a Jam behind this link.
