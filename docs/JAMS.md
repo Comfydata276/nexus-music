@@ -28,6 +28,7 @@ and random bytes by the caller.
 | `limits.rs` | every cap, rate and time below, and the two counters (`Window`, `Bucket`) |
 | `ids.rs` | invitation, link, run, proof, handles: parsing, one spelling, digests, redaction |
 | `text.rs` | nicknames, titles and typed searches: cleaning and bounds |
+| `form.rs` | the strict forms every message is made of: each member once, none extra, lists bounded |
 | `app.rs` | the app-line envelope: what the host says and is told |
 | `guest.rs` | the guest wire: what a browser says and is told |
 | `life.rs` | run lifetime: quiet, twelve hours, freeze, expiry, the ten-second grace |
@@ -44,14 +45,19 @@ The server (`server/src/jam`) keeps locks, queues and wiring:
 |---|---|
 | `mod.rs` | the Jams' one lock and clock: each thing that happens is one turn, and what it says is queued before the next |
 | `feed.rs` | what the account lines tell the Jams. The lines' lock never waits for the Jams' |
-| `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one |
+| `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one, and the picture goes before the guest does |
+| `door.rs` | the guests' page and socket: their lane at the request gate, their headers, the socket's own limits |
+| `page.html` | the page, whole: its one script and one style are named by their digests in its policy |
 
-A line's Jam slot is in `server/src/live/mailbox.rs`, the opening's `X-Nexus-Jam` in
-`server/src/head.rs`.
+A line's Jam slot is in `server/src/live/mailbox.rs`; the opening's `X-Nexus-Jam`, and which targets
+are a guest's, in `server/src/head.rs`.
 
 ## Common forms
 
-JSON, every member always written, none extra, none twice. Numbers are whole, at most 2^53 - 1.
+JSON, every member always written, none extra, none twice. Numbers are whole. Those the server
+makes, keeps or passes on (times, revisions, clocks, `ask`) are at most 2^53 - 1, which a browser
+holds exactly; the numbers it only compares with its own (`grant`, `op`, `query`, `participant`,
+`generation`, `by`, a guest's `n`) may be any of 64 bits, and one it never gave is answered as that.
 
 | Name | Form |
 |---|---|
@@ -98,7 +104,8 @@ frames a second of its own, after its ordinary frames, and only its newest unsen
 one answer to each `apply` and `search`, of which the server sends at most three in any second.
 With held volume keys (fifteen ordinary frames at the most) that is the whole twenty, so the app
 also counts what it sends, and holds Jam frames back while the last second has had sixteen: an
-answer may wait, as a change has five seconds and a search two. Changes wait their turn for that, and go before searches; a search past it is answered `busy`.
+answer may wait, as a change has five seconds and a search two. Changes wait their turn for the
+three a second, and go before searches; a search past them is answered `busy`.
 
 ### The host says
 
@@ -132,6 +139,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 
 - `state`: `waiting` (silent start: no song, and no paused title, is shared), `changing` (the
   music is being replaced), `playing`, `radio`. `now` is there exactly when `playing`.
+- `playing` and `radio` are shown only while the server's judge has this device in the account's
+  seat. Published without it they reach the guests as `changing`, with changes closed, until the
+  seat comes (`show` follows) or the host publishes `waiting`; in `start` they are `no`/`no_seat`.
 - `now.song` is the same as the `pick` it was, if it was one; `by` is who asked for it, or null.
 - `picks`: at most 40, in play order; nothing private, no gap, no promise of when.
 - `by`, in `now` and in `picks`, is a `participant` this run has had, here still or not. A state
@@ -165,15 +175,19 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 | `over` | `run`, `why` |
 
 - `jam`: `{run, grant, generation, revision, lasts_ms, quiet_ms, people}`. **Never the link**:
-  the server keeps only its digest, so `started` and `replaced` are the only times it is said. A
-  lost link is replaced.
+  the server keeps only its digest, so `started` and `replaced` are the only times it is said. The
+  app therefore shows the link for as long as it holds it, and says so when it does not (it was
+  closed and came back, or `started` was lost with the line): a lost link cannot be read again,
+  only replaced, which sends everyone in the Jam away.
 - `people`: `[{participant, name, here}]`; `here` false while a two-minute way back is held.
 - `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
 - `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached` or
   `show`. Under an older one a `publish` is not shown: it may say what was so before.
 - `apply` is sent once. `op` rises for the run; the host keeps its own floor and never does one
-  at or below it. `clock` is the latest it sent and `since_ms` how long ago that came: the host
-  does nothing once its own clock is past `clock + since_ms + within_ms`.
+  at or below it. `clock` is the one in the last state or `pulse` the server took (not one it
+  passed over: an equal or lower `revision`, an older `grant`, a `pulse` it answered with `show`)
+  and `since_ms` how long ago that came: the host does nothing once its own clock is past
+  `clock + since_ms + within_ms`, and refuses with `expired`.
 - `search`: a newer one from the same participant replaces the older. A one-character text
   matches only a title that is exactly it.
 - `no.why`: `unreadable`, `not_judged`, `no_seat`, `other_device`, `car`, `already`, `busy`,
@@ -197,7 +211,28 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 ## The guest wire
 
 `GET /jam/<48 hex>` is the page; `GET /jam/<48 hex>/live` the WebSocket, which is bound to that
-link. Text frames, `{"<word>":{…}}`, at most 2 KiB and four a second from the guest.
+link. Both are exactly that: no query, escape, other case, slash more, other method or body, no
+`Cookie`, no `Authorization`. The page says nothing of any Jam: it is the same for every link that
+is a Jam's, and opens the socket. Fetching it takes no place and is told to nobody.
+
+| Asked for | Answer |
+|---|---|
+| the page, of a Jam there is | 200 |
+| the page, of a link unknown, ended or replaced | 404, the same to the byte |
+| either, past 240 in a minute over the whole server | 429 |
+| either, with the eight places at the guests' gate taken | 503 |
+| the socket, from a page not of `NEXUS_PUBLIC_ORIGIN` | 403 |
+| another method; a body; anything else amiss | 405; 413; 400 |
+| the socket, otherwise | 101, whatever the link |
+
+Every one of them has the page's headers: its policy (nothing but its own script and style by their
+digests, and that one socket), `no-store`, `no-referrer`, `nosniff`, no framing, not to be indexed.
+A browser cannot read why a socket was refused, so one whose link is nobody's is opened, told
+`no`/`unavailable`, and closed.
+
+Text frames, `{"<word>":{…}}`, at most 2 KiB and four a second from the guest, its pings counted;
+no binary, no compression. One that cannot be read, or is too many, is the last. All that a guest
+sends is held to some 8 KiB a second as well, as a message in endless pieces is never a whole one.
 
 ### The guest says
 
@@ -247,11 +282,18 @@ rising sequence of its own.
 - Progress may be drawn on from `position_ms + ago_ms` only while `sounding`, up to
   `duration_ms`.
 - `result.outcome`: `added`, `withdrawn`, or one of `already_waiting`, `playing`, `unavailable`,
-  `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed`, `host_away`,
-  `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
+  `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed` (the host's `expired`
+  too), `host_away`, `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
+- Before `welcome`, `no` with `unavailable`, `full` or `busy` is the last word and the socket
+  closes: there is nothing to put right on it. After `name` or `terms` the guest may say `join`
+  again, within the same five seconds.
+- A way back (`resume`) whose proof is not one held is `unavailable`, and counts against the whole
+  server's attempts, not the Jam's joins.
+- Not every `search` is answered: one that a newer took the place of is not.
+- `unknown` may be followed by what it turned out to be, once, for the same `n`.
 - `no.why`: `unavailable` (an unknown link, or one that has ended or been replaced: the same
-  answer), `full`, `busy`, `name`, `terms`, `too_fast`, `text` (nothing in it to search for, or too long),
-  `search_unavailable`, `search_slow`, `read_again`, `out_of_order`.
+  answer), `full`, `busy`, `name`, `terms`, `too_fast`, `text` (nothing in it to search for, or
+  too long), `search_unavailable`, `search_slow`, `read_again`, `out_of_order`.
 - `over.why`: `ended`, `removed`, `link_replaced`, `left`, `replaced` (this browser came back on
   another connection), `unreadable`, `too_many`, `too_slow`, `silent`.
 
@@ -265,7 +307,10 @@ rising sequence of its own.
 | Times | change 5 s; search 2 s; join 5 s after the opening; guest silent 60 s; way back 2 minutes; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
-A count a minute is of any sixty seconds. Addresses are neither counted nor kept.
+A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
+six seconds pass, so eleven fit in one minute and ten in the next. The host's last word is its last
+`publish`, `pulse`, `applied`, `refused` or `matches`, whatever it said: no other message, and no
+heartbeat of the line's, keeps a run. Addresses are neither counted nor kept.
 
 ## What ends a run
 

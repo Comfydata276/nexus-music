@@ -247,7 +247,8 @@ This proxy recipe passes the server's `x-nexus-time` response header through unc
 What the lines do: `127.0.0.11` is Docker's own name service, so the proxy and the backend
 must share a network Docker made (not the default bridge); `proxy_pass` has no path, so the
 backend sees the address exactly as the caller wrote it and can refuse it (anything not
-under `/nexus/` is refused by the backend). **The only headers that say who and how are the
+under `/nexus/` is refused by the backend, but for a Jam's two addresses under `/jam/` with
+`NEXUS_JAMS` on: these same lines serve them, and nothing is added for Jams). **The only headers that say who and how are the
 rule's own two**, `X-Nexus-Peer` and `X-Nexus-Scheme`, which replace whatever a caller sent
 under those names; every other header by which a caller could claim an address, a scheme, a
 host or a name (`X-Real-IP`, `X-Forwarded-For` and the rest above), and its cookies, are
