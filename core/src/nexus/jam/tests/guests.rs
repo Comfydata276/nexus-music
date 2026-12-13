@@ -273,6 +273,12 @@ fn guests_are_told_who_is_there() {
     let read = rig.say(first.conn, FromGuest::Read(guest::Read { n: None }));
     assert_eq!(people(&read), (1, vec![sam]));
     assert!(matches!(&rig.say(first.conn, FromGuest::Beat(Default::default()))[..], [ToGuest::Beat(_)]));
+    // One that has not come in is told nothing for it, and has no more time for it.
+    let opening = rig.open().unwrap();
+    assert!(rig.say(opening, FromGuest::Beat(Default::default())).is_empty());
+    rig.closes();
+    rig.pass(JOIN_WITHIN_MS, true);
+    assert!(rig.closes().contains(&(opening, Closing::TooSlow)));
 }
 
 /// Whoever holds every opening and says nothing keeps nobody out: one more takes the place of

@@ -176,6 +176,12 @@ mod tests {
             assert!(small.push(Kind::Other, text(1, 1)));
         }
         assert!(!small.push(Kind::Other, text(1, 1)));
+
+        // The answers to its own signs of life are such frames, and the newest does not take the
+        // place of the one before: one that asks and never reads comes to the end of them.
+        let (asks, beat) = (Outbox::default(), ToGuest::Beat(Default::default()));
+        let taken = (0..).take_while(|_| asks.push(Kind::of(&beat), encode(&beat).unwrap())).count();
+        assert_eq!(taken, FRAMES);
     }
 
     /// A slow guest loses the picture before its place.
@@ -207,7 +213,7 @@ mod tests {
     async fn one_who_cannot_come_in_is_told_once() {
         let outbox = Outbox::default();
         let no = |why, n| ToGuest::No(No { why, n });
-        for (say, last) in [(no(Why::Name, None), false), (no(Why::Busy, Some(1)), false), (no(Why::Unavailable, None), true), (no(Why::Full, None), true), (no(Why::Busy, None), true)] {
+        for (say, last) in [(no(Why::Name, None), false), (no(Why::Busy, Some(1)), false), (no(Why::Unavailable, None), true), (no(Why::PlaceGone, None), true), (no(Why::Full, None), true), (no(Why::Busy, None), true)] {
             assert!(outbox.push(Kind::of(&say), encode(&say).unwrap()));
             assert_eq!(outbox.next().await.unwrap(), Frame { text: encode(&say).unwrap(), last }, "{say:?}");
         }

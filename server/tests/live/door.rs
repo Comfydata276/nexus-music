@@ -648,6 +648,8 @@ async fn five_seconds_to_join_and_nothing_before_it() {
     let started = host.start().await;
     let mut early = Browser::open(&rig, started.link.invitation()).await;
     let (run, handle) = (started.run, Handle::from_bytes([1; 16]));
+    // (A sign of life from one that has not come in has no answer: the next is the next one's.)
+    early.say(&FromGuest::Beat(Default::default())).await;
     for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle })] {
         early.say(&said).await;
         assert!(matches!(early.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::OutOfOrder), "and no state is told");
