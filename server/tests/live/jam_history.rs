@@ -107,9 +107,10 @@ async fn notes(host: &mut JamHost, n: u64, notes: Vec<Note>) {
     host.say(&FromHost::Record(Record { run, n, notes: Upto::new(notes).unwrap() })).await;
 }
 
-async fn end(host: &mut JamHost) {
+/// The host ends it, having noted so many things.
+async fn end(host: &mut JamHost, noted: u64) {
     let run = host.run();
-    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 70, run, record: None, last: None })).await, ToHost::Done(_)));
+    assert!(matches!(host.ask(FromHost::End(EndRun { ask: 70, run, record: None, last: Some(noted) })).await, ToHost::Done(_)));
 }
 
 async fn page(rig: &Rig, run: &Started) -> String {
@@ -142,7 +143,7 @@ async fn an_evening_is_kept_and_its_host_reads_it() {
     sam.line.say(FromGuest::Leave(Default::default()));
     newest(&rig, 0, |told| told.people[0].gone.is_some()).await;
     minute(65);
-    end(&mut host).await;
+    end(&mut host, 1).await;
     assert_eq!(ann.closed().await, Closing::Ended);
 
     // The other of the account's apps reads it too.
@@ -192,7 +193,7 @@ async fn one_that_keeps_none_writes_nothing_and_its_page_does_not_say_so() {
     applied(&mut host, &apply, 5).await;
     sam.view(|view| view.picks.len() == 1).await;
     notes(&mut host, 1, vec![note(Noted::Played, 5, Some(1))]).await;
-    end(&mut host).await;
+    end(&mut host, 0).await;
     assert_eq!(sam.closed().await, Closing::Ended);
     written(&rig).await;
     assert_eq!((rows(&rig).await, changes(&rig).await), ([0, 0, 0], before));
@@ -230,7 +231,7 @@ async fn deleting_the_listening_data_ends_the_jam_and_refuses_what_is_on_its_way
     Guest::join(&rig, &others, "Zoe").await;
     let (mut host, started) = recorded(&rig, 0).await;
     let sam = Guest::join(&rig, &started, "Sam").await;
-    end(&mut host).await;
+    end(&mut host, 0).await;
     assert_eq!(sam.closed().await, Closing::Ended);
     clock.store(NOW + 1, Ordering::Relaxed);
     let (mut host, started) = { (host.view.revision, host.asks) = (1, host.asks + 2); let started = host.start().await; (host, started) };
@@ -275,7 +276,7 @@ async fn deleting_the_listening_data_ends_the_jam_and_refuses_what_is_on_its_way
     let started = host.start().await;
     Guest::join(&rig, &started, "Lee").await;
     newest(&rig, 0, |told| told.people.len() == 1).await;
-    end(&mut host).await;
+    end(&mut host, 0).await;
     newest(&rig, 0, |told| told.past.as_ref().is_some_and(|past| past.whole)).await;
 }
 
@@ -318,7 +319,7 @@ async fn a_history_that_is_held_is_not_read_and_takes_nothing_more() {
     change_account(&rig, 0, |account| account.history_held = false).await;
     let told = newest(&rig, 0, |_| true).await;
     assert_eq!((told.people.len(), told.events.len(), told.past.unwrap().whole), (1, 0, false));
-    end(&mut host).await;
+    end(&mut host, 0).await;
     written(&rig).await;
     assert_eq!(rows(&rig).await, [1, 1, 0]);
 }
@@ -337,7 +338,7 @@ async fn neither_a_history_that_is_held_nor_one_of_another_life_is_added_to() {
         written(&rig).await;
         assert_eq!(rows(&rig).await, [1, 1, 0], "{name}");
         // One that is started now: not while it is held.
-        end(&mut host).await;
+        end(&mut host, 0).await;
         (host.view.revision, host.asks) = (1, host.asks + 2);
         host.start().await;
         written(&rig).await;
@@ -375,7 +376,7 @@ async fn one_deleted_while_it_is_on_is_gone_and_stays_so() {
     assert_eq!(rows(&rig).await, [0, 0, 0]);
     // It is not said to be incomplete: it is not there at all.
     assert!(host.has_one().await);
-    end(&mut host).await;
+    end(&mut host, 0).await;
     written(&rig).await;
     assert_eq!(rows(&rig).await, [0, 0, 0]);
 }
@@ -404,7 +405,7 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
         applied(&mut host, &apply, 5).await;
         sam.view(|view| view.picks.len() == 1).await;
         let run = host.run();
-        host.say(&FromHost::End(EndRun { ask: 70, run, record: None, last: None })).await;
+        host.say(&FromHost::End(EndRun { ask: 70, run, record: None, last: Some(0) })).await;
         loop {
             match host.told().await {
                 ToHost::Incomplete(_) => panic!("said twice"),
@@ -416,6 +417,31 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
         assert_eq!(rows(&rig).await, [1, 0, 0], "{name}");
         let past = list(&rig, 0).await[0];
         assert_eq!((past.on, past.whole, past.until_ms), (false, false, NOW), "{name}");
+    }
+}
+
+/// In the file too: the host's own end with all it noted, and neither one that knows of more nor
+/// the server's when the host is gone.
+#[tokio::test]
+async fn a_history_is_whole_only_by_its_hosts_own_end() {
+    for (name, noted, whole) in [("all", Some(1), true), ("more", Some(2), false), ("gone", None, false)] {
+        let (rig, _) = rig(&format!("jam-history-whole-{name}"), &[2], DATA_BUDGET_DEFAULT).await;
+        let (mut host, started) = recorded(&rig, 0).await;
+        Guest::join(&rig, &started, "Sam").await;
+        notes(&mut host, 1, vec![note(Noted::Played, 5, None)]).await;
+        newest(&rig, 1, |told| told.events.len() == 1 && told.people.len() == 1).await;
+        rig.jams().stop_the_clock();
+        match noted {
+            Some(noted) => end(&mut host, noted).await,
+            None => drop(host),
+        }
+        let told = newest(&rig, 1, |told| {
+            if noted.is_none() {
+                rig.jams().later(1_000);
+            }
+            told.past.as_ref().is_some_and(|past| !past.on)
+        }).await;
+        assert_eq!((told.past.unwrap().whole, told.events.len()), (whole, 1), "{name}");
     }
 }
 

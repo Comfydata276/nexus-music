@@ -6,7 +6,7 @@
 //! Nothing of a Jam waits for any of it. What can not be written is not tried again: that Jam
 //! keeps no more history, and its host is told once. Nothing here is written to the log.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use axum::body::{Body, Bytes};
@@ -47,15 +47,45 @@ struct Desk {
     budget: u64,
 }
 
+/// What waits for the thread that writes.
+#[derive(Default)]
+struct Lines {
+    waiting: VecDeque<Line>,
+    /// Jams a line of which was not taken. None after it is: a later one, and its end above all,
+    /// would make the history look as if nothing were missing from it.
+    refused: HashSet<(AccountId, JamId)>,
+}
+
+impl Lines {
+    fn put(&mut self, line: Line) -> bool {
+        let jam = (line.account, line.jam);
+        let last = matches!(line.entry, Entry::Over { .. });
+        let taken = self.waiting.len() < WAITING && !self.refused.contains(&jam);
+        if taken {
+            self.waiting.push_back(line);
+        } else if last {
+            self.refused.remove(&jam);
+        } else {
+            self.refused.insert(jam);
+        }
+        taken
+    }
+
+    fn forget(&mut self, of: impl Fn(AccountId, JamId) -> bool) {
+        self.waiting.retain(|line| !of(line.account, line.jam));
+        self.refused.retain(|(account, jam)| !of(*account, *jam));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Book {
-    lines: Mutex<VecDeque<Line>>,
+    lines: Mutex<Lines>,
     ready: Notify,
     desk: OnceLock<Desk>,
 }
 
 impl Book {
-    fn lines(&self) -> MutexGuard<'_, VecDeque<Line>> {
+    fn lines(&self) -> MutexGuard<'_, Lines> {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -63,19 +93,11 @@ impl Book {
     pub fn put(&self, account: AccountId, jam: JamId, entry: Entry) -> bool {
         let Some(accounts) = self.desk.get().and_then(|desk| desk.accounts.upgrade()) else { return false };
         let at_ms = (accounts.clock)();
-        let mut lines = self.lines();
-        if lines.len() >= WAITING {
-            return false;
+        let taken = self.lines().put(Line { account, jam, at_ms, entry });
+        if taken {
+            self.ready.notify_one();
         }
-        lines.push_back(Line { account, jam, at_ms, entry });
-        drop(lines);
-        self.ready.notify_one();
-        true
-    }
-
-    /// Let go of what waits for these.
-    fn forget(&self, of: impl Fn(AccountId, JamId) -> bool) {
-        self.lines().retain(|line| !of(line.account, line.jam));
+        taken
     }
 }
 
@@ -105,7 +127,7 @@ impl Jams {
         self.turn(|inner, now| {
             let effects = inner.run(|hall, reach| hall.erased(account, now, reach));
             inner.carry(effects, now, None);
-            self.book.forget(|of, _| of == account);
+            self.book.lines().forget(|of, _| of == account);
         });
     }
 
@@ -114,7 +136,7 @@ impl Jams {
         self.turn(|inner, now| {
             let effects = inner.run(|hall, reach| hall.unwritten(account, jam, lost, now, reach));
             inner.carry(effects, now, None);
-            self.book.forget(|_, of| of == jam);
+            self.book.lines().forget(|_, of| of == jam);
         });
     }
 
@@ -127,12 +149,12 @@ impl Jams {
         let (book, budget) = (self.book.clone(), desk.budget);
         let clock = accounts.clock.clone();
         let wrote = accounts.desk.ask(move |keeper| {
-            let lines = std::mem::take(&mut *book.lines());
+            let lines = std::mem::take(&mut book.lines().waiting);
             by_jam(lines).into_iter().map(|(account, jam, lines)| (account, jam, write(keeper, account, jam, &lines, budget, clock()))).collect::<Vec<_>>()
         }).await;
         // Too much waits for the thread: all that was to be written was not.
         let wrote = wrote.unwrap_or_else(|_| {
-            let lines = std::mem::take(&mut *self.book.lines());
+            let lines = std::mem::take(&mut self.book.lines().waiting);
             by_jam(lines).into_iter().map(|(account, jam, _)| (account, jam, Wrote::Failed)).collect()
         });
         for (account, jam, wrote) in wrote {
@@ -403,4 +425,35 @@ fn told(db: &Connection, account: u64, asked: &past::One) -> rusqlite::Result<To
     let bad = rusqlite::Error::InvalidQuery;
     let (Some(people), Some(events)) = (Upto::new(people), Upto::new(events)) else { return Err(bad) };
     Ok(Told { past, people, events, more })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_core::nexus::jam::app::Ending;
+
+    /// A line that was not taken leaves a hole, which an end that was taken after it would hide.
+    #[test]
+    fn after_a_line_that_was_refused_comes_no_other_of_that_jam() {
+        let account = AccountId::new(1).unwrap();
+        let line = |jam: u8, entry| Line { account, jam: JamId::from_bytes([jam; 16]), at_ms: 1, entry };
+        let joined = |participant| Entry::Joined { participant, name: Label::typed("Sam").unwrap() };
+        let over = || Entry::Over { why: Ending::Ended, whole: true };
+        let mut lines = Lines::default();
+        assert!(lines.put(line(1, Entry::Began { notice: 1 })) && lines.put(line(2, Entry::Began { notice: 1 })));
+        while lines.waiting.len() < WAITING {
+            assert!(lines.put(line(3, joined(1))));
+        }
+        assert!(!lines.put(line(1, joined(1))), "there is no room");
+        lines.waiting.clear();
+        assert!(!lines.put(line(1, joined(2))), "there is, and not for this Jam");
+        assert!(lines.put(line(2, joined(1))) && lines.put(line(2, over())), "another loses nothing by it");
+        assert!(!lines.put(line(1, over())));
+        assert!(lines.refused.is_empty(), "nothing is kept of a Jam that is over");
+
+        // Deleted while it was on, it has no end to come.
+        lines.refused.insert((account, JamId::from_bytes([4; 16])));
+        lines.forget(|of, _| of == account);
+        assert!(lines.refused.is_empty() && lines.waiting.is_empty());
+    }
 }
