@@ -24,6 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "kit")]
+import front  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
 from config import NEXUS_HOST, Run  # noqa: E402
@@ -356,6 +357,74 @@ async def a_change_of_music(h):
     h.opens(pc)
     h.ends(pc)
     return "two in order through an album put on here, one from the other PC and a shuffle; one taken back after; nothing private told"
+
+
+@scene
+async def begun_from_connect_beside_paused_music(h):
+    """The host pauses an album, finds the way in at Connect's foot in a low window, and starts a Jam: guests are told of
+    no song. The first request takes the paused album's place. Then, again and again, an album is put on in the very
+    moment a song is asked for: the song is in the queue once, whichever came first."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    pc.key("space", "pause")
+    assert until_true(lambda: not pc.sounding(1), 8), "not paused"
+    began = time.time()
+    for size in ((1143, 746), (820, 560)):
+        pc.resize(*size)
+        h.picture(pc, "20-before-connect")
+        pc.key("ctrl+shift+d", "Connect")
+        assert until_true(lambda: pc.says("Start a Jam") and pc.says("This computer"), 8), str([row[0] for row in pc.panel()])
+        h.picture(pc, "20-connect")
+        if size[0] != 820:
+            pc.key("ctrl+shift+d", "close Connect")
+    pc.press("Start a Jam")
+    assert until_true(lambda: pc.says("Before you start"), 8), "the panel did not open"
+    h.picture(pc, "21-start")
+    pc.press("Start a Jam")
+    link = await h.link(began)
+    jo = await h.guest(link, "Jo")
+    same(h.board(jo), ("waiting", None, []), "at first")
+    assert until_true(lambda: pc.says("Waiting for the first song"), 8), "the host is not told what guests see"
+    h.picture(pc, "22-paused")
+    pc.key("ctrl+shift+d", "Connect")
+    assert until_true(lambda: pc.says("1 person here"), 8), str([row[0] for row in pc.panel()])
+    h.picture(pc, "20-connect-hosting")
+    pc.press("1 person here")
+    pc.resize(1143, 746)
+    same(await h.wants(jo, "Copper Two"), "added", "asked for")
+    same([word for word in ("Hour One", "Hour Two", "Long Hours") if word in json.dumps([jo.said, jo.view])], [], "told of the paused album")
+    pc.press("Requests")
+    pc.press("Play first request")
+    await h.sounds(pc, "Copper Two")
+    await h.shows(jo, ("playing", "Copper Two", []), "the first played")
+    await h.queued(pc, ["Copper Two"], "the paused album gave way")
+    # In the same moment, at many small distances of one from the other.
+    albums = {"Glasswork": ["Glass Harbour", "Glass Lantern", "Glass Meadow"], "Long Hours": ["Hour One", "Hour Two", "Hour Three", "Hour Four"]}
+    told = []
+    for go in range(10):
+        began = time.monotonic()
+        album = list(albums)[go % 2]
+        await asyncio.to_thread(pc.open_album, album)
+        handle = next(song["handle"] for song in await jo.search("Copper Three") if song["title"] == "Copper Three")
+        x, y = pc.at((322, 296))
+        pc.cmd("xdotool", "mousemove", str(x), str(y))
+        ask = asyncio.create_task(jo.add(handle))
+        await asyncio.sleep(0.28 + go * 0.03)     # (a guest's message here is sent after 0.3 s)
+        await asyncio.to_thread(pc.cmd, "xdotool", "click", "1")
+        said = await ask
+        await h.sounds(pc, albums[album][0])
+        await asyncio.sleep(1)
+        told.append(said)
+        same(h.queue(pc).count("Copper Three"), 1 if said == "added" else 0, f"in the queue, told {said!r}, at the {go + 1}th")
+        if said == "added":
+            await h.shows(jo, ("playing", albums[album][0], ["Copper Three"]), "shown once")
+            same(await jo.withdraw(jo.view["picks"][0]["pick"]), "withdrawn", "taken back")
+            await h.queued(pc, albums[album], "and gone, with nothing left of it")
+        await asyncio.sleep(max(0, 13 - time.monotonic() + began))   # (two changes of the ten a minute)
+    h.opens(pc)
+    h.ends(pc)
+    return f"nothing told of the paused album, which gave way to the first request; ten asked for in the moment another album was put on: {', '.join(sorted(set(f'{told.count(word)} {word}' for word in told)))}, none twice in the queue"
 
 
 @scene
@@ -717,6 +786,7 @@ async def main():
     slice_name = os.environ.get("NEXUS_SLICE", "jam")
     run = Run(slice=slice_name, root=Path.home() / ".cache" / f"nexus-walk-hosting-{slice_name}", server_image=asked.image, jams=True)
     run.run_dir = run.root / "state"
+    front.certificate(run)   # (the guests trust it, and the folder may be new)
     house = House(run, asked.windows or Path("none"), asked.shots)
     house.chromium = asked.chromium
     rows = []
