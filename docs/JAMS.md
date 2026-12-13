@@ -372,6 +372,9 @@ meanwhile.
   the first of them, and can be taken back or cleared as the others can: the player then stands on
   the next, as silent as before. While it is being begun, and once it plays, it can not. One that
   cannot be played is skipped as any song is, and does not wait again.
+- **"Play first request"** beside a paused queue puts that request on, the others behind it, and
+  then what the host had paused: the song the queue stood on, from its beginning, and the rest.
+  Nobody is told of any of that until it sounds.
 - **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
   place (`carried`): the waiting requests go straight behind its first song, in order. If that song
   is itself a waiting request it is that one, once. A state goes out after it even if it looks the

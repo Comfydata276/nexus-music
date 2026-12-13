@@ -362,7 +362,7 @@ async def a_change_of_music(h):
 @scene
 async def begun_from_connect_beside_paused_music(h):
     """The host pauses an album, finds the way in at Connect's foot in a low window, and starts a Jam: guests are told of
-    no song. The first request takes the paused album's place. Then, again and again, an album is put on in the very
+    no song. The first request plays before the paused album, which is all still there behind it. Then, again and again, an album is put on in the very
     moment a song is asked for: the song is in the queue once, whichever came first."""
     pc = h.pc
     await asyncio.to_thread(pc.play_album, "Long Hours")
@@ -398,7 +398,11 @@ async def begun_from_connect_beside_paused_music(h):
     pc.press("Play first request")
     await h.sounds(pc, "Copper Two")
     await h.shows(jo, ("playing", "Copper Two", []), "the first played")
-    await h.queued(pc, ["Copper Two"], "the paused album gave way")
+    await h.queued(pc, ["Copper Two", "Hour One", "Hour Two", "Hour Three", "Hour Four"], "the paused album waits behind it")
+    same([word for word in ("Hour One", "Hour Two", "Long Hours") if word in json.dumps([jo.said, jo.view])], [], "told of what waits")
+    h.picture(pc, "22-played-first")
+    pc.key("ctrl+Right", "next")
+    await h.shows(jo, ("playing", "Hour One", []), "the host's own again, and told once it sounds")
     # In the same moment, at many small distances of one from the other.
     albums = {"Glasswork": ["Glass Harbour", "Glass Lantern", "Glass Meadow"], "Long Hours": ["Hour One", "Hour Two", "Hour Three", "Hour Four"]}
     told = []

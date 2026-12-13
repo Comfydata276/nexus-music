@@ -311,6 +311,35 @@ impl Playback {
         }
     }
 
+    /// Puts `song` on in front of the queue, with the requests that wait behind it: what the
+    /// queue stood on comes after them, and the rest of it after that. They go in at that place
+    /// in the list too, so that shuffling and not shuffling finds the rest still to come.
+    fn put_on_before(&mut self, song: Song) {
+        let carry = crate::jam::carry(&song).unwrap_or_default();
+        // (One that has its place in the queue already is moved, not asked for twice.)
+        let mut at = self.cursor;
+        while let Some(&entry) = self.order.get(at) {
+            let mark = self.queue[entry].request;
+            if mark != 0 && (mark == carry.first || carry.songs.iter().any(|song| song.request == mark)) {
+                self.drop_at(at);
+            } else {
+                at += 1;
+            }
+        }
+        let place = self.order.get(self.cursor).copied().unwrap_or(self.queue.len());
+        let first = Song { request: carry.first, queued: false, ..song };
+        let songs: Vec<Song> = std::iter::once(first).chain(carry.songs.into_iter().map(|song| Song { queued: true, ..song })).collect();
+        let many = songs.len();
+        if let Some(stood_on) = self.queue.get_mut(place) {
+            stood_on.queued = false;
+        }
+        self.origins.resize(self.queue.len(), None);
+        self.queue.splice(place..place, songs);
+        self.origins.splice(place..place, std::iter::repeat_n(None, many));
+        self.order.iter_mut().filter(|entry| **entry >= place).for_each(|entry| *entry += many);
+        self.order.splice(self.cursor..self.cursor, place..place + many);
+    }
+
     fn lineup(&self) -> Lineup {
         Lineup {
             songs: self.queue.clone(),
@@ -493,6 +522,30 @@ impl Controller {
         self.start_current(0.0);
         self.sync_transport();
         self.sync_page_shuffle();
+    }
+
+    /// "Play first request": the song plays now, the other requests after it, and then what was
+    /// paused here, from the beginning of the song it was on.
+    pub(crate) fn play_before_what_is_paused(self: &Rc<Self>, song: Song) {
+        if self.playback.borrow().current().is_none() || self.is_offline() {
+            return self.play_songs(vec![song], 0, "", false);
+        }
+        if self.link_play(std::slice::from_ref(&song), 0, "", None) {
+            return;
+        }
+        let _way = self.way_in(Who::Here, What::Playing);
+        journal::stop(Stopped::AnotherChoice);
+        journal::beginning(self.journal_choice());
+        {
+            let mut pb = self.playback.borrow_mut();
+            pb.put_on_before(song);
+            pb.playing = true;
+            pb.failures = 0;
+            pb.autoplay_resume = false;
+        }
+        self.whole_queue();
+        self.start_current(0.0);
+        self.sync_transport();
     }
 
     fn journal_choice(&self) -> Began {

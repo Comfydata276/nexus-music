@@ -268,7 +268,7 @@ impl Controller {
                 Ok(())
             }),
             Do::Begun => self.toast("That song has already begun."),
-            Do::Play(song) => self.play_songs(vec![*song], 0, "", false),
+            Do::Play(song) => self.play_before_what_is_paused(*song),
             Do::Jump(mark) => {
                 let (at, cursor, on_it) = {
                     let pb = self.playback.borrow();
@@ -796,8 +796,9 @@ mod tests {
         assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("A* B*", true), "and the music goes on");
 
         // Started beside music that is paused: what is paused is not shown, the panel says what
-        // guests see, and a request played first takes the paused queue's place.
-        ctl.play_songs(list(&["E", "F"]), 0, "", false);
+        // guests see, and what is asked for is played before it, which is there afterwards.
+        ctl.play_songs(list(&["D", "E", "F"]), 1, "", false);
+        ctl.enqueue_here(list(&["G"]), false);
         ctl.set_playing_here(false);
         ctl.jam_stands(Some(1), true);
         server.starts_in(Mode::Waiting);
@@ -805,13 +806,39 @@ mod tests {
         assert!(jam.get_silent() && jam.get_state() == "Waiting for the first song");
         let a = server.adds("A").expect("kept");
         server.adds("B").expect("kept");
-        assert_eq!((order(&ctl).as_str(), server.board().1.len()), ("E F", 2));
+        assert_eq!((order(&ctl).as_str(), server.board().1.len()), ("E G F", 2));
         jam.invoke_play_first(a.to_hex().into());
-        assert_eq!(order(&ctl), "A* B*");
+        assert_eq!(order(&ctl), "A* B* E G F");
         assert_eq!((server.board().0, jam.get_state().as_str()), (None, "Changing music…"), "until it is heard");
         crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
         ctl.jam.changing.set(false);
         assert_eq!(server.board(), (Some("Title A".into()), vec!["Title B".into()]));
+        assert!(!format!("{:?}", server.view).contains("Title E"), "{:?}", server.view);
+        // One more goes behind the others, still before what was paused.
+        server.adds("C").expect("added");
+        assert_eq!(order(&ctl), "A* B* C* E G F");
+        for _ in 0..3 {
+            ctl.next_track_here();
+        }
+        assert_eq!(order(&ctl), "E G F");
+        ctl.jam.changing.set(false);
+        assert_eq!((server.board(), jam.get_asked_for().as_str()), ((Some("Title E".into()), vec![]), ""), "the host's own again");
+
+        // Shuffling and not shuffling leaves the rest to come, whatever its order.
+        ctl.play_songs(list(&["D", "E", "F"]), 1, "", false);
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        let a = server.adds("A").expect("kept");
+        server.adds("B").expect("kept");
+        jam.invoke_play_first(a.to_hex().into());
+        ctl.jam_seat(Seat::Mine);
+        assert_eq!(order(&ctl), "A* B* E F");
+        ctl.set_shuffle(true);
+        assert!(order(&ctl).starts_with("A* B* ") && order(&ctl).len() == "A* B* D E F".len(), "{}", order(&ctl));
+        ctl.set_shuffle(false);
+        assert_eq!(order(&ctl), "A* B* E F");
+        ctl.next_track_here();
+        ctl.next_track_here();
 
         // The end leaves the music as it is.
         jam.invoke_end();
@@ -820,7 +847,7 @@ mod tests {
         let said = server.pass(200);
         assert!(matches!(said[..], [FromHost::End(_)]), "{said:?}");
         assert!(!jam.get_on() && jam.get_link().is_empty() && !crate::jam::is_on());
-        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("A* B*", true));
+        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("E F", true));
         ctl.play_songs(list(&["E"]), 0, "", false);
         assert_eq!(order(&ctl), "E", "nobody's request any more");
         ctl.release_test_window();
