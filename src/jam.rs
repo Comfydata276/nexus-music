@@ -82,7 +82,11 @@ pub(crate) fn is_on() -> bool {
 
 // ---- the line (called under the Nexus component's lock) --------------------------------------------
 
-/// The server opened this line for Jams, and it is judged.
+/// The server opened this line for Jams, and it is judged. **This is the one place that makes a
+/// desk or the thread**: with a server that offers no Jams no line is opened for them, so it is
+/// never reached and everything else here finds nothing. No test says so of the app as it runs
+/// (here the thread is not started, and a test has no server); it is to be read, by whoever adds
+/// another.
 pub(crate) fn opened(line: LineId) {
     let index = crate::search::numbered().map(|(number, _)| number);
     let mut slot = desk();

@@ -6159,6 +6159,11 @@ mod person_waiting_tests {
         let leave = body(include_str!("link.rs"), "link_host_leave_then");
         assert!(leave.contains("timer.start(slint::TimerMode::Repeated"), "the wait is a timer");
         assert!(!leave.contains("sleep(") && !leave.contains("recv("), "nothing in it waits");
+        // A Jam is said to be over, at a quit and at a sign-out, before the word that this
+        // computer leaves, which closes the line.
+        for leave in [leave, body(include_str!("link.rs"), "link_host_leave_word")] {
+            assert!(leave.find("crate::jam::happened(").unwrap() < leave.find("self.link_host_leave_start()").unwrap());
+        }
     }
 
     /// C57-2: when Windows ends the session, everything a close saves is saved before the
