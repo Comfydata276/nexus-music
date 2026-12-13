@@ -184,17 +184,18 @@ impl Party {
         for what in todo {
             let now = self.rig.now;
             let more = match what {
-                Do::Queue(songs) => {
+                Do::Queue { edit, .. } | Do::Take { edit, .. } if !self.host.edits(edit, now) => self.host.edited(edit, Err(WhyNot::Expired), self.deck.facts(), now),
+                Do::Queue { edit, songs } => {
                     let did = if std::mem::take(&mut self.deck.stuck) { Err(WhyNot::Unavailable) } else { Ok(()) };
                     if did.is_ok() && !std::mem::take(&mut self.deck.lies) {
                         self.deck.queue_up(songs);
                     }
-                    self.host.edited(did, self.deck.facts(), now)
+                    self.host.edited(edit, did, self.deck.facts(), now)
                 }
-                Do::Take(mark) => {
+                Do::Take { edit, mark } => {
                     let at = self.deck.entries.iter().position(|entry| entry.request == mark);
                     at.map(|at| self.deck.take_out(at));
-                    self.host.edited(at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
+                    self.host.edited(edit, at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
                 }
                 Do::Search { query, text } => {
                     let words = text.as_str().to_lowercase();
@@ -625,7 +626,7 @@ fn a_request_that_could_not_be_begun_can_be_taken_back_and_cleared() {
         for (pick, left) in [(d, "E(Jo)"), (party.pick(&jo, "E"), "")] {
             if cleared {
                 let todo = party.host.clear(pick, party.rig.now);
-                assert!(matches!(todo[..], [Do::Take(_)]));
+                assert!(matches!(todo[..], [Do::Take { .. }]));
                 party.perform(todo);
             } else {
                 assert_eq!(party.take_back(&mut jo, pick), Outcome::Withdrawn);
@@ -756,9 +757,11 @@ fn a_change_is_made_only_for_what_it_was_asked_for_and_only_once() {
     assert_eq!(party.deck.order(), "A B C");
     // One of a number gone by, though there is nothing else wrong with it.
     assert!(party.host.told(ToHost::Apply(right.clone()), now).is_empty());
-    let it = Apply { op: right.op + 100, ..right.clone() };
+    let late = party.rig.now - now;
+    let now = party.rig.now;
+    let it = Apply { op: right.op + 100, clock: right.clock + late, ..right.clone() };
     let todo = party.host.told(ToHost::Apply(it.clone()), now);
-    assert!(matches!(&todo[..], [Do::Queue(songs)] if songs.len() == 1 && songs[0].id == "id-D" && songs[0].queued));
+    assert!(matches!(&todo[..], [Do::Queue { songs, .. }] if songs.len() == 1 && songs[0].id == "id-D" && songs[0].queued));
     party.perform(todo);
     assert_eq!(party.deck.order(), "A B D C");
     // Again, and again after the line was lost and found.
@@ -1388,6 +1391,96 @@ fn nothing_of_a_jam_is_shown_by_a_stranger_to_it() {
     assert!(!saved.contains("request"), "{saved}");
 }
 
+// ----- What is on its way to the player ------------------------------------------------------------
+
+impl Party {
+    /// The server has sent this guest's change on and the host has agreed to it: what the player
+    /// is to do, and has not come to yet.
+    fn sent_on(&mut self, guest: &mut Guest, said: impl FnOnce(u64, &Welcome) -> FromGuest) -> Vec<Do> {
+        self.rig.seen.clear();
+        guest.n += 1;
+        let said = said(guest.n, &guest.welcome);
+        self.rig.say(guest.conn, said);
+        let apply = self.rig.applies().remove(0);
+        self.host.told(ToHost::Apply(apply), self.rig.now)
+    }
+
+    fn adding(&mut self, guest: &mut Guest, id: &str) -> Vec<Do> {
+        let handle = self.handle(guest, id);
+        self.sent_on(guest, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle }))
+    }
+
+    /// What became of the last change of this guest's.
+    fn outcome(&mut self, guest: &Guest) -> Option<Outcome> {
+        self.pass(6_500);
+        outcomes(&told(&self.rig.seen, guest.conn)).last().copied()
+    }
+}
+
+/// The host puts on an album while a guest's song is on its way to the player, whose window is
+/// busy with just that: the song goes along with the new queue, and is not put in again.
+#[test]
+fn a_song_on_its_way_while_the_music_changes_goes_in_once() {
+    for begins_with_it in [false, true] {
+        let mut party = Party::playing();
+        let (mut jo, mut lee) = (party.join("Jo"), party.join("Lee"));
+        let handle = party.handle(&mut lee, "E");
+        let late = party.adding(&mut jo, "D");
+        assert!(matches!(late[..], [Do::Queue { .. }]));
+        party.play(if begins_with_it { &["D", "X2"] } else { &["X1", "X2"] });
+        let order = if begins_with_it { "D X2" } else { "X1 D X2" };
+        assert_eq!(party.deck.order(), order);
+        // Another's has been agreed to by the time the player comes to the first.
+        let next = party.sent_on(&mut lee, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle }));
+        party.perform(late);
+        assert_eq!(party.deck.order(), order, "it is in already");
+        party.perform(next);
+        assert_eq!(party.outcome(&lee), Some(Outcome::Added));
+        let (order, board) = if begins_with_it { ("D E X2", "D(Jo): E(Lee)") } else { ("X1 D E X2", "X1: D(Jo) E(Lee)") };
+        assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), (order, board));
+        if !begins_with_it {
+            let d = party.pick(&jo, "D");
+            assert_eq!(party.take_back(&mut jo, d), Outcome::Withdrawn);
+        }
+    }
+}
+
+/// And who asked is told that it was added, once.
+#[test]
+fn a_song_that_went_along_with_a_new_queue_is_said_to_be_added() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let late = party.adding(&mut jo, "D");
+    party.rig.seen.clear();
+    party.play(&["X1", "X2"]);
+    party.perform(late);
+    party.pass(6_500);
+    assert_eq!(outcomes(&told(&party.rig.seen, jo.conn)), [Outcome::Added]);
+}
+
+/// The same for the whole list that waited while nothing played.
+#[test]
+fn a_list_on_its_way_while_the_music_changes_goes_in_once() {
+    let mut party = Party::new();
+    let mut jo = party.join("Jo");
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    // The host plays its own queue, which the list is to go into, and then an album at once.
+    party.deck.entries = vec![track("A")];
+    party.deck.turn_to(0);
+    let now = party.rig.now;
+    party.rig.fact(Fact::Seat(Some(seat(1, 1, true))));
+    let mut late = party.host.player(party.deck.facts(), true, false, now);
+    late.extend(party.host.seated(Place::Mine, now));
+    late.extend(party.host.measured(Measure { position_ms: 0, sounding: true, at: now }, now));
+    assert!(late.iter().any(|what| matches!(what, Do::Queue { songs, .. } if songs.len() == 2)));
+    party.play(&["X1", "X2"]);
+    assert_eq!(party.deck.order(), "X1 D E X2");
+    party.perform(late);
+    assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("X1 D E X2", "X1: D(Jo) E(Jo)"));
+    assert_eq!(party.add(&mut jo, "F"), Outcome::Added, "nothing is left half done");
+}
 // ----- With a server that checks nothing ---------------------------------------------------------
 
 const ALONE: [u8; 16] = [5; 16];
@@ -1493,21 +1586,21 @@ fn an_edit_the_app_comes_to_too_late_is_not_made() {
     let mut party = Party::alone();
     let finds = party.finds(1, 1);
     party.settle();
-    assert!(!party.host.edits(party.rig.now), "none is asked for");
+    assert!(!party.host.edits(0, party.rig.now), "none is asked for");
     let apply = Apply {
         run: RunId::from_bytes(ALONE), op: 1, grant: 1, generation: 1, participant: 1, name: Label::typed("Sam").unwrap(), mode: Mode::Playing,
         change: finds[0].clone(), revision: 1 << 30, clock: 0, since_ms: party.rig.now - 100, within_ms: CHANGE_WITHIN_MS,
     };
     let todo = party.host.told(ToHost::Apply(apply), party.rig.now);
-    assert!(matches!(todo[..], [Do::Queue(_)]));
+    let [Do::Queue { edit, .. }] = todo[..] else { panic!("an edit") };
     let last = party.rig.now - 100 + CHANGE_WITHIN_MS;
-    assert!(party.host.edits(party.rig.now) && party.host.edits(last - 1) && !party.host.edits(last));
+    assert!(party.host.edits(edit, party.rig.now) && party.host.edits(edit, last - 1) && !party.host.edits(edit, last));
     party.rig.now = last;
     let before = party.deck.facts();
-    let more = party.host.edited(Err(WhyNot::Expired), before, party.rig.now);
+    let more = party.host.edited(edit, Err(WhyNot::Expired), before, party.rig.now);
     party.perform(more);
     assert!(matches!(party.host.next(party.rig.now), Some(FromHost::Refused(no)) if no.why == WhyNot::Expired));
-    assert!(party.host.requests().is_empty() && !party.host.edits(0));
+    assert!(party.host.requests().is_empty() && !party.host.edits(edit, 0));
 }
 
 #[test]
@@ -1682,7 +1775,7 @@ fn what_is_said_on_a_new_line_is_first_that_the_jam_is_on_it() {
         revision: 1 << 30, clock: 0, since_ms: 1 << 40, within_ms: CHANGE_WITHIN_MS,
     };
     let todo = party.host.told(ToHost::Apply(apply), party.rig.now);
-    assert!(matches!(todo[..], [Do::Queue(_)]));
+    assert!(matches!(todo[..], [Do::Queue { .. }]));
     party.host.disconnected(party.rig.now);
     party.host.connected(party.rig.now);
     party.perform(todo);

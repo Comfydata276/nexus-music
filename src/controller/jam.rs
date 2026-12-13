@@ -229,7 +229,7 @@ impl Controller {
 
     pub(crate) fn jam_do(self: &Rc<Self>, what: Do) {
         match what {
-            Do::Queue(songs) => self.jam_edit(|ctl| {
+            Do::Queue { edit, songs } => self.jam_edit(edit, |ctl| {
                 if ctl.playback.borrow().current().is_none() {
                     return Err(WhyNot::Unavailable);
                 }
@@ -238,7 +238,7 @@ impl Controller {
                 ctl.next_changed();
                 Ok(())
             }),
-            Do::Take(mark) => self.jam_edit(|ctl| {
+            Do::Take { edit, mark } => self.jam_edit(edit, |ctl| {
                 let Some(at) = ctl.jam_entry(mark) else { return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone) };
                 ctl.came_in(Who::Guest, What::Playing);
                 ctl.playback.borrow_mut().drop_at(at);
@@ -276,11 +276,11 @@ impl Controller {
     }
 
     /// One change to the queue, if it is still to be made now, and what came of it.
-    fn jam_edit(self: &Rc<Self>, edit: impl FnOnce(&Rc<Self>) -> Result<(), WhyNot>) {
+    fn jam_edit(self: &Rc<Self>, edit: u64, make: impl FnOnce(&Rc<Self>) -> Result<(), WhyNot>) {
         self.jam.editing.set(true);
-        let did = if crate::jam::edits() { edit(self) } else { Err(WhyNot::Expired) };
+        let did = if crate::jam::edits(edit) { make(self) } else { Err(WhyNot::Expired) };
         self.jam.editing.set(false);
-        crate::jam::edited(did, self.jam_queue());
+        crate::jam::edited(edit, did, self.jam_queue());
     }
 
     /// Where in the playing order the entry ahead with this mark is.

@@ -5,7 +5,7 @@
 //!
 //! The player is the app's and goes on whatever happens here. A change is made once or not at
 //! all: [`Host::told`] checks it against everything the server said it was for and gives the app
-//! one edit, [`Host::edited`] says what came of it.
+//! one edit with a number of its own, and [`Host::edited`] says what came of it.
 
 pub mod ends;
 pub mod finds;
@@ -44,11 +44,12 @@ pub enum Recorded {
 #[derive(Clone)]
 pub enum Do {
     /// Put these behind the last of the songs queued by hand, as they are: marked, and queued by
-    /// hand. All of them or none; then say [`Host::edited`]. [`Host::edits`] says whether it still may.
-    Queue(Vec<Song>),
-    /// Take the entry with this mark out of the queue, and say [`Host::edited`]. It may be the one
-    /// the queue is on, if that could not be begun: the queue is then on the next, as silent.
-    Take(Mark),
+    /// hand. All of them or none; then say [`Host::edited`]. [`Host::edits`] says whether it still
+    /// may, at that moment.
+    Queue { edit: u64, songs: Vec<Song> },
+    /// Take the entry with this mark out of the queue, on the same terms. It may be the one the
+    /// queue is on, if that could not be begun: the queue is then on the next, as silent.
+    Take { edit: u64, mark: Mark },
     /// The host chose this waiting song: play it as any choice of its own.
     Play(Box<Song>),
     /// The host chose the entry with this mark: play it from the queue.
@@ -196,8 +197,8 @@ enum Say {
 /// The one edit the app is making.
 #[derive(Clone, Copy)]
 enum Editing {
-    /// What waited while nothing played goes into the queue that now does.
-    Place,
+    /// What waited while nothing played, so many, goes into the queue that now does.
+    Place(usize),
     Add { op: u64, mark: Mark, until: Time },
     Withdraw { op: u64, mark: Mark, until: Time },
     Clear { mark: Mark },
@@ -229,7 +230,9 @@ pub struct Host {
     /// The song the queue is on, by its turn, as the guests know it. None: it has no number yet.
     song: Option<(u64, SongId)>,
     requests: Requests,
-    editing: Option<Editing>,
+    /// By its number: what the app comes to after that edit was settled otherwise is not made.
+    editing: Option<(u64, Editing)>,
+    last_edit: u64,
     /// The app could not put the waiting list in the queue. It is not asked again and again.
     unplaced: bool,
     finds: Finds,
@@ -271,6 +274,7 @@ impl Host {
             song: None,
             requests: Requests::default(),
             editing: None,
+            last_edit: 0,
             unplaced: false,
             finds: Finds::default(),
             looking: Vec::new(),
@@ -388,8 +392,14 @@ impl Host {
             self.requests.drop(mark);
             return self.settle(now);
         }
-        self.editing = Some(Editing::Clear { mark });
-        vec![Do::Take(mark)]
+        let edit = self.edit(Editing::Clear { mark });
+        vec![Do::Take { edit, mark }]
+    }
+
+    fn edit(&mut self, editing: Editing) -> u64 {
+        self.last_edit += 1;
+        self.editing = Some((self.last_edit, editing));
+        self.last_edit
     }
 
     /// "Play first request", for the one that was shown when it was pressed. None: it is gone,
@@ -431,7 +441,23 @@ impl Host {
     pub fn player(&mut self, queue: Queue, wants: bool, changing: bool, now: Time) -> Vec<Do> {
         self.take(queue, now);
         (self.wants, self.changing) = (wants, changing);
+        self.requests.see(&self.queue, false);
+        self.went_along();
         self.settle(now)
+    }
+
+    /// What was to be put in the queue has come there with a new one, as it waited when that was
+    /// made: it is done, and the player, when it comes to it, is not to do it again.
+    fn went_along(&mut self) {
+        match self.editing {
+            Some((_, Editing::Place(count))) if self.requests.held().len() < count => self.editing = None,
+            Some((_, Editing::Add { op, mark, .. })) if !self.requests.is_held(mark) => {
+                self.editing = None;
+                let pick = self.requests.of(mark).map(|request| request.pick);
+                self.answer(pick.map_or(Say::Refused(op, WhyNot::Unavailable), |pick| Say::Applied(op, pick)));
+            }
+            _ => {}
+        }
     }
 
     fn take(&mut self, queue: Queue, now: Time) {
@@ -470,24 +496,25 @@ impl Host {
         self.player(queue, wants, false, now)
     }
 
-    /// Whether the edit asked for is still to be made: asked by the app at the player, at the
-    /// moment it would make it. A guest's has its time, and is not made after it: say
-    /// [`WhyNot::Expired`].
-    pub fn edits(&self, now: Time) -> bool {
+    /// Whether this edit is still to be made: asked by the app at the player, at the moment it
+    /// would make it. A guest's has its time, and none is made that was settled otherwise
+    /// meanwhile. If not, say [`WhyNot::Expired`].
+    pub fn edits(&self, edit: u64, now: Time) -> bool {
         match self.editing {
-            Some(Editing::Add { until, .. } | Editing::Withdraw { until, .. }) => now < until,
-            Some(Editing::Place | Editing::Clear { .. }) => true,
+            Some((number, Editing::Add { until, .. } | Editing::Withdraw { until, .. })) => number == edit && now < until,
+            Some((number, Editing::Place(_) | Editing::Clear { .. })) => number == edit,
             None => false,
         }
     }
 
-    /// What became of the edit the last [`Do`] asked for, and the queue after it.
-    pub fn edited(&mut self, did: Result<(), WhyNot>, queue: Queue, now: Time) -> Vec<Do> {
+    /// What became of this edit, and the queue after it.
+    pub fn edited(&mut self, edit: u64, did: Result<(), WhyNot>, queue: Queue, now: Time) -> Vec<Do> {
         self.take(queue, now);
         self.requests.see(&self.queue, false);
-        match (self.editing.take(), did) {
+        let editing = self.editing.take_if(|(number, _)| *number == edit).map(|(_, editing)| editing);
+        match (editing, did) {
             (None, _) => {}
-            (Some(Editing::Place), did) => self.unplaced = did.is_err(),
+            (Some(Editing::Place(_)), did) => self.unplaced = did.is_err(),
             (Some(Editing::Add { op, mark, .. }), did) => {
                 // Where it went is asked of the queue, not believed of the app.
                 let placed = !self.requests.is_held(mark) && self.waiting().any(|request| request.mark == mark);
@@ -885,8 +912,8 @@ impl Host {
                     self.answer(Say::Applied(it.op, pick));
                     return Ok(None);
                 }
-                self.editing = Some(Editing::Add { op: it.op, mark, until: it.ends() });
-                Ok(self.requests.of(mark).map(|request| Do::Queue(vec![request.song.clone()])))
+                let songs = self.requests.of(mark).map(|request| vec![request.song.clone()]).unwrap_or_default();
+                Ok(Some(Do::Queue { edit: self.edit(Editing::Add { op: it.op, mark, until: it.ends() }), songs }))
             }
             // Whose it is is asked of the number the server gives, never of a name.
             Change::Withdraw(withdraw) => {
@@ -901,8 +928,7 @@ impl Host {
                     self.answer(Say::Applied(it.op, withdraw.pick));
                     return Ok(None);
                 }
-                self.editing = Some(Editing::Withdraw { op: it.op, mark, until: it.ends() });
-                Ok(Some(Do::Take(mark)))
+                Ok(Some(Do::Take { edit: self.edit(Editing::Withdraw { op: it.op, mark, until: it.ends() }), mark }))
             }
         }
     }
@@ -1016,16 +1042,16 @@ impl Host {
             run.quiet_since.get_or_insert(now);
         }
         let mut todo = Vec::new();
+        let sought = run.cover_for;
         if matches!(mode(state), Some(Mode::Playing)) {
-            let held = self.requests.held();
-            if self.editing.is_none() && !self.unplaced && !held.is_empty() {
-                self.editing = Some(Editing::Place);
-                todo.push(Do::Queue(held));
+            let songs = self.requests.held();
+            if self.editing.is_none() && !self.unplaced && !songs.is_empty() {
+                todo.push(Do::Queue { edit: self.edit(Editing::Place(songs.len())), songs });
             }
         } else {
             self.unplaced = false;
         }
-        if state == app::Playing::Playing && run.cover_for != song && let Some(song) = song {
+        if state == app::Playing::Playing && sought != song && let Some(song) = song && let Some(run) = &mut self.run {
             (run.cover_for, run.cover) = (Some(song), None);
             let art = self.queue.now.as_ref().map(|now| now.song.cover_art.clone()).unwrap_or_default();
             if !art.is_empty() {

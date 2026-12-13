@@ -318,12 +318,12 @@ pub(crate) fn carry(first: &Song) -> Option<Carry> {
     is_on().then(|| desk().as_ref().map(|desk| desk.host.carry(first))).flatten()
 }
 
-pub(crate) fn edits() -> bool {
-    desk().as_ref().is_some_and(|desk| desk.host.edits(now()))
+pub(crate) fn edits(edit: u64) -> bool {
+    desk().as_ref().is_some_and(|desk| desk.host.edits(edit, now()))
 }
 
-pub(crate) fn edited(did: Result<(), nexus_core::nexus::jam::app::WhyNot>, queue: Queue) {
-    turn(|host, now, todo| todo.extend(host.edited(did, queue, now)));
+pub(crate) fn edited(edit: u64, did: Result<(), nexus_core::nexus::jam::app::WhyNot>, queue: Queue) {
+    turn(|host, now, todo| todo.extend(host.edited(edit, did, queue, now)));
 }
 
 pub(crate) fn pixels(song: SongId, pixels: Pixels) {

@@ -349,9 +349,12 @@ rising sequence of its own.
 
 `core/src/nexus/jam/host.rs` decides; the app has the threads, the player, the window and the
 line. What happens is handed in with the time, and each call gives back what the app does next,
-in order. An edit of the queue is asked for with `Do::Queue` or `Do::Take`, made at once or not at
-all, and answered with `edited` before anything else is told; nothing is edited twice for one
-`op`, whatever the line did meanwhile.
+in order. An edit of the queue is asked for with `Do::Queue` or `Do::Take` and has a number. It is
+made at once or not at all, after `edits` has said that this number is still to be made, and
+`edited` says what came of it. The player's own news may come between: a new queue that the songs
+went into by themselves settles the edit, its number is then nobody's, and the app's turn at it
+makes nothing. So nothing is edited twice for one `op`, whatever the player or the line did
+meanwhile.
 
 - **Which entry is which.** An entry a guest asked for has a mark, `Song::request`: a number of
   the device's own, never saved or sent, that moves with the entry. A request waits while its
