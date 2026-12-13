@@ -2526,10 +2526,10 @@ impl Controller {
             }
         });
         self.requests_pool.spawn(move || {
-            let result = crate::app_nexus_calls::new_id().map_err(Into::into)
-                .and_then(|request| client.change(request, change.clone()));
+            let finish = crate::requests::queue::Submissions::send(number, change, crate::app_nexus_calls::new_id(),
+                move |request, change| client.change(request, change));
             post(move |ctl| {
-                ctl.submissions.borrow_mut().finish(number, &change);
+                let result = finish(&mut ctl.submissions.borrow_mut());
                 if !connection.still_selected() { return; }
                 ctl.apply_queue_ui();
                 if ctl.requests_window_visible() { crate::requests::queue::WORKER.wake(); }

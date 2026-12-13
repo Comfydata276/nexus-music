@@ -2,7 +2,7 @@
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use nexus_core::nexus::requests::{APP_UNAVAILABLE, Change, QueuedKind, JobId, QueueProjection, QueueState, QueuedItem};
-use super::Context;
+use super::{Context, wire::{Completed, RequestError, RequestId, TransportError}};
 
 /// Local presses until Change returns. They carry no claim of server acceptance.
 #[derive(Default)]
@@ -17,6 +17,19 @@ impl Submissions {
         if self.pending(number, change) { return false; }
         self.0.push((number, change.clone(), words));
         true
+    }
+
+    // One completion for both failure to allocate an ID and the server's reply.
+    // Run the request on the worker and retire its row back on the window thread.
+    pub(crate) fn send(
+        number: u64, change: Change, id: Result<RequestId, TransportError>,
+        begin: impl FnOnce(RequestId, Change) -> Result<Completed, RequestError>,
+    ) -> impl FnOnce(&mut Self) -> Result<Completed, RequestError> {
+        let result = id.map_err(RequestError::from).and_then(|id| begin(id, change.clone()));
+        move |jobs| {
+            jobs.finish(number, &change);
+            result
+        }
     }
 
     pub(crate) fn finish(&mut self, number: u64, change: &Change) {
@@ -179,6 +192,29 @@ mod tests {
             cover: String::new(),
             state,
         }
+    }
+
+    #[test]
+    fn c95_a_failed_send_releases_the_row_and_allows_a_second_press() {
+        use super::super::wire::{OfferName, Refusal};
+        let mut jobs = Submissions::default();
+        let ask = Change::Request { offer: OfferName(row(3, "Bird", QueueState::Queued).release.unwrap()) };
+        for id in [Err(TransportError::Unreachable), Ok(RequestId::new(7).unwrap())] {
+            assert!(jobs.start(1, &ask, "Asking for Bird…".into()));
+            let mut began = false;
+            let finish = Submissions::send(1, ask.clone(), id, |_, _| {
+                began = true;
+                Err(RequestError::Refused(Refusal::LidarrRefused))
+            });
+            assert_eq!(jobs.visible(1, &[]).len(), 1);
+            assert!(!jobs.start(1, &ask, "Again".into()));
+            let error = finish(&mut jobs).unwrap_err();
+            assert_eq!(began, id.is_ok());
+            assert_eq!(error, if began { RequestError::Refused(Refusal::LidarrRefused) } else { RequestError::Transport(TransportError::Unreachable) });
+            assert!(jobs.visible(1, &[]).is_empty());
+            assert!(!jobs.pending(1, &ask));
+        }
+        assert!(jobs.start(1, &ask, "Again".into()));
     }
 
     #[test]
@@ -452,6 +488,9 @@ mod tests {
         };
         block(false);
         assert!(shot(APP_EMPTY) != shot(""), "control: with nothing in progress the line is drawn");
+        view.set_sending_requests(ModelRc::new(VecModel::from(vec![slint::SharedString::from("Asking for Bird…")])));
+        assert!(shot(APP_EMPTY) == shot(""), "a first press is already in progress");
+        view.set_sending_requests(ModelRc::default());
         block(true);
         assert!(shot(APP_EMPTY) == shot(""), "the line is not drawn while the block shows a list");
 
