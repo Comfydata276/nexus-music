@@ -753,9 +753,9 @@ pub(crate) fn opening_requests() -> PageData {
 }
 
 pub(crate) fn new_history(current: &PageData, history: &PageData) -> bool {
-    if current.request_connection != history.request_connection { return true; }
-    let shown: std::collections::HashSet<_> = current.request_albums.iter().map(|(id, _)| id).collect();
-    history.request_albums.iter().any(|(id, _)| !shown.contains(id))
+    // Only fill an opening or empty page. A refresh waits for the complete
+    // answer so that progress, order and removal rights stay together.
+    current.request_connection != history.request_connection || (current.request_albums.is_empty() && current.lead.is_empty())
 }
 
 pub(crate) fn requests(publish: impl FnOnce(PageData)) -> PageData {
@@ -1671,6 +1671,24 @@ fn genre(client: &Client, name: &str) -> ApiResult<PageData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c95_a_new_album_does_not_replace_progress_with_bare_history() {
+        let mut current = opening_requests();
+        current.request_connection = 11;
+        let mut history = current.clone();
+        for id in ["dawn", "rain"] {
+            current.request_albums.push((id.into(), "Finch".into()));
+            current.songs.push(Song { title: id.into(), artist: "Finch • Downloading, 42%".into(), ..Default::default() });
+        }
+        current.request_ids = vec![9, 7];
+        let asked = ["new", "rain", "dawn"].map(|album| crate::asked::Asked { album: album.into(), ..Default::default() });
+        history = request_rows(history, &asked, Vec::new());
+        assert_eq!(history.request_ids, [0, 0, 0]);
+        assert!(!new_history(&current, &history), "keep both rows, their order, progress and menu IDs");
+        history.request_connection += 1;
+        assert!(new_history(&current, &history), "never carry removal rights across connections");
+    }
 
     #[test]
     fn c95_the_history_answer_survives_a_failed_progress_read_without_removal_rights() {
