@@ -360,3 +360,74 @@ fn its_log_holds_no_address_header_target_or_body() {
     assert!(written.contains("Nexus server 0.1.0 started"), "{written}");
     assert!(written.contains("127.0.0.2") && written.contains("http://navidrome:4533"), "{written}");
 }
+
+/// Everything a guest's browser sends, or a stranger in its place, marked: none of it is in
+/// what the program writes, its log or its folders. (With a Jam and its people in it, the walk
+/// looks: `walks/jam`.)
+#[test]
+fn nothing_a_jams_guest_sends_is_written_anywhere() {
+    let folders = Folders::new("jam-log");
+    let port = free_port();
+    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    settings.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
+    settings.push(("NEXUS_JAMS", "on".into()));
+    let child = serve(&settings);
+    healthy(&settings);
+    let link = "feedfacecafe".repeat(4);
+    let send = |request: &[u8], then: &[u8]| {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        socket.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+        let mut stream: TcpStream = socket.into();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = stream.write_all(request);
+        let mut answer = Vec::new();
+        // What follows an opening is sent once it is open, as browsers do.
+        while !then.is_empty() && !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            answer.extend(byte);
+        }
+        let _ = stream.write_all(then);
+        let _ = stream.read_to_end(&mut answer);
+        answer
+    };
+    let upgrade = "Origin: https://nexus.example.org\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let head = |target: &str, extra: &str| format!("GET {target} HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\n{extra}\r\n").into_bytes();
+    let live = format!("/jam/{link}/live");
+    let mut said = Vec::new();
+    for text in [r#"{"join":{"name":"marker-name","terms":1}}"#, r#"{"search":{"n":1,"text":"marker-search"}}"#, "{marker-nonsense"] {
+        said.extend([0x81, 0x80 | u8::try_from(text.len()).unwrap(), 0, 0, 0, 0]);
+        said.extend(text.as_bytes());
+    }
+    let answer = send(&head(&live, upgrade), &said);
+    assert!(answer.starts_with(b"HTTP/1.1 101 ") && String::from_utf8_lossy(&answer).contains("unavailable"), "{}", String::from_utf8_lossy(&answer));
+    for (request, status) in [
+        (head(&format!("/jam/{link}"), ""), "404"),
+        (head(&format!("/jam/{link}?marker-query"), ""), "400"),
+        (head(&format!("/jam/{link}/marker-path"), ""), "400"),
+        (head(&format!("/jam/{link}"), "Cookie: marker-cookie\r\n"), "400"),
+        (head(&live, &upgrade.replace("nexus.example.org", "marker-origin.example.org")), "403"),
+        (head(&format!("/jam/{link}"), "Content-Length: 11\r\n"), "413"),
+    ] {
+        let answer = String::from_utf8_lossy(&send(&request, b"")).into_owned();
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{status}: {answer}");
+        assert!(!answer.contains("marker") && !answer.contains(&link), "nor said back: {answer}");
+    }
+    let mut written = stop(child).into_bytes();
+    let mut open = vec![folders.root.clone()];
+    while let Some(folder) = open.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                open.push(path);
+            } else {
+                written.extend(std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    assert!(written.len() > 1_000, "its log and its folders were read");
+    for secret in ["marker", link.as_str(), &link[..24], "example.org:"] {
+        assert!(!written.windows(secret.len()).any(|bytes| bytes == secret.as_bytes()), "{secret:?} is written");
+    }
+}
