@@ -104,6 +104,12 @@ object!(
     Nothing {}
 );
 
+impl Default for Nothing {
+    fn default() -> Self {
+        Self {}
+    }
+}
+
 /// A list of at most `MAX`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]

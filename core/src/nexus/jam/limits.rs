@@ -15,6 +15,10 @@ pub const TO_HOST_MAX: usize = 8 * 1024;
 /// The server's slot for a line's unsent Jam frames.
 pub const SLOT_FRAMES: usize = 16;
 pub const SLOT_BYTES: usize = 64 * 1024;
+/// What is written to the line since it was last heard from: past it, Jam frames wait until it
+/// is. Far less than a connection holds on its way, so that a device that has stopped reading
+/// is never found to have by a Jam frame.
+pub const HOST_UNHEARD_MAX: usize = 32 * 1024;
 /// What the app may send a second, after its ordinary frames.
 pub const HOST_FRAMES_PER_SECOND: usize = 2;
 /// What the server asks of the host in any second, each of which the app answers with a frame

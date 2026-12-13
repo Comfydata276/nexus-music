@@ -12,6 +12,7 @@ use nexus_core::nexus::line::{
     ClientFrame, End, Envelope, HEARTBEAT_MS, MAX_TEXT_BYTES, REVALIDATE_MS,
     SILENCE_MS, ServerFrame,
 };
+use nexus_core::nexus::jam::limits::TO_HOST_MAX;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
 
@@ -61,7 +62,8 @@ impl Live {
         upgrade
             .read_buffer_size(4 * 1024)
             .write_buffer_size(0)
-            .max_write_buffer_size(MAX_TEXT_BYTES + 32)
+            // And one Jam message, part of which may still be waiting when another is written.
+            .max_write_buffer_size(MAX_TEXT_BYTES + 32 + jams.as_ref().map_or(0, |_| TO_HOST_MAX + 64))
             .max_frame_size(MAX_TEXT_BYTES)
             .max_message_size(MAX_TEXT_BYTES)
             .on_upgrade(move |socket| async move {
@@ -205,10 +207,13 @@ async fn run(
                     written = timeout_at(write_by, async {
                         started = true;
                         socket.send(Message::Text(text)).await
-                    }) => {
-                        if !matches!(written, Ok(Ok(()))) {
-                            return Stop::Transport;
-                        }
+                    }) => match written {
+                        Ok(Ok(())) => {}
+                        // The socket holds what is left of a Jam message and goes on with it
+                        // before whatever is next: the line's own next write says whether the
+                        // line is lost, as it would with no Jam.
+                        Err(_) if line.output.jam_is_stuck() => {}
+                        _ => return Stop::Transport,
                     }
                 }
                 line.output.sent();

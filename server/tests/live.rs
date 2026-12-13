@@ -175,6 +175,11 @@ impl Rig {
             lidarr: None,
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
+        if name == "jam-stuck" {
+            // What little the system holds for a line whose other end has stopped, so that a
+            // write stands still where a large one would on a slow connection.
+            socket2::SockRef::from(&listener).set_send_buffer_size(4096).unwrap();
+        }
         let at = listener.local_addr().unwrap();
         let shell = if let Some(live) = live {
             let mut has = vec![proto::HAS_ACCOUNTS, line::HAS_LIVE];

@@ -4,7 +4,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use axum::body::Bytes;
 use nexus_core::nexus::host::Cause;
 use nexus_core::nexus::jam::app::Unsent;
-use nexus_core::nexus::jam::limits::{SEARCHES_OUT, SLOT_BYTES, SLOT_FRAMES, TO_HOST_MAX};
+use nexus_core::nexus::jam::limits::{HOST_UNHEARD_MAX, SEARCHES_OUT, SLOT_BYTES, SLOT_FRAMES, TO_HOST_MAX};
 use nexus_core::nexus::line::{End, MAX_WAITING_BYTES, MAX_WAITING_MESSAGES, ServerFrame};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
@@ -93,6 +93,8 @@ struct Queue {
     jam: VecDeque<JamFrame>,
     jam_bytes: usize,
     writing_jam: usize,
+    /// What has been written of them since a frame was last read.
+    jam_unheard: usize,
     /// When a frame was last read on the line.
     heard: Option<Instant>,
 }
@@ -195,9 +197,11 @@ impl Mailbox {
                         queue.writing = Some(text.len());
                         return text;
                     }
+                    let unheard = queue.jam_unheard;
                     if queue.word.is_none()
-                        && let Some(frame) = queue.jam.pop_front()
+                        && let Some(frame) = queue.jam.pop_front_if(|frame| unheard + frame.text.len() <= HOST_UNHEARD_MAX)
                     {
+                        queue.jam_unheard += frame.text.len();
                         queue.writing_jam = frame.text.len();
                         return frame.text;
                     }
@@ -283,7 +287,22 @@ impl Mailbox {
     }
 
     pub(super) fn heard(&self, at: Instant) {
-        self.queue().heard = Some(at);
+        let mut queue = self.queue();
+        queue.heard = Some(at);
+        queue.jam_unheard = 0;
+        if !queue.jam.is_empty() {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Whether what is being written, and will not go, is a Jam message. No other goes until
+    /// the line is heard from.
+    pub(super) fn jam_is_stuck(&self) -> bool {
+        let mut queue = self.queue();
+        if queue.writing_jam != 0 {
+            queue.jam_unheard = HOST_UNHEARD_MAX;
+        }
+        queue.writing_jam != 0
     }
 
     pub(super) fn last_heard(&self) -> Option<Instant> {
@@ -402,6 +421,34 @@ mod tests {
         output.stop(Stop::Transport);
         let left = output.queue().jam.len();
         assert!(left == 0 && !output.jam(0, None, text(b'a', 8)));
+    }
+
+    /// A line that has gone quiet is sent only so much of a Jam, and all of its own.
+    #[tokio::test(start_paused = true)]
+    async fn jam_messages_wait_for_a_line_that_is_not_heard() {
+        let output = Mailbox::default();
+        let text = |byte: u8, length: usize| Bytes::from(vec![byte; length]);
+        let fill = || for query in 0..4 {
+            assert!(output.jam(2, Some(Unsent::Search(query)), text(b'0' + query as u8, TO_HOST_MAX)));
+        };
+        fill();
+        assert_eq!(written(&output).await, b"0123");
+        fill();
+        assert_eq!(written(&output).await, b"");
+        assert!(output.push(OutputKind::Other, text(b'.', 8)));
+        output.word(text(b'w', 8));
+        assert_eq!(written(&output).await, b".w");
+        output.heard(Instant::now());
+        assert_eq!(output.next().await[0], b'0');
+        assert!(output.jam_is_stuck(), "it is the Jam's that is being written");
+        output.sent();
+        assert_eq!(written(&output).await, b"", "nothing more of the Jam's behind one that would not go");
+        output.push(OutputKind::Other, text(b'.', 8));
+        assert_eq!(output.next().await[0], b'.');
+        assert!(!output.jam_is_stuck());
+        output.sent();
+        output.heard(Instant::now());
+        assert_eq!(written(&output).await, b"123");
     }
 
     #[tokio::test]

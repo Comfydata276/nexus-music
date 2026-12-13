@@ -85,7 +85,12 @@ frame is one the server cannot read, as it was before Jams.
 
 Jam frames have the line's lowest place: in the server they are written only when no host word
 and no ordinary frame waits, from a slot of their own (16 frames, 64 KiB) that takes nothing from
-the ordinary mailbox.
+the ordinary mailbox. No more than 32 KiB of them is written to a line that has not been heard
+from since, and one that cannot be written in two seconds is left where it stands and the others
+wait: a device that has stopped reading is found to have by its own messages, as with no Jam.
+Answers are kept to ten frames and 48 KiB of the slot, so that a change always has room; **one
+that finds none is dropped without a word**, so the app gives each `ask` a time limit of its own,
+and asks again with `read`.
 
 **From the app, Jam frames and ordinary ones share one allowance: twenty a second, and the line is
 closed at the twenty-first with no ten seconds to come back.** So the app sends at most two Jam

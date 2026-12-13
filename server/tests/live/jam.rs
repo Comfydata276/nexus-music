@@ -728,3 +728,126 @@ async fn a_full_jam_slot_takes_nothing_from_the_lines_own_room() {
     assert_eq!(own, (0..14).map(|marker| Nonce::from_bytes([marker; 16])).collect::<Vec<_>>());
     assert!(jam >= 1, "{jam}");
 }
+
+/// The way to the host stands still for far longer than one write may take, with Jam messages
+/// on their way to it. A write of the Jam's that never ends is the Jam's loss alone: the line,
+/// which has nothing of its own to send, lives as it would have with no Jam.
+#[tokio::test]
+async fn a_jam_message_that_cannot_be_written_does_not_cost_the_line() {
+    let rig = Rig::with_jams("jam-stuck", &[2]).await;
+    let mut wire = Wire::connect(rig.at, Some(4096)).await;
+    assert_eq!(wire.request(&jam_opening(&rig.devices[0].bearer)).await.status, 101);
+    let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
+    let mut host = JamHost {
+        line: HostLine { wire, ready, seq: 0, last: None, index: 0, started: Default::default() }, asks: 0, view: waiting(), run: None,
+    };
+    let started = host.start().await;
+    let (place, device) = (host.line.ready.place, &rig.devices[0]);
+    let mut guests = Vec::new();
+    for number in 0..limits::PLACES {
+        guests.push(Guest::join(&rig, &started, &format!("Guest number {number} 👩🏽‍🎤👩🏽‍🎤")).await);
+    }
+    // It reads no more, for three times what one write is given. Its people come and go.
+    let from = Instant::now();
+    let mut round = 0;
+    while from.elapsed() < 3 * nexus_music_server::bounds::LIVE_WRITE_DEADLINE {
+        round += 1;
+        for guest in guests.iter().take(4) {
+            guest.line.say(FromGuest::Search(guest::Ask { n: round, text: Typed::new("anything") }));
+        }
+        if round % 4 == 0 && let Some(guest) = guests.pop() {
+            guest.line.say(FromGuest::Leave(Default::default()));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rig.registry().is_current(device.account, device.device, place), "closed after {:?}", from.elapsed());
+    }
+    // When it reads again, all that comes is whole, its own is there, and the Jam is too.
+    let (mut phone, _) = rig.open(1).await;
+    phone.client(peer(place, 5, 1024)).await.unwrap();
+    let (mut own, mut jam) = (0, 0);
+    while own == 0 {
+        match host.line.wire.frame().await.expect("the line is open") {
+            ServerFrame::Peer(peer) => {
+                assert_eq!(peer.nonce, Nonce::from_bytes([5; 16]));
+                own += 1;
+            }
+            ServerFrame::Jam(message) => {
+                ToHost::read(message.bytes()).unwrap();
+                jam += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(jam > 3, "{jam}");
+    // Having been heard again, it is told the rest: the people as they are now.
+    host.say(&FromHost::Read(Ask { ask: 77 })).await;
+    loop {
+        if let ToHost::People(people) = host.told().await
+            && people.people.len() == guests.len()
+        {
+            break;
+        }
+    }
+    assert!(host.has_one().await);
+}
+
+/// The host's side of the same evening: it answers each press of a phone's held volume keys,
+/// everything the server asks of it, and shows its state twice a second, and is never over the
+/// twenty messages a second that would close its line.
+#[tokio::test]
+async fn a_busy_jam_leaves_the_host_room_to_answer_held_volume_keys() {
+    // The most an app sends of its own in a second beside held keys, sound notices included.
+    const OWN: u64 = 15;
+    let rig = Rig::with_jams("jam-host-side", &[2]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let place = host.line.ready.place;
+    let (mut phone, ready) = rig.open(1).await;
+    let mut guests = Vec::new();
+    for number in 0..limits::PLACES {
+        guests.push(Guest::join(&rig, &started, &format!("Guest {number}")).await);
+    }
+    while host.line.wire.frame_within(NO_FRAME).await.is_ok() {}
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (mut answered, mut sent) = (0, Vec::new());
+    for step in 0..OWN * 8 {
+        for (index, guest) in guests.iter().enumerate() {
+            if step % 8 == index as u64 % 8 {
+                guest.line.say(FromGuest::Search(guest::Ask { n: step + 1, text: Typed::new("anything") }));
+                guest.line.say(FromGuest::Read(guest::Read { n: None }));
+            }
+        }
+        phone.client(peer(place, step as u8, 40)).await.unwrap();
+        loop {
+            match host.line.wire.frame().await.expect("the line is open") {
+                ServerFrame::Peer(_) => break,
+                ServerFrame::Jam(message) => {
+                    if let Ok(ToHost::Search(search)) = ToHost::read(message.bytes()) {
+                        let found = Upto::new(vec![Song { handle: Handle::from_bytes([3; 16]), title: shown("Found"), artist: shown("Band") }]);
+                        let (run, library) = (host.run(), host.view.library);
+                        host.say(&FromHost::Matches(Matches { run, query: search.query, library, found })).await;
+                        sent.push(tokio::time::Instant::now());
+                        answered += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        host.line.wire.client(peer(ready.place, step as u8, 40)).await.unwrap();
+        sent.push(tokio::time::Instant::now());
+        if step % 8 == 0 {
+            host.publish(started.grant, |_| {}).await;
+            sent.push(tokio::time::Instant::now());
+        }
+        // What was sent is read before time moves on.
+        while !matches!(phone.frame().await.expect("the phone's line is open"), ServerFrame::Peer(peer) if peer.nonce == Nonce::from_bytes([step as u8; 16])) {}
+        tokio::time::advance(Duration::from_millis(1_000 / OWN + 1)).await;
+        assert!(rig.registry().is_current(rig.devices[0].account, rig.devices[0].device, place), "closed at step {step}: {} sent", sent.len());
+    }
+    tokio::time::resume();
+    let most = sent.iter().enumerate().map(|(index, at)| sent[index..].iter().take_while(|later| **later - *at < Duration::from_secs(1)).count()).max();
+    println!("host side: {} sent in eight seconds, {answered} of them answers, {most:?} in the busiest second", sent.len());
+    assert!(answered >= 12, "the Jam was served too: {answered}");
+    assert!(most >= Some(19), "busy enough to show it: {most:?}");
+}
