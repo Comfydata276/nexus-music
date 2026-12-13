@@ -296,22 +296,36 @@ impl Hall {
             .filter(|room| hosts(room, &who) && who.judged && room.run == attach.run && room.proof == attach.proof.digest())
             .filter(|room| room.life.lost() || room.grant.place == who.place)
             .ok_or(Why::NoJam)?;
+        if !room.credited(&attach.view) {
+            return Err(Why::NoOne);
+        }
         room.attach(turn, who.place, who.seat, attach.view);
         Ok(Some(ToHost::Attached(app::Attached { ask: attach.ask, jam: room.mine(turn.now) })))
     }
 
     /// The words that are answered by nothing.
     fn reported(&mut self, turn: &mut Turn<'_>, who: Who, said: FromHost) -> Result<(), Why> {
+        // A state that credits nobody there was is never taken, and never dropped without a
+        // word. Whatever else came with it counts all the same.
+        let (run, view) = match &said {
+            FromHost::Publish(it) => (it.run, Some(&it.view)),
+            FromHost::Applied(it) => (it.run, Some(&it.view)),
+            FromHost::Refused(it) => (it.run, it.view.as_ref()),
+            FromHost::Pulse(app::Pulse { run, .. }) | FromHost::Cover(app::Cover { run, .. }) | FromHost::Matches(app::Matches { run, .. }) => (*run, None),
+            _ => return Ok(()),
+        };
+        let room = self.mine(&who, run)?;
+        let credited = view.is_none_or(|view| room.credited(view));
         match said {
-            FromHost::Publish(it) => self.mine(&who, it.run)?.published(turn, it.grant, it.view),
-            FromHost::Pulse(it) => self.mine(&who, it.run)?.pulsed(turn, &it),
-            FromHost::Cover(it) => self.mine(&who, it.run)?.covered(it),
-            FromHost::Applied(it) => self.mine(&who, it.run)?.applied(turn, it),
-            FromHost::Refused(it) => self.mine(&who, it.run)?.refused(turn, it),
-            FromHost::Matches(it) => self.mine(&who, it.run)?.matched(turn, it),
+            FromHost::Publish(it) => room.published(turn, it.grant, it.view),
+            FromHost::Pulse(it) => room.pulsed(turn, &it),
+            FromHost::Cover(it) => room.covered(it),
+            FromHost::Applied(it) => room.applied(turn, it),
+            FromHost::Refused(it) => room.refused(turn, it),
+            FromHost::Matches(it) => room.matched(turn, it),
             _ => {}
         }
-        Ok(())
+        if credited { Ok(()) } else { Err(Why::NoOne) }
     }
 
     fn remove(&mut self, turn: &mut Turn<'_>, who: Who, remove: app::Remove) -> Result<Option<ToHost>, Why> {

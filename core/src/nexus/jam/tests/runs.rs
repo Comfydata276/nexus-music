@@ -24,7 +24,7 @@ fn a_jam_starts_in_silence_and_goes_on_into_the_first_song() {
 
     let pick = rig.pick(&mut guest, 1);
     let view = rig.views(guest.conn).pop().unwrap();
-    assert_eq!((view.state, view.picks[0].pick, view.picks[0].name.as_str()), (State::Waiting, pick, "Sam"));
+    assert_eq!((view.state, view.picks[0].pick, view.picks[0].name.as_ref().unwrap().as_str()), (State::Waiting, pick, "Sam"));
 
     // The first song: the device takes the seat, then says what plays.
     rig.fact(Fact::Seat(Some(seat(1, 1, true))));
@@ -405,7 +405,7 @@ fn a_new_link_sends_everyone_home_and_keeps_the_music() {
     let next = rig.join("Sam");
     assert_eq!((next.welcome.name.as_str(), next.welcome.generation, next.welcome.participant), ("Sam (2)", 2, 2));
     let view = rig.views(next.conn).pop().unwrap();
-    assert_eq!((view.generation, view.picks[0].pick, view.picks[0].name.as_str()), (2, pick, "Sam"));
+    assert_eq!((view.generation, view.picks[0].pick, view.picks[0].name.as_ref().unwrap().as_str()), (2, pick, "Sam"));
 }
 
 #[test]

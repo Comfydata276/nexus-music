@@ -355,7 +355,7 @@ async fn a_jam_from_silence_to_the_first_song_and_its_end() {
     assert_eq!((apply.name.as_str(), apply.mode), ("Sam", app::Mode::Waiting));
     applied(&mut host, &apply, 5).await;
     let view = sam.view(|view| view.picks.len() == 1).await;
-    assert_eq!((view.picks[0].name.as_str(), view.picks[0].by), ("Sam", sam.welcome.participant));
+    assert_eq!((view.picks[0].name.as_ref().unwrap().as_str(), view.picks[0].by), ("Sam", sam.welcome.participant));
     assert!(matches!(sam.told().await, ToGuest::Result(result) if result.n == 1 && result.outcome == Outcome::Added));
 
     // The host starts its music: the seat first, then what plays.

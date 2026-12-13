@@ -152,13 +152,13 @@ impl Room {
         let (state, open) = self.showing(now);
         let name = |by: u64| self.credits.get(&by).cloned();
         let playing = self.view.now.as_ref().filter(|_| state == State::Playing);
-        let picks = self.view.picks.iter().filter_map(|pick| Some(guest::Pick {
+        let picks = self.view.picks.iter().map(|pick| guest::Pick {
             pick: pick.pick,
             by: pick.by,
-            name: name(pick.by)?,
+            name: name(pick.by),
             title: pick.title.clone(),
             artist: pick.artist.clone(),
-        })).collect();
+        }).collect();
         guest::View {
             run: self.run,
             generation: self.generation,
@@ -251,13 +251,15 @@ impl Room {
 
     // ----- The host ------------------------------------------------------------------------
 
-    /// Whether every credit in `view` is somebody's.
-    fn credited(&self, view: &HostView) -> bool {
-        credits(view).all(|by| self.credits.contains_key(&by))
+    /// Whether every credit in `view` is somebody's who has been here. The name of one long
+    /// gone may have been let go; the song is still its own, and is shown without one.
+    pub fn credited(&self, view: &HostView) -> bool {
+        credits(view).all(|by| (1..=self.last_participant).contains(&by))
     }
 
-    /// Take the host's newer state. One out of order, or crediting nobody there was, is dropped.
-    pub fn absorb(&mut self, view: HostView, now: Time) -> bool {
+    /// Take the host's newer state, which [`Room::credited`] has been asked about. One out of
+    /// order is dropped.
+    fn absorb(&mut self, view: HostView, now: Time) -> bool {
         self.life.heard(now);
         if view.revision <= self.view.revision || !self.credited(&view) {
             return false;

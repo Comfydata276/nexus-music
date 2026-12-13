@@ -119,6 +119,10 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   music is being replaced), `playing`, `radio`. `now` is there exactly when `playing`.
 - `now.song` is the same as the `pick` it was, if it was one; `by` is who asked for it, or null.
 - `picks`: at most 40, in play order; nothing private, no gap, no promise of when.
+- `by`, in `now` and in `picks`, is a `participant` this run has had, here still or not. A state
+  that credits any other is not shown, and is answered `no`/`no_one` with `ask` null; what else
+  came with it (the answer to a change) counts. The view in `start` credits nobody and has no
+  picks, as nobody has joined: the host leaves out what a past Jam put in its queue.
 - `clock`: the host's own milliseconds, counting through sleep. Only the host makes sense of it.
 - `library` rises when the library's index changes; `search` is false when it cannot be searched.
 
@@ -221,6 +225,8 @@ rising sequence of its own.
   newest. One body serves every guest: **a pick may be taken back by the guest whose
   `participant` is its `by`**. A copied nickname gives nothing, and the server checks again.
 - `now` is there only while `playing`.
+- `name`, in `now` and in `picks`, is null where nobody asked for the song, and where the one who
+  did left so long ago that the name was let go: the last 256 are kept, and those still shown.
 - `state`: as the host's, and `host_away` (no fresh word from the host: changes are closed).
   `open` is whether a change can be asked for now.
 - Progress may be drawn on from `position_ms + ago_ms` only while `sounding`, up to

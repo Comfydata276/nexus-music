@@ -98,8 +98,71 @@ fn names_of_people_long_gone_are_let_go() {
         rig.seen.clear();
     }
     let guest = rig.join("Last");
-    assert_eq!(rig.views(guest.conn).pop().unwrap().picks[0].name.as_str(), "Keeper");
+    assert_eq!(rig.views(guest.conn).pop().unwrap().picks[0].name.as_ref().unwrap().as_str(), "Keeper");
     assert!(rig.hall.names_kept() <= NAMES_KEPT + 1);
+
+    // One whose name was let go, and whose song comes back: the whole state is shown, the
+    // song its own as it was, with no name to it.
+    rig.seen.clear();
+    rig.publish(|view| {
+        view.state = Playing::Playing;
+        view.now = playing(9).map(|now| app::Now { by: Some(2), ..now });
+        let pick = Pick { pick: song(8), by: 3, title: shown("Found"), artist: shown("Band") };
+        view.picks = Upto::new(view.picks.iter().cloned().chain([pick]).collect()).unwrap();
+    });
+    assert_eq!(noes_to_host(&rig.seen), []);
+    let view = rig.views(guest.conn).pop().expect("a view");
+    let now = view.now.as_ref().expect("the song");
+    assert_eq!((view.state, now.by, &now.name), (State::Playing, Some(2), &None));
+    let picks: Vec<_> = view.picks.iter().map(|pick| (pick.by, pick.name.as_ref().map(|name| name.as_str()))).collect();
+    assert_eq!(picks, [(1, Some("Keeper")), (3, None)]);
+    let told = ToGuest::View(view).encode().unwrap();
+    assert!(ToGuest::read(told.bytes()).is_ok());
+}
+
+fn noes_to_host(seen: &[Effect]) -> Vec<(Option<u64>, app::Why)> {
+    seen.iter().filter_map(|effect| match effect {
+        Effect::Host { say: ToHost::No(no), .. } => Some((no.ask, no.why)),
+        _ => None,
+    }).collect()
+}
+
+/// A credit that can be nobody's is a fault of the app's, and it is told so every time: the
+/// state is not shown, and no state is dropped without a word.
+#[test]
+fn a_credit_that_is_nobodys_is_answered() {
+    let mut rig = Rig::starting(Who { seat: Some(seat(1, 1, true)), ..who(1) }, waiting_view());
+    let mut sam = rig.join("Sam");
+    rig.seen.clear();
+    let wrong = Upto::new(vec![Pick { pick: song(8), by: 2, title: shown("x"), artist: shown("y") }]).unwrap();
+    for by in [0, 2, u64::MAX] {
+        rig.publish(|view| view.picks = Upto::new(vec![Pick { by, ..wrong[0].clone() }]).unwrap());
+        assert_eq!(noes_to_host(&rig.seen), [(None, app::Why::NoOne)], "{by}");
+        assert_eq!(rig.views(sam.conn), []);
+    }
+    // The answer to a change is still the answer, whatever came with it.
+    rig.publish(|view| view.picks = Upto::none());
+    rig.found(&mut sam, &[1]);
+    rig.add(&mut sam, 1);
+    let apply = rig.applies().pop().unwrap();
+    rig.view.revision += 1;
+    let view = HostView { picks: wrong.clone(), ..rig.view.clone() };
+    rig.host(FromHost::Refused(app::Refused { run: rig.run, op: apply.op, why: WhyNot::Unavailable, view: Some(view.clone()) }));
+    assert_eq!(noes_to_host(&rig.seen), [(None, app::Why::NoOne)]);
+    assert_eq!(outcomes(&told(&rig.seen, sam.conn)), [Outcome::Unavailable]);
+    rig.seen.clear();
+    rig.add(&mut sam, 1);
+    let apply = rig.applies().pop().unwrap();
+    rig.host(FromHost::Applied(app::Applied { run: rig.run, op: apply.op, pick: song(8), view: view.clone() }));
+    assert_eq!(noes_to_host(&rig.seen), [(None, app::Why::NoOne)]);
+    assert_eq!(outcomes(&told(&rig.seen, sam.conn)), [Outcome::Unknown]);
+    // And coming back with one is refused before anything is changed.
+    rig.fact(Fact::Closed { device: rig.who.device, place: place(1), grace: true });
+    let back = Who { place: place(2), ..rig.who };
+    let (run, proof) = (rig.run, rig.proof.clone());
+    assert!(matches!(rig.ask(back, FromHost::Attach(app::Attach { ask: 9, run, proof: proof.clone(), view })), ToHost::No(no) if no.ask == Some(9) && no.why == app::Why::NoOne));
+    let view = rig.view.clone();
+    assert!(matches!(rig.ask(back, FromHost::Attach(app::Attach { ask: 10, run, proof, view })), ToHost::Attached(_)));
 }
 
 /// Anything, in any order, for a long time: nothing is done twice, answered twice, said to
