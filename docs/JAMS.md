@@ -343,7 +343,8 @@ all, and answered with `edited` before anything else is told; nothing is edited 
 - **While nothing plays** requests are a list in memory, in no queue, and what the host has in a
   paused queue is neither shown nor hinted at. Once the device has the seat and a song, the list
   goes behind what the host has queued by hand. A request that was begun and never heard is still
-  the first of them.
+  the first of them, and can be taken back or cleared as the others can: the player then stands on
+  the next, as silent as before. While it is being begun, and once it plays, it can not.
 - **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
   place (`carried`): the waiting requests go straight behind its first song, in order. If that song
   is itself a waiting request it is that one, once.

@@ -46,7 +46,8 @@ pub enum Do {
     /// Put these behind the last of the songs queued by hand, as they are: marked, and queued by
     /// hand. All of them or none; then say [`Host::edited`]. [`Host::edits`] says whether it still may.
     Queue(Vec<Song>),
-    /// Take the entry with this mark out of the queue, and say [`Host::edited`].
+    /// Take the entry with this mark out of the queue, and say [`Host::edited`]. It may be the one
+    /// the queue is on, if that could not be begun: the queue is then on the next, as silent.
     Take(Mark),
     /// The host chose this waiting song: play it as any choice of its own.
     Play(Box<Song>),
@@ -372,7 +373,7 @@ impl Host {
     /// The host takes a request off the list.
     pub fn clear(&mut self, pick: SongId, now: Time) -> Vec<Do> {
         let Some(mark) = self.waiting().find(|request| request.pick == pick).map(|request| request.mark) else { return Vec::new() };
-        if self.editing.is_some() || self.is_current(mark) {
+        if self.editing.is_some() || self.is_begun(mark) {
             return Vec::new();
         }
         if self.requests.is_held(mark) {
@@ -862,11 +863,12 @@ impl Host {
             }
             // Whose it is is asked of the number the server gives, never of a name.
             Change::Withdraw(withdraw) => {
-                let request = self.waiting().find(|request| request.pick == withdraw.pick && request.by == it.participant).ok_or(WhyNot::Gone)?;
-                let mark = request.mark;
-                if self.is_current(mark) {
+                let theirs = |request: &&Request| request.pick == withdraw.pick && request.by == it.participant;
+                let current = self.queue.now.as_ref().and_then(|now| self.requests.of(now.song.request));
+                if current.filter(theirs).is_some_and(|request| self.is_begun(request.mark)) {
                     return Err(WhyNot::Playing);
                 }
+                let mark = self.waiting().find(theirs).ok_or(WhyNot::Gone)?.mark;
                 if self.requests.is_held(mark) {
                     self.requests.drop(mark);
                     self.answer(Say::Applied(it.op, withdraw.pick));
@@ -906,8 +908,10 @@ impl Host {
         mode(self.state()) != Some(Mode::Playing)
     }
 
-    fn is_current(&self, mark: Mark) -> bool {
-        self.queue.now.as_ref().is_some_and(|now| now.song.request == mark)
+    /// It plays, or is being brought to play. One the player merely stands on, as it could not
+    /// be begun, is as any that waits.
+    fn is_begun(&self, mark: Mark) -> bool {
+        self.state() != app::Playing::Waiting && self.queue.now.as_ref().is_some_and(|now| now.song.request == mark)
     }
 
     fn waiting(&self) -> impl Iterator<Item = &Request> {

@@ -50,6 +50,15 @@ impl Deck {
         self.entries[at].queued = false;
     }
 
+    /// Without the one it is on it stands on the next, and past the last on the first.
+    fn take_out(&mut self, at: usize) {
+        self.entries.remove(at);
+        if at == self.at {
+            self.at = if self.at < self.entries.len() { self.at } else { 0 };
+            self.turn += 1;
+        }
+    }
+
     fn order(&self) -> String {
         self.entries.iter().skip(self.at).map(|song| song.id.trim_start_matches("id-")).collect::<Vec<_>>().join(" ")
     }
@@ -184,7 +193,7 @@ impl Party {
                 }
                 Do::Take(mark) => {
                     let at = self.deck.entries.iter().position(|entry| entry.request == mark);
-                    at.map(|at| self.deck.entries.remove(at));
+                    at.map(|at| self.deck.take_out(at));
                     self.host.edited(at.map(|_| ()).ok_or(WhyNot::Gone), self.deck.facts(), now)
                 }
                 Do::Search { query, text } => {
@@ -591,6 +600,48 @@ fn a_start_that_makes_no_sound_loses_no_request() {
     assert_eq!(party.deck.order(), "D", "out of the queue at once, so that it cannot come back");
     party.sounds();
     assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("D F", "D(Jo): F(Jo)"));
+}
+
+/// The player stands on a request it could not begin: it waits, first in the list, and may be
+/// taken back or cleared as any that waits. While it is being begun, or plays, it may not.
+#[test]
+fn a_request_that_could_not_be_begun_can_be_taken_back_and_cleared() {
+    for cleared in [false, true] {
+        let mut party = Party::new();
+        let mut jo = party.join("Jo");
+        for id in ["D", "E"] {
+            party.add(&mut jo, id);
+        }
+        let Carry { first, songs } = party.host.carry(&track("D"));
+        party.deck.entries = vec![Track { request: first, ..track("D") }];
+        party.deck.entries.extend(songs);
+        party.deck.turn_to(0);
+        let todo = party.host.carried(party.deck.facts(), true, party.rig.now);
+        party.perform(todo);
+        assert_eq!(party.board(&jo), "Changing: D(Jo) E(Jo)");
+        let d = party.pick(&jo, "D");
+        assert!(party.host.clear(d, party.rig.now).is_empty(), "it is being begun");
+        party.falls_silent();
+        for (pick, left) in [(d, "E(Jo)"), (party.pick(&jo, "E"), "")] {
+            if cleared {
+                let todo = party.host.clear(pick, party.rig.now);
+                assert!(matches!(todo[..], [Do::Take(_)]));
+                party.perform(todo);
+            } else {
+                assert_eq!(party.take_back(&mut jo, pick), Outcome::Withdrawn);
+            }
+            assert_eq!(party.board(&jo), format!("Waiting: {left}"));
+        }
+        assert_eq!(party.deck.order(), "", "nor is it in the player, to be played after all");
+        // One that plays is neither.
+        party.add(&mut jo, "F");
+        let f = party.pick(&jo, "F");
+        let play = party.host.play(f).expect("waiting");
+        party.perform(vec![play]);
+        assert_eq!(party.take_back(&mut jo, f), Outcome::Playing);
+        assert!(party.host.clear(f, party.rig.now).is_empty());
+        assert_eq!(party.board(&jo), "F(Jo): ");
+    }
 }
 
 #[test]
