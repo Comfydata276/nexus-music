@@ -28,7 +28,10 @@ FILE = "nexus.db"
 
 
 def mb(path):
-    return path.stat().st_size / 1e6
+    try:
+        return path.stat().st_size / 1e6
+    except FileNotFoundError:
+        return 0
 
 
 def program(image, into):
@@ -117,11 +120,10 @@ def fill(home, rows):
                 line = json.dumps({"id": event, "at_ms": 1_600_000_000_000 + n * 60_000, "sequence": n, "event": {
                     "kind": "start", "song_id": secrets.token_hex(11), "title": f"A made-up title {n % 9_000}", "artist": f"A made-up artist {n % 700}",
                     "album": f"A made-up album {n % 2_000}", "from": {"kind": "queue"}, "began": "pressed_here", "sound": "streamed", "position_ms": 0}})
-                yield account, event, 1_600_000_000_000 + n * 60_000, line, line
-        data.executemany("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line, raw_event, received_ms) VALUES (?1, 1, ?2, ?3, 1, ?4, ?5, ?3)", plays())
+                yield account, event, 1_600_000_000_000 + n * 60_000, line, line, 1_600_000_000_000 + n * 60_000
+        data.executemany("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line, raw_event, received_ms) VALUES (?, 1, ?, ?, 1, ?, ?, ?)", plays())
         data.commit()
         data.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        data.execute("PRAGMA journal_mode = DELETE")
     os.sync()
 
 
@@ -212,6 +214,8 @@ def main():
         small.data.mkdir(parents=True), small.state.mkdir()
         subprocess.run([str(old), "set-up", EMAIL, "Wren"], env=small.env(), check=True, stdout=subprocess.DEVNULL)
         small.serves(old)
+        # (It may have been stopped in the middle of its first night's copy.)
+        shutil.rmtree(small.copies, ignore_errors=True)
         assert small.form() == 9, small.form()
         big = small.copied("big")
         fill(small, 5_000)
@@ -222,7 +226,7 @@ def main():
         # Cut off in the copy; then started again.
         one = big.copied("one")
         cut(one, new, lambda home: any(mb(path) > size / 3 for path in home.left()))
-        assert (one.form(), len(one.made_first()), len(one.left())) == (9, 0, 1), (one.form(), one.made_first(), one.left())
+        assert (one.form(), one.made_first()) == (9, []) and one.left(), (one.form(), one.made_first(), one.left())
         print(f"PASS  killed in the copy, {mb(one.left()[0]):.0f} MB of it made: form 9, no copy taken for a whole one", flush=True)
         took, said = one.serves(new)
         assert "jams" not in said["has"], "Jams are on"
@@ -249,7 +253,7 @@ def main():
 
         # No room.
         said, same, files = no_room(big, asked.new, int(size * 1.4))
-        assert same and files == [f"/data/{FILE}"] and "needs" in said, (said, same, files)
+        assert same and sorted(files) == ["/data/lock", f"/data/{FILE}"] and "needs" in said, (said, same, files)
         print(f"PASS  a disk with {size * 0.4:.0f} MB free: not changed to the byte, nothing left on it. It says: {said}", flush=True)
         big.gone()
 

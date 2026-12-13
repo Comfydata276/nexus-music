@@ -195,7 +195,7 @@ test("joining is a name and one button", () => {
   assert.match(form, /<button id="join" class="main">Join<\/button>/);
   assert.doesNotMatch(PAGE, /checkbox|agree/i);
   // The line of a Jam that is recorded is there to be shown, and is not.
-  assert.match(form, /<p id="kept" class="soft" hidden>This Jam keeps a history of who joined and what was picked\.<\/p>/);
+  assert.match(form, /<p id="kept" class="soft" hidden>Names and picks are kept in a history\.<\/p>/);
 });
 
 test("a name that is too long is refused in words, and never cut", () => {

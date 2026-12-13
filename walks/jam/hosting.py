@@ -100,7 +100,7 @@ class Copy(Windows):
         left = self.panel_at()[0]
         places = []
         for _, _, y, words in self.panel():
-            said = [w[4].casefold().strip(".,:") for w in words]
+            said = [w[4].casefold().strip(".,:()[]|") for w in words]
             wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
             for at in range(len(said)):
                 end = next((end for end in range(at, len(said)) if re.fullmatch(re.escape(wanted) + r"[\d!il|]*", "".join(said[at:end + 1]))), None)
@@ -803,7 +803,9 @@ async def the_history_of_one(h):
     jo, long = await h.guest(link, "Jo"), await h.guest(link, LONG_NAME)
     for guest, title in ((jo, "Copper Two"), (long, LONG_SONG), (jo, "Copper Three")):
         same(await h.wants(guest, title), "added", title)
-    await jo.withdraw(next(p["pick"] for p in jo.view["picks"] if p["title"] == "Copper Three"))
+    pick = next(p["pick"] for p in jo.view["picks"] if p["title"] == "Copper Three")
+    await asyncio.sleep(7)  # (two changes at once, and then one every six seconds)
+    same(await jo.withdraw(pick), "withdrawn", "taken back")
     pc.key("Escape")
     pc.key("ctrl+Right", "next")
     await h.shows(jo, ("playing", "Copper Two", [LONG_SONG]), "the first played")

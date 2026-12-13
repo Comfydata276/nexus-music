@@ -380,7 +380,7 @@ rising sequence of its own.
 
 - **Nothing before Join.** Loading it opens no socket and tells nobody; the name is sent when Join
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
-  no box to tick. The line "This Jam keeps a history of who joined and what was picked" stands in the
+  no box to tick. The line "Names and picks are kept in a history" stands in the
   page, hidden; `door.rs` (`page`) serves it seen for a Jam that keeps one.
 - **What it keeps**: the link's path, the proof and the name that was typed, in the tab's session
   storage, so that a page the phone has thrown away and loads again is the same guest. No song or

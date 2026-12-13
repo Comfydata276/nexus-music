@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn the_line_about_a_record_is_shown_only_for_one() {
         let (plain, recorded) = (page(false), page(true));
-        let line = "This Jam keeps a history of who joined and what was picked.</p>";
+        let line = "Names and picks are kept in a history.</p>";
         assert!(plain.contains(&format!("{KEPT}{line}")));
         assert!(!recorded.contains(KEPT) && recorded.contains(&format!("<p id=\"kept\" class=\"soft\">{line}")));
         assert_eq!(plain.len() - recorded.len(), " hidden".len());

@@ -86,7 +86,13 @@ pub fn due(data: &Path, now: u64) -> bool {
 /// written ahead in nothing, and lasting. Into a file of its own making name, then renamed.
 fn copy(source: &Connection, into: &Path) -> Result<(), String> {
     let making = into.with_file_name(format!("{MAKING}{}-{}", std::process::id(), into.file_name().and_then(|name| name.to_str()).unwrap_or("copy")));
-    let _ = fs::remove_file(&making);
+    // Its journal too: SQLite leaves it there when the disk is full.
+    let clear = || {
+        let mut journal = making.clone().into_os_string();
+        journal.push("-journal");
+        let _ = (fs::remove_file(&making), fs::remove_file(journal));
+    };
+    clear();
     let made = (|| -> Result<(), String> {
         // Made empty and the owner's alone before SQLite writes a byte to it.
         crate::store::private::create(&making).map_err(|error| format!("{}", error.kind()))?;
@@ -119,7 +125,7 @@ fn copy(source: &Connection, into: &Path) -> Result<(), String> {
         Ok(())
     })();
     if made.is_err() {
-        let _ = fs::remove_file(&making);
+        clear();
     }
     made
 }

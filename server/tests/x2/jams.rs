@@ -94,6 +94,8 @@ fn a_change_of_form_with_no_room_for_its_copy_says_how_much_it_needs() {
     assert!(fs::read(data::place(&root.data())).unwrap()[100..] == before[100..], "the file was changed");
 
     let folder = copies::folder(&root.data());
+    let there: Vec<_> = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(there.is_empty(), "left on a disk that is full: {there:?}");
     let left = folder.join(".making-cut-1.db");
     fs::write(&left, [0; 4096]).unwrap();
     settled(&root, T0 + 20 * MINUTE).0.close();
