@@ -483,15 +483,16 @@ async def the_proxy_away(w):
     host = await w.jam()
     guest = await w.guest(host, NAMES[7])
     me, run = guest.me, host.run
+    began = time.monotonic()
     w.rig.stop("front", 1)
     await until("both lines lost", lambda: host.closed and guest.closed)
-    began = time.monotonic()
     w.rig.front_up()
     host.close()
     again = Host(w.front, w.accounts[host.index])
     again.index, again.run, again.proof, again.grant = host.index, host.run, host.proof, None
     await again.open()
     back = time.monotonic() - began
+    assert back < 9, f"this machine took {back:.1f} s to stop and start the proxy, and the Jam waits ten: run this case again"
     attached = (await again.ask("attach", "attached", run=run, proof=host.proof, view=again.view()))["jam"]
     again.grant = attached["grant"]
     again.pulses = asyncio.create_task(again.pulse())
@@ -503,7 +504,7 @@ async def the_proxy_away(w):
     guest.close()
     again.link = host.link
     await w.end(again)
-    return f"host and guest back in the same Jam {back:.1f} s after the proxy"
+    return f"host and guest back in the same Jam {back:.1f} s after the proxy was stopped"
 
 
 @case
@@ -540,7 +541,16 @@ async def a_slow_reader(w):
     host.picks = [{"pick": fresh(), "by": quick.me, "title": f"{TITLES[1]} " + "m" * 100, "artist": "v" * 110} for _ in range(40)]
     before, worst, most = w.rig.memory(), 0.0, 0
     held = w.rig.memory("sock")
-    for _ in range(300):
+
+    def there():
+        people = next((v["people"] for k, v in reversed(host.told) if k == "people"), [])
+        return any(p["here"] for p in people if p["participant"] == slow.me)
+    await until("both there", there)
+    # The proxy keeps a few MiB for it before the server can tell that nobody reads.
+    states = 0
+    while there():
+        states += 1
+        assert states <= 1200, f"the one that does not read is still here after {states} states"
         began, last = time.perf_counter(), quick.view["n"]
         await host.publish()
         await until("the new state", lambda: quick.view["n"] > last and len(quick.view["picks"]) == 40, 5)
@@ -548,16 +558,13 @@ async def a_slow_reader(w):
         await asyncio.sleep(0.1)
     grown = w.rig.memory() - before
     assert grown < 8 * 1024, f"the server grew by {grown} KiB"
-    # What the network itself holds is bounded too, so that this one is found out and closed:
-    # the host is told that it is away.
+    # What the network itself holds for the server is bounded too.
     assert most - held < 2 * 1024, f"the network held {most - held} KiB"
-    people = await until("word of the people", lambda: next((v["people"] for k, v in reversed(host.told) if k == "people"), None))
-    same([p["here"] for p in people if p["participant"] == slow.me], [False], "the one that does not read, still here")
     quick.close()
     slow.close()
     await w.end(host)
-    return (f"300 states of forty picks: the one that does not read closed; the other's slowest {worst * 1000:.0f} ms; "
-            f"the server's memory {grown:+} KiB, the network's {most - held:+} KiB at most")
+    return (f"the one that does not read closed after {states} states of forty picks; the other's slowest {worst * 1000:.0f} ms; "
+            f"the server's memory {grown:+} KiB, the network's for it {most - held:+} KiB at most")
 
 
 # ---- under load ---------------------------------------------------------------------------------
@@ -828,22 +835,28 @@ async def main():
             await asyncio.sleep(2)
 
         async def run(work, name=None):
-            began = time.monotonic()
+            began, had = time.monotonic(), list(walk.open)
             try:
                 said, good = await work, True
             except Exception as error:  # noqa: BLE001 - a case that fails in any way has failed
                 where = traceback.extract_tb(error.__traceback__)
                 line = next((f.lineno for f in reversed(where) if f.filename.endswith("walk.py")), 0)
                 said, good = f"{type(error).__name__}: {error} (walk.py:{line})", False
+                for host in [host for host in walk.open if host not in had]:   # (The next case finds none of it.)
+                    walk.let_go(host)
             rows.append((name, good, said, time.monotonic() - began))
             print(f"{'PASS' if good else 'FAIL'}  {name}: {said}", flush=True)
 
         for work in CASES:
-            # (The restart ends every Jam, so the quiet one is waited for first.)
-            if work.__name__ == "a_restart" and quiet:
+            if wanted and work.__name__ not in wanted:
+                continue
+            # (These two close every line, so the quiet Jam is waited for first.)
+            if work.__name__ in ("the_proxy_away", "a_restart") and quiet:
                 await run(quiet, "a_quiet_jam")
-            if not wanted or work.__name__ in wanted:
-                await run(work(walk), work.__name__)
+                quiet = None
+            await run(work(walk), work.__name__)
+        if quiet:
+            await run(quiet, "a_quiet_jam")
         stop.set()
         meter_process.join(15)
         await run(nothing_written(walk), "nothing_written")
