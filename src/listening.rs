@@ -122,7 +122,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
         let Some(context) = online() else { return };
         ctl.confirm_action(
             "Delete your listening history?",
-            &crate::confirmation::Message::DeleteHistory { jams: ctl.ui.global::<ui::Jam>().get_offered() }.text(),
+            &what_goes(&ctl.ui),
             "Delete history",
             move |ctl| {
                 if online() != Some(context) {
@@ -155,6 +155,11 @@ pub(crate) fn end_window_thread() {
     TIMER.with(slint::Timer::stop);
     DELETE_OWNER.with_borrow_mut(|owner| *owner = None);
     READ.with_borrow_mut(|read| *read = None);
+}
+
+/// What goes with it, as far as this server has it.
+pub(crate) fn what_goes(window: &ui::MainWindow) -> String {
+    crate::confirmation::Message::DeleteHistory { jams: window.global::<ui::Jam>().get_offered() }.text()
 }
 
 pub(crate) fn dismiss(window: &ui::MainWindow) {
