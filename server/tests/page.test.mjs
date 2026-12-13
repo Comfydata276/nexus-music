@@ -367,7 +367,7 @@ test("a place that was given up offers to join, and a link that is nobody's does
     browser.closed();
     browser.pass(200_000);
     assert.equal(browser.sockets.length, 2, why);
-    assert.deepEqual(browser.kept, {}, why);
+    assert.equal("jam" in browser.kept, why === "place_gone", why);
     return browser;
   };
   const gone = back("place_gone");
@@ -384,9 +384,9 @@ test("a place that was given up offers to join, and a link that is nobody's does
 test("loaded again in the same tab it is the same guest, with nothing asked", () => {
   const kept = {};
   const before = new Browser({ kept }).joined();
-  // All that is kept: which link, and the proof. No name, nothing of the Jam.
+  // All that is kept: which link, the proof, and the name that was typed. Nothing of the Jam.
   assert.deepEqual(Object.keys(kept), ["jam"]);
-  assert.deepEqual(JSON.parse(kept.jam), { path: PATH, proof: "p1" });
+  assert.deepEqual(JSON.parse(kept.jam), { path: PATH, proof: "p1", name: "Sam" });
   void before;
   const browser = new Browser({ kept });
   assert.equal(browser.at.door.hidden, true);
@@ -408,6 +408,42 @@ test("loaded again in the same tab it is the same guest, with nothing asked", ()
   refuses.pass(2_000);
   refuses.opened();
   assert.deepEqual(refuses.line.said, [{ resume: { proof: "p1" } }]);
+});
+
+// A phone locked for longer than its place is held: back in with one press, as somebody new.
+test("one whose place is gone finds the last name in the field, loaded again or not", () => {
+  const kept = {};
+  const browser = new Browser({ kept });
+  browser.press("  Sam ");
+  assert.deepEqual(kept, {}, "nothing is kept before it is in");
+  browser.welcomed("p1", "Sam (2)");
+  const is = proof => assert.deepEqual(JSON.parse(kept.jam), { path: PATH, proof, name: "Sam" });
+  is("p1");
+  // The phone threw the page away, and it is looked at an hour later.
+  const back = new Browser({ kept });
+  back.pass(1_000);
+  back.opened();
+  back.told(no("place_gone"));
+  assert.ok(back.atDoor);
+  assert.equal(back.said, "You were away too long to keep your place. Join again.");
+  assert.equal(back.at.name.value, "Sam");
+  is(null);
+  // Thrown away once more at the door: the name is there still, and nothing is asked of the server.
+  const door = new Browser({ kept });
+  door.pass(60_000);
+  assert.ok(door.atDoor && door.sockets.length === 0);
+  assert.equal(door.at.name.value, "Sam");
+  assert.equal(new Browser({ kept, path: "/jam/" + "1b".repeat(24) }).at.name.value, "", "by another link there is none");
+  door.at.door.onsubmit({ preventDefault() {} });
+  door.opened();
+  assert.deepEqual(door.line.said, [{ join: { name: "Sam", terms: 1 } }]);
+  door.welcomed("p9");
+  is("p9");
+  door.at.leave.onclick();
+  assert.deepEqual(kept, {});
+  assert.equal(door.at.name.value, "", "who leaves leaves no name");
+  // What was kept in another shape is as nothing.
+  assert.equal(new Browser({ kept: { jam: JSON.stringify({ path: PATH, proof: null, name: 7 }) } }).at.name.value, "");
 });
 
 test("out of sight it lets go of the line after a little, and in sight again it has its place back", () => {

@@ -394,19 +394,23 @@ function draw() {
 
 // ----- Coming and going ---------------------------------------------------------------------
 
-// What the way back needs, for this tab alone, until it is closed. A browser may refuse even that.
-function keep(value) {
+// What the way back needs, for this tab alone, until it is closed: the proof, and for when the
+// place is gone the name that was typed. A browser may refuse even that.
+function keep(value, named) {
   proof = value;
   try {
-    if (value) sessionStorage.setItem("jam", JSON.stringify({ path: location.pathname, proof: value }));
+    if (value || named) sessionStorage.setItem("jam", JSON.stringify({ path: location.pathname, proof: value, name: at("name").value.trim() }));
     else sessionStorage.removeItem("jam");
   } catch { /* then it is held by the page alone */ }
 }
 
+// Puts the name back in its field, and gives the proof, if there is one.
 function held() {
   try {
     const was = JSON.parse(sessionStorage.getItem("jam"));
-    return was && was.path === location.pathname && typeof was.proof === "string" ? was.proof : null;
+    if (!was || was.path !== location.pathname) return null;
+    if (typeof was.name === "string") at("name").value = was.name;
+    return typeof was.proof === "string" ? was.proof : null;
   } catch { return null; }
 }
 
@@ -421,10 +425,13 @@ function forget() {
   if (line && line.readyState < 2) line.close();
 }
 
-// Out of the Jam, with or without a way in again.
+// Out of the Jam, with or without a way in again. One who only lost their place has their name in
+// the field still: back in is one press.
 function out(words, over) {
   forget();
-  keep(null);
+  const lost = words === OUT.place_gone || words === OUT.lost;
+  if (me && !lost) at("name").value = "";
+  keep(null, lost && proof !== null);
   stage = over ? "over" : "door";
   [me, view, art, found, late] = [null, null, null, null, null];
   [want, ask, owed] = ["", null, false];

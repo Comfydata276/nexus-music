@@ -36,7 +36,7 @@ use crate::serve::{Guarded, Refusal, Replay, Shell, answer_bytes, http1};
 
 const PAGE: &str = include_str!("page.html");
 /// The page's one script and one style, as the policy names them; a test holds them to the page.
-const SCRIPT: &str = "sha256-74pp7ysMBlxcYfPAnpQXxpFnweiZcW5YuixdhMlVa5k=";
+const SCRIPT: &str = "sha256-v/UAG875qXrnkAQDJ0y78wqU2zhhIxoYJsXHSdgnLMQ=";
 const STYLE: &str = "sha256-kY6s9cEYuNHJpY4NV9iDqv4gqEqPCONEuXjfzC44a1s=";
 
 /// The line beside Join about a Jam that is recorded, as the page has it: there, and not shown.
