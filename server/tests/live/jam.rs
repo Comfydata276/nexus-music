@@ -317,7 +317,9 @@ async fn todays_apps_read_the_new_hello_and_pass_the_word_over() {
     let mut wire = Wire::connect(rig.at, None).await;
     let head = wire.request(&format!("GET {} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n", proto::HELLO)).await;
     let body = wire.body(&head).await;
-    assert!(String::from_utf8_lossy(&body).contains(r#""jams""#));
+    // An app of before the histories looks for "jams": it finds nothing to offer.
+    let said = String::from_utf8_lossy(&body);
+    assert!(said.contains(r#""jams2""#) && !said.contains(r#""jams""#));
     let v0_41_28::Found::Backend(hello) = v0_41_28::classify(head.status, body.as_slice()) else { panic!("an app of today refuses it") };
     assert!(hello.does("accounts") && hello.does("live"), "and signs in and links as before");
 }

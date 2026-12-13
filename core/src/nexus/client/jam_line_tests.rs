@@ -80,6 +80,19 @@ fn the_opening_asks_for_jams_only_where_they_are_offered() {
     assert_eq!(headers((client, scope, open)), before[..2]);
 }
 
+/// An older server's word, or a newer one's, offers this app nothing, as this one's offers
+/// nothing to an older or a newer app: none but its own is read.
+#[test]
+fn a_server_of_another_level_offers_no_jams() {
+    assert_eq!((HAS_JAMS, crate::nexus::jam::HAD_JAMS), ("jams2", &["jams"][..]));
+    for other in ["jams", "jams3", "jams22", "jams_2"] {
+        let (mut client, _, open) = line_on(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE, other]);
+        assert!(!client.offers_jams(), "{other}");
+        let Some(LineSend::Upgrade(opening)) = client.waits_for_line(open, 1) else { panic!("upgrade grant") };
+        assert!(opening.headers.iter().all(|(name, _)| *name != JAM_HEADER), "{other}");
+    }
+}
+
 #[test]
 fn what_is_offered_is_the_last_hello_of_this_account_s_own_server() {
     let (mut client, _, _) = line_on(OFFERED);

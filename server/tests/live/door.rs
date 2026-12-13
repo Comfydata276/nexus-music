@@ -502,7 +502,7 @@ async fn every_other_route_answers_as_it_did() {
     for request in requests {
         let mut said = Vec::new();
         for rig in [&off, &on] {
-            let text = String::from_utf8_lossy(&whole(rig, request.as_bytes()).await).replace(r#","jams""#, "").replace(&rig.accounts.backend.to_hex(), "BACKEND");
+            let text = String::from_utf8_lossy(&whole(rig, request.as_bytes()).await).replace(r#","jams2""#, "").replace(&rig.accounts.backend.to_hex(), "BACKEND");
             said.push(text.split("\r\n").filter(|line| {
                 let line = line.to_ascii_lowercase();
                 !line.starts_with("date:") && !line.starts_with("x-nexus-time:") && !(request.contains("/hello") && line.starts_with("content-length:"))
