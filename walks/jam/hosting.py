@@ -733,7 +733,12 @@ async def offline_mode(h):
     await asyncio.sleep(2)
     h.opens(pc)
     h.picture(pc, "15-offline")
-    pc.press("Start a Jam")
+    pc.press("Past Jams")
+    assert pc.says("Offline mode is on"), str([row[0] for row in pc.panel()])
+    h.picture(pc, "15-offline-past")
+    pc.click((pc.panel_at()[0] + 28, pc.panel_at()[1] + 30), "Back")
+    place = pc.find("Past Jams")
+    pc.click((place[0] - 118, place[1]), "Start a Jam")   # (which is too dim to be read)
     await asyncio.sleep(1)
     h.picture(pc, "15-offline-start")
     assert not pc.says("Requests"), "a Jam begun offline"
@@ -841,6 +846,9 @@ async def the_history_of_one(h):
     assert until_true(lambda: pc.says("Past Jams"), 8)
     h.picture(pc, "7-deleted")
     same(kept(h.run), before, "nothing of it is left")
+    said = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True, check=True)
+    said = (said.stdout + said.stderr).decode().casefold()
+    assert said and not [word for word in (LONG_NAME[:12], "Copper Two", LONG_SONG[:20], link.rsplit("/", 1)[1]) if word.casefold() in said], "a guest is in the server's output"
 
     # Switched off: nothing is kept, and the page has no such line.
     pc.key("Escape")

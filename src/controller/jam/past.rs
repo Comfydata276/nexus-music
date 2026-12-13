@@ -104,6 +104,9 @@ impl Controller {
         self.let_go_of_what_is_asked();
         let turn = self.jam.past.turn.get();
         let jam = self.ui.global::<ui::Jam>();
+        if self.settings.borrow().offline {
+            return jam.set_past_trouble("Offline mode is on. Past Jams are on your server.".into());
+        }
         let Some(context) = calls::current().filter(|now| now.verified && !now.offline) else {
             return jam.set_past_trouble("Waiting for the connection to your server.".into());
         };

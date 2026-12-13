@@ -372,18 +372,26 @@ NEXUS_SLICE=<slice> walks/jam/hosting.py --windows <portable exe, built --one-ho
 
 Two copies of the app under Wine on one account, the kit's own servers with Jams on behind the proxy
 block `server/README.md` gives, and scripted guests; with `--chromium` the guests' page in browsers
-as wide as a phone too (Playwright for Python must be importable). Fourteen scenes: begun in silence,
+as wide as a phone too (Playwright for Python must be importable). Fifteen scenes: begun in silence,
 beside a paused queue, a change of album here and from the other PC, a song the music server
 refuses, the volume keys held beside five guests, the music moved away, people and links, the line
 away, the app quit, guests answered while the window asks, is dragged and is unseen, Offline mode,
-two guests with the page itself through a whole Jam, and five pages searching beside a held key. It says PASS or FAIL for each, then how long a request took to be shown and the
-busiest second on an app's line. The panel is read off the screen, so a word the reading misses
+two guests with the page itself through a whole Jam, five pages searching beside a held key, and the
+history of one Jam: seen on both PCs, deleted, and not kept once that is switched off. It says PASS or
+FAIL for each, then how long a request took to be shown and the busiest second on an app's line. The panel is read off the screen, so a word the reading misses
 fails a scene that was right: its picture is in the folder. `--keep` leaves all of it up, and the
 next call finds it; `--down` takes it away.
 
 `walks/jam/without.py --windows <portable exe> --against <an older one> --image <backend image>`
 runs both against a server that offers no Jams, and passes if nothing of a Jam is seen, sent or
 asked for and both open the line with the same headers.
+
+### The server's data brought to form 10: `walks/jam/form.py`
+
+`walks/jam/form.py --old <image of a form 9 server> --new <image>` makes a data file of 1.3 GB with the
+older server, and has the newer one change it: whole, cut off in the copy that is made first, cut off at
+sixty moments of the change itself, with no room for the copy, and the older server on the new file. It
+says how large an evening of a Jam is. It needs 6 GB of disk for a minute, and takes all of it away.
 
 ## Not covered (still a walk by an agent)
 
