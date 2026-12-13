@@ -174,8 +174,9 @@ pub fn search_progressive(
             }
             let mut next = accumulated.marked(history.as_ref().and_then(Option::as_ref));
             let page = &mut next.outside;
+            let empty = page.artists.is_empty() && page.albums.is_empty() && page.songs.is_empty();
             if listed && history.is_some() {
-                if !next.marks_ready {
+                if !empty && !next.marks_ready {
                     page.failed = true;
                     page.note = "Couldn't check your previous requests. Try again to enable requesting.".into();
                 }
@@ -185,7 +186,7 @@ pub fn search_progressive(
             } else {
                 page.note = if listed { "Checking previous requests…" } else { "Looking for more matches…" }.into();
             }
-            if page.artists.is_empty() && page.albums.is_empty() && page.songs.is_empty() {
+            if empty {
                 continue;
             }
             if next != previous {

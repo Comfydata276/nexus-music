@@ -206,3 +206,23 @@ fn progressive_final_instruction_does_not_wait_for_an_artist_picture() {
     assert_eq!(listed.outside.note, done.outside.note);
     assert!(listed.outside.note.starts_with("Request any"));
 }
+
+#[test]
+fn progressive_empty_search_keeps_the_lookup_outcome_when_history_fails() {
+    for (body, expected, failed) in [
+        (r#"{"recordings":[]}"#, "Nothing else was found beyond your library.", false),
+        ("invalid", COULD_NOT_LOOK, true),
+    ] {
+        let run = Run::new("Low Tide");
+        let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+        artists.send("[]").unwrap();
+        albums.send("[]").unwrap();
+        history.send("failed").unwrap();
+        let [songs] = run.group(["recording"]);
+        songs.send(body).unwrap();
+        let done = run.finish().unwrap();
+        assert!(!done.marks_ready);
+        assert_eq!(done.outside.note, expected);
+        assert_eq!(done.outside.failed, failed);
+    }
+}
