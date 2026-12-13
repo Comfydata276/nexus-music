@@ -129,7 +129,11 @@ impl View {
             _ => format!("Show {} songs", grouped(count)),
         };
         page.set_server_batch_lead(self.notice.lines().next().unwrap_or_default().into());
-        page.set_server_batch_notice(self.notice.as_str().into());
+        // Keep the original lead for suppressing duplicates from the queue and page.
+        // A missed batch read alone can't tell us whether Requests is down.
+        let shown = self.notice.strip_prefix(APP_UNAVAILABLE)
+            .map(|rest| format!("Couldn't update this import. Nexus Music will retry.{rest}"));
+        page.set_server_batch_notice(shown.as_deref().unwrap_or(&self.notice).into());
         page.set_server_batch_counts(counts.into());
         page.set_server_batch_button(button.into());
         page.set_server_batch_expanded(expanded);
@@ -2009,6 +2013,26 @@ mod tests {
         use super::*;
         include!("batch_c91_tests.rs");
     }
+    #[test]
+    fn c95_a_retry_is_about_this_import_and_keeps_its_rows_and_the_other_result() {
+        use slint::{ComponentHandle, Model};
+        let _events = crate::controller::test_loop::take();
+        let win = crate::ui::MainWindow::new().unwrap();
+        let page = win.global::<crate::ui::View>();
+        let mut v = View {
+            notice: format!("{APP_UNAVAILABLE}\n{APP_BATCH_ANOTHER_FINISHED}"),
+            lines: vec![Line { title: "River".into(), detail: "Waiting".into(), long_result: false }],
+            ..Default::default()
+        };
+        v.show(&page, false);
+        assert_eq!(page.get_server_batch_notice().as_str(), format!("Couldn't update this import. Nexus Music will retry.\n{APP_BATCH_ANOTHER_FINISHED}"));
+        assert_eq!(page.get_server_batch_lead().as_str(), APP_UNAVAILABLE, "suppress a duplicate from the page or queue");
+        assert_eq!(page.get_server_batch_lines().row_count(), 1);
+        v.notice = Completed::Batch.sentence().into();
+        v.show(&page, false);
+        assert_eq!(page.get_server_batch_notice().as_str(), Completed::Batch.sentence());
+    }
+
     mod c94 {
         use super::*;
         include!("batch_c94_tests.rs");
