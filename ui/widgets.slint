@@ -84,6 +84,9 @@ export component IconButton inherits Rectangle {
     in property <bool> opens-menu;
     out property <bool> has-hover: touch.has-hover;
     callback clicked;
+    // As a TextButton's: for a window that must take the keyboard back if the button goes.
+    callback keys-gained();
+    callback keys-lost();
 
     width: 32px;
     height: 32px;
@@ -111,6 +114,8 @@ export component IconButton inherits Rectangle {
             }
             return reject;
         }
+        focus-gained(reason) => { root.keys-gained(); }
+        focus-lost(reason) => { root.keys-lost(); }
     }
 
     touch := TouchArea {

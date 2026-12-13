@@ -419,13 +419,11 @@ export component MainWindow inherits Window {
             root.take-keys();
         }
     }
-    property <int> jam-rows: Jam.people.length + Jam.picks.length;
-    property <int> jam-had;
-    changed jam-rows => {
-        if self.jam-rows < self.jam-had && Jam.has-keys {
+    property <int> jam-gone: Jam.gone;
+    changed jam-gone => {
+        if Jam.has-keys {
             root.take-keys();
         }
-        self.jam-had = self.jam-rows;
     }
     property <bool> strip-there: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "");
     changed strip-there => {

@@ -51,6 +51,8 @@ export global Jam {
     in property <int> here;
     in property <[JamPerson]> people;
     in property <[JamPick]> picks;
+    // Rises when a person or a request goes from the list.
+    in property <int> gone;
     // The keyboard is on something in the panel, or on the strip.
     in-out property <bool> has-keys;
     callback opened();
@@ -328,6 +330,8 @@ component PickRow inherits Rectangle {
                 icon-size: 15px;
                 label: "Clear this request";
                 clicked => { Jam.clear(root.pick.pick); }
+                keys-gained => { Jam.has-keys = true; }
+                keys-lost => { Jam.has-keys = false; }
             }
         }
     }

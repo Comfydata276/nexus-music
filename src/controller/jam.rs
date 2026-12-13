@@ -340,11 +340,9 @@ impl Controller {
             jam.set_link(now.link.clone().unwrap_or_default().into());
             jam.set_code(now.link.as_deref().and_then(code).unwrap_or_default());
         }
-        if now.people != before.people {
-            same_rows(&self.jam.people, people_rows(&now.people));
-        }
-        if now.picks != before.picks {
-            same_rows(&self.jam.picks, pick_rows(&now.picks));
+        let gone = now.people != before.people && same_rows(&self.jam.people, people_rows(&now.people));
+        if now.picks != before.picks && same_rows(&self.jam.picks, pick_rows(&now.picks)) || gone {
+            jam.set_gone(jam.get_gone().wrapping_add(1));
         }
         if !now.on && before.on {
             jam.set_pane(SHARE);
@@ -395,21 +393,24 @@ fn apart(name: &str) -> (&str, &str) {
 }
 
 /// Makes `model` read as `rows`, leaving those that are the same where they are: the keyboard
-/// stays on the row it is on.
-fn same_rows<T: PartialEq + Clone + 'static>(model: &VecModel<T>, rows: Vec<T>) {
-    let mut at = 0;
+/// stays on the row it is on. Whether any went.
+fn same_rows<T: PartialEq + Clone + 'static>(model: &VecModel<T>, rows: Vec<T>) -> bool {
+    let (mut at, mut gone) = (0, false);
     for row in &rows {
         while model.row_data(at).is_some_and(|there| there != *row && !rows[at.min(rows.len())..].contains(&there)) {
             model.remove(at);
+            gone = true;
         }
         if model.row_data(at).as_ref() != Some(row) {
             model.insert(at, row.clone());
         }
         at += 1;
     }
+    gone |= model.row_count() > rows.len();
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
+    gone
 }
 
 /// The link as a code to be read by a phone's camera, drawn here.
@@ -837,6 +838,81 @@ mod tests {
     }
 
     // ----- In the window ---------------------------------------------------------------------
+
+    /// What had the keyboard goes: the window has it back, and its shortcuts work unclicked.
+    #[test]
+    fn the_keyboard_comes_back_when_a_requests_row_goes() {
+        use slint::platform::{Key, WindowEvent};
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-keys")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let jam = ctl.ui.global::<ui::Jam>();
+        ctl.wire_jam();
+        let window = ctl.ui.window();
+        window.set_size(slint::LogicalSize::new(1143.0, 746.0));
+        ctl.ui.show().unwrap();
+        ctl.ui.global::<ui::App>().set_signed_in(true);
+        let (cleared, toggled) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (clears, toggles) = (cleared.clone(), toggled.clone());
+        jam.on_clear(move |_| clears.set(clears.get() + 1));
+        ctl.ui.global::<ui::Player>().on_toggle(move || toggles.set(toggles.get() + 1));
+        let settle = || {
+            window.take_snapshot().unwrap();
+            slint::platform::update_timers_and_animations();
+        };
+        let key = |text: slint::SharedString| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+            settle();
+        };
+        let pick = |at: u8| crate::jam::Pick { pick: SongId::from_bytes([at; 16]), title: format!("Glass Lantern {at}"), artist: "Juniper Static".into(), by: "Jo".into() };
+        let show = |picks: &[crate::jam::Pick]| {
+            if same_rows(&ctl.jam.picks, pick_rows(picks)) {
+                jam.set_gone(jam.get_gone() + 1);
+            }
+            settle();
+        };
+        (jam.set_offered(true), jam.set_on(true), jam.set_open(true), jam.set_pane(2));
+        // The keyboard on the cross of the first request: past End and the three pieces.
+        let to_a_cross = || {
+            jam.set_open(true);
+            show(&[pick(1), pick(2)]);
+            ctl.ui.global::<ui::App>().set_main_focus(ctl.ui.global::<ui::App>().get_main_focus() + 1);
+            settle();
+            let tabs = (0..200).find(|_| { key(Key::Tab.into()); jam.get_has_keys() });
+            assert!(tabs.is_some(), "the panel is never come to");
+            (0..4).for_each(|_| key(Key::Tab.into()));
+            let before = cleared.get();
+            key(Key::Return.into());
+            assert_eq!(cleared.get(), before + 1, "on a cross");
+        };
+        let works = |what: &str| {
+            let before = toggled.get();
+            key(" ".into());
+            assert_eq!(toggled.get(), before + 1, "Space, {what}");
+            key(Key::Escape.into());
+            assert!(!jam.get_open(), "Escape, {what}");
+        };
+        to_a_cross();
+        show(&[pick(2)]);
+        works("after it was cleared here, or taken back by its guest");
+        // One goes and another comes in the same moment.
+        to_a_cross();
+        show(&[pick(2), pick(3)]);
+        works("after its row was another's");
+        to_a_cross();
+        key(Key::Escape.into());
+        assert!(!jam.get_open());
+        works("after Escape on the cross");
+        // And a row that stays keeps it.
+        to_a_cross();
+        show(&[pick(1), pick(2), pick(3)]);
+        let before = cleared.get();
+        key(" ".into());
+        assert_eq!(cleared.get(), before + 1);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// With a server that offers none, nothing of Jams can be drawn, whatever else is set; and
     /// with one that does, each piece of the panel is drawn at the sizes a laptop has.
