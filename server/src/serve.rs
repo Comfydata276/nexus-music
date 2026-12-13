@@ -52,7 +52,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use axum::Router;
@@ -550,17 +550,18 @@ async fn connection(
                 };
                 let shown = check.map_or(Shown::NoOne, |(_, shown)| shown);
                 let released = Arc::new(Notify::new());
+                let given_up = stream.given_up();
                 let service = {
                     let released = released.clone();
                     let admit = shell.admit.clone();
                     let backend = shell.response_backend.clone();
                     hyper::service::service_fn(move |request| {
                         let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
-                        let backend = backend.clone();
+                        let (backend, given_up) = (backend.clone(), given_up.clone());
                         let (opening, asks) = (account::RequestHead { speaks: opening.0.speaks, restore: opening.0.restore }, opening.1);
                         async move {
                             let mut response = match hash {
-                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released, asks)).await,
+                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, (released, given_up), asks)).await,
                                 None => session_response(crate::accounts::session::refused(
                                     account::Refusal::NotSignedIn(account::NotSignedIn::SessionEnded),
                                 )),
@@ -875,12 +876,39 @@ impl AsyncWrite for Replay {
 pub(crate) struct Guarded {
     stream: TcpStream,
     stalled: Option<Pin<Box<Sleep>>>,
+    given_up: GivenUp,
     shell: Arc<Shell>,
+}
+
+/// For whoever writes to a [`Guarded`] and stops waiting for one write without giving up the
+/// connection: the next write is then given the whole of its time, and not what that one left.
+#[derive(Clone, Default)]
+pub(crate) struct GivenUp(Arc<AtomicBool>);
+
+impl GivenUp {
+    pub(crate) fn say(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Guarded {
     fn new(stream: TcpStream, shell: Arc<Shell>) -> Self {
-        Guarded { stream, stalled: None, shell }
+        Guarded { stream, stalled: None, given_up: GivenUp::default(), shell }
+    }
+
+    /// Bound what the system holds of what is written here and not yet taken. The bound is the
+    /// connection's own, so it is set by a second handle, which tokio has the means for.
+    pub(crate) fn hold_at_most(&self, bytes: u32) {
+        #[cfg(unix)]
+        if let Ok(same) = std::os::fd::AsFd::as_fd(&self.stream).try_clone_to_owned() {
+            let _ = tokio::net::TcpSocket::from_std_stream(same.into()).set_send_buffer_size(bytes);
+        }
+        #[cfg(not(unix))]
+        let _ = bytes;
+    }
+
+    fn given_up(&self) -> GivenUp {
+        self.given_up.clone()
     }
 
     fn watch<T>(&mut self, done: Poll<io::Result<T>>, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
@@ -890,6 +918,9 @@ impl Guarded {
                 Poll::Ready(done)
             }
             Poll::Pending => {
+                if self.given_up.0.swap(false, Ordering::Relaxed) {
+                    self.stalled = None;
+                }
                 let stalled = self.stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_DEADLINE)));
                 match stalled.as_mut().poll(cx) {
                     Poll::Ready(()) => {

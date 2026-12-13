@@ -95,6 +95,8 @@ struct Queue {
     writing_jam: usize,
     /// What has been written of them since a frame was last read.
     jam_unheard: usize,
+    /// One of them could not be written, and part of it may wait in the socket still.
+    jam_stuck: bool,
     /// When a frame was last read on the line.
     heard: Option<Instant>,
 }
@@ -199,6 +201,7 @@ impl Mailbox {
                     }
                     let unheard = queue.jam_unheard;
                     if queue.word.is_none()
+                        && !queue.jam_stuck
                         && let Some(frame) = queue.jam.pop_front_if(|frame| unheard + frame.text.len() <= HOST_UNHEARD_MAX)
                     {
                         queue.jam_unheard += frame.text.len();
@@ -214,8 +217,9 @@ impl Mailbox {
     pub(super) fn sent(&self) {
         let mut queue = self.queue();
         if std::mem::take(&mut queue.writing_word) {
-            queue.word_written = true;
+            (queue.word_written, queue.jam_stuck) = (true, false);
         } else if let Some(bytes) = queue.writing.take() {
+            queue.jam_stuck = false;
             queue.bytes = queue.bytes.saturating_sub(bytes);
             queue.said_first = true;
             queue.recover_notice();
@@ -296,12 +300,12 @@ impl Mailbox {
     }
 
     /// Whether what is being written, and will not go, is a Jam message. No other goes until
-    /// the line is heard from.
+    /// one of the line's own has been written whole, and what is left of this one before it:
+    /// the WebSocket keeps room for the rest of one, and another that will not go either would
+    /// fail the line, however lately it was heard from.
     pub(super) fn jam_is_stuck(&self) -> bool {
         let mut queue = self.queue();
-        if queue.writing_jam != 0 {
-            queue.jam_unheard = HOST_UNHEARD_MAX;
-        }
+        queue.jam_stuck |= queue.writing_jam != 0;
         queue.writing_jam != 0
     }
 
@@ -443,12 +447,13 @@ mod tests {
         assert!(output.jam_is_stuck(), "it is the Jam's that is being written");
         output.sent();
         assert_eq!(written(&output).await, b"", "nothing more of the Jam's behind one that would not go");
+        output.heard(Instant::now());
+        assert_eq!(written(&output).await, b"", "though it is heard from");
         output.push(OutputKind::Other, text(b'.', 8));
         assert_eq!(output.next().await[0], b'.');
         assert!(!output.jam_is_stuck());
         output.sent();
-        output.heard(Instant::now());
-        assert_eq!(written(&output).await, b"123");
+        assert_eq!(written(&output).await, b"123", "what was left has gone, and the rest goes on");
     }
 
     #[tokio::test]
