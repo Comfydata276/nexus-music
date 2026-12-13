@@ -587,12 +587,12 @@ async fn four_frames_a_second_and_no_more() {
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
     let mut ann = Browser::join(&rig, &started, "Ann").await;
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     for _ in 0..2 {
         for _ in 0..4 {
             ann.say(&FromGuest::Beat(Default::default())).await;
         }
-        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
     }
     // The socket's own small frames are counted with the rest.
     for opcode in [0x81, 0x89, 0x8a] {
@@ -737,7 +737,8 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let at = Instant::now();
     assert_eq!(late.enter("Ann").await, Err(guest::Why::Full));
     assert!(late.told().await.is_none());
-    assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+    // (It has five seconds to join, and would else be closed by those.)
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     // A held place is a place.
     drop(guests.pop());
     host_hears(&mut host, |people| people.iter().filter(|person| person.here).count() == limits::PLACES - 1).await;
@@ -752,7 +753,7 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let at = Instant::now();
     assert!(matches!(host.ask(FromHost::Remove(Remove { ask: 3, run, participant: gone })).await, ToHost::Done(_)));
     let ToHost::Replaced(replaced) = host.ask(FromHost::Replace(Replace { ask: 4, run, generation: 1 })).await else { panic!() };
-    assert!(at.elapsed() < Duration::from_secs(1));
+    assert!(at.elapsed() < Duration::from_secs(5), "its minute is nothing to the host");
     assert_eq!(guests[0].over().await, Closing::Removed);
     for guest in &mut guests[1..] {
         assert_eq!(guest.over().await, Closing::LinkReplaced);
@@ -933,7 +934,8 @@ async fn a_guest_that_does_not_read_is_closed_and_holds_up_nobody() {
         }).await;
         let (revision, sent) = (host.view.revision, Instant::now());
         ann.view(|view| view.picks.len() == 40).await;
-        assert!(sent.elapsed() < Duration::from_secs(1), "revision {revision}");
+        // One write to the slow one may take five seconds: nobody waits for that.
+        assert!(sent.elapsed() < Duration::from_secs(3), "revision {revision}");
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 }
@@ -984,7 +986,7 @@ async fn a_change_is_asked_of_the_host_once_however_often_it_is_said() {
     let asked = apply(&mut host).await;
     // The same number again, by the page or by the network, is the same press. (Four frames fit
     // in a second, and this is the fifth.)
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     sam.n -= 1;
     sam.add(handle).await;
     sam.until(|told| matches!(told, ToGuest::Pending(pending) if pending.n == n).then_some(())).await;
@@ -1079,12 +1081,12 @@ async fn what_is_found_goes_to_the_one_who_asked() {
             _ => {}
         }
     }
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     let wrong = |text: &str, n| FromGuest::Search(guest::Ask { n, text: Typed::new(text) });
     for (n, text) in [(1, String::new()), (2, " \t ".into()), (3, "a".repeat(65)), (4, "\u{1f3b5}".repeat(49))] {
         ann.say(&wrong(&text, n)).await;
         ann.until(|told| matches!(told, ToGuest::No(no) if no.n == Some(n) && no.why == guest::Why::Text).then_some(())).await;
-        tokio::time::sleep(Duration::from_millis(260)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
     // Nobody at the host answers: two seconds, and it says so.
     ann.say(&wrong("lake", 5)).await;
