@@ -213,8 +213,10 @@ impl Rig {
         self.try_join(name).expect("joined")
     }
 
-    /// Search, and have the host answer with these handles.
+    /// Search, and have the host answer with these handles. It takes a moment, as all that a
+    /// person does: the host is asked only so much in a second.
     fn found(&mut self, guest: &mut Guest, handles: &[u8]) -> Vec<ToGuest> {
+        self.now += 400;
         let query = self.search(guest, "anything").expect("a search at the host");
         let found = Upto::new(handles.iter().map(|number| Song { handle: handle(*number), title: shown("Found"), artist: shown("Band") }).collect());
         let library = self.view.library;
@@ -280,6 +282,7 @@ impl Rig {
     /// One song from search to list.
     fn pick(&mut self, guest: &mut Guest, number: u8) -> SongId {
         self.found(guest, &[number]);
+        self.now += 400;
         assert!(matches!(self.add(guest, number)[0], ToGuest::Pending(_)));
         let applies = self.applies();
         self.do_it(applies.last().expect("sent to the host"));

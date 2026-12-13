@@ -162,6 +162,7 @@ fn an_end_is_final_before_anybody_is_told() {
     let (mut first, mut second) = (rig.join("Sam"), rig.join("Ann"));
     rig.found(&mut first, &[1]);
     rig.found(&mut second, &[2]);
+    rig.pass(1_000, true);
     rig.add(&mut first, 1);
     rig.add(&mut second, 2);
     let applies = rig.applies();
@@ -322,8 +323,9 @@ fn a_quiet_jam_ends_after_fifteen_minutes_whatever_is_added() {
     let mut rig = Rig::starting(Who { seat: Some(quiet), ..who(1) }, waiting_view());
     let until = 700_000 + QUIET_MS;
     let mut guest = rig.join("Sam");
-    rig.pass(until - rig.now - 1, true);
+    rig.pass(until - rig.now - 801, true);
     rig.pick(&mut guest, 1);
+    assert_eq!(rig.now, until - 1);
     rig.fact(Fact::Seat(Some(Seat { quiet_since: Some(1_500_000), ..seat(1, 1, false) })));
     assert!(rig.live());
     rig.pass(1, true);
@@ -415,6 +417,7 @@ fn one_removed_is_gone_by_every_way_in() {
     let pick = rig.pick(&mut guest, 1);
     rig.found(&mut guest, &[1]);
     rig.found(&mut other, &[2]);
+    rig.pass(1_000, true);
     rig.seen.clear();
     rig.add(&mut other, 2);
     rig.withdraw(&mut guest, pick);

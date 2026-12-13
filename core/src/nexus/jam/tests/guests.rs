@@ -128,6 +128,7 @@ fn a_guest_takes_back_its_own_and_nothing_else() {
     let (mut sam, mut copy) = (rig.join("Sam"), rig.join("Sam"));
     let pick = rig.pick(&mut sam, 1);
     let other = rig.pick(&mut copy, 2);
+    rig.pass(1_000, true);
     rig.seen.clear();
     assert_eq!(outcomes(&rig.withdraw(&mut copy, pick)), [Outcome::NotYours]);
     assert_eq!(rig.applies().len(), 0);
@@ -196,6 +197,7 @@ fn a_search_is_answered_once_to_its_own_guest() {
     assert_eq!(matches(&mut rig, second, Some(vec![3])), []);
     assert_eq!(matches(&mut rig, 99, Some(vec![3])), []);
 
+    rig.pass(1_000, true);
     let third = rig.search(&mut sam, "three").unwrap();
     assert_eq!(noes(&matches(&mut rig, third, None)), [(guest::Why::SearchUnavailable, Some(3))]);
 
@@ -339,6 +341,7 @@ fn changes_go_to_the_host_one_at_a_time_in_order() {
     for (number, guest) in guests.iter_mut().enumerate() {
         rig.found(guest, &[number as u8 + 1]);
     }
+    rig.pass(1_000, true);
     rig.seen.clear();
     let mut said = Vec::new();
     for (number, guest) in guests.iter_mut().enumerate() {
@@ -349,6 +352,7 @@ fn changes_go_to_the_host_one_at_a_time_in_order() {
     for participant in 1..=9 {
         let applies = rig.applies();
         assert_eq!(applies.iter().map(|apply| apply.participant).collect::<Vec<_>>(), [participant]);
+        rig.pass(400, true);
         rig.do_it(&applies[0]);
     }
     assert_eq!((rig.applies().len(), rig.view.picks.len()), (0, 9));

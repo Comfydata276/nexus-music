@@ -17,6 +17,11 @@ pub const SLOT_FRAMES: usize = 16;
 pub const SLOT_BYTES: usize = 64 * 1024;
 /// What the app may send a second, after its ordinary frames.
 pub const HOST_FRAMES_PER_SECOND: usize = 2;
+/// What the server asks of the host in any second, each of which the app answers with a frame
+/// more. With the two above that is five; a device whose volume keys are held from another
+/// sends at most fifteen of its own (`docs/applied-player-phone-contract.md`), and the line is
+/// closed at the twenty-first.
+pub const HOST_ASKED_PER_SECOND: usize = 3;
 
 // The guest socket.
 pub const FROM_GUEST_MAX: usize = 2 * 1024;
@@ -104,12 +109,22 @@ impl Window {
         Self { limit, span, times: VecDeque::new() }
     }
 
-    /// Whether one more would be taken now.
-    pub fn open(&mut self, now: Time) -> bool {
+    /// How many more would be taken now.
+    pub fn left(&mut self, now: Time) -> usize {
         while self.times.front().is_some_and(|at| now.saturating_sub(*at) >= self.span) {
             self.times.pop_front();
         }
-        self.times.len() < self.limit
+        self.limit.saturating_sub(self.times.len())
+    }
+
+    /// Whether one more would be taken now.
+    pub fn open(&mut self, now: Time) -> bool {
+        self.left(now) > 0
+    }
+
+    /// When there is next room, if at the last look there was none.
+    pub fn opens(&self) -> Option<Time> {
+        self.times.front().filter(|_| self.times.len() >= self.limit).map(|at| at + self.span)
     }
 
     pub fn take(&mut self, now: Time) -> bool {

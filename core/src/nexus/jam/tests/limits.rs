@@ -309,3 +309,67 @@ fn made_up_ways_back_do_not_shut_a_jam() {
     let conn = rig.open().unwrap();
     assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[0], ToGuest::No(no) if no.why == guest::Why::Busy), "a real one is counted as before");
 }
+
+/// What the server asks of the host it must answer on a line that allows so many messages a
+/// second: however many guests press at once, the host is asked three things in any second.
+#[test]
+fn the_host_is_never_asked_more_than_it_may_answer() {
+    let mut rig = Rig::new();
+    let mut guests: Vec<Guest> = (0..PLACES).map(|number| rig.join(&format!("Guest {number}"))).collect();
+    for guest in guests.iter_mut().take(8) {
+        rig.found(guest, &[1]);
+        rig.now += 300;
+    }
+    rig.now += 2_000;
+    rig.seen.clear();
+    // The worst of it: a host that answers at once, so that nothing but the rule holds it.
+    let (mut asked, mut added, mut busy) = (Vec::new(), 0, 0);
+    let from = rig.now;
+    for step in 0..40 {
+        if step == 0 {
+            for guest in guests.iter_mut().take(8) {
+                assert!(matches!(rig.add(guest, 1)[0], ToGuest::Pending(_)));
+            }
+        }
+        for guest in guests.iter_mut().skip(8).take(4) {
+            if step % 4 == 0 {
+                rig.search(guest, "anything");
+            }
+        }
+        loop {
+            let seen = std::mem::take(&mut rig.seen);
+            let mut more = false;
+            for effect in seen {
+                match effect {
+                    Effect::Host { say: ToHost::Apply(apply), .. } => {
+                        (more, _) = (true, asked.push(rig.now));
+                        rig.do_it(&apply);
+                    }
+                    Effect::Host { say: ToHost::Search(search), .. } => {
+                        (more, _) = (true, asked.push(rig.now));
+                        let (run, query, library) = (rig.run, search.query, rig.view.library);
+                        rig.host(FromHost::Matches(app::Matches { run, query, library, found: Some(Upto::none()) }));
+                    }
+                    Effect::Guests { say: ToGuest::Result(result), .. } => {
+                        assert_eq!(result.outcome, Outcome::Added);
+                        added += 1;
+                    }
+                    Effect::Guests { say: ToGuest::No(no), .. } => {
+                        assert_eq!(no.why, guest::Why::Busy);
+                        busy += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        rig.pass(100, true);
+    }
+    for (index, at) in asked.iter().enumerate() {
+        assert!(asked[index..].iter().take_while(|later| **later < at + 1_000).count() <= HOST_ASKED_PER_SECOND, "from {}: {asked:?}", at - from);
+    }
+    assert_eq!(added, 8, "every song is added, in its turn");
+    assert!(busy > 0, "a search past it is told so at once");
+}

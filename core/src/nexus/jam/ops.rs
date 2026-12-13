@@ -129,6 +129,11 @@ impl Changes {
         self.waiting.push_back(Waiting { from, change, until: now + CHANGE_WITHIN_MS });
     }
 
+    /// Whether one waits that nothing is before.
+    pub fn ready(&self) -> bool {
+        self.out.is_none() && !self.waiting.is_empty()
+    }
+
     /// The next to try, if none is out.
     pub fn next(&mut self) -> Option<Waiting> {
         if self.out.is_some() { None } else { self.waiting.pop_front() }

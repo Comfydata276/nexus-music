@@ -82,8 +82,15 @@ that did not ask, the frame is one the server cannot read, as it was before Jams
 
 Jam frames have the line's lowest place: in the server they are written only when no host word
 and no ordinary frame waits, from a slot of their own (16 frames, 64 KiB) that takes nothing from
-the ordinary mailbox. The app sends at most two a second, after its ordinary frames, and only its
-newest unsent `publish`.
+the ordinary mailbox.
+
+**From the app, Jam frames and ordinary ones share one allowance: twenty a second, and the line is
+closed at the twenty-first with no ten seconds to come back.** So the app sends at most two Jam
+frames a second of its own, after its ordinary frames, and only its newest unsent `publish`; and
+one answer to each `apply` and `search`, of which the server sends at most three in any second.
+With held volume keys (fifteen ordinary frames at the most) that is the whole twenty, so the app
+also counts what it sends, and holds Jam frames back while the last second has had sixteen: an
+answer may wait, as a change has five seconds and a search two. Changes wait their turn for that, and go before searches; a search past it is answered `busy`.
 
 ### The host says
 
@@ -245,7 +252,7 @@ rising sequence of its own.
 | Scope | Limit |
 |---|---|
 | Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
-| Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out |
+| Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts, 120 joins, 240 changes and 180 searches a minute |
 | Times | change 5 s; search 2 s; join 5 s after the opening; guest silent 60 s; way back 2 minutes; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |

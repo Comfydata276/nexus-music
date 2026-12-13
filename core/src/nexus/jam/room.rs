@@ -66,6 +66,8 @@ pub(super) struct Room {
     searches: Searches,
     changes_rate: Window,
     searches_rate: Window,
+    /// What the host has been asked in the last second.
+    asked: Window,
     shown: u64,
     shown_as: (State, bool),
     show: bool,
@@ -116,6 +118,7 @@ impl Room {
             searches: Searches::default(),
             changes_rate: Window::new(CHANGES_PER_MINUTE, MINUTE),
             searches_rate: Window::new(SEARCHES_PER_MINUTE, MINUTE),
+            asked: Window::new(HOST_ASKED_PER_SECOND, 1_000),
             shown: 0,
             shown_as: (State::Changing, false),
             show: false,
@@ -225,7 +228,8 @@ impl Room {
 
     pub fn due(&self, now: Time) -> Time {
         let back = self.members.values().filter_map(|member| member.until);
-        [Some(self.life.due(now)), self.changes.due(), self.searches.due()].into_iter().flatten().chain(back).min().unwrap_or(Time::MAX)
+        let next = self.asked.opens().filter(|_| self.changes.ready());
+        [Some(self.life.due(now)), self.changes.due(), self.searches.due(), next].into_iter().flatten().chain(back).min().unwrap_or(Time::MAX)
     }
 
     pub fn mine(&self, now: Time) -> app::Mine {
@@ -587,9 +591,10 @@ impl Room {
         }
     }
 
-    /// Send the next change that can still be made, if none is out.
+    /// Send the next change that can still be made, if none is out and the host has been asked
+    /// little enough.
     fn pump(&mut self, turn: &mut Turn<'_>) {
-        while let Some(Waiting { from, change, until }) = self.changes.next() {
+        while self.asked.open(turn.now) && let Some(Waiting { from, change, until }) = self.changes.next() {
             let asked = match &change {
                 Change::Add(add) => Asked::Add(add.handle),
                 Change::Withdraw(withdraw) => Asked::Withdraw(withdraw.pick),
@@ -597,6 +602,7 @@ impl Room {
             let name = self.credits.get(&from.participant).cloned();
             match (self.fit_change(from.participant, asked, turn.now), name) {
                 (Ok(_), Some(name)) if turn.now < until => {
+                    self.asked.take(turn.now);
                     let op = self.changes.send(Waiting { from, change: change.clone(), until });
                     self.host(turn, ToHost::Apply(app::Apply {
                         run: self.run,
@@ -645,10 +651,13 @@ impl Room {
             if frozen || !self.view.search {
                 break 'checks guest::Why::SearchUnavailable;
             }
-            if self.searches.full() || !self.searches_rate.open(now) || !counters.searches.take(now) {
+            // A change that waits for the host goes before any search.
+            let asked = self.asked.left(now) <= usize::from(self.changes.ready());
+            if self.searches.full() || asked || !self.searches_rate.open(now) || !counters.searches.take(now) {
                 break 'checks guest::Why::Busy;
             }
             self.searches_rate.take(now);
+            self.asked.take(now);
             let query = self.searches.send(participant, n, self.generation, now);
             self.host(turn, ToHost::Search(app::Search {
                 run: self.run, query, generation: self.generation, participant, text, within_ms: SEARCH_WITHIN_MS,
