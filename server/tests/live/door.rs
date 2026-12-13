@@ -805,6 +805,7 @@ async fn a_flood_of_links_that_are_nobodys_keeps_no_guest_from_coming_back() {
 #[tokio::test]
 async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
     let rig = Rig::with_jams("door-silent-openings", &[1]).await;
+    rig.jams().stop_the_clock();
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
     let sam = Browser::join(&rig, &started, "Sam").await;
@@ -816,7 +817,7 @@ async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
         held.push(Browser::open(&rig, started.link.invitation()).await);
     }
     connected(&rig, limits::OPENINGS).await;
-    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
+    rig.jams().later(limits::OPENING_KEPT_MS);
     let back = Browser::resume(&rig, &started, proof).await.expect("its place");
     assert_eq!(held[0].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
@@ -828,6 +829,7 @@ async fn openings_that_say_nothing_keep_no_guest_from_coming_back() {
 #[tokio::test]
 async fn openings_that_will_not_go_hold_no_room() {
     let rig = Rig::with_jams("door-lingering", &[1]).await;
+    rig.jams().stop_the_clock();
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
     let sam = Browser::join(&rig, &started, "Sam").await;
@@ -839,7 +841,7 @@ async fn openings_that_will_not_go_hold_no_room() {
         held.push(wire);
     }
     // And once the eight have had their moment, whoever comes is let in.
-    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
+    rig.jams().later(limits::OPENING_KEPT_MS);
     Browser::join(&rig, &started, "Ann").await;
     assert_eq!(rig.jams().here(), 1 + limits::OPENINGS);
     drop((sam, held));
@@ -890,6 +892,7 @@ async fn host_hears(host: &mut JamHost, wanted: impl Fn(&[app::Person]) -> bool)
 #[tokio::test]
 async fn eight_openings_and_sixty_four_guests_over_all_jams() {
     let rig = Rig::with_jams("door-all", &[1, 1, 1, 1]).await;
+    rig.jams().stop_the_clock();
     let (mut hosts, mut runs) = (Vec::new(), Vec::new());
     for index in 0..4 {
         let mut host = rig.open_jam(index).await;
@@ -901,7 +904,7 @@ async fn eight_openings_and_sixty_four_guests_over_all_jams() {
         openings.push(Browser::open(&rig, runs[index % 4].link.invitation()).await);
     }
     // A ninth takes the place of the first of its own Jam.
-    tokio::time::sleep(Duration::from_millis(limits::OPENING_KEPT_MS)).await;
+    rig.jams().later(limits::OPENING_KEPT_MS);
     let ninth = Browser::open(&rig, runs[3].link.invitation()).await;
     assert_eq!(openings[3].over().await, Closing::TooSlow);
     assert_eq!(rig.jams().here(), limits::OPENINGS);
