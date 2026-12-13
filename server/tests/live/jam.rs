@@ -649,13 +649,17 @@ async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
         }
         guests
     };
-    let (mut heard, mut searches, mut worst) = (0u8, 0, Duration::ZERO);
+    let (mut heard, mut searches, mut worst) = (0u8, [0; 2], Duration::ZERO);
     for turn in 0..40u8 {
         let sent = Instant::now();
         phone.client(peer(place, turn, 40)).await.unwrap();
+        // Each twice a second and no more: four messages a second are all a guest may send.
         for (index, guest) in guests.iter().enumerate() {
-            guest.line.say(FromGuest::Search(guest::Ask { n: u64::from(turn) + 1, text: Typed::new(&format!("song {index}")) }));
-            guest.line.say(FromGuest::Read(guest::Read { n: None }));
+            match (usize::from(turn) + index) % 12 {
+                0 => guest.line.say(FromGuest::Search(guest::Ask { n: u64::from(turn) + 1, text: Typed::new(&format!("song {index}")) })),
+                6 => guest.line.say(FromGuest::Read(guest::Read { n: None })),
+                _ => {}
+            }
         }
         loop {
             match host.line.wire.frame().await.unwrap() {
@@ -665,17 +669,22 @@ async fn held_volume_keys_lose_nothing_to_a_busy_jam() {
                     heard += 1;
                     break;
                 }
-                ServerFrame::Jam(message) => searches += u32::from(matches!(ToHost::read(message.bytes()), Ok(ToHost::Search(_)))),
+                ServerFrame::Jam(message) => if let Ok(ToHost::Search(search)) = ToHost::read(message.bytes()) {
+                    searches[usize::from(turn >= 20)] += 1;
+                    let (run, library) = (host.run(), host.view.library);
+                    host.say(&FromHost::Matches(Matches { run, query: search.query, library, found: Some(Upto::none()) })).await;
+                },
                 _ => {}
             }
         }
         tokio::time::sleep(Duration::from_millis(55)).await;
     }
     assert_eq!(heard, 40);
-    // (Three a second is the most a host is asked, and one that answers none has four out.)
-    assert!(searches >= 3, "the Jam was served too: {searches}");
+    // Three a second is the most a host is asked: the first three alone would say nothing of
+    // how the Jam fares beside the keys.
+    assert!(searches[0] >= 3 && searches[1] >= 3, "the Jam was served too: {searches:?}");
     assert!(worst < Duration::from_millis(500), "{worst:?}");
-    println!("held keys: worst {worst:?} from phone to host, beside {searches} searches");
+    println!("held keys: worst {worst:?} from phone to host, beside {searches:?} searches");
     assert!(rig.registry().is_current(rig.devices[0].account, rig.devices[0].device, place));
 }
 
