@@ -2473,11 +2473,11 @@ impl Controller {
 
         self.invalidate("search:");
         self.invalidate("outside-");
-        let card = offers.offered(album).as_ref().map(pages::request_card);
+        let mut subtitle = offers.offered(album).as_ref().map(|o| pages::request_card(o).subtitle);
         if let Some(whole) = self.search_whole.borrow_mut().as_mut() {
-            pages::mark_search_album(whole, album, requested, card.as_ref());
+            subtitle = pages::mark_search_album(whole, album, requested, subtitle.as_deref());
         }
-        pages::mark_search_album(&mut self.page.borrow_mut(), album, requested, card.as_ref());
+        let subtitle = pages::mark_search_album(&mut self.page.borrow_mut(), album, requested, subtitle.as_deref());
 
         let view = self.ui.global::<ui::View>();
         let rows = view.get_offers();
@@ -2487,11 +2487,11 @@ impl Controller {
                 rows.set_row_data(index, row);
             }
         }
-        if let Some(card) = card {
+        if let Some(subtitle) = subtitle {
             for shelf in view.get_tail().iter() {
                 for (index, mut row) in shelf.cards.iter().enumerate() {
                     if row.kind == ui::CardKind::Request && row.id == album {
-                        row.subtitle = card.subtitle.as_str().into();
+                        row.subtitle = subtitle.as_str().into();
                         row.requested = requested;
                         shelf.cards.set_row_data(index, row);
                     }
@@ -6702,6 +6702,31 @@ fn outside_search_back_during_first_paint_starts_a_new_lookup_and_finishes() {
     assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == "rain"));
     assert!(!page.offers_retry && !page.offers_note.starts_with("Looking"));
     assert!(!cached_first_paint, "the unfinished first paint was offered to Back");
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn outside_search_updates_the_visible_song_and_its_sketch_card_without_a_lidarr_offer() {
+    let _event_loop = test_loop::take();
+    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("sketch-card")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search("Low Tide".into()), scroll: 0. });
+    let mut page = PageData { outside_search: Some(Default::default()), ..Default::default() };
+    page.outside_search.as_mut().unwrap().marks_ready = true;
+    page.offers.push(pages::OfferData { album: "r".into(), artist_name: "Skies".into(), ..Default::default() });
+    page.tail.push(pages::ShelfData {
+        title: "Albums".into(),
+        cards: vec![CardData { kind: Kind::Request, id: "r".into(), title: "Rain".into(), subtitle: "Skies".into(), ..Default::default() }],
+        ..Default::default()
+    });
+    ctl.apply_page(page, 0.);
+    let view = ctl.ui.global::<ui::View>();
+    let cards = view.get_tail().row_data(1).unwrap().cards;
+    ctl.album_request_changed(&nexus_core::lidarr::Offers::new(), "r", true);
+    assert!(view.get_offers().row_data(0).unwrap().requested);
+    assert!(cards.row_data(0).unwrap().requested);
+    assert_eq!(cards.row_data(0).unwrap().subtitle, "Skies • Requested");
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(folder);
 }

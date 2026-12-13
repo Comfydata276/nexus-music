@@ -148,6 +148,9 @@ pub struct OfferData {
     /// The first artist credited: Lidarr's name for them, and what they're called.
     pub artist_id: String,
     pub artist_name: String,
+    /// Restore a song-derived album's label after a cancellation.
+    #[serde(skip)]
+    pub year: String,
     /// E.g. "…Something to Be • 2005".
     pub about: String,
     pub cover: String,
@@ -494,20 +497,27 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
 }
 
 /// Update the search rows that represent an album whose request just changed.
-pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, card: Option<&CardData>) {
+pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, subtitle: Option<&str>) -> Option<String> {
     if let Some(state) = &mut page.outside_search {
         state.changed(album, requested);
     }
     for offer in page.offers.iter_mut().filter(|offer| offer.album == album) {
         offer.requested = requested;
     }
-    if let Some(card) = card {
+    // A recording can supply an album that Lidarr never offered. Use
+    // the same first matching song that supplied that card in core.
+    let subtitle = subtitle.map(str::to_owned).or_else(|| {
+        let song = page.offers.iter().find(|song| song.album == album)?;
+        Some(request_subtitle(&song.artist_name, &song.year, requested))
+    });
+    if let Some(label) = &subtitle {
         for old in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards)
             .filter(|old| old.kind == Kind::Request && old.id == album)
         {
-            old.subtitle.clone_from(&card.subtitle);
+            old.subtitle.clone_from(label);
         }
     }
+    subtitle
 }
 
 /// A song that could be asked for, as a row on a page.
@@ -526,6 +536,7 @@ fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferDat
         artist: song.artist.clone(),
         artist_id: song.artist_id.clone(),
         artist_name: song.artist_name.clone(),
+        year: song.year.clone(),
         about: if song.year.is_empty() { on } else { format!("{on} • {}", song.year) },
         kind: song.kind.clone(),
         cover: crate::musicbrainz::cover(&song.album),
@@ -741,16 +752,20 @@ fn outside_album(id: &str) -> PageData {
     }
 }
 
+fn request_subtitle(artist: &str, year: &str, requested: bool) -> String {
+    match (requested, year.is_empty()) {
+        (true, _) => format!("{artist} • Requested"),
+        (false, true) => artist.to_owned(),
+        (false, false) => format!("{artist} • {year}"),
+    }
+}
+
 pub fn request_card(offer: &nexus_core::offer::Offer) -> CardData {
     CardData {
         kind: Kind::Request,
         id: offer.album.clone(),
         title: offer.title.clone(),
-        subtitle: match (offer.requested, offer.year.is_empty()) {
-            (true, _) => format!("{} • Requested", offer.artist),
-            (false, true) => offer.artist.clone(),
-            (false, false) => format!("{} • {}", offer.artist, offer.year),
-        },
+        subtitle: request_subtitle(&offer.artist, &offer.year, offer.requested),
         cover: offer.cover.clone(),
     }
 }
@@ -1240,6 +1255,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             artist: song.artist_label().to_string(),
             artist_id: song.artist_id.clone(),
             artist_name: song.artist.clone(),
+            year: String::new(),
             about: song.album.clone(),
             cover: song.cover_art.clone(),
             seconds: song.duration,
@@ -2228,6 +2244,25 @@ mod outside_search_tests {
         carry_search_changes(&mut another, &confirmed);
         assert!(another.can_request("r"));
         assert!(!serde_json::to_value(another).unwrap().as_object().unwrap().contains_key("outside_search"));
+    }
+
+    #[test]
+    fn outside_search_sketch_follows_a_confirmation_before_the_card_arrives() {
+        let mut found = snapshot(true, false);
+        found.outside.songs[0].0.artist_name = "Skies".into();
+        found.outside.albums[0].artist = "Skies".into();
+        found.outside.albums[0].year = "2020".into();
+        found.outside.songs[0].0.year = "2020".into();
+        let mut songs_only = found.clone();
+        songs_only.outside.albums.clear();
+        let mut early = search_update(&initial(), &songs_only, false);
+        mark_search_album(&mut early, "r", true, None);
+        let mut late = search_update(&initial(), &found, true);
+        carry_search_changes(&mut late, &early);
+        assert!(late.offers[0].requested && late.requested("r"));
+        assert_eq!(late.tail[0].cards[0].subtitle, "Skies • Requested");
+        mark_search_album(&mut late, "r", false, None);
+        assert_eq!(late.tail[0].cards[0].subtitle, "Skies • 2020");
     }
 
     #[test]

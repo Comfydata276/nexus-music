@@ -89,7 +89,7 @@ pub(crate) fn carry_search_changes(page: &mut PageData, previous: &PageData) {
     }
     for (album, requested) in &old.changes {
         let card = previous.tail.iter().flat_map(|s| &s.cards).find(|c| c.kind == Kind::Request && &c.id == album);
-        mark_search_album(page, album, *requested, card);
+        mark_search_album(page, album, *requested, card.map(|c| c.subtitle.as_str()));
     }
 }
 
