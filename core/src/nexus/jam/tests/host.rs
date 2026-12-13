@@ -1076,6 +1076,23 @@ fn keys_held_after_a_burst_of_the_jams_own_never_close_the_line() {
     }
 }
 
+/// The word that the Jam is over goes past the Jam's own three, and still never closes a line
+/// that holds itself to eighteen in any second, as the Windows app's does (`live_line.rs`), the
+/// Jam's among them: it waits for nothing but room.
+#[test]
+fn the_last_word_goes_past_the_jams_own_and_waits_for_room() {
+    let mut pace = Pace::default();
+    for at in [0, 10, 400] {
+        assert_eq!(pace.opens(Kind::Answer, at), at);
+        pace.sent(Kind::Answer, at);
+    }
+    assert_eq!((pace.opens(Kind::Answer, 410), pace.opens(Kind::Last, 410)), (1_250, 410));
+    for _ in 0..HELD_BACK_AT - 3 {
+        pace.sent(Kind::Line, 420);
+    }
+    assert_eq!(pace.opens(Kind::Last, 430), 1_000);
+}
+
 #[test]
 fn a_jam_message_waits_for_room_and_the_lines_own_never_do() {
     let mut pace = Pace::default();
@@ -1764,9 +1781,15 @@ fn no_forty_first_waits_whoever_asks() {
 #[test]
 fn the_word_that_it_is_over_waits_for_nothing_of_the_jams_own() {
     let mut party = Party::playing();
+    let run = party.join("Jo").welcome.run;
     party.host.remove(1, party.rig.now);
     party.host.remove(2, party.rig.now);
     while party.host.next(party.rig.now).is_some() {}
+    party.rig.now += 400;
+    let search = app::Search { run, query: 1, generation: 1, participant: 7, text: Query::typed("Title").unwrap(), within_ms: SEARCH_WITHIN_MS };
+    let todo = party.host.told(ToHost::Search(search), party.rig.now);
+    party.perform(todo);
+    assert!(party.host.next(party.rig.now).is_some(), "the third");
     party.host.replace_link(party.rig.now);
     assert!(party.host.next(party.rig.now).is_none(), "the Jam's own wait their turn");
     party.host.happened(Event::Quit, party.rig.now);

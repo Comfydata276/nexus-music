@@ -3932,7 +3932,7 @@ impl Controller {
     pub(crate) fn switch_offline(self: &Rc<Self>, on: bool) {
         let changed = self.settings.borrow().offline != on;
         if on {
-            // Said while there is still a line to say it on.
+            // Said, and written, while there is still a line to say it on.
             self.jam_goes_offline();
         }
         crate::nexus::offline_is(on);

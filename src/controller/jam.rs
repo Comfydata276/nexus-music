@@ -116,7 +116,10 @@ impl Controller {
     }
 
     pub(crate) fn jam_goes_offline(&self) {
-        crate::jam::happened(Event::Offline);
+        if crate::jam::is_on() {
+            crate::jam::happened(Event::Offline);
+            crate::jam::wait_until_said();
+        }
     }
 
     pub(crate) fn jam_seat(&self, seat: Seat) {

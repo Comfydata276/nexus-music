@@ -313,6 +313,11 @@ impl Host {
         self.starting
     }
 
+    /// The word that the last one is over has not gone yet.
+    pub fn is_ending(&self) -> bool {
+        self.wishes.iter().any(|say| matches!(say, Say::End(..)))
+    }
+
     pub fn recorded(&self) -> Recorded {
         self.recorded
     }

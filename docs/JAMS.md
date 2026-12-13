@@ -121,7 +121,8 @@ quarter is because what is sent evenly may arrive closer together.) It also hold
 the last second has had sixteen frames, or the last second and a quarter twenty. An answer may
 wait, as a change has five seconds and a search two; a search that nobody waits for any more is not
 answered. The server cannot count this for it: answers that were late and go all at once are the
-app's to space. Only `end` may be the third at once, as the line may close behind it.
+app's to space. Only `end` waits for none of the Jam's own, just for room on the line: it is the
+last of them, and the line may close behind it.
 Changes wait their turn for the three a second, and go before searches; a search past them is
 answered `busy`.
 

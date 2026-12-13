@@ -36,7 +36,8 @@ pub enum Kind {
     Answer,
     /// What the host says of itself: its state, its wishes.
     Own,
-    /// The word that the Jam is over: the line may close behind it.
+    /// The word that the Jam is over: the line may close behind it. It is the last there is, and
+    /// waits for none of the Jam's own, only for room on the line.
     Last,
 }
 
@@ -62,11 +63,12 @@ impl Pace {
             Kind::Line => now,
             _ => {
                 let jam = |kind| kind != Kind::Line;
-                let all = full(SECOND, HELD_BACK_AT, |_| true).max(full(WIDE, HELD_BACK_WIDE, |_| true)).max(full(WIDE, JAM_IN_ALL, jam));
+                let room = full(SECOND, HELD_BACK_AT, |_| true).max(full(WIDE, HELD_BACK_WIDE, |_| true));
+                let all = room.max(full(WIDE, JAM_IN_ALL, jam));
                 let beside = full(WIDE, IN_USE_AT, |_| true).min(full(WIDE, JAM_BESIDE_THE_LINE, jam));
                 let spaced = all.max(full(TOGETHER, AT_ONCE, jam)).max(beside);
                 match kind {
-                    Kind::Last => all,
+                    Kind::Last => room,
                     Kind::Own => spaced.max(full(SECOND, HOST_FRAMES_PER_SECOND, |kind| kind == Kind::Own)),
                     _ => spaced,
                 }

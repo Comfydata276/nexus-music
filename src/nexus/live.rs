@@ -835,6 +835,9 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             if report {
                 signin::line_event(LineEvent::Host(HostLineEvent::Written { permit }));
             }
+            if matches!(grant, Some(LineSend::Jam)) {
+                crate::jam::written(line);
+            }
             Ok(())
         }).is_err() {
             return closed;

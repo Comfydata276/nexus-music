@@ -37,10 +37,14 @@ struct Desk {
     /// Something happened that the window may show.
     news: bool,
     asked: u64,
+    /// The line's worker has a message of the Jam's in hand.
+    writing: bool,
 }
 
 static DESK: Mutex<Option<Desk>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
+/// A message of the Jam's has been written, or there is no line for any.
+static WRITTEN: Condvar = Condvar::new();
 /// A Jam is on, or being started: what the player does is told to the rules.
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -84,7 +88,7 @@ pub(crate) fn opened(line: LineId) {
     let mut slot = desk();
     let fresh = slot.is_none();
     let desk = slot.get_or_insert_with(|| Desk {
-        host: Host::new(|bytes| getrandom::fill(bytes).is_ok()), line: None, todo: Vec::new(), news: false, asked: 0,
+        host: Host::new(|bytes| getrandom::fill(bytes).is_ok()), line: None, todo: Vec::new(), news: false, asked: 0, writing: false,
     });
     desk.line = Some(line);
     desk.turn(|host, now, todo| {
@@ -107,8 +111,9 @@ pub(crate) fn heard(line: LineId, said: ToHost) {
 
 pub(crate) fn closed(line: LineId) {
     if let Some(desk) = desk().as_mut().filter(|desk| desk.line == Some(line)) {
-        desk.line = None;
+        (desk.line, desk.writing) = (None, false);
         desk.turn(|host, now, todo| todo.extend(host.disconnected(now)));
+        WRITTEN.notify_all();
     }
 }
 
@@ -126,7 +131,17 @@ fn say(line: LineId) -> Option<FromHost> {
     let desk = slot.as_mut().filter(|desk| desk.line == Some(line))?;
     desk.asked = 0;
     WAKE.notify_one();
-    desk.host.next(now())
+    let said = desk.host.next(now());
+    desk.writing = said.is_some();
+    said
+}
+
+/// What [`next`] gave is on its way to the server.
+pub(crate) fn written(line: LineId) {
+    if let Some(desk) = desk().as_mut().filter(|desk| desk.line == Some(line)) {
+        desk.writing = false;
+        WRITTEN.notify_all();
+    }
 }
 
 /// A message of the line's own went. The rules count them all.
@@ -272,13 +287,26 @@ pub(crate) fn happened(event: Event) {
     let line = {
         let mut slot = desk();
         let Some(desk) = slot.as_mut() else { return };
-        desk.turn(|host, now, todo| todo.extend(host.happened(event, now)));
-        desk.line
+        let says = desk.turn(|host, now, todo| {
+            todo.extend(host.happened(event, now));
+            host.due(now).is_some_and(|due| due <= now)
+        });
+        // (A turn with nothing to say in it would cost the line a place.)
+        desk.line.filter(|_| says)
     };
     // The line may close behind this: its turn is asked for here, and not by the thread.
     if let Some(line) = line {
         crate::nexus::send_link(LineEvent::Host(HostLineEvent::Jam { line }));
     }
+}
+
+/// Waits, for a moment at most, until the word that the Jam is over is written: what comes next
+/// cuts the line.
+pub(crate) fn wait_until_said() {
+    const A_MOMENT: Duration = Duration::from_millis(250);
+    drop(WRITTEN.wait_timeout_while(desk(), A_MOMENT, |desk| {
+        desk.as_ref().is_some_and(|desk| desk.line.is_some() && (desk.writing || desk.host.is_ending()))
+    }));
 }
 
 /// The library's index is another one, or gone.
