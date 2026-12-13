@@ -214,8 +214,12 @@ impl Room {
         if self.show || self.shown_as != (state, open) {
             self.publish(turn);
         }
-        let to = std::mem::take(&mut self.cover_to);
-        if let Some((song, pixels)) = &self.cover
+        // The picture tells of its song as the title does: it waits until that is shown.
+        let here = self.conns();
+        self.cover_to.retain(|conn| here.contains(conn));
+        if state == State::Playing
+            && let to = std::mem::take(&mut self.cover_to)
+            && let Some((song, pixels)) = &self.cover
             && !to.is_empty()
         {
             turn.out.push(Effect::Guests { to, say: ToGuest::Cover(guest::Cover { song: *song, pixels: pixels.clone() }) });

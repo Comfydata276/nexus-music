@@ -484,6 +484,29 @@ fn a_cover_is_the_playing_songs_and_said_once() {
     assert!(!told(&rig.seen, after.conn).iter().any(|told| matches!(told, ToGuest::Cover(_))));
 }
 
+/// The picture says what plays as well as the title does, so it waits for the song to be shown.
+#[test]
+fn a_cover_waits_while_its_song_is_not_shown() {
+    let mut rig = Rig::starting(Who { seat: Some(seat(1, 1, true)), ..who(1) }, HostView { state: Playing::Playing, now: playing(1), ..waiting_view() });
+    let covers = |rig: &Rig, guest: &Guest| told(&rig.seen, guest.conn).iter().filter(|told| matches!(told, ToGuest::Cover(_))).count();
+    let sam = rig.join("Sam");
+    rig.host(FromHost::Cover(app::Cover { run: rig.run, song: song(1), pixels: Pixels::new(&[1; Pixels::BYTES]) }));
+    assert_eq!(covers(&rig, &sam), 1);
+    rig.pass(21_000, false);
+    assert_eq!(rig.views(sam.conn).pop().unwrap().state, State::HostAway);
+    rig.seen.clear();
+    let gone = rig.join("Bo");
+    rig.hall.gone(gone.conn, rig.now, &mut rig.world);
+    let late = rig.join("Ann");
+    assert_eq!(covers(&rig, &late), 0, "of a song it is not shown");
+    assert_eq!(rig.views(late.conn).pop().unwrap().now, None);
+    // The host is heard from again, and the song shown: now, and once.
+    rig.seen.clear();
+    rig.pulse();
+    assert_eq!([covers(&rig, &sam), covers(&rig, &late), covers(&rig, &gone)], [0, 1, 0]);
+    assert!(rig.views(late.conn).pop().unwrap().now.is_some());
+}
+
 /// A change is out at the host when its line goes. Whatever comes of it, it is asked for once,
 /// answered once, and the next has a number of its own.
 #[test]
