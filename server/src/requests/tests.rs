@@ -2932,8 +2932,13 @@ fn two_accounts_drain_round_robin_without_starvation() {
 
     lock(&lidarr.state).status_down = false;
     probe_now(&server);
-    for job in jobs_one { assert_eq!(server.done(&one, job), Completed::Requested { placed: true }); }
-    for job in jobs_two { assert_eq!(server.done(&two, job), Completed::Requested { placed: true }); }
+    // Use the stand-in's monitor writes as the clock. Each one starts a three-second
+    // verification wait. Polling one account first timed two turns as a single job.
+    let turns = jobs_one.into_iter().zip(jobs_two).flat_map(|(a, b)| [(&one, a), (&two, b)]);
+    for (index, (who, job)) in turns.enumerate() {
+        lidarr.wait_for_calls("PUT album/monitor", index + 1);
+        assert_eq!(server.done(who, job), Completed::Requested { placed: true });
+    }
     // Strict alternation: account one (101,102,103) and account two (104,105,106).
     assert_eq!(lock(&lidarr.state).monitored_order, [101, 104, 102, 105, 103, 106]);
 }
