@@ -1120,6 +1120,9 @@ fn a_line_that_comes_back_in_ten_seconds_finds_the_jam_where_it_was() {
     };
     lost(&mut party);
     assert!(party.host.is_away());
+    // Who plays is the server's word, and there is none to be had: that is not silence.
+    let _ = party.host.seated(Place::Nobody, party.rig.now);
+    assert!(party.host.left(party.rig.now).is_some_and(|(_, quiet)| quiet.is_none()));
     party.pass(4_000);
     // The music goes on, and is changed, meanwhile.
     party.next();

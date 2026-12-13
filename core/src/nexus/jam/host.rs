@@ -345,10 +345,12 @@ impl Host {
         self.requests.of(mark).map(|request| (request.by, run.names.get(&request.by)))
     }
 
-    /// How long the Jam has left: of its twelve hours, and of the quiet it may keep.
+    /// How long the Jam has left: of its twelve hours, and of the quiet it may keep (with no
+    /// line nobody says who plays, and it is not told).
     pub fn left(&self, now: Time) -> Option<(Time, Option<Time>)> {
         let run = self.run.as_ref()?;
-        Some((run.lasts_until.saturating_sub(now), run.quiet_since.map(|since| since.saturating_add(QUIET_MS).saturating_sub(now))))
+        let quiet = run.quiet_since.filter(|_| run.line == Line::Up).map(|since| since.saturating_add(QUIET_MS).saturating_sub(now));
+        Some((run.lasts_until.saturating_sub(now), quiet))
     }
 
     // ----- What the host does --------------------------------------------------------------
