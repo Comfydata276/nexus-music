@@ -3549,8 +3549,7 @@ impl Controller {
             Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
                 if self.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
-                view.set_error("".into());
-                view.set_loading(true);
+                self.apply_page(pages::opening_requests(), scroll);
                 crate::requests::refresh();
                 return;
             }
@@ -3647,7 +3646,19 @@ impl Controller {
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
         self.api_pool.spawn(move || {
-            let first = pages::load_with_downloads(&client, &route, &downloads);
+            let first = if route == Route::Requests {
+                Ok(pages::requests(|history| post(move |ctl| {
+                    // A periodic refresh mustn't replace known progress with plain "Asked".
+                    if ctl.nav.borrow().generation == generation
+                        && crate::requests::current().and_then(|c| c.server().map(|(_, _, n)| n)) == Some(history.request_connection)
+                        && pages::new_history(&ctl.page.borrow(), &history)
+                    {
+                        ctl.apply_if_changed(history);
+                    }
+                })))
+            } else {
+                pages::load_with_downloads(&client, &route, &downloads)
+            };
             let page = match first {
                 Ok(page) => page,
                 Err(e) => {

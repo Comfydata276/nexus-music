@@ -316,7 +316,7 @@ pub fn load_with_downloads(client: &Client, route: &Route, downloads: &[Song]) -
         Route::Songs => Ok(all_songs()),
         Route::Radio => radio(client),
         Route::Mix(id) => Ok(mix(id)),
-        Route::Requests => Ok(requests()),
+        Route::Requests => Ok(requests(|_| {})),
         Route::Stats(period) => Ok(stats::blank(*period, None)),
         Route::OutsideArtist(id) => Ok(outside_artist(id)),
         Route::OutsideAlbum(id) => Ok(outside_album(id)),
@@ -747,25 +747,29 @@ pub fn request_card(offer: &nexus_core::offer::Offer) -> CardData {
     }
 }
 
-/// What the Requests page says at its top: what was found wrong with the files what's asked
-/// for is kept in, when the app started, and after that how a batch stands. A batch's
-/// progress, drawn as it changes, never takes the place of the first.
-fn requests() -> PageData {
+/// Queue and import progress can be drawn before the access check returns.
+pub(crate) fn opening_requests() -> PageData {
+    PageData { title: "Requests".into(), request_page: true, local: true, empty: "Checking requests…".into(), ..Default::default() }
+}
+
+pub(crate) fn new_history(current: &PageData, history: &PageData) -> bool {
+    if current.request_connection != history.request_connection { return true; }
+    let shown: std::collections::HashSet<_> = current.request_albums.iter().map(|(id, _)| id).collect();
+    history.request_albums.iter().any(|(id, _)| !shown.contains(id))
+}
+
+pub(crate) fn requests(publish: impl FnOnce(PageData)) -> PageData {
     crate::requests::current().and_then(|connection| connection.server()
-        .map(|(context, client, number)| server_requests(context, client, number)))
+        .map(|(context, client, number)| server_requests(context, client, number, publish)))
         .unwrap_or_else(|| requests_off("Requests"))
 }
 
-/// History is authoritative on the server. Pending adds progress and removal
-/// authority, and library matches let an arrived album open in the player.
-fn server_requests(context: crate::app_nexus_calls::Context, client: &nexus_core::nexus::requests::BackendLidarr<'_>, connection: u64) -> PageData {
-    let mut page = PageData {
-        title: "Requests".into(),
-        request_connection: connection,
-        request_page: true,
-        local: true,
-        ..Default::default()
-    };
+/// Show server history while waiting for progress. Only the latter grants removal rights.
+fn server_requests(
+    context: crate::app_nexus_calls::Context, client: &nexus_core::nexus::requests::BackendLidarr<'_>,
+    connection: u64, publish: impl FnOnce(PageData),
+) -> PageData {
+    let mut page = PageData { request_connection: connection, empty: String::new(), ..opening_requests() };
     if crate::requests::unreachable(context) {
         page.empty = nexus_core::nexus::requests::APP_UNAVAILABLE.into();
         return page;
@@ -788,13 +792,19 @@ fn server_requests(context: crate::app_nexus_calls::Context, client: &nexus_core
             return page;
         }
     };
-    let pending = match client.pending_rows() {
-        Ok(rows) => rows,
-        Err(reason) => {
-            page.empty = show_error(reason);
-            return page;
-        }
-    };
+    if !history.is_empty() {
+        let mut first = request_rows(page.clone(), &history, Vec::new());
+        if !first.songs.is_empty() { first.tracks_title.push_str(" · Checking progress…"); }
+        publish(first);
+    }
+    let pending = client.pending_rows().unwrap_or_else(|reason| {
+        page.empty = show_error(reason);
+        Vec::new()
+    });
+    request_rows(page, &history, pending)
+}
+
+fn request_rows(mut page: PageData, history: &[crate::asked::Asked], pending: Vec<crate::requests::wire::PendingView>) -> PageData {
     let pending_ids: std::collections::HashSet<_> = pending.iter().map(|row| row.album.as_str()).collect();
     let arrived = history.iter().filter(|row| row.arrived != 0 && !pending_ids.contains(row.album.as_str())).map(|row| CardData {
         kind: Kind::Album,
@@ -1661,6 +1671,53 @@ fn genre(client: &Client, name: &str) -> ApiResult<PageData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c95_the_history_answer_survives_a_failed_progress_read_without_removal_rights() {
+        use crate::app_nexus_calls::{AccountId, BackendId, Context, SessionId};
+        use nexus_core::nexus::{account::{Receipt, Stamp, StampTag}, requests::*};
+        let ctx = Context {
+            generation: 1, backend: BackendId::from_bytes([9; 16]), account: AccountId::new(4).unwrap(),
+            session: SessionId::new(2).unwrap(), restore: 2, life: 3, offline: false, verified: true, checking: false,
+        };
+        let id = |n: u32| MusicBrainzId::new(&format!("c9110000-0000-4000-a000-{n:012x}")).unwrap();
+        for failed in [true, false] {
+            let client = BackendLidarr::new(ctx.head(), |_, body, _| {
+                let result = match read_call(body).unwrap().call {
+                    Call::AskedHistory { after: None } => Answer::AskedHistory {
+                        rows: vec![AskedRelease { release: id(1), artist_id: id(2), title: "Dawn".into(), artist: "Finch".into(), cover: String::new(), asked_ms: 42 }],
+                        next: None,
+                    },
+                    Call::Pending { after: None } if failed => Answer::Refused { reason: Refusal::LidarrUnavailable },
+                    Call::Pending { after: None } => Answer::Pending {
+                        albums: vec![PendingView { id: LidarrNumber::new(9).unwrap(), album: id(1), title: "Dawn".into(), artist: "Finch".into(), removable: true, progress: Some(42) }],
+                        next: None,
+                    },
+                    _ => unreachable!(),
+                };
+                let receipt = Receipt {
+                    stamp: Stamp { backend: ctx.backend, restore: 2, account: ctx.account, life: 3, change: 1, tag: StampTag::from_bytes([7; 32]) },
+                    music_login_count: 1,
+                };
+                let reply = Reply::Done { result, receipt };
+                Ok(TransportReply { status: reply.status(), body: write_reply(&reply).unwrap().bytes().to_vec() })
+            }, |_| Ok(()), |_, _| Ok(()), || unreachable!());
+            let mut first = None;
+            let page = server_requests(ctx, &client, 11, |snapshot| first = Some(snapshot));
+            let first = first.expect("show the answer before asking for progress");
+            assert_eq!(first.songs[0].title, "Dawn");
+            assert_eq!(first.request_ids, [0]);
+            assert!(first.local && first.request_page && first.empty.is_empty());
+            assert!(new_history(&opening_requests(), &first));
+            assert!(!new_history(&page, &first), "a background check leaves known progress alone");
+            assert_eq!(page.songs.len(), 1);
+            assert_eq!(page.songs[0].title, "Dawn");
+            assert_eq!(page.request_connection, 11);
+            assert_eq!(page.request_ids, [if failed { 0 } else { 9 }]);
+            assert!(page.songs[0].artist.ends_with(if failed { "Asked" } else { "Downloading, 42%" }));
+            assert_eq!(page.empty.is_empty(), !failed);
+        }
+    }
 
     #[test]
     fn strips_markup_from_biographies() {
