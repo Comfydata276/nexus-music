@@ -131,7 +131,7 @@ impl Settings {
             Some("on") if !linking => return Err("NEXUS_JAMS is on and NEXUS_LINKING is off: a Jam needs linking, so give both as on, or NEXUS_JAMS as off".into()),
             Some("on") if public_origin.is_none() => return Err("NEXUS_JAMS is on and NEXUS_PUBLIC_ORIGIN is missing: a Jam's link is made of it".into()),
             Some("on") => true,
-            Some(_) => return Err("NEXUS_JAMS is wrong: give on or off (the default is off)".into()),
+            Some(_) => return Err("NEXUS_JAMS is wrong: give on or off".into()),
         };
         let live_lines = match setting("NEXUS_LIVE_LINES") {
             None => crate::bounds::LIVE_LINES_DEFAULT,
@@ -312,6 +312,10 @@ mod tests {
         ] {
             let said = read(&pairs).unwrap_err();
             assert!(said.starts_with("NEXUS_JAMS is ") && said.contains(why), "{said}");
+        }
+        // A word that is neither: the setting and the two there are, and nothing else.
+        for word in ["yes", "ON", "on ", "1", ""] {
+            assert_eq!(read(&with(&[("NEXUS_JAMS", word), origin])).unwrap_err(), "NEXUS_JAMS is wrong: give on or off");
         }
     }
 
