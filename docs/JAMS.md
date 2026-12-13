@@ -165,8 +165,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 - `by`, in `now` and in `picks`, is a `participant` this run has had, here still or not. A state
   that credits any other is not shown, and is answered `no`/`no_one` with `ask` null; what else
   came with it (the answer to a change) counts. In `attach` the answer carries the `ask` and
-  **nothing is attached**: the app leaves the credit out and attaches again, inside the same ten
-  seconds. The view in `start` credits nobody and has no
+  **nothing is attached**: the app attaches again inside the same ten seconds, crediting only those
+  the server has named to it, and after a second refusal nobody. Whoever the server names after
+  that, in `people` or an `apply`, is credited again. The view in `start` credits nobody and has no
   picks, as nobody has joined: the host leaves out what a past Jam put in its queue.
 - `clock`: the host's own milliseconds, counting through sleep. Only the host makes sense of it.
 - `library` rises when the library's index changes; `search` is false when it cannot be searched.
@@ -196,13 +197,15 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 
 - `jam`: `{run, grant, generation, revision, lasts_ms, quiet_ms, people}`. **Never the link**:
   the server keeps only its digest, so `started` and `replaced` are the only times it is said. The
-  app therefore shows the link for as long as it holds it, and says so when it does not (it was
-  closed and came back, or `started` was lost with the line): a lost link cannot be read again,
-  only replaced, which sends everyone in the Jam away.
+  app therefore shows the link for as long as it holds it, and says so when it does not (the
+  answer to its `replace` was lost): a lost link cannot be read again, only replaced, which sends
+  everyone in the Jam away. A Jam whose `started` was lost is ended, as nobody has its link; so is
+  one that a new Start finds there, as after the app was closed and came back: the `proof` it would
+  attach by is nowhere but in the app's memory.
 - `people`: `[{participant, name, here}]`; `here` false while a two-minute way back is held.
 - `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
-- `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached` or
-  `show`. Under an older one a `publish` is not shown: it may say what was so before.
+- `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached`,
+  `mine` or `show`. Under an older one a `publish` is not shown: it may say what was so before.
 - `apply` is sent once. `op` rises for the run; the host keeps its own floor and never does one
   at or below it. `clock` is the one in the last state or `pulse` the server took (not one it
   passed over: an equal or lower `revision`, an older `grant`, a `pulse` it answered with `show`)
@@ -362,7 +365,9 @@ all, and answered with `edited` before anything else is told; nothing is edited 
   the next, as silent as before. While it is being begun, and once it plays, it can not.
 - **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
   place (`carried`): the waiting requests go straight behind its first song, in order. If that song
-  is itself a waiting request it is that one, once.
+  is itself a waiting request it is that one, once. A state goes out after it even if it looks the
+  same, as no change meant for the queue before is made to this one. A request that has been heard
+  waits no more, wherever the player then has it.
 - **A change** is checked at the player against all of: the run, its number, its time, the grant,
   the link, the list it was meant for, the queue not replaced since, the search and the library it
   was found in, whose it is, the song playing and those waiting, five each and forty in all.
@@ -371,8 +376,13 @@ all, and answered with `edited` before anything else is told; nothing is edited 
   its answers go first, changes before searches. A search whose two seconds are over is not
   answered.
 - **Asked once.** Start, Remove, Replace and End are never said again for want of an answer. After
-  five seconds the app reads how things stand. A Jam that a Start made and nobody was told of is
-  ended; a link whose answer was lost is gone, and the app says that there is none to show.
+  five seconds without one to Start, Remove or Replace the app reads how things stand; after none
+  to `prepare` it says that nothing was started, and after none to `end` it does nothing more, as
+  it has let go of the Jam already and the server ends one that says nothing. A Jam that a Start
+  made and nobody was told of is ended; a link whose answer was lost is gone, and the app says that
+  there is none to show. What ends a Jam while it is being started stops the Start, and is said.
+- **On a new line** the state goes first, with `attach`. What became of a change that was asked for
+  on the old one is in that state, and is said by itself only if it is done after that.
 - **`record`** has its name (`host::Recorded`) and no behaviour: nothing is recorded.
 
 ## Limits

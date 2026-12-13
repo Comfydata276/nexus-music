@@ -48,7 +48,7 @@ const MOVED_MS: u64 = 2_000;
 impl Measure {
     fn position(&self, now: Time, duration: u64) -> u64 {
         let on = if self.sounding { now.saturating_sub(self.at) } else { 0 };
-        (self.position_ms + on).min(duration.max(self.position_ms))
+        self.position_ms.saturating_add(on).min(duration.max(self.position_ms))
     }
 
     /// Whether who was told `self` would draw what `newer` says.
@@ -88,9 +88,9 @@ pub(super) fn mode(state: Playing) -> Option<Mode> {
 
 impl Face {
     pub(super) fn new<'a>(
-        state: Playing, queue: &Queue, song: SongId, by: Option<u64>, measure: &Measure, waiting: impl Iterator<Item = &'a Request>, credit: impl Fn(u64) -> bool,
+        state: Playing, queue: &Queue, song: Option<SongId>, by: Option<u64>, measure: &Measure, waiting: impl Iterator<Item = &'a Request>, credit: impl Fn(u64) -> bool,
     ) -> Self {
-        let now = queue.now.as_ref().filter(|_| state == Playing::Playing).map(|now| Now {
+        let now = queue.now.as_ref().filter(|_| state == Playing::Playing).zip(song).map(|(now, song)| Now {
             song,
             title: Shown::new(&now.song.title),
             artist: Shown::new(now.song.artist_label()),

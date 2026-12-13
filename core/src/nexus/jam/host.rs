@@ -26,7 +26,7 @@ pub use requests::{Ahead, Carry, Current, Mark, Queue};
 use requests::{Request, Requests};
 use shown::{Face, mode, state};
 pub use shown::{Measure, Seat};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How long the server is given to answer what the host asks of it. Nothing is asked twice:
 /// past this the host reads how things stand.
@@ -71,6 +71,8 @@ pub enum NotStarted {
     /// No answer, or the line went. A Jam that was made all the same has been ended, or ends by
     /// itself within seconds.
     NoAnswer,
+    /// What would end a Jam happened first, or the host thought better of it.
+    Over(app::Ending),
 }
 
 /// What Start needs, as the app sees it.
@@ -141,7 +143,9 @@ struct Run {
     pulse_at: Time,
     cover: Option<(SongId, Pixels)>,
     cover_for: Option<SongId>,
-    credit: Credit,
+    /// Whom a state may credit, if that is not everybody. The server takes none that credits a
+    /// guest it never had; whoever it then names may be.
+    credit: Option<BTreeSet<u64>>,
     line: Line,
     /// The quiet began then, as far as this device can tell. The server's own count decides.
     quiet_since: Option<Time>,
@@ -153,15 +157,6 @@ enum Line {
     /// A line is open and the server has not yet said the Jam is on it. Until then.
     Back(Time),
     Down(Time),
-}
-
-/// Whom a state may credit. The server takes none that credits a guest it never had.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Credit {
-    All,
-    /// Only those the server has said were there.
-    Told,
-    Nobody,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +190,7 @@ enum Say {
     End(u64, RunId),
     Applied(u64, SongId),
     Refused(u64, WhyNot),
-    Matches { query: u64, library: u64, found: Option<Upto<app::Song, FOUND_MAX>>, until: Time },
+    Matches { by: u64, query: u64, library: u64, found: Option<Upto<app::Song, FOUND_MAX>>, until: Time },
 }
 
 /// The one edit the app is making.
@@ -231,8 +226,8 @@ pub struct Host {
     wants: bool,
     changing: bool,
     measure: Measure,
-    /// The song the queue is on, as the guests know it.
-    song: (u64, SongId),
+    /// The song the queue is on, by its turn, as the guests know it. None: it has no number yet.
+    song: Option<(u64, SongId)>,
     requests: Requests,
     editing: Option<Editing>,
     /// The app could not put the waiting list in the queue. It is not asked again and again.
@@ -273,7 +268,7 @@ impl Host {
             wants: false,
             changing: false,
             measure: Measure::default(),
-            song: (0, SongId::from_bytes([0; 16])),
+            song: None,
             requests: Requests::default(),
             editing: None,
             unplaced: false,
@@ -287,7 +282,8 @@ impl Host {
 
     fn draw<const N: usize>(&mut self) -> Option<[u8; N]> {
         let mut bytes = [0; N];
-        (self.random)(&mut bytes).then_some(bytes)
+        // All zeros is what a source that did nothing leaves.
+        ((self.random)(&mut bytes) && bytes != [0; N]).then_some(bytes)
     }
 
     // ----- What the host sees --------------------------------------------------------------
@@ -315,7 +311,17 @@ impl Host {
     }
 
     pub fn state(&self) -> app::Playing {
-        state(&self.queue, self.seat, self.wants, self.changing)
+        match state(&self.queue, self.seat, self.wants, self.changing) {
+            // Nothing can be said of it yet.
+            app::Playing::Playing if self.number().is_none() => app::Playing::Changing,
+            state => state,
+        }
+    }
+
+    /// The song the queue is on, as the guests know it.
+    fn number(&self) -> Option<SongId> {
+        let (turn, song) = self.song?;
+        self.queue.now.as_ref().is_some_and(|now| now.turn == turn).then_some(song)
     }
 
     pub fn people(&self) -> &[Person] {
@@ -342,7 +348,7 @@ impl Host {
     /// How long the Jam has left: of its twelve hours, and of the quiet it may keep.
     pub fn left(&self, now: Time) -> Option<(Time, Option<Time>)> {
         let run = self.run.as_ref()?;
-        Some((run.lasts_until.saturating_sub(now), run.quiet_since.map(|since| (since + QUIET_MS).saturating_sub(now))))
+        Some((run.lasts_until.saturating_sub(now), run.quiet_since.map(|since| since.saturating_add(QUIET_MS).saturating_sub(now))))
     }
 
     // ----- What the host does --------------------------------------------------------------
@@ -358,7 +364,7 @@ impl Host {
 
     pub fn remove(&mut self, participant: u64, now: Time) {
         if self.is_up() {
-            let ask = self.number(What::Remove, now);
+            let ask = self.asks(What::Remove, now);
             self.wishes.push_back(Say::Remove(ask, participant));
         }
     }
@@ -395,7 +401,7 @@ impl Host {
     pub fn happened(&mut self, event: Event, now: Time) -> Vec<Do> {
         // (With nothing begun there may still be the word that the last one is over, to go.)
         let Some(end) = ends(event).filter(|_| self.starting || self.run.is_some()) else { return Vec::new() };
-        self.starting = false;
+        let starting = self.not_started(NotStarted::Over(end.why));
         let begun = self.asked.iter().any(|asked| asked.what == What::Start);
         self.answers.clear();
         self.wishes.clear();
@@ -404,9 +410,9 @@ impl Host {
             // A Jam may have been made by now: it is looked for, and ended.
             self.ask(What::Check { again: false }, now);
         }
-        let Some(run) = self.run.take() else { return Vec::new() };
+        let Some(run) = self.run.take() else { return starting };
         if end.tell && run.line == Line::Up {
-            let ask = self.number(What::Clear { again: false }, now);
+            let ask = self.asks(What::Clear { again: false }, now);
             self.wishes.push_back(Say::End(ask, run.id));
         }
         self.requests.forget();
@@ -455,7 +461,8 @@ impl Host {
     /// The new queue is in place, with what [`Host::carry`] gave.
     pub fn carried(&mut self, queue: Queue, wants: bool, now: Time) -> Vec<Do> {
         if let Some(run) = &mut self.run {
-            run.from = run.revision + 1;
+            // Said even if nothing of it shows: what is asked for after it is meant for this one.
+            (run.from, run.again) = (run.revision.saturating_add(1), true);
         }
         self.unplaced = false;
         self.player(queue, wants, false, now)
@@ -491,7 +498,7 @@ impl Host {
                 }
             }
             (Some(Editing::Withdraw { op, mark, .. }), did) => match (did, self.requests.of(mark).map(|request| request.pick)) {
-                (Ok(()), Some(pick)) => {
+                (Ok(()), Some(pick)) if !self.waiting().any(|request| request.mark == mark) => {
                     self.requests.drop(mark);
                     self.answer(Say::Applied(op, pick));
                 }
@@ -506,7 +513,7 @@ impl Host {
 
     /// The small picture of `song`, if it is still the one playing.
     pub fn pixels(&mut self, song: SongId, pixels: Pixels) {
-        if self.song.1 == song && let Some(run) = &mut self.run {
+        if self.number() == Some(song) && let Some(run) = &mut self.run {
             run.cover = Some((song, pixels));
         }
     }
@@ -535,7 +542,7 @@ impl Host {
         };
         let found = songs.filter(|_| self.index == Some(index))
             .and_then(|songs| self.finds.answer((looking.participant, query, library), &looking.text, songs, now, handle));
-        self.answer(Say::Matches { query, library, found, until: looking.until });
+        self.answer(Say::Matches { by: looking.participant, query, library, found, until: looking.until });
     }
 
     // ----- The line ------------------------------------------------------------------------
@@ -564,7 +571,7 @@ impl Host {
         self.looking.clear();
         if let Some(run) = &mut self.run {
             run.line = match run.line {
-                Line::Up => Line::Down(now + GRACE_MS),
+                Line::Up => Line::Down(now.saturating_add(GRACE_MS)),
                 Line::Back(until) | Line::Down(until) => Line::Down(until),
             };
         }
@@ -654,15 +661,15 @@ impl Host {
     /// The server said something.
     pub fn told(&mut self, said: ToHost, now: Time) -> Vec<Do> {
         match said {
-            ToHost::Prepared(it) => if self.answered(it.ask) == Some(What::Prepare) && self.starting {
-                let ask = self.number(What::Start, now);
+            ToHost::Prepared(it) => if self.answered(it.ask, |what| what == What::Prepare).is_some() && self.starting {
+                let ask = self.asks(What::Start, now);
                 self.wishes.push_back(Say::Start(ask, it.draft));
             },
             ToHost::Started(it) => return self.started(it, now),
-            ToHost::Mine(it) => return match self.answered(it.ask) {
+            ToHost::Mine(it) => return match self.answered(it.ask, |what| matches!(what, What::Check { .. } | What::Read)) {
                 Some(What::Check { again }) => match it.jam {
                     Some(jam) => {
-                        let ask = self.number(What::Clear { again }, now);
+                        let ask = self.asks(What::Clear { again }, now);
                         self.wishes.push_back(Say::End(ask, jam.run));
                         Vec::new()
                     }
@@ -674,13 +681,13 @@ impl Host {
                 },
                 None => Vec::new(),
             },
-            ToHost::Attached(it) => if self.answered(it.ask).is_some() && self.is_run(it.jam.run) {
+            ToHost::Attached(it) => if self.answered(it.ask, |what| what == What::Attach).is_some() && self.is_run(it.jam.run) {
                 return self.mine(it.jam, now);
             },
-            ToHost::Done(it) => if let Some(What::Clear { again }) = self.answered(it.ask) {
+            ToHost::Done(it) => if let Some(What::Clear { again }) = self.answered(it.ask, |what| matches!(what, What::Clear { .. } | What::Remove)) {
                 return self.cleared(again, now);
             },
-            ToHost::Replaced(it) => if self.answered(it.ask).is_some() && let Some(run) = self.run.as_mut().filter(|run| run.id == it.run) {
+            ToHost::Replaced(it) => if self.answered(it.ask, |what| what == What::Replace).is_some() && let Some(run) = self.run.as_mut().filter(|run| run.id == it.run) {
                 (run.generation, run.link) = (it.generation, Some(it.link));
                 self.finds.clear();
                 self.looking.clear();
@@ -704,9 +711,9 @@ impl Host {
     }
 
     fn started(&mut self, it: app::Started, now: Time) -> Vec<Do> {
-        if self.answered(it.ask) != Some(What::Start) || !std::mem::take(&mut self.starting) {
+        if self.answered(it.ask, |what| what == What::Start).is_none() || !std::mem::take(&mut self.starting) {
             // An answer so late that it was given up: nobody is to join by this.
-            let ask = self.number(What::Clear { again: false }, now);
+            let ask = self.asks(What::Clear { again: false }, now);
             self.wishes.push_back(Say::End(ask, it.run));
             return Vec::new();
         }
@@ -719,7 +726,7 @@ impl Host {
             grant: it.grant,
             generation: it.generation,
             link: Some(it.link),
-            lasts_until: now + it.lasts_ms,
+            lasts_until: now.saturating_add(it.lasts_ms),
             people: Upto::none(),
             people_at: 0,
             names: BTreeMap::new(),
@@ -729,12 +736,12 @@ impl Host {
             from: 0,
             told: None,
             again: true,
-            pulse_at: now + PULSE_MS,
+            pulse_at: now.saturating_add(PULSE_MS),
             cover: None,
             cover_for: None,
-            credit: Credit::All,
+            credit: None,
             line: Line::Up,
-            quiet_since: it.quiet_ms.map(|left| (now + left).saturating_sub(QUIET_MS)),
+            quiet_since: it.quiet_ms.map(|left| now.saturating_add(left).saturating_sub(QUIET_MS)),
         });
         self.settle(now)
     }
@@ -758,7 +765,7 @@ impl Host {
         }
         run.grant = run.grant.max(jam.grant);
         run.revision = run.revision.max(jam.revision);
-        run.lasts_until = now + jam.lasts_ms;
+        run.lasts_until = now.saturating_add(jam.lasts_ms);
         run.line = Line::Up;
         self.meet(jam.people);
         self.settle(now)
@@ -766,13 +773,11 @@ impl Host {
 
     fn meet(&mut self, people: Upto<Person, PLACES>) {
         let Some(run) = &mut self.run else { return };
+        run.people = people.clone();
         for person in people.iter() {
-            run.names.insert(person.participant, person.name.clone());
+            self.name(person.participant, person.name.clone());
         }
-        while run.names.len() > NAMES_KEPT {
-            run.names.pop_first();
-        }
-        run.people = people;
+        let Some(run) = &self.run else { return };
         self.finds.only(|participant| run.people.iter().any(|person| person.participant == participant));
     }
 
@@ -784,7 +789,7 @@ impl Host {
             // Said of something about a Jam that is not there.
             return if no.why == Why::NoJam && self.is_up() { self.happened(Event::LineGone, now) } else { Vec::new() };
         };
-        match self.answered(ask) {
+        match self.answered(ask, |_| true) {
             Some(What::Prepare | What::Start) if no.why == Why::Already => {
                 let again = true;
                 self.ask(What::Check { again }, now);
@@ -807,12 +812,32 @@ impl Host {
         }
     }
 
+    /// After one refusal only those the server has told of are credited, and after another
+    /// nobody, until it names somebody. False: nobody was.
     fn credit_fewer(&mut self) -> bool {
         let Some(run) = &mut self.run else { return false };
-        let before = run.credit;
-        run.credit = if before == Credit::All { Credit::Told } else { Credit::Nobody };
-        run.again = true;
-        run.credit != before
+        let fewer = if run.credit.is_none() { run.names.keys().copied().collect() } else { BTreeSet::new() };
+        let before = run.credit.replace(fewer);
+        let changed = before.is_none_or(|before| !before.is_empty());
+        run.again |= changed;
+        changed
+    }
+
+    /// The server names this guest.
+    fn name(&mut self, participant: u64, name: Label) {
+        let Some(run) = &mut self.run else { return };
+        run.names.insert(participant, name);
+        if let Some(credit) = &mut run.credit {
+            credit.insert(participant);
+        }
+        // Past so many, only those who are there or wait for a song.
+        while run.names.len() > NAMES_KEPT {
+            let wanted = |who: &u64| run.people.iter().any(|person| person.participant == *who) || *who == participant
+                || self.requests.waiting(&self.queue, true).any(|request| request.by == *who);
+            let Some(who) = run.names.keys().copied().find(|who| !wanted(who)) else { break };
+            run.names.remove(&who);
+            run.credit.as_mut().map(|credit| credit.remove(&who));
+        }
     }
 
     // ----- A guest's change ----------------------------------------------------------------
@@ -824,7 +849,7 @@ impl Host {
             return Vec::new();
         }
         run.done = it.op;
-        run.names.insert(it.participant, it.name.clone());
+        self.name(it.participant, it.name.clone());
         match self.try_apply(&it, now) {
             Ok(Some(edit)) => vec![edit],
             Ok(None) => self.settle(now),
@@ -884,14 +909,33 @@ impl Host {
         if !self.run.as_ref().is_some_and(|run| run.id == it.run && run.generation == it.generation) {
             return Vec::new();
         }
+        // A newer one takes the place of the last, even of what that found and is not yet said.
         self.looking.retain(|looking| looking.participant != it.participant && now < looking.until);
-        let until = now + it.within_ms;
+        self.answers.retain(|say| !matches!(say, Say::Matches { by, .. } if *by == it.participant));
+        let until = now.saturating_add(it.within_ms);
         if self.index.is_none() {
-            self.answer(Say::Matches { query: it.query, library: self.library, found: None, until });
+            self.answer(Say::Matches { by: it.participant, query: it.query, library: self.library, found: None, until });
             return Vec::new();
+        }
+        if self.looking.len() >= PLACES {
+            self.looking.remove(0);
         }
         self.looking.push(Looking { query: it.query, participant: it.participant, text: it.text.clone(), until });
         vec![Do::Search { query: it.query, text: it.text }]
+    }
+
+    /// What grows with what it is told, and the most of it there may be.
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> [(&'static str, usize, usize); 4] {
+        [
+            ("requests", self.requests.kept(), NAMES_KEPT), ("names", self.run.as_ref().map_or(0, |run| run.names.len()), NAMES_KEPT),
+            ("searches", self.looking.len(), PLACES), ("finds", self.finds.kept(), PLACES),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn shown_picks(&self) -> Vec<SongId> {
+        self.face().map(|face| face.picks.iter().map(|pick| pick.pick).collect()).unwrap_or_default()
     }
 
     // ----- Within --------------------------------------------------------------------------
@@ -918,14 +962,14 @@ impl Host {
         self.requests.waiting(&self.queue, self.is_silent())
     }
 
-    fn number(&mut self, what: What, now: Time) -> u64 {
+    fn asks(&mut self, what: What, now: Time) -> u64 {
         self.last_ask += 1;
-        self.asked.push(Asked { ask: self.last_ask, what, until: now + ANSWER_WITHIN_MS });
+        self.asked.push(Asked { ask: self.last_ask, what, until: now.saturating_add(ANSWER_WITHIN_MS) });
         self.last_ask
     }
 
     fn ask(&mut self, what: What, now: Time) {
-        let ask = self.number(what, now);
+        let ask = self.asks(what, now);
         self.wishes.push_back(match what {
             What::Prepare => Say::Prepare(ask),
             What::Attach => Say::Attach(ask),
@@ -934,13 +978,18 @@ impl Host {
         });
     }
 
-    fn answered(&mut self, ask: u64) -> Option<What> {
-        let at = self.asked.iter().position(|asked| asked.ask == ask)?;
+    /// What this answers, if that was asked and `is` what such a word may answer.
+    fn answered(&mut self, ask: u64, is: impl Fn(What) -> bool) -> Option<What> {
+        let at = self.asked.iter().position(|asked| asked.ask == ask && is(asked.what))?;
         Some(self.asked.remove(at).what)
     }
 
-    /// What became of a change goes before what a search found.
+    /// What became of a change goes before what a search found. While the Jam is on no line
+    /// there is nobody to tell: the state that goes first on the next one says it all.
     fn answer(&mut self, say: Say) {
+        if !self.is_up() {
+            return;
+        }
         let last = matches!(say, Say::Matches { .. });
         let at = if last { self.answers.len() } else { self.answers.iter().take_while(|say| !matches!(say, Say::Matches { .. })).count() };
         self.answers.insert(at, say);
@@ -948,16 +997,16 @@ impl Host {
 
     /// See to what follows from how things are now.
     fn settle(&mut self, now: Time) -> Vec<Do> {
-        let state = self.state();
         self.requests.see(&self.queue, self.measure.sounding && self.seat == Seat::Mine);
         if let Some(current) = &self.queue.now
-            && current.turn != self.song.0
+            && self.number().is_none()
         {
             let turn = current.turn;
             let pick = self.requests.of(current.song.request).map(|request| request.pick);
-            let Some(song) = pick.or_else(|| self.draw().map(SongId::from_bytes)) else { return Vec::new() };
-            self.song = (turn, song);
+            // With no randomness to be had it is asked for again the next time anything happens.
+            self.song = pick.or_else(|| self.draw().map(SongId::from_bytes)).map(|song| (turn, song));
         }
+        let (state, song) = (self.state(), self.number());
         let Some(run) = &mut self.run else { return Vec::new() };
         if self.measure.sounding && self.seat == Seat::Mine {
             run.quiet_since = None;
@@ -974,11 +1023,11 @@ impl Host {
         } else {
             self.unplaced = false;
         }
-        if state == app::Playing::Playing && run.cover_for != Some(self.song.1) {
-            (run.cover_for, run.cover) = (Some(self.song.1), None);
+        if state == app::Playing::Playing && run.cover_for != song && let Some(song) = song {
+            (run.cover_for, run.cover) = (Some(song), None);
             let art = self.queue.now.as_ref().map(|now| now.song.cover_art.clone()).unwrap_or_default();
             if !art.is_empty() {
-                todo.push(Do::Cover { song: self.song.1, art });
+                todo.push(Do::Cover { song, art });
             }
         }
         todo
@@ -986,14 +1035,9 @@ impl Host {
 
     fn face(&self) -> Option<Face> {
         let run = self.run.as_ref()?;
-        let last = run.names.last_key_value().map_or(0, |(number, _)| *number);
-        let credit = |by: u64| match run.credit {
-            Credit::All => true,
-            Credit::Told => by <= last && run.names.contains_key(&by),
-            Credit::Nobody => false,
-        };
+        let credit = |by: u64| run.credit.as_ref().is_none_or(|known| known.contains(&by));
         let by = self.queue.now.as_ref().and_then(|now| self.requests.of(now.song.request)).map(|request| request.by);
-        Some(Face::new(self.state(), &self.queue, self.song.1, by, &self.measure, self.waiting(), credit))
+        Some(Face::new(self.state(), &self.queue, self.number(), by, &self.measure, self.waiting(), credit))
     }
 
     /// Whether the guests would be shown something else than they were last told.
@@ -1008,17 +1052,17 @@ impl Host {
 
     /// A picture goes once for a song, after the state that has the song in it.
     fn has_cover(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| run.cover.as_ref().is_some_and(|(song, _)| *song == self.song.1) && self.state() == app::Playing::Playing)
+        self.run.as_ref().is_some_and(|run| run.cover.as_ref().is_some_and(|(song, _)| Some(*song) == self.number()) && self.state() == app::Playing::Playing)
     }
 
     fn view(&mut self, now: Time) -> Option<HostView> {
         let face = self.face()?;
         let (library, search) = (self.library, self.index.is_some());
         let run = self.run.as_mut()?;
-        run.revision += 1;
+        run.revision = run.revision.saturating_add(1);
         run.again = false;
         run.told = Some((face.clone(), self.measure, library, search));
-        run.pulse_at = now + PULSE_MS;
+        run.pulse_at = now.saturating_add(PULSE_MS);
         Some(face.view(run.revision, library, search, &self.measure, now))
     }
 
@@ -1029,7 +1073,7 @@ impl Host {
             Say::Read(ask) => FromHost::Read(app::Ask { ask }),
             Say::Start(ask, draft) => {
                 // Nobody has joined, so nobody is credited and nothing waits.
-                let face = Face::new(self.state(), &self.queue, self.song.1, None, &self.measure, std::iter::empty(), |_| false);
+                let face = Face::new(self.state(), &self.queue, self.number(), None, &self.measure, std::iter::empty(), |_| false);
                 FromHost::Start(app::Start { ask, draft, view: face.view(1, self.library, self.index.is_some(), &self.measure, now) })
             }
             Say::End(ask, run) => FromHost::End(app::EndRun { ask, run }),
@@ -1062,7 +1106,7 @@ impl Host {
         if now < run.pulse_at {
             return None;
         }
-        run.pulse_at = now + PULSE_MS;
+        run.pulse_at = now.saturating_add(PULSE_MS);
         Some(FromHost::Pulse(app::Pulse { run: run.id, grant: run.grant, revision: run.revision, clock: now }))
     }
 }

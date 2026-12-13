@@ -69,8 +69,6 @@ pub(super) struct Requests {
     known: VecDeque<Request>,
     /// Waiting in no queue, in order: nothing plays yet.
     held: Vec<Mark>,
-    /// Marks found on two entries: which was meant can no longer be told, so neither is.
-    lost: HashSet<Mark>,
 }
 
 impl Requests {
@@ -80,19 +78,24 @@ impl Requests {
         *self = Self { last: self.last, ..Self::default() };
     }
 
+    #[cfg(test)]
+    pub(super) fn kept(&self) -> usize {
+        self.known.len()
+    }
+
     pub(super) fn of(&self, mark: Mark) -> Option<&Request> {
         self.known.iter().find(|request| request.mark == mark)
     }
 
     /// Take the queue as it is now.
     pub(super) fn see(&mut self, queue: &Queue, sounding: bool) {
-        let mut seen = HashSet::new();
+        // A mark on two entries: which was meant can no longer be told, so neither is.
+        let (mut seen, mut lost) = (HashSet::new(), HashSet::new());
         for mark in queue.now.iter().map(|now| now.song.request).chain(queue.ahead.iter().map(|entry| entry.mark)) {
             if !seen.insert(mark) {
-                self.lost.insert(mark);
+                lost.insert(mark);
             }
         }
-        let lost = &self.lost;
         self.known.retain(|request| !lost.contains(&request.mark));
         // In the queue, it is no longer held, however it came there.
         self.held.retain(|mark| !seen.contains(mark) && !lost.contains(mark));
@@ -104,14 +107,15 @@ impl Requests {
         }
     }
 
-    /// Those waiting, in the order they will play. With `silent` nothing plays: one that the
-    /// queue is on and that has not been heard waits still, before the others.
+    /// Those waiting, in the order they will play: none that has been heard, wherever the player
+    /// has it. With `silent` nothing plays, and the one the queue is on waits still, before the
+    /// others.
     pub(super) fn waiting<'a>(&'a self, queue: &'a Queue, silent: bool) -> impl Iterator<Item = &'a Request> {
         let first = queue.now.iter().map(|now| now.song.request).filter(move |_| silent);
-        let first = first.filter_map(|mark| self.of(mark)).filter(|request| !request.sounded);
+        let first = first.filter_map(|mark| self.of(mark));
         let queued = queue.ahead.iter().filter(|entry| entry.queued).filter_map(|entry| self.of(entry.mark));
         let held = self.held.iter().filter_map(|mark| self.of(*mark));
-        first.chain(queued).chain(held).take(PICKS)
+        first.chain(queued).chain(held).filter(|request| !request.sounded).take(PICKS)
     }
 
     /// Whether this member's `song` may wait too. `playing` is the queue's current song, if the

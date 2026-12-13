@@ -7,6 +7,7 @@ Prints one line a case and writes `report.json` and `report.md`. `--quick` leave
 that must end by itself after fifteen quiet minutes. Exit status: 0 all passed, 1 some failed."""
 import argparse
 import asyncio
+import contextlib
 import json
 import multiprocessing
 import os
