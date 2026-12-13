@@ -55,7 +55,7 @@ impl Controller {
         let jam = self.ui.global::<ui::Jam>();
         jam.set_people(ModelRc::from(self.jam.people.clone()));
         jam.set_picks(ModelRc::from(self.jam.picks.clone()));
-        jam.on_set_keep_history(|on| { super::with(|ctl| ctl.change_setting(true, |settings| settings.jam_history = on)); });
+        jam.on_set_keep_history(|on| { super::with(|ctl| ctl.keep_jams(on)); });
         self.wire_past_jams();
         jam.on_opened(|| {
             super::with(|ctl| {
@@ -114,9 +114,30 @@ impl Controller {
         self.jam_stands(generation, generation.is_some() && crate::link::one_host() && crate::nexus::jams_offered());
     }
 
+    /// Whether the server keeps a history of the Jams the person signed in starts here. Their
+    /// own choice: another's on this PC says nothing of it.
+    fn keeps_jams(&self, settings: &crate::config::Settings) -> bool {
+        !settings.jam_history_off.contains(&*self.folder.borrow())
+    }
+
+    pub(super) fn show_keeps_jams(&self, settings: &crate::config::Settings) {
+        self.ui.global::<ui::Jam>().set_keep_history(self.keeps_jams(settings));
+    }
+
+    fn keep_jams(&self, on: bool) {
+        let who = self.folder.borrow().clone();
+        if who.is_empty() {
+            return;
+        }
+        self.change_setting(true, |settings| {
+            if on { settings.jam_history_off.remove(&who) } else { settings.jam_history_off.insert(who) };
+        });
+    }
+
     fn jam_stands(&self, generation: Option<u64>, offered: bool) {
         let before = self.jam.account.replace(generation);
         let jam = self.ui.global::<ui::Jam>();
+        self.show_keeps_jams(&self.settings.borrow());
         if jam.get_offered() != offered {
             jam.set_offered(offered);
             if !offered {
@@ -195,7 +216,7 @@ impl Controller {
         self.ui.global::<ui::Jam>().set_pane(SHARE);
         self.jam.queue.set(self.queue_number.get());
         self.jam.changing.set(false);
-        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get(), self.settings.borrow().jam_history);
+        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get(), self.keeps_jams(&self.settings.borrow()));
     }
 
     // ----- What the player did ---------------------------------------------------------------
@@ -893,7 +914,7 @@ mod tests {
             ctl: &ctl, library: songs, view: None, record: None, op: 0, link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let notes = |said: &[FromHost]| said.iter().filter(|word| matches!(word, FromHost::Record(_)) || matches!(word, FromHost::End(end) if end.record.is_some())).count();
-        assert!(ctl.settings.borrow().jam_history, "kept, unless it is switched off");
+        assert!(ctl.keeps_jams(&ctl.settings.borrow()), "kept, unless it is switched off");
         for (at_start, after) in [(true, false), (false, true)] {
             jam.invoke_set_keep_history(at_start);
             server.starts();
@@ -911,7 +932,7 @@ mod tests {
             noted += notes(&server.pass(200));
             assert_eq!(noted > 0, at_start, "{noted}");
             assert!(!crate::jam::is_on());
-            assert_eq!(ctl.settings.borrow().jam_history, after);
+            assert_eq!(ctl.keeps_jams(&ctl.settings.borrow()), after);
             ctl.play_songs(server.library.clone(), 0, "", false);
         }
         ctl.release_test_window();

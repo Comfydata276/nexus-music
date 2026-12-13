@@ -5078,7 +5078,7 @@ impl Controller {
         page.set_preamp(config::PREAMPS.iter().position(|preamp| (preamp.1 - settings.eq_preamp).abs() < 0.1).unwrap_or(1) as i32);
         page.set_mono(settings.mono);
         page.set_scrobble(settings.scrobble);
-        self.ui.global::<ui::Jam>().set_keep_history(settings.jam_history);
+        self.show_keeps_jams(&settings);
         page.set_equalizer(settings.equalizer);
         page.set_eq_gains(ModelRc::new(VecModel::from(settings.eq_gains.to_vec())));
         page.set_eq_labels(ModelRc::new(VecModel::from(
