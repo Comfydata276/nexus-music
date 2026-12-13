@@ -215,15 +215,15 @@ async def slow_sockets(w):
     held = [await Guest(w.front, host.link).connect() for _ in range(8)]
     began = time.monotonic()
     ninth = await Guest(w.front, host.link).connect()
-    why = await gone(ninth, 3)
-    same(why, "busy", "a ninth opening")
+    same(await gone(held[0], 3), "too_slow", "the oldest opening, for a ninth")
+    assert not ninth.closed and not any(guest.closed for guest in held[1:]), "another was closed too"
     heads = []
     for _ in range(30):
         reader, writer = await w.front.connect()
         writer.write(f"GET {host.link[len(w.front.origin):]} HTTP/1.1\r\nHost: {w.front.host}\r\nX-A: ".encode())
         heads.append(writer)
     same((await w.front.ask("GET", "/nexus/api/hello"))[0], 200, "another's call meanwhile")
-    for guest in held:
+    for guest in (*held, ninth):
         await gone(guest, 8)
     waited = time.monotonic() - began
     assert 4 < waited < 8, f"openings were closed after {waited:.1f} s"
@@ -233,7 +233,74 @@ async def slow_sockets(w):
     for writer in heads:
         writer.close()
     await w.end(host)
-    return f"eight silent openings closed after {waited:.1f} s, a ninth told busy, then a guest let in"
+    return f"a ninth silent opening took the oldest's place, all closed after {waited:.1f} s, then a guest let in"
+
+
+@case
+async def coming_back_past_silent_openings(w):
+    """A guest comes back while somebody holds all eight openings and says nothing, for a minute."""
+    await w.minute("for the joins")
+    host = await w.jam()
+    guest = await w.guest(host, NAMES[5])
+    number, held, waits, stop = guest.me, [], [], asyncio.Event()
+
+    async def hold():
+        while not stop.is_set():
+            held[:] = [each for each in held if not each.closed]
+            while len(held) < 8:
+                held.append(await Guest(w.front, host.link).connect())
+            await asyncio.sleep(0.05)
+    holding = asyncio.create_task(hold())
+    try:
+        await until("eight openings held", lambda: len(held) == 8)
+        for _ in range(12):
+            guest.close()
+            began = time.monotonic()
+            tries = await guest.come_back()
+            waits.append(time.monotonic() - began)
+            same(guest.me, number, f"who came back, after {tries} tries")
+            w.proofs.append(guest.welcome["proof"])
+            await asyncio.sleep(4)
+    finally:
+        stop.set()
+        await holding
+    for each in (*held, guest):
+        each.close()
+    await w.end(host)
+    return f"twelve times back in its place, the slowest after {max(waits):.1f} s"
+
+
+@case
+async def coming_back_through_a_flood(w):
+    """Links that are nobody's, as fast as they are answered, while a guest comes back."""
+    await w.minute("for the joins")
+    host = await w.jam()
+    guest = await w.guest(host, NAMES[6])
+    number, answers, waits, stop = guest.me, {}, [], asyncio.Event()
+
+    async def stranger():
+        while not stop.is_set():
+            status = (await w.front.ask("GET", "/jam/" + secrets.token_hex(24)))[0]
+            answers[status] = answers.get(status, 0) + 1
+    strangers = [asyncio.create_task(stranger()) for _ in range(6)]
+    try:
+        await until("the strangers refused", lambda: answers.get(429, 0) > 100, 30)
+        for _ in range(6):
+            guest.close()
+            began = time.monotonic()
+            await guest.come_back()
+            waits.append(time.monotonic() - began)
+            same(guest.me, number, "who came back")
+            w.proofs.append(guest.welcome["proof"])
+            same((await w.front.ask("GET", host.link[len(w.front.origin):]))[0], 200, "the page, meanwhile")
+            await asyncio.sleep(4)
+    finally:
+        stop.set()
+        await asyncio.gather(*strangers)
+    assert set(answers) <= {404, 429, 503}, answers
+    guest.close()
+    await w.end(host)
+    return f"six times back, the slowest after {max(waits):.1f} s, beside {answers}"
 
 
 # ---- a Jam ------------------------------------------------------------------------------------
@@ -471,19 +538,26 @@ async def a_slow_reader(w):
     slow.reader.cancel()
     slow.line.reader._transport.pause_reading()   # noqa: SLF001 - as a phone that sleeps
     host.picks = [{"pick": fresh(), "by": quick.me, "title": f"{TITLES[1]} " + "m" * 100, "artist": "v" * 110} for _ in range(40)]
-    before, worst = w.rig.memory(), 0.0
+    before, worst, most = w.rig.memory(), 0.0, 0
+    held = w.rig.memory("sock")
     for _ in range(300):
         began, last = time.perf_counter(), quick.view["n"]
         await host.publish()
         await until("the new state", lambda: quick.view["n"] > last and len(quick.view["picks"]) == 40, 5)
-        worst = max(worst, time.perf_counter() - began)
+        worst, most = max(worst, time.perf_counter() - began), max(most, w.rig.memory("sock"))
         await asyncio.sleep(0.1)
     grown = w.rig.memory() - before
     assert grown < 8 * 1024, f"the server grew by {grown} KiB"
+    # What the network itself holds is bounded too, so that this one is found out and closed:
+    # the host is told that it is away.
+    assert most - held < 2 * 1024, f"the network held {most - held} KiB"
+    people = await until("word of the people", lambda: next((v["people"] for k, v in reversed(host.told) if k == "people"), None))
+    same([p["here"] for p in people if p["participant"] == slow.me], [False], "the one that does not read, still here")
     quick.close()
     slow.close()
     await w.end(host)
-    return f"300 states of forty picks: the other guest's slowest {worst * 1000:.0f} ms, the server's memory {grown:+} KiB"
+    return (f"300 states of forty picks: the one that does not read closed; the other's slowest {worst * 1000:.0f} ms; "
+            f"the server's memory {grown:+} KiB, the network's {most - held:+} KiB at most")
 
 
 # ---- under load ---------------------------------------------------------------------------------
