@@ -1,0 +1,791 @@
+//! The Jam this app hosts, at the window: what the player did is told to the rules
+//! (`crate::jam`), the changes they ask for are made to the queue on this thread, and the panel
+//! shows how things stand. With a server that offers no Jams none of it is shown or reached.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
+use nexus_core::nexus::jam::host::ends::Event;
+use nexus_core::nexus::jam::host::{Ahead, Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat};
+use nexus_core::nexus::jam::ids::{Pixels, SongId};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
+
+use super::Controller;
+use crate::jam::Shown;
+use crate::ui;
+use crate::ways::{What, Who};
+
+/// The pieces of the panel: one at a time.
+const SHARE: i32 = 0;
+
+pub(crate) struct JamSide {
+    seat: Cell<Seat>,
+    /// The number of the queue the rules were last told of: another is another queue.
+    queue: Cell<u64>,
+    /// That queue has been chosen and has not sounded yet.
+    changing: Cell<bool>,
+    /// A change of the rules' own is being made: they are told of it at its end.
+    editing: Cell<bool>,
+    ticks: Cell<u32>,
+    shown: RefCell<Shown>,
+    account: Cell<Option<u64>>,
+    people: Rc<VecModel<ui::JamPerson>>,
+    picks: Rc<VecModel<ui::JamPick>>,
+}
+
+impl Default for JamSide {
+    fn default() -> Self {
+        Self {
+            seat: Cell::default(), queue: Cell::default(), changing: Cell::default(), editing: Cell::default(), ticks: Cell::default(),
+            shown: RefCell::default(), account: Cell::default(), people: Rc::default(), picks: Rc::default(),
+        }
+    }
+}
+
+impl Controller {
+    pub(crate) fn wire_jam(&self) {
+        let jam = self.ui.global::<ui::Jam>();
+        jam.set_people(ModelRc::from(self.jam.people.clone()));
+        jam.set_picks(ModelRc::from(self.jam.picks.clone()));
+        jam.on_opened(|| { super::with(|ctl| ctl.jam_look()); });
+        jam.on_start(|| { super::with(Controller::jam_start); });
+        jam.on_choose_device(|| {
+            super::with(|ctl| {
+                ctl.ui.global::<ui::Linked>().set_open(true);
+                crate::nexus::request_link_devices();
+            });
+        });
+        jam.on_end(|| {
+            super::with(|ctl| ctl.confirm_action(
+                "End this Jam?", "Everyone leaves it and the link stops working. Your music and your queue stay as they are.", "End Jam",
+                |_| crate::jam::happened(Event::Pressed),
+            ));
+        });
+        jam.on_replace(|| {
+            super::with(|ctl| ctl.confirm_action(
+                "Replace the link?",
+                "Everyone here now is sent out, and the old link stops working for good. Songs already asked for stay in your queue. Share the new link with the people you want back.",
+                "Replace link",
+                |ctl| {
+                    crate::jam::replace_link();
+                    ctl.ui.global::<ui::Jam>().set_pane(SHARE);
+                },
+            ));
+        });
+        jam.on_remove(|number| {
+            if let Ok(number) = number.parse() {
+                crate::jam::remove(number);
+            }
+        });
+        jam.on_clear(|pick| {
+            if let Some(pick) = SongId::from_hex(&pick) {
+                crate::jam::clear(pick);
+            }
+        });
+        jam.on_play_first(|pick| {
+            let Some(pick) = SongId::from_hex(&pick) else { return };
+            super::with(|ctl| match crate::jam::play(pick) {
+                Some(what) => ctl.jam_do(what),
+                None => ctl.toast("That song was taken back just now."),
+            });
+        });
+    }
+
+    // ----- What the app has of it ------------------------------------------------------------
+
+    /// Who is signed in, and to a server that offers Jams or not. Looked at whenever the link
+    /// looks at it.
+    pub(crate) fn jam_account(&self, generation: Option<u64>) {
+        let before = self.jam.account.replace(generation);
+        let offered = generation.is_some() && crate::link::one_host() && crate::nexus::jams_offered();
+        let jam = self.ui.global::<ui::Jam>();
+        if jam.get_offered() != offered {
+            jam.set_offered(offered);
+            if !offered {
+                jam.set_open(false);
+            }
+        }
+        if crate::jam::is_on() && (before != generation || !offered) {
+            crate::jam::happened(match generation {
+                None => Event::SignedOut,
+                Some(_) if before != generation => Event::AccountChanged,
+                Some(_) => Event::NotOffered,
+            });
+        }
+    }
+
+    pub(crate) fn jam_goes_offline(&self) {
+        crate::jam::happened(Event::Offline);
+    }
+
+    pub(crate) fn jam_seat(&self, seat: Seat) {
+        if self.jam.seat.replace(seat) != seat {
+            crate::jam::seated(seat);
+        }
+    }
+
+    fn jam_blocked(&self) -> Option<Blocked> {
+        Ready {
+            offered: self.ui.global::<ui::Jam>().get_offered(),
+            signed_in: self.jam.account.get().is_some() && self.client().is_some(),
+            line: crate::jam::has_line() && crate::nexus::link_line_live(),
+            offline: self.settings.borrow().offline,
+            // A PC is in no car. One that plays is another device with the music.
+            car: false,
+            library: crate::search::current().is_some_and(|index| !index.library.songs.is_empty()),
+            seat: self.jam.seat.get(),
+        }.blocked()
+    }
+
+    /// What keeps a Jam from being started here just now, in the panel.
+    fn jam_look(&self) {
+        let blocked = self.jam_blocked();
+        let jam = self.ui.global::<ui::Jam>();
+        jam.set_blocked(blocked.map_or("", blocked_words).into());
+        jam.set_elsewhere(blocked == Some(Blocked::OtherDevice));
+    }
+
+    fn jam_start(self: &Rc<Self>) {
+        self.jam_look();
+        if crate::jam::is_on() || self.jam_blocked().is_some() {
+            return;
+        }
+        self.jam_begin();
+    }
+
+    fn jam_begin(&self) {
+        self.ui.global::<ui::Jam>().set_trouble("".into());
+        self.ui.global::<ui::Jam>().set_pane(SHARE);
+        self.jam.queue.set(self.queue_number.get());
+        self.jam.changing.set(false);
+        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get());
+    }
+
+    // ----- What the player did ---------------------------------------------------------------
+
+    /// The queue as the rules know it. Only what plays, what was queued by hand and what a guest
+    /// asked for: none of the rest has any business there.
+    fn jam_queue(&self) -> Queue {
+        let pb = self.playback.borrow();
+        let queued = pb.queued_ahead();
+        Queue {
+            now: pb.current().map(|song| Current { turn: pb.turn, song: song.clone() }),
+            ahead: pb.order.iter().skip(pb.cursor + 1).enumerate()
+                .filter_map(|(place, &entry)| Some((place < queued, pb.queue.get(entry)?)))
+                .filter(|(queued, song)| *queued || song.request != 0)
+                .map(|(queued, song)| Ahead { mark: song.request, id: song.id.clone(), queued }).collect(),
+        }
+    }
+
+    /// The player or its queue is not as it was.
+    pub(crate) fn jam_player(&self) {
+        if !crate::jam::is_on() || self.jam.editing.get() {
+            return;
+        }
+        let number = self.queue_number.get();
+        let whole = self.jam.queue.replace(number) != number;
+        let (wants, loading, next) = {
+            let pb = self.playback.borrow();
+            (pb.playing, pb.is_loaded(), pb.waits_for_more())
+        };
+        if whole {
+            self.jam.changing.set(true);
+        }
+        if !wants || !loading {
+            self.jam.changing.set(false);
+        }
+        crate::jam::player(self.jam_queue(), whole, wants, self.jam.changing.get() || next);
+    }
+
+    fn jam_measure(&self) -> Measure {
+        let (position_ms, sounding) = self.jam_sound();
+        Measure { position_ms, sounding, at: crate::jam::now() }
+    }
+
+    /// Four times a second, with the player's own clock.
+    pub(crate) fn jam_tick(&self) {
+        if !crate::jam::is_on() {
+            let jam = self.ui.global::<ui::Jam>();
+            if jam.get_offered() && jam.get_open() {
+                self.jam_look();
+            }
+            return;
+        }
+        let measure = self.jam_measure();
+        if measure.sounding && self.jam.changing.replace(false) {
+            self.jam_player();
+        }
+        crate::jam::measured(measure);
+        let ticks = self.jam.ticks.get().wrapping_add(1);
+        self.jam.ticks.set(ticks);
+        if ticks % 4 == 0 {
+            self.jam_player();
+            self.jam_show();
+        }
+    }
+
+    // ----- What the rules ask for ------------------------------------------------------------
+
+    pub(crate) fn jam_do(self: &Rc<Self>, what: Do) {
+        match what {
+            Do::Queue(songs) => self.jam_edit(|ctl| {
+                if ctl.playback.borrow().current().is_none() {
+                    return Err(WhyNot::Unavailable);
+                }
+                ctl.came_in(Who::Guest, What::Playing);
+                ctl.playback.borrow_mut().queue_up(songs, false);
+                ctl.next_changed();
+                Ok(())
+            }),
+            Do::Take(mark) => self.jam_edit(|ctl| {
+                let Some(at) = ctl.jam_entry(mark) else { return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone) };
+                ctl.came_in(Who::Guest, What::Playing);
+                ctl.playback.borrow_mut().drop_at(at);
+                ctl.next_changed();
+                Ok(())
+            }),
+            Do::Play(song) => self.play_songs(vec![*song], 0, "", false),
+            Do::Jump(mark) => {
+                let at = self.jam_entry(mark);
+                let (cursor, on_it) = {
+                    let pb = self.playback.borrow();
+                    (pb.cursor, pb.current().is_some_and(|song| song.request == mark))
+                };
+                match at {
+                    Some(at) => self.jump_to_upcoming(at - cursor - 1),
+                    // The queue is on it already, and it was not begun.
+                    None if on_it => self.set_playing(true),
+                    None => self.toast("That song isn't in the queue any more."),
+                }
+            }
+            Do::Over(why) => {
+                self.jam_show();
+                if let Some(words) = over_words(why) {
+                    self.toast_note(words);
+                }
+            }
+            Do::NotStarted(why) => {
+                self.jam_show();
+                self.ui.global::<ui::Jam>().set_trouble(not_started_words(why).into());
+            }
+            Do::Unconfirmed => self.toast_note("Your server didn't answer in time. Check the Jam panel for how things stand, and try again if you need to."),
+            // (Done away from the window.)
+            Do::Search { .. } | Do::Cover { .. } => {}
+        }
+    }
+
+    /// One change to the queue, if it is still to be made now, and what came of it.
+    fn jam_edit(self: &Rc<Self>, edit: impl FnOnce(&Rc<Self>) -> Result<(), WhyNot>) {
+        self.jam.editing.set(true);
+        let did = if crate::jam::edits() { edit(self) } else { Err(WhyNot::Expired) };
+        self.jam.editing.set(false);
+        crate::jam::edited(did, self.jam_queue());
+    }
+
+    /// Where in the playing order the entry ahead with this mark is.
+    fn jam_entry(&self, mark: Mark) -> Option<usize> {
+        let pb = self.playback.borrow();
+        (pb.cursor + 1..pb.order.len()).find(|&at| pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).is_some_and(|song| song.request == mark))
+    }
+
+    /// The small picture of what plays.
+    pub(crate) fn jam_cover(&self, song: SongId, art: String) {
+        let Some(client) = self.client() else { return };
+        let dir = self.covers.dir().to_owned();
+        self.art_pool.spawn(move || {
+            if let Some(pixels) = crate::covers::small(&client, &dir, &art) {
+                crate::jam::pixels(song, Pixels::new(&pixels));
+            }
+        });
+    }
+
+    // ----- The panel -------------------------------------------------------------------------
+
+    pub(crate) fn jam_show(&self) {
+        let Some(now) = crate::jam::shown() else { return };
+        let before = self.jam.shown.replace(now.clone());
+        if before == now {
+            return;
+        }
+        let jam = self.ui.global::<ui::Jam>();
+        jam.set_on(now.on);
+        jam.set_starting(now.starting);
+        jam.set_away(now.away);
+        jam.set_state(if now.changing { "Changing music…" } else if now.waiting { "Waiting for the first song" } else { "" }.into());
+        jam.set_silent(now.waiting);
+        jam.set_asked_for(now.asked_for.clone().unwrap_or_default().into());
+        jam.set_ends(left_words(now.lasts_min, now.quiet_min).into());
+        jam.set_here(now.people.iter().filter(|(_, _, here)| *here).count() as i32);
+        if now.link != before.link {
+            jam.set_copied(false);
+            jam.set_link(now.link.clone().unwrap_or_default().into());
+            jam.set_code(now.link.as_deref().and_then(code).unwrap_or_default());
+        }
+        if now.people != before.people {
+            same_rows(&self.jam.people, now.people.iter().map(|(number, name, here)| ui::JamPerson {
+                number: number.to_string().into(), name: name.into(), here: *here,
+            }).collect());
+        }
+        if now.picks != before.picks {
+            same_rows(&self.jam.picks, now.picks.iter().map(|pick| ui::JamPick {
+                pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: pick.by.as_str().into(),
+            }).collect());
+        }
+        if !now.on && before.on {
+            jam.set_pane(SHARE);
+        }
+        self.jam_look();
+    }
+
+    /// Before the music is moved to another device by a choice made here: that ends the Jam.
+    /// Says whether it asked, and does the move itself if the answer is yes.
+    pub(crate) fn jam_asks_to_move(&self, name: &str, go: impl FnOnce(&Rc<Self>) + 'static) -> bool {
+        if !crate::jam::is_on() {
+            return false;
+        }
+        let to = if name.is_empty() { "another device" } else { name };
+        self.confirm_action(
+            "Move the music?", &format!("Moving the music to {to} ends your Jam. Everyone leaves it and the link stops working."), "Move and end Jam", go,
+        );
+        true
+    }
+}
+
+/// Makes `model` read as `rows`, leaving those that are the same where they are: the keyboard
+/// stays on the row it is on.
+fn same_rows<T: PartialEq + Clone + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    let mut at = 0;
+    for row in &rows {
+        while model.row_data(at).is_some_and(|there| there != *row && !rows[at.min(rows.len())..].contains(&there)) {
+            model.remove(at);
+        }
+        if model.row_data(at).as_ref() != Some(row) {
+            model.insert(at, row.clone());
+        }
+        at += 1;
+    }
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+}
+
+/// The link as a code to be read by a phone's camera, drawn here.
+fn code(link: &str) -> Option<Image> {
+    const CELL: usize = 8;
+    /// The white edge every reader needs.
+    const QUIET: usize = 4;
+    let code = qrcode::QrCode::with_error_correction_level(link, qrcode::EcLevel::M).ok()?;
+    let width = code.width();
+    let dark = code.to_colors();
+    let side = (width + 2 * QUIET) * CELL;
+    let mut picture = SharedPixelBuffer::<Rgb8Pixel>::new(side as u32, side as u32);
+    let white = Rgb8Pixel::new(255, 255, 255);
+    for (at, pixel) in picture.make_mut_slice().iter_mut().enumerate() {
+        let cell = |at: usize| (at / CELL).checked_sub(QUIET).filter(|at| *at < width);
+        let is_dark = cell(at % side).zip(cell(at / side)).is_some_and(|(x, y)| dark[y * width + x] == qrcode::Color::Dark);
+        *pixel = if is_dark { Rgb8Pixel::new(0, 0, 0) } else { white };
+    }
+    Some(Image::from_rgb8(picture))
+}
+
+fn blocked_words(why: Blocked) -> &'static str {
+    match why {
+        Blocked::NotOffered => "Your server doesn't offer Jams.",
+        Blocked::SignedOut => "Sign in to start a Jam.",
+        Blocked::Offline => "Offline mode is on. A Jam needs your server.",
+        Blocked::Car => "Music is playing in the car.",
+        Blocked::NoLine => "Waiting for the connection to your server.",
+        Blocked::NoLibrary => "Your library isn't ready to search yet. Give it a moment.",
+        Blocked::OtherDevice => "The music is on another device. Bring it to this computer first, then start the Jam.",
+    }
+}
+
+fn not_started_words(why: NotStarted) -> &'static str {
+    match why {
+        NotStarted::NoAnswer => "Your server didn't answer, so no Jam was started. Try again.",
+        NotStarted::Refused(Why::Busy) => "Your server has as many Jams as it can hold. Try again later.",
+        NotStarted::Over(Ending::OtherDevice) => "The music moved to another device, so no Jam was started.",
+        NotStarted::Over(Ending::Ended | Ending::Left | Ending::SignedOut) => "",
+        NotStarted::Over(_) => "No Jam was started. Try again.",
+        NotStarted::Refused(_) => "Your server couldn't start a Jam just now. Try again.",
+    }
+}
+
+/// Nothing is said of an end the host asked for.
+fn over_words(why: Ending) -> Option<&'static str> {
+    Some(match why {
+        Ending::Ended | Ending::Left | Ending::SignedOut => return None,
+        Ending::OtherDevice => "Your Jam has ended: the music moved to another device.",
+        Ending::Car => "Your Jam has ended: the music moved to the car.",
+        Ending::Quiet => "Your Jam has ended: nothing had played for 15 minutes.",
+        Ending::TwelveHours => "Your Jam has ended after 12 hours. You can start another.",
+        Ending::HostLost => "Your Jam has ended: the connection to your server was lost.",
+        _ => "Your Jam has ended.",
+    })
+}
+
+fn left_words(lasts: u64, quiet: Option<u64>) -> String {
+    let minutes = |count: u64| if count == 1 { "1 minute".to_owned() } else { format!("{count} minutes") };
+    match quiet {
+        Some(left) => format!("Ends in {} if nothing plays.", minutes(left.max(1))),
+        None if lasts <= 30 => format!("Ends in {}.", minutes(lasts.max(1))),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_that_stay_are_left_where_they_are() {
+        let model = VecModel::from(vec![1, 2, 3, 4]);
+        for rows in [vec![1, 3, 4], vec![1, 3, 5, 4], vec![5, 1], vec![], vec![2, 2, 7], vec![7, 2]] {
+            same_rows(&model, rows.clone());
+            assert_eq!(model.iter().collect::<Vec<_>>(), rows);
+        }
+    }
+
+    /// Read back as a camera would: the three corners, and a white edge of four cells.
+    #[test]
+    fn the_code_is_drawn_whole_with_its_white_edge() {
+        let picture = code(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).expect("drawn");
+        let pixels = picture.to_rgb8().expect("of plain colours");
+        let side = pixels.width() as usize;
+        assert_eq!(side, pixels.height() as usize);
+        let dark = |x: usize, y: usize| pixels.as_slice()[(y * 8 + 4) * side + x * 8 + 4].r == 0;
+        let cells = side / 8;
+        assert!((0..cells).all(|at| (0..4).all(|edge| !dark(at, edge) && !dark(edge, at) && !dark(at, cells - 1 - edge) && !dark(cells - 1 - edge, at))));
+        for (x, y) in [(4, 4), (cells - 11, 4), (4, cells - 11)] {
+            assert!((0..7).all(|at| dark(x + at, y) && dark(x, y + at) && dark(x + 6, y + at) && dark(x + at, y + 6)), "a corner");
+            assert!(!dark(x + 1, y + 1) && dark(x + 3, y + 3));
+        }
+    }
+
+    #[test]
+    fn what_is_left_is_said_only_when_it_matters() {
+        assert_eq!(left_words(720, None), "");
+        assert_eq!(left_words(30, None), "Ends in 30 minutes.");
+        assert_eq!(left_words(700, Some(1)), "Ends in 1 minute if nothing plays.");
+        assert_eq!(left_words(700, Some(15)), "Ends in 15 minutes if nothing plays.");
+    }
+
+    // ----- At the player ---------------------------------------------------------------------
+
+    use crate::jam::stage::{self, LINE, pass};
+    use crate::subsonic::Song;
+    use nexus_core::nexus::jam::Upto;
+    use nexus_core::nexus::jam::app::{self, AddSong, Apply, Change, FromHost, HostView, Mode, Person, Playing, Prepared, Search, Started, ToHost, Withdraw};
+    use nexus_core::nexus::jam::ids::{DraftId, Link, Proof, RunId};
+    use nexus_core::nexus::jam::text::{Label, Query};
+
+    fn song(id: &str) -> Song {
+        Song { id: id.into(), title: format!("Title {id}"), artist: "Made up".into(), album: "Unseen".into(), duration: 200, ..Song::default() }
+    }
+
+    /// What plays and what comes, with a mark on what a guest asked for.
+    fn order(ctl: &Controller) -> String {
+        let pb = ctl.playback.borrow();
+        pb.order.iter().skip(pb.cursor).map(|&entry| format!("{}{}", pb.queue[entry].id, if pb.queue[entry].request == 0 { "" } else { "*" })).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The server's end of the line, of which one guest is told.
+    struct Server<'a> {
+        ctl: &'a Rc<Controller>,
+        library: Vec<Song>,
+        view: Option<HostView>,
+        op: u64,
+        link: Link,
+    }
+
+    fn run() -> RunId {
+        RunId::from_bytes([9; 16])
+    }
+
+    impl Server<'_> {
+        fn pass(&mut self, ms: u64) -> Vec<FromHost> {
+            let said = pass(self.ctl, &self.library, ms);
+            for word in &said {
+                match word {
+                    FromHost::Start(app::Start { view, .. }) | FromHost::Publish(app::Publish { view, .. }) | FromHost::Applied(app::Applied { view, .. })
+                        | FromHost::Refused(app::Refused { view: Some(view), .. }) => self.view = Some(view.clone()),
+                    _ => {}
+                }
+            }
+            said
+        }
+
+        fn starts(&mut self) {
+            self.ctl.jam_begin();
+            let said = self.pass(500);
+            let [FromHost::Prepare(ask)] = &said[..] else { panic!("{said:?}") };
+            let mode = if self.ctl.jam.seat.get() == Seat::Mine { Mode::Playing } else { Mode::Waiting };
+            crate::jam::heard(LINE, ToHost::Prepared(Prepared { ask: ask.ask, draft: DraftId::from_bytes([3; 16]), mode, within_ms: 10_000 }));
+            let said = self.pass(1_000);
+            let Some(FromHost::Start(start)) = said.iter().find(|word| matches!(word, FromHost::Start(_))) else { panic!("{said:?}") };
+            crate::jam::heard(LINE, ToHost::Started(Started {
+                ask: start.ask, run: run(), proof: Proof::from_bytes([4; 32]), grant: 1, generation: 1, link: self.link.clone(), lasts_ms: 43_200_000, quiet_ms: None,
+            }));
+            let people = Upto::new(vec![Person { participant: 1, name: Label::typed("Jo").unwrap(), here: true }]).unwrap();
+            crate::jam::heard(LINE, ToHost::People(app::People { run: run(), n: 1, people }));
+            self.pass(1_500);
+            assert!(crate::jam::is_on());
+        }
+
+        fn asks(&mut self, change: Change) {
+            let view = self.view.as_ref().expect("a state");
+            self.op += 1;
+            let mode = if view.state == Playing::Waiting { Mode::Waiting } else { Mode::Playing };
+            crate::jam::heard(LINE, ToHost::Apply(Apply {
+                run: run(), op: self.op, grant: 1, generation: 1, participant: 1, name: Label::typed("Jo").unwrap(), mode, change, revision: view.revision,
+                clock: crate::jam::now(), since_ms: 0, within_ms: 5_000,
+            }));
+        }
+
+        fn searches(&mut self, id: &str) -> Change {
+            self.op += 1;
+            crate::jam::heard(LINE, ToHost::Search(Search {
+                run: run(), query: self.op, generation: 1, participant: 1, text: Query::typed(&format!("Title {id}")).unwrap(), within_ms: 2_000,
+            }));
+            let said = self.pass(1_300);
+            let matches = said.iter().find_map(|word| if let FromHost::Matches(it) = word { Some(it) } else { None }).expect("an answer");
+            Change::Add(AddSong { handle: matches.found.as_ref().expect("searched")[0].handle, query: self.op, library: matches.library })
+        }
+
+        fn adds(&mut self, id: &str) -> Result<SongId, WhyNot> {
+            let change = self.searches(id);
+            self.asks(change);
+            self.answer()
+        }
+
+        fn answer(&mut self) -> Result<SongId, WhyNot> {
+            let op = self.op;
+            self.pass(1_500).iter().find_map(|word| match word {
+                FromHost::Applied(it) if it.op == op => Some(Ok(it.pick)),
+                FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
+                _ => None,
+            }).expect("an answer")
+        }
+
+        /// The titles of the requests the guests see, and which plays.
+        fn board(&mut self) -> (Option<String>, Vec<String>) {
+            self.ctl.jam_player();
+            self.pass(1_500);
+            let view = self.view.as_ref().unwrap();
+            (view.now.as_ref().map(|now| now.title.as_str().to_owned()), view.picks.iter().map(|pick| pick.title.as_str().to_owned()).collect())
+        }
+    }
+
+    /// The queue as the person knows it, whatever is done to it here, with a Jam on.
+    #[test]
+    fn what_a_guest_asks_for_goes_through_the_queue_as_any_song_does() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-player")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        // (Nothing answers there: the songs are loaded and make no sound.)
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+
+        // With no line for Jams none of it does anything.
+        ctl.play_songs(list(&["A", "B"]), 0, "", false);
+        ctl.jam_player();
+        ctl.jam_tick();
+        ctl.jam_show();
+        crate::jam::happened(Event::Pressed);
+        assert!(crate::jam::shown().is_none() && !crate::jam::is_on() && !crate::jam::has_line() && !ctl.jam_asks_to_move("Fern", |_| {}));
+        assert_eq!(order(&ctl), "A B");
+
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let jam = ctl.ui.global::<ui::Jam>();
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+        assert!(jam.get_on() && jam.get_here() == 1 && jam.get_link().ends_with("a1a1") && jam.get_code().size().width > 100);
+        assert_eq!(server.board(), (Some("Title A".into()), vec![]));
+
+        // After what the person queued, and before the rest of the album.
+        ctl.enqueue_here(list(&["C"]), false);
+        let d = server.adds("D").expect("added");
+        assert_eq!(order(&ctl), "A C D* B");
+        assert_eq!(server.board(), (Some("Title A".into()), vec!["Title D".into()]));
+        assert_eq!(jam.get_picks().row_data(0).map(|pick| (pick.title.to_string(), pick.by.to_string())), Some(("Title D".into(), "Jo".into())));
+        assert_eq!(server.adds("D"), Err(WhyNot::AlreadyWaiting));
+
+        // Another album: the person's own list is theirs, and the request goes along.
+        ctl.play_songs(list(&["E", "F", "B"]), 0, "", false);
+        assert_eq!(order(&ctl), "E D* F B");
+        ctl.set_shuffle(true);
+        assert!(order(&ctl).starts_with("E D* "));
+        assert_eq!((server.board(), jam.get_state().as_str()), ((None, vec!["Title D".into()]), "Changing music…"), "until it is heard");
+        ctl.jam.changing.set(false);
+        ctl.set_shuffle(false);
+        assert_eq!(order(&ctl), "E D* F B");
+        assert_eq!(server.board(), (Some("Title E".into()), vec!["Title D".into()]));
+
+        // Its turn comes.
+        ctl.next_track_here();
+        assert_eq!(order(&ctl), "D* F B");
+        assert_eq!(server.board(), (Some("Title D".into()), vec![]));
+        assert_eq!(jam.get_asked_for(), "Jo");
+        // The same song put in by hand, or begun again in a list, is the person's own.
+        let was = ctl.playback.borrow().current().cloned().unwrap();
+        assert_ne!(was.request, 0);
+        ctl.enqueue_here(vec![was], false);
+        assert_eq!(order(&ctl), "D* D F B");
+        assert_eq!(server.board().1, Vec::<String>::new());
+
+        // One taken back by who asked, and one cleared here.
+        let c = server.adds("C").expect("added");
+        assert_eq!(order(&ctl), "D* D C* F B");
+        server.asks(Change::Withdraw(Withdraw { pick: c }));
+        assert_eq!((server.answer(), order(&ctl).as_str()), (Ok(c), "D* D F B"));
+        let c = server.adds("C").expect("added");
+        jam.invoke_clear(c.to_hex().into());
+        server.pass(1_500);
+        assert_eq!(order(&ctl), "D* D F B");
+        assert_eq!(jam.get_picks().row_count(), 0);
+
+        // One the window comes to too late is not put in.
+        let late = server.searches("A");
+        server.asks(late);
+        stage::later(5_001);
+        assert_eq!((server.answer(), order(&ctl).as_str()), (Err(WhyNot::Expired), "D* D F B"));
+
+        // Nothing plays: requests wait beside the empty player, and the first is played here.
+        ctl.stop_playback();
+        ctl.jam_seat(Seat::Nobody);
+        assert_eq!(server.board(), (None, vec![]));
+        assert!(jam.get_silent());
+        let a = server.adds("A").expect("kept");
+        let b = server.adds("B").expect("kept");
+        assert_eq!((order(&ctl).as_str(), server.board().1.len()), ("", 2));
+        jam.invoke_play_first(a.to_hex().into());
+        ctl.jam_seat(Seat::Mine);
+        assert_eq!(order(&ctl), "A* B*");
+        ctl.jam.changing.set(false);
+        assert_eq!(server.board(), (Some("Title A".into()), vec!["Title B".into()]));
+        jam.invoke_play_first(d.to_hex().into());
+        assert_eq!(order(&ctl), "A* B*", "one that waits no more");
+
+        // It could not be begun after all: both wait, the one the player stands on too, and
+        // each can be taken away.
+        assert!(!ctl.take_unbegun(ctl.playback.borrow().current().unwrap().request), "not while it is to play");
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        assert_eq!(server.board(), (None, vec!["Title A".into(), "Title B".into()]));
+        server.asks(Change::Withdraw(Withdraw { pick: a }));
+        assert_eq!((server.answer(), order(&ctl).as_str()), (Ok(a), "B*"));
+        assert_eq!((server.board(), ctl.playback.borrow().playing), ((None, vec!["Title B".into()]), false));
+        jam.invoke_clear(b.to_hex().into());
+        server.pass(1_500);
+        assert_eq!((order(&ctl).as_str(), server.board()), ("", (None, vec![])));
+        let a = server.adds("A").expect("kept");
+        server.adds("B").expect("kept");
+        jam.invoke_play_first(a.to_hex().into());
+        ctl.jam_seat(Seat::Mine);
+        assert_eq!(order(&ctl), "A* B*");
+        ctl.jam.changing.set(false);
+
+        // The end leaves the music as it is.
+        jam.invoke_end();
+        assert!(crate::jam::is_on(), "asked first");
+        ctl.prompt_confirmed("");
+        let said = server.pass(200);
+        assert!(matches!(said[..], [FromHost::End(_)]), "{said:?}");
+        assert!(!jam.get_on() && jam.get_link().is_empty() && !crate::jam::is_on());
+        assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("A* B*", true));
+        ctl.play_songs(list(&["E"]), 0, "", false);
+        assert_eq!(order(&ctl), "E", "nobody's request any more");
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ----- In the window ---------------------------------------------------------------------
+
+    /// With a server that offers none, nothing of Jams can be drawn, whatever else is set; and
+    /// with one that does, each piece of the panel is drawn at the sizes a laptop has.
+    #[test]
+    fn nothing_of_it_is_drawn_unless_it_is_offered() {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-window")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let jam = ctl.ui.global::<ui::Jam>();
+        ctl.wire_jam();
+        let window = ctl.ui.window();
+        window.set_size(slint::LogicalSize::new(1143.0, 746.0));
+        ctl.ui.show().unwrap();
+        ctl.ui.global::<ui::App>().set_signed_in(true);
+        let drawn = |name: &str| {
+            let picture = window.take_snapshot().unwrap();
+            if let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") {
+                let size = (picture.width(), picture.height());
+                image::save_buffer(format!("{folder}/{name}-{}x{}.png", size.0, size.1), picture.as_bytes(), size.0, size.1, image::ColorType::Rgba8).unwrap();
+            }
+            picture.as_bytes().to_vec()
+        };
+        let before = drawn("none");
+        jam.set_open(true);
+        jam.set_pane(1);
+        jam.set_blocked("Sign in to start a Jam.".into());
+        jam.set_elsewhere(true);
+        assert!(drawn("none-again") == before);
+        (jam.set_on(true), jam.set_here(3), jam.set_link("https://nexus.example.test/jam/a1".into()), jam.set_away(true));
+        assert!(drawn("none-still") == before);
+        (jam.set_on(false), jam.set_here(0), jam.set_away(false), jam.set_offered(true));
+        assert!(drawn("start-elsewhere") != before);
+        jam.set_trouble("Your server didn't answer, so no Jam was started. Try again.".into());
+        assert!(drawn("start-trouble") != before);
+        (jam.set_trouble("".into()), jam.set_elsewhere(false), jam.set_blocked("".into()), jam.set_pane(0));
+
+        let long = "The Long Road Home Through the Valley of Small Hours and Other Unfinished Business (Live at the Old Boathouse)";
+        let person = |number: u64, name: &str, here| (number, name.to_owned(), here);
+        let link = format!("https://nexus.example.test/jam/{}", "a1".repeat(24));
+        let people = vec![person(1, "Jo (1)", true), person(2, "Wilhelmina Featherstoneh", true), person(3, "Jo (3)", false)];
+        let picks = (1..=12u8).map(|at| crate::jam::Pick {
+            pick: SongId::from_bytes([at; 16]), title: if at % 3 == 0 { long.into() } else { format!("Glass Lantern {at}") },
+            artist: if at % 2 == 0 { "The Extraordinarily Long Winded Ensemble of Upper Marrow Lane".into() } else { "Juniper Static".into() }, by: people[usize::from(at) % 3].1.clone(),
+        }).collect::<Vec<_>>();
+        for (width, height) in [(820.0, 560.0), (1143.0, 746.0)] {
+            window.set_size(slint::LogicalSize::new(width, height));
+            jam.set_on(false);
+            let mut seen = vec![drawn("start")];
+            (jam.set_on(true), jam.set_here(2), jam.set_link(link.as_str().into()), jam.set_code(code(&link).unwrap()));
+            same_rows(&ctl.jam.people, people.iter().map(|(number, name, here)| ui::JamPerson { number: number.to_string().into(), name: name.into(), here: *here }).collect());
+            same_rows(&ctl.jam.picks, picks.iter().map(|pick| ui::JamPick {
+                pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: pick.by.as_str().into(),
+            }).collect());
+            jam.set_asked_for("Wilhelmina Featherstoneh".into());
+            for (pane, name) in ["share", "people", "requests"].into_iter().enumerate() {
+                jam.set_pane(pane as i32);
+                seen.push(drawn(name));
+                // In the low window the code has the pane to itself, once it is asked for.
+                if pane == 0 && height < 600.0 {
+                    let at = slint::LogicalPosition::new(688.0, 314.0);
+                    for event in [WindowEvent::PointerPressed { position: at, button: PointerEventButton::Left }, WindowEvent::PointerReleased { position: at, button: PointerEventButton::Left }] {
+                        window.dispatch_event(event);
+                    }
+                    seen.push(drawn("share-code"));
+                }
+            }
+            (jam.set_silent(true), jam.set_state("Waiting for the first song".into()), jam.set_ends(left_words(700, Some(15)).into()));
+            seen.push(drawn("requests-silent"));
+            jam.set_away(true);
+            seen.push(drawn("away"));
+            jam.set_open(false);
+            seen.push(drawn("closed"));
+            (jam.set_open(true), jam.set_away(false), jam.set_silent(false), jam.set_state("".into()), jam.set_ends("".into()), jam.set_pane(0));
+            let count = seen.len();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), count, "two of them look the same");
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

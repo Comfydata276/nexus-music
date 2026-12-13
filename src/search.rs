@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -265,6 +266,8 @@ impl Index {
 // ---- the copy in use -----------------------------------------------------------------------------
 
 static CURRENT: RwLock<Option<Arc<Index>>> = RwLock::new(None);
+/// How many copies there have been: which one [`CURRENT`] is, moved under its lock.
+static NUMBER: AtomicU64 = AtomicU64::new(0);
 /// Songs that are liked: the library's own word on it goes out of date as hearts are clicked.
 static LIKED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
@@ -293,6 +296,12 @@ pub fn current() -> Option<Arc<Index>> {
     CURRENT.read().ok()?.clone()
 }
 
+/// The copy in use and its number, which no other copy has.
+pub fn numbered() -> Option<(u64, Arc<Index>)> {
+    let current = CURRENT.read().ok()?;
+    Some((NUMBER.load(Ordering::Relaxed), current.clone()?))
+}
+
 pub fn set_current(index: Option<Index>) {
     if let Ok(mut current) = CURRENT.write() {
         if index.is_none() {
@@ -301,7 +310,9 @@ pub fn set_current(index: Option<Index>) {
             }
         }
         *current = index.map(Arc::new);
+        NUMBER.fetch_add(1, Ordering::Relaxed);
     }
+    crate::jam::indexed(numbered().map(|(number, _)| number));
 }
 
 pub fn set_liked(ids: HashSet<String>) {

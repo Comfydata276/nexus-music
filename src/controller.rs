@@ -21,6 +21,7 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
+pub(crate) mod jam;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
 
@@ -577,6 +578,7 @@ pub struct Controller {
     /// Liked songs and the playlists, kept up to date on screen (C59).
     own_lists: own_lists::OwnLists,
     likes: likes::LikeLedger,
+    pub(crate) jam: jam::JamSide,
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
@@ -811,6 +813,7 @@ impl Controller {
             cache: RefCell::default(),
             prefetching: RefCell::default(),
             own_lists: own_lists::OwnLists::default(),
+            jam: Default::default(),
             likes: likes::LikeLedger::default(),
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
@@ -3928,6 +3931,10 @@ impl Controller {
     /// offline chip's menu, by the one path (linking, sharing and Requests follow it).
     pub(crate) fn switch_offline(self: &Rc<Self>, on: bool) {
         let changed = self.settings.borrow().offline != on;
+        if on {
+            // Said while there is still a line to say it on.
+            self.jam_goes_offline();
+        }
         crate::nexus::offline_is(on);
         if changed && on {
             self.shared_session_changed();
@@ -5727,6 +5734,9 @@ impl Controller {
 
         self.wire_playback();
         self.wire_link();
+        if crate::link::one_host() {
+            self.wire_jam();
+        }
         self.wire_actions();
     }
 
