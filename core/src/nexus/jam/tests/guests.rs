@@ -208,7 +208,10 @@ fn a_search_is_answered_once_to_its_own_guest() {
     sam.search = 4;
     let slow = rig.search(&mut sam, "five").unwrap();
     rig.now += SEARCH_WITHIN_MS;
-    assert_eq!(matches(&mut rig, slow, Some(vec![1])), [], "late, though nothing has yet said so");
+    assert_eq!(noes(&matches(&mut rig, slow, Some(vec![1]))), [(guest::Why::SearchSlow, Some(5))], "late, and said so though the tick has yet to come");
+    rig.seen.clear();
+    rig.pass(1, false);
+    assert_eq!(noes(&told(&rig.seen, sam.conn)), [], "once");
 
     let n = |n, text: &str| FromGuest::Search(guest::Ask { n, text: Typed::new(text) });
     for (said, why, at) in [(n(5, "again"), guest::Why::ReadAgain, 5), (n(6, "  "), guest::Why::Text, 6)] {

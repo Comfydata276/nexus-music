@@ -659,13 +659,13 @@ impl Room {
     pub fn matched(&mut self, turn: &mut Turn<'_>, matches: app::Matches) {
         self.life.heard(turn.now);
         let Some(search) = self.searches.answered(matches.query) else { return };
-        // Asked again now, not only when the search was taken: still a member, by this link,
-        // in time.
-        let wanted = search.generation == self.generation && turn.now < search.until;
-        let Some(member) = self.members.get_mut(&search.participant).filter(|_| wanted) else { return };
+        // Asked again now, not only when the search was taken: still a member, by this link.
+        let Some(member) = self.members.get_mut(&search.participant).filter(|_| search.generation == self.generation) else { return };
         let Some(conn) = member.conn else { return };
-        let Some(found) = matches.found else {
-            turn.guest(conn, ToGuest::No(guest::No { why: guest::Why::SearchUnavailable, n: Some(search.n) }));
+        // This answer took the search out, so nothing else will say that it came too late.
+        let why = if turn.now >= search.until { guest::Why::SearchSlow } else { guest::Why::SearchUnavailable };
+        let Some(found) = matches.found.filter(|_| why != guest::Why::SearchSlow) else {
+            turn.guest(conn, ToGuest::No(guest::No { why, n: Some(search.n) }));
             return;
         };
         member.sets.keep(search.query, matches.library, found.iter().map(|song| song.handle).collect(), turn.now);
