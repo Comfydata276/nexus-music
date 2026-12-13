@@ -471,11 +471,11 @@ test("with no network it says so at once, and comes back with it", () => {
   assert.equal(browser.sockets.length, before + 1);
 });
 
-test("it asks every five seconds, and shows nothing as live for long that is not", () => {
+test("it asks every two seconds, and shows nothing as live for long that is not", () => {
   const browser = new Browser().joined();
   browser.told(view(2, { state: "playing", now: playing() }));
   browser.answered(60_000);
-  assert.ok(browser.all("beat").length >= 11);
+  assert.ok(browser.all("beat").length >= 25);
   assert.equal(browser.sockets.length, 1);
   assert.ok(Math.abs(browser.at.gone.value - 70_000) <= 1_000);
   // Nothing more is heard.
@@ -492,6 +492,33 @@ test("it asks every five seconds, and shows nothing as live for long that is not
   assert.equal(browser.sockets.length, 1);
   browser.pass(25_000);
   assert.ok(browser.sockets.length > 1, "or it was not");
+});
+
+test("a line gone quiet is said to be within about four seconds, and one that is cut is tried again after one", () => {
+  for (const phase of [0, 300, 700, 1_100, 1_900]) {
+    const browser = new Browser().joined();
+    browser.answered(10_000 + phase);
+    const quiet = browser.now;
+    while (browser.said !== "Reconnecting…") browser.pass(50);
+    assert.ok(browser.now - quiet <= 4_600, `${phase}: ${browser.now - quiet}`);
+    while (browser.sockets.length === 1) browser.pass(50);
+    assert.ok(browser.now - quiet <= 14_000 && browser.now - quiet >= 9_000, `${phase}: ${browser.now - quiet}`);
+  }
+  // An answer that takes a second and a half is no loss.
+  const slow = new Browser().joined();
+  for (let n = 0; n < 40; n++) {
+    const asked = slow.all("beat").length;
+    while (slow.all("beat").length === asked) slow.pass(50);
+    slow.pass(1_500);
+    assert.notEqual(slow.said, "Reconnecting…");
+    slow.told({ beat: {} });
+  }
+  const cut = new Browser().joined();
+  cut.closed();
+  cut.pass(999);
+  assert.equal(cut.sockets.length, 1);
+  cut.pass(1);
+  assert.equal(cut.sockets.length, 2);
 });
 
 // ----- The end -----------------------------------------------------------------------------
@@ -649,6 +676,31 @@ test("a search turned away is made again by itself, with longer waits, and then 
   }
 });
 
+test("while the line is away a search uses up none of its tries, and nobody is called busy", () => {
+  // Quiet for a while, and then it was only slow.
+  const browser = new Browser().joined();
+  browser.enter("copper");
+  browser.pass(GAP);
+  for (let n = 0; n < 8; n++) {
+    browser.pass(9_000);
+    assert.equal(browser.said, "Reconnecting…");
+    assert.doesNotMatch(browser.at.note.textContent, /too busy/);
+    browser.told({ beat: {} });
+  }
+  assert.ok(browser.all("search").length <= 2, String(browser.all("search").length));
+  assert.equal(browser.at.again.hidden, true);
+  // One typed meanwhile goes when the line is back, by itself.
+  const typed = new Browser().joined();
+  typed.pass(5_000);
+  assert.equal(typed.said, "Reconnecting…");
+  typed.enter("glass");
+  typed.pass(1_000);
+  assert.equal(typed.all("search").length, 0);
+  typed.told({ beat: {} });
+  typed.pass(GAP);
+  assert.deepEqual(typed.all("search").map(search => search.text), ["glass"]);
+});
+
 test("a newer search takes the place of one that waits", () => {
   const browser = new Browser().joined();
   browser.enter("copper");
@@ -684,7 +736,7 @@ test("never more searches than the server takes in a minute, nor frames in a sec
     quick.enter("song " + n);
     quick.pass(50);
   }
-  quick.pass(3_000);
+  quick.answered(3_500);
   assert.equal(quick.all("search").length, 8);
   const { times: sent } = quick.line;
   sent.forEach((time, n) => assert.ok(n < 4 || time - sent[n - 4] >= 1_000, String(sent)));
@@ -692,7 +744,7 @@ test("never more searches than the server takes in a minute, nor frames in a sec
   const busy = new Browser().joined();
   for (let n = 0; n < 14; n++) {
     busy.enter("song " + n);
-    busy.pass(GAP);
+    busy.pass(2 * GAP);
     busy.told({ no: { why: "busy", n: busy.all("search").at(-1).n } });
   }
   assert.equal(busy.all("search").length, 14);
@@ -763,7 +815,7 @@ test("a change nobody was asked to make is asked for again, and one that may hav
     browser.pass(GAP);
     browser.told(result(1, outcome));
     assert.equal(browser.rows("found")[0][0], "Adding…", outcome);
-    browser.pass(outcome === "too_fast" ? 6_500 : 2_500);
+    browser.answered(outcome === "too_fast" ? 6_500 : 2_500);
     assert.equal(browser.all("add").at(-1).n, 2, outcome);
     browser.told(result(2, "added"));
     assert.equal(browser.rows("found")[0][0], "Added");

@@ -123,7 +123,7 @@ li > button { flex: none; }
 <script>
 "use strict";
 // Times, in milliseconds. The server's own bounds are in docs/JAMS.md, "Limits".
-const TERMS = 1, GAP = 300, BEAT = 5000, STALE = 4000, DEAD = 12000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
+const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
 const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
@@ -480,7 +480,7 @@ function open() {
     if (++tries > 3) return out(OUT.busy);
     later = setTimeout(open, spread(1000 * 2 ** tries));
   };
-  clock = setInterval(tick, 1000);
+  clock = setInterval(tick, 500);
 }
 
 function hear(told) {
@@ -493,11 +493,13 @@ function hear(told) {
   }
   if (!inside) return told.no && refused(told.no.why);
   if (stale) {
-    // It was only slow.
+    // It was only slow. What waited goes, and what is out has its time again.
     stale = false;
     say("");
     draw();
     work();
+    if (ask) ask.at = heard;
+    else if (owed && !askLater) find();
   }
   if (told.view) show(told.view);
   else if (told.cover) { art = told.cover; drawCover(); }
@@ -582,7 +584,7 @@ function read(n, wait = 0) {
   }, Math.max(wait, readAt + 1100 - Date.now(), 0));
 }
 
-// Once a second. A line that does not answer is not shown as live, and soon is none.
+// Twice a second. A line that does not answer is not shown as live, and soon is none.
 function tick() {
   const now = Date.now();
   if (!inside) {
@@ -590,8 +592,8 @@ function tick() {
     return;
   }
   if (beaten > heard) {
-    if (now - beaten > DEAD) return comeBack(false);
-    if (now - beaten > STALE && !stale) {
+    if (now - beaten >= DEAD) return comeBack(false);
+    if (now - beaten >= STALE && !stale) {
       stale = true;
       draw();
       say("Reconnecting…", true);
