@@ -84,7 +84,7 @@ class Copy(Windows):
             found.append((" ".join(w[4] for w in words), left + (words[0][0] + words[-1][0] + words[-1][2]) // 2,
                           top + sum(w[1] + w[3] // 2 for w in words) // len(words), words))
         found.sort(key=lambda row: row[2])
-        if place is None and not any("code" in row[0].casefold() for row in found) and any("https" in row[0].casefold() for row in found):
+        if place is None and not any("code" in row[0].casefold() for row in found) and any("http" in row[0].casefold() for row in found):
             # (The squares of the code can spoil the reading of all about them: read without them.)
             found = self.panel((left, top, width, min(height, 275)))
         return found
