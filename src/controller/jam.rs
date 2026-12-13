@@ -331,7 +331,8 @@ impl Controller {
         jam.set_away(now.away);
         jam.set_state(if now.changing { "Changing music…" } else if now.waiting { "Waiting for the first song" } else { "" }.into());
         jam.set_silent(now.waiting);
-        jam.set_asked_for(now.asked_for.clone().unwrap_or_default().into());
+        let (name, mark) = apart(now.asked_for.as_deref().unwrap_or_default());
+        (jam.set_asked_for(name.into()), jam.set_asked_for_mark(mark.into()));
         jam.set_ends(left_words(now.lasts_min, now.quiet_min).into());
         jam.set_here(now.people.iter().filter(|(_, _, here)| *here).count() as i32);
         if now.link != before.link {
@@ -340,14 +341,10 @@ impl Controller {
             jam.set_code(now.link.as_deref().and_then(code).unwrap_or_default());
         }
         if now.people != before.people {
-            same_rows(&self.jam.people, now.people.iter().map(|(number, name, here)| ui::JamPerson {
-                number: number.to_string().into(), name: name.into(), here: *here,
-            }).collect());
+            same_rows(&self.jam.people, people_rows(&now.people));
         }
         if now.picks != before.picks {
-            same_rows(&self.jam.picks, now.picks.iter().map(|pick| ui::JamPick {
-                pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: pick.by.as_str().into(),
-            }).collect());
+            same_rows(&self.jam.picks, pick_rows(&now.picks));
         }
         if !now.on && before.on {
             jam.set_pane(SHARE);
@@ -372,6 +369,29 @@ impl Controller {
 /// Where in the playing order the entry ahead with this mark is.
 fn entry_ahead(pb: &Playback, mark: Mark) -> Option<usize> {
     (pb.cursor + 1..pb.order.len()).find(|&at| pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).is_some_and(|song| song.request == mark))
+}
+
+fn people_rows(people: &[(u64, String, bool)]) -> Vec<ui::JamPerson> {
+    people.iter().map(|(number, name, here)| {
+        let (name, mark) = apart(name);
+        ui::JamPerson { number: number.to_string().into(), name: name.into(), mark: mark.into(), here: *here }
+    }).collect()
+}
+
+fn pick_rows(picks: &[crate::jam::Pick]) -> Vec<ui::JamPick> {
+    picks.iter().map(|pick| {
+        let (by, by_mark) = apart(&pick.by);
+        ui::JamPick { pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: by.into(), by_mark: by_mark.into() }
+    }).collect()
+}
+
+/// A name, and the number in brackets at its end, which is what tells two of one name apart.
+fn apart(name: &str) -> (&str, &str) {
+    let number = |mark: &str| mark.strip_suffix(')').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
+    match name.rfind(" (") {
+        Some(at) if at > 0 && number(&name[at + 2..]) => (&name[..at], &name[at + 1..]),
+        _ => (name, ""),
+    }
 }
 
 /// Makes `model` read as `rows`, leaving those that are the same where they are: the keyboard
@@ -806,6 +826,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn the_number_that_tells_two_of_one_name_apart_is_a_part_of_its_own() {
+        for (name, parts) in [
+            ("Wilhelmina Featherst (2)", ("Wilhelmina Featherst", "(2)")), ("Jo (2) (14)", ("Jo (2)", "(14)")), ("Jo", ("Jo", "")), ("Jo (two)", ("Jo (two)", "")),
+            ("Jo ()", ("Jo ()", "")), (" (2)", (" (2)", "")), ("", ("", "")), ("Åsa 🎈 (3)", ("Åsa 🎈", "(3)")),
+        ] {
+            assert_eq!(apart(name), parts);
+        }
+    }
+
     // ----- In the window ---------------------------------------------------------------------
 
     /// With a server that offers none, nothing of Jams can be drawn, whatever else is set; and
@@ -847,7 +877,7 @@ mod tests {
         let long = "The Long Road Home Through the Valley of Small Hours and Other Unfinished Business (Live at the Old Boathouse)";
         let person = |number: u64, name: &str, here| (number, name.to_owned(), here);
         let link = format!("https://nexus.example.test/jam/{}", "a1".repeat(24));
-        let people = vec![person(1, "Jo (1)", true), person(2, "Wilhelmina Featherstoneh", true), person(3, "Jo (3)", false)];
+        let people = vec![person(1, "Jo (1)", true), person(2, "Wilhelmina Featherstoneh", true), person(3, "Wilhelmina Featherst (2)", false)];
         let picks = (1..=12u8).map(|at| crate::jam::Pick {
             pick: SongId::from_bytes([at; 16]), title: if at % 3 == 0 { long.into() } else { format!("Glass Lantern {at}") },
             artist: if at % 2 == 0 { "The Extraordinarily Long Winded Ensemble of Upper Marrow Lane".into() } else { "Juniper Static".into() }, by: people[usize::from(at) % 3].1.clone(),
@@ -857,11 +887,9 @@ mod tests {
             jam.set_on(false);
             let mut seen = vec![drawn("start")];
             (jam.set_on(true), jam.set_here(2), jam.set_link(link.as_str().into()), jam.set_code(code(&link).unwrap()));
-            same_rows(&ctl.jam.people, people.iter().map(|(number, name, here)| ui::JamPerson { number: number.to_string().into(), name: name.into(), here: *here }).collect());
-            same_rows(&ctl.jam.picks, picks.iter().map(|pick| ui::JamPick {
-                pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: pick.by.as_str().into(),
-            }).collect());
-            jam.set_asked_for("Wilhelmina Featherstoneh".into());
+            same_rows(&ctl.jam.people, people_rows(&people));
+            same_rows(&ctl.jam.picks, pick_rows(&picks));
+            (jam.set_asked_for("Wilhelmina Featherst".into()), jam.set_asked_for_mark("(2)".into()));
             for (pane, name) in ["share", "people", "requests"].into_iter().enumerate() {
                 jam.set_pane(pane as i32);
                 seen.push(drawn(name));

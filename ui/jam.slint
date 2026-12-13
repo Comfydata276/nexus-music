@@ -7,9 +7,12 @@ import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon, IconButton, TextButton, ScrollThumb } from "widgets.slint";
 
+// A name is in two parts: what of it may be cut short, and the number at its end that tells
+// two of one name apart, which may not.
 export struct JamPerson {
     number: string,
     name: string,
+    mark: string,
     here: bool,
 }
 
@@ -18,6 +21,7 @@ export struct JamPick {
     title: string,
     artist: string,
     by: string,
+    by-mark: string,
 }
 
 export global Jam {
@@ -39,6 +43,7 @@ export global Jam {
     // Nothing plays: the first request may be played.
     in property <bool> silent;
     in property <string> asked-for;
+    in property <string> asked-for-mark;
     in property <string> ends;
     in property <string> link;
     in property <image> code;
@@ -69,6 +74,57 @@ component Note inherits Text {
     color: Theme.muted;
     font-size: 12px;
     wrap: word-wrap;
+}
+
+// Words, a name, and more words in what room is left. The name is cut before its number is.
+component Naming inherits Rectangle {
+    in property <string> before;
+    in property <string> name;
+    in property <string> mark;
+    in property <string> after;
+    in property <color> ink: Theme.muted;
+    in property <length> font-size: 12px;
+    property <length> left: root.width - first.width - second.width - third.width;
+    min-width: 0px;
+    height: second.preferred-height;
+    accessible-role: text;
+    accessible-label: root.before + root.name + (root.mark == "" ? "" : " " + root.mark) + root.after;
+
+    first := Text {
+        x: 0px;
+        width: root.before == "" ? 0px : self.preferred-width;
+        text: root.before;
+        color: root.ink;
+        font-size: root.font-size;
+        accessible-role: none;
+    }
+    second := Text {
+        x: first.width;
+        width: max(0px, min(self.preferred-width, root.width - first.width - third.width));
+        text: root.name;
+        color: root.ink;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+    third := Text {
+        x: first.width + second.width;
+        width: root.mark == "" ? 0px : self.preferred-width;
+        text: " " + root.mark;
+        color: root.ink;
+        font-size: root.font-size;
+        accessible-role: none;
+    }
+    Text {
+        x: root.width - root.left;
+        width: max(0px, root.left);
+        visible: root.after != "" && root.left >= 40px;
+        text: root.after;
+        color: root.ink;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
 }
 
 component JamTab inherits Rectangle {
@@ -201,11 +257,11 @@ component PersonRow inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 0px;
             alignment: center;
-            Text {
-                text: root.person.name;
-                color: root.person.here ? Theme.text : Theme.muted;
+            Naming {
+                name: root.person.name;
+                mark: root.person.mark;
+                ink: root.person.here ? Theme.text : Theme.muted;
                 font-size: 14px;
-                overflow: elide;
             }
             if !root.person.here: Text {
                 text: "Not here just now";
@@ -222,7 +278,7 @@ component PersonRow inherits Rectangle {
                 compact: true;
                 text: "Remove";
                 enabled: !Jam.away;
-                accessible-label: "Remove " + root.person.name;
+                accessible-label: "Remove " + root.person.name + (root.person.mark == "" ? "" : " " + root.person.mark);
                 clicked => { Jam.remove(root.person.number); }
             }
         }
@@ -256,11 +312,11 @@ component PickRow inherits Rectangle {
                 font-size: 14px;
                 overflow: elide;
             }
-            Text {
-                text: "Asked for by " + root.pick.by + (root.pick.artist == "" ? "" : " · " + root.pick.artist);
-                color: Theme.muted;
-                font-size: 12px;
-                overflow: elide;
+            Naming {
+                before: "Asked for by ";
+                name: root.pick.by;
+                mark: root.pick.by-mark;
+                after: root.pick.artist == "" ? "" : " · " + root.pick.artist;
             }
         }
 
@@ -608,10 +664,10 @@ export component JamPanel inherits Rectangle {
                 wrap: word-wrap;
             }
             if !Jam.away && Jam.state != "": Note { text: "Guests see: " + Jam.state; }
-            if !Jam.away && Jam.state == "" && Jam.asked-for != "": Note {
-                text: "This song was asked for by " + Jam.asked-for;
-                wrap: no-wrap;
-                overflow: elide;
+            if !Jam.away && Jam.state == "" && Jam.asked-for != "": Naming {
+                before: "This song was asked for by ";
+                name: Jam.asked-for;
+                mark: Jam.asked-for-mark;
             }
             if Jam.ends != "": Note { text: Jam.ends; }
         }
