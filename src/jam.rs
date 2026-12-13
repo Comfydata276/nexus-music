@@ -278,12 +278,14 @@ pub(crate) fn has_line() -> bool {
     desk().as_ref().is_some_and(|desk| desk.line.is_some())
 }
 
-pub(crate) fn start(queue: Queue, wants: bool, measure: Measure, seat: Seat) {
+/// `recorded`: the server is to keep a history of it, which is settled here for as long as it
+/// lasts.
+pub(crate) fn start(queue: Queue, wants: bool, measure: Measure, seat: Seat, recorded: bool) {
     turn(|host, now, todo| {
         todo.extend(host.seated(seat, now));
         todo.extend(host.player(queue, wants, false, now));
         todo.extend(host.measured(measure, now));
-        host.start(now);
+        host.start(recorded, now);
     });
 }
 

@@ -112,7 +112,8 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
         recap::PATH, recap::NOTICE_PATH, nexus_core::nexus::requests::REQUESTS].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
-            line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path);
+            line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path)
+        || nexus_core::nexus::jam::history::past::PATHS.contains(&path);
     let known = if get {
         path == proto::HELLO
     } else if feature {

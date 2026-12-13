@@ -122,7 +122,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
         let Some(context) = online() else { return };
         ctl.confirm_action(
             "Delete your listening history?",
-            &crate::confirmation::Message::DeleteHistory.text(),
+            &crate::confirmation::Message::DeleteHistory { jams: ctl.ui.global::<ui::Jam>().get_offered() }.text(),
             "Delete history",
             move |ctl| {
                 if online() != Some(context) {

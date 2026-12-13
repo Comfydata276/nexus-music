@@ -139,6 +139,9 @@ pub struct Settings {
     /// (0 or negative). Tagged songs are usually turned down by about this much.
     pub untagged_db: f32,
     pub scrobble: bool,
+    /// The server keeps a history of each Jam started here. Looked at as one starts, and on
+    /// this PC only.
+    pub jam_history: bool,
     /// Whether the queue panel is showing. (Named apart from the old `queue_open`, which was
     /// never saved, so the panel starts open for everyone.)
     pub queue_panel: bool,
@@ -254,6 +257,7 @@ impl Default for Settings {
             level_mode: 0,
             untagged_db: -6.0,
             scrobble: true,
+            jam_history: true,
             queue_panel: true,
             crossfade: 0.0,
             gapless: true,

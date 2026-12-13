@@ -14,9 +14,9 @@ import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStri
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay } from "listening.slint";
-import { Jam, JamPerson, JamPick, JamPanel, JamStrip } from "jam.slint";
+import { Jam, JamPerson, JamPick, PastJam, PastPerson, PastEvent, JamPanel, JamStrip } from "jam.slint";
 
-export { Theme, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick }
+export { Theme, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastPerson, PastEvent }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
