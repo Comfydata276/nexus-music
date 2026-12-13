@@ -150,3 +150,24 @@ fn moved(before: &[Note], after: &[Note]) -> Vec<SongId> {
     }
     after.into_iter().filter(|pick| !still.contains(pick)).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With nothing waiting too, a number is missing for what can not be said.
+    #[test]
+    fn what_is_lost_leaves_a_number_out() {
+        let mut notes = Notes::default();
+        let song = || note_of("A song");
+        notes.push(song());
+        assert_eq!(notes.take(RunId::from_bytes([1; 16])).unwrap().n, 1);
+        notes.lose();
+        notes.push(song());
+        assert_eq!(notes.take(RunId::from_bytes([1; 16])).unwrap().n, 3);
+    }
+
+    fn note_of(title: &str) -> Note {
+        Note { what: Noted::Played, pick: SongId::from_bytes([2; 16]), song: None, title: Shown::new(title), artist: Shown::new("A band"), by: None, before: None, after: None }
+    }
+}

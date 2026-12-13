@@ -106,6 +106,18 @@ fn an_evening_is_kept_as_it_was() {
     assert!(!party.host.is_recorded());
 }
 
+/// One whose place is only held for them when it ends is not said to have been there.
+#[test]
+fn who_had_gone_was_not_there_at_the_end() {
+    let mut party = Party::recorded();
+    let eve = party.join("Eve");
+    party.join("Kim");
+    party.rig.hall.gone(eve.conn, party.rig.now, &mut party.rig.world);
+    let todo = party.host.happened(Event::Pressed, party.rig.now);
+    party.perform(todo);
+    assert_eq!(party.kept(), ["began 1", "1 Eve joined", "2 Kim joined", "1 NotBack", "over Ended"]);
+}
+
 /// Settled at Start, by what the host was shown there.
 #[test]
 fn a_jam_that_is_not_recorded_leaves_nothing_and_says_nothing_more() {

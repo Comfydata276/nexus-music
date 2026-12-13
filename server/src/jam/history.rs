@@ -175,9 +175,6 @@ const THERE: &str = "SELECT 1 FROM jams JOIN accounts ON accounts.number = jams.
     WHERE jams.account = ?1 AND jams.jam = ?2 AND jams.life = accounts.life AND accounts.history_held = 0";
 
 fn add(tx: &Transaction<'_>, account: AccountId, jam: JamId, lines: &[Line], budget: u64) -> rusqlite::Result<Wrote> {
-    if data_bytes(tx)? >= budget {
-        return Ok(Wrote::Failed);
-    }
     let (account, jam) = (sql(account.get())?, jam.as_bytes().as_slice());
     for (n, line) in lines.iter().enumerate() {
         let at = sql(line.at_ms)?;

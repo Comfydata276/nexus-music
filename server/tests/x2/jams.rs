@@ -61,7 +61,12 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
         fs::remove_dir_all(copies::folder(&dir)).unwrap();
     }
 
+    // (What a start cut in its copy left goes before this one's is made: it is room that it needs.)
+    let left = [".making-7-before-form-10-9-1.db", ".making-7-before-form-10-9-1.db-journal"].map(|name| copies::folder(&dir).join(name));
+    fs::create_dir_all(copies::folder(&dir)).unwrap();
+    left.iter().for_each(|left| fs::write(left, [0; 4096]).unwrap());
     let data::Opened::Open(new) = Data::open(&dir, FROM).unwrap() else { panic!("no data") };
+    assert!(left.iter().all(|left| !left.exists()));
     assert_eq!(new.form().unwrap(), 10);
     new.close();
     assert_eq!(before_form_copies(&root), 1);

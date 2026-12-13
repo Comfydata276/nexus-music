@@ -761,13 +761,14 @@ def keeps(h, pc, on):
     if not there():
         pc.click((974, 32), "Settings")
     assert wait_for(there, 8, 0.5), "no Settings"
-    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-    assert place, "no Account in Settings"
-    pc.click(place, "Account")
-    time.sleep(1)
 
     def row():
         return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
+    if not row():   # (else Settings is as it was left)
+        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+        assert place, "no Account in Settings"
+        pc.click(place, "Account")
+        time.sleep(1)
     for _ in range(12):
         if row():
             break
@@ -778,7 +779,9 @@ def keeps(h, pc, on):
     time.sleep(0.6)
     h.picture(pc, f"1-setting-{'on' if pc.settings().get('jam_history', True) else 'off'}")
     if pc.settings().get("jam_history", True) is not on:
-        pc.click((1074, row()[1]), "Keep a history of my Jams")
+        # (Its switch is at the end of the row, which the queue beside it makes shorter.)
+        beside = pc.words("Queue", box=(842, 70, 930, 115))
+        pc.click((790 if beside else 1095, row()[1] + 36), "Keep a history of my Jams")
         assert until_true(lambda: pc.settings().get("jam_history") is on, 10), "it did not switch"
         time.sleep(0.5)
         h.picture(pc, f"1-setting-{'on' if on else 'off'}")

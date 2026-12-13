@@ -314,6 +314,52 @@ async fn a_history_that_is_held_is_not_read_and_takes_nothing_more() {
     // The Jam itself goes on.
     assert!(host.has_one().await);
     assert!(ann.line.closed().is_none());
+    // Held no more: nothing of a Jam from before the life it has now is added to either.
+    change_account(&rig, 0, |account| account.history_held = false).await;
+    let told = newest(&rig, 0, |_| true).await;
+    assert_eq!((told.people.len(), told.events.len(), told.past.unwrap().whole), (1, 0, false));
+    end(&mut host).await;
+    written(&rig).await;
+    assert_eq!(rows(&rig).await, [1, 1, 0]);
+}
+
+/// Held, and of the same life, as it is when data was put back; and the reverse.
+#[tokio::test]
+async fn neither_a_history_that_is_held_nor_one_of_another_life_is_added_to() {
+    for (name, held) in [("jam-history-held-only", true), ("jam-history-life-only", false)] {
+        let (rig, _) = rig(name, &[1], DATA_BUDGET_DEFAULT).await;
+        let (mut host, started) = recorded(&rig, 0).await;
+        Guest::join(&rig, &started, "Sam").await;
+        newest(&rig, 0, |told| told.people.len() == 1).await;
+        change_account(&rig, 0, |account| (account.history_held, account.life) = (true, account.life + 1)).await;
+        change_account(&rig, 0, move |account| if held { account.life -= 1 } else { account.history_held = false }).await;
+        Guest::join(&rig, &started, "Ann").await;
+        written(&rig).await;
+        assert_eq!(rows(&rig).await, [1, 1, 0], "{name}");
+        // One that is started now: not while it is held.
+        end(&mut host).await;
+        (host.view.revision, host.asks) = (1, host.asks + 2);
+        host.start().await;
+        written(&rig).await;
+        assert_eq!(rows(&rig).await, [if held { 1 } else { 2 }, 1, 0], "{name}");
+    }
+}
+
+/// The admin's page is signed in to an account too, and has no Jams.
+#[tokio::test]
+async fn only_an_app_is_told_of_the_jams() {
+    let (rig, _) = rig("jam-history-auth", &[2], DATA_BUDGET_DEFAULT).await;
+    let (_host, _) = recorded(&rig, 0).await;
+    let jam = newest(&rig, 0, |_| true).await.past.unwrap().jam;
+    for (path, body) in [
+        (LIST_PATH, account::encode(&List { head: request_head(), after: None }).unwrap()),
+        (ONE_PATH, account::encode(&One { head: request_head(), jam, people: 0, events: 0 }).unwrap()),
+        (DELETE_PATH, account::encode(&Delete { head: request_head(), jam }).unwrap()),
+    ] {
+        let (head, body) = rig.post(path, Some(&rig.devices[1].bearer), body.bytes()).await;
+        assert!(matches!(account::read_reply::<Told>(head.status, &body).unwrap(), Reply::Refused(Refusal::NotAllowed(NotAllowed::Denied))), "{path}");
+    }
+    assert_eq!(rows(&rig).await, [1, 0, 0]);
 }
 
 #[tokio::test]

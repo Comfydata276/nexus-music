@@ -146,7 +146,7 @@ impl Rig {
             ).unwrap();
             for index in 0..*count {
                 let page = match name {
-                    "opening-auth" | "record-auth" => index == 1,
+                    "opening-auth" | "record-auth" | "jam-history-auth" => index == 1,
                     "queue-auth" => group == 0 && index == 3,
                     _ => false,
                 };

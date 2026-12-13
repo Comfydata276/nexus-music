@@ -545,7 +545,14 @@ impl Room {
 
     /// The run is over: nothing of it is to be sent on.
     pub fn over(&mut self, turn: &mut Turn<'_>, why: Ending) -> Vec<ConnId> {
-        // (Those who are there still are gone with it.) A history that was deleted has no end.
+        // A history that was deleted has no end. Those who are there are gone with it; one whose
+        // place was only held for them went before.
+        if why != Ending::Erased {
+            let away: Vec<u64> = self.members.iter().filter(|(_, member)| member.conn.is_none()).map(|(&participant, _)| participant).collect();
+            for participant in away {
+                self.keep(turn, |history| history.gone(participant, Gone::NotBack));
+            }
+        }
         self.keep(turn, |history| history.over(why).filter(|_| why != Ending::Erased));
         if let Some(out) = self.changes.out() {
             self.take_back(turn, Unsent::Change(out.op));
