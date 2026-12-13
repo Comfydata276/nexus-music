@@ -914,6 +914,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Connect has a way in at its foot, always in sight and come to by the keyboard, only where
+    /// Jams are offered. Where they are not it has the same rows in the same places, and the
+    /// same stops for the keyboard, whatever is known of a Jam.
+    #[test]
+    fn connect_has_a_way_in_only_where_jams_are_offered() {
+        use slint::platform::{Key, WindowEvent};
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-connect")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let (jam, linked) = (ctl.ui.global::<ui::Jam>(), ctl.ui.global::<ui::Linked>());
+        ctl.wire_jam();
+        let window = ctl.ui.window();
+        ctl.ui.show().unwrap();
+        ctl.ui.global::<ui::App>().set_signed_in(true);
+        (linked.set_one_host(true), linked.set_host_here(true));
+        let device = |name: &str| ui::HostDevice { place: name.into(), name: name.into(), about: "".into(), phone: false, tappable: true, moving: false, update: "".into() };
+        let devices = |names: &[&str]| slint::ModelRc::new(VecModel::from(names.iter().map(|name| device(name)).collect::<Vec<_>>()));
+        let drawn = |name: &str| {
+            // (Opened anew: not scrolled to where the keyboard was.)
+            linked.set_open(false);
+            window.take_snapshot().unwrap();
+            linked.set_open(true);
+            ctl.ui.global::<ui::App>().set_main_focus(ctl.ui.global::<ui::App>().get_main_focus() + 1);
+            window.take_snapshot().unwrap();
+            slint::platform::update_timers_and_animations();
+            let picture = window.take_snapshot().unwrap();
+            if let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") {
+                let size = (picture.width(), picture.height());
+                image::save_buffer(format!("{folder}/{name}-{}x{}.png", size.0, size.1), picture.as_bytes(), size.0, size.1, image::ColorType::Rgba8).unwrap();
+            }
+            picture
+        };
+        // What is drawn at each stop, so many of them: the ring is in another place each time.
+        let stops = || {
+            drawn("connect-again");
+            (0..60).map(|_| {
+                window.dispatch_event(WindowEvent::KeyPressed { text: Key::Tab.into() });
+                window.dispatch_event(WindowEvent::KeyReleased { text: Key::Tab.into() });
+                window.take_snapshot().unwrap().as_bytes().to_vec()
+            }).collect::<Vec<_>>()
+        };
+        let away = ["Attic Tablet", "Hall Speaker", "Landing Radio", "Garden Shed", "Boat Cabin", "Spare Laptop", "Workshop Bench", "Laundry Radio"];
+        for (width, height) in [(820.0, 560.0), (1143.0, 746.0)] {
+            window.set_size(slint::LogicalSize::new(width, height));
+            for (name, here, gone) in [("few", &["Kitchen"][..], &[][..]), ("many", &["Kitchen", "Porch"][..], &away[..])] {
+                (linked.set_play_on(devices(here)), linked.set_not_here(devices(gone)));
+                (jam.set_offered(false), jam.set_on(false), jam.set_open(false), jam.set_here(0), jam.set_away(false), linked.set_open(true));
+                let (before, tabs) = (drawn(&format!("connect-{name}-none")), stops());
+                (jam.set_on(true), jam.set_open(true), jam.set_here(3), jam.set_away(true), jam.set_link("https://nexus.example.test/jam/a1".into()));
+                assert!(drawn("connect-again").as_bytes() == before.as_bytes() && stops() == tabs, "{name}, {width}: another Connect, and none is offered");
+
+                (jam.set_on(false), jam.set_open(false), jam.set_here(0), jam.set_away(false), jam.set_offered(true));
+                let offered = drawn(&format!("connect-{name}-offered"));
+                // The panel is 308 wide at the right. All that is new in it is in its last 66.
+                let (wide, high) = (offered.width() as usize, offered.height() as usize);
+                let changed = (0..high).filter(|y| (wide - 300..wide - 8).any(|x| offered.as_slice()[y * wide + x] != before.as_slice()[y * wide + x])).collect::<Vec<_>>();
+                assert!(!changed.is_empty(), "{name}, {width}: no way in");
+                if name == "few" {
+                    assert!(changed.last().unwrap() - changed[0] <= 66, "{width}: rows {}..{} changed", changed[0], changed.last().unwrap());
+                }
+                (jam.set_on(true), jam.set_here(2));
+                assert!(drawn(&format!("connect-{name}-on")).as_bytes() != offered.as_bytes());
+                (jam.set_on(false), jam.set_here(0));
+            }
+            // Come to by the keyboard, and pressed: the panel of Jams in place of Connect.
+            let opened = Rc::new(Cell::new(0));
+            let opens = opened.clone();
+            jam.on_opened(move || opens.set(opens.get() + 1));
+            let press = |text: slint::SharedString| {
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+            };
+            let stop = {
+                (linked.set_play_on(devices(&["Kitchen"])), linked.set_not_here(devices(&[])));
+                drawn("connect-again");
+                let rows = window.take_snapshot().unwrap();
+                let (wide, high) = (rows.width() as usize, rows.height() as usize);
+                (1..60).find(|_| {
+                    press(Key::Tab.into());
+                    let now = window.take_snapshot().unwrap();
+                    (high - 140..high - 110).all(|y| now.as_slice()[y * wide + wide - 24] != rows.as_slice()[y * wide + wide - 24])
+                })
+            };
+            let come = stop.is_some() && { press(Key::Return.into()); opened.get() == 1 };
+            assert!(come && jam.get_open() && !linked.get_open(), "{width}: the way in is never come to");
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// With a server that offers none, nothing of Jams can be drawn, whatever else is set; and
     /// with one that does, each piece of the panel is drawn at the sizes a laptop has.
     #[test]

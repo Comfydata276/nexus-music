@@ -4,7 +4,7 @@ import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
-import { Jam } from "jam.slint";
+import { Jam, JamDoor } from "jam.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton, FocusRing } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -1853,6 +1853,17 @@ export component HostConnectPanel inherits Rectangle {
         }
 
         if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
+
+        // Only with a server that offers Jams: else nothing here is another by a pixel.
+        if Jam.offered: JamDoor {
+            clicked => {
+                Linked.open = false;
+                Jam.open = true;
+                Jam.opened();
+            }
+            keys-gained => { KeyHome.in-connect = true; }
+            keys-lost => { KeyHome.in-connect = false; }
+        }
     }
 }
 
