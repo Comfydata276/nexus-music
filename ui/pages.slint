@@ -931,6 +931,12 @@ export component StackPage inherits Rectangle {
                 }
             }
 
+            for words in View.sending-requests: HorizontalLayout {
+                padding-left: Theme.page-pad;
+                padding-right: Theme.page-pad;
+                Text { text: words; color: Theme.text; font-size: 14px; wrap: word-wrap; }
+            }
+
             if App.route == "requests" && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || (View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead)): VerticalLayout {
                 padding-left: Theme.page-pad; padding-right: Theme.page-pad; padding-bottom: 10px; spacing: 8px;
                 if View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead: Text { text: View.queue-error; color: Theme.muted; font-size: 14px; wrap: word-wrap; }

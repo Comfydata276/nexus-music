@@ -1,8 +1,39 @@
 //! Single-writer server queue reader for the Requests page.
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::JoinHandle;
-use nexus_core::nexus::requests::{APP_UNAVAILABLE, JobId, QueueProjection, QueueState, QueuedItem};
+use nexus_core::nexus::requests::{APP_UNAVAILABLE, Change, QueuedKind, JobId, QueueProjection, QueueState, QueuedItem};
 use super::Context;
+
+/// Local presses until Change returns. They carry no claim of server acceptance.
+#[derive(Default)]
+pub(crate) struct Submissions(Vec<(u64, Change, String)>);
+
+impl Submissions {
+    pub(crate) fn pending(&self, number: u64, change: &Change) -> bool {
+        self.0.iter().any(|(n, c, _)| *n == number && c == change)
+    }
+
+    pub(crate) fn start(&mut self, number: u64, change: &Change, words: String) -> bool {
+        if self.pending(number, change) { return false; }
+        self.0.push((number, change.clone(), words));
+        true
+    }
+
+    pub(crate) fn finish(&mut self, number: u64, change: &Change) {
+        self.0.retain(|(n, c, _)| *n != number || c != change);
+    }
+
+    fn visible(&self, number: u64, queue: &[QueuedItem]) -> Vec<slint::SharedString> {
+        self.0.iter().filter(|(n, change, _)| *n == number && !queue.iter().any(|item| {
+            if matches!(item.state, QueueState::Failed { .. }) { return false; }
+            match change {
+                Change::Request { offer } => item.kind == QueuedKind::Album && item.release.as_ref() == Some(&offer.0),
+                Change::AddArtist { artist } => item.kind == QueuedKind::Artist && item.artist_id.as_ref() == Some(artist),
+                _ => false,
+            }
+        })).map(|(_, _, words)| words.as_str().into()).collect()
+    }
+}
 
 #[derive(Default)]
 struct Cache { scope: Option<Context>, items: Vec<QueuedItem>, error: Option<String> }
@@ -73,6 +104,15 @@ impl QueueWorker {
         let mut st = self.shared.0.lock().unwrap();
         if st.desired.is_some() { st.read_wanted = true; self.shared.1.notify_one(); }
     }
+    pub(crate) fn messages(&self, jobs: &Submissions, on_requests: bool) -> Vec<slint::SharedString> {
+        if jobs.0.is_empty() { return Vec::new(); }
+        let Some(connection) = super::current() else { return Vec::new() };
+        let Some((ctx, _, number)) = connection.server() else { return Vec::new() };
+        let st = self.shared.0.lock().unwrap();
+        let shown = on_requests && same_scope(st.cache.scope, Some(ctx));
+        jobs.visible(number, if shown { &st.cache.items } else { &[] })
+    }
+
     pub(crate) fn snapshot(&self, scope: Option<Context>) -> (QueueProjection, Option<String>) {
         // The list this PC's own batch block shows is not also a row (C79). Read before the lock.
         let shown = scope.map(super::batch::shown).unwrap_or_default();
@@ -108,7 +148,7 @@ mod tests {
     use super::*;
     use nexus_core::nexus::account::{AccountId, SessionId};
     use nexus_core::nexus::proto::BackendId;
-    use nexus_core::nexus::requests::{MusicBrainzId, QueuedKind};
+    use nexus_core::nexus::requests::MusicBrainzId;
     use std::num::NonZeroU64;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
@@ -139,6 +179,30 @@ mod tests {
             cover: String::new(),
             state,
         }
+    }
+
+    #[test]
+    fn c95_one_pending_row_until_the_server_row_takes_over_and_only_for_this_connection() {
+        let mut jobs = Submissions::default();
+        let album = row(3, "Bird", QueueState::Queued);
+        let id = album.release.clone().unwrap();
+        let ask = Change::Request { offer: super::super::wire::OfferName(id.clone()) };
+        let artist = Change::AddArtist { artist: id };
+        assert!(jobs.start(1, &ask, "Asking for Bird…".into()));
+        assert!(jobs.pending(1, &ask));
+        assert!(!jobs.start(1, &ask, "Another press".into()));
+        assert_eq!(jobs.visible(1, &[]), [slint::SharedString::from("Asking for Bird…")]);
+        assert!(jobs.visible(2, &[]).is_empty());
+        assert_eq!(jobs.visible(1, &[row(4, "Bird", QueueState::Working)]).len(), 1);
+        assert!(jobs.visible(1, std::slice::from_ref(&album)).is_empty());
+        assert!(jobs.start(1, &artist, "Adding Finch…".into()));
+        assert_eq!(jobs.visible(1, &[album]), [slint::SharedString::from("Adding Finch…")]);
+        assert!(jobs.start(2, &ask, "Asking again…".into()));
+        jobs.finish(1, &ask);
+        jobs.finish(1, &artist);
+        assert!(jobs.visible(1, &[]).is_empty());
+        assert_eq!(jobs.visible(2, &[]).len(), 1);
+        assert!(jobs.start(1, &ask, "Retry…".into()));
     }
 
     #[test]

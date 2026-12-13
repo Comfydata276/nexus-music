@@ -473,6 +473,7 @@ pub struct Controller {
     /// For asking Lidarr to fetch things. One of those can take minutes, and mustn't hold
     /// up loading pages.
     requests_pool: Pool,
+    submissions: RefCell<crate::requests::queue::Submissions>,
     /// For changes to playlists, one at a time and in the order they were made, so a later
     /// change is always applied to what an earlier one left.
     playlist_pool: Pool,
@@ -749,6 +750,7 @@ impl Controller {
             covers: Covers::new(paths.covers.clone()),
             api_pool: Pool::new("api", 4, false),
             requests_pool: Pool::new("requests", 2, false),
+            submissions: RefCell::default(),
             playlist_pool: Pool::new("playlists", 1, false),
             undo: RefCell::default(),
             quick_pool: Pool::new("quick", 1, true),
@@ -2365,6 +2367,7 @@ impl Controller {
             list.into_iter().map(|r| ui::RequestQueueRow { title: r.title.into(), detail: r.detail.into() }).collect::<Vec<_>>()
         ));
         let view = self.ui.global::<ui::View>();
+        self.show_submissions(self.current_route().as_ref());
         view.set_queue_rows(rows(proj.in_progress));
         view.set_failed_queue_rows(rows(proj.failed));
         view.set_queue_error(err.unwrap_or_default().into());
@@ -2430,6 +2433,13 @@ impl Controller {
     /// led here, if it was one: the album is what gets fetched, and that's said.
     pub fn prompt_request(self: &Rc<Self>, album: &str, title: &str, by: &str, song: &str, kind: &str) {
         let Some(connection) = crate::requests::current() else { return };
+        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
+        if let Some((_, _, number)) = connection.server()
+            && let Some(id) = MusicBrainzId::new(album)
+            && self.submissions.borrow().pending(number, &Change::Request { offer: OfferName(id) })
+        {
+            return self.toast(nexus_core::requests::asking_for(title));
+        }
         let (heading, text) = match nexus_core::requests::asking(connection.offers(), album, title, by, song, kind) {
             nexus_core::requests::Asking::Already(said) => return self.toast(format!("{said} See Requests in the sidebar.")),
             nexus_core::requests::Asking::Ask { heading, text } => (heading, text),
@@ -2486,26 +2496,60 @@ impl Controller {
         }
     }
 
-    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
-        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
+    fn show_submissions(&self, route: Option<&Route>) {
+        let view = self.ui.global::<ui::View>();
+        let messages = match route {
+            Some(Route::Requests | Route::Search(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_)) =>
+                crate::requests::queue::WORKER.messages(&self.submissions.borrow(), route == Some(&Route::Requests)),
+            _ => Vec::new(),
+        };
+        if !messages.is_empty() || view.get_sending_requests().row_count() != 0 {
+            view.set_sending_requests(ModelRc::new(VecModel::from(messages)));
+        }
+    }
+
+    fn send_hand(
+        self: &Rc<Self>, connection: crate::requests::Connection, change: crate::requests::wire::Change, words: String,
+        success: impl FnOnce(&Rc<Self>, &crate::requests::Connection) + Send + 'static,
+    ) {
         if !connection.still_selected() { return; }
-        let Some(release) = MusicBrainzId::new(&album) else { return; };
-        self.toast(nexus_core::requests::asking_for(&title));
+        let Some((context, client, number)) = connection.server() else { return };
+        let client = client.clone();
+        self.toast(words.clone());
+        if !self.submissions.borrow_mut().start(number, &change, words) { return; }
+        self.apply_queue_ui();
+        let check = connection.clone();
+        let sent = change.clone();
+        slint::Timer::single_shot(Duration::from_millis(600), move || {
+            if check.still_selected() && with(|ctl| ctl.requests_window_visible() && ctl.submissions.borrow().pending(number, &sent)).unwrap_or(false) {
+                crate::requests::queue::WORKER.wake();
+            }
+        });
         self.requests_pool.spawn(move || {
-            let Some((context, client, _)) = connection.server() else { return };
             let result = crate::app_nexus_calls::new_id().map_err(Into::into)
-                .and_then(|request| client.change(request, Change::Request { offer: OfferName(release) }));
+                .and_then(|request| client.change(request, change.clone()));
             post(move |ctl| {
+                ctl.submissions.borrow_mut().finish(number, &change);
                 if !connection.still_selected() { return; }
+                ctl.apply_queue_ui();
+                if ctl.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
                 match result {
                     Ok(_) => {
-                        ctl.album_request_changed(connection.offers(), &album, true);
+                        success(ctl, &connection);
                         ctl.reload_requests();
-                        ctl.toast(nexus_core::requests::asked_sentence(&title));
                     }
                     Err(reason) => ctl.request_error(context, reason),
                 }
             });
+        });
+    }
+
+    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
+        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
+        let Some(release) = MusicBrainzId::new(&album) else { return; };
+        self.send_hand(connection, Change::Request { offer: OfferName(release) }, nexus_core::requests::asking_for(&title), move |ctl, connection| {
+            ctl.album_request_changed(connection.offers(), &album, true);
+            ctl.toast(nexus_core::requests::asked_sentence(&title));
         });
     }
 
@@ -2554,31 +2598,25 @@ impl Controller {
             return;
         }
         let Some(connection) = crate::requests::current() else { return };
+        use crate::requests::wire::{Change, MusicBrainzId};
+        if let Some((_, _, number)) = connection.server()
+            && let Some(id) = MusicBrainzId::new(&artist)
+            && self.submissions.borrow().pending(number, &Change::AddArtist { artist: id })
+        {
+            return self.toast(nexus_core::requests::adding_now(&name));
+        }
         let (heading, text) = nexus_core::requests::adding(&name, albums);
         *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::AddArtist { connection, artist, name: name.clone() });
         self.open_prompt(&heading, &text, "Add artist", None, false);
     }
 
     pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, name: String) {
-        if !connection.still_selected() { return; }
         use crate::requests::wire::{Change, MusicBrainzId};
         let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
-        self.toast(nexus_core::requests::adding_now(&name));
-        self.requests_pool.spawn(move || {
-            let Some((context, client, _)) = connection.server() else { return };
-            let result = crate::app_nexus_calls::new_id().map_err(Into::into)
-                .and_then(|request| client.change(request, Change::AddArtist { artist: artist_id }));
-            post(move |ctl| {
-                if !connection.still_selected() { return; }
-                match result {
-                    Ok(_) => {
-                        ctl.refresh_outside();
-                        crate::discover::forget(&artist);
-                        ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
-                }
-            });
+        self.send_hand(connection, Change::AddArtist { artist: artist_id }, nexus_core::requests::adding_now(&name), move |ctl, _| {
+            ctl.refresh_outside();
+            crate::discover::forget(&artist);
+            ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
         });
     }
 
@@ -3520,6 +3558,7 @@ impl Controller {
         app.set_can_go_back(index > 0);
         app.set_can_go_forward(index + 1 < len);
         app.set_route(route.key().into());
+        self.show_submissions(Some(&route));
         app.set_page(route.page());
         if let Route::Search(query) = &route {
             if app.get_search_text() != query.as_str() {
@@ -5927,6 +5966,22 @@ mod person_waiting_tests {
         let indent: String = indent.chars().take_while(|c| c.is_whitespace()).collect();
         let end = source[start..].find(&format!("\n{indent}}}\n")).map_or(source.len(), |at| start + at);
         source[start..end].to_owned()
+    }
+
+    #[test]
+    fn c95_album_and_artist_publish_once_before_sending_and_wake_the_queue_without_a_new_poll() {
+        let src = include_str!("controller.rs");
+        for name in ["request_album", "add_artist"] {
+            let caller = body(src, name);
+            assert_eq!(caller.matches("self.send_hand(").count(), 1, "{name}");
+            assert!(!caller.contains(".change("));
+        }
+        let send = body(src, "send_hand");
+        let order = ["start(", "self.apply_queue_ui()", "Timer::single_shot(", "self.requests_pool.spawn(", "client.change(", "finish("];
+        let at = order.map(|needle| send.find(needle).unwrap_or_else(|| panic!("{needle}")));
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(send.matches("client.change(").count(), 1);
+        assert_eq!(send.matches("WORKER.wake()").count(), 2, "once soon and once on the result");
     }
 
     /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
