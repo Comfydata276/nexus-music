@@ -105,9 +105,9 @@ impl Hall {
         self.rooms.contains_key(&account) || self.drafts.contains_key(&account)
     }
 
-    /// The device and session that host this account's Jam.
-    pub fn host_of(&self, account: AccountId) -> Option<(DeviceId, SessionId)> {
-        self.rooms.get(&account).map(|room| (room.grant.device, room.grant.session))
+    /// The device and session that host this account's Jam, and the line they are or were on.
+    pub fn host_of(&self, account: AccountId) -> Option<(DeviceId, SessionId, PlaceId)> {
+        self.rooms.get(&account).map(|room| (room.grant.device, room.grant.session, room.grant.place))
     }
 
     /// When [`Hall::tick`] must next be called if nothing else happens.

@@ -91,6 +91,7 @@ fn no_answer_is_said_to_be_unknown_until_one_comes() {
     // It was done after all, and the answer comes late: the truth takes the place of the doubt.
     rig.do_it(&sent);
     assert_eq!(outcomes(&told(&rig.seen, guest.conn)), [Outcome::Added]);
+    assert_eq!(outcomes(&again(&mut rig, &guest, 1, 1)), [Outcome::Added], "from then on");
 
     // One that never left the server was certainly not done.
     rig.now += 10_000;

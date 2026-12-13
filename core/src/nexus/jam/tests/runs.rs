@@ -412,10 +412,12 @@ fn a_new_link_sends_everyone_home_and_keeps_the_music() {
 fn one_removed_is_gone_by_every_way_in() {
     let mut rig = Rig::new();
     let (mut guest, mut other) = (rig.join("Sam"), rig.join("Ann"));
+    let pick = rig.pick(&mut guest, 1);
     rig.found(&mut guest, &[1]);
     rig.found(&mut other, &[2]);
+    rig.seen.clear();
     rig.add(&mut other, 2);
-    rig.add(&mut guest, 1);
+    rig.withdraw(&mut guest, pick);
     let sent = rig.applies().remove(0);
     let participant = guest.welcome.participant;
     let remove = FromHost::Remove(app::Remove { ask: 5, run: rig.run, participant });

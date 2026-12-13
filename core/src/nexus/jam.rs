@@ -24,6 +24,7 @@ pub mod search;
 pub mod seat;
 pub mod text;
 
+pub use form::Upto;
 pub use hall::{Effect, Hall, Reach, Who};
 
 /// What a server that serves Jams says in its `hello`.
