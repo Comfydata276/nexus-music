@@ -204,16 +204,21 @@ fn a_search_is_answered_once_to_its_own_guest() {
     assert_eq!(noes(&told(&rig.seen, sam.conn)), [(guest::Why::SearchSlow, Some(4))]);
     assert_eq!(matches(&mut rig, late, Some(vec![1])), []);
 
+    sam.search = 4;
+    let slow = rig.search(&mut sam, "five").unwrap();
+    rig.now += SEARCH_WITHIN_MS;
+    assert_eq!(matches(&mut rig, slow, Some(vec![1])), [], "late, though nothing has yet said so");
+
     let n = |n, text: &str| FromGuest::Search(guest::Ask { n, text: Typed::new(text) });
-    for (said, why, at) in [(n(4, "again"), guest::Why::ReadAgain, 4), (n(5, "  "), guest::Why::Text, 5)] {
+    for (said, why, at) in [(n(5, "again"), guest::Why::ReadAgain, 5), (n(6, "  "), guest::Why::Text, 6)] {
         assert_eq!(noes(&rig.say(sam.conn, said)), [(why, Some(at))]);
     }
     rig.publish(|view| view.search = false);
-    assert_eq!(noes(&rig.say(sam.conn, n(6, "off"))), [(guest::Why::SearchUnavailable, Some(6))]);
+    assert_eq!(noes(&rig.say(sam.conn, n(7, "off"))), [(guest::Why::SearchUnavailable, Some(7))]);
 
     // One removed while its search was out hears nothing of it.
     rig.publish(|view| view.search = true);
-    sam.search = 6;
+    sam.search = 7;
     let out = rig.search(&mut sam, "last").unwrap();
     let remove = FromHost::Remove(app::Remove { ask: 5, run: rig.run, participant: 1 });
     rig.ask(rig.who, remove);

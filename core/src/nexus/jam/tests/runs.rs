@@ -186,6 +186,26 @@ fn an_end_is_final_before_anybody_is_told() {
 }
 
 #[test]
+fn an_old_link_is_no_way_into_the_next_jam() {
+    let mut rig = Rig::new();
+    let guest = rig.join("Sam");
+    let end = FromHost::End(app::EndRun { ask: 7, run: rig.run });
+    rig.ask(rig.who, end);
+    rig.start(rig.who, waiting_view()).unwrap();
+    assert_eq!(rig.open().err(), Some(guest::Why::Unavailable));
+    assert!(rig.add(&mut Guest { conn: guest.conn, welcome: guest.welcome, n: 0, search: 0 }, 1).is_empty());
+}
+
+#[test]
+fn a_run_whose_line_is_there_is_not_taken_to_another() {
+    let mut rig = Rig::new();
+    let take = attach(&rig, rig.proof);
+    assert!(matches!(rig.ask(Who { place: place(2), ..rig.who }, take.clone()), ToHost::No(no) if no.why == app::Why::NoJam));
+    // On its own line, an attach whose answer was lost may be said again.
+    assert!(matches!(rig.ask(rig.who, take), ToHost::Attached(attached) if attached.jam.grant == 2));
+}
+
+#[test]
 fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
     let mut rig = Rig::new();
     let mut guest = rig.join("Sam");
@@ -391,14 +411,21 @@ fn a_new_link_sends_everyone_home_and_keeps_the_music() {
 #[test]
 fn one_removed_is_gone_by_every_way_in() {
     let mut rig = Rig::new();
-    let (mut guest, other) = (rig.join("Sam"), rig.join("Ann"));
+    let (mut guest, mut other) = (rig.join("Sam"), rig.join("Ann"));
     rig.found(&mut guest, &[1]);
+    rig.found(&mut other, &[2]);
+    rig.add(&mut other, 2);
+    rig.add(&mut guest, 1);
+    let sent = rig.applies().remove(0);
     let participant = guest.welcome.participant;
     let remove = FromHost::Remove(app::Remove { ask: 5, run: rig.run, participant });
     rig.seen.clear();
     assert!(matches!(rig.ask(rig.who, remove.clone()), ToHost::Done(done) if done.ask == 5));
     assert_eq!(rig.closes(), [(guest.conn, Closing::Removed)]);
     assert!(rig.add(&mut guest, 1).is_empty());
+    // What it had waiting behind another's is not sent when its turn comes.
+    rig.do_it(&sent);
+    assert!(!rig.seen.iter().any(|effect| matches!(effect, Effect::Host { say: ToHost::Apply(_), .. })));
     let conn = rig.open().unwrap();
     let proof = guest.welcome.proof;
     assert!(matches!(&rig.say(conn, FromGuest::Resume(guest::Resume { proof }))[..], [ToGuest::No(no)] if no.why == guest::Why::Unavailable));
