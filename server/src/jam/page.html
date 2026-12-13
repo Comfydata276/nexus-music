@@ -5,162 +5,764 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Jam</title>
 <style>
-:root { color-scheme: light dark; font: 18px/1.5 system-ui, sans-serif; }
-body { margin: 0 auto; max-width: 32rem; padding: 1.5rem 1rem; }
-h1 { font-size: 1.5rem; }
-input, button { box-sizing: border-box; font: inherit; margin: .25rem 0; min-height: 3rem; padding: .5rem .75rem; width: 100%; }
-[hidden] { display: none; }
-li { overflow-wrap: anywhere; }
+:root {
+  color-scheme: light dark;
+  --ground: #f7f5fc; --card: #fff; --line: #ddd6ee; --ink: #1c1628; --soft: #5f5673; --accent: #6d3fd9; --on: #fff; --warn: #9a3412;
+  font: 1rem/1.45 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ground: #14101d; --card: #1e182b; --line: #3a3050; --ink: #f1edfa; --soft: #b3a9c9; --accent: #a98bfb; --on: #150c2b; --warn: #fdba74; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { background: var(--ground); color: var(--ink); margin: 0; }
+h1, h2, p, ol, ul { margin: 0; padding: 0; }
+h1 { font-size: 1.35rem; }
+h2 { color: var(--soft); font-size: .95rem; font-weight: 600; }
+h1:focus { outline: none; }
+#said { background: var(--ink); color: var(--ground); overflow-wrap: anywhere; padding: .6rem 1rem; position: sticky; top: 0; z-index: 1; }
+#said:empty { padding: 0; }
+#said.end { background: none; color: inherit; font-size: 1.35rem; font-weight: 600; margin: 0 auto; max-width: 32rem; padding-top: 3rem; }
+#all { margin: 0 auto; max-width: 32rem; padding: 1rem 1rem 2rem; }
+#door, #jam, #songs, #side { display: grid; gap: 1rem; }
+#door, #jam { margin-top: .75rem; }
+#door label { font-weight: 600; margin-bottom: -.6rem; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: .9rem; min-width: 0; padding: .85rem; }
+.soft { color: var(--soft); font-size: .9rem; overflow-wrap: anywhere; }
+.wrong { color: var(--warn); }
+input, button { border: 1px solid var(--line); border-radius: .7rem; color: inherit; font: inherit; min-height: 3rem; }
+input { background: var(--card); padding: .5rem .8rem; width: 100%; }
+input:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+button { background: none; cursor: pointer; padding: .5rem .9rem; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on); font-weight: 600; }
+button[aria-disabled=true], button:disabled { cursor: default; opacity: .6; }
+#find { margin: .5rem 0; }
+ol, ul { list-style: none; }
+#picks, #people { margin-top: .3rem; }
+li { align-items: center; display: flex; flex-wrap: wrap; gap: .2rem .6rem; min-height: 3.4rem; padding: .3rem 0; }
+li + li { border-top: 1px solid var(--line); }
+li > button { flex: none; }
+#people li { min-height: 2.6rem; }
+/* (With large text what is pressed goes under its words, and not over them.) */
+.words { flex: 1 1 8.5rem; min-width: 0; }
+.cut { display: block; min-width: 0; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.title { font-weight: 600; }
+.who { display: flex; gap: .3rem; min-width: 0; }
+.who > :not(.cut) { flex: none; }
+.who { white-space: nowrap; }
+.place { color: var(--soft); flex: none; min-width: 1.4rem; }
+.host { background: var(--accent); border-radius: .4rem; color: var(--on); flex: none; font-size: .8rem; font-weight: 700; padding: .1rem .5rem; }
+#song { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem .85rem; margin-top: .5rem; }
+#cover { background: var(--line); border-radius: .5rem; flex: none; height: 4.5rem; width: 4.5rem; }
+#told .title { font-size: 1.15rem; }
+#gone { accent-color: var(--accent); display: block; height: .4rem; margin-top: .7rem; width: 100%; }
+.away #playing, .away #found, .away #picks, .away #people { opacity: .5; }
+@media (min-width: 38rem) {
+  #all { max-width: 60rem; }
+  #door { max-width: 32rem; }
+  #jam { align-items: start; grid-template: auto 1fr / minmax(0, 2fr) minmax(0, 3fr); }
+  #songs { grid-area: 1 / 2 / span 2 / 3; }
+}
 </style>
 </head>
 <body>
-<h1>Jam</h1>
-<p id="said" role="status">Pick a name to join. Everyone in the Jam sees it.</p>
-<form id="door">
+<p id="said" role="status"></p>
+<div id="all">
+<h1 id="top" tabindex="-1">Jam</h1>
+<form id="door" novalidate>
+<p>Somebody is playing music and you can pick songs for it. It plays where they are, not on this phone.</p>
 <label for="name">Your name</label>
-<input id="name" maxlength="24" autocomplete="off" autocapitalize="words" spellcheck="false" required>
-<button id="join">Join</button>
+<input id="name" aria-describedby="rule" autocomplete="off" autocapitalize="words" spellcheck="false">
+<p id="rule" class="soft">Up to 24 characters. Any name will do.</p>
+<button id="join" class="main">Join</button>
+<p id="kept" class="soft" hidden>This Jam keeps a history of who joined and what was picked.</p>
+<p class="soft">The host and everyone in the Jam see this name and the songs you pick. Your internet address is seen by whatever carries this page to the host's server, as with any website. The Jam doesn't keep it.</p>
 </form>
 <main id="jam" hidden>
-<p id="now"></p>
+<section id="playing" aria-labelledby="heard">
+<h2 id="heard">Now playing</h2>
+<div id="song">
+<canvas id="cover" width="64" height="64" aria-hidden="true"></canvas>
+<div id="told" class="words"></div>
+</div>
+<progress id="gone" aria-hidden="true" max="1" value="0"></progress>
+<p id="state"></p>
+</section>
+<div id="songs">
+<section aria-labelledby="finding">
+<h2 id="finding"><label for="find">Find a song</label></h2>
+<form id="search" role="search">
+<input id="find" type="search" aria-describedby="room" autocomplete="off" autocapitalize="off" enterkeyhint="search" placeholder="Title or artist" spellcheck="false">
+</form>
+<p id="room" class="soft"></p>
+<p id="note" class="soft"></p>
+<ul id="found"></ul>
+<button id="again" type="button" hidden>Try again</button>
+</section>
+<section aria-labelledby="asked">
+<h2 id="asked" tabindex="-1">Requests in order</h2>
+<p id="none" class="soft">Nothing asked for yet.</p>
 <ol id="picks"></ol>
+</section>
+</div>
+<div id="side">
+<section aria-labelledby="here">
+<h2 id="here">Here now</h2>
+<ul id="people"></ul>
+</section>
 <button id="leave" type="button">Leave</button>
+</div>
 </main>
 <noscript><p>This page needs JavaScript.</p></noscript>
+</div>
 <script>
 "use strict";
-// Who this is, for as long as the page is open and no longer: nothing is kept in the browser.
-const TERMS = 1, BEAT = 25000, SILENT = 60000;
+// Times, in milliseconds. The server's own bounds are in docs/JAMS.md, "Limits".
+const TERMS = 1, GAP = 300, BEAT = 5000, STALE = 4000, DEAD = 12000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000;
+const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40;
+// How long before the same is asked for again, while the host's player is busy.
+const AGAIN = [2000, 4000, 8000, 8000, 8000];
 const at = id => document.getElementById(id);
-const WHY = {
-  unavailable: "This Jam isn't open. Ask for a new link.",
-  full: "This Jam is full.",
+
+const ENDS = { ended: "The Jam has ended.", link_replaced: "This link no longer works." };
+const DEADLINK = "This link no longer works. Ask the host for a new one.";
+const OUT = {
+  full: "This Jam is full. Try again when somebody has left.",
   busy: "Too many people are joining. Try again in a minute.",
-  name: "Pick another name.",
+  name: "That name can't be used here. Pick another.",
   terms: "This page is out of date. Load it again.",
-  ended: "The Jam has ended.",
   removed: "The host removed you from the Jam.",
-  link_replaced: "The link was replaced. Ask the host for the new one.",
   left: "You left the Jam.",
-  replaced: "You joined again somewhere else."
+  replaced: "You're in this Jam in another tab.",
+  place_gone: "You were away too long to keep your place. Join again.",
+  lost: "The connection was lost. Join again."
 };
-const AWAY = "You were away too long. Join again.", LOST = "The connection was lost. Join again.";
 const STATE = {
-  waiting: "Nothing is playing yet.",
-  changing: "The music is changing.",
-  radio: "A radio station is playing.",
-  host_away: "The host is away."
+  waiting: "Waiting for the first song",
+  changing: "Changing music…",
+  radio: "A radio station is playing",
+  host_away: "Waiting for the host…"
 };
-let socket = null, proof = null, name = "", leaving = false, beat = 0, later = 0, heard = 0, tries = 0, seen = 0;
+const CHANGE = {
+  already_waiting: "That song is already in the list.",
+  playing: "That song has already begun.",
+  full: "The list is full. Try again when a song has played.",
+  five_waiting: "You have as many songs waiting as one person can.",
+  gone: "That song isn't in the list any more.",
+  not_yours: "Only who asked for a song can take it back.",
+  host_away: "The host is away. Try again when they're back.",
+  unavailable: "That song can't be played just now, so it wasn't added. The list is up to date.",
+  search_again: "Those results were too old. Here they are again: tap the song once more.",
+  unknown: "The host's player didn't say whether that was done. Look at the list before you try again.",
+  tried: "The host's player is busy, and nothing was changed. Try again in a moment."
+};
 
-function say(text) { at("said").textContent = text; }
+let socket = null, me = null, proof = null, view = null, art = null;
+let stage = "door";                       // door, joining, in, over
+let inside = false;                       // this very line has said welcome
+let leaving = false, stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
+let heard = 0, beaten = 0, seen = 0, since = 0, readAt = 0;
+let sending = [], pump = 0;
+let jobs = [], nextChange = 1, late = null;
+const songs = new Map();                  // what each row of the search stands at, by its handle
+let want = "", owed = false, ask = null, nextSearch = 1, askTries = 0, askLater = 0, askTimes = [], found = null;
 
-function out(text) {
-  clearInterval(beat);
-  clearTimeout(later);
-  socket = proof = null;
-  at("join").disabled = false;
-  at("jam").hidden = true;
-  at("door").hidden = false;
-  say(text);
+const live = () => stage === "in" && inside && !stale;
+const spread = ms => Math.round(ms * (0.75 + Math.random() / 2));
+const fits = (text, [chars, bytes]) => [...text].length <= chars && new TextEncoder().encode(text).length <= bytes;
+
+// ----- Words -------------------------------------------------------------------------------
+
+// One place speaks, and it is read out. What passes is taken away again.
+function say(text, stays) {
+  clearTimeout(quiet);
+  at("said").textContent = text;
+  if (!stays && text) quiet = setTimeout(() => { at("said").textContent = ""; }, 9000);
 }
 
-// Each text by itself, so that one written from right to left turns nothing round it.
-function song(it) {
-  const text = words => {
-    const own = document.createElement("bdi");
-    own.textContent = words;
-    return own;
-  };
-  return [text(it.title), " – ", text(it.artist), ...(it.name ? [", picked by ", text(it.name)] : [])];
+// What other people typed, and what a file says of itself: text, in an element of its own, with
+// its own direction, and with nothing in it that turns the direction of what is round it. The
+// server has taken those out already.
+const TURNS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+function own(words, kind) {
+  const it = document.createElement("bdi");
+  it.className = kind || "";
+  it.textContent = String(words).replace(TURNS, "");
+  return it;
 }
 
-function show(view) {
-  if (view.n < seen) return;
-  seen = view.n;
-  at("now").replaceChildren(...(view.now ? song(view.now) : [STATE[view.state] || ""]));
-  at("picks").replaceChildren(...view.picks.map(pick => {
-    const item = document.createElement("li");
-    item.replaceChildren(...song(pick));
-    return item;
-  }));
+function part(tag, kind, ...children) {
+  const it = document.createElement(tag);
+  it.className = kind;
+  it.replaceChildren(...children);
+  return it;
+}
+
+function pickedBy(name, by) {
+  if (me && by === me.participant) return "Picked by you";
+  return name === null ? "Picked by somebody who left" : person(name, by, "Picked by");
+}
+
+// The number that tells one Sam from another is never cut off with the end of a long name.
+function person(name, by, before) {
+  const [, start, number] = /^(.*?)( \(\d+\))?$/s.exec(name);
+  const parts = before ? [before, own(start, "cut")] : [own(start, "cut")];
+  if (number) parts.push(own(number.trim()));
+  if (me && by === me.participant) parts.push("· you");
+  return part("span", "who", ...parts);
+}
+
+function button(words, label, act) {
+  const it = document.createElement("button");
+  it.type = "button";
+  it.onclick = act;
+  mark(it, words, label, false);
+  return it;
+}
+
+// It stays where the finger and the keyboard are, and says what it stands at.
+function mark(it, words, label, off) {
+  it.textContent = words;
+  it.setAttribute("aria-label", label);
+  it.setAttribute("aria-disabled", String(off));
+}
+
+// ----- What is shown ------------------------------------------------------------------------
+
+function drawStage() {
+  at("door").hidden = stage === "in" || stage === "over" || (stage === "joining" && proof !== null);
+  at("jam").hidden = stage !== "in";
+  at("join").disabled = stage === "joining";
+  // With nothing left to do the one sentence is the page.
+  at("top").hidden = stage === "over";
+  at("said").className = stage === "over" ? "end" : "";
+}
+
+const rows = { picks: new Map(), found: new Map(), people: new Map() };
+
+// Rows are kept by what they stand for, so that nothing moves under a finger, and the keyboard
+// stays on the button it was on.
+function list(id, items, key, make, draw) {
+  const had = rows[id], now = new Map();
+  for (const item of items) {
+    const row = had.get(key(item)) || make(item);
+    draw(row, item, now.size);
+    now.set(key(item), row);
+  }
+  const before = [...had.values()], after = [...now.values()];
+  rows[id] = now;
+  if (before.length === after.length && before.every((row, n) => row === after[n])) return;
+  const on = document.activeElement, rest = before.some(row => on && row.contains(on));
+  at(id).replaceChildren(...after);
+  if (rest) (on.isConnected ? on : at(id === "people" ? "here" : "asked")).focus({ preventScroll: true });
+}
+
+const mine = () => me && view ? view.picks.filter(pick => pick.by === me.participant).length : 0;
+const adding = () => jobs.filter(job => job.handle).length;
+
+// What keeps a song from being added now, said before it is tried.
+function kept() {
+  if (!view || !me) return "";
+  if (mine() + adding() >= me.picks_max) return `You have ${me.picks_max} songs waiting, the most at once. Take one back, or wait until one has played.`;
+  if (view.picks.length + adding() >= LIST) return `The list is full: ${LIST} songs are waiting. Wait until one has played.`;
+  return "";
+}
+
+function drawRoom() {
+  if (!me) return;
+  const full = kept(), waiting = mine();
+  at("room").textContent = full || (waiting ? `${waiting} of your ${me.picks_max} songs waiting.` : `You can have ${me.picks_max} songs waiting at once.`);
+}
+
+function drawFound() {
+  const full = kept() !== "";
+  list("found", found || [], song => song.handle, song => {
+    const row = part("li", "", part("div", "words", own(song.title, "cut title"), own(song.artist, "cut soft")));
+    row.act = button("Add", "", () => add(song));
+    row.append(row.act);
+    return row;
+  }, (row, song) => {
+    const stands = songs.get(song.handle);
+    const words = stands === "adding" ? "Adding…" : stands === "added" ? "Added" : "Add";
+    mark(row.act, words, `${words} ${song.title}`.replace(TURNS, ""), Boolean(stands) || full || !live());
+  });
+}
+
+function drawPicks() {
+  const picks = view ? view.picks : [];
+  at("none").hidden = picks.length > 0;
+  list("picks", picks, pick => pick.pick, pick => {
+    const row = part("li", "");
+    row.place = part("span", "place");
+    row.by = part("div", "soft");
+    row.append(row.place, part("div", "words", own(pick.title, "cut title"), own(pick.artist, "cut soft"), row.by));
+    if (me && pick.by === me.participant) {
+      row.act = button("Take back", "", () => takeBack(pick));
+      row.append(row.act);
+    }
+    return row;
+  }, (row, pick, place) => {
+    row.place.textContent = String(place + 1);
+    row.by.replaceChildren(pickedBy(pick.name, pick.by));
+    if (!row.act) return;
+    const going = jobs.some(job => job.pick === pick.pick);
+    mark(row.act, going ? "Taking back…" : "Take back", `Take back ${pick.title}`.replace(TURNS, ""), going || !live());
+  });
+}
+
+function drawPeople() {
+  // Who hosts has no name here that a guest could take: the word has a place and a look of its own.
+  const people = view ? [{ participant: 0 }, ...view.people] : [];
+  list("people", people, person => person.participant, () => part("li", ""), (row, it) => {
+    row.replaceChildren(...(it.participant ? [person(it.name, it.participant)] : [part("span", "host", "Host"), "plays the music"]));
+  });
+}
+
+function drawNow() {
+  const now = view && view.now;
+  at("heard").textContent = !live() ? "Was playing" : now && !now.sounding ? "Paused" : "Now playing";
+  at("playing").setAttribute("aria-busy", String(!live()));
+  at("song").hidden = at("gone").hidden = !now;
+  at("state").hidden = Boolean(now);
+  if (!now) {
+    at("state").textContent = view ? STATE[view.state] || "" : "";
+    at("heard").textContent = "Now playing";
+    return;
+  }
+  const told = [own(now.title, "cut title"), own(now.artist, "cut soft")];
+  if (now.by !== null) told.push(part("div", "soft", pickedBy(now.name, now.by)));
+  at("told").replaceChildren(...told);
+  drawCover();
+  drawGone();
+}
+
+// The picture comes as 64 by 64 colours, and is painted: the page loads no picture.
+function drawCover() {
+  const paint = at("cover").getContext("2d");
+  if (!paint) return;
+  paint.clearRect(0, 0, 64, 64);
+  if (!art || !view || !view.now || art.song !== view.now.song) return;
+  const colours = atob(art.pixels);
+  if (colours.length !== 64 * 64 * 3) return;
+  const picture = paint.createImageData(64, 64);
+  for (let dot = 0; dot < 64 * 64; dot++) {
+    for (let of = 0; of < 3; of++) picture.data[dot * 4 + of] = colours.charCodeAt(dot * 3 + of);
+    picture.data[dot * 4 + 3] = 255;
+  }
+  paint.putImageData(picture, 0, 0);
+}
+
+// Drawn on only while it sounds and the line is known to be there.
+function drawGone() {
+  const now = view && view.now;
+  if (!now || !live()) return;
+  const played = now.position_ms + now.ago_ms + (now.sounding ? Date.now() - since : 0);
+  at("gone").hidden = !now.duration_ms;
+  at("gone").max = now.duration_ms || 1;
+  at("gone").value = Math.min(played, now.duration_ms);
+}
+
+function draw() {
+  at("jam").className = live() ? "" : "away";
+  drawNow();
+  drawRoom();
+  drawFound();
+  drawPicks();
+  drawPeople();
+}
+
+// ----- Coming and going ---------------------------------------------------------------------
+
+// What the way back needs, for this tab alone, until it is closed. A browser may refuse even that.
+function keep(value) {
+  proof = value;
+  try {
+    if (value) sessionStorage.setItem("jam", JSON.stringify({ path: location.pathname, proof: value }));
+    else sessionStorage.removeItem("jam");
+  } catch { /* then it is held by the page alone */ }
+}
+
+function held() {
+  try {
+    const was = JSON.parse(sessionStorage.getItem("jam"));
+    return was && was.path === location.pathname && typeof was.proof === "string" ? was.proof : null;
+  } catch { return null; }
+}
+
+function forget() {
+  const line = socket;
+  [socket, inside] = [null, false];
+  for (const timer of [later, hiding, pump, askLater]) clearTimeout(timer);
+  clearInterval(clock);
+  [later, hiding, pump, askLater, clock] = [0, 0, 0, 0, 0];
+  sending = [];
+  if (line && line.readyState < 2) line.close();
+}
+
+// Out of the Jam, with or without a way in again.
+function out(words, over) {
+  forget();
+  keep(null);
+  stage = over ? "over" : "door";
+  [me, view, art, found, late] = [null, null, null, null, null];
+  [want, ask, owed] = ["", null, false];
+  jobs = [];
+  songs.clear();
+  at("find").value = "";
+  note("");
+  draw();
+  drawStage();
+  say(words, true);
+  at("top").focus();
+}
+
+// The line is gone and the place is held: it is asked for again, at first soon, and by each page
+// at its own moment.
+function comeBack(soon) {
+  forget();
+  if (stage !== "in" && stage !== "joining") return;
+  if (!lost) lost = Date.now();
+  stale = true;
+  if (stage === "in") draw();
+  drawStage();
+  say("Reconnecting…", true);
+  if (document.hidden) return;
+  later = setTimeout(open, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries, 15000)));
 }
 
 function open() {
+  forget();
+  // From here on it is this line or none. Whatever another says is of the past.
   const line = socket = new WebSocket("wss://" + location.host + location.pathname + "/live");
   let slow = false;
-  const send = said => { if (line.readyState === 1) line.send(JSON.stringify(said)); };
   heard = Date.now();
-  line.onopen = () => send(proof ? { resume: { proof } } : { join: { name, terms: TERMS } });
+  beaten = 0;
+  line.onopen = () => {
+    line.send(JSON.stringify(proof ? { resume: { proof } } : { join: { name: at("name").value, terms: TERMS } }));
+    pump = setTimeout(flush, GAP);
+  };
   line.onmessage = event => {
     if (line !== socket) return;
     heard = Date.now();
     const told = JSON.parse(event.data);
-    if (told.welcome) {
-      proof = told.welcome.proof;
-      tries = seen = 0;
-      // Being heard from says that the new proof has come, and ends the old one.
-      send({ beat: {} });
-      at("door").hidden = true;
-      at("jam").hidden = false;
-      say("You're in the Jam as " + told.welcome.name + ".");
-    } else if (told.view) {
-      show(told.view);
-    } else if (told.over) {
-      if (WHY[told.over.why]) out(WHY[told.over.why]);
-      slow = told.over.why === "too_slow";
-    } else if (told.no && told.no.n === null && WHY[told.no.why]) {
-      // Busy says nothing of a place already held: it is asked for again as after any loss.
-      if (!proof) out(WHY[told.no.why]);
-      else if (told.no.why !== "busy") out(AWAY);
-      line.close();
-    }
+    slow = Boolean(told.over) && told.over.why === "too_slow";
+    hear(told);
   };
   line.onclose = () => {
     if (line !== socket) return;
-    clearInterval(beat);
-    if (leaving) {
-      out(WHY.left);
-    } else if (proof && ++tries < 12) {
-      // Its place is held for two minutes.
-      say("Connecting again…");
-      later = setTimeout(open, Math.min(1000 * 2 ** tries, 15000));
-    } else if (!proof && slow) {
-      // Another was let in to speak before this one had: it has joined nothing, and asks again.
-      if (++tries < 4) later = setTimeout(open, 1000 * 2 ** tries);
-      else out(WHY.busy);
-    } else {
-      out(LOST);
+    forget();
+    if (leaving) return out(OUT.left);
+    if (proof) {
+      // For as long as its place can be held; and, after a sleep, a few times whatever the clock says.
+      if (++tries > 3 && Date.now() - lost > HELD) return out(OUT.lost);
+      return comeBack(false);
     }
+    // Another was let in to speak before this one had: it has joined nothing, and asks again. Any
+    // other loss may have been a joining whose answer was lost, and is left to the person.
+    if (!slow) return out(OUT.lost);
+    if (++tries > 3) return out(OUT.busy);
+    later = setTimeout(open, spread(1000 * 2 ** tries));
   };
-  clearInterval(beat);
-  beat = setInterval(() => {
-    if (Date.now() - heard > SILENT) line.close(); else send({ beat: {} });
-  }, BEAT);
+  clock = setInterval(tick, 1000);
 }
 
+function hear(told) {
+  if (told.welcome) return welcome(told.welcome);
+  if (told.over) {
+    const why = told.over.why;
+    if (why in ENDS) return out(ENDS[why], true);
+    if (why === "removed" || why === "left" || why === "replaced") return out(OUT[why]);
+    return;
+  }
+  if (!inside) return told.no && refused(told.no.why);
+  if (stale) {
+    // It was only slow.
+    stale = false;
+    say("");
+    draw();
+    work();
+  }
+  if (told.view) show(told.view);
+  else if (told.cover) { art = told.cover; drawCover(); }
+  else if (told.result) changed(told.result.n, told.result.outcome);
+  else if (told.matches) matched(told.matches);
+  else if (told.no) no(told.no);
+}
+
+// The answer to joining, or to coming back, when it is no.
+function refused(why) {
+  if (!proof) return why === "unavailable" ? out(DEADLINK, true) : out(OUT[why] || OUT.lost);
+  // Busy says nothing of a place already held: it is asked for again as after any loss.
+  if (why === "busy") return socket.close();
+  if (why === "unavailable") return out("The Jam has ended, or its link was replaced.", true);
+  out(OUT.place_gone);
+}
+
+function welcome(told) {
+  const first = !me;
+  me = told;
+  keep(told.proof);
+  [stage, inside, stale, tries, lost, seen] = ["in", true, false, 0, 0, 0];
+  nextChange = told.next;
+  nextSearch = told.next_search;
+  // Being heard from says that the new proof has come, and ends the old one.
+  beat();
+  draw();
+  drawStage();
+  if (first) at("top").focus();
+  say(first ? `You're in as ${told.name}.`.replace(TURNS, "") : "Connected again.");
+  // A change whose answer was lost: one the server never had is said again, with its number, and
+  // of one it had it is asked what became of it.
+  const job = jobs[0];
+  if (job && job.n) {
+    if (told.next === job.n) job.n = 0;
+    else read(job.n);
+  }
+  work();
+  if (owed) find();
+}
+
+function show(told) {
+  if (told.n < seen) return;
+  [seen, view, since] = [told.n, told, Date.now()];
+  // One that has been taken back, or has played, can be added again.
+  for (const song of found || []) {
+    const there = told.picks.some(pick => pick.by === me.participant && pick.title === song.title && pick.artist === song.artist);
+    if (!there && songs.get(song.handle) === "added") songs.delete(song.handle);
+  }
+  draw();
+}
+
+// ----- What is sent ---------------------------------------------------------------------------
+
+// No more than the server takes in a second, whatever is pressed.
+function send(said) {
+  sending.push(said);
+  if (!pump) flush();
+}
+
+function flush() {
+  pump = 0;
+  if (!sending.length || !socket || socket.readyState !== 1) return;
+  socket.send(JSON.stringify(sending.shift()));
+  pump = setTimeout(flush, GAP);
+}
+
+function beat() {
+  beaten = Date.now();
+  send({ beat: {} });
+}
+
+// The state again, and what became of one change: once a second at most.
+function read(n) {
+  const wait = readAt + 1100 - Date.now();
+  if (wait > 0) return void setTimeout(() => { if (live()) read(n); }, wait);
+  readAt = Date.now();
+  send({ read: { n } });
+}
+
+// Once a second. A line that does not answer is not shown as live, and soon is none.
+function tick() {
+  const now = Date.now();
+  if (!inside) {
+    if (now - heard > DEAD) socket.onclose();
+    return;
+  }
+  if (beaten > heard) {
+    if (now - beaten > DEAD) return comeBack(false);
+    if (now - beaten > STALE && !stale) {
+      stale = true;
+      draw();
+      say("Reconnecting…", true);
+    }
+  } else if (now - beaten >= BEAT) beat();
+  drawGone();
+  if (ask && !askLater && now - ask.at > UNANSWERED) slower();
+}
+
+// ----- Changes --------------------------------------------------------------------------------
+
+function add(song) {
+  if (songs.get(song.handle) || !live()) return;
+  const full = kept();
+  if (full) return say(full);
+  songs.set(song.handle, "adding");
+  jobs.push({ handle: song.handle, title: song.title, n: 0, tries: 0, wait: 0 });
+  draw();
+  work();
+}
+
+function takeBack(pick) {
+  if (!live() || jobs.some(job => job.pick === pick.pick)) return;
+  jobs.push({ pick: pick.pick, title: pick.title, n: 0, tries: 0, wait: 0 });
+  draw();
+  work();
+}
+
+// One at a time, in the order they were pressed.
+function work() {
+  const job = jobs[0];
+  if (!job || job.n || job.wait || !live()) return;
+  job.n = nextChange++;
+  const to = { n: job.n, run: me.run, generation: me.generation };
+  send(job.handle ? { add: { ...to, handle: job.handle } } : { withdraw: { ...to, pick: job.pick } });
+}
+
+function changed(n, outcome) {
+  // What was not known may be told later, once.
+  const job = jobs[0] && jobs[0].n === n ? jobs[0] : late && late.n === n ? late : null;
+  if (!job) return;
+  const title = job.title.replace(TURNS, "");
+  if (job !== late && (outcome === "busy" || outcome === "changed" || outcome === "too_fast")) {
+    // It was not done, and nobody was asked: it is asked for again by itself, a few times.
+    if (job.tries < AGAIN.length) {
+      const wait = outcome === "too_fast" ? 6000 : AGAIN[job.tries];
+      job.tries += 1;
+      job.n = 0;
+      job.wait = setTimeout(() => { job.wait = 0; work(); }, spread(wait));
+      return;
+    }
+    outcome = "tried";
+  }
+  if (job === jobs[0]) jobs.shift();
+  late = outcome === "unknown" ? job : null;
+  if (job.handle) {
+    if (outcome === "added") songs.set(job.handle, "added"); else songs.delete(job.handle);
+  }
+  if (outcome === "unavailable" || outcome === "unknown") read(null);
+  if (outcome === "search_again" && want) { [askTries, owed] = [0, true]; find(); }
+  say(outcome === "added" ? `Added: ${title}` : outcome === "withdrawn" ? `Taken back: ${title}` : CHANGE[outcome] || CHANGE.tried);
+  draw();
+  work();
+}
+
+// ----- Finding ----------------------------------------------------------------------------------
+
+function note(words, button) {
+  at("note").textContent = words;
+  at("again").hidden = !button;
+}
+
+function typed(now) {
+  const text = at("find").value.trim();
+  if (text === want && (!now || ask)) return;
+  clearTimeout(askLater);
+  [want, ask, askTries, askLater, owed] = [text, null, 0, 0, true];
+  if (!text || !fits(text, TEXT)) {
+    [want, found, owed] = ["", null, false];
+    note(text ? `Search for at most ${TEXT[0]} characters.` : "");
+    return drawFound();
+  }
+  note("Searching…");
+  askLater = setTimeout(find, now ? 0 : PAUSE);
+}
+
+// One search at a time, the newest, and never more in a minute than the server takes.
+function find() {
+  clearTimeout(askLater);
+  askLater = 0;
+  if (!want || !live()) return;
+  const now = Date.now();
+  askTimes = askTimes.filter(at => now - at < MINUTE);
+  if (askTimes.length >= SEARCHES) {
+    note("That's a lot of searches. The next goes in a moment…");
+    askLater = setTimeout(find, askTimes[0] + MINUTE - now + 250);
+    return;
+  }
+  askTimes.push(now);
+  ask = { n: nextSearch++, at: now };
+  send({ search: { n: ask.n, text: want } });
+}
+
+// Nothing was found out: the same again after a while, a few times, and then it is the person's.
+function slower() {
+  if (askTries >= AGAIN.length) {
+    [ask, owed] = [null, false];
+    return note("The host's player is too busy to search just now.", true);
+  }
+  note("Still searching…");
+  askLater = setTimeout(find, spread(AGAIN[askTries++]));
+}
+
+function matched(told) {
+  if (!ask || told.n !== ask.n) return;
+  [ask, owed, found] = [null, false, told.found];
+  songs.clear();
+  note(found.length ? "" : "No song like that here.");
+  drawFound();
+}
+
+function no({ why, n }) {
+  if (why === "read_again" || why === "out_of_order") {
+    // What became of it is no longer known; or the numbers are not the server's: the way back
+    // brings the right one.
+    return why === "read_again" ? changed(n, "unknown") : comeBack(true);
+  }
+  if (!ask || n !== ask.n) return;
+  // Refused before the host heard of it: it counts for nothing.
+  if (why === "busy" || why === "too_fast") askTimes.pop();
+  if (why === "busy" || why === "too_fast" || why === "search_slow") return slower();
+  [ask, owed] = [null, false];
+  note(why === "text" ? "Search for a title or an artist." : "Nothing can be searched for just now.", why !== "text");
+}
+
+// ----- What the person and the phone do -----------------------------------------------------------
+
+at("name").oninput = () => {
+  const long = !fits(at("name").value.trim(), NAME);
+  at("rule").textContent = long ? "That name is too long. Use 24 characters or fewer." : "Up to 24 characters. Any name will do.";
+  at("rule").className = long ? "wrong" : "soft";
+};
 at("door").onsubmit = event => {
   event.preventDefault();
-  if (at("join").disabled) return;
-  at("join").disabled = true;
-  name = at("name").value;
-  proof = null;
-  tries = 0;
-  leaving = false;
-  say("Joining…");
+  if (stage !== "door") return;
+  const name = at("name").value.trim();
+  if (!name || !fits(name, NAME)) {
+    say(name ? "That name is too long. Use 24 characters or fewer." : "Type a name first.", true);
+    return at("name").focus();
+  }
+  [stage, leaving, stale, tries, lost] = ["joining", false, false, 0, 0];
+  drawStage();
+  say("Joining…", true);
   open();
 };
+at("search").onsubmit = event => { event.preventDefault(); typed(true); };
+at("find").oninput = () => typed(false);
+at("again").onclick = () => { [askTries, owed] = [0, true]; note("Searching…"); find(); };
 at("leave").onclick = () => {
-  const line = socket;
-  if (line.readyState === 1) {
-    leaving = true;
-    line.send(JSON.stringify({ leave: {} }));
-  } else {
-    // Nothing can be said now; it does not come back, and its place goes in two minutes.
-    out(WHY.left);
-    line.close();
-  }
+  if (!socket || socket.readyState !== 1) return out(OUT.left);
+  // It goes before anything else that waits to be said.
+  leaving = true;
+  sending = [{ leave: {} }];
+  if (!pump) flush();
 };
+
+// Out of sight it lets go of the line after a little, and its place is held. In sight again it
+// asks for it, if the line it had does not answer.
+function seenAgain() {
+  clearTimeout(hiding);
+  hiding = 0;
+  if (document.hidden || !proof || (stage !== "in" && stage !== "joining")) return;
+  if (socket && socket.readyState === 1 && stage === "in") return beat();
+  if (socket && socket.readyState === 0) return;
+  tries = 0;
+  comeBack(true);
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) return seenAgain();
+  clearTimeout(hiding);
+  hiding = setTimeout(() => { if (document.hidden && stage === "in") comeBack(true); }, HIDDEN);
+});
+addEventListener("pageshow", event => { if (event.persisted) seenAgain(); });
+addEventListener("online", seenAgain);
+addEventListener("offline", () => { if (stage === "in") comeBack(false); });
+
+proof = held();
+if (proof) {
+  // The page was loaded again: whoever it was has their place still, or is told.
+  stage = "joining";
+  comeBack(true);
+}
 </script>
 </body>
 </html>

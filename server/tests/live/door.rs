@@ -11,7 +11,7 @@ use nexus_core::nexus::jam::limits;
 use nexus_core::nexus::jam::text::Typed;
 
 /// What every answer under `/jam/` carries, a refusal too.
-const HEADERS: [(&str, &str); 8] = [
+const HEADERS: [(&str, &str); 9] = [
     ("cache-control", "no-store"),
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "no-referrer"),
@@ -19,6 +19,7 @@ const HEADERS: [(&str, &str); 8] = [
     ("x-frame-options", "DENY"),
     ("cross-origin-resource-policy", "same-origin"),
     ("cross-origin-opener-policy", "same-origin"),
+    ("permissions-policy", "camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=()"),
     ("strict-transport-security", "max-age=31536000"),
 ];
 /// What the gate needs of any request, and no more.
@@ -298,7 +299,7 @@ async fn the_page_is_the_same_for_every_jam_and_takes_no_place() {
         let hash = STANDARD.encode(Sha256::digest(inside(&text, tag)));
         assert!(policy.contains(&format!("{rule} 'sha256-{hash}';")), "{rule}: the page has {hash}");
     }
-    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "sessionStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
+    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
         assert!(!text.contains(not), "{not}");
     }
     // A preview that fetches it is nobody: no place, and the host hears nothing.
@@ -697,7 +698,7 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     for _ in 0..2 {
         again.view(|_| true).await;
     }
-    assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, first.proof).await.err(), Some(guest::Why::PlaceGone));
     // Another by the same name is another, with nothing of the first's.
     let other = Browser::join(&rig, &started, "Sam").await;
     assert_ne!((other.me().participant, other.me().name.as_str()), (first.participant, "Sam"));
@@ -712,13 +713,13 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     // (The other has been silent for a minute by now, and is held too.)
     connected(&rig, 0).await;
     pass(&mut host, limits::WAY_BACK_MS + 1_000).await;
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone));
     // Leaving is at once, and for good.
     let mut ann = Browser::join(&rig, &started, "Ann").await;
     let proof = ann.me().proof;
     ann.say(&FromGuest::Leave(Default::default())).await;
     assert_eq!(ann.over().await, Closing::Left);
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone));
 }
 
 // ----- How many ------------------------------------------------------------------------------
@@ -764,7 +765,7 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     let mut old = Browser::open(&rig, started.link.invitation()).await;
     assert!(matches!(old.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::Unavailable));
     let renewed = Started { link: replaced.link, ..started };
-    assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &renewed, guests[1].me().proof).await.err(), Some(guest::Why::PlaceGone));
     Browser::join(&rig, &renewed, "Ann").await;
     assert!(matches!(host.ask(FromHost::End(EndRun { ask: 5, run })).await, ToHost::Done(_)));
 }
@@ -862,12 +863,12 @@ async fn a_way_back_whose_answer_was_lost_is_there_still() {
     drop(unheard);
     let mut back = Browser::resume(&rig, &started, proof).await.expect("as good as before");
     assert_eq!(back.me().participant, me);
-    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::Unavailable));
+    assert_eq!(Browser::resume(&rig, &started, never).await.err(), Some(guest::Why::PlaceGone));
     back.say(&FromGuest::Beat(Default::default())).await;
     back.say(&FromGuest::Read(Read { n: None })).await;
     back.view(|_| true).await;
     back.view(|_| true).await;
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::Unavailable), "and once it is heard, no more");
+    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone), "and once it is heard, no more");
 }
 
 /// Until the server has seen the connections that are gone go.
