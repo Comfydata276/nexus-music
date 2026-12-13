@@ -205,9 +205,12 @@ fn read_clean<T>(raw: &RawValue, make: impl FnOnce(&str) -> Option<T>, text: imp
     wire::read_text(raw, |given| make(given).and_then(|it| (text(&it) == given).then_some(it)))
 }
 
+/// Whether it reads as "Host" is asked only of what is typed: the server and the apps know
+/// different letters that look like its own, as they are released apart, and the name of one
+/// guest must never make a whole message unreadable.
 impl Value for Label {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        read_clean(raw, Self::typed, Self::as_str)
+        read_clean(raw, |text| Some(Self(clean(text, NAME_CHARS, NAME_BYTES))).filter(|name| !name.0.is_empty()), Self::as_str)
     }
 }
 
