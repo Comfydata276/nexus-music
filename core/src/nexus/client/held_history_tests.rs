@@ -232,6 +232,90 @@ fn an_answer_the_server_refuses_says_why_and_can_be_given_again() {
     assert_eq!(status(&rig).words, None);
 }
 
+/// Opened by the person, the server is looked at again: an answer pressed before that look is
+/// back waits for it, and goes then, with the password typed once.
+#[test]
+fn an_answer_pressed_while_the_server_is_asked_goes_after_that_look() {
+    for (press, word) in [(held_input(HeldInput::Keep), words::HELD_KEPT), (delete_again(), words::HELD_DELETED)] {
+        let mut rig = held_rig(false);
+        let found = look(&after(&mut rig, 60_000, held_input(HeldInput::Open)));
+        let delete = matches!(press, Happened::Held(HeldInput::DeleteAgain { .. }));
+        assert!(calls(&after(&mut rig, 100, press)).is_empty(), "one call at a time");
+        let view = status(&rig);
+        assert!(view.ask && view.working);
+        assert_eq!(view.words, None);
+        assert!(calls(&after(&mut rig, 100, held_input(HeldInput::Keep))).is_empty(), "and one answer");
+        let out = after(&mut rig, 100, answered(found, now_is(History::Held)));
+        let (ask, said) = answer(&out);
+        match said {
+            Answer::Keep {} => assert!(!delete),
+            Answer::DeleteAgain { password, .. } => assert!(delete && password == Password::presented(WORDS).unwrap()),
+        }
+        assert!(status(&rig).working);
+        // Nothing else of it is out beside the answer, whatever asks for a look; and the look
+        // before it, answered once more, is nobody's.
+        assert!(calls(&after(&mut rig, 60, held_input(HeldInput::Open))).is_empty());
+        after(&mut rig, 100, answered(ask, now_is(History::Open)));
+        assert_eq!(rig.client.take_held_said(), Some(word));
+        after(&mut rig, 100, answered(found, now_is(History::Held)));
+        assert_eq!(rig.client.held_status(), None);
+    }
+}
+
+/// The look an answer waits for may say it is answered already, or not come back at all.
+#[test]
+fn an_answer_that_waits_ends_with_what_its_look_finds() {
+    let mut rig = held_rig(false);
+    let found = look(&after(&mut rig, 60_000, held_input(HeldInput::Open)));
+    after(&mut rig, 100, delete_again());
+    let out = after(&mut rig, 100, answered(found, now_is(History::Open)));
+    assert!(calls(&out).is_empty(), "answered on another device: not answered over");
+    assert_eq!((rig.client.held_status(), rig.client.take_held_said()), (None, Some(words::HELD_SETTLED)));
+
+    let mut rig = held_rig(false);
+    let found = look(&after(&mut rig, 60_000, held_input(HeldInput::Open)));
+    after(&mut rig, 100, delete_again());
+    let mut out = after(&mut rig, 100, answered(found, refused(Refusal::Busy { retry_after_seconds: None })));
+    assert!(matches!(answer(&out).1, Answer::DeleteAgain { .. }), "the look failed, the answer goes");
+
+    let mut rig = held_rig(false);
+    let found = look(&after(&mut rig, 60_000, held_input(HeldInput::Open)));
+    assert!(rig.client.grant_ask(found, rig.now));
+    after(&mut rig, 100, delete_again());
+    out = after(&mut rig, 15_000, Happened::Failed { ask: found, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    if calls(&out).is_empty() && status(&rig).working { out = hello_in(&mut rig, out); }
+    assert!(matches!(answer(&out).1, Answer::DeleteAgain { .. }), "the network was away a moment: not typed again");
+    assert!(status(&rig).working);
+
+    // Offline switched on takes it back: nothing goes when it is off again.
+    let mut rig = held_rig(false);
+    after(&mut rig, 60_000, held_input(HeldInput::Open));
+    after(&mut rig, 100, delete_again());
+    after(&mut rig, 100, Happened::Offline(true));
+    assert!(!status(&rig).working);
+    let out = after(&mut rig, 1_000, Happened::Offline(false));
+    let out = hello_in(&mut rig, out);
+    look(&out);
+}
+
+/// "Later", or Escape, while an answer is on its way: the question stays, to say how it ended.
+/// And what was said of one answer goes when the person turns to another.
+#[test]
+fn an_answer_on_its_way_is_not_put_off_and_its_words_go_when_the_person_turns() {
+    let mut rig = held_rig(false);
+    let (ask, _) = answer(&after(&mut rig, 1_000, delete_again()));
+    for input in [HeldInput::Later, HeldInput::Turned] {
+        after(&mut rig, 100, held_input(input));
+        assert!(status(&rig).ask && status(&rig).working);
+    }
+    after(&mut rig, 1_000, answered(ask, refused(Refusal::NotAllowed(NotAllowed::WrongLogin))));
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_WRONG_PASSWORD));
+    assert!(calls(&after(&mut rig, 100, held_input(HeldInput::Turned))).is_empty());
+    let view = status(&rig);
+    assert!(view.ask && !view.working);
+    assert_eq!(view.words, None);
+}
+
 /// The answer went and nothing came back. Whether it was taken is the server's to say.
 #[test]
 fn an_answer_whose_result_was_lost_is_looked_up() {
@@ -315,7 +399,7 @@ fn the_json_bridge_carries_it() {
         let given = format!(r#"{{"happened":{{"event":{event},"given":{{"now_ms":1800000000000}}}}}}"#);
         serde_json::from_slice(&client.call_json(given.as_bytes())).unwrap()
     };
-    for event in [r#"{"held_enable":{}}"#, r#"{"held_keep":{}}"#, r#"{"held_later":{}}"#, r#"{"held_open":{}}"#, r#"{"held_delete_again":{"password":"p"}}"#] {
+    for event in [r#"{"held_enable":{}}"#, r#"{"held_keep":{}}"#, r#"{"held_later":{}}"#, r#"{"held_open":{}}"#, r#"{"held_turned":{}}"#, r#"{"held_delete_again":{"password":"p"}}"#] {
         let out = call(&mut client, event);
         assert!(out.get("error").is_none(), "{event}: {out}");
         assert!(out.get("held_status").is_none() && out.get("held_said").is_none());

@@ -457,6 +457,9 @@ export component MainWindow inherits Window {
     changed focus-request => { keys.focus(); }
 
     keys := FocusScope {
+        changed has-focus => {
+            if self.has-focus { Held.fields-with-keys = 0; }
+        }
         key-pressed(event) => {
             if Listening.page != "" || App.nexus-notice != "" || App.recap-open || App.requests-upgrade != "" || root.held-drawn || Prompt.open || !App.signed-in || App.show-sign-in {
                 return reject;
@@ -926,24 +929,36 @@ export component MainWindow inherits Window {
     property <bool> held-first: App.signed-in && !App.show-sign-in && App.nexus-notice == ""
         && !(App.recap-open && App.recap-text != "") && App.requests-upgrade == ""
         && !Prompt.open && Listening.page == "";
-    // It comes up over the plain window only: not with a menu, the search's list, Connect, its
-    // offer or the Jam panel open, nor in a drag. Once up, only the above take its place.
-    property <bool> held-may: Held.ask && self.held-first && !Menu.open && !Linked.open && !self.jam-open
-        && !self.offer-there && !(Search.open && Search.items.length > 0) && !Drag.active;
+    // By itself it comes up over the plain window only: not with a menu, the search's list,
+    // Connect, its offer or the Jam panel open, nor in a drag, nor while a text field has the
+    // keyboard. Opened by the person it comes up over those, and they are there after it. Once
+    // up, only the above take its place.
+    property <bool> held-may: Held.ask && self.held-first && (Held.opened || (!Menu.open && !Linked.open && !self.jam-open
+        && !self.offer-there && !(Search.open && Search.items.length > 0) && !Drag.active
+        && !top.typing && Held.fields-with-keys == 0));
     property <bool> held-up;
     changed held-may => {
         if self.held-may { self.held-up = true; }
     }
     property <bool> held-ask: Held.ask;
     changed held-ask => {
-        if !self.held-ask { self.held-up = false; }
+        if !self.held-ask {
+            self.held-up = false;
+            Held.opened = false;
+        }
     }
+    // A field taken away with the keyboard in it does not say that it lost it: its page, its
+    // tab of Settings, its form, its sheet or its prompt is gone.
+    property <string> held-fields: App.route + "|" + Settings.tab + (App.signed-in ? "|in" : "|") + (App.show-sign-in ? "|form" : "|")
+        + (Prompt.open ? "|prompt" : "|") + Listening.page;
+    changed held-fields => { Held.fields-with-keys = 0; }
     out property <bool> held-drawn: Held.ask && self.held-up && self.held-first;
     changed held-drawn => {
         if self.held-drawn {
             held-popup.show();
         } else {
             held-popup.close();
+            Held.fields-with-keys = 0; // its own password field, gone with it
             // What had the keyboard before is gone if it was the sign-in form's. (A prompt or
             // a sheet in its place has it already.)
             if App.signed-in && !App.show-sign-in && !Prompt.open && Listening.page == "" { root.take-keys(); }

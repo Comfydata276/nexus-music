@@ -15,6 +15,10 @@
 //!
 //! An answer that went and whose result is not known is not called anything: the server is
 //! asked what the history is now, and that settles it.
+//!
+//! **One call about it is out at a time.** An answer pressed while the server is being asked
+//! waits for that look and goes when it is back, so no look from before an answer can come in
+//! after it. A wait shows as an answer on its way does.
 
 use super::machine::{hidden, request_id};
 use super::*;
@@ -37,6 +41,9 @@ pub enum HeldInput {
     Later,
     /// The person opens the question themselves.
     Open,
+    /// The person went to the password or back from it: what was said of the answer before is
+    /// not of what they see now.
+    Turned,
 }
 
 impl fmt::Debug for HeldInput {
@@ -47,6 +54,7 @@ impl fmt::Debug for HeldInput {
             Self::DeleteAgain { .. } => "DeleteAgain(..)",
             Self::Later => "Later",
             Self::Open => "Open",
+            Self::Turned => "Turned",
         })
     }
 }
@@ -84,6 +92,8 @@ pub(super) struct HeldHistory {
     later: Option<AppScope>,
     /// The answer pressed and not settled.
     answer: Option<(AppScope, Said)>,
+    /// That answer itself, while it waits for a look that was out when it was pressed.
+    waits: Option<Answer>,
     words: Option<String>,
     /// How it ended, once, for the app to say.
     said: Option<&'static str>,
@@ -161,6 +171,9 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         match input {
             HeldInput::Enable => live.held.enabled = true,
+            // Not from under an answer that is on its way: how it ended is shown there.
+            HeldInput::Later | HeldInput::Turned if live.held.answer.is_some() => {}
+            HeldInput::Turned => live.held.words = None,
             HeldInput::Later => {
                 live.held.later = scope;
                 live.held.words = None;
@@ -181,7 +194,12 @@ impl Client {
     fn answer_held(&mut self, said: Said, answer: Option<Answer>, out: &mut Vec<Do>) {
         let Some(scope) = self.app_session().map(|session| session.scope) else { return };
         if !self.history_held() || self.live.as_ref().is_some_and(|live| live.held.answer.is_some()) { return; }
-        let words = if answer.is_none() {
+        let looking = self.live.as_ref().is_some_and(|live| live.waiting(|what| matches!(what, Purpose::HeldHistory { .. })));
+        let mut answer = answer;
+        let waits = if looking { answer.take() } else { None };
+        let words = if waits.is_some() {
+            None
+        } else if answer.is_none() {
             Some(words::HELD_NO_PASSWORD)
         } else if self.ask_held(scope, Some(said), answer, out) {
             None
@@ -190,6 +208,7 @@ impl Client {
         };
         let Some(live) = self.live.as_mut() else { return };
         live.held.answer = words.is_none().then_some((scope, said));
+        live.held.waits = waits;
         live.held.words = words.map(str::to_owned);
     }
 
@@ -201,10 +220,11 @@ impl Client {
 
     /// After every step.
     pub(super) fn held_due(&mut self, out: &mut Vec<Do>) {
+        self.waiting_answer_due(out);
         // An answer with nothing of it out any more and no result: cut off, dropped, unread.
         // What the history is now is asked, and says what became of it.
         if let Some(live) = self.live.as_mut()
-            && live.held.answer.is_some()
+            && live.held.answer.is_some() && live.held.waits.is_none()
             && !live.flight.iter().any(|flight| matches!(flight.what, Purpose::HeldHistory { said: Some(_), .. }))
         {
             live.held.answer = None;
@@ -218,6 +238,18 @@ impl Client {
             live.held.checked = Some((scope, epoch));
             live.held.asked_at = Some(now);
             live.held.look_again = false;
+        }
+    }
+
+    /// The answer that waited for a look: the look is back, or lost, and it goes now. If the look
+    /// said there is nothing to answer any more, it was dropped with that.
+    fn waiting_answer_due(&mut self, out: &mut Vec<Do>) {
+        let Some(live) = self.live.as_mut() else { return };
+        if live.held.waits.is_none() || live.waiting(|what| matches!(what, Purpose::HeldHistory { .. })) { return; }
+        let (answer, pressed) = (live.held.waits.take(), live.held.answer.take());
+        // Not for another account, session or life than it was pressed in.
+        if let Some((scope, said)) = pressed && self.app_session().is_some_and(|session| session.scope == scope) {
+            self.answer_held(said, answer, out);
         }
     }
 
@@ -251,6 +283,7 @@ impl Client {
                 if now.history == History::Held { return; }
                 let seen_by_the_person = was_held && !live.held.later.is_some_and(|later| later.same_session(scope));
                 live.held.answer = None;
+                live.held.waits = None;
                 live.held.words = None;
                 live.held.said = match said {
                     Some(Said::Keep) => Some(words::HELD_KEPT),

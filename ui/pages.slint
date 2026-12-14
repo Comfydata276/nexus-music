@@ -5,7 +5,7 @@ import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
-import { App, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { App, Held, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -150,6 +150,11 @@ component FilterBox inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
         accessible-role: none;
+    }
+
+    property <bool> input-focus: input.has-focus;
+    changed input-focus => {
+        Held.fields-with-keys = self.input-focus ? Held.fields-with-keys + 1 : max(0, Held.fields-with-keys - 1);
     }
 
     input := TextInput {
@@ -2096,6 +2101,11 @@ component NexusAccount inherits VerticalLayout {
         // Opened again after a change was made: the "changed" said before is not this
         // form's (SHOULD 17), until the next try is sent.
         in-out property <bool> again;
+        // Its fields go with it, and one may have had the keyboard.
+        property <bool> fields: self.showing;
+        changed fields => {
+            if !self.fields { Held.fields-with-keys = 0; }
+        }
         property <bool> busy: Settings.password-busy;
         changed busy => {
             if self.busy {
