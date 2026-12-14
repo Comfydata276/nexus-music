@@ -25,6 +25,9 @@ const QUIET: Duration = Duration::from_secs(10);
 /// So many refusals in a row, and those who wait for the setting are told. Until then one may
 /// be Lidarr's passing trouble: the next try is [`LOOK_EVERY`] away.
 const REFUSALS: u8 = 3;
+/// So many rounds in a row, a minute at least, Lidarr says what it is doing and not what it
+/// lists of an artist: then their setting goes back without that.
+const UNTOLD: u8 = 12;
 /// How long a request waits for its artist's setting, all in all, as an import for Lidarr. The
 /// setting itself waits without end. Kept in memory only: a restart starts it again.
 const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -49,6 +52,9 @@ pub(super) struct Left {
     /// Those whose singles are listed, or that Lidarr has been asked to read in again: once for a
     /// note, for as long as the server runs.
     read_in: HashSet<i64>,
+    /// How often in a row, up to [`UNTOLD`], it couldn't be told whether one has to be read in
+    /// again.
+    untold: HashMap<i64, u8>,
     /// The requests that have had to wait for their artist's setting.
     waiting: HashMap<i64, Wait>,
 }
@@ -237,6 +243,7 @@ impl Journal {
             left.quiet.retain(|artist, _| artists.contains(artist) && !busy.contains(artist));
             left.refused.retain(|artist, _| artists.contains(artist));
             left.not_off.retain(|artist, _| artists.contains(artist));
+            left.untold.retain(|artist, _| artists.contains(artist));
             entries.into_iter().filter(|entry| !busy.contains(&entry.artist)
                 && left.quiet.entry(entry.artist).or_insert_with(Instant::now).elapsed() >= QUIET).collect()
         };
@@ -247,9 +254,14 @@ impl Journal {
         // Again, now that nothing else here changes them.
         let Ok(busy) = lidarr.busy_with(&due.iter().map(|entry| entry.artist).collect()) else { return };
         for entry in due.iter().filter(|entry| !busy.contains(&entry.artist)) {
-            if self.read_in_again(lidarr, entry.artist, &entry.key) == Ok(true) {
-                lock(&self.service.left).quiet.remove(&entry.artist);
-                continue;
+            if lock(&self.service.left).untold.get(&entry.artist) != Some(&UNTOLD) {
+                let again = self.read_in_again(lidarr, entry.artist, &entry.key);
+                let mut left = lock(&self.service.left);
+                match again {
+                    Ok(true) => { left.quiet.remove(&entry.artist); continue; }
+                    Ok(false) => { left.untold.remove(&entry.artist); }
+                    Err(_) => { *left.untold.entry(entry.artist).or_default() += 1; continue; }
+                }
             }
             let put = self.restore_saved_artist(lidarr, entry.artist, &entry.setting, None);
             let mut left = lock(&self.service.left);

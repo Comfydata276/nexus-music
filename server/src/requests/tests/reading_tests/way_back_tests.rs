@@ -691,3 +691,38 @@ fn s19f_an_import_does_not_end_because_it_could_not_look_for_a_dropped_reading()
         assert_eq!(lidarr_now(&lidarr).1, [401, 402, 403]);
     }
 }
+
+/// Whether the reading was dropped can't be told at first: the setting waits for that.
+#[test]
+fn s19f_a_dropped_reading_is_asked_for_once_lidarr_says_what_it_lists() {
+    let (lidarr, server, [member, _]) = one_known("s19f-unsure", "all", 6);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &member, single, 20).is_err());
+    for path in ["album?artistId=101", "album?artistId=101", "artist/101"] { failing(&lidarr, "GET", path, GAVE_WAY); }
+    within(60, "the setting is put back", || setting(&lidarr) == "all");
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+    nothing_comes_of_the_next_reading(&lidarr, &[]);
+    assert_eq!(read_again(&lidarr), 1);
+}
+
+/// Nor is it waited for without end.
+#[test]
+fn s19f_the_setting_goes_back_if_it_never_can_be_told_what_lidarr_lists() {
+    let (lidarr, server, [member, _]) = one_known("s19f-never", "all", 6);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &member, single, 20).is_err());
+    for _ in 0..100 { failing(&lidarr, "GET", "album?artistId=101", "500 Internal Server Error"); }
+    within(120, "the setting is put back", || setting(&lidarr) == "all");
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+    assert_eq!(read_again(&lidarr), 0);
+}
