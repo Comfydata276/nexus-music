@@ -1,7 +1,7 @@
 use super::*;
 
 use std::io::{BufRead, BufReader, Read as _, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream as Socket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream as Socket};
 use std::thread;
 
 use nexus_core::http::Http;
@@ -721,6 +721,16 @@ impl TestServer {
     fn start_with_clock<const N: usize>(
         name: &str, endpoint: Option<Endpoint>, clock: crate::accounts::session::Clock,
     ) -> (Self, [OneTimeCode; N]) {
+        Self::start_on(name, endpoint, clock, "127.0.0.1:0".parse().unwrap())
+    }
+
+    fn start_at<const N: usize>(name: &str, address: SocketAddr) -> (Self, [OneTimeCode; N]) {
+        Self::start_on(name, None, Arc::new(now), address)
+    }
+
+    fn start_on<const N: usize>(
+        name: &str, endpoint: Option<Endpoint>, clock: crate::accounts::session::Clock, on: SocketAddr,
+    ) -> (Self, [OneTimeCode; N]) {
         let (root, keeper, codes) = fixture(name);
         let accounts = fixture_accounts(keeper, clock, endpoint.map(|endpoint| endpoint.address));
         let id = accounts.backend;
@@ -728,7 +738,7 @@ impl TestServer {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (ready, address) = std::sync::mpsc::channel();
         let thread = thread::spawn(move || runtime().block_on(async move {
-            let listener = serve::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = serve::listen(on).unwrap();
             let address = listener.local_addr().unwrap();
             let shell = Shell::backend(address.ip(), &crate::hello(id), server,
                 Some(TEST_ORIGIN), crate::settings::DATA_BUDGET_DEFAULT);
@@ -749,7 +759,11 @@ impl TestServer {
     }
 
     fn launch_saved(root: PathBuf, endpoint: SocketAddr) -> Self {
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        // Its own loopback address: it is down between two starts, and every other server here
+        // listens on 127.0.0.1, where its port could be given to one of them meanwhile.
+        static STARTED: AtomicU64 = AtomicU64::new(1);
+        let [high, low] = u16::try_from(STARTED.fetch_add(1, Ordering::Relaxed)).unwrap().to_be_bytes();
+        let address = TcpListener::bind(SocketAddr::from(([127, 1, high, low], 0))).unwrap().local_addr().unwrap();
         let mut server = Self { root, address, accounts: None, shell: None, stop: None, thread: None, child: None };
         server.launch(endpoint);
         server
@@ -1466,6 +1480,25 @@ fn lidarr_check_status_survives_restart_and_updates_when_the_same_key_is_checked
     assert_eq!(lidarr.take_calls(), ["GET system/status", "GET system/status"]);
 }
 
+/// While a server is down for its restart, another test's server may be given the port it had.
+/// All of them know the same made-up people, so that one answered the sign-in in its place:
+/// "wrong login", as nobody had used a code there yet.
+#[test]
+fn a_server_started_again_is_reached_though_another_one_was_given_its_port() {
+    let lidarr = MockLidarr::start();
+    let (mut server, [admin, _, _]) = TestServer::start_child("port-taken", lidarr.address);
+    let first = server.redeem(admin, 1, TEST_PAGE);
+    server.kill_child();
+
+    let (other, _codes) = TestServer::start_at::<3>("port-taken-by", SocketAddr::from(([127, 0, 0, 1], server.address.port())));
+    server.launch(lidarr.address);
+    server.sign_in(SignInCredential::Password {
+        email: first.signed_in.person.email.clone(),
+        password: Password::presented(PASSWORD).unwrap(),
+    }, 2, TEST_PAGE);
+    drop(other);
+}
+
 #[test]
 fn an_unreadable_saved_key_disables_requests_until_replaced() {
     use crate::store::apart::{self, Reading};
@@ -1626,7 +1659,8 @@ fn serve_in_a_child_for_the_restart_case() {
     let id = accounts.backend;
     runtime().block_on(async {
         let listener = serve::listen(address).unwrap();
-        let shell = Shell::backend(address.ip(), &crate::hello(id), accounts,
+        // The tests call it from 127.0.0.1, whichever loopback address it has.
+        let shell = Shell::backend(IpAddr::V4(Ipv4Addr::LOCALHOST), &crate::hello(id), accounts,
             Some(TEST_ORIGIN), crate::settings::DATA_BUDGET_DEFAULT);
         serve::serve(listener, shell, false).await;
     });
