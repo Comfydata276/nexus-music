@@ -104,7 +104,7 @@ impl Endpoint {
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, aside,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, refusing: AtomicBool::new(false), aside,
         }))
     }
 
@@ -115,7 +115,7 @@ impl Endpoint {
         let within = deadline.saturating_duration_since(Instant::now());
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
             endpoint: self.clone(), runtime, deadline: Some(deadline), within, before_write: None,
-            batch_outage: None, ran_out: Some(ran_out), aside,
+            batch_outage: None, ran_out: Some(ran_out), refusing: AtomicBool::new(false), aside,
         }))
     }
 
@@ -202,8 +202,13 @@ struct Line {
     batch_outage: Option<Arc<AtomicBool>>,
     /// Set when an exchange ended because its time ran out.
     ran_out: Option<Arc<AtomicBool>>,
+    /// Lidarr went on answering the last read with an error, each time it was asked.
+    refusing: AtomicBool,
     aside: Aside,
 }
+
+/// How long after an error a request or an import reads the same of Lidarr again, each time.
+const READ_AGAIN: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
 /// What a line may do besides sending: the account whose reads may go out in pairs, and
 /// where its calls are timed. Neither changes what is sent.
@@ -219,10 +224,9 @@ impl Line {
             ran_out.store(true, Ordering::Relaxed);
         }
     }
-}
 
-impl http::Http for Line {
-    fn send(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
+    /// One exchange with Lidarr.
+    fn once(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
         let unreachable = || http::Failure::Reach("No usable response.".into());
         if self.batch_outage.as_ref().is_some_and(|outage| outage.load(Ordering::Relaxed)) {
             return Err(unreachable());
@@ -273,6 +277,33 @@ impl http::Http for Line {
         }
         let (status, body) = answer.ok_or_else(unreachable)?;
         Ok(http::Response::new(status, Vec::new(), move || Ok(body)))
+    }
+}
+
+impl http::Http for Line {
+    /// What a request or an import reads is read again if Lidarr, which is there, answers with
+    /// an error of its own: one that passes is no reason to give up the whole of it. A change
+    /// is sent once, whatever the answer: it may have been made. A Lidarr that goes on like
+    /// that costs this wait once, not at every read after it.
+    fn send(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
+        let mut answer = self.once(question);
+        let works = self.before_write.is_some() || self.batch_outage.is_some();
+        if question.method != http::Method::Get || !works {
+            return answer;
+        }
+        let refused = |answer: &Result<http::Response, http::Failure>|
+            answer.as_ref().is_ok_and(|answer| matches!(answer.status, 500..=599) && !matches!(answer.status, 502..=504));
+        if !self.refusing.load(Ordering::Relaxed) {
+            for wait in READ_AGAIN {
+                if !refused(&answer) || self.deadline.is_some_and(|deadline| deadline <= Instant::now() + wait) {
+                    break;
+                }
+                http::Http::pause(self, wait)?;
+                answer = self.once(question);
+            }
+        }
+        self.refusing.store(refused(&answer), Ordering::Relaxed);
+        answer
     }
 
     fn pause(&self, wait: Duration) -> Result<(), http::Failure> {

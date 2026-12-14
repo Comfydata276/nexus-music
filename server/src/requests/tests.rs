@@ -106,7 +106,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
     let runtime = runtime();
     let endpoint = endpoint(address);
     let line = Line { endpoint: endpoint.clone(), runtime: runtime.handle().clone(), deadline: None,
-        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None, aside: Aside::default() };
+        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None, refusing: AtomicBool::new(false), aside: Aside::default() };
     assert!(line.send(&http::Request::get(&trap_url)).is_err());
     let lidarr = endpoint.lidarr(runtime.handle().clone(), TEST_KEY, None);
     let error = lidarr.artist_numbers().unwrap_err();
@@ -308,6 +308,10 @@ struct LidarrState {
     read_delay_ms: u64,
     /// Calls answered with this status and nothing else, each as many times as it is here.
     failing: Vec<(&'static str, String, &'static str)>,
+    /// Whether every read is answered with an error each time it is asked for anew, and
+    /// rightly the time after; and the reads it did that to last.
+    reads_stumble: bool,
+    stumbled: HashSet<String>,
     /// A change made, whose answer never comes: once.
     unanswered: Option<(&'static str, &'static str)>,
     /// How many markings are undone as soon as they are made.
@@ -395,10 +399,11 @@ impl MockLidarr {
                             let refused = {
                                 let mut s = lock(&available);
                                 let at = s.failing.iter().position(|(method, target, _)| incoming.method == *method && path == target);
-                                at.map(|at| {
-                                    s.calls.push(format!("{} {path}", incoming.method));
-                                    s.failing.remove(at).2
-                                })
+                                let stumbles = s.reads_stumble && incoming.method == "GET" && path != "system/status"
+                                    && !s.stumbled.remove(path) && s.stumbled.insert(path.into());
+                                let status = at.map(|at| s.failing.remove(at).2).or(stumbles.then_some("500 Internal Server Error"));
+                                if status.is_some() { s.calls.push(format!("{} {path}", incoming.method)); }
+                                status
                             };
                             if let Some(status) = refused {
                                 let _ = response(&mut socket, status, "", b"");

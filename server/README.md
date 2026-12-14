@@ -208,6 +208,11 @@ A request for an album or a single that had not been named to Lidarr yet when th
 because Lidarr was still reading the artist in, goes on when the server is there again, if the
 person may still ask.
 
+If Lidarr answers something a request or an import reads with an error of its own (a 500, say), that
+is read again after one second and again after four. If it goes on like that, it counts, and until
+Lidarr has answered a read again the next ones are asked once only. A change is sent once: it may
+have been made all the same, so what comes of it is looked at and it is not sent again.
+
 A request for an album, for everything from an artist or for chosen releases is done once Lidarr
 has been told to search for it. If an answer was lost on the way, or the server stopped, it looks
 whether the album is on Lidarr's list and then at Lidarr's own list of jobs, and starts the search

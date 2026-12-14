@@ -1,0 +1,104 @@
+//! An error Lidarr answers once: what is read is read again, and a change is never sent again
+//! without looking first.
+
+use super::taken_up_tests::{ends_with_all, failing, searched, sent};
+use super::*;
+
+const REFUSED: &str = "500 Internal Server Error";
+
+fn line(title: &str, i: i64) -> BatchLine {
+    BatchLine { artist: format!("BatchArtist{i:02}"), album: format!("{title}{i:02}"), song: format!("Track {i:02}") }
+}
+
+/// An album of a new artist, one of an artist Lidarr has, and a single of another it has.
+fn three_kinds() -> Change {
+    Change::Batch { singles: true, lines: vec![line("BatchAlbum", 1), line("BatchAlbum", 2), line("BatchSingle", 3)] }
+}
+
+fn stumbles(lidarr: &MockLidarr, on: bool) {
+    let mut state = lock(&lidarr.state);
+    state.reads_stumble = on;
+    state.stumbled.clear();
+}
+
+fn writes(lidarr: &MockLidarr) -> Vec<String> {
+    lock(&lidarr.state).calls.iter().filter(|call| !call.starts_with("GET")).cloned().collect()
+}
+
+/// Every read of it, from looking the lines up to putting a setting back.
+#[test]
+fn s19g_an_import_whose_every_read_is_refused_once_is_done_with_all_of_it() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19g-import", ReadingIn::new(3, &[2, 3], SECOND));
+    stumbles(&lidarr, true);
+    lidarr.take_calls();
+    let import = begun(server.call(&member, begin(1, three_kinds())));
+    ends_with_all(&server, &member, import, 3, 240);
+    stumbles(&lidarr, false);
+    assert_eq!(kept(&server, import).1, 0, "it went back in line");
+    assert_eq!(lidarr_now(&lidarr), (0, vec![201, 202, 403]));
+    assert_eq!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(103).new_releases, "all");
+    let mut searched = searched(&lidarr);
+    searched.sort_unstable();
+    assert_eq!(searched, [202, 403]);
+    // Added, marked twice, searched for twice, and the setting off and on again: each once.
+    assert_eq!((writes(&lidarr).len(), sent(&lidarr, "POST artist"), sent(&lidarr, MARKED), sent(&lidarr, "PUT artist/103")), (7, 1, 2, 2),
+        "{:?}", writes(&lidarr));
+}
+
+#[test]
+fn s19g_a_request_whose_every_read_is_refused_once_is_done() {
+    for (name, title, i, wanted) in [("new", "BatchAlbum", 1, 201), ("known", "BatchAlbum", 2, 202), ("single", "BatchSingle", 2, 402)] {
+        let lidarr = MockLidarr::start();
+        let (server, [member, _]) = start(&lidarr, &format!("s19g-hand-{name}"), ReadingIn::new(2, &[2], SECOND));
+        let request = by_hand(&server, &member, title, i);
+        stumbles(&lidarr, true);
+        let request = begun(server.call(&member, begin(1, request)));
+        assert_eq!(ended(&server, &member, request, 120), Ok(Completed::Requested { placed: true }), "{name}");
+        stumbles(&lidarr, false);
+        assert_eq!(kept(&server, request).1, 0, "{name}");
+        within(60, "Lidarr has only that wanted", || lidarr_now(&lidarr) == (0, vec![wanted]));
+    }
+}
+
+/// It ends, and soon: the waits are there once, not at every read after the first.
+#[test]
+fn s19g_an_import_at_a_lidarr_that_goes_on_refusing_to_be_read_ends_as_failed() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19g-refuses", ReadingIn::new(6, &[1, 2, 3, 4, 5, 6], SECOND));
+    for i in 1..=6 {
+        for _ in 0..100 { failing(&lidarr, "GET", &format!("album?artistId=10{i}"), REFUSED); }
+    }
+    lidarr.take_calls();
+    let import = begun(server.call(&member, begin(1, import_of(1..=6))));
+    let _ = ended(&server, &member, import, 60);
+    let lines = in_batch(&server, &member, import);
+    assert!(lines.iter().all(|line| matches!(line, BatchLineProgress::Failed { .. })), "{lines:?}");
+    assert_eq!(writes(&lidarr), Vec::<String>::new());
+    assert!(lidarr_now(&lidarr).1.is_empty());
+}
+
+/// Each change an import sends, refused once. Lidarr may have made it all the same, so it is
+/// not sent a second time: its own line fails, and the rest goes on.
+#[test]
+fn s19g_a_change_that_is_refused_is_not_sent_again_and_fails_only_its_own_line() {
+    for (at, (method, path, lost)) in [("POST", "artist", 0), ("PUT", "album/monitor", 1), ("PUT", "artist/103", 2)].into_iter().enumerate() {
+        let lidarr = MockLidarr::start();
+        let (server, [member, _]) = start(&lidarr, &format!("s19g-change-{at}"), ReadingIn::new(3, &[2, 3], SECOND));
+        failing(&lidarr, method, path, REFUSED);
+        lidarr.take_calls();
+        let import = begun(server.call(&member, begin(1, three_kinds())));
+        assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
+        let lines = in_batch(&server, &member, import);
+        for (index, line) in lines.iter().enumerate() {
+            let as_expected = if index == lost { matches!(line, BatchLineProgress::Failed { .. }) } else { matches!(line, BatchLineProgress::Done { .. }) };
+            assert!(as_expected, "{method} {path}: {lines:?}");
+        }
+        let all: HashSet<i64> = [201, 202, 403].into();
+        let missed = [201, 202, 403][lost];
+        assert_eq!(lidarr_now(&lidarr).1.into_iter().collect::<HashSet<_>>(), all.into_iter().filter(|album| *album != missed).collect());
+        // The other marking is another album's, and nothing turned the setting off.
+        let expected = if path == "album/monitor" { 2 } else { 1 };
+        assert_eq!(sent(&lidarr, &format!("{method} {path}")), expected, "{:?}", writes(&lidarr));
+    }
+}

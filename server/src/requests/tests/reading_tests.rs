@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod passing_error_tests;
 mod taken_up_tests;
 mod way_back_tests;
 
@@ -400,7 +401,7 @@ fn s19b_a_single_waits_for_lidarr_before_its_artists_setting_is_touched() {
     let wanted = by_hand(&server, &member, "BatchSingle", 11);
     let import = all_asked_for(&lidarr, &server, &member, 10, 3 * SECOND);
     // Lidarr can't be asked whether the artist's profile lists singles: it waits as well.
-    lock(&lidarr.state).failing.push(("GET", "metadataprofile".into(), "500 Internal Server Error"));
+    for _ in 0..3 { lock(&lidarr.state).failing.push(("GET", "metadataprofile".into(), "500 Internal Server Error")); }
     lidarr.take_calls();
     let single = begun(server.call(&member, begin(2, wanted)));
     waiting_for("the single waits", || in_line_again(&server, &[single]));
@@ -424,7 +425,8 @@ fn s19c_an_ordinary_album_held_by_a_failed_read_goes_at_the_next_look_lidarr_ans
     let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
     let new = begun(server.call(&other, begin(2, new)));
     waiting_for("the new artist's album waits", || in_line_again(&server, &[new]));
-    lock(&lidarr.state).failing.push(("GET", "album?artistId=113".into(), "500 Internal Server Error"));
+    // Each time it is read again as well.
+    for _ in 0..3 { lock(&lidarr.state).failing.push(("GET", "album?artistId=113".into(), "500 Internal Server Error")); }
     let known = begun(server.call(&member, begin(2, known)));
     waiting_for("the ordinary album waits too", || in_line_again(&server, &[new, known]));
     within(20, "the ordinary album has its turn again", || kept(&server, known).0 != QUEUED);
