@@ -315,16 +315,16 @@ fn s19d_an_album_taken_off_the_list_while_an_import_was_stopped_is_not_searched_
 }
 
 /// One whose album had not been named goes on from there, so what Lidarr reads in for
-/// another's import holds it as it holds a new one: not in its turn for changes, and not until
+/// an import holds it as it holds a new one: not in its turn for changes, and not until
 /// core gives up on an artist Lidarr is far from done with.
-#[test]
-fn s19g_a_request_cut_short_waits_in_line_for_an_artist_an_import_has_just_added() {
+fn cut_short_beside_an_import(name: &str, own: bool) {
     let lidarr = MockLidarr::start();
     let state = ReadingIn { lists_early: true, ..ReadingIn::new(5, &[], SECOND) };
-    let (mut server, [member, other]) = start_to_restart(&lidarr, "s19g-cut-short", state);
-    let wanted = by_hand(&server, &other, "BatchOther", 2);
+    let (mut server, [member, other]) = start_to_restart(&lidarr, name, state);
+    let other = if own { &member } else { &other };
+    let wanted = by_hand(&server, other, "BatchOther", 2);
     let import = all_asked_for(&lidarr, &server, &member, 5, 8 * SECOND);
-    let wanted = begun(server.call(&other, begin(2, wanted)));
+    let wanted = begun(server.call(other, begin(2, wanted)));
     thread::sleep(SECOND);
     server.kill_child();
     // As a request is that had sent its first change, and had not come to the album yet.
@@ -332,7 +332,7 @@ fn s19g_a_request_cut_short_waits_in_line_for_an_artist_an_import_has_just_added
     db.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2", params![MAY_HAVE_CHANGED, row_id(wanted).unwrap()]).unwrap();
     drop(db);
     server.launch(lidarr.address);
-    let state = || queue_state(&server, &other, wanted);
+    let state = || queue_state(&server, other, wanted);
     let mut queued = 0;
     within(60, "Lidarr has read nearly all of them in", || {
         queued = if state() == Some(QueueState::Queued) { queued + 1 } else { 0 };
@@ -340,8 +340,19 @@ fn s19g_a_request_cut_short_waits_in_line_for_an_artist_an_import_has_just_added
         lidarr_now(&lidarr).0 <= 1
     });
     assert!(queued > 20, "it was not in line while Lidarr read them in");
-    assert_eq!(ended(&server, &other, wanted, 90), Ok(Completed::Requested { placed: true }));
-    ends_with_all(&server, &member, import, 5, 90);
+    assert_eq!(ended(&server, other, wanted, 90), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &member, import, 90), Ok(Completed::Batch));
+    assert!(in_batch(&server, &member, import).iter().all(|line| matches!(line, BatchLineProgress::Done { .. })));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=205).chain([302]).collect()));
     assert_eq!((sent(&lidarr, MARKED), searched(&lidarr)), (1, vec![302]));
+}
+
+#[test]
+fn s19g_a_request_cut_short_waits_in_line_for_an_artist_an_import_has_just_added() {
+    cut_short_beside_an_import("s19g-cut-short", false);
+}
+
+#[test]
+fn s19g_a_request_cut_short_waits_in_line_for_its_own_persons_import() {
+    cut_short_beside_an_import("s19g-cut-short-own", true);
 }
