@@ -312,3 +312,35 @@ fn s19d_an_album_taken_off_the_list_while_an_import_was_stopped_is_not_searched_
     assert_eq!((searched(&lidarr), sent(&lidarr, MARKED)), (vec![202], 2));
     assert_eq!(lidarr_now(&lidarr).1, [202]);
 }
+
+/// One whose album had not been named goes on from there, so what Lidarr reads in for
+/// another's import holds it as it holds a new one: not in its turn for changes, and not until
+/// core gives up on an artist Lidarr is far from done with.
+#[test]
+fn s19g_a_request_cut_short_waits_in_line_for_an_artist_an_import_has_just_added() {
+    let lidarr = MockLidarr::start();
+    let state = ReadingIn { lists_early: true, ..ReadingIn::new(5, &[], SECOND) };
+    let (mut server, [member, other]) = start_to_restart(&lidarr, "s19g-cut-short", state);
+    let wanted = by_hand(&server, &other, "BatchOther", 2);
+    let import = all_asked_for(&lidarr, &server, &member, 5, 8 * SECOND);
+    let wanted = begun(server.call(&other, begin(2, wanted)));
+    thread::sleep(SECOND);
+    server.kill_child();
+    // As a request is that had sent its first change, and had not come to the album yet.
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    db.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2", params![MAY_HAVE_CHANGED, row_id(wanted).unwrap()]).unwrap();
+    drop(db);
+    server.launch(lidarr.address);
+    let state = || queue_state(&server, &other, wanted);
+    let mut queued = 0;
+    within(60, "Lidarr has read nearly all of them in", || {
+        queued = if state() == Some(QueueState::Queued) { queued + 1 } else { 0 };
+        thread::sleep(SECOND / 5);
+        lidarr_now(&lidarr).0 <= 1
+    });
+    assert!(queued > 20, "it was not in line while Lidarr read them in");
+    assert_eq!(ended(&server, &other, wanted, 90), Ok(Completed::Requested { placed: true }));
+    ends_with_all(&server, &member, import, 5, 90);
+    assert_eq!(lidarr_now(&lidarr), (0, (201..=205).chain([302]).collect()));
+    assert_eq!((sent(&lidarr, MARKED), searched(&lidarr)), (1, vec![302]));
+}

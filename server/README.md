@@ -206,7 +206,7 @@ taken off the list; that sends nothing to Lidarr.
 
 A request for an album or a single that had not been named to Lidarr yet when the server stopped,
 because Lidarr was still reading the artist in, goes on when the server is there again, if the
-person may still ask.
+person may still ask. Beside an import it waits in line as a new one does.
 
 If Lidarr answers something a request or an import reads with an error of its own (a 500, say), that
 is read again after one second and again after four. If it goes on like that, it counts, and until

@@ -499,6 +499,11 @@ fn kept(server: &TestServer, job: JobId) -> (i64, u8) {
     (stage, read_work(&db, row_id(job).unwrap()).unwrap().returns)
 }
 
+fn queue_state(server: &TestServer, who: &Person, job: JobId) -> Option<QueueState> {
+    let Answer::Queue { items, .. } = server.call(who, Call::Queue { after: None }) else { panic!("no queue") };
+    items.into_iter().find(|item| item.job == job).map(|item| item.state)
+}
+
 /// Whether just these wait for Lidarr, each written down as not taken up.
 fn in_line_again(server: &TestServer, jobs: &[JobId]) -> bool {
     let held = lock(&requests_of(server).rooms).held.clone();

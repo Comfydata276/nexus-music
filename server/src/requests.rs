@@ -2352,8 +2352,9 @@ impl Requests {
                 if between { beside.push(account); }
                 continue;
             }
-            if lock(&self.left).waits(row) || stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains_key(&row) || matches!(change, Change::AddArtist { .. })
-                && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?)))
+            if lock(&self.left).waits(row) || lock(&self.rooms).held.contains_key(&row)
+                || stage != MAY_HAVE_CHANGED && matches!(change, Change::AddArtist { .. })
+                && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?))
             {
                 beside.push(account);
                 continue;
@@ -2393,22 +2394,20 @@ impl Requests {
             if lock(&self.rooms).jobs.contains_key(row) || matches!(change, Change::Cancel { .. }) {
                 return Ok(None);
             }
-            if lock(&self.left).waits(*row) {
+            if lock(&self.left).waits(*row) || lock(&self.rooms).held.contains_key(row) {
                 continue;
             }
-            // One cut short is looked at first, and that waits for nobody. If it had not named its
-            // album to Lidarr it then goes on, beside an import too.
-            if *stage == MAY_HAVE_CHANGED {
+            let plan = decode(plan)?;
+            // One cut short is only looked at, and that waits for nobody. If it had not named
+            // its album to Lidarr it goes on from there, so it waits as a new one does.
+            if *stage == MAY_HAVE_CHANGED && !way_back::unnamed(change, &plan) {
                 return Ok(Some(candidate));
-            }
-            if lock(&self.rooms).held.contains_key(row) {
-                continue;
             }
             let at_imports = match &at_imports {
                 Some(known) => known,
                 None => at_imports.insert(self.at_imports(keeper, endpoint, account)?),
             };
-            if !at_imports.hold(&About::of(change, &decode(plan)?)) {
+            if !at_imports.hold(&About::of(change, &plan)) {
                 return Ok(Some(candidate));
             }
         }
@@ -2478,9 +2477,10 @@ impl Requests {
     /// Whether the request has to wait for an import after all, now that it has its turn: an
     /// import has got to its artist meanwhile, or Lidarr, which it needs for an artist of its
     /// own, still has an import's to read in. If so it is in line again, as if it had not been
-    /// taken up.
+    /// taken up; one cut short stays written down as that.
     fn waits_for_import(&self, job: &Job, journal: &Journal, endpoint: &Endpoint, lidarr: &Lidarr) -> Result<bool, Refusal> {
-        if job.recovering || !lock(&self.rooms).jobs.values().any(|job| job.batch) {
+        let looked_at = job.recovering && !way_back::unnamed(&job.change, &job.plan);
+        if looked_at || !lock(&self.rooms).jobs.values().any(|job| job.batch) {
             return Ok(false);
         }
         let (service, endpoint, account) = (journal.service.clone(), endpoint.clone(), job.account.get());
@@ -2501,7 +2501,9 @@ impl Requests {
                 self.reading.notify_one();
             }
         }
+        let cut_short = job.recovering;
         journal.ask(move |keeper, now, row| {
+            if cut_short { return Ok(true); }
             keeper.write_data(now, |tx| {
                 tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
                     .map(|count| (count != 0, count != 0))

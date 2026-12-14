@@ -291,11 +291,6 @@ fn s19e_a_setting_lidarr_refuses_stops_only_the_artists_own_requests() {
     put_back_after_reading(&lidarr, "all", &[201, 401, 402]);
 }
 
-fn queue_state(server: &TestServer, who: &Person, job: JobId) -> Option<QueueState> {
-    let Answer::Queue { items, .. } = server.call(who, Call::Queue { after: None }) else { panic!("no queue") };
-    items.into_iter().find(|item| item.job == job).map(|item| item.state)
-}
-
 /// Two refusals in a row are not yet one for those who wait: the next try is taken.
 #[test]
 fn s19f_a_setting_lidarr_refuses_twice_fails_nobody() {
