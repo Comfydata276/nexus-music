@@ -204,7 +204,7 @@ fn by_hand(server: &TestServer, who: &Person, title: &str, i: i64) -> Change {
     Change::Request { offer: albums[0].album.clone() }
 }
 
-fn within(seconds: u64, what: &str, done: impl Fn() -> bool) {
+fn within(seconds: u64, what: &str, mut done: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(seconds);
     while !done() {
         assert!(Instant::now() < until, "{what} did not happen");

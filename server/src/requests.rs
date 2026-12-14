@@ -3587,7 +3587,7 @@ fn checkpoint_batch(
     let checkpointing = saved.is_some();
     let mut updates = Vec::new();
     let mut asked = HashMap::new();
-    let mut ended = false;
+    let mut further = false;
     for (index, ending) in changes {
         let mut line = saved_line(keeper.data().connection(), row, index)?;
         // A confirmed line and its ownership were committed together. Never
@@ -3605,19 +3605,23 @@ fn checkpoint_batch(
                 asked.entry(ask.asked.release.clone()).or_insert(ask);
             }
             LineEnding::Progress(_) if matches!(line.progress, Some(BatchLineProgress::Failed { .. })) => continue,
-            LineEnding::Progress(progress) => line.progress = Some(progress),
+            LineEnding::Progress(progress) => {
+                // The import got further, as when a line ends: each takes this step once.
+                further |= matches!(progress, BatchLineProgress::Asked { .. }) && !matches!(line.progress, Some(BatchLineProgress::Asked { .. }));
+                line.progress = Some(progress);
+            }
             LineEnding::Failed(_) if matches!(line.progress, Some(BatchLineProgress::NotFound | BatchLineProgress::Failed { .. })) => continue,
             LineEnding::Failed(reason) => {
                 line.progress = Some(BatchLineProgress::Failed { reason, album: line.offer.as_ref().map(batch_album) });
             }
         }
-        ended |= line_ended(line.progress.as_ref());
+        further |= line_ended(line.progress.as_ref());
         updates.push((index, serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?));
     }
-    let work = if saved.is_some() || ended {
+    let work = if saved.is_some() || further {
         let mut plan = read_work(keeper.data().connection(), row)?;
         if let Some(saved) = saved { plan.prepared_batch = Some(saved); }
-        if ended { plan.returns = 0; }
+        if further { plan.returns = 0; }
         Some(encode(&plan)?)
     } else { None };
     if work.is_some() || !updates.is_empty() {

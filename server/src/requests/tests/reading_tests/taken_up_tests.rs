@@ -90,6 +90,35 @@ fn s19d_one_call_without_an_answer_while_an_import_settles_fails_nothing() {
     }
 }
 
+/// Nothing of them has ended until all the others have been asked for.
+#[test]
+fn s19d_each_artist_whose_adding_has_no_answer_counts_as_getting_further() {
+    const LINES: usize = BATCH_OUTAGE_RETURNS_MAX as usize + 4;
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19d-none-answered", ReadingIn::new(LINES as i64, &[], SECOND / 5));
+    lidarr.take_calls();
+    let lose = || lock(&lidarr.state).unanswered = Some(("POST", "artist"));
+    lose();
+    let import = begun(server.call(&member, begin(1, import_of(1..=LINES as i64))));
+    let (mut most, mut lost) = (0, 0);
+    within(90, "every artist is asked for", || {
+        let (stage, returns) = kept(&server, import);
+        most = most.max(returns);
+        assert_ne!(stage, FINISHED, "ended after {lost} without an answer: {:?}", in_batch(&server, &member, import));
+        if lock(&lidarr.state).unanswered.is_none() {
+            lost += 1;
+            if lost < LINES { lose(); }
+        }
+        // The looks at Lidarr that would find it well, without the wait for them.
+        if returns > 0 && lock(&requests_of(&server).rooms).jobs.is_empty() { probe_now(&server); }
+        lost == LINES
+    });
+    ends_with_all(&server, &member, import, LINES as i64, 60);
+    assert_eq!(sent(&lidarr, "POST artist"), LINES);
+    nothing_twice(&lidarr, LINES);
+    assert!(most <= 1, "{most} times without getting any further");
+}
+
 /// What it lists of them isn't wanted yet, and the one look that found nothing to do for them
 /// doesn't count: Lidarr has begun with them again by the time their albums were read.
 #[test]
