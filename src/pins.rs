@@ -31,9 +31,6 @@ static ASKED: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new(
 /// What to change while a request is held, before it's answered: the first request that fits
 /// each key sets it off, once.
 static HOOKS: Mutex<Vec<(String, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
-/// One scene at a time: they share the app's globals.
-static SERIAL: Mutex<()> = Mutex::new(());
-
 /// Whether the stand-in is to answer "stopped" from now on.
 static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -150,9 +147,21 @@ impl Scene {
         self
     }
 
-    /// Sets the app's globals to the scene, under the lock that keeps scenes apart.
+    /// Sets the app's globals to the scene, under the one lock of every test that changes them:
+    /// the window's loop (C98). A scene had a lock of its own, and changed the library under a
+    /// test of the window's.
     pub fn enter(self) -> std::sync::MutexGuard<'static, ()> {
-        let guard = SERIAL.lock().unwrap_or_else(|stuck| stuck.into_inner());
+        let guard = crate::controller::test_loop::apart();
+        self.set();
+        guard
+    }
+
+    /// The same, for a test that holds the window's loop already.
+    pub fn enter_in(self, _loop: &crate::controller::test_loop::Loop) {
+        self.set();
+    }
+
+    fn set(self) {
         ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
         STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
         *ROUTES.lock().unwrap() = self.routes;
@@ -163,7 +172,6 @@ impl Scene {
         crate::lidarr::set_current(self.lidarr.then(|| crate::lidarr::Lidarr::new("http://lidarr.test", "key", None, world())));
         crate::search::set_current(Some(Index::new(self.library)));
         crate::asked::set_shared(self.asked);
-        guard
     }
 }
 

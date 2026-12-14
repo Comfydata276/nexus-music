@@ -6625,12 +6625,13 @@ mod artist_revisit {
     }
 
     fn check_refresh(force: bool) {
-        let _scene = crate::pins::Scene::new()
+        let event_loop = test_loop::take();
+        crate::pins::Scene::new()
             .answer("GET lidarr.test/api/v1/artist", "[]")
             .answer(
                 "GET musicbrainz.org/ws/2/release-group?artist=acacia-id",
                 r#"{"release-groups":[{"id":"missing","title":"New away","primary-type":"Album","first-release-date":"2024-05-01"}]}"#,
-            ).enter();
+            ).enter_in(&event_loop);
         let server = fake::server(|target, _, stream| {
             let reply = match target.split('?').next().unwrap() {
                 "/rest/getArtist" => r#""artist":{"id":"art","name":"Acacia","album":[{"id":"own","name":"Home","artist":"Acacia","artistId":"art"}]}"#,
@@ -6640,7 +6641,6 @@ mod artist_revisit {
             };
             fake::ok(stream, reply);
         });
-        let event_loop = test_loop::take();
         let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-revisit")));
         let ctl = Controller::test_window(Paths::in_dir(&folder));
         ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
@@ -6693,13 +6693,13 @@ mod artist_revisit {
 
 #[test]
 fn outside_search_back_during_first_paint_starts_a_new_lookup_and_finishes() {
-    let _scene = crate::pins::Scene::new()
+    let event_loop = test_loop::take();
+    crate::pins::Scene::new()
         .answer("GET lidarr.test/api/v1/artist/lookup", "[]")
         .answer("GET lidarr.test/api/v1/album/lookup",
             r#"[{"title":"Rain","foreignAlbumId":"rain","albumType":"Album","artist":{"artistName":"Skies","foreignArtistId":"sky"}}]"#)
         .answer("GET musicbrainz.org/ws/2/recording", r#"{"recordings":[]}"#)
-        .enter();
-    let event_loop = test_loop::take();
+        .enter_in(&event_loop);
     let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("back-to-search")));
     let ctl = Controller::test_window(Paths::in_dir(&folder));
     ctl.set_test_client(Client::new("http://127.0.0.1:1", "fixture", "fixture"));

@@ -672,6 +672,45 @@ mod tests {
         }
     }
 
+    /// C98: a page's test puts a library of its own in place of the app's. One that starts
+    /// between the start of a Jam's test and its search waits for that test to end, and the
+    /// search is answered from the library the Jam was started with.
+    #[test]
+    fn a_page_test_waits_for_a_jam_test_to_be_over() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-one-lock")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        ctl.play_songs(vec![song("A"), song("B")], 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: vec![song("A"), song("B"), song("D")], view: None, record: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+
+        let (entered, waits) = channel();
+        let page = std::thread::spawn(move || {
+            // (Two: the first copy in a process may bear the number the Jam was given here.)
+            drop(crate::pins::Scene::new().enter());
+            drop(crate::pins::Scene::new().enter());
+            entered.send(()).unwrap();
+        });
+        let early = waits.recv_timeout(std::time::Duration::from_millis(500));
+        server.adds("D").expect("the search is answered, and what it found is added");
+        assert_eq!(early, Err(RecvTimeoutError::Timeout), "a page's test ran beside this one");
+
+        drop((server, stage));
+        ctl.release_test_window();
+        drop((ctl, event_loop));
+        page.join().unwrap();
+        assert_eq!(waits.recv(), Ok(()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The queue as the person knows it, whatever is done to it here, with a Jam on.
     #[test]
     fn what_a_guest_asks_for_goes_through_the_queue_as_any_song_does() {
