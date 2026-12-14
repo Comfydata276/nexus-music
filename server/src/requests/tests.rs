@@ -8,6 +8,7 @@ use nexus_core::http::Http;
 use serde_json::{Value, json};
 
 mod reading_tests;
+mod search_tests;
 
 pub(super) const TEST_KEY: &str = "standinkeystandinkeystandinkey12";
 const REFUSED_KEY: &str = "rejected-standin-key";
@@ -311,6 +312,8 @@ struct LidarrState {
     undone: usize,
     /// How many looks at the jobs find an artist being set up.
     busy_looks: usize,
+    /// The searches it was sent, each as its list of jobs has it.
+    searches: Vec<Value>,
     /// A Lidarr that reads artists in a few at a time.
     reading_in: Option<reading_tests::ReadingIn>,
 }
@@ -628,7 +631,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             state.busy_looks -= 1;
             json!([{"name":"RefreshArtist","status":"started","body":{"artistId":5}}])
         }
-        ("GET", "command") => json!([]),
+        ("GET", "command") => json!(state.searches),
         ("GET", "metadataprofile") if state.single_mode => {
             let profile = |id, name, list: &[&str]| {
                 let list: Vec<_> = list.iter().map(|kind| json!({"allowed":true,"albumType":{"name":kind}})).collect();
@@ -732,6 +735,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
                     || (ids.len() == 1 && state.new_artist_albums.as_ref().is_some_and(|(_, a)| a.iter().any(|(id, ..)| *id == ids[0])));
                 assert!(known, "unexpected albumIds in command: {ids:?}");
             }
+            state.searches.push(json!({"name":input["name"],"status":"completed","body":input}));
             json!({"id":100})
         }
         _ => panic!("unexpected stand-in call {} {target}", request.method),
@@ -4493,7 +4497,8 @@ fn s19_a_marking_that_is_undone_a_busy_artist_and_a_failed_look_end_as_they_did(
     let at = |name: &str| calls.iter().position(|call| call == name).unwrap();
     assert_eq!(calls.iter().filter(|call| *call == "GET command").count(), 3);
     assert!(calls.iter().rposition(|call| call == "GET command").unwrap() < at("PUT album/monitor"));
-    // Either look failing: what is on the list is found to be there, and nothing is sent twice.
+    // Either look failing: what is on the list is found to be there, its search is started,
+    // and nothing is sent twice.
     for (number, at, look) in [(3, 2, "album/103"), (4, 3, "artist/5")] {
         if look == "artist/5" {
             // The look at the artist before the marking answers; the one after it doesn't.
@@ -4511,7 +4516,7 @@ fn s19_a_marking_that_is_undone_a_busy_artist_and_a_failed_look_end_as_they_did(
             }
             assert_eq!(request(number, at), Ok(Completed::Requested { placed: true }), "{look}");
         });
-        assert_eq!(writes(), ["PUT album/monitor"], "{look}");
+        assert_eq!(writes(), ["PUT album/monitor", "POST command"], "{look}");
         assert!(lock(&lidarr.state).failing.is_empty());
     }
     let rooms = requests_of(&server).rooms.clone();
@@ -4530,8 +4535,8 @@ fn waiting_twice(what: &str, mut done: impl FnMut() -> bool) {
 #[test]
 fn s19_a_lost_answer_to_any_change_is_never_sent_again() {
     for (name, lost, sent, outcome) in [
-        // Marked, and found to be: done as it always was, without a second marking.
-        ("mark", ("PUT", "album/monitor"), vec!["PUT album/monitor"], Ok(Completed::Requested { placed: true })),
+        // Marked, and found to be: searched for, without a second marking.
+        ("mark", ("PUT", "album/monitor"), vec!["PUT album/monitor", "POST command"], Ok(Completed::Requested { placed: true })),
         ("search", ("POST", "command"), vec!["PUT album/monitor", "POST command"], Ok(Completed::Requested { placed: true })),
         // Nothing shows that the album was marked: said so, and not tried again.
         ("add", ("POST", "artist"), vec!["POST artist"], Err(Refusal::LidarrUnavailable)),

@@ -317,11 +317,13 @@ impl Drop for ConnectionDriver {
 mod pace;
 mod pages;
 mod reading;
+mod searches;
 mod steps;
 #[cfg(test)]
 mod tests;
 
 use pages::{PageRead, Pages};
+use searches::SearchFor;
 use steps::{Ended, Say, Steps, Went};
 
 const MAX_BOOKS: usize = 64;
@@ -589,7 +591,7 @@ struct Rooms {
     recovery_jobs: HashMap<([u8; 32], i64), i64>,
     /// Requests that wait for Lidarr to have read in the artists of the imports at work, until
     /// a look finds it has (see `reading`). None once no import is at work.
-    held: HashSet<i64>,
+    held: HashMap<i64, reading::Why>,
     /// Last account whose queued job was claimed, for round-robin across accounts.
     last_account: u64,
     available: Arc<Notify>,
@@ -2331,7 +2333,7 @@ impl Requests {
                 if between { beside.push(account); }
                 continue;
             }
-            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains(&row) || matches!(change, Change::AddArtist { .. })
+            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains_key(&row) || matches!(change, Change::AddArtist { .. })
                 && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?)))
             {
                 beside.push(account);
@@ -2376,7 +2378,7 @@ impl Requests {
             if *stage == MAY_HAVE_CHANGED {
                 return Ok(Some(candidate));
             }
-            if lock(&self.rooms).held.contains(row) {
+            if lock(&self.rooms).held.contains_key(row) {
                 continue;
             }
             let at_imports = match &at_imports {
@@ -2461,14 +2463,18 @@ impl Requests {
         let (service, endpoint, account) = (journal.service.clone(), endpoint.clone(), job.account.get());
         let at_imports = journal.ask(move |keeper, _, _| service.at_imports(keeper, &endpoint, account))?;
         if !at_imports.hold(&About::of(&job.change, &job.plan)) {
-            // If Lidarr can't be asked, it waits too: not for longer than the imports.
-            if !at_imports.at_lidarr || !reading::must_wait(&job.change, &job.plan, lidarr, &at_imports.asked).unwrap_or(true) {
+            if !at_imports.at_lidarr {
                 return Ok(false);
             }
+            let why = match reading::must_wait(&job.change, &job.plan, lidarr, &at_imports.asked) {
+                Ok(false) => return Ok(false),
+                Ok(true) => reading::Why::ReadingIn,
+                Err(_) => reading::Why::NotAnswered,
+            };
             let mut rooms = lock(&self.rooms);
             // (The last import may have ended while Lidarr was asked.)
             if rooms.jobs.values().any(|job| job.batch) {
-                rooms.held.insert(job.row);
+                rooms.held.insert(job.row, why);
                 self.reading.notify_one();
             }
         }
@@ -2680,10 +2686,17 @@ impl Requests {
             self.keep_number(&job);
             return;
         }
-        let cleaned = journal.restore_pending(&endpoint.lidarr_with(runtime, credential.key.expose(), None, None, None, aside));
+        let cleaned = journal.restore_pending(&endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, None, None, aside.clone()));
+        // Set if what it changed is there, and whether it is searched for can't be told.
+        let mut unsure = false;
+        let mut recover = |job: &Job| {
+            let (changed, search) = job.recover(&lidarr)?;
+            unsure = search.is_some_and(|search| !endpoint.see_searched(runtime.clone(), credential.key.expose(), aside.clone(), search));
+            if unsure { Err(Refusal::LidarrUnavailable) } else { Ok(changed) }
+        };
         let mut result = cleaned.and_then(|()| {
             if job.recovering {
-                return job.recover(&lidarr);
+                return recover(&job);
             }
             let result = job.run(&journal, &lidarr);
             if result.is_err() && ready.load(Ordering::Relaxed) {
@@ -2691,7 +2704,7 @@ impl Requests {
                 // Recover from the album-level evidence just kept by the writer.
                 if let Ok(plan) = journal.read_plan() {
                     job.plan = plan;
-                    if let Ok(confirmed) = job.recover(&lidarr) {
+                    if let Ok(confirmed) = recover(&job) {
                         return Ok(confirmed);
                     }
                 }
@@ -2701,12 +2714,14 @@ impl Requests {
         if let Some(reason) = *lock(&denied) {
             result = Err(reason);
         }
+        // One that is unsure is only looked at the next time, as after a restart.
+        if unsure { result = Err(Refusal::LidarrUnavailable); }
         if matches!(result, Err(Refusal::LidarrUnavailable))
-            && !ready.load(Ordering::Relaxed)
+            && (unsure || !ready.load(Ordering::Relaxed))
             && job.plan.returns < LIDARR_OUTAGE_RETURNS_MAX
         {
             remember_health(&self.health, &credential, false);
-            if matches!(journal.ask(move |keeper, now, row| return_job(keeper, now, row, false)), Ok(true)) {
+            if matches!(journal.ask(move |keeper, now, row| return_job(keeper, now, row, unsure)), Ok(true)) {
                 self.back_in_line(&job);
                 return;
             }
@@ -3164,17 +3179,20 @@ impl Job {
 
     /// A restart can run a job which made no writes, or verify a remote effect
     /// that may already have happened. An uncertain mutation must never replay.
-    fn recover(&self, lidarr: &Lidarr) -> Result<Changed, Refusal> {
+    /// With it, the search Lidarr is to have for it: one that was never started is.
+    fn recover(&self, lidarr: &Lidarr) -> Result<(Changed, Option<SearchFor>), Refusal> {
         match &self.change {
             Change::Request { .. } => {
                 let view = self.plan.offers.first().ok_or(Refusal::SearchAgain)?;
                 let wanted = view.clone().into();
-                match confirmed_placement(lidarr, &wanted, self.plan.placements.first())? {
-                    PlacementRecovery::Listed { placed } => {
+                let before = self.plan.placements.first();
+                match listed_placement(lidarr, &wanted, before)? {
+                    (PlacementRecovery::Listed { placed }, Some(now)) => {
                         let asked = asked_release(view)?;
-                        Ok((Completed::Requested { placed }, vec![RecordedAsk { asked, placed }], None))
+                        let search = searches::due(&now, before)?.then(|| SearchFor::Albums(vec![now.id]));
+                        Ok(((Completed::Requested { placed }, vec![RecordedAsk { asked, placed }], None), search))
                     }
-                    PlacementRecovery::Unconfirmed => Err(Refusal::NotDealtWith),
+                    _ => Err(Refusal::NotDealtWith),
                 }
             }
             Change::Want { artist, albums } => {
@@ -3185,7 +3203,12 @@ impl Job {
                 }
                 let asked = listed_metadata(lidarr, artist, albums)?;
                 let records = recovered_asks(asked, artist, &current, &self.plan.placements)?;
-                Ok((Completed::Wanted, records, None))
+                let mut search = Vec::new();
+                for now in current.iter().filter(|now| albums.iter().any(|album| i64::from(album.id) == now.id)) {
+                    let before = self.plan.placements.iter().find(|before| before.release == now.album);
+                    if searches::due(now, before)? { search.push(now.id); }
+                }
+                Ok(((Completed::Wanted, records, None), (!search.is_empty()).then_some(SearchFor::Albums(search))))
             }
             Change::AddArtist { artist } => {
                 let added = self.plan.added_artist.as_ref().ok_or(Refusal::NotDealtWith)?;
@@ -3196,7 +3219,11 @@ impl Job {
                     let release = MusicBrainzId::new(&marked.offer.album).ok_or(Refusal::NotDealtWith)?;
                     already_marked(&wire::AlbumTarget { id, release }, &current)?;
                 }
-                added_artist(added)
+                // All of them were neither wanted nor there before.
+                let missing = |now: &&lidarr::Listed| now.wanted && !now.have;
+                let search = current.iter().filter(missing).any(|now| added.newly_marked.iter().any(|marked| marked.number == now.id))
+                    .then_some(SearchFor::Artist(added.number));
+                Ok((added_artist(added)?, search))
             }
             Change::AddWanting { artist, offers: selected } => {
                 wire::check_add_wanting(artist, selected, &self.plan.offers)?;
@@ -3214,14 +3241,15 @@ impl Job {
                 let asked = self.plan.offers.iter().map(asked_release).collect::<Result<_, _>>()?;
                 let id = MusicBrainzId::new(&wanted.artist_id).ok_or(Refusal::LidarrUnrecognized)?;
                 let records = recovered_asks(asked, &wire::ArtistTarget { id: artist, artist: id }, &current, &self.plan.placements)?;
-                Ok((Completed::AddedWanting { artist }, records, None))
+                // Added, marked and searched for in one call.
+                Ok(((Completed::AddedWanting { artist }, records, None), None))
             }
             Change::Cancel { album, release } => {
                 let pending = lidarr_result(lidarr.pending(), None)?;
                 if pending.iter().any(|row| row.id == album.get() && row.album == release.as_str()) {
                     Err(Refusal::NotDealtWith)
                 } else {
-                    Ok((Completed::Cancelled, Vec::new(), Some(release.clone())))
+                    Ok(((Completed::Cancelled, Vec::new(), Some(release.clone())), None))
                 }
             }
             _ => Err(Refusal::NotDealtWith),
@@ -3586,13 +3614,21 @@ fn checkpoint_batch(
 fn confirmed_placement(
     lidarr: &Lidarr, offer: &Offer, placement: Option<&AlbumPlacement>,
 ) -> Result<PlacementRecovery, Refusal> {
+    listed_placement(lidarr, offer, placement).map(|(placement, _)| placement)
+}
+
+/// The same, with the album as Lidarr lists it.
+fn listed_placement(
+    lidarr: &Lidarr, offer: &Offer, placement: Option<&AlbumPlacement>,
+) -> Result<(PlacementRecovery, Option<lidarr::Listed>), Refusal> {
     let artist = MusicBrainzId::new(&offer.artist_id).ok_or(Refusal::LidarrUnrecognized)?;
     let Some((number, _)) = lidarr_result(lidarr.known_artist(artist.as_str()), Some(offer))? else {
-        return Ok(PlacementRecovery::Unconfirmed);
+        return Ok((PlacementRecovery::Unconfirmed, None));
     };
-    let Some(id) = LidarrNumber::new(number) else { return Ok(PlacementRecovery::Unconfirmed) };
+    let Some(id) = LidarrNumber::new(number) else { return Ok((PlacementRecovery::Unconfirmed, None)) };
     let listed = lidarr_result(lidarr.listed(number), Some(offer))?;
-    Ok(wire::batch_effect_confirmed(offer, &wire::ArtistTarget { id, artist }, Some(number), &listed, placement))
+    let placement = wire::batch_effect_confirmed(offer, &wire::ArtistTarget { id, artist }, Some(number), &listed, placement);
+    Ok((placement, listed.into_iter().find(|row| row.album == offer.album)))
 }
 
 fn require_batch_connection(outage: &AtomicBool) -> Result<(), Refusal> {
