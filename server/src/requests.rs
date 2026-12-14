@@ -2365,7 +2365,8 @@ impl Requests {
             if lock(&self.left).waits(*row) {
                 continue;
             }
-            // One that may have changed something is only looked at.
+            // One cut short is looked at first, and that waits for nobody. If it had not named its
+            // album to Lidarr it then goes on, beside an import too.
             if *stage == MAY_HAVE_CHANGED {
                 return Ok(Some(candidate));
             }
