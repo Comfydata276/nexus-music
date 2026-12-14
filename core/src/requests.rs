@@ -249,6 +249,8 @@ pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
 /// What it says when some of its lookups failed and something was found.
 pub const PARTLY_LOOKED: &str = "Some of what's beyond your library couldn't be looked up just now.";
 
+mod asked_for;
+pub use asked_for::{AskedFor, AskedRow, Then, asked_rows};
 mod progressive;
 pub use progressive::{SearchUpdate, search_progressive};
 use progressive::Progress;

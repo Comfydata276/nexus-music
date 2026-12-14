@@ -21,6 +21,7 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
+mod asked_for;
 pub(crate) mod jam;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
@@ -610,6 +611,8 @@ pub struct Controller {
     import_missing: RefCell<Vec<crate::import::Wanted>>,
     /// The same songs with the playlist each belongs in: (album, the song for that playlist).
     import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
+    /// What the Requests page knows and is reading (C98).
+    asked_for: RefCell<nexus_core::requests::AskedFor>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -832,6 +835,7 @@ impl Controller {
             import_report: RefCell::new(None),
             import_missing: RefCell::default(),
             import_fills: RefCell::default(),
+            asked_for: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),
@@ -3612,9 +3616,14 @@ impl Controller {
             Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
                 if self.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
+                self.asked_for.borrow_mut().open();
                 self.apply_page(pages::opening_requests(), scroll);
                 crate::requests::refresh();
                 return;
+            }
+            Route::Requests if crate::requests::current().is_some() => {
+                view.set_error("".into());
+                return self.read_asked_for();
             }
             Route::Settings => {
                 view.set_loading(false);
@@ -3723,20 +3732,7 @@ impl Controller {
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
         self.api_pool.spawn(move || {
-            let first = if route == Route::Requests {
-                Ok(pages::requests(|history| post(move |ctl| {
-                    // A periodic refresh mustn't replace known progress with plain "Asked".
-                    if ctl.nav.borrow().generation == generation
-                        && crate::requests::current().and_then(|c| c.server().map(|(_, _, n)| n)) == Some(history.request_connection)
-                        && pages::new_history(&ctl.page.borrow(), &history)
-                    {
-                        ctl.apply_if_changed(history);
-                    }
-                })))
-            } else {
-                pages::load_with_downloads(&client, &route, &downloads)
-            };
-            let page = match first {
+            let page = match pages::load_with_downloads(&client, &route, &downloads) {
                 Ok(page) => page,
                 Err(e) => {
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
