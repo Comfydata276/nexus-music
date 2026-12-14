@@ -1,6 +1,6 @@
 //! The sidebar listening overview and the recording and deletion dialogs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,9 @@ impl Read {
 thread_local! {
     static READ: RefCell<Option<Read>> = const { RefCell::new(None) };
     static DELETE_OWNER: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// H1: the server holds the signed-in account's history until its person says what becomes
+    /// of it, so there is nothing of it to read or delete here.
+    static HELD: Cell<bool> = const { Cell::new(false) };
     static TIMER: slint::Timer = slint::Timer::default();
 }
 
@@ -120,6 +123,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
     }).unwrap_or(()));
     pane.on_show_delete(|| with(|ctl| {
         let Some(context) = online() else { return };
+        if HELD.get() { return crate::nexus::open_held_question(); }
         ctl.confirm_action(
             "Delete your listening history?",
             &what_goes(&ctl.ui),
@@ -215,13 +219,25 @@ pub(crate) fn journal_taken(ctl: &Rc<Controller>, account: calls::JournalAccount
     }
 }
 
+/// H1: what core says of it. The page of figures says so, or reads them again.
+pub(crate) fn held_is(ctl: &Rc<Controller>, held: bool) {
+    if HELD.replace(held) != held && let Some(Route::Stats(period)) = ctl.current_route() {
+        show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), true);
+    }
+}
+
+/// "Answer now", on the page of figures.
+pub(crate) fn answer_held() {
+    crate::nexus::open_held_question();
+}
+
 fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
     let window = ctl.ui.window();
     if !window.is_visible() || window.is_minimized() {
         return;
     }
     if let Some(Route::Stats(period)) = ctl.current_route() {
-        if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported())
+        if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported() && !HELD.get())
             && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.overview.is_some()))
         {
             start(key(now, period), after_upload);
@@ -246,6 +262,7 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
         // is, can't reach once none is; `session_changed` shows the figures when it verifies.
         Some(now) if !now.verified && now.checking => stats::CHECKING,
         Some(now) if !now.verified => stats::UNREACHABLE,
+        Some(_) if HELD.get() => nexus_core::nexus::client::words::HELD_STATS,
         Some(_) if !crate::nexus::stats_overview_supported() => stats::UPDATE_SERVER,
         Some(now) => {
             let key = key(now, period);

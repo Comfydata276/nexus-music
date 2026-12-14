@@ -289,7 +289,7 @@ impl Client {
         match what {
             Purpose::App { endpoint, scope, .. } => !endpoint.sharing() && now.scope.same_session(*scope)
                 && (!endpoint.life_bound() || now.scope.life == scope.life),
-            Purpose::RecapNotice { scope, accept: true } => now.scope == *scope,
+            Purpose::RecapNotice { scope, accept: true } | Purpose::HeldHistory { scope, said: Some(_) } => now.scope == *scope,
             Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
             _ => false,
         }

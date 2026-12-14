@@ -771,6 +771,7 @@ impl Client {
             live.backend_blocked = false;
             live.sending.reset();
             live.recap.clear_scope();
+            live.held.clear_scope();
             live.diagnostics.drop_read();
         }
         self.set_form(state, 0);
@@ -1251,6 +1252,7 @@ impl Client {
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
             Purpose::RecapNotice { scope, accept } => self.answered_recap_notice(scope, accept, status, bytes, from, given, out),
             Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
+            Purpose::HeldHistory { scope, said } => self.answered_held(scope, said, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, bytes, from, given, out);
@@ -1408,7 +1410,10 @@ impl Client {
         self.observed_hello(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
         self.heard_overview_hello(&origin, &hello);
-        if active { self.heard_recap_hello(&origin, &hello); }
+        if active {
+            self.heard_recap_hello(&origin, &hello);
+            self.heard_held_hello(&origin, &hello);
+        }
         self.heard_default(&origin, hello.diagnostics_default());
         self.fence_diagnostics();
         let Some(live) = self.live.as_mut() else { return };
@@ -1540,6 +1545,7 @@ impl Client {
         self.heard_line_hello(&at, &hello);
         self.heard_overview_hello(&at, &hello);
         self.heard_recap_hello(&at, &hello);
+        self.heard_held_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());
         self.fence_diagnostics();
         let ours: Speaks = SPEAKS;
@@ -1602,6 +1608,7 @@ impl Client {
         live.account_generation = generation;
         live.sending.reset();
         live.recap.clear_scope();
+        live.held.clear_scope();
         live.diagnostics.drop_read();
         // "Too old" was another backend's, if it was said elsewhere.
         if live.too_old.as_deref().is_some_and(|said| *said != origin.origin().to_string()) {
@@ -2015,7 +2022,8 @@ impl Client {
             Purpose::Tell { .. } => {}
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
-            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => self.unreached(given),
+            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
+            | Purpose::HeldHistory { .. } => self.unreached(given),
             // K6: the next read after the gap, within the reconciliation's one limit.
             Purpose::Reconcile { request, .. } => {
                 self.unreached(given);
@@ -2076,7 +2084,8 @@ impl Client {
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
                 Purpose::Verify { .. } => live.flight.push(flight),
                 // A read for a reconciliation not written: the reconciliation ends not known.
-                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } | Purpose::Reconcile { .. } => {}
+                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
+                | Purpose::HeldHistory { .. } | Purpose::Reconcile { .. } => {}
             }
         }
         live.sending.reset();

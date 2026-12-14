@@ -116,6 +116,12 @@ impl Sending {
                 && (self.drained || waiting.pending == 0))
     }
 
+    /// H1: the account's history was held, and is open: whatever held a round back was that.
+    pub(super) fn history_opened(&mut self) {
+        self.held = None;
+        self.drained = false;
+    }
+
     /// The answer being dealt with is done: a hold it made may be lifted from now.
     pub(super) fn clear_held_now(&mut self) {
         self.held_now = false;
@@ -174,7 +180,7 @@ impl Client {
     /// account's, in its life, with events waiting; nothing is being read or sent; nothing
     /// holds it.
     pub(super) fn events_due(&mut self, out: &mut Vec<Do>) {
-        if !self.may_send() {
+        if !self.may_send() || self.history_held() {
             return;
         }
         let Some(live) = self.live.as_ref() else { return };
@@ -249,8 +255,10 @@ impl Client {
         if live.journal() != Some((account, life)) {
             return;
         }
+        let more = live.sending.waiting.is_none_or(|waiting| waiting.pending < pending);
         live.sending.waiting = Some(Waiting { account, life, pending, from_sequence });
         live.sending.drained = false;
+        live.held.more_waits(more);
         if live.sending.reading.is_some() {
             live.sending.fresh = true;
         }

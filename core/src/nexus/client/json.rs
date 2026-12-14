@@ -443,6 +443,12 @@ enum EventIn {
         at_ms: u64,
     },
     InUse(bool),
+    /// H1: the app can put the question about a held history to the person.
+    HeldEnable {},
+    HeldKeep {},
+    HeldDeleteAgain { password: Typed },
+    HeldLater {},
+    HeldOpen {},
     RecapEnable {},
     RecapRefresh {},
     RecapWanted {},
@@ -697,6 +703,11 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             life,
             events: events.iter().filter_map(|line| Placed::read(line.get().as_bytes()).ok()).collect(),
         },
+        EventIn::HeldEnable {} => Happened::Held(HeldInput::Enable),
+        EventIn::HeldKeep {} => Happened::Held(HeldInput::Keep),
+        EventIn::HeldDeleteAgain { password } => Happened::Held(HeldInput::DeleteAgain { password }),
+        EventIn::HeldLater {} => Happened::Held(HeldInput::Later),
+        EventIn::HeldOpen {} => Happened::Held(HeldInput::Open),
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
         EventIn::RecapWanted {} => Happened::Recap(RecapInput::Wanted),
@@ -744,6 +755,12 @@ struct Out<'a> {
     recap_status: Option<RecapStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recap_journal: Vec<RecapJournalDo>,
+    /// H1: only while the server holds the account's history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_status: Option<HeldStatus>,
+    /// How the question ended, to say once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_said: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -819,6 +836,7 @@ impl Client {
                 return serde_json::to_vec(&Out {
                     generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
                     is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None, recap_status: None, recap_journal: Vec::new(),
+                    held_status: None, held_said: None,
                 }).unwrap_or_else(|_| error());
             }
         };
@@ -837,6 +855,7 @@ impl Client {
             live_supported: self.line_supported().then_some(true), is_signing_in: Some(self.is_signing_in()),
             sign_in_is_error, recording_notice_acknowledged,
             recap_status: self.recap_status(), recap_journal: self.take_recap_journal(),
+            held_status: self.held_status(), held_said: self.take_held_said(),
         }).unwrap_or_else(|_| error())
     }
 }

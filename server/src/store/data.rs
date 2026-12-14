@@ -1016,6 +1016,8 @@ pub enum Change<'a> {
     Heard { device: u64, at: u64 },
     /// Erase the live account; retain only projected Starts when its life still matches.
     Erase { account: u64, retain_life: Option<u64> },
+    /// All that was listened to, the account and its life staying: a held history, deleted again.
+    EraseListening { account: u64 },
     EraseRemovedPlays { listener: u64 },
     /// After data was put back: the Jams of a history that has been deleted since.
     DropOldJams,
@@ -1052,6 +1054,7 @@ impl std::fmt::Debug for Change<'_> {
             Change::Describe { device, .. } => f.debug_struct("Describe").field("device", device).finish_non_exhaustive(),
             Change::Heard { device, at } => f.debug_struct("Heard").field("device", device).field("at", at).finish(),
             Change::Erase { .. } => f.debug_struct("Erase").finish_non_exhaustive(),
+            Change::EraseListening { account } => f.debug_struct("EraseListening").field("account", account).finish(),
             Change::EraseRemovedPlays { .. } => f.debug_struct("EraseRemovedPlays").finish_non_exhaustive(),
             Change::DropOldJams => f.write_str("DropOldJams"),
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
@@ -1139,6 +1142,9 @@ fn retain_plays(step: &rusqlite::Transaction<'_>, account: i64, life: i64) -> ru
     Ok(())
 }
 
+/// What goes with an account's listening history.
+const LISTENING: [&str; 5] = ["listening_events", "listening_totals", "jam_events", "jam_people", "jams"];
+
 fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState) -> rusqlite::Result<usize> {
     // S22: an account whose life moves on, and whose history is not held, loses its events
     // here, by plain deletes, before its row is changed. The trigger `listening_erase_life`
@@ -1150,7 +1156,7 @@ fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountStat
         let moves_on = "EXISTS (SELECT 1 FROM accounts WHERE number = ?1 AND life < ?2)";
         let at = params![number(account)?, number(state.life)?];
         // The account's Jams go with them, for the same reasons (`jams_erase_life`, form 10).
-        for table in ["listening_events", "listening_totals", "jam_events", "jam_people", "jams"] {
+        for table in LISTENING {
             step.execute(&format!("DELETE FROM {table} WHERE account = ?1 AND {moves_on}"), at)?;
         }
     }
@@ -1259,6 +1265,15 @@ impl Change<'_> {
                     step.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
                 }
                 step.execute("DELETE FROM accounts WHERE number = ?1", [account])?;
+            }
+            Change::EraseListening { account } => {
+                // What a life moving on takes (`set_state` and the triggers of forms 3, 9 and
+                // 10), by plain deletes for the reason given there.
+                let account = number(account)?;
+                for table in LISTENING.into_iter().chain(["listening_device_labels"]) {
+                    step.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
+                }
+                step.execute("UPDATE accounts SET recap_bytes = 0 WHERE number = ?1", [account])?;
             }
             Change::EraseRemovedPlays { listener } => {
                 let listener = number(listener)?;

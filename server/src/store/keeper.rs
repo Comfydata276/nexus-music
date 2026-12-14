@@ -914,6 +914,7 @@ impl Keeper {
                 | DataChange::OwnerRecovery { .. }
                 | DataChange::RedeemCode { .. }
                 | DataChange::EraseHistory
+                | DataChange::EraseHeldHistory
                 | DataChange::DiscardCredentials
                 | DataChange::DeleteAccount
                 | DataChange::ApplyAdmin { .. } => {}
@@ -989,6 +990,8 @@ impl Keeper {
                 // The account's listening events go in this same step: its life moves on in
                 // `Install`, and the data's trigger deletes them unless they are held (12.5).
                 DataChange::EraseHistory => {}
+                // Held, and deleted again: the life stays, so it is deleted by name.
+                DataChange::EraseHeldHistory => changes.push(Change::EraseListening { account: number }),
                 DataChange::InstallMusicLogin(install) => changes.push(Change::MusicLogin { account: number, install }),
                 DataChange::ApplyAdmin { action, target } => match (action, target) {
                     (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str(), at: now }),
