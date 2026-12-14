@@ -170,7 +170,8 @@ else, the import goes back in line, as if Lidarr were away. An artist deleted fr
 fails only their own lines.
 
 So an import that has put artists aside is at work until they are dealt with, for up to half an
-hour if Lidarr is reading every artist, and what has to wait for an import (below) waits that long.
+hour if Lidarr is reading every artist, and longer if it also has something of such an artist to
+list yet. What has to wait for an import (below) waits that long.
 
 These wait, as "queued" in the apps and "waits for an import" in the log if they had been taken
 up already; that counts as no try, and nothing has been sent by then:
@@ -178,10 +179,9 @@ up already; that counts as no try, and nothing has been sent by then:
 - What Lidarr has to read an artist in for, while an import is asking or settling and Lidarr
   still has artists to read in: an album of, or everything from, an artist Lidarr does not have;
   a single, an EP or a soundtrack, or an artist's list of them, if the artist's metadata profile
-  has to change for it; and an album of an artist an import has just added
-  or has put aside. An import asks for all
-  its artists before it looks whether Lidarr has read them in, so this is nearly the whole of an
-  import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
+  has to change for it; and an album of an artist an import has just added or has put aside. An
+  import asks for all its artists before it looks whether Lidarr has read them in, so this is
+  nearly the whole of an import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
   it has nothing left to read in or search for, or no import is at work. If Lidarr does not
   answer when it is asked about a request, that one waits too, also an album of an artist Lidarr
   already has, and is asked about again after the next look Lidarr answers.
