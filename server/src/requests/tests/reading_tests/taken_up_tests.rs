@@ -90,6 +90,28 @@ fn s19d_one_call_without_an_answer_while_an_import_settles_fails_nothing() {
     }
 }
 
+/// What it lists of them isn't wanted yet, and the one look that found nothing to do for them
+/// doesn't count: Lidarr has begun with them again by the time their albums were read.
+#[test]
+fn s19d_an_artist_lidarr_begins_with_again_is_waited_for_and_left_alone_meanwhile() {
+    let lidarr = MockLidarr::start();
+    let state = ReadingIn { lists_early: true, ..ReadingIn::new(1, &[], 3600 * SECOND) };
+    let (mut server, [member, _]) = start_to_restart(&lidarr, "s19d-again", state);
+    let import = begun(server.call(&member, begin(1, import_of(1..=1))));
+    within(20, "it is with Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
+    server.kill_child();
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line.clear();
+    lidarr.take_calls();
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=101")));
+    server.launch(lidarr.address);
+    within(40, "their albums are read", || sent(&lidarr, "GET album?artistId=101") == 1);
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line.push((101, Some((Instant::now(), 14 * SECOND))));
+    lidarr.hold_response(None);
+    ends_with_all(&server, &member, import, 1, 60);
+    assert_eq!(sent(&lidarr, "GET album?artistId=101"), 2);
+    nothing_twice(&lidarr, 0);
+}
+
 /// The answers to adding an artist and to what is read before anything is sent.
 #[test]
 fn s19d_one_call_without_an_answer_while_an_import_asks_fails_nothing() {
