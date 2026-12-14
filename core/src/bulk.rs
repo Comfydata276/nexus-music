@@ -1739,7 +1739,7 @@ impl Job {
                                     self.finish(lidarr, artist, given_up, tell, Some(&protected))
                                 }
                                 Err(PreparedError::Refused(Refusal::SearchAgain)) => self.not_there(lidarr, artist),
-                                Err(reason) => Err(reason),
+                                Err(reason) => return Err(reason),
                             };
                             if !matches!(result, Ok(Finished::Busy | Finished::Empty)) {
                                 self.checkpoint(control, artist_id.as_str())?;
