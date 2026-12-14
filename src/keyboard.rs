@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 
 use slint::ComponentHandle;
-use slint::private_unstable_api::re_exports::{FocusReason, ItemTreeRc, ItemWeak, WindowInner};
+use slint::private_unstable_api::re_exports::{FocusReason, ItemRc, ItemTreeRc, ItemWeak, WindowInner, WindowKind};
 
 use crate::ui;
 
@@ -20,18 +20,20 @@ use crate::ui;
 /// A key is about to come to the window.
 pub fn key_comes(ui: &ui::MainWindow) {
     let window = WindowInner::from_pub(ui.window());
-    let on_top = window.active_popups().last().map(|popup| popup.component.clone());
+    // (The name a button shows under the pointer is in that list too, and takes no keys.)
+    let on_top = window.active_popups().iter().rev()
+        .find(|popup| !matches!(popup.window_kind, WindowKind::ToolTip))
+        .map(|popup| popup.component.clone());
     let Some(on_top) = on_top else {
         if nothing_has_it(ui.window()) { ui.invoke_keys_to_window(); }
         return;
     };
-    let has_it = window.focus_item.borrow().upgrade();
-    if let Some(item) = has_it {
-        if is_in(item.item_tree(), &on_top) { return; }
-        window.set_focus_item(&item, false, FocusReason::Programmatic);
+    if window.focus_item.borrow().upgrade().is_some_and(|item| is_in(item.item_tree(), &on_top)) {
+        return;
     }
-    // The first in it that takes keys: the box itself, on none of its buttons.
-    window.focus_next_item();
+    // The first in it that takes keys: the box itself, on none of its buttons. (Not by
+    // `focus_next_item`: that begins in the last of the list, whatever it is.)
+    window.set_focus_item(&ItemRc::new_root(on_top), true, FocusReason::Programmatic);
 }
 
 /// Whether `part` is in `whole`: itself, or made in it by a condition or a list.

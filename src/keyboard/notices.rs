@@ -3,8 +3,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use slint::platform::{Key, WindowEvent};
+use slint::private_unstable_api::re_exports::{WindowInner, WindowKind};
 use slint::{ComponentHandle, Model};
 
 use super::tests::Shown;
@@ -104,6 +106,26 @@ impl Over {
         self.answers.take()
     }
 
+    fn point_at(&self, (x, y): (f32, f32)) {
+        let position = slint::LogicalPosition::new(x, y);
+        self.shown.ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        self.shown.settle();
+    }
+
+    /// The pointer stays where it is.
+    fn rest(&self, millis: u64) {
+        let until = Instant::now() + Duration::from_millis(millis);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            self.shown.settle();
+        }
+    }
+
+    fn tooltip(&self) -> bool {
+        let window = WindowInner::from_pub(self.shown.ctl.ui.window());
+        window.active_popups().iter().any(|popup| matches!(popup.window_kind, WindowKind::ToolTip))
+    }
+
     #[track_caller]
     fn nothing_behind(&self, what: &str) {
         assert_eq!(self.behind.take(), Vec::<&str>::new(), "{what}: pressed behind it");
@@ -128,6 +150,12 @@ impl Over {
         self.behind.take();
     }
 }
+
+/// "Next" in the player and "Clear search" in the search box, at each of `SIZES`, and a place
+/// with nothing to point at.
+const NEXT: [(f32, f32); 2] = [(614.0, 695.0), (453.0, 509.0)];
+const CLEAR: [(f32, f32); 2] = [(807.0, 30.0), (646.0, 30.0)];
+const NOWHERE: (f32, f32) = (4.0, 300.0);
 
 struct Notice {
     name: &'static str,
@@ -598,6 +626,89 @@ fn a_notice_follows_the_size_of_the_window() {
             let resized = picture(&over);
             over.shown.picture(&format!("over-resized-{}", then.0));
             assert!(resized == right, "{} from {first:?} to {then:?}", notice.name);
+        }
+    }
+}
+
+/// The name a button shows when the pointer rests on it takes no keys: with it up, they go
+/// where they went without it.
+#[test]
+fn the_shortcuts_work_with_the_pointer_resting_on_a_button() {
+    let _loop = crate::controller::test_loop::take();
+    for (size, next) in SIZES.into_iter().zip(NEXT) {
+        let over = Over::new("nexus-over-tip", size);
+        over.point_at(next);
+        over.shown.click(next.0, next.1);
+        assert_eq!(over.behind.take(), ["next"], "that is not where Next is");
+        over.rest(700);
+        assert!(over.tooltip(), "no name is up, so this shows nothing");
+        over.shown.picture(&format!("over-tip-{}", size.0));
+        over.shown.key(" ");
+        assert_eq!(over.behind.take(), ["play"]);
+        over.shown.key("m");
+        assert_eq!(over.behind.take(), ["mute"]);
+        let searched = over.app().get_search_focus();
+        over.held(Key::Control, "f");
+        assert_eq!(over.app().get_search_focus(), searched + 1);
+        assert!(over.tooltip());
+    }
+}
+
+/// And a field that has the keyboard keeps it, before, while and after the name is up.
+#[test]
+fn a_field_keeps_the_keyboard_with_the_pointer_resting_on_a_button() {
+    let _loop = crate::controller::test_loop::take();
+    for (at, size) in SIZES.into_iter().enumerate() {
+        let over = Over::new("nexus-over-tip-field", size);
+        for (button, cleared) in [(NEXT[at], false), (CLEAR[at], true)] {
+            over.in_the_search_box();
+            over.point_at(button);
+            if cleared {
+                over.shown.click(button.0, button.1);
+                assert_eq!(over.app().get_search_text(), "", "that is not where Clear search is");
+            }
+            over.shown.key("b");
+            over.rest(700);
+            assert!(over.tooltip(), "no name is up, so this shows nothing");
+            for letter in ["m", " ", "c"] { over.shown.key(letter); }
+            assert!(over.tooltip());
+            over.point_at(NOWHERE);
+            assert!(!over.tooltip());
+            for letter in ["m", " ", "d"] { over.shown.key(letter); }
+            assert_eq!(over.app().get_search_text(), if cleared { "bm cm d" } else { "abm cm d" });
+            over.behind.borrow_mut().retain(|what| *what != "search");
+            over.nothing_behind("a field");
+        }
+    }
+}
+
+/// A notice that comes in the half second before the name does: that opens above the notice,
+/// and the notice has the keyboard all the same, also when something behind has taken it.
+#[test]
+fn a_notice_is_answered_with_the_pointer_resting_on_a_button() {
+    let _loop = crate::controller::test_loop::take();
+    for (size, next) in SIZES.into_iter().zip(NEXT) {
+        let over = Over::new("nexus-over-tip-notice", size);
+        for Notice { name, open, buttons, .. } in &NOTICES {
+            for taken_behind in [false, true] {
+                over.point_at(NOWHERE);
+                over.point_at(next);
+                over.rest(200);
+                assert!(!over.tooltip(), "too late for this to show anything");
+                open(&over.shown.ctl.ui);
+                over.rest(600);
+                assert!(over.tooltip(), "{name}: no name is up, so this shows nothing");
+                if taken_behind {
+                    over.app().set_search_focus(over.app().get_search_focus() + 1);
+                    over.shown.settle();
+                    over.shown.key("z");
+                    assert_eq!(over.app().get_search_text(), "", "{name}: typed behind it");
+                }
+                over.key(Key::Tab);
+                over.key(Key::Return);
+                assert_eq!(over.answered(), [buttons[0]], "{name}, taken behind {taken_behind}");
+                over.nothing_behind(name);
+            }
         }
     }
 }
