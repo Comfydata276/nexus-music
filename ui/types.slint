@@ -712,6 +712,27 @@ export global Prompt {
     callback dismissed();
 }
 
+// H1: the question about a listening history the server holds since its data was put back.
+// Core's words and core's state (src/nexus/signin.rs, show_held).
+export global Held {
+    // To be asked: held, not put off, not Offline.
+    in property <bool> ask;
+    in property <bool> working;
+    // Why the last answer was not taken. Empty: none.
+    in property <string> words;
+    in property <string> title;
+    in property <string> question;
+    in property <string> meanwhile;
+    in property <string> password-words;
+    in property <string> working-words;
+    in property <string> keep-label;
+    in property <string> delete-label;
+    in property <string> later-label;
+    callback keep();
+    callback delete-again(password: string);
+    callback later();
+}
+
 export global Toast {
     in property <bool> visible;
     in property <bool> link-outcome;

@@ -5395,6 +5395,7 @@ impl Controller {
                 match ctl.current_route() {
                     // Downloads that failed.
                     Some(Route::Downloads) => ctl.retry_downloads(),
+                    Some(Route::Stats(_)) => crate::nexus::open_held_question(),
                     _ => {}
                 }
             });
@@ -6286,8 +6287,9 @@ mod person_waiting_tests {
             assert!(!text.contains("person_wait"), "{name} says the person is waiting");
         }
         // Every place that says it (with the two functions that pass it on), and no other.
-        let said: Vec<usize> = [app, listening, requests, signin, nexus, actions].iter().map(|source| source.matches("person_waiting()").count()).collect();
-        assert_eq!(said, [1, 0, 0, 5, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+        let held = include_str!("nexus/signin/held.rs");
+        let said: Vec<usize> = [app, listening, requests, signin, nexus, actions, held].iter().map(|source| source.matches("person_waiting()").count()).collect();
+        assert_eq!(said, [1, 0, 0, 5, 3, 1, 2], "person_waiting() is said somewhere new: check it is a press");
     }
 
     /// C53: the recap notice's Later reaches core (a held Accept is dropped), and the dialog

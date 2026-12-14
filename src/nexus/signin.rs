@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
-    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
+    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, HeldInput, HeldStatus, JournalAccount, JournalDo, Keep, Kept, LineEffect,
     LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapRow, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
@@ -58,6 +58,7 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
+pub(super) mod held;
 mod boundaries;
 
 /// Where this device's own secret is kept.
@@ -104,10 +105,11 @@ struct Machine {
     /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
     session: Option<core::AppSession>,
     recap: Option<RecapStatus>,
+    held: Option<HeldStatus>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, held: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -435,6 +437,8 @@ struct Batch {
     line: Vec<LineEffect>,
     recap: Vec<RecapJournalDo>,
     recap_status: Option<RecapStatus>,
+    /// H1: the question about a held history, and how it just ended.
+    held: (Option<HeldStatus>, Option<&'static str>),
     cause: Cause,
     /// The step's number: the worker is given the lists in this order (read by its test).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -444,7 +448,7 @@ struct Batch {
 #[cfg(test)]
 impl Batch {
     fn of(epoch: u64, dos: Vec<Do>, cause: Cause) -> Batch {
-        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, cause, made: 0 }
+        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, held: (None, None), cause, made: 0 }
     }
 }
 
@@ -551,13 +555,16 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     let recap_status = machine.client.recap_status();
     let recap_changed = recap_status != machine.recap;
     machine.recap = recap_status.clone();
+    let held = (machine.client.held_status(), machine.client.take_held_said());
+    let held_changed = held.0 != machine.held || held.1.is_some();
+    machine.held = held.0.clone();
     if !gives_a_list(update.things.is_empty() && update.effects.is_empty() && recap.is_empty(),
-        answered_hello, session_changed || recap_changed)
+        answered_hello, session_changed || recap_changed || held_changed)
     {
         return;
     }
     machine.made += 1;
-    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, cause, made: machine.made }));
+    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, held, cause, made: machine.made }));
 }
 
 /// Offline mode switched by the person (before anything else is done for it when it goes on,
@@ -838,6 +845,7 @@ pub fn install(ui: &ui::MainWindow) {
     });
     app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));
     app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));
+    held::install(ui);
     // C54: the one row opens the form of the notice core's state says (the row's own words say
     // the same): with Later and Accept while not accepted, the accepted text with Done once it is.
     let weak = ui.as_weak();
@@ -1008,6 +1016,7 @@ fn same_confirmation_session(before: Option<crate::app_nexus_calls::Context>) ->
 
 fn stop_machine(machine: &mut Machine) {
     machine.recap = None;
+    machine.held = None;
     if machine.line.is_some() {
         machine.client.stop_with_line();
         machine.line = None;
@@ -1164,6 +1173,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let epoch = batch.epoch;
     let line = std::mem::take(&mut batch.line);
     let recap_status = batch.recap_status.clone();
+    let held = std::mem::take(&mut batch.held);
     match perform(paths, batch) {
         Done::All => {}
         Done::NotKept => {
@@ -1184,8 +1194,12 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         let recap = crate::journal::kept_recap_switch(paths, saved.as_ref());
         on_window(epoch, move || crate::journal::publish_account(saved.as_ref(), recap));
         tell(Happened::Recap(RecapInput::Enable));
+        tell(Happened::Held(HeldInput::Enable));
     }
-    on_window(epoch, move || show_recap(recap_status));
+    on_window(epoch, move || {
+        show_recap(recap_status);
+        held::show(held.0, held.1);
+    });
     app_calls::publish();
     for effect in line {
         perform_line(epoch, effect);
@@ -1339,6 +1353,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         let recap_status = machine.client.recap_status();
         let batch = Batch {
             epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status,
+            held: (machine.client.held_status(), machine.client.take_held_said()),
             cause: Cause::Start, made: machine.made,
         };
         (batch, boot_offline)
@@ -2430,7 +2445,7 @@ mod tests {
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
         assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
         let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
-            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None };
+            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, held: None };
         let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
         let mut signed = saved();
         signed.notice = None;

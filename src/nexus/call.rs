@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::How;
-use nexus_core::nexus::{account, events::recap, line, proto};
+use nexus_core::nexus::{account, events::{held, recap}, line, proto};
 use nexus_core::origin::Address;
 use zeroize::Zeroizing;
 
@@ -109,7 +109,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
     let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
-        recap::PATH, recap::NOTICE_PATH, nexus_core::nexus::requests::REQUESTS].contains(&path)
+        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
             line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path)
@@ -708,9 +708,9 @@ mod tests {
         assert!(read_answer(b"no status", 100).is_none());
     }
     #[test]
-    fn recap_posts_require_a_bearer_and_the_exact_https_path() {
+    fn recap_and_held_posts_require_a_bearer_and_the_exact_https_path() {
         let session = account::Session::from_bytes([19; 32]).authorization();
-        for path in [recap::NOTICE_PATH, recap::PATH] {
+        for path in [recap::NOTICE_PATH, recap::PATH, held::PATH] {
             let url = format!("https://nexus.example.org{path}");
             assert!(allowed(false, &url, Some(&session)));
             assert!(!allowed(false, &url, None));

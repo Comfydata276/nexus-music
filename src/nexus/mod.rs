@@ -192,6 +192,11 @@ pub(crate) fn person_waiting() {
     signin::person_waiting();
 }
 
+/// H1: the question about a held history, opened by the person.
+pub(crate) fn open_held_question() {
+    signin::held::open();
+}
+
 
 pub(crate) fn link_line_is_live(line: nexus_core::nexus::client::LineId) -> bool {
     signin::link_line_is_live(line)

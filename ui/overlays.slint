@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { ScrollView } from "std-widgets.slint";
-import { App, Settings, Menu, Prompt, Toast, MenuEntry } from "types.slint";
+import { App, Settings, Menu, Prompt, Toast, Held, MenuEntry } from "types.slint";
 import { Icon, IconButton, TextButton, LinkText, Field, Toggle } from "widgets.slint";
 
 component MenuRow inherits Rectangle {
@@ -350,6 +350,144 @@ export component NoticeOverlay inherits Rectangle {
                     enabled: !root.accepting;
                     primary: true;
                     clicked => { root.seen(); }
+                }
+            }
+        }
+    }
+}
+
+// H1: keep the history an older copy brought back, or delete it again, or decide later. Only its
+// own buttons answer it; Escape is "Later", or back from the password. The keyboard starts on
+// none of the buttons, so a key meant for the window behind answers nothing.
+export component HeldOverlay inherits Rectangle {
+    background: #000000a6;
+    property <bool> deleting;
+    property <string> password;
+    callback take-keys();
+    take-keys => { modal-keys.focus(); }
+    function send() {
+        if !Held.working && self.password != "" {
+            Held.delete-again(self.password);
+            self.password = "";
+        }
+    }
+
+    // Taken here: nothing behind it is pressed, and a click outside does not close it.
+    TouchArea {
+        scroll-event => { return accept; }
+    }
+
+    modal-keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.deleting && !Held.working {
+                    root.password = "";
+                    root.deleting = false;
+                    self.focus();
+                } else {
+                    Held.later();
+                }
+                return accept;
+            }
+            return event.text == Key.Tab || event.text == Key.Backtab ? reject : accept;
+        }
+
+        Rectangle {
+            width: min(520px, root.width - 48px);
+            height: min(content.preferred-height, root.height - 32px);
+            border-radius: 12px;
+            background: Theme.overlay;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 48px;
+            drop-shadow-offset-y: 16px;
+            drop-shadow-color: #000000a0;
+
+            TouchArea { }
+
+            content := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    text: Held.title;
+                    color: Theme.text;
+                    font-family: Theme.display;
+                    font-size: 22px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.deleting ? Held.password-words : Held.question;
+                    color: root.deleting ? Theme.muted : Theme.text;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+
+                if root.deleting: Field {
+                    text <=> root.password;
+                    label: "Nexus password";
+                    placeholder: "Nexus password";
+                    input-type: InputType.password;
+                    accepted => { root.send(); }
+                    init => { self.focus(); }
+                }
+
+                if !root.deleting: Text {
+                    text: Held.meanwhile;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if Held.working || Held.words != "": Text {
+                    text: Held.working ? Held.working-words : Held.words;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    if !root.deleting: TextButton {
+                        keyboard: true;
+                        text: Held.later-label;
+                        clicked => { Held.later(); }
+                    }
+                    if !root.deleting: TextButton {
+                        keyboard: true;
+                        text: Held.delete-label;
+                        enabled: !Held.working;
+                        clicked => { root.deleting = true; }
+                    }
+                    if !root.deleting: TextButton {
+                        keyboard: true;
+                        text: Held.keep-label;
+                        enabled: !Held.working;
+                        clicked => { Held.keep(); }
+                    }
+
+                    if root.deleting: TextButton {
+                        keyboard: true;
+                        text: "Back";
+                        enabled: !Held.working;
+                        clicked => {
+                            root.password = "";
+                            root.deleting = false;
+                            modal-keys.focus();
+                        }
+                    }
+                    if root.deleting: TextButton {
+                        keyboard: true;
+                        danger: true;
+                        busy: Held.working;
+                        text: Held.delete-label;
+                        enabled: !Held.working && root.password != "";
+                        clicked => { root.send(); }
+                    }
                 }
             }
         }

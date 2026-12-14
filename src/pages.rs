@@ -28,6 +28,12 @@ pub(crate) fn stats_page(
         }
         return page;
     }
+    // H1: nothing to show until the person has answered, which they can do from here.
+    if status == nexus_core::nexus::client::words::HELD_STATS {
+        return PageData {
+            notice: status.into(), notice_action: nexus_core::nexus::client::words::HELD_ANSWER.into(), ..stats::blank(period, first)
+        };
+    }
     PageData { empty: status.into(), ..stats::blank(period, first) }
 }
 
