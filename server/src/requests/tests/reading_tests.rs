@@ -35,6 +35,8 @@ pub(super) struct ReadingIn {
     lists_early: bool,
     /// The albums searched for, each time.
     searched: Vec<i64>,
+    /// The artists it was asked to read in again, each time.
+    read_again: Vec<i64>,
     /// How many others Lidarr still had when each artist was added, by artist.
     had_left: Vec<(i64, usize)>,
 }
@@ -57,7 +59,7 @@ impl ReadingIn {
                 .map(|(from, title)| Album { number: from + i, title, listed: added && from < 400, wanted: false }).collect();
             Artist { number: 100 + i, added, profile: 1, new_releases: "all".into(), named: None, albums }
         }).collect();
-        Self { artists, line: Vec::new(), at_once: 2, each, lists_early: false, searched: Vec::new(), had_left: Vec::new() }
+        Self { artists, line: Vec::new(), at_once: 2, each, lists_early: false, searched: Vec::new(), read_again: Vec::new(), had_left: Vec::new() }
     }
 
     fn artist(&mut self, number: i64) -> &mut Artist {
@@ -136,6 +138,11 @@ impl ReadingIn {
             }
             ("POST", "command") => {
                 let input = input();
+                if input["name"] == "RefreshArtist" {
+                    let artist = input["artistId"].as_i64().unwrap();
+                    self.read_again.push(artist);
+                    self.line.push((artist, None));
+                }
                 self.searched.extend(input["albumIds"].as_array().into_iter().flatten().filter_map(Value::as_i64));
                 json!({ "id": 100 })
             }

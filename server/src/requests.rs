@@ -2993,6 +2993,7 @@ impl Journal {
                 params![binding.as_slice(), artist, setting],
             ).map(|count| ((), count != 0))).map_err(|_| Refusal::NotDealtWith)
         })?;
+        lock(&self.service.left).crossed_off(artist);
         let mut rooms = lock(&self.service.rooms);
         if rooms.recovery_jobs.get(&(binding, artist)) == Some(&self.row) {
             rooms.recovery_jobs.remove(&(binding, artist));
@@ -3082,7 +3083,8 @@ impl Job {
                 } else {
                     let turned_off = journal.list_singles(lidarr, &wanted)?;
                     let placed = lidarr_result(lidarr.request_placement(&wanted, journal), Some(&wanted));
-                    if let Some((artist, before)) = turned_off {
+                    // After one that went wrong, Lidarr may not have read the artist in at all.
+                    if let Some((artist, before)) = turned_off && placed.is_ok() {
                         journal.put_back_if_done(lidarr, artist, before);
                     }
                     placed?
@@ -3391,6 +3393,8 @@ impl Requests {
                         }
                         if !journal.still_to_put_back(&entry, &numbers)? {
                             batch.clear_saved_way_back(&entry)?;
+                        } else if !lidarr_result(recovery.busy_with(&HashSet::from([entry.artist])), None)?.contains(&entry.artist) {
+                            journal.read_in_again(&recovery, entry.artist, entry.artist_id.as_str(), Some(outage.clone()));
                         }
                     }
                 }

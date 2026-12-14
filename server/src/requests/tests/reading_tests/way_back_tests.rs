@@ -382,7 +382,7 @@ fn s19f_a_request_does_not_wait_for_the_setting_for_ever() {
     assert_eq!(ended(&server, &member, single, 10), Err(Refusal::Busy));
     assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
     assert_eq!((setting(&lidarr).as_str(), lidarr_now(&lidarr).1), ("none", vec![202]));
-    lock(&lidarr.state).reading_in.as_mut().unwrap().line.clear();
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line = vec![(101, Some((Instant::now(), SECOND)))];
     within(30, "the setting is put back", || setting(&lidarr) == "all");
     assert_eq!(lidarr_now(&lidarr).1, [202]);
 }
@@ -471,6 +471,102 @@ fn s19f_a_setting_turned_off_late_is_put_back_too() {
     set(&lidarr, "none");
     within(25, "the setting is put back", || setting(&lidarr) == "all");
     within(5, "nothing is left to put back", || no_way_back_left(&server));
+}
+
+/// Lidarr is itself stopped and started: what it was reading is dropped, as the real one does.
+fn drop_the_reading(lidarr: &MockLidarr) {
+    let mut state = lock(&lidarr.state);
+    let state = state.reading_in.as_mut().unwrap();
+    state.go_on();
+    assert!(!state.line.is_empty(), "it was reading nothing");
+    state.line.clear();
+}
+
+fn read_again(lidarr: &MockLidarr) -> usize {
+    lock(&lidarr.state).reading_in.as_ref().unwrap().read_again.len()
+}
+
+/// Lidarr's own look at every artist, some time later: nobody's singles are to come of it.
+fn nothing_comes_of_the_next_reading(lidarr: &MockLidarr, wanted: &[i64]) {
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line.push((101, Some((Instant::now(), SECOND))));
+    within(5, "Lidarr has read the artist in", || lidarr_now(lidarr).0 == 0);
+    assert_eq!(lidarr_now(lidarr).1, wanted);
+}
+
+/// Lidarr drops the reading the singles were to be listed by. It is asked for one more before
+/// the setting goes back, whoever was cut short with it.
+#[test]
+fn s19f_a_reading_lidarr_drops_is_asked_for_once_more() {
+    for server_too in [false, true] {
+        let (lidarr, mut server, [member, _]) = one_known(&format!("s19f-drop-{server_too}"), "all", 6);
+        let single = by_hand(&server, &member, "BatchSingle", 1);
+        let single = begun(server.call(&member, begin(1, single)));
+        lidarr.wait_for_call(TURNED_OFF);
+        within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+        if server_too {
+            server.kill_child();
+            drop_the_reading(&lidarr);
+            server.launch(lidarr.address);
+        } else {
+            drop_the_reading(&lidarr);
+            away_for_two_calls(&lidarr);
+        }
+        let placed = ended(&server, &member, single, 60);
+        let wanted: &[i64] = if server_too { &[401] } else { &[] };
+        assert_eq!(placed.is_ok(), server_too, "{placed:?}");
+        within(40, "the setting is put back", || setting(&lidarr) == "all");
+        within(5, "nothing is left to put back", || no_way_back_left(&server));
+        nothing_comes_of_the_next_reading(&lidarr, wanted);
+        assert_eq!(read_again(&lidarr), 1);
+    }
+}
+
+#[test]
+fn s19f_an_import_whose_reading_lidarr_drops_asks_for_it_once_more() {
+    let (lidarr, server, [member, _]) = one_known("s19f-drop-import", "all", 6);
+    let import = begun(server.call(&member, begin(1, import_of_single("BatchSingle"))));
+    within(20, "it waits for Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    failing(&lidarr, "GET", "command", GAVE_WAY);
+    ends_with_all(&server, &member, import, 1, 90);
+    within(40, "the setting is put back", || setting(&lidarr) == "all");
+    assert_eq!((read_again(&lidarr), lidarr_now(&lidarr).1), (1, vec![401]));
+    nothing_comes_of_the_next_reading(&lidarr, &[401]);
+}
+
+/// Not if someone has turned the setting on meanwhile: a reading would take every single then.
+#[test]
+fn s19f_a_dropped_reading_is_not_asked_for_with_the_setting_on() {
+    let (lidarr, server, [member, _]) = one_known("s19f-drop-on", "new", 6);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    set(&lidarr, "all");
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &member, single, 20).is_err());
+    within(40, "nothing is left to put back", || no_way_back_left(&server));
+    assert_eq!((read_again(&lidarr), setting(&lidarr).as_str(), lidarr_now(&lidarr).1), (0, "all", vec![]));
+}
+
+/// One for a note, and no more: what Lidarr then makes of it is not waited for without end.
+#[test]
+fn s19f_lidarr_is_not_asked_twice_to_read_an_artist_again() {
+    let (lidarr, server, [member, _]) = one_known("s19f-drop-twice", "all", 6);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &member, single, 20).is_err());
+    within(40, "it is asked to", || read_again(&lidarr) == 1 && lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    within(40, "the setting is put back", || setting(&lidarr) == "all");
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+    assert_eq!(read_again(&lidarr), 1);
 }
 
 /// Lidarr is at something else for longer than anyone waits for it, such as its own daily

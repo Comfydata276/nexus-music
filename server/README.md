@@ -185,6 +185,10 @@ artist waits, as "queued" in the apps and "waits for the artist's setting" in th
 refuses the setting it is tried again every 5 seconds, and after three refusals in a row such a
 request fails.
 
+Lidarr drops what it is reading when it is itself stopped. So if it has nothing to do for the artist
+and a single, EP or soundtrack that was asked for isn't listed, it is asked to read the artist in
+again, once, while the setting is still off; the log says so.
+
 If the setting isn't off any more when it is to be put back, someone has chosen another in Lidarr
 since, and that one stays; the log says so. If it is still as it was before, the call that turns it
 off may have had no answer and Lidarr may yet do it, so it is kept in mind for a minute more.

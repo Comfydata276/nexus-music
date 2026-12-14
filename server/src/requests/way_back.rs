@@ -46,6 +46,9 @@ pub(super) struct Left {
     not_off: HashMap<i64, Instant>,
     /// How often in a row, up to [`REFUSALS`], Lidarr would not take an artist's setting.
     refused: HashMap<i64, u8>,
+    /// Those whose singles are listed, or that Lidarr has been asked to read in again: once for a
+    /// note, for as long as the server runs.
+    read_in: HashSet<i64>,
     /// The requests that have had to wait for their artist's setting.
     waiting: HashMap<i64, Wait>,
 }
@@ -65,6 +68,11 @@ impl Wait {
 impl Left {
     pub(super) fn waits(&self, row: i64) -> bool {
         self.waiting.get(&row).is_some_and(|wait| wait.in_line && !wait.over())
+    }
+
+    /// The artist's setting is put back.
+    pub(super) fn crossed_off(&mut self, artist: i64) {
+        self.read_in.remove(&artist);
     }
 
     fn let_go(&mut self) {
@@ -111,7 +119,10 @@ impl Requests {
         }).await;
         let Ok(Ok::<_, Refusal>(found)) = found else { return };
         let Some((left, restore, key)) = found else {
-            let before = std::mem::take(&mut *lock(&self.left));
+            let mut left = lock(&self.left);
+            // (An import at work may have one in hand.)
+            let read_in = std::mem::take(&mut left.read_in);
+            let before = std::mem::replace(&mut *left, Left { read_in, ..Left::default() });
             if !before.waiting.is_empty() { self.wake.notify_one(); }
             return;
         };
@@ -138,6 +149,28 @@ impl Requests {
         left.retain(|entry| !rooms.recovery_jobs.contains_key(&(*binding, entry.artist)));
         Ok(left)
     }
+}
+
+/// The releases of an artist that were asked for and that Lidarr doesn't list for everyone:
+/// singles, EPs and soundtracks, by hand or on an import's list, as far as it is still known.
+fn releases_asked_for(keeper: &Keeper, binding: &[u8; 32], artist: &str) -> Result<HashSet<String>, Refusal> {
+    let db = keeper.data().connection();
+    let mut query = db.prepare(
+        "SELECT json_extract(CAST(work AS TEXT), '$.offers[0]') FROM requests_jobs
+         WHERE restore = ?1 AND json_extract(CAST(work AS TEXT), '$.offers[0].artist_id') = ?2
+           AND json_extract(CAST(work AS TEXT), '$.binding') = json(?3)
+         UNION ALL
+         SELECT json_extract(progress, '$.offer') FROM requests_lines JOIN requests_jobs ON requests_jobs.id = job
+         WHERE restore = ?1 AND stage < ?4 AND json_extract(progress, '$.offer.artist_id') = ?2",
+    ).map_err(sql_error)?;
+    let binding = serde_json::to_string(binding).map_err(|_| Refusal::NotDealtWith)?;
+    let found = query.query_map(params![super::sql(keeper.restore())?, artist, binding, super::FINISHED], |row| row.get::<_, String>(0)).map_err(sql_error)?;
+    let mut asked = HashSet::new();
+    for offer in found {
+        let offer = Offer::from(super::decode::<super::AlbumView>(offer.map_err(sql_error)?.as_bytes())?);
+        if offer.kind() != "Album" || offer.soundtrack { asked.insert(offer.album); }
+    }
+    Ok(asked)
 }
 
 /// The artist whose setting a request reads, changes or relies on, if it does.
@@ -214,6 +247,10 @@ impl Journal {
         // Again, now that nothing else here changes them.
         let Ok(busy) = lidarr.busy_with(&due.iter().map(|entry| entry.artist).collect()) else { return };
         for entry in due.iter().filter(|entry| !busy.contains(&entry.artist)) {
+            if self.read_in_again(lidarr, entry.artist, &entry.key, None) {
+                lock(&self.service.left).quiet.remove(&entry.artist);
+                continue;
+            }
             let put = self.restore_saved_artist(lidarr, entry.artist, &entry.setting, None);
             let mut left = lock(&self.service.left);
             match put {
@@ -245,6 +282,33 @@ impl Journal {
         let record: serde_json::Value = serde_json::from_str(&record).map_err(|_| Refusal::LidarrCouldNotRestore)?;
         // (What core takes it for if Lidarr doesn't say.)
         Ok(record["monitorNewItems"].as_str().unwrap_or("all").to_owned())
+    }
+
+    /// Lidarr drops what it is reading when it is itself stopped, and doesn't take it up again.
+    /// The artist's singles would then be listed by some later reading, and all of them taken,
+    /// with the setting long back. So if it has nothing to do for the artist and what was asked
+    /// for isn't listed, it is asked to read them in again, with the setting still off. True if
+    /// it has been.
+    pub(super) fn read_in_again(&self, lidarr: &Lidarr, artist: i64, key: &str, outage: Option<Arc<AtomicBool>>) -> bool {
+        if lock(&self.service.left).read_in.contains(&artist) { return false; }
+        let (binding, key) = (self.binding, key.to_owned());
+        let Ok(asked) = self.ask(move |keeper, _, _| releases_asked_for(keeper, &binding, &key)) else { return false };
+        if asked.is_empty() || !matches!(self.new_releases(artist, outage.clone()), Ok(now) if now == OFF) { return false; }
+        let Ok(listed) = lidarr.listed(artist) else { return false };
+        if asked.iter().all(|release| listed.iter().any(|album| album.album == *release)) {
+            lock(&self.service.left).read_in.insert(artist);
+            return false;
+        }
+        let Some(endpoint) = self.service.endpoint.clone() else { return false };
+        let lookup = endpoint.clone();
+        let Ok(Some(credential)) = self.ask(move |keeper, _, _| credential(keeper, &lookup)) else { return false };
+        lock(&self.service.left).read_in.insert(artist);
+        let say = lock(&self.service.say).clone();
+        say("Requests: Lidarr is asked to read an artist in again");
+        let body = serde_json::json!({ "name": "RefreshArtist", "artistId": artist }).to_string();
+        let _ = endpoint.call(self.runtime.clone(), credential.key.expose(), Aside::default(), outage, http::Method::Post(&body), "command");
+        // Without an answer too: Lidarr may have it, and is looked at again either way.
+        true
     }
 
     /// Puts a setting back if it is still off, as it was set for the singles. If it isn't,
