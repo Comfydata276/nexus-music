@@ -825,7 +825,9 @@ impl TestServer {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(5);
+        // One that first brings older data forward takes longer, and any of them on a busy
+        // machine. It is waited for as long as it lives.
+        let until = Instant::now() + Duration::from_secs(60);
         while Socket::connect(self.address).is_err() {
             assert!(Instant::now() < until, "the loopback fixture did not start");
             assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none(), "the loopback fixture exited");
