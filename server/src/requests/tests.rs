@@ -3926,7 +3926,7 @@ fn batch_ceilings_are_10_per_account_40_server_wide_independent_of_singles() {
     assert!(enqueue(&mut keeper, make_actor(1, restore), wire::RequestId::new(9001).unwrap(), &single, &encode(&single).unwrap(), &plan).is_ok());
 
     // Cancelling one queued batch frees a slot for account 1.
-    assert_eq!(cancel_queued(&mut keeper, make_actor(1, restore), acct1_jobs[0]), Ok(()));
+    assert_eq!(cancel_queued(&mut keeper, make_actor(1, restore), acct1_jobs[0], &Mutex::default()), Ok(()));
     assert!(push_batch(&mut keeper, 1).is_ok());
     assert_eq!(push_batch(&mut keeper, 1), Err(Refusal::Busy));
 

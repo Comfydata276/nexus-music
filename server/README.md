@@ -185,6 +185,13 @@ artist waits, as "queued" in the apps and "waits for the artist's setting" in th
 refuses the setting it is tried again every 5 seconds, and after three refusals in a row such a
 request fails.
 
+A request waits for that for half an hour at most, all in all, and then fails as "busy", with
+nothing sent for it; the setting still waits for Lidarr, without end. The half hour is kept in
+memory, so a restart starts it again. Behind a request that waits stand the same person's next
+import and their removals. Their other requests go past it, and so does everything of other people.
+One that was cut short before it named its album to Lidarr is "queued" like the others, and can be
+taken off the list; that sends nothing to Lidarr.
+
 A request for an album or a single that had not been named to Lidarr yet when the server stopped,
 because Lidarr was still reading the artist in, goes on when the server is there again, if the
 person may still ask.

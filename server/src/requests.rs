@@ -1531,7 +1531,7 @@ fn after_job(db: &Connection, actor: Actor, job: JobId, rooms: &Mutex<Rooms>) ->
     result.as_deref().ok_or(Refusal::NotDealtWith).and_then(read_job_result).map(JobResult::answer)
 }
 
-fn cancel_queued(keeper: &mut Keeper, actor: Actor, job: JobId) -> Result<(), Refusal> {
+fn cancel_queued(keeper: &mut Keeper, actor: Actor, job: JobId, rooms: &Mutex<Rooms>) -> Result<(), Refusal> {
     // Finish with JobNotFound so any published app still polling this receipt sees a plain
     // refusal ("The Nexus server no longer has that request.") rather than a mismatched Done.
     let text = serde_json::to_string(&FinishedJob {
@@ -1539,11 +1539,19 @@ fn cancel_queued(keeper: &mut Keeper, actor: Actor, job: JobId) -> Result<(), Re
         result: JobResult::Failed(Refusal::JobNotFound),
     }).map_err(|_| Refusal::NotDealtWith)?;
     let (row, restore, account) = (row_id(job)?, sql(actor.restore)?, sql(actor.account.get())?);
+    let cut_short = keeper.data().connection().query_row(
+        "SELECT change, work FROM requests_jobs WHERE id = ?1 AND stage = ?2", [row, MAY_HAVE_CHANGED],
+        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+    ).optional().map_err(sql_error)?;
+    let stage = match cut_short {
+        Some((change, work)) if !lock(rooms).jobs.contains_key(&row) && way_back::unnamed(&decode(&change)?, &decode(&work)?) => MAY_HAVE_CHANGED,
+        _ => QUEUED,
+    };
     let changed = keeper.write_data(actor.now, |tx| {
         tx.execute(
             "UPDATE requests_jobs SET stage = ?1, result = ?2
              WHERE id = ?3 AND restore = ?4 AND account = ?5 AND stage = ?6",
-            params![FINISHED, text, row, restore, account, QUEUED],
+            params![FINISHED, text, row, restore, account, stage],
         ).map(|count| (count != 0, count != 0))
     }).map_err(|_| Refusal::NotDealtWith)?;
     if changed { Ok(()) } else { Err(Refusal::NoLongerListed) }
@@ -1626,7 +1634,9 @@ fn queue_items(db: &Connection, actor: Actor, now_ms: u64, rooms: &Mutex<Rooms>)
         let (id, session, change_bytes, work_bytes, stage, result) = row.map_err(sql_error)?;
         let (change, plan): (Change, Plan) = (decode(&change_bytes)?, decode(&work_bytes)?);
         let state = if stage != FINISHED || claimed.contains(&id) {
-            Some(match (&change, stage == QUEUED && !claimed.contains(&id)) {
+            // One cut short that has named nothing to Lidarr waits in line like any other.
+            let in_line = stage == QUEUED || stage == MAY_HAVE_CHANGED && way_back::unnamed(&change, &plan);
+            Some(match (&change, in_line && !claimed.contains(&id)) {
                 (Change::Batch { lines, .. }, true) => QueueState::BatchQueued { total: lines.len().min(wire::BATCH_MAX_LINES) as u16 },
                 (Change::Batch { lines, .. }, false) => {
                     let total = lines.len().min(wire::BATCH_MAX_LINES) as u16;
@@ -2176,7 +2186,7 @@ impl Requests {
                 }
             }
             Call::CancelQueued { job } => {
-                cancel_queued(keeper, actor, job)?;
+                cancel_queued(keeper, actor, job, &self.rooms)?;
                 lock(&self.in_line).remove(&row_id(job)?);
                 lock(&self.rooms).held.remove(&row_id(job)?);
                 lock(&self.left).forget(row_id(job)?);

@@ -336,6 +336,80 @@ fn s19f_a_request_whose_album_was_asked_for_keeps_the_words_for_that() {
     assert_eq!((lidarr_now(&lidarr).1, sent(&lidarr, MARKED)), (vec![401], 1));
 }
 
+/// A request cut short before its album was named waits in line, and says so. Taken off the
+/// list it asks for nothing, and the setting is put back all the same.
+#[test]
+fn s19f_a_request_cut_short_before_its_album_was_named_can_be_taken_off() {
+    let (lidarr, mut server, [member, _]) = one_known("s19f-off", "all", 15);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    Cut::Restart.now(&lidarr, &mut server);
+    within(10, "it waits in line", || queue_state(&server, &member, single) == Some(QueueState::Queued));
+    let writes = |lidarr: &MockLidarr| lock(&lidarr.state).calls.iter().filter(|call| !call.starts_with("GET ")).count();
+    let before = writes(&lidarr);
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: single }), Answer::QueueCancelled));
+    assert_eq!(queue_state(&server, &member, single), None);
+    assert_eq!(ended(&server, &member, single, 1), Err(Refusal::JobNotFound));
+    assert_eq!(writes(&lidarr), before);
+    put_back_after_reading(&lidarr, "all", &[]);
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+    assert_eq!((sent(&lidarr, MARKED), searched(&lidarr)), (0, vec![]));
+}
+
+/// Lidarr is at the artist for an hour. The setting waits for that; a request does for half an
+/// hour, and the same person's next import no longer.
+#[test]
+fn s19f_a_request_does_not_wait_for_the_setting_for_ever() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, other]) = start(&lidarr, "s19f-long", ReadingIn::new(2, &[1, 2], 3600 * SECOND));
+    let first = by_hand(&server, &other, "BatchSingle", 1);
+    let first = begun(server.call(&other, begin(1, first)));
+    lidarr.wait_for_call(TURNED_OFF);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &other, first, 20).is_err());
+    let single = by_hand(&server, &member, "BatchFlip", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    let import = begun(server.call(&member, begin(2, import_of(2..=2))));
+    let service = requests_of(&server);
+    let waits = || lock(&service.left).waits(row_id(single).unwrap());
+    within(20, "it waits for the setting", waits);
+    lock(&service.left).has_waited(row_id(single).unwrap(), 29 * 60 * SECOND);
+    thread::sleep(11 * SECOND);
+    assert!(waits());
+    assert_eq!(queue_state(&server, &member, import), Some(QueueState::BatchQueued { total: 1 }));
+    lock(&service.left).has_waited(row_id(single).unwrap(), 60 * SECOND);
+    assert_eq!(ended(&server, &member, single, 10), Err(Refusal::Busy));
+    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    assert_eq!((setting(&lidarr).as_str(), lidarr_now(&lidarr).1), ("none", vec![202]));
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line.clear();
+    within(30, "the setting is put back", || setting(&lidarr) == "all");
+    assert_eq!(lidarr_now(&lidarr).1, [202]);
+}
+
+/// One whose album is marked, and whether it is searched for could not be told: after the half
+/// hour it is looked at as ever, and not said to have failed.
+#[test]
+fn s19f_a_request_whose_album_was_asked_for_is_looked_at_after_the_longest_wait() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19f-long-named", ReadingIn::new(1, &[1], SECOND));
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(MARKED);
+    lock(&lidarr.state).reading_in.as_mut().unwrap().line.push((101, Some((Instant::now(), 3600 * SECOND))));
+    for (method, path) in [("POST", "command"), ("GET", "command"), ("GET", "command")] { failing(&lidarr, method, path, GAVE_WAY); }
+    lidarr.hold_response(None);
+    let service = requests_of(&server);
+    within(30, "it waits for the setting", || lock(&service.left).waits(row_id(single).unwrap()));
+    assert_eq!(queue_state(&server, &member, single), Some(QueueState::Working));
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: single }), Answer::Refused { reason: Refusal::NoLongerListed }));
+    assert!(searched(&lidarr).is_empty());
+    lock(&service.left).has_waited(row_id(single).unwrap(), 30 * 60 * SECOND);
+    assert_eq!(ended(&server, &member, single, 20), Ok(Completed::Requested { placed: true }));
+    assert_eq!((sent(&lidarr, MARKED), searched(&lidarr), setting(&lidarr).as_str()), (1, vec![401], "none"));
+}
+
 /// Lidarr is at something else for longer than anyone waits for it, such as its own daily
 /// look at every artist: what the artist's singles come to is not to be taken then either.
 fn listed_after_the_request_has_given_up(name: &str, seconds: u32, change: impl Fn(Change) -> Change) {

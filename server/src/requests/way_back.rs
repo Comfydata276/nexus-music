@@ -23,6 +23,9 @@ const QUIET: Duration = Duration::from_secs(10);
 /// So many refusals in a row, and those who wait for the setting are told. Until then one may
 /// be Lidarr's passing trouble: the next try is [`LOOK_EVERY`] away.
 const REFUSALS: u8 = 3;
+/// How long a request waits for its artist's setting, all in all, as an import for Lidarr. The
+/// setting itself waits without end. Kept in memory only: a restart starts it again.
+const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// What no job at work has in hand.
 #[derive(Default)]
@@ -31,17 +34,38 @@ pub(super) struct Left {
     quiet: HashMap<i64, Instant>,
     /// How often in a row, up to [`REFUSALS`], Lidarr would not take an artist's setting.
     refused: HashMap<i64, u8>,
-    /// The requests that wait in line for their artist's setting.
-    waiting: HashSet<i64>,
+    /// The requests that have had to wait for their artist's setting.
+    waiting: HashMap<i64, Wait>,
+}
+
+struct Wait {
+    since: Instant,
+    /// Still in line for it. Not once there is something new: it then asks again in its turn.
+    in_line: bool,
+}
+
+impl Wait {
+    fn over(&self) -> bool {
+        self.since.elapsed() >= LONGEST_WAIT
+    }
 }
 
 impl Left {
     pub(super) fn waits(&self, row: i64) -> bool {
-        self.waiting.contains(&row)
+        self.waiting.get(&row).is_some_and(|wait| wait.in_line && !wait.over())
+    }
+
+    fn let_go(&mut self) {
+        self.waiting.values_mut().for_each(|wait| wait.in_line = false);
     }
 
     pub(super) fn forget(&mut self, row: i64) {
         self.waiting.remove(&row);
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_waited(&mut self, row: i64, wait: Duration) {
+        self.waiting.get_mut(&row).unwrap().since -= wait;
     }
 }
 
@@ -64,6 +88,8 @@ pub(super) async fn watch(service: Weak<Requests>) {
 impl Requests {
     async fn put_back_left(self: &Arc<Self>) {
         let Some(endpoint) = self.endpoint.clone() else { return };
+        // Whatever Lidarr says, or if it says nothing.
+        if lock(&self.left).waiting.values().any(|wait| wait.in_line && wait.over()) { self.wake.notify_one(); }
         let identity = binding(&endpoint);
         let (state, lookup) = (self.clone(), endpoint.clone());
         let found = self.accounts.desk.ask(move |keeper| {
@@ -115,6 +141,12 @@ fn artist_of(change: &Change, plan: &Plan) -> Option<String> {
     }
 }
 
+/// Whether a request by hand has not named its album to Lidarr, which is written down first.
+/// One cut short like that may still go on, or be taken off the list.
+pub(super) fn unnamed(change: &Change, plan: &Plan) -> bool {
+    matches!(change, Change::Request { .. }) && plan.placements.is_empty()
+}
+
 impl Requests {
     /// Whether a request has to wait, now that it has its turn, until its artist's setting has
     /// been put back. If so it is in line again; one cut short stays written down as that.
@@ -122,19 +154,27 @@ impl Requests {
         let Some(artist) = artist_of(&job.change, &job.plan) else { return Ok(false) };
         let (service, binding) = (journal.service.clone(), journal.binding);
         let left = journal.ask(move |keeper, _, _| service.left_behind(keeper, &binding))?;
+        let mut mine = lock(&self.left);
+        let since = mine.waiting.remove(&job.row).map(|wait| (wait.since, wait.over()));
         let Some(entry) = left.into_iter().find(|entry| entry.key == artist) else { return Ok(false) };
-        if lock(&self.left).refused.get(&entry.artist) == Some(&REFUSALS) {
+        if mine.refused.get(&entry.artist) == Some(&REFUSALS) {
             // Only of one that had named its album can it be said that it was asked for.
             let asked_for = job.recovering && !job.plan.placements.is_empty();
             return Err(if asked_for { Refusal::LidarrCouldNotRestore } else { Refusal::LidarrRefused });
         }
+        if since.is_some_and(|(_, over)| over) {
+            // One that had got further is only looked at, and that needs no setting.
+            return if job.recovering && !unnamed(&job.change, &job.plan) { Ok(false) } else { Err(Refusal::Busy) };
+        }
+        drop(mine);
         journal.ask(|keeper, now, row| {
             keeper.write_data(now, |tx| {
                 tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
                     .map(|count| ((), count != 0))
             }).map_err(|_| Refusal::NotDealtWith)
         })?;
-        lock(&self.left).waiting.insert(job.row);
+        let since = since.map_or_else(Instant::now, |(since, _)| since);
+        lock(&self.left).waiting.insert(job.row, Wait { since, in_line: true });
         Ok(true)
     }
 }
@@ -174,7 +214,7 @@ impl Journal {
                 // An import has taken it over, or Lidarr doesn't answer: next time.
                 Err(_) => continue,
             }
-            left.waiting.clear();
+            left.let_go();
             self.service.wake.notify_one();
         }
     }
@@ -232,8 +272,7 @@ impl Job {
     /// Whether a request cut short had not got as far as naming the album to Lidarr, which is
     /// written down before it is done. What it had done, such as adding the artist, is there.
     pub(super) fn album_not_named(&self, lidarr: &Lidarr) -> bool {
-        matches!(self.change, Change::Request { .. }) && self.plan.placements.is_empty()
-            && self.plan.offers.first().and_then(|offer| offer.artist_id.as_ref())
+        unnamed(&self.change, &self.plan) && self.plan.offers.first().and_then(|offer| offer.artist_id.as_ref())
                 .is_some_and(|artist| artist.as_str() != VARIOUS && matches!(lidarr.known_artist(artist.as_str()), Ok(Some(_))))
     }
 }
