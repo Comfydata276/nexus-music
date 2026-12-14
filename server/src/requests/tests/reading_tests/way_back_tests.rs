@@ -285,10 +285,55 @@ fn s19e_a_setting_lidarr_refuses_stops_only_the_artists_own_requests() {
     for job in [album, others] {
         assert_eq!(ended(&server, &other, job, 30), Ok(Completed::Requested { placed: true }));
     }
-    assert_eq!(ended(&server, &other, again, 40), Err(Refusal::LidarrCouldNotRestore));
+    assert_eq!(ended(&server, &other, again, 60), Err(Refusal::LidarrRefused));
     assert_eq!(lidarr_now(&lidarr).1, [201, 402]);
     lock(&lidarr.state).failing.clear();
     put_back_after_reading(&lidarr, "all", &[201, 401, 402]);
+}
+
+fn queue_state(server: &TestServer, who: &Person, job: JobId) -> Option<QueueState> {
+    let Answer::Queue { items, .. } = server.call(who, Call::Queue { after: None }) else { panic!("no queue") };
+    items.into_iter().find(|item| item.job == job).map(|item| item.state)
+}
+
+/// Two refusals in a row are not yet one for those who wait: the next try is taken.
+#[test]
+fn s19f_a_setting_lidarr_refuses_twice_fails_nobody() {
+    let lidarr = MockLidarr::start();
+    let (mut server, [member, other]) = start_to_restart(&lidarr, "s19f-twice", ReadingIn::new(1, &[1], SECOND));
+    let first = by_hand(&server, &member, "BatchSingle", 1);
+    let first = begun(server.call(&member, begin(1, first)));
+    lidarr.wait_for_call(TURNED_OFF);
+    server.kill_child();
+    for status in ["500 Internal Server Error", "503 Service Unavailable"] { failing(&lidarr, "PUT", "artist/101", status); }
+    server.launch(lidarr.address);
+    let again = by_hand(&server, &other, "BatchFlip", 1);
+    let again = begun(server.call(&other, begin(1, again)));
+    for (who, job) in [(&member, first), (&other, again)] {
+        assert_eq!(ended(&server, who, job, 60), Ok(Completed::Requested { placed: true }));
+    }
+    assert!(lock(&lidarr.state).failing.is_empty());
+    put_back_after_reading(&lidarr, "all", &[401, 501]);
+}
+
+/// Cut short after its album was named to Lidarr: "the album was requested" is true of it.
+/// It is at work for as long as it waits, and can't be taken off.
+#[test]
+fn s19f_a_request_whose_album_was_asked_for_keeps_the_words_for_that() {
+    let lidarr = MockLidarr::start();
+    let (mut server, [member, _]) = start_to_restart(&lidarr, "s19f-named", ReadingIn::new(1, &[1], SECOND));
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(MARKED);
+    server.kill_child();
+    lidarr.hold_response(None);
+    for _ in 0..40 { failing(&lidarr, "PUT", "artist/101", "400 Bad Request"); }
+    server.launch(lidarr.address);
+    assert_eq!(queue_state(&server, &member, single), Some(QueueState::Working));
+    assert!(matches!(server.call(&member, Call::CancelQueued { job: single }), Answer::Refused { reason: Refusal::NoLongerListed }));
+    assert_eq!(ended(&server, &member, single, 60), Err(Refusal::LidarrCouldNotRestore));
+    assert_eq!((lidarr_now(&lidarr).1, sent(&lidarr, MARKED)), (vec![401], 1));
 }
 
 /// Lidarr is at something else for longer than anyone waits for it, such as its own daily

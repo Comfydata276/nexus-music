@@ -182,7 +182,8 @@ does not answer, or it takes longer than the request waits, the setting stays wr
 Lidarr is looked at every 5 seconds until it has had nothing to do for the artist for 10 seconds;
 then it is put back. Until then a request for a single, an EP, a soundtrack or everything from that
 artist waits, as "queued" in the apps and "waits for the artist's setting" in the log. If Lidarr
-refuses the setting, such a request fails with that, and it is tried again every 5 seconds.
+refuses the setting it is tried again every 5 seconds, and after three refusals in a row such a
+request fails.
 
 A request for an album or a single that had not been named to Lidarr yet when the server stopped,
 because Lidarr was still reading the artist in, goes on when the server is there again, if the

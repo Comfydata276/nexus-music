@@ -20,14 +20,17 @@ use super::{Change, Job, Journal, Keeper, Place, Plan, QUEUED, Refusal, Requests
 // As core has them, for an import that was not interrupted (`bulk.rs`).
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_secs(10);
+/// So many refusals in a row, and those who wait for the setting are told. Until then one may
+/// be Lidarr's passing trouble: the next try is [`LOOK_EVERY`] away.
+const REFUSALS: u8 = 3;
 
 /// What no job at work has in hand.
 #[derive(Default)]
 pub(super) struct Left {
     /// Since when Lidarr has had nothing to do for an artist, by Lidarr's number.
     quiet: HashMap<i64, Instant>,
-    /// Those whose setting Lidarr would not take when it was last sent.
-    refused: HashSet<i64>,
+    /// How often in a row, up to [`REFUSALS`], Lidarr would not take an artist's setting.
+    refused: HashMap<i64, u8>,
     /// The requests that wait in line for their artist's setting.
     waiting: HashSet<i64>,
 }
@@ -120,7 +123,11 @@ impl Requests {
         let (service, binding) = (journal.service.clone(), journal.binding);
         let left = journal.ask(move |keeper, _, _| service.left_behind(keeper, &binding))?;
         let Some(entry) = left.into_iter().find(|entry| entry.key == artist) else { return Ok(false) };
-        if lock(&self.left).refused.contains(&entry.artist) { return Err(Refusal::LidarrCouldNotRestore); }
+        if lock(&self.left).refused.get(&entry.artist) == Some(&REFUSALS) {
+            // Only of one that had named its album can it be said that it was asked for.
+            let asked_for = job.recovering && !job.plan.placements.is_empty();
+            return Err(if asked_for { Refusal::LidarrCouldNotRestore } else { Refusal::LidarrRefused });
+        }
         journal.ask(|keeper, now, row| {
             keeper.write_data(now, |tx| {
                 tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
@@ -143,7 +150,7 @@ impl Journal {
             // A look without an answer says nothing of what Lidarr does.
             let Ok(busy) = busy else { return left.quiet.clear() };
             left.quiet.retain(|artist, _| artists.contains(artist) && !busy.contains(artist));
-            left.refused.retain(|artist| artists.contains(artist));
+            left.refused.retain(|artist, _| artists.contains(artist));
             entries.into_iter().filter(|entry| !busy.contains(&entry.artist)
                 && left.quiet.entry(entry.artist).or_insert_with(Instant::now).elapsed() >= QUIET).collect()
         };
@@ -158,7 +165,12 @@ impl Journal {
             let mut left = lock(&self.service.left);
             match put {
                 Ok(()) => { left.refused.remove(&entry.artist); }
-                Err(Refusal::LidarrCouldNotRestore) => { left.refused.insert(entry.artist); }
+                Err(Refusal::LidarrCouldNotRestore) => {
+                    let refused = left.refused.entry(entry.artist).or_default();
+                    if *refused == REFUSALS { continue; }
+                    *refused += 1;
+                    if *refused < REFUSALS { continue; }
+                }
                 // An import has taken it over, or Lidarr doesn't answer: next time.
                 Err(_) => continue,
             }
