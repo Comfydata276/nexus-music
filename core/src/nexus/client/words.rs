@@ -43,7 +43,7 @@ pub const HELD_LATER: &str = "Later";
 pub const HELD_PASSWORD: &str = "Enter your Nexus password to delete it again.";
 pub const HELD_WORKING: &str = "Telling your Nexus server…";
 /// Where the history itself would be shown.
-pub const HELD_STATS: &str = "Your server has listening history you had deleted. Answer what becomes of it to see your listening again.";
+pub const HELD_STATS: &str = "Your server has listening history you had deleted. Choose whether to keep it, and your listening shows here again.";
 pub const HELD_ANSWER: &str = "Answer now";
 pub const HELD_KEPT: &str = "Your listening history was kept.";
 pub const HELD_DELETED: &str = "Your listening history was deleted again.";
