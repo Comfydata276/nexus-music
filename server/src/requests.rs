@@ -319,6 +319,7 @@ mod pages;
 mod reading;
 mod searches;
 mod steps;
+mod taken_up;
 #[cfg(test)]
 mod tests;
 
@@ -3326,9 +3327,9 @@ impl Requests {
         &self, job: &Job, journal: &Journal, lidarr: &Lidarr, lidarr_key: &str, singles: bool, lines: &[BatchLine], denied: &Mutex<Option<Refusal>>, outage: &Arc<AtomicBool>,
     ) -> Result<Left, Refusal> {
         let aside = || Aside { pairs: None, steps: Some(job.steps.clone()) };
-        let desk = BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
-        let batch = if let Some(payload) = &job.plan.prepared_batch {
-            loaded_bulk(payload, desk)?
+        let desk = || BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
+        let mut batch = if let Some(payload) = &job.plan.prepared_batch {
+            loaded_bulk(payload, desk())?
         } else {
             let mut wants = Vec::with_capacity(lines.len());
             let mut waiting = Vec::new();
@@ -3353,18 +3354,26 @@ impl Requests {
                     Ok(Left::ForItsDevice)
                 });
             }
-            let batch = bulk::Job::new(desk);
+            let batch = bulk::Job::new(desk());
             lidarr_result(batch.start_indexed(wants), None)?;
             batch
         };
         self.between_artists(job.row);
 
-        let control = BatchControl { job, journal, lidarr, denied, outage, checked: Default::default() };
+        let search = |search| {
+            let found = self.endpoint.as_ref()
+                .is_some_and(|endpoint| endpoint.see_searched(journal.runtime.clone(), lidarr_key, aside(), search));
+            // As if Lidarr hadn't answered at all: the import goes back in line.
+            if !found { outage.store(true, Ordering::Relaxed); }
+            found
+        };
+        let control = BatchControl { job, journal, lidarr, denied, outage, search: &search, checked: Default::default() };
         if job.recovering {
             let account = job.account.get();
             if let Some(reason) = journal.ask(move |keeper, now, _| Ok(check_job_actor(keeper, account, 0, true, now).err()))? {
                 let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
                 let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
+                *lock(denied) = Some(reason);
                 if job.plan.prepared_batch.is_some() {
                     let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
                     if indexed.iter().any(|line| line.before_effect && line.placement.is_some()) {
@@ -3377,6 +3386,7 @@ impl Requests {
                 return Ok(Left::Finished(Some(reason)));
             }
         }
+        let mut open = taken_up::Open::default();
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
@@ -3395,28 +3405,41 @@ impl Requests {
                     }
                 }
                 let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
+                open = taken_up::Open::of(&indexed);
                 let mut reconciled = HashSet::new();
-                for line in indexed.iter().filter(|line| {
-                    line.before_effect && matches!(line.state, bulk::State::Found | bulk::State::Asked)
-                }) {
+                for line in indexed.iter().filter(|line| open.is_marked(line)) {
                     if reconciled.insert(line.slot) {
                         let confirmed = control.confirm(line)?.unwrap_or(PlacementRecovery::Unconfirmed);
                         lidarr_result(batch.reconcile_indexed(line.slot, confirmed), line.offer.as_ref())?;
                     }
                 }
                 let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
+                let with_lidarr = open.with_lidarr(indexed.clone());
                 control.publish(None, indexed, None, false)?;
+                control.publish(None, with_lidarr, None, false)?;
+                let saved = journal.read_plan()?.prepared_batch.ok_or(Refusal::NotDealtWith)?;
+                if let Some(rest) = open.set_aside(&saved) {
+                    batch = loaded_bulk(&rest?, desk())?;
+                }
             }
         }
 
-        let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied };
+        let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied, search: &search };
         let worked = batch.work_prepared_in_turns(&upstream, &|_| {}, &control);
         require_batch_connection(outage)?;
-        let refusal = (*lock(denied)).or_else(|| match worked {
+        let mut refusal = (*lock(denied)).or_else(|| match worked {
             Ok(()) => None,
             Err(bulk::PreparedError::Refused(reason)) => Some(reason),
             Err(bulk::PreparedError::Lidarr(reason)) => Some(wire::refusal_for(&reason, None)),
         });
+        if open.waits() {
+            let saved = journal.read_plan()?.prepared_batch.ok_or(Refusal::NotDealtWith)?;
+            batch = loaded_bulk(&saved, desk())?;
+            if refusal.is_none() {
+                refusal = control.see_through(&batch).err();
+                require_batch_connection(outage)?;
+            }
+        }
         let result = refusal.map_or(JobResult::Done(Completed::Batch), JobResult::Failed);
         // Only an unresolved effect may need a final observation. Earlier group
         // ownership was already published and may have been cancelled meanwhile.
@@ -3440,16 +3463,18 @@ struct BatchControl<'a> {
     lidarr: &'a Lidarr,
     denied: &'a Mutex<Option<Refusal>>,
     outage: &'a AtomicBool,
+    /// Sees to it that Lidarr has a search. False if that can't be told.
+    search: &'a (dyn Fn(SearchFor) -> bool + Sync),
     checked: std::cell::RefCell<HashMap<usize, Option<PlacementRecovery>>>,
 }
 
 impl BatchControl<'_> {
     fn confirm(&self, line: &bulk::IndexedLine) -> Result<Option<PlacementRecovery>, Refusal> {
         let Some(offer) = &line.offer else { return Ok(None) };
-        let observed = confirmed_placement(self.lidarr, offer, line.placement.as_ref())?;
-        let protected = matches!(observed, PlacementRecovery::Listed { placed: true })
-            && self.protected_releases(&offer.artist_id)?.contains(&offer.album);
-        Ok(Some(if protected { PlacementRecovery::Listed { placed: false } } else { observed }))
+        let Some((number, _)) = lidarr_result(self.lidarr.known_artist(&offer.artist_id), Some(offer))? else {
+            return Ok(Some(PlacementRecovery::Unconfirmed));
+        };
+        self.judge(line, number, &lidarr_result(self.lidarr.listed(number), Some(offer))?)
     }
 
     fn publish(&self, saved: Option<Vec<u8>>, lines: Vec<bulk::IndexedLine>, close: Option<Refusal>, gate_fresh: bool) -> Result<(), Refusal> {
@@ -3512,7 +3537,7 @@ impl PreparedBatch for BatchControl<'_> {
 
     fn checkpoint(&self, checkpoint: bulk::PreparedCheckpoint) -> Result<(), Refusal> {
         let close = *lock(self.denied);
-        self.publish(Some(checkpoint.saved), checkpoint.lines, close, true)?;
+        self.publish(Some(taken_up::as_kept(checkpoint.saved)?), checkpoint.lines, close, true)?;
         // A request that waited for just these releases' artist can go next.
         self.journal.service.wake.notify_one();
         Ok(())
@@ -3623,14 +3648,20 @@ fn confirmed_placement(
 fn listed_placement(
     lidarr: &Lidarr, offer: &Offer, placement: Option<&AlbumPlacement>,
 ) -> Result<(PlacementRecovery, Option<lidarr::Listed>), Refusal> {
-    let artist = MusicBrainzId::new(&offer.artist_id).ok_or(Refusal::LidarrUnrecognized)?;
-    let Some((number, _)) = lidarr_result(lidarr.known_artist(artist.as_str()), Some(offer))? else {
+    let Some((number, _)) = lidarr_result(lidarr.known_artist(&offer.artist_id), Some(offer))? else {
         return Ok((PlacementRecovery::Unconfirmed, None));
     };
-    let Some(id) = LidarrNumber::new(number) else { return Ok((PlacementRecovery::Unconfirmed, None)) };
     let listed = lidarr_result(lidarr.listed(number), Some(offer))?;
-    let placement = wire::batch_effect_confirmed(offer, &wire::ArtistTarget { id, artist }, Some(number), &listed, placement);
+    let placement = placement_in(offer, number, &listed, placement)?;
     Ok((placement, listed.into_iter().find(|row| row.album == offer.album)))
+}
+
+fn placement_in(
+    offer: &Offer, number: i64, listed: &[lidarr::Listed], placement: Option<&AlbumPlacement>,
+) -> Result<PlacementRecovery, Refusal> {
+    let artist = MusicBrainzId::new(&offer.artist_id).ok_or(Refusal::LidarrUnrecognized)?;
+    let Some(id) = LidarrNumber::new(number) else { return Ok(PlacementRecovery::Unconfirmed) };
+    Ok(wire::batch_effect_confirmed(offer, &wire::ArtistTarget { id, artist }, Some(number), listed, placement))
 }
 
 fn require_batch_connection(outage: &AtomicBool) -> Result<(), Refusal> {
@@ -3742,6 +3773,7 @@ struct BatchUpstream<'a> {
     journal: &'a Journal,
     batch: &'a bulk::Job,
     denied: &'a Mutex<Option<Refusal>>,
+    search: &'a (dyn Fn(SearchFor) -> bool + Sync),
 }
 
 impl BatchUpstream<'_> {
@@ -3898,7 +3930,21 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
     }
 
     fn want_before(&self, artist: i64, albums: &[i64], before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
-        self.after_write(self.lidarr.want_before(artist, albums, before))
+        let marking = std::cell::Cell::new(false);
+        let mut result = self.lidarr.want_before(artist, albums, || {
+            before()?;
+            marking.set(true);
+            Ok(())
+        });
+        // Marked, and the search refused: it is started now, or Lidarr is asked again later.
+        // Core would find the album marked the next time, and leave it at that.
+        if result.is_err() && marking.get() && lock(self.denied).is_none()
+            && self.lidarr.listed(artist).is_ok_and(|listed| albums.iter().all(|&album| listed.iter().any(|now| now.id == album && now.wanted)))
+            && (self.search)(SearchFor::Albums(albums.to_vec()))
+        {
+            result = Ok(());
+        }
+        self.after_write(result)
     }
 
     fn setup(&self) -> Result<lidarr::Setup, String> {
@@ -3940,6 +3986,7 @@ impl bulk::Desk for BatchDesk {
 
     fn keep_checked(&self, batch: Vec<u8>) -> bool {
         if self.outage.load(Ordering::Relaxed) { return false; }
+        let Ok(batch) = taken_up::as_kept(batch) else { return false };
         self.journal.ask(move |keeper, now, row| {
             update_work(keeper, now, row, |plan| plan.prepared_batch = Some(batch))
         }).is_ok()

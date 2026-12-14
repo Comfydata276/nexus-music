@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod taken_up_tests;
+
 /// Artist `i` is number 100 + i, with "BatchAlbum" (200 + i), "BatchOther" (300 + i), which
 /// nobody asks for, and "BatchSingle" (400 + i) and "BatchFlip" (500 + i), two singles.
 struct Artist {
@@ -103,7 +105,8 @@ impl ReadingIn {
             ("GET", "artist") => json!(self.artists.iter().filter(|artist| artist.added).map(Artist::record).collect::<Vec<_>>()),
             ("GET", "command") => json!(self.line.iter().enumerate().map(|(id, (number, at))| json!({
                 "id": id + 1, "name": "RefreshArtist", "status": if at.is_some() { "started" } else { "queued" }, "body": { "artistIds": [number] }
-            })).collect::<Vec<_>>()),
+            })).chain(self.searched.iter().map(|album| json!({ "name": "AlbumSearch", "status": "completed", "body": { "albumIds": [album] } })))
+                .collect::<Vec<_>>()),
             ("GET", "metadataprofile") => {
                 let profile = |id, name, list: &[&str]| json!({ "id": id, "name": name, "primaryAlbumTypes":
                     list.iter().map(|kind| json!({ "allowed": true, "albumType": { "name": kind } })).collect::<Vec<_>>() });

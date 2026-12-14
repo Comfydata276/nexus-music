@@ -4164,8 +4164,8 @@ fn replay1_characterization_real_outage_mid_batch_attempt() {
 fn replay2_characterization_single_504_on_album_list_before_mutation() {
     // Part B (replay 2): fresh batch prepares & saves before_effect, then ONE 504 hits
     // GET album?artistId=5 before any mutation. Branch returns row to QUEUED; on retry
-    // recovery reconciles the marked slot, sees it unmonitored, and marks the line Failed
-    // while finishing the batch Done.
+    // nothing has been sent that names the album, so it is asked for (it was said to have
+    // failed before S19d).
     let lidarr = MockLidarr::start();
     lock(&lidarr.state).fail_album_list_count = 1;
     let (server, [admin, member, _]) = TestServer::start("c75-b-replay2", Some(endpoint(lidarr.address)));
@@ -4194,8 +4194,10 @@ fn replay2_characterization_single_504_on_album_list_before_mutation() {
     let retry_outcome = server.done(&member, retry_req);
     eprintln!("REPLAY2_BRANCH: outcome={outcome:?} monitored_after={monitored_after} lines={progress:?} line_sentence={line_sentence:?} retry_req={retry_outcome:?}");
     assert_eq!(outcome, Completed::Batch);
-    assert!(!monitored_after);
-    assert_eq!(retry_outcome, Completed::Requested { placed: true });
+    assert!(matches!(progress[..], [BatchLineProgress::Done { .. }]), "{progress:?}");
+    assert!(monitored_after);
+    // The import put it on the list, not this one.
+    assert_eq!(retry_outcome, Completed::Requested { placed: false });
 }
 
 #[test]
