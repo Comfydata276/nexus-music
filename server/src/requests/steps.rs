@@ -62,6 +62,9 @@ pub(super) enum Ended {
     ForItsDevice,
     /// An import is still at the same artist: it waits in line again.
     ForAnImport,
+    /// An earlier request's "new releases" setting for the artist is still to be put back: it
+    /// waits in line again.
+    ForItsSetting,
 }
 
 impl std::fmt::Display for Ended {
@@ -74,6 +77,7 @@ impl std::fmt::Display for Ended {
             Ended::BackInLine => write!(f, "back in line"),
             Ended::ForItsDevice => write!(f, "waits for its device"),
             Ended::ForAnImport => write!(f, "waits for an import"),
+            Ended::ForItsSetting => write!(f, "waits for the artist's setting"),
         }
     }
 }

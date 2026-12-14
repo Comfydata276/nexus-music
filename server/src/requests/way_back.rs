@@ -1,0 +1,227 @@
+//! An artist's "new releases" setting. It is turned off before Lidarr is made to list their
+//! singles, or Lidarr takes every one of them for a new release and fetches the lot; and it
+//! must stay off until Lidarr has read the artist in. The job that turned it off puts it back
+//! if it sees Lidarr that far. What a job leaves behind, cut short by a restart, a call without
+//! an answer or a wait that was too short, is put back here: it stays written down until
+//! Lidarr has had nothing to do for the artist for a while.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use nexus_core::bulk::SavedWayBack;
+use nexus_core::lidarr::Lidarr;
+use nexus_core::offer::{Offer, VARIOUS};
+use rusqlite::params;
+use tokio::runtime::Handle;
+
+use super::{Change, Job, Journal, Keeper, Place, Plan, QUEUED, Refusal, Requests, STARTED, binding, credential, lidarr_result, lock, sql_error};
+
+// As core has them, for an import that was not interrupted (`bulk.rs`).
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_secs(10);
+
+/// What no job at work has in hand.
+#[derive(Default)]
+pub(super) struct Left {
+    /// Since when Lidarr has had nothing to do for an artist, by Lidarr's number.
+    quiet: HashMap<i64, Instant>,
+    /// Those whose setting Lidarr would not take when it was last sent.
+    refused: HashSet<i64>,
+    /// The requests that wait in line for their artist's setting.
+    waiting: HashSet<i64>,
+}
+
+impl Left {
+    pub(super) fn waits(&self, row: i64) -> bool {
+        self.waiting.contains(&row)
+    }
+
+    pub(super) fn forget(&mut self, row: i64) {
+        self.waiting.remove(&row);
+    }
+}
+
+struct Entry {
+    artist: i64,
+    key: String,
+    setting: String,
+}
+
+/// Looks for as long as the server runs: at Lidarr only while something is left.
+pub(super) async fn watch(service: Weak<Requests>) {
+    loop {
+        let Some(state) = service.upgrade() else { return };
+        state.put_back_left().await;
+        drop(state);
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+}
+
+impl Requests {
+    async fn put_back_left(self: &Arc<Self>) {
+        let Some(endpoint) = self.endpoint.clone() else { return };
+        let identity = binding(&endpoint);
+        let (state, lookup) = (self.clone(), endpoint.clone());
+        let found = self.accounts.desk.ask(move |keeper| {
+            let left = state.left_behind(keeper, &identity)?;
+            if left.is_empty() { return Ok(None); }
+            Ok(credential(keeper, &lookup)?.map(|key| (left, keeper.restore(), key)))
+        }).await;
+        let Ok(Ok::<_, Refusal>(found)) = found else { return };
+        let Some((left, restore, key)) = found else {
+            let before = std::mem::take(&mut *lock(&self.left));
+            if !before.waiting.is_empty() { self.wake.notify_one(); }
+            return;
+        };
+        let Some(place) = Place::upstream(self.rooms.clone(), 0) else { return };
+        let runtime = Handle::current();
+        let journal = Journal {
+            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: 0, artist: None, steps: None,
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            let lidarr = endpoint.lidarr(runtime, key.key.expose(), None);
+            journal.put_back_idle(&lidarr, left, place)
+        }).await;
+    }
+
+    /// What is written down to be put back and no job at work has in hand.
+    fn left_behind(&self, keeper: &Keeper, binding: &[u8; 32]) -> Result<Vec<Entry>, Refusal> {
+        let mut query = keeper.data().connection().prepare(
+            "SELECT artist, artist_key, setting FROM requests_way_back WHERE binding = ?1 ORDER BY id",
+        ).map_err(sql_error)?;
+        let rows = query.query_map([binding.as_slice()], |row| Ok(Entry { artist: row.get(0)?, key: row.get(1)?, setting: row.get(2)? }))
+            .map_err(sql_error)?;
+        let mut left = rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)?;
+        let rooms = lock(&self.rooms);
+        left.retain(|entry| !rooms.recovery_jobs.contains_key(&(*binding, entry.artist)));
+        Ok(left)
+    }
+}
+
+/// The artist whose setting a request reads, changes or relies on, if it does.
+fn artist_of(change: &Change, plan: &Plan) -> Option<String> {
+    match change {
+        Change::Request { .. } => {
+            let wanted = Offer::from(plan.offers.first()?.clone());
+            (wanted.artist_id != VARIOUS && (wanted.kind() != "Album" || wanted.soundtrack)).then_some(wanted.artist_id)
+        }
+        Change::AddArtist { artist } => Some(artist.as_str().to_owned()),
+        Change::ListSingles { artist, .. } => Some(artist.artist.as_str().to_owned()),
+        Change::Want { .. } | Change::AddWanting { .. } | Change::Cancel { .. } | Change::Batch { .. } => None,
+    }
+}
+
+impl Requests {
+    /// Whether a request has to wait, now that it has its turn, until its artist's setting has
+    /// been put back. If so it is in line again; one cut short stays written down as that.
+    pub(super) fn waits_for_setting(&self, job: &Job, journal: &Journal) -> Result<bool, Refusal> {
+        let Some(artist) = artist_of(&job.change, &job.plan) else { return Ok(false) };
+        let (service, binding) = (journal.service.clone(), journal.binding);
+        let left = journal.ask(move |keeper, _, _| service.left_behind(keeper, &binding))?;
+        let Some(entry) = left.into_iter().find(|entry| entry.key == artist) else { return Ok(false) };
+        if lock(&self.left).refused.contains(&entry.artist) { return Err(Refusal::LidarrCouldNotRestore); }
+        journal.ask(|keeper, now, row| {
+            keeper.write_data(now, |tx| {
+                tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
+                    .map(|count| ((), count != 0))
+            }).map_err(|_| Refusal::NotDealtWith)
+        })?;
+        lock(&self.left).waiting.insert(job.row);
+        Ok(true)
+    }
+}
+
+impl Journal {
+    /// Puts back the settings of those Lidarr has had nothing to do for, for a while.
+    fn put_back_idle(&self, lidarr: &Lidarr, entries: Vec<Entry>, place: Place) {
+        let artists: HashSet<i64> = entries.iter().map(|entry| entry.artist).collect();
+        let busy = lidarr.busy_with(&artists);
+        drop(place);
+        let due: Vec<Entry> = {
+            let mut left = lock(&self.service.left);
+            // A look without an answer says nothing of what Lidarr does.
+            let Ok(busy) = busy else { return left.quiet.clear() };
+            left.quiet.retain(|artist, _| artists.contains(artist) && !busy.contains(artist));
+            left.refused.retain(|artist| artists.contains(artist));
+            entries.into_iter().filter(|entry| !busy.contains(&entry.artist)
+                && left.quiet.entry(entry.artist).or_insert_with(Instant::now).elapsed() >= QUIET).collect()
+        };
+        if due.is_empty() { return; }
+        let turn = async { tokio::time::timeout(LOOK_EVERY, self.service.mutation.clone().lock_owned()).await };
+        let Ok(_turn) = self.runtime.block_on(turn) else { return };
+        let Some(_place) = Place::upstream(self.service.rooms.clone(), 0) else { return };
+        // Again, now that nothing else here changes them.
+        let Ok(busy) = lidarr.busy_with(&due.iter().map(|entry| entry.artist).collect()) else { return };
+        for entry in due.iter().filter(|entry| !busy.contains(&entry.artist)) {
+            let put = self.restore_saved_artist(lidarr, entry.artist, &entry.setting);
+            let mut left = lock(&self.service.left);
+            match put {
+                Ok(()) => { left.refused.remove(&entry.artist); }
+                Err(Refusal::LidarrCouldNotRestore) => { left.refused.insert(entry.artist); }
+                // An import has taken it over, or Lidarr doesn't answer: next time.
+                Err(_) => continue,
+            }
+            left.waiting.clear();
+            self.service.wake.notify_one();
+        }
+    }
+
+    /// Notes that this job has the artist's setting in hand from now on.
+    pub(super) fn in_hand(&self, artist: i64) {
+        lock(&self.service.rooms).recovery_jobs.insert((self.binding, artist), self.row);
+        lock(&self.service.left).quiet.remove(&artist);
+    }
+
+    /// The setting another job left behind for this artist, which is what they are to go back
+    /// to, and not what Lidarr has now.
+    pub(super) fn left_for(&self, artist: i64, key: &str) -> Result<Option<String>, Refusal> {
+        let (service, binding) = (self.service.clone(), self.binding);
+        let left = self.ask(move |keeper, _, _| service.left_behind(keeper, &binding))?;
+        Ok(left.into_iter().find(|entry| entry.artist == artist && entry.key == key).map(|entry| entry.setting))
+    }
+
+    /// Whether an import taken up again still has this setting to put back: it has it in hand
+    /// again then, and core puts it back when it has seen Lidarr through the artist.
+    pub(super) fn still_to_put_back(&self, saved: &SavedWayBack, numbers: &HashMap<String, i64>) -> Result<bool, Refusal> {
+        let key = saved.artist_id.as_str();
+        if numbers.get(key) != Some(&saved.artist) || self.left_for(saved.artist, key)?.as_ref() != Some(&saved.before) {
+            return Ok(false);
+        }
+        self.in_hand(saved.artist);
+        Ok(true)
+    }
+
+    /// Has Lidarr list an artist's singles for a request by hand, if it doesn't. Core would do
+    /// it within the request, and then puts the setting back after a minute and a half
+    /// whatever Lidarr is at. Returns what is to be put back once the request is through.
+    pub(super) fn list_singles(&self, lidarr: &Lidarr, wanted: &Offer) -> Result<Option<(i64, String)>, Refusal> {
+        if wanted.artist_id == VARIOUS || wanted.kind() == "Album" && !wanted.soundtrack { return Ok(None); }
+        let Some((artist, _)) = lidarr_result(lidarr.known_artist(&wanted.artist_id), Some(wanted))? else { return Ok(None) };
+        let begun = lidarr_result(lidarr.start_listing_singles_kept(artist, wanted, self), Some(wanted))?;
+        let Some((before, _)) = begun else { return Ok(None) };
+        // Lidarr takes a moment to begin.
+        lidarr_result(lidarr.pause(Duration::from_secs(3)), Some(wanted))?;
+        Ok(Some((artist, before)))
+    }
+
+    /// Puts the setting back if Lidarr is done with the artist. If not, or if that can't be
+    /// told, it stays written down, and is put back later.
+    pub(super) fn put_back_if_done(&self, lidarr: &Lidarr, artist: i64, before: String) {
+        if matches!(lidarr.busy_with(&HashSet::from([artist])), Ok(busy) if busy.is_empty())
+            && lidarr.set_new_releases(artist, &before).is_ok()
+        {
+            let _ = self.cross_off(artist, before);
+        }
+    }
+}
+
+impl Job {
+    /// Whether a request cut short had not got as far as naming the album to Lidarr, which is
+    /// written down before it is done. What it had done, such as adding the artist, is there.
+    pub(super) fn album_not_named(&self, lidarr: &Lidarr) -> bool {
+        matches!(self.change, Change::Request { .. }) && self.plan.placements.is_empty()
+            && self.plan.offers.first().and_then(|offer| offer.artist_id.as_ref())
+                .is_some_and(|artist| artist.as_str() != VARIOUS && matches!(lidarr.known_artist(artist.as_str()), Ok(Some(_))))
+    }
+}

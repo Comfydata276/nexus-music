@@ -4,22 +4,22 @@
 use super::*;
 
 const COMMAND: (&str, &str) = ("POST", "/api/v1/command");
-const GAVE_WAY: &str = "503 Service Unavailable";
+pub(super) const GAVE_WAY: &str = "503 Service Unavailable";
 
-fn sent(lidarr: &MockLidarr, call: &str) -> usize {
+pub(super) fn sent(lidarr: &MockLidarr, call: &str) -> usize {
     lock(&lidarr.state).calls.iter().filter(|known| *known == call).count()
 }
 
-fn failing(lidarr: &MockLidarr, method: &'static str, path: &str, status: &'static str) {
+pub(super) fn failing(lidarr: &MockLidarr, method: &'static str, path: &str, status: &'static str) {
     lock(&lidarr.state).failing.push((method, path.into(), status));
 }
 
-fn searched(lidarr: &MockLidarr) -> Vec<i64> {
+pub(super) fn searched(lidarr: &MockLidarr) -> Vec<i64> {
     lock(&lidarr.state).reading_in.as_ref().unwrap().searched.clone()
 }
 
 /// The import's lines until it ends: how many never failed, and that they were the import's.
-fn ends_with_all(server: &TestServer, who: &Person, import: JobId, lines: i64, seconds: u64) {
+pub(super) fn ends_with_all(server: &TestServer, who: &Person, import: JobId, lines: i64, seconds: u64) {
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut working = true;
     while working {
@@ -217,8 +217,6 @@ fn s19d_a_restart_in_the_middle_of_the_asking_loses_nothing() {
 fn s19d_a_single_lidarr_has_yet_to_list_is_marked_and_searched_for_after_a_restart() {
     let lidarr = MockLidarr::start();
     let (mut server, [member, _]) = start_to_restart(&lidarr, "s19d-single", ReadingIn::new(1, &[1], 12 * SECOND));
-    // With "all", Lidarr would mark the single itself: the setting is put back at start-up.
-    lock(&lidarr.state).reading_in.as_mut().unwrap().artist(101).new_releases = "none".into();
     let line = BatchLine { artist: "BatchArtist01".into(), album: "BatchSingle01".into(), song: "Track 01".into() };
     lidarr.take_calls();
     let import = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines: vec![line] })));

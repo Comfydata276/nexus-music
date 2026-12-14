@@ -4,6 +4,7 @@
 use super::*;
 
 mod taken_up_tests;
+mod way_back_tests;
 
 /// Artist `i` is number 100 + i, with "BatchAlbum" (200 + i), "BatchOther" (300 + i), which
 /// nobody asks for, and "BatchSingle" (400 + i) and "BatchFlip" (500 + i), two singles.
@@ -142,6 +143,8 @@ impl ReadingIn {
                 artist.albums.iter().filter(|album| search.contains(&format!("{}{:02}", album.title, artist.number - 100)))
                     .map(|album| album.record(artist)).collect::<Vec<_>>()
             }).collect::<Vec<_>>()),
+            ("GET", search) if let Some(name) = search.strip_prefix("artist/lookup?term=") =>
+                json!(self.artists.iter().map(Artist::record).filter(|artist| artist["artistName"] == name).collect::<Vec<_>>()),
             ("GET", path) if let Some(of) = path.strip_prefix("album?artistId=").and_then(number) => {
                 let artist = self.artist(of);
                 json!(artist.albums.iter().filter(|album| album.listed).map(|album| album.record(artist)).collect::<Vec<_>>())
