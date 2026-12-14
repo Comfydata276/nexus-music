@@ -154,8 +154,10 @@ ask for all the time, are only said when slow.
 One change is made at Lidarr at a time, in the order the requests and the imports at work ask
 for it; an import asks again for each of its artists. Between two artists of an import, also of the
 same person's, go an album of an artist Lidarr already has and releases chosen for an artist it
-does not have. (With such an album the turn can be kept for a minute and a half: Lidarr is to be
-done with the artists it is at, but is not waited for any longer than that.)
+does not have. Such an album is marked at once, whatever Lidarr is doing for other artists. Only if
+Lidarr is reading that artist in, or has a job that names no artist, which is "read every artist",
+the turn is kept until that is done, and for a minute and a half at most: what Lidarr reads in
+meanwhile it can put back as it was.
 
 These wait, as "queued" in the apps and "waits for an import" in the log if they had been taken
 up already; that counts as no try, and nothing has been sent by then:

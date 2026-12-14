@@ -285,20 +285,22 @@ fn s19b_slow_an_album_of_a_new_artist_asked_for_while_lidarr_reads_twenty_in_is_
     assert_eq!(lidarr_now(&lidarr), (0, (201..=221).collect()));
 }
 
-/// An album of an artist Lidarr has goes between two artists: core waits a minute and a half
-/// for Lidarr to be idle, and then asks for it all the same.
+/// An album of an artist Lidarr has goes between two artists, and what Lidarr does for the
+/// others is nothing to it: it has not to wait for a Lidarr that does nothing at all.
 #[test]
-#[ignore = "takes two minutes"]
-fn s19b_slow_an_album_of_a_known_artist_is_done_while_lidarr_still_reads_in() {
+fn s19g_an_album_of_a_known_artist_is_asked_for_at_once_while_lidarr_reads_others_in() {
     let lidarr = MockLidarr::start();
-    let (server, [member, _]) = start(&lidarr, "s19b-slow-known", ReadingIn::new(21, &[21], SECOND));
-    let wanted = by_hand(&server, &member, "BatchAlbum", 21);
-    let import = all_asked_for(&lidarr, &server, &member, 20, 20 * SECOND);
+    let (server, [member, _]) = start(&lidarr, "s19g-known", ReadingIn::new(13, &[13], SECOND));
+    let wanted = by_hand(&server, &member, "BatchAlbum", 13);
+    let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
     let single = begun(server.call(&member, begin(2, wanted)));
-    assert_eq!(ended(&server, &member, single, 120), Ok(Completed::Requested { placed: true }));
-    assert!(lidarr_now(&lidarr).0 > 2);
-    assert!(lidarr_now(&lidarr).1.contains(&221));
+    assert_eq!(ended(&server, &member, single, 15), Ok(Completed::Requested { placed: true }));
+    assert!(lidarr_now(&lidarr).0 > 2, "Lidarr was done by then");
+    assert!(lidarr_now(&lidarr).1.contains(&213));
     assert!(!all_done(&server, &member, import));
+    assert_eq!(ended(&server, &member, import, 90), Ok(Completed::Batch));
+    assert_eq!(lidarr_now(&lidarr), (0, (201..=213).collect()));
+    assert_eq!(lock(&lidarr.state).reading_in.as_ref().unwrap().searched, [213]);
 }
 
 /// Told done, and then lost: Lidarr lists the album as it begins with the artist and marks
