@@ -158,6 +158,10 @@ does not have. Such an album is marked at once, whatever Lidarr is doing for oth
 Lidarr is reading that artist in, has only just been given them and has yet to look through their
 folder, or has a job that names no artist, which is "read every artist", the turn is kept until that
 is done, and for a minute and a half at most: what Lidarr reads in meanwhile it can put back as it was.
+Releases chosen by hand, and everything from an artist Lidarr has, wait in the same way. An import
+does not: it leaves such an artist's albums as "asked for" in the apps, goes on with the others, and
+marks them when Lidarr is done with the artist, or after half an hour all the same. Then it looks
+again, and what Lidarr did put back is marked once more or has failed.
 
 These wait, as "queued" in the apps and "waits for an import" in the log if they had been taken
 up already; that counts as no try, and nothing has been sent by then:

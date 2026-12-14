@@ -136,3 +136,20 @@ fn s19g_an_artists_singles_are_listed_though_every_read_for_it_is_refused_once()
     assert_eq!(result, Ok(Completed::ListedSingles));
     assert_eq!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(101).new_releases, "all");
 }
+
+/// One artist whose releases Lidarr goes on refusing to give, while it answers everything else:
+/// while the import settles, the wait is there for the first look at them, not for each.
+#[test]
+fn s19h_a_read_that_goes_on_being_refused_is_waited_for_once_whatever_is_answered_between() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19h-goes-on", ReadingIn::new(2, &[], SECOND));
+    for _ in 0..7 { failing(&lidarr, "GET", "album?artistId=102", REFUSED); }
+    lidarr.take_calls();
+    let import = begun(server.call(&member, begin(1, import_of(1..=2))));
+    ends_with_all(&server, &member, import, 2, 120);
+    let calls = lidarr.take_calls();
+    // How often it was asked for in each look: a look begins with Lidarr's jobs.
+    let looks: Vec<usize> = calls.split(|call| call == "GET command")
+        .map(|look| look.iter().filter(|call| *call == "GET album?artistId=102").count()).filter(|count| *count > 0).collect();
+    assert_eq!(looks, [3, 1, 1, 1, 1, 1], "{calls:?}");
+}

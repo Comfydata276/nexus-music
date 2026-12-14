@@ -739,6 +739,7 @@ pub fn refusal_for(error: &str, wanted: Option<&Offer>) -> Refusal {
     match error.as_ref() {
         crate::requests::NO_LONGER_LISTED => Refusal::NoLongerListed,
         error if error == Refusal::SwitchedOff.sentence(None) => Refusal::SwitchedOff,
+        error if error == Refusal::WouldNotKeep.sentence(None) => Refusal::WouldNotKeep,
         lidarr::NO_MUSIC_FOLDER => Refusal::LidarrNotSetUp,
         lidarr::NO_PROFILES => Refusal::LidarrNoProfiles,
         lidarr::SINGLES_PROFILE_NO_NUMBER => Refusal::LidarrSinglesProfileNoNumber,
