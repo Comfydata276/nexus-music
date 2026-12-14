@@ -5395,7 +5395,8 @@ impl Controller {
                 match ctl.current_route() {
                     // Downloads that failed.
                     Some(Route::Downloads) => ctl.retry_downloads(),
-                    Some(Route::Stats(_)) => crate::nexus::open_held_question(),
+                    // A history the server holds: the question about it.
+                    Some(Route::Stats(_)) => crate::listening::answer_held(),
                     _ => {}
                 }
             });

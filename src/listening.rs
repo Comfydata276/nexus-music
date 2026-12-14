@@ -226,6 +226,11 @@ pub(crate) fn held_is(ctl: &Rc<Controller>, held: bool) {
     }
 }
 
+/// "Answer now", on the page of figures.
+pub(crate) fn answer_held() {
+    crate::nexus::open_held_question();
+}
+
 fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
     let window = ctl.ui.window();
     if !window.is_visible() || window.is_minimized() {
