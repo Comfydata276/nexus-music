@@ -784,12 +784,17 @@ struct JobReservation {
 struct ClaimedJob {
     account: u64,
     batch: bool,
+    /// An import that has looked everything up and gives its turn back after every artist:
+    /// one request of the same account may be at work beside it.
+    between: bool,
 }
 
 impl JobReservation {
     fn take(rooms: Arc<Mutex<Rooms>>, row: i64, account: u64, batch: bool) -> Option<Self> {
         let mut held = lock(&rooms);
-        if held.jobs.values().any(|job| job.account == account) {
+        // One job an account, or an import and one request beside it.
+        let mut own = held.jobs.iter().filter(|(_, job)| job.account == account);
+        if let Some((&known, job)) = own.next() && (batch || known == row || !job.between || own.next().is_some()) {
             return None;
         }
         // Batches keep their reservation across artist-group gaps. Leave a worker
@@ -800,7 +805,7 @@ impl JobReservation {
         if held.jobs.len() >= wire::RUNNING_MAX {
             return None;
         }
-        held.jobs.insert(row, ClaimedJob { account, batch });
+        held.jobs.insert(row, ClaimedJob { account, batch, between: false });
         drop(held);
         Some(Self { rooms, row })
     }
@@ -811,6 +816,50 @@ impl Drop for JobReservation {
         let mut rooms = lock(&self.rooms);
         rooms.jobs.remove(&self.row);
         rooms.recovery_jobs.retain(|_, job| *job != self.row);
+    }
+}
+
+/// The artists a request has to wait for, as imports are still at them.
+#[derive(Default)]
+struct AtImports {
+    /// Whether the account has an import at work itself.
+    own: bool,
+    /// On a line of the account's own import that has not ended, or with a setting that one
+    /// still has to put back. None: a line whose artist isn't known.
+    unfinished: HashSet<Option<String>>,
+    /// Those "everything from this artist" waits for besides. Asked for by anyone's import,
+    /// which is seeing Lidarr through them: it takes off the list what Lidarr adds by
+    /// itself, and puts the "new releases" setting back as it was. And every artist of the
+    /// account's own import, until that has ended.
+    not_everything: HashSet<String>,
+}
+
+impl AtImports {
+    /// A request of the same account waits until the import has written its artist down.
+    /// Another account's may go at any time, as it always could, but for "everything from
+    /// this artist", which the import would undo.
+    fn hold(&self, about: &About) -> bool {
+        let Some(artist) = &about.artist else { return self.own };
+        (about.everything && self.not_everything.contains(artist))
+            || self.unfinished.iter().any(|known| known.as_ref().is_none_or(|known| known == artist))
+    }
+}
+
+/// The artist a request is about, if that is known, and whether it asks for all of theirs.
+struct About {
+    artist: Option<String>,
+    everything: bool,
+}
+
+impl About {
+    fn of(change: &Change, plan: &Plan) -> Self {
+        let artist = match change {
+            Change::Request { .. } => plan.offers.first().and_then(|offer| offer.artist_id.as_ref()),
+            Change::AddArtist { artist } | Change::AddWanting { artist, .. } => Some(artist),
+            Change::Want { artist, .. } | Change::ListSingles { artist, .. } => Some(&artist.artist),
+            Change::Cancel { .. } | Change::Batch { .. } => None,
+        };
+        Self { artist: artist.map(|artist| artist.as_str().to_owned()), everything: matches!(change, Change::AddArtist { .. }) }
     }
 }
 
@@ -2234,23 +2283,151 @@ impl Requests {
                     GROUP BY j.account
                  ) ORDER BY account",
             ).map_err(sql_error)?;
-            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, STARTED, MAY_HAVE_CHANGED], |row| Ok((
-                row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?, row.get::<_, Vec<u8>>(4)?, row.get::<_, i64>(5)?,
-            ))).map_err(sql_error)?;
-            rows.map(|row| {
-                let (id, account, session, change, work, stage) = row.map_err(sql_error)?;
-                Ok((id, unsigned(account)?, session, decode::<Change>(&change)?, work, stage))
-            }).collect::<Result<Vec<_>, Refusal>>()?
+            let rows = query.query_map(params![sql(keeper.restore())?, FINISHED, PARKED, STARTED, MAY_HAVE_CHANGED], candidate)
+                .map_err(sql_error)?;
+            rows.map(|row| read_candidate(row.map_err(sql_error)?)).collect::<Result<Vec<_>, Refusal>>()?
         };
         let last = lock(&self.rooms).last_account;
         let split = candidates.iter().position(|(_, account, ..)| *account > last).unwrap_or(0);
         let (before, after) = candidates.split_at(split);
+        let mut beside = Vec::new();
         for candidate in after.iter().chain(before.iter()) {
+            let &(row, account, _, ref change, ref plan, stage) = candidate;
+            let at_work = lock(&self.rooms).jobs.get(&row).map(|job| job.between);
+            if let Some(between) = at_work {
+                if between { beside.push(account); }
+                continue;
+            }
+            if stage != MAY_HAVE_CHANGED && matches!(change, Change::AddArtist { .. })
+                && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?))
+            {
+                beside.push(account);
+                continue;
+            }
             let Some(claimed) = self.claim_one(keeper, now, endpoint, candidate)? else { continue };
+            if claimed.is_some() {
+                lock(&self.rooms).last_account = account;
+            }
+            return Ok(claimed);
+        }
+        // A request beside its account's own import, or past one that waits for an import.
+        // Only now, when no account is left that waits with nothing at work: such a request
+        // never takes the last worker from one.
+        for account in beside {
+            let Some(candidate) = self.next_beside(keeper, endpoint, account)? else { continue };
+            let Some(claimed) = self.claim_one(keeper, now, endpoint, &candidate)? else { continue };
             return Ok(claimed);
         }
         Ok(None)
+    }
+
+    /// The first request of an account that may go while its first job in line is at work or
+    /// waits. An import waits for the one before it, and nothing goes past a removal.
+    fn next_beside(&self, keeper: &Keeper, endpoint: &Endpoint, account: u64) -> Result<Option<Candidate>, Refusal> {
+        // Read only if something is in line.
+        let mut at_imports = None;
+        let mut query = keeper.data().connection().prepare(
+            "SELECT id, account, session, change, work, stage FROM requests_jobs
+             WHERE restore = ?1 AND account = ?2 AND stage IN (?3, ?4, ?5)
+               AND json_extract(CAST(change AS TEXT), '$.change') <> 'batch' ORDER BY id",
+        ).map_err(sql_error)?;
+        let rows = query.query_map(params![sql(keeper.restore())?, sql(account)?, QUEUED, STARTED, MAY_HAVE_CHANGED], candidate)
+            .map_err(sql_error)?;
+        for row in rows {
+            let candidate = read_candidate(row.map_err(sql_error)?)?;
+            let (row, _, _, change, plan, stage) = &candidate;
+            if lock(&self.rooms).jobs.contains_key(row) || matches!(change, Change::Cancel { .. }) {
+                return Ok(None);
+            }
+            // One that may have changed something is only looked at.
+            if *stage == MAY_HAVE_CHANGED {
+                return Ok(Some(candidate));
+            }
+            let at_imports = match &at_imports {
+                Some(known) => known,
+                None => at_imports.insert(self.at_imports(keeper, endpoint, account)?),
+            };
+            if !at_imports.hold(&About::of(change, &decode(plan)?)) {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the imports at work still have to do, as it is written down now. An import opens
+    /// nothing new but in its turn for changes, so it holds for whoever has that turn.
+    fn at_imports(&self, keeper: &Keeper, endpoint: &Endpoint, account: u64) -> Result<AtImports, Refusal> {
+        let binding = binding(endpoint);
+        let (imports, own, open) = {
+            let held = lock(&self.rooms);
+            let imports: Vec<i64> = held.jobs.iter().filter(|(_, job)| job.batch).map(|(row, _)| *row).collect();
+            let own = held.jobs.iter().find(|(_, job)| job.batch && job.account == account).map(|(row, _)| *row);
+            let open: Vec<(i64, i64)> = held.recovery_jobs.iter().filter(|((known, _), _)| *known == binding)
+                .map(|((_, artist), row)| (*artist, *row)).collect();
+            (imports, own, open)
+        };
+        let mut at = AtImports { own: own.is_some(), ..AtImports::default() };
+        if imports.is_empty() {
+            return Ok(at);
+        }
+        let db = keeper.data().connection();
+        let mut lines = db.prepare(
+            "WITH lines AS (SELECT job, json_extract(progress, '$.offer.artist_id') AS artist,
+                    COALESCE(json_extract(progress, '$.progress.state'), '') AS state
+                FROM requests_lines WHERE job IN (SELECT value FROM json_each(?1)))
+             SELECT DISTINCT job = ?2, artist, state = 'asked', state IN ('done', 'failed', 'not_found') FROM lines",
+        ).map_err(sql_error)?;
+        let imports = serde_json::to_string(&imports).map_err(|_| Refusal::NotDealtWith)?;
+        let lines = lines.query_map(params![imports, own.unwrap_or(-1)], |row| Ok((
+            row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?,
+        ))).map_err(sql_error)?;
+        for line in lines {
+            let (own, artist, asked, ended) = line.map_err(sql_error)?;
+            if own || asked {
+                at.not_everything.extend(artist.clone());
+            }
+            if own && !ended {
+                at.unfinished.insert(artist);
+            }
+        }
+        for (number, row) in open {
+            let artist: Option<String> = db.query_row(
+                "SELECT artist_key FROM requests_way_back WHERE binding = ?1 AND artist = ?2",
+                params![binding.as_slice(), number], |record| record.get(0),
+            ).optional().map_err(sql_error)?;
+            at.not_everything.extend(artist.clone());
+            if let Some(artist) = artist && Some(row) == own {
+                at.unfinished.insert(Some(artist));
+            }
+        }
+        Ok(at)
+    }
+
+    /// The import has looked everything up: from here a request may go between two artists.
+    fn between_artists(&self, row: i64) {
+        if let Some(job) = lock(&self.rooms).jobs.get_mut(&row) {
+            job.between = true;
+        }
+        self.wake.notify_one();
+    }
+
+    /// Whether an import has got to the request's artist while the request waited for the
+    /// turn it has now; if so it is in line again, as if it had not been taken up.
+    fn waits_for_import(&self, job: &Job, journal: &Journal, endpoint: &Endpoint) -> Result<bool, Refusal> {
+        if job.recovering || !lock(&self.rooms).jobs.values().any(|job| job.batch) {
+            return Ok(false);
+        }
+        let (service, endpoint, account) = (journal.service.clone(), endpoint.clone(), job.account.get());
+        let about = About::of(&job.change, &job.plan);
+        journal.ask(move |keeper, now, row| {
+            if !service.at_imports(keeper, &endpoint, account)?.hold(&about) {
+                return Ok(false);
+            }
+            keeper.write_data(now, |tx| {
+                tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
+                    .map(|count| (count != 0, count != 0))
+            }).map_err(|_| Refusal::NotDealtWith)
+        })
     }
 
     fn claim_one(
@@ -2258,7 +2435,7 @@ impl Requests {
         keeper: &mut Keeper,
         now: u64,
         endpoint: &Endpoint,
-        &(row, account, session, ref change, ref plan, stage): &(i64, u64, i64, Change, Vec<u8>, i64),
+        &(row, account, session, ref change, ref plan, stage): &Candidate,
     ) -> Result<Option<Option<(Job, JobReservation, Credential)>>, Refusal> {
         let batch = matches!(change, Change::Batch { .. });
         let Some(reservation) = JobReservation::take(self.rooms.clone(), row, account, batch) else {
@@ -2304,7 +2481,6 @@ impl Requests {
                 return Ok(None);
             }
         }
-        lock(&self.rooms).last_account = account;
         Ok(Some(Some((Job {
             row,
             account: account_id,
@@ -2448,6 +2624,11 @@ impl Requests {
             return;
         }
         let _turn = self.mutation_turn(&job, &runtime);
+        if matches!(self.waits_for_import(&job, &journal, endpoint), Ok(true)) {
+            job.steps.ended(Ended::ForAnImport);
+            self.keep_number(&job);
+            return;
+        }
         let cleaned = journal.restore_pending(&endpoint.lidarr_with(runtime, credential.key.expose(), None, None, None, aside));
         let mut result = cleaned.and_then(|()| {
             if job.recovering {
@@ -2502,6 +2683,19 @@ impl Requests {
         });
         job.steps.ended(ended.unwrap_or_else(Ended::Failed));
     }
+}
+
+/// A job that could be taken up: its row, account, session, change, plan and stage.
+type Candidate = (i64, u64, i64, Change, Vec<u8>, i64);
+
+type CandidateRow = (i64, i64, i64, Vec<u8>, Vec<u8>, i64);
+
+fn candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+}
+
+fn read_candidate((id, account, session, change, work, stage): CandidateRow) -> Result<Candidate, Refusal> {
+    Ok((id, unsigned(account)?, session, decode::<Change>(&change)?, work, stage))
 }
 
 fn check_job_actor(keeper: &mut Keeper, account: u64, session: i64, batch: bool, now: u64) -> Result<bool, Refusal> {
@@ -3071,6 +3265,7 @@ impl Requests {
             lidarr_result(batch.start_indexed(wants), None)?;
             batch
         };
+        self.between_artists(job.row);
 
         let control = BatchControl { job, journal, lidarr, denied, outage, checked: Default::default() };
         if job.recovering {
@@ -3225,7 +3420,10 @@ impl PreparedBatch for BatchControl<'_> {
 
     fn checkpoint(&self, checkpoint: bulk::PreparedCheckpoint) -> Result<(), Refusal> {
         let close = *lock(self.denied);
-        self.publish(Some(checkpoint.saved), checkpoint.lines, close, true)
+        self.publish(Some(checkpoint.saved), checkpoint.lines, close, true)?;
+        // A request that waited for just these releases' artist can go next.
+        self.journal.service.wake.notify_one();
+        Ok(())
     }
 
     fn protected_releases(&self, artist: &str) -> Result<HashSet<String>, Refusal> {

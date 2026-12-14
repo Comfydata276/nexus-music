@@ -151,6 +151,14 @@ only if any was slow (a second at Lidarr, 50 ms in the server's own records) or 
 parts are said for a read that was slow or failed. "In progress" and "state", which the apps
 ask for all the time, are only said when slow.
 
+One change is made at Lidarr at a time, in the order the requests and the imports at work ask
+for it; an import asks again for each of its artists. So a request goes between two artists of
+an import, also of the same person's. It waits longer if that import still has to deal with the
+request's own artist. "Everything from this artist" waits for anyone's import that is seeing
+Lidarr through that artist ("waits for an import" in the log, if it had been taken up already),
+and for the whole of that person's import if the artist is in it.
+A removal, and a person's next import, wait for that person's import to end.
+
 Lidarr is looked at once a minute. While a request waits because Lidarr was away, it is looked
 at after 5 seconds, then 10, then every 15. Another request, a device's answer to an import, or
 a try that failed starts that again at 5, so while somebody goes on asking it can be looked at

@@ -228,6 +228,24 @@ fn claimed_jobs_wait_without_taking_upstream_places() {
     assert!(held.working_jobs.is_empty());
 }
 
+#[test]
+fn s19b_one_request_may_be_beside_an_import_of_its_account_once_that_has_looked_everything_up() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let take = |row, account, batch| JobReservation::take(rooms.clone(), row, account, batch);
+    let import = take(1, 1, true).unwrap();
+    assert!(take(2, 1, false).is_none(), "it is still looking up");
+    lock(&rooms).jobs.get_mut(&1).unwrap().between = true;
+    assert!(take(1, 1, true).is_none() && take(1, 1, false).is_none(), "it is at work itself");
+    assert!(take(3, 1, true).is_none(), "a second import");
+    let beside = take(2, 1, false).unwrap();
+    assert!(take(4, 1, false).is_none(), "a second request");
+    // The import went back in line: it waits for the request that was beside it.
+    drop(import);
+    assert!(take(1, 1, true).is_none() && take(4, 1, false).is_none());
+    drop(beside);
+    assert!(take(1, 1, true).is_some());
+}
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Condvar, atomic::AtomicU64};
@@ -277,6 +295,8 @@ struct LidarrState {
     extra_albums: Vec<(i64, String, String, bool)>,
     many_artists: Vec<(i64, String, String, i64, String, String, bool)>,
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
+    /// An album of the new artist that Lidarr lists, wanted, once all of theirs is asked for.
+    late_album: Option<(i64, String, String, bool)>,
     monitored_order: Vec<i64>,
     calls: Vec<String>,
     /// Every read answered this late.
@@ -503,6 +523,18 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             let ca = cinder_artist(*added);
             json!(albums.iter().map(|(id, mbid, title, m)| extra_record(if *added { *id } else { 0 }, mbid, title, *m, if *added { 7 } else { 0 }, &ca)).collect::<Vec<_>>())
         }
+        ("GET", "artist/lookup?term=Cinder%20Harbor") => json!([cinder_artist(false)]),
+        ("GET", "album/lookup?term=Cinder%20One%20Cinder%20Harbor") => {
+            let Some((added, albums)) = &state.new_artist_albums else { return json!([]) };
+            json!(albums.iter().take(1).map(|(id, mbid, title, m)| extra_record(if *added { *id } else { 0 }, mbid, title, *m, 7, &cinder_artist(*added))).collect::<Vec<_>>())
+        }
+        ("PUT", "artist/7") => {
+            let late = state.late_album.take();
+            if let Some((_, albums)) = &mut state.new_artist_albums {
+                albums.extend(late);
+            }
+            json!({})
+        }
         ("POST", "artist") => {
             let input: Value = serde_json::from_slice(&request.body).unwrap();
             if let Some((added, albums)) = &mut state.new_artist_albums {
@@ -611,6 +643,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
             json!(list)
         }
         ("GET", "album/9") => release(state.monitored),
+        ("GET", "album/10") if state.second_artist => other_album,
         ("GET", album_path) if album_path.starts_with("album/") => {
             let wanted: i64 = album_path.strip_prefix("album/").unwrap().parse().unwrap();
             if let Some((id, mbid, title, m)) = state.extra_albums.iter().find(|(id, ..)| *id == wanted) {
@@ -4724,4 +4757,446 @@ fn s19_a_failed_try_is_followed_by_no_look_for_five_seconds_then_by_one() {
     thread::sleep(Duration::from_secs(7));
     assert_eq!((looks(), tries()), (1, 2));
     assert!(matches!(server.call(&member, Call::After { job }), Answer::Working));
+}
+
+// A request by hand between two artists of a running import.
+
+const MARKED: &str = "PUT album/monitor";
+const MARKING: (&str, &str) = ("PUT", "/api/v1/album/monitor");
+
+/// Artists 101 and on, each with one album: "BatchAlbum01" is number 201.
+fn seed_many(lidarr: &MockLidarr, count: i64) {
+    let mut state = lock(&lidarr.state);
+    state.mutation_delay_ms = 20;
+    state.many_artists = (1..=count).map(|i| (100 + i, format!("40000000-0000-4000-8000-{i:012}"), format!("BatchArtist{i:02}"),
+        200 + i, format!("50000000-0000-4000-8000-{i:012}"), format!("BatchAlbum{i:02}"), false)).collect();
+}
+
+fn import_of(numbers: impl IntoIterator<Item = i64>) -> Change {
+    Change::Batch { singles: false, lines: numbers.into_iter().map(|i| BatchLine {
+        artist: format!("BatchArtist{i:02}"), album: format!("BatchAlbum{i:02}"), song: format!("Track {i:02}"),
+    }).collect() }
+}
+
+fn request_of(server: &TestServer, who: &Person, i: i64) -> Change {
+    let search = Search::new(&format!("BatchAlbum{i:02} BatchArtist{i:02}")).unwrap();
+    let Answer::FoundAny { albums, next: None } = server.call(who, Call::FindAny { search, after: None }) else { panic!("no offer") };
+    assert_eq!(albums.len(), 1);
+    Change::Request { offer: albums[0].album.clone() }
+}
+
+fn states(server: &TestServer, who: &Person) -> Vec<(JobId, QueueState)> {
+    queue_of(server, who).iter().map(|item| (item.job, item.state)).collect()
+}
+
+fn in_batch(server: &TestServer, who: &Person, job: JobId) -> Vec<BatchLineProgress> {
+    let Answer::BatchLines { lines, .. } = server.call(who, Call::BatchLines { job, after: None }) else { panic!("no lines") };
+    lines.into_iter().map(|line| line.progress).collect()
+}
+
+fn all_done(server: &TestServer, who: &Person, job: JobId) -> bool {
+    in_batch(server, who, job).iter().all(|line| matches!(line, BatchLineProgress::Done { .. }))
+}
+
+/// A job that ends well within a minute: an artist new to Lidarr is watched for half of one.
+fn done_in_time(server: &TestServer, who: &Person, job: JobId) -> Completed {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match server.call(who, Call::After { job }) {
+            Answer::Done { result } => return result,
+            Answer::Working => {}
+            other => panic!("unexpected answer: {other:?}"),
+        }
+        assert!(Instant::now() < until, "the job did not end");
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn second_device(server: &TestServer, who: &Person, device: u8) -> Person {
+    server.sign_in(SignInCredential::Password {
+        email: who.signed_in.person.email.clone(), password: Password::presented(PASSWORD).unwrap(),
+    }, device, "")
+}
+
+#[test]
+fn s19b_an_album_by_hand_goes_between_two_artists_of_its_own_import() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("s19b-album", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let wanted = request_of(&server, &member, 4);
+
+    lidarr.hold_response(Some(MARKING));
+    let import = begun(server.call(&member, begin(1, import_of(1..=3))));
+    lidarr.wait_for_call(MARKED);
+    let single = begun(server.call(&member, begin(2, wanted)));
+    let working = |added| QueueState::BatchWorking { added, total: 3 };
+    waiting_for("the request was taken up", || lock(&requests_of(&server).rooms).jobs.len() == 2);
+
+    // Two rows at work, in the order they were asked for, and one of them done first.
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=104")));
+    lidarr.wait_for_call("GET album?artistId=104");
+    waiting_for("both at work", || states(&server, &member) == [(import, working(1)), (single, QueueState::Working)]);
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=103")));
+    assert_eq!(server.done(&member, single), Completed::Requested { placed: true });
+    lidarr.wait_for_call("GET album?artistId=103");
+    assert_eq!(states(&server, &member), [(import, working(2))]);
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, import), Completed::Batch);
+    assert!(all_done(&server, &member, import));
+    assert_eq!(lock(&lidarr.state).monitored_order, [201, 204, 202, 203]);
+    assert_eq!(lidarr.take_calls().iter().filter(|call| *call == "POST command").count(), 4);
+}
+
+#[test]
+fn s19b_an_artist_and_chosen_releases_by_hand_go_between_two_artists_too() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("s19b-artist", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    assert!(matches!(server.call(&member, Call::FindArtists { search: Search::new("Quillon Vane").unwrap(), after: None }), Answer::FoundArtists { .. }));
+    let id = LidarrNumber::new(104).unwrap();
+    let Answer::Listed { releases: albums, .. } = server.call(&member, Call::Listed { artist: id, after: None }) else { panic!("no list") };
+    let artist = wire::ArtistTarget { id, artist: MusicBrainzId::new("40000000-0000-4000-8000-000000000004").unwrap() };
+    let releases = Change::Want { artist, albums: albums.iter().map(|row| wire::AlbumTarget { id: row.id, release: row.album.clone() }).collect() };
+    lidarr.take_calls();
+
+    lidarr.hold_response(Some(MARKING));
+    let import = begun(server.call(&member, begin(1, import_of(1..=3))));
+    lidarr.wait_for_call(MARKED);
+    let all = begun(server.call(&member, begin(2, Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() })));
+    let some = begun(server.call(&member, begin(3, releases)));
+    // Long enough for the first to be in line before the import gives its turn back.
+    thread::sleep(Duration::from_millis(300));
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, all), Completed::ArtistAdded { count: 0 });
+    assert_eq!(server.done(&member, some), Completed::Wanted);
+    assert_eq!(server.done(&member, import), Completed::Batch);
+    assert!(all_done(&server, &member, import));
+    let calls = lidarr.take_calls();
+    let changes: Vec<_> = calls.iter().filter(|call| call.starts_with("PUT ")).map(String::as_str).collect();
+    assert_eq!(changes, [MARKED, "PUT artist/5", MARKED, MARKED, MARKED]);
+    assert_eq!(lock(&lidarr.state).monitored_order, [201, 202, 204, 203]);
+}
+
+#[test]
+fn s19b_a_request_for_an_artist_still_to_come_in_the_import_goes_only_once_that_one_is_written_down() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("s19b-later-line", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let wanted = request_of(&server, &member, 2);
+
+    lidarr.hold_response(Some(MARKING));
+    let import = begun(server.call(&member, begin(1, import_of(1..=4))));
+    lidarr.wait_for_call(MARKED);
+    let single = begun(server.call(&member, begin(2, wanted)));
+    thread::sleep(Duration::from_millis(300));
+    // The second artist of the import comes next, with the request still in line.
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=102")));
+    lidarr.wait_for_call("GET album?artistId=102");
+    let queued = [(import, QueueState::BatchWorking { added: 1, total: 4 }), (single, QueueState::Queued)];
+    assert_eq!(states(&server, &member), queued);
+    lidarr.hold_response(Some(MARKING));
+    lidarr.wait_for_calls(MARKED, 2);
+    assert_eq!(states(&server, &member), queued);
+    // Once it is written down the request goes, before the import has ended: at the latest
+    // after the next artist, whose turn the import may have asked for first.
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=104")));
+    assert_eq!(server.done(&member, single), Completed::Requested { placed: false });
+    assert!(matches!(server.call(&member, Call::After { job: import }), Answer::Working));
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, import), Completed::Batch);
+    assert_eq!(lock(&lidarr.state).monitored_order, [201, 202, 203, 204]);
+}
+
+#[test]
+fn s19b_while_an_import_settles_another_artists_album_goes_and_its_own_artists_waits() {
+    let lidarr = MockLidarr::start();
+    {
+        let mut state = lock(&lidarr.state);
+        state.single_mode = true;
+        state.second_artist = true;
+        state.new_releases = Some("new".into());
+        state.mutation_delay_ms = 20;
+    }
+    let (server, [admin, member, _]) = TestServer::start("s19b-settling", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let glass = server.offer(&member);
+    let Answer::FoundAny { albums, .. } = server.call(&member, Call::FindAny { search: Search::new("Quiet Coast Paper Tides").unwrap(), after: None }) else { panic!("no offer") };
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let import = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines: vec![line] })));
+    waiting_for("the import settles", || matches!(in_batch(&server, &member, import)[0], BatchLineProgress::Asked { .. }));
+    let own = begun(server.call(&member, begin(2, Change::Request { offer: glass })));
+    let other = begun(server.call(&member, begin(3, Change::Request { offer: albums[0].album.clone() })));
+    assert_eq!(server.done(&member, other), Completed::Requested { placed: true });
+    assert_eq!(states(&server, &member), [(import, QueueState::BatchWorking { added: 0, total: 1 }), (own, QueueState::Queued)]);
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("none"));
+    assert_eq!(done_in_time(&server, &member, import), Completed::Batch);
+    assert_eq!(server.done(&member, own), Completed::Requested { placed: false });
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("new"));
+}
+
+#[test]
+fn s19b_with_ten_requests_in_line_the_import_still_has_every_second_turn() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 16);
+    let (server, [admin, member, _]) = TestServer::start("s19b-ten", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let wanted: Vec<_> = (7..=16).map(|i| request_of(&server, &member, i)).collect();
+
+    lidarr.hold_response(Some(MARKING));
+    let import = begun(server.call(&member, begin(1, import_of(1..=6))));
+    lidarr.wait_for_call(MARKED);
+    let singles: Vec<_> = (2..).zip(wanted).map(|(number, change)| begun(server.call(&member, begin(number, change)))).collect();
+    thread::sleep(Duration::from_millis(300));
+    lidarr.hold_response(None);
+    for job in singles {
+        assert_eq!(done_in_time(&server, &member, job), Completed::Requested { placed: true });
+    }
+    assert_eq!(server.done(&member, import), Completed::Batch);
+    assert!(all_done(&server, &member, import));
+    assert_eq!(lock(&lidarr.state).monitored_order,
+        [201, 207, 202, 208, 203, 209, 204, 210, 205, 211, 206, 212, 213, 214, 215, 216]);
+}
+
+#[test]
+fn s19b_a_second_import_and_a_removal_wait_and_no_request_passes_a_removal() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 7);
+    let (server, [admin, member, _]) = TestServer::start("s19b-removal", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let [asked, before, after] = [5, 6, 7].map(|i| request_of(&server, &member, i));
+    let asked = begun(server.call(&member, begin(9, asked)));
+    assert_eq!(server.done(&member, asked), Completed::Requested { placed: true });
+    let release = MusicBrainzId::new("50000000-0000-4000-8000-000000000005").unwrap();
+    lidarr.take_calls();
+
+    lidarr.hold_response(Some(MARKING));
+    let first = begun(server.call(&member, begin(1, import_of(1..=3))));
+    lidarr.wait_for_call(MARKED);
+    let second = begun(server.call(&member, begin(2, import_of([4]))));
+    let before = begun(server.call(&member, begin(3, before)));
+    let removal = begun(server.call(&member, begin(4, Change::Cancel { album: LidarrNumber::new(205).unwrap(), release })));
+    let after = begun(server.call(&member, begin(5, after)));
+    thread::sleep(Duration::from_millis(300));
+    lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=103")));
+    lidarr.wait_for_call("GET album?artistId=103");
+    waiting_for("only the first request has gone", || states(&server, &member) == [
+        (first, QueueState::BatchWorking { added: 2, total: 3 }), (second, QueueState::BatchQueued { total: 1 }),
+        (removal, QueueState::Queued), (after, QueueState::Queued),
+    ]);
+    assert_eq!(server.done(&member, before), Completed::Requested { placed: true });
+    lidarr.hold_response(None);
+    assert_eq!(server.done(&member, first), Completed::Batch);
+    assert_eq!(server.done(&member, second), Completed::Batch);
+    assert_eq!(server.outcome(&member, removal), Err(Refusal::NoLongerListed));
+    assert_eq!(server.done(&member, after), Completed::Requested { placed: true });
+    assert_eq!(lock(&lidarr.state).monitored_order, [205, 201, 206, 202, 203, 204, 207]);
+}
+
+#[test]
+fn s19b_a_request_beside_its_own_import_is_refused_the_last_worker_while_another_account_waits() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 12);
+    let (server, [admin, members @ ..]) = TestServer::start_with_clock::<6>("s19b-fourth", Some(endpoint(lidarr.address)), Arc::new(now));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let members: Vec<_> = members.into_iter().enumerate().map(|(index, code)| server.redeem(code, index as u8 + 2, "")).collect();
+    let [first, .., fourth, fifth] = &members[..] else { panic!("five members") };
+    let wanted = [(fourth, 10), (first, 11), (fifth, 12)].map(|(who, i)| (who, request_of(&server, who, i)));
+
+    lidarr.hold_response(Some(MARKING));
+    let imports: Vec<_> = members[..3].iter().zip([1..=3, 4..=6, 7..=9])
+        .map(|(who, lines)| begun(server.call(who, begin(1, import_of(lines))))).collect();
+    lidarr.wait_for_call(MARKED);
+    let rooms = requests_of(&server).rooms.clone();
+    waiting_for("three imports at work", || lock(&rooms).jobs.len() == 3);
+    // The fourth worker goes to the fourth account; then the first account asks, and the fifth.
+    let mut jobs = Vec::new();
+    for (who, change) in wanted {
+        jobs.push((who, begun(server.call(who, begin(2, change)))));
+        waiting_for("all four workers at work", || lock(&rooms).jobs.len() == 4);
+    }
+    lidarr.hold_response(None);
+    for (who, job) in jobs {
+        assert_eq!(done_in_time(&server, who, job), Completed::Requested { placed: true });
+    }
+    for (who, job) in members.iter().zip(imports) {
+        assert_eq!(done_in_time(&server, who, job), Completed::Batch);
+        assert!(all_done(&server, who, job));
+    }
+    let order = lock(&lidarr.state).monitored_order.clone();
+    let at = |album| order.iter().position(|&known| known == album).unwrap();
+    assert!(at(210) < at(212) && at(212) < at(211), "{order:?}");
+    // And not at the very end either: the first account's import is not held to be over first.
+    assert!(at(211) < order.len() - 1, "{order:?}");
+}
+
+#[test]
+fn s19b_a_restart_with_an_import_and_a_request_at_lidarr_loses_and_repeats_nothing_in_either_order() {
+    for request_first in [false, true] {
+        let lidarr = MockLidarr::start();
+        seed_many(&lidarr, 4);
+        let (mut server, [admin, member, _]) = TestServer::start_child(&format!("s19b-restart-{request_first}"), lidarr.address);
+        server.configure(&server.redeem(admin, 1, TEST_PAGE));
+        let member = server.redeem(member, 2, "");
+        let wanted = request_of(&server, &member, 4);
+        lidarr.hold_response(Some(MARKING));
+        let mut import = begun(server.call(&member, begin(1, import_of(1..=3))));
+        lidarr.wait_for_call(MARKED);
+        let mut single = begun(server.call(&member, begin(2, wanted)));
+        thread::sleep(Duration::from_millis(300));
+        lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=104")));
+        lidarr.wait_for_call("GET album?artistId=104");
+        lidarr.hold_response(Some(("POST", "/api/v1/command")));
+        lidarr.wait_for_calls("POST command", 2);
+        server.kill_child();
+        lidarr.hold_response(None);
+
+        {
+            let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+            let stage = |job| db.query_row("SELECT stage FROM requests_jobs WHERE id = ?1", [row_id(job).unwrap()], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!((stage(import), stage(single)), (MAY_HAVE_CHANGED, MAY_HAVE_CHANGED));
+            if request_first {
+                // Never so by itself: the import is at work before the request may go beside it.
+                let (low, high) = (row_id(import).unwrap(), row_id(single).unwrap());
+                db.execute_batch(&format!("PRAGMA foreign_keys = OFF; BEGIN;
+                    UPDATE requests_jobs SET id = 99999 WHERE id = {low}; UPDATE requests_jobs SET id = {low} WHERE id = {high};
+                    UPDATE requests_jobs SET id = {high} WHERE id = 99999; UPDATE requests_lines SET job = {high} WHERE job = {low}; COMMIT;")).unwrap();
+                std::mem::swap(&mut import, &mut single);
+            }
+        }
+        server.launch(lidarr.address);
+        assert_eq!(server.done(&member, single), Completed::Requested { placed: true });
+        assert_eq!(done_in_time(&server, &member, import), Completed::Batch);
+        assert!(all_done(&server, &member, import));
+        assert_eq!(lock(&lidarr.state).monitored_order, [201, 204, 202, 203]);
+        assert_eq!(lidarr.take_calls().iter().filter(|call| *call == "POST command").count(), 4);
+        assert!(queue_of(&server, &member).is_empty());
+    }
+}
+
+#[test]
+fn s19b_lidarr_away_between_two_artists_puts_both_back_in_line_each_with_its_own_count() {
+    let lidarr = MockLidarr::start();
+    seed_many(&lidarr, 4);
+    let (server, [admin, member, _]) = TestServer::start("s19b-away", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let wanted = request_of(&server, &member, 4);
+    let returns = |job| {
+        let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+        read_work(&db, row_id(job).unwrap()).unwrap().returns
+    };
+    lidarr.hold_response(Some(MARKING));
+    let import = begun(server.call(&member, begin(1, import_of(1..=3))));
+    lidarr.wait_for_call(MARKED);
+    let single = begun(server.call(&member, begin(2, wanted)));
+    waiting_for("the request was taken up", || lock(&requests_of(&server).rooms).jobs.len() == 2);
+    {
+        let mut state = lock(&lidarr.state);
+        state.fail_artist_list = true;
+        state.status_down = true;
+    }
+    lidarr.hold_response(None);
+    waiting_for("both back in line", || lock(&requests_of(&server).rooms).jobs.is_empty());
+    assert_eq!((returns(import), returns(single)), (1, 1));
+    {
+        let mut state = lock(&lidarr.state);
+        state.fail_artist_list = false;
+        state.status_down = false;
+    }
+    probe_now(&server);
+    assert_eq!(server.done(&member, single), Completed::Requested { placed: true });
+    assert_eq!(server.done(&member, import), Completed::Batch);
+    assert!(all_done(&server, &member, import));
+    let mut order = lock(&lidarr.state).monitored_order.clone();
+    order.sort_unstable();
+    assert_eq!(order, [201, 202, 203, 204]);
+}
+
+/// "Everything from this artist", asked for by another account while an import has turned the
+/// artist's "new releases" setting off for a moment. `first`: asked for just before that.
+fn everything_from_an_artist_while_anothers_import_has_its_setting(name: &str, first: bool) {
+    let lidarr = MockLidarr::start();
+    {
+        let mut state = lock(&lidarr.state);
+        state.single_mode = true;
+        state.second_artist = true;
+        state.monitored = true;
+        state.new_releases = Some("new".into());
+    }
+    let (server, [admin, member, other]) = TestServer::start(name, Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let other = server.redeem(other, 3, "");
+    assert!(matches!(server.call(&other, Call::FindArtists { search: Search::new("Quillon Vane").unwrap(), after: None }), Answer::FoundArtists { .. }));
+    let Answer::FoundAny { albums, .. } = server.call(&other, Call::FindAny { search: Search::new("Quiet Coast Paper Tides").unwrap(), after: None }) else { panic!("no offer") };
+    let everything = begin(1, Change::AddArtist { artist: MusicBrainzId::new(ARTIST).unwrap() });
+    let lines = kept_lines(&server);
+    let line = BatchLine { artist: "Quillon Vane".into(), album: "Glass Orchard".into(), song: "First Light".into() };
+    let import = begin(1, Change::Batch { singles: true, lines: vec![line] });
+
+    let (import, everything) = if first {
+        lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=5")));
+        let import = begun(server.call(&member, import));
+        lidarr.wait_for_call("GET album?artistId=5");
+        let everything = begun(server.call(&other, everything));
+        waiting_for("the other request was taken up", || lock(&requests_of(&server).rooms).jobs.len() == 2);
+        lidarr.hold_response(None);
+        lidarr.wait_for_call("PUT artist/5");
+        (import, everything)
+    } else {
+        let import = begun(server.call(&member, import));
+        lidarr.wait_for_call("PUT artist/5");
+        (import, begun(server.call(&other, everything)))
+    };
+    // What that account asks for next is not held up by it.
+    let album = begun(server.call(&other, begin(2, Change::Request { offer: albums[0].album.clone() })));
+    assert_eq!(server.done(&other, album), Completed::Requested { placed: true });
+    assert!(matches!(server.call(&member, Call::After { job: import }), Answer::Working));
+    assert_eq!(done_in_time(&server, &member, import), Completed::Batch);
+    assert!(matches!(done_in_time(&server, &other, everything), Completed::ArtistAdded { .. }));
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"), "the artist's later releases would not come");
+    // Taken up and put back in line only if it was asked for before the import got there.
+    assert_eq!(lock(&lines).iter().any(|line| line.ends_with("waits for an import")), first);
+}
+
+#[test]
+fn s19b_everything_from_an_artist_is_not_undone_by_another_accounts_import_of_singles() {
+    everything_from_an_artist_while_anothers_import_has_its_setting("s19b-everything-during", false);
+}
+
+#[test]
+fn s19b_everything_from_an_artist_asked_for_just_before_is_not_undone_either() {
+    everything_from_an_artist_while_anothers_import_has_its_setting("s19b-everything-before", true);
+}
+
+#[test]
+fn s19b_everything_from_an_artist_is_not_undone_while_anothers_import_watches_them_being_read_in() {
+    let lidarr = MockLidarr::start();
+    lock(&lidarr.state).new_artist_albums = Some((false, vec![
+        (731, extra_mbid(1), "Cinder One".into(), false), (732, extra_mbid(2), "Cinder Two".into(), false),
+    ]));
+    lock(&lidarr.state).late_album = Some((733, extra_mbid(3), "Cinder Three".into(), true));
+    let (server, [admin, member, other]) = TestServer::start("s19b-everything-new", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let other = server.redeem(other, 3, "");
+    assert!(matches!(server.call(&other, Call::FindArtists { search: Search::new("Cinder Harbor").unwrap(), after: None }), Answer::FoundArtists { .. }));
+    let line = BatchLine { artist: "Cinder Harbor".into(), album: "Cinder One".into(), song: "Ash".into() };
+    let import = begun(server.call(&member, begin(1, Change::Batch { singles: false, lines: vec![line] })));
+    waiting_for("the artist is being read in", || matches!(in_batch(&server, &member, import)[0], BatchLineProgress::Asked { .. }));
+    let everything = begun(server.call(&other, begin(1, Change::AddArtist { artist: MusicBrainzId::new("30000000-0000-0000-0000-000000000007").unwrap() })));
+    assert_eq!(done_in_time(&server, &member, import), Completed::Batch);
+    assert!(matches!(done_in_time(&server, &other, everything), Completed::ArtistAdded { .. }));
+    let state = lock(&lidarr.state);
+    let (_, albums) = state.new_artist_albums.as_ref().unwrap();
+    assert_eq!(albums.iter().map(|(id, .., wanted)| (*id, *wanted)).collect::<Vec<_>>(), [(731, true), (732, true), (733, true)]);
 }
