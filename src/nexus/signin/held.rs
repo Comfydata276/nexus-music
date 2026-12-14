@@ -176,6 +176,17 @@ mod tests {
         let held = shown.ctl.ui.global::<ui::Held>();
         for (width, height) in [(1143.0, 746.0), (820.0, 560.0)] {
             shown.ctl.ui.window().set_size(slint::LogicalSize::new(width, height));
+            // Signed in by the form a moment ago: what had the keyboard then is gone.
+            let app = shown.ctl.ui.global::<ui::App>();
+            app.set_show_sign_in(true);
+            shown.settle();
+            let field = slint::LogicalPosition::new(width / 2.0, height / 2.0 - 60.0);
+            let button = slint::platform::PointerEventButton::Left;
+            shown.ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position: field, button });
+            shown.ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position: field, button });
+            shown.key("w");
+            shown.picture("held-form");
+            app.set_show_sign_in(false);
             let plain = shown.picture("held-none");
             held.set_ask(true);
             assert!(shown.up());
@@ -218,6 +229,11 @@ mod tests {
             assert_eq!(shown.pressed(), ["later"]);
             held.set_ask(false);
             assert!(!shown.up());
+            // The window's shortcuts have the keyboard again: Escape closes the panel of Jams.
+            let jam = shown.ctl.ui.global::<ui::Jam>();
+            (jam.set_offered(true), jam.set_open(true));
+            shown.key(Key::Escape);
+            assert!(!jam.get_open(), "the keyboard went with the question");
         }
     }
 
