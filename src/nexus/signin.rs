@@ -866,7 +866,7 @@ pub fn install(ui: &ui::MainWindow) {
     ui.global::<ui::Settings>().on_recap_row_wanted(|| tell(Happened::Recap(RecapInput::Wanted)));
     ui.global::<ui::Settings>().on_recap_row_unwanted(|| tell(Happened::Recap(RecapInput::Unwanted)));
     {
-        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::{ElementState, WindowEvent}};
         let weak = ui.as_weak();
         ui.window().on_winit_window_event(move |_, event| {
             match event {
@@ -878,6 +878,9 @@ pub fn install(ui: &ui::MainWindow) {
                     tell(Happened::Recap(RecapInput::Wanted));
                 }
                 WindowEvent::Focused(false) => tell(Happened::Recap(RecapInput::Unwanted)),
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    if let Some(ui) = weak.upgrade() { crate::keyboard::key_comes(&ui); }
+                }
                 _ => {}
             }
             EventResult::Propagate

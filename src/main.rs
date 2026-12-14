@@ -14,6 +14,7 @@ mod covers;
 mod diagnostics;
 mod jam;
 mod journal;
+mod keyboard;
 mod discover;
 mod downloads;
 mod import;
