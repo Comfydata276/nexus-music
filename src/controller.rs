@@ -6320,13 +6320,7 @@ mod person_waiting_tests {
     #[test]
     fn the_recap_notice_tells_core_when_it_is_not_on_screen() {
         let app = include_str!("../ui/app.slint");
-        let drawn = &app[app.find("property <bool> recap-drawn:").unwrap()..];
-        let drawn = &drawn[..drawn.find(';').unwrap()];
-        for term in ["App.recap-open", "App.recap-text != \"\"", "App.nexus-notice == \"\"", "App.requests-upgrade == \"\"", "!Prompt.open"] {
-            assert!(drawn.contains(term), "on screen needs {term}");
-        }
-        assert!(app.contains("if App.recap-open && App.recap-text != \"\" && App.nexus-notice == \"\": NoticeOverlay {"),
-            "drawn as before, so the terms above match it");
+        // (When it is on screen, in the window itself: src/keyboard/notices.rs, C100.)
         let changed = &app[app.find("changed recap-drawn =>").unwrap()..];
         assert!(changed[..140].contains("if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }"));
         let signin = include_str!("nexus/signin.rs");

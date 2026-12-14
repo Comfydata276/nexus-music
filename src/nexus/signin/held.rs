@@ -95,6 +95,7 @@ mod tests {
 
         fn key(&self, text: impl Into<slint::SharedString>) {
             let text = text.into();
+            crate::keyboard::key_comes(&self.ctl.ui);
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
             self.settle();
