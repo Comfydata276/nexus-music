@@ -2214,15 +2214,16 @@ fn a_cut_singles_batch_leaves_recovery_even_when_its_account_is_switched_off() {
             "SELECT stage, result FROM requests_jobs WHERE id = ?1", [row_id(job).unwrap()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        let recovered = lock(&lidarr.state).new_releases.as_deref() == Some("all");
-        if status.0 == FINISHED && recovered {
+        // The note of it is crossed off just after Lidarr has taken the setting.
+        let noted: i64 = db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get(0)).unwrap();
+        if status.0 == FINISHED && noted == 0 {
             assert!(matches!(read_job_result(&status.1.unwrap()).unwrap(), JobResult::Failed(Refusal::SwitchedOff)));
             break;
         }
         assert!(Instant::now() < until, "startup did not restore the setting and refuse the cut job");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
     assert_eq!(lidarr.take_calls().into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(),
         ["GET system/status", "GET artist", "GET artist/5", "PUT artist/5"]);
 }
