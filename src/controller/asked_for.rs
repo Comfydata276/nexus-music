@@ -31,6 +31,7 @@ impl Controller {
                 }
                 let then = match history {
                     Ok(rows) => ctl.asked_for.borrow_mut().history(number, turn, rows),
+                    Err(_) if !ctl.asked_for.borrow().failed(number, turn) => return,
                     Err(reason) => {
                         let words = ctl.asked_for_error(&connection, reason);
                         return ctl.draw_asked_for(pages::asked_for_words(number, &words));

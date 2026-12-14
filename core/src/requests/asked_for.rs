@@ -100,27 +100,34 @@ impl AskedFor {
 
     /// The history as read under `number`.
     pub fn history(&mut self, connection: u64, number: u64, rows: Vec<Asked>) -> Then {
-        if connection != self.connection {
+        if self.late(connection, number) {
             return Then::default();
         }
-        let draw = number > self.from;
-        if draw {
-            self.from = number;
-            let now: HashSet<&str> = rows.iter().map(|row| row.album.as_str()).collect();
-            self.gone.retain(|album| !now.contains(album.as_str()));
-            self.gone.extend(self.history.iter().filter(|row| !now.contains(row.album.as_str())).map(|row| row.album.clone()));
-            if let Some(pending) = self.pending.as_mut() {
-                pending.retain(|row| !self.gone.contains(row.album.as_str()));
-            }
-            self.history = rows;
-            self.opened = true;
+        self.from = number;
+        let now: HashSet<&str> = rows.iter().map(|row| row.album.as_str()).collect();
+        self.gone.retain(|album| !now.contains(album.as_str()));
+        self.gone.extend(self.history.iter().filter(|row| !now.contains(row.album.as_str())).map(|row| row.album.clone()));
+        if let Some(pending) = self.pending.as_mut() {
+            pending.retain(|row| !self.gone.contains(row.album.as_str()));
         }
+        self.history = rows;
+        self.opened = true;
         let read = !self.reading;
         self.again = !read;
         if read {
             self.read_begins();
         }
-        Then { draw, read }
+        Then { draw: true, read }
+    }
+
+    /// The history could not be read under `number`. Whether to say so.
+    pub fn failed(&self, connection: u64, number: u64) -> bool {
+        !self.late(connection, number)
+    }
+
+    /// Whether a newer history has answered already, or this one is another connection's.
+    fn late(&self, connection: u64, number: u64) -> bool {
+        connection != self.connection || number <= self.from
     }
 
     /// What is still to arrive, or why it could not be read. `open`: the page is on screen.
@@ -270,6 +277,36 @@ mod tests {
         assert_eq!(page.history(7, newer, vec![asked(2), asked(1)]), BOTH);
         assert_eq!(page.history(7, older, vec![asked(1)]), Then::default());
         assert_eq!(shown(&page.rows()), "2 asked, 1 asked");
+        assert_eq!(page.pending(7, Ok(Vec::new()), true), DRAW, "no read follows for what came late");
+    }
+
+    /// A history that comes after a newer one does nothing at all: it starts no read, and what
+    /// was taken off the list meanwhile stays off.
+    #[test]
+    fn a_history_that_comes_late_starts_nothing_and_forgets_nothing() {
+        let mut page = AskedFor::default();
+        let number = page.ask(7);
+        let _ = page.history(7, number, vec![asked(2), asked(1)]);
+        let (older, newer) = (page.ask(7), page.ask(7));
+        let _ = page.history(7, newer, vec![asked(1)]);
+        assert_eq!(page.history(7, older, vec![asked(2), asked(1)]), Then::default());
+        assert!(page.pending(7, Ok(vec![coming(1, None), coming(2, None)]), false).draw);
+        assert_eq!(shown(&page.rows()), "1 looked for");
+        assert_eq!(page.history(7, older, vec![asked(2), asked(1)]), Then::default(), "nor with no read out");
+    }
+
+    /// An older read of the history that failed says nothing once a newer one has answered.
+    #[test]
+    fn a_failure_that_comes_late_does_not_take_the_place_of_the_list() {
+        let mut page = AskedFor::default();
+        let (older, newer) = (page.ask(7), page.ask(7));
+        assert!(page.failed(7, older), "nothing newer is known");
+        let _ = page.history(7, newer, vec![asked(1)]);
+        assert!(!page.failed(7, older));
+        let next = page.ask(7);
+        assert!(page.failed(7, next), "the newest one is said");
+        let _ = page.ask(8);
+        assert!(!page.failed(7, next), "another connection's is not");
     }
 
     /// An album taken off the list while a read is out stays off when that read's answer, begun
