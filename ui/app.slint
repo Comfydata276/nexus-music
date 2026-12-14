@@ -452,6 +452,13 @@ export component MainWindow inherits Window {
         Jam.strip-keys = false;
         keys.focus();
     }
+    // A question, a notice, a sheet or the sign-in is up: the shortcuts wait until it is done.
+    property <bool> asked: Listening.page != "" || App.nexus-notice != "" || App.recap-open || App.requests-upgrade != ""
+        || self.held-drawn || Prompt.open || !App.signed-in || App.show-sign-in;
+    // A key came while nothing had the keyboard: what had it is gone (src/keyboard.rs, C99).
+    public function keys-to-window() {
+        if !self.asked { root.take-keys(); }
+    }
     // The Rust side bumps this to return the keyboard to the window's shortcuts.
     property <int> focus-request: App.main-focus;
     changed focus-request => { keys.focus(); }
@@ -461,7 +468,7 @@ export component MainWindow inherits Window {
             if self.has-focus { Held.fields-with-keys = 0; }
         }
         key-pressed(event) => {
-            if Listening.page != "" || App.nexus-notice != "" || App.recap-open || App.requests-upgrade != "" || root.held-drawn || Prompt.open || !App.signed-in || App.show-sign-in {
+            if root.asked {
                 return reject;
             }
             if Linked.open && event.text == Key.Escape {

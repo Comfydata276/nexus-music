@@ -356,6 +356,12 @@ pub(crate) fn unreachable(context: Context) -> bool {
     selected().is_some_and(|choice| choice.session.same_session(context) && choice.unreachable)
 }
 
+/// The number of the connection the Requests page reads under, if it can be reached.
+pub(crate) fn reachable() -> Option<u64> {
+    let connection = current()?;
+    connection.server().filter(|(context, ..)| !unreachable(*context)).map(|(_, _, number)| number)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
