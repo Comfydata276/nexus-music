@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use nexus_core::nexus::requests::{Refusal, RequestError};
-use nexus_core::requests::FIRST_WAIT;
+use nexus_core::requests::{Chosen, FIRST_WAIT};
 
 use slint::ComponentHandle;
 
@@ -17,6 +17,7 @@ impl Controller {
     /// The page is opened, with what is known at once; what it says is read from now on.
     pub(super) fn open_asked_for(self: &Rc<Self>, connection: Option<u64>, scroll: f32) {
         let at_once = self.asked_for.borrow_mut().open(connection);
+        self.asked_place.take();
         self.asked_wait.start(slint::TimerMode::SingleShot, FIRST_WAIT, || {
             super::with(|ctl| {
                 if ctl.asked_for.borrow_mut().waited() {
@@ -114,12 +115,32 @@ impl Controller {
     fn draw_asked_for(self: &Rc<Self>, page: pages::PageData) {
         if self.current_route() == Some(Route::Requests) {
             self.remember(&Route::Requests.cache_key(), Instant::now(), page.clone());
+            let mut place = self.asked_place.take();
+            place.before(self.asked_rows(), self.chosen_rows());
             if self.ui.global::<crate::ui::View>().get_loading() {
                 self.apply_page(page, 0.0);
             } else {
                 self.apply_if_changed(page);
             }
+            self.choose_rows(place.after(&self.asked_rows()));
+            self.asked_place.replace(place);
         }
+    }
+
+    /// The album of each row on screen.
+    fn asked_rows(&self) -> Vec<String> {
+        self.page.borrow().request_albums.iter().map(|(album, _)| album.clone()).collect()
+    }
+
+    fn chosen_rows(&self) -> Chosen {
+        Chosen { cursor: self.selection_cursor.get(), anchor: self.selection_anchor.get(), rows: self.selection.borrow().clone() }
+    }
+
+    /// Chosen again after an update: nothing scrolls because of it.
+    fn choose_rows(&self, chosen: Chosen) {
+        self.selection_anchor.set(chosen.anchor);
+        self.set_selection(chosen.rows);
+        self.set_cursor_row(chosen.cursor, false);
     }
 }
 
@@ -128,6 +149,7 @@ mod tests {
     use nexus_core::asked::Asked;
     use nexus_core::nexus::requests::{LidarrNumber, MusicBrainzId, PendingView};
     use slint::Model;
+    use slint::platform::{Key, WindowEvent};
 
     use super::*;
     use crate::{config, ui};
@@ -161,6 +183,7 @@ mod tests {
             let ctl = Controller::test_window(config::Paths::in_dir(&dir));
             let view = ctl.ui.global::<ui::View>();
             view.set_tracks(ctl.tracks_model.clone().into());
+            view.on_move_selection(|delta, extend| { super::super::with(|ctl| ctl.move_selection(delta, extend)); });
             ctl.ui.window().set_size(slint::LogicalSize::new(820.0, 560.0));
             ctl.ui.show().unwrap();
             let app = ctl.ui.global::<ui::App>();
@@ -211,6 +234,22 @@ mod tests {
             self.draw();
         }
 
+        fn key(&self, text: impl Into<slint::SharedString>) {
+            let text = text.into();
+            self.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            self.ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            self.settle();
+        }
+
+        /// The row the keyboard is on, and the rows drawn as chosen.
+        fn on(&self) -> (String, Vec<String>) {
+            let view = self.ctl.ui.global::<ui::View>();
+            let row = self.ctl.tracks_model.row_data(view.get_cursor_row().max(0) as usize).filter(|_| view.get_cursor_row() >= 0);
+            let chosen: Vec<String> = self.ctl.tracks_model.iter().filter(|row| row.selected).map(|row| row.title.into()).collect();
+            assert_eq!(view.get_selection_count() as usize, chosen.len());
+            (row.map(|row| row.title.into()).unwrap_or_default(), chosen)
+        }
+
         fn rows(&self) -> Vec<String> {
             self.ctl.tracks_model.iter().map(|row| format!("{} {}", row.title, row.artist.as_str().replace("Finch • ", ""))).collect()
         }
@@ -223,6 +262,15 @@ mod tests {
             self.ctl.ui.global::<ui::View>().get_empty().into()
         }
 
+        fn picture(&self, name: &str) {
+            let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") else { return };
+            let picture = self.ctl.ui.window().take_snapshot().unwrap();
+            image::save_buffer(format!("{folder}/{name}.png"), picture.as_bytes(), picture.width(), picture.height(), image::ColorType::Rgba8).unwrap();
+        }
+
+        fn scroll(&self) -> f32 {
+            self.ctl.ui.global::<ui::View>().get_scroll_y()
+        }
     }
 
     impl Drop for Page {
@@ -230,6 +278,50 @@ mod tests {
             self.ctl.release_test_window();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// C99: down "Asked for" with the arrow keys, through every kind of update. Nothing scrolls.
+    #[test]
+    fn the_keyboard_stays_on_its_request_while_the_rows_change() {
+        let _loop = crate::controller::test_loop::take();
+        let page = Page::new("nexus-c99-place");
+        let one = |name: &str| (name.to_string(), vec![name.to_string()]);
+        let history = |from: i64| (1..=from).rev().map(asked).collect::<Vec<_>>();
+        page.history(history(20));
+        page.lidarr(vec![coming(15, Some(3)), coming(20, None)]);
+        for _ in 0..12 { page.key(Key::DownArrow); }
+        assert_eq!(page.on(), one("Album 9"));
+        let scroll = page.scroll();
+        page.picture("c99-down");
+        assert!(scroll < 0.0, "the keyboard had the page scrolled to its row");
+
+        page.lidarr(vec![coming(15, Some(4)), coming(20, None)]);
+        assert_eq!(page.on(), one("Album 9"), "a download moved");
+        page.lidarr(vec![coming(15, Some(5)), coming(9, Some(1)), coming(20, None)]);
+        assert_eq!(page.on(), one("Album 9"), "its own state changed");
+        page.history(history(21));
+        assert_eq!(page.on(), one("Album 9"), "a new request went to the top");
+        page.ctl.draw_asked_for(pages::asked_for_words(ON, "Can't be reached."));
+        page.settle();
+        page.draw();
+        assert_eq!(page.on(), one("Album 9"), "out of reach for a moment");
+        page.history(history(21).into_iter().filter(|row| row.at != 9).collect());
+        assert_eq!(page.on(), one("Album 8"), "its row went: the nearest below");
+        page.history(history(21).into_iter().filter(|row| row.at > 9).collect());
+        assert_eq!(page.on(), one("Album 10"), "nothing below: the nearest above");
+        page.history(history(21));
+        assert_eq!(page.scroll(), scroll, "nothing scrolled by itself");
+
+        page.key(Key::DownArrow);
+        assert_eq!(page.on(), one("Album 9"), "and it goes on from there");
+        page.ctl.move_selection(1, true);
+        page.history(history(22));
+        assert_eq!(page.on(), ("Album 8".to_string(), vec!["Album 9".to_string(), "Album 8".into()]), "Shift's rows");
+        // Another visit starts at the top, with nothing chosen.
+        page.leave();
+        page.open(Some(ON));
+        page.draw();
+        assert_eq!(page.on(), (String::new(), vec![]));
     }
 
     /// C99: a later opening draws what was last known at once, and the same rows stay when they
