@@ -5,9 +5,10 @@
 //! their own, signs in with it, is accepted, signs out, and is refused after. Made-up names.
 
 use std::io::{BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{
@@ -31,14 +32,14 @@ impl Folders {
         Folders { root }
     }
 
-    fn settings(&self, port: u16) -> Vec<(&'static str, String)> {
+    fn settings(&self, at: SocketAddr) -> Vec<(&'static str, String)> {
         vec![
             ("NEXUS_MUSIC_SERVER", "http://navidrome:4533".into()),
             // The proxy is this machine's loopback, so every request carries the proxy's mark.
             ("NEXUS_PROXY", "127.0.0.1".into()),
             ("NEXUS_DATA", self.root.join("data").display().to_string()),
             ("NEXUS_STATE", self.root.join("state").display().to_string()),
-            ("NEXUS_LISTEN", format!("127.0.0.1:{port}")),
+            ("NEXUS_LISTEN", at.to_string()),
         ]
     }
 }
@@ -49,8 +50,13 @@ impl Drop for Folders {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+/// An address for one backend, on a loopback address no other here listens on: it is let go of
+/// before the backend has it, and on 127.0.0.1 another test could be given its port meanwhile
+/// and answer in its place. (What calls it still comes from 127.0.0.1, the proxy.)
+fn own_address() -> SocketAddr {
+    static GIVEN: AtomicU16 = AtomicU16::new(1);
+    let [high, low] = GIVEN.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+    TcpListener::bind(SocketAddr::from(([127, 1, high, low], 0))).unwrap().local_addr().unwrap()
 }
 
 fn program(settings: &[(&'static str, String)], arguments: &[&str]) -> Command {
@@ -70,13 +76,13 @@ struct Serving {
 }
 
 impl Serving {
-    fn start(settings: &[(&'static str, String)], port: u16) -> Serving {
+    fn start(settings: &[(&'static str, String)], at: SocketAddr) -> Serving {
         let child = program(settings, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let at: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let serving = Serving { child: Some(child), at, written: String::new() };
+        let mut serving = Serving { child: Some(child), at, written: String::new() };
         let start = Instant::now();
         while TcpStream::connect(at).is_err() {
             assert!(start.elapsed() < Duration::from_secs(20), "it never listened");
+            assert!(serving.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it ended");
             std::thread::sleep(Duration::from_millis(50));
         }
         serving
@@ -182,11 +188,11 @@ const PASSWORD: &str = "a made-up password of robin's";
 #[test]
 fn a_person_signs_in_end_to_end_and_is_refused_once_signed_out() {
     let folders = Folders::new("milestone");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let typed = code.expose().to_string();
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, listen);
 
     // The first sign-in, on the PC, with the code and the password chosen with it (8.5).
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
@@ -237,11 +243,11 @@ fn a_person_signs_in_end_to_end_and_is_refused_once_signed_out() {
 #[test]
 fn a_wrong_password_an_unknown_email_and_a_note_all_answer_as_the_design_says() {
     let folders = Folders::new("refusals");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let typed = code.expose().to_string();
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     let pc = signed_in(status, &body);
 
@@ -327,8 +333,8 @@ fn a_wrong_password_and_an_unknown_email_take_about_the_same_time() {
     const ACCOUNTS: usize = 8;
     const ROUNDS: usize = 3;
     let folders = Folders::new("a1");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let mut codes = Vec::new();
     for n in 0..ACCOUNTS {
         let email = format!("listener-{n}@example.org");
@@ -337,7 +343,7 @@ fn a_wrong_password_and_an_unknown_email_take_about_the_same_time() {
         let at = said.find("one-time code ").unwrap() + "one-time code ".len();
         codes.push((email, said[at..at + 13].replace('-', "")));
     }
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     for (n, (_, code)) in codes.iter().enumerate() {
         let password = format!("{PASSWORD} number {n}");
         let (status, _) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code: OneTimeCode::new(code).unwrap(), new_password: Password::new(&password).unwrap() }, n as u8 + 10, "A PC", DeviceKind::Pc));
@@ -380,10 +386,10 @@ fn list_of(backend: &Serving, session: &account::Session, restore: u64) -> u16 {
 #[test]
 fn while_not_set_up_each_start_says_a_new_set_up_code_once_and_then_never() {
     let folders = Folders::new("log");
-    let port = free_port();
-    let settings = folders.settings(port);
-    let first = Serving::start(&settings, port).stop().to_string();
-    let second = Serving::start(&settings, port).stop().to_string();
+    let listen = own_address();
+    let settings = folders.settings(listen);
+    let first = Serving::start(&settings, listen).stop().to_string();
+    let second = Serving::start(&settings, listen).stop().to_string();
     let code_in = |written: &str| {
         let at = written.find("Its set-up code, good for fifteen minutes from now and once, is ").expect("a set-up code") + "Its set-up code, good for fifteen minutes from now and once, is ".len();
         written[at..at + 13].to_string()
@@ -391,17 +397,17 @@ fn while_not_set_up_each_start_says_a_new_set_up_code_once_and_then_never() {
     assert_ne!(code_in(&first), code_in(&second), "a restart makes a new code");
     assert_eq!(first.matches("set-up code").count(), 1);
     set_up(&settings, EMAIL);
-    let third = Serving::start(&settings, port).stop().to_string();
+    let third = Serving::start(&settings, listen).stop().to_string();
     assert!(!third.contains("Its set-up code"), "{third}");
 }
 
 #[test]
 fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
     let folders = Folders::new("recover");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     let pc = signed_in(status, &body);
     backend.stop();
@@ -411,7 +417,7 @@ fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
     assert!(output.status.success(), "{said}");
     let at = said.find("one-time code ").unwrap() + "one-time code ".len();
     let code = OneTimeCode::new(&said[at..at + 13].replace('-', "")).unwrap();
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     assert_eq!(list_of(&backend, &pc.session, pc.restore), 401, "a session lived through recovery");
     let (status, _) = backend.post(account::SIGN_IN, None, &sign_in(with_password(EMAIL, PASSWORD), 1, "Robin's PC", DeviceKind::Pc));
     assert_eq!(status, 403, "the old password worked after recovery");
@@ -429,10 +435,10 @@ fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
 #[test]
 fn a_guess_inside_the_wait_is_told_to_come_back_and_a_changed_password_ends_the_others() {
     let folders = Folders::new("wait");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     let pc = signed_in(status, &body);
 
@@ -493,11 +499,11 @@ fn a_guess_inside_the_wait_is_told_to_come_back_and_a_changed_password_ends_the_
 fn the_admin_page_signs_in_from_its_own_origin_only_and_is_handed_no_music_login() {
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("page");
-    let port = free_port();
-    let mut settings = folders.settings(port);
+    let listen = own_address();
+    let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let code = set_up(&settings, EMAIL);
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     signed_in(status, &body);
     // 7.3: the page's sign-in, from its own origin, marked, as JSON.
@@ -526,8 +532,8 @@ fn the_admin_page_signs_in_from_its_own_origin_only_and_is_handed_no_music_login
     }
     drop(backend);
     // With NEXUS_PUBLIC_ORIGIN unset, the page cannot sign in at all, and the log says so.
-    let plain = folders.settings(port);
-    let mut backend = Serving::start(&plain, port);
+    let plain = folders.settings(listen);
+    let mut backend = Serving::start(&plain, listen);
     let (status, _) = backend.post_with(account::SIGN_IN, None, &page, &sign_in(with_password(EMAIL, PASSWORD), 7, "Nexus admin browser", DeviceKind::Pc));
     assert_eq!(status, 400);
     assert!(backend.stop().contains("NEXUS_PUBLIC_ORIGIN is not given"));
@@ -547,8 +553,8 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
     const OFF: usize = 6;
     const ROUNDS: usize = 3;
     let folders = Folders::new("a1-three");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let mut codes = Vec::new();
     for n in 0..ON + OFF + 1 {
         let email = format!("listener-{n}@example.org");
@@ -557,7 +563,7 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
         let at = said.find("one-time code ").unwrap() + "one-time code ".len();
         codes.push((email, said[at..at + 13].replace('-', "")));
     }
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, listen);
     let mut signed = Vec::new();
     for (n, (_, code)) in codes.iter().enumerate() {
         let password = format!("{PASSWORD} number {n}");
@@ -605,7 +611,7 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
         }
         keeper.close();
     }
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (mut on, mut unknown, mut off) = (Vec::new(), Vec::new(), Vec::new());
     let mut answers = std::collections::BTreeSet::new();
     let mut stranger = 0;
@@ -649,8 +655,8 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
     use std::io::BufRead;
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("page-set-up");
-    let port = free_port();
-    let mut settings = folders.settings(port);
+    let listen = own_address();
+    let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let mut child = program(&settings, &[]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -661,11 +667,10 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
             break OneTimeCode::typed(&line[at + said.len()..at + said.len() + 13]).unwrap();
         }
     };
-    let at: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    while TcpStream::connect(at).is_err() {
+    while TcpStream::connect(listen).is_err() {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let backend = Serving { child: Some(child), at, written: String::new() };
+    let backend = Serving { child: Some(child), at: listen, written: String::new() };
     let body = |code: &OneTimeCode| account::encode(&account::SetUp { code: OneTimeCode::new(code.expose()).unwrap(), email: Email::new(EMAIL).unwrap(), name: Name::new("Robin").unwrap(), password: Password::new(PASSWORD).unwrap() }).unwrap().bytes().to_vec();
     let page = format!("Origin: {PAGE}\r\nX-Nexus-Admin: 1\r\n");
     // Not from the page: malformed, and the code is not spent.
@@ -708,15 +713,15 @@ fn with_strangers_holding_every_general_slot_people_already_known_still_get_in()
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let folders = Folders::new("flood");
-    let port = free_port();
-    let settings = folders.settings(port);
+    let listen = own_address();
+    let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     // A second person's one-time code, by the owner's command, redeemed during the flood.
     let output = program(&settings, &["recover", "sam@example.org"]).output().unwrap();
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     let at = said.find("one-time code ").unwrap() + "one-time code ".len();
     let sams = OneTimeCode::new(&said[at..at + 13].replace('-', "")).unwrap();
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     let pc = signed_in(status, &body);
 
@@ -812,8 +817,8 @@ fn a_member_at_the_page_with_the_right_password_is_a_wrong_password_over_http() 
     const PAGE: &str = "https://nexus.example.test";
     const MEMBER: &str = "member@example.org";
     let folders = Folders::new("page-member");
-    let port = free_port();
-    let mut settings = folders.settings(port);
+    let listen = own_address();
+    let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     set_up(&settings, EMAIL);
     // An account that is not an admin's, made in the data with a code of its own (the page's
@@ -826,7 +831,7 @@ fn a_member_at_the_page_with_the_right_password_is_a_wrong_password_over_http() 
         keeper.close();
         code
     };
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Sam's phone", DeviceKind::Phone));
     assert!(!signed_in(status, &body).person.admin);
     let page = format!("Origin: {PAGE}\r\nX-Nexus-Admin: 1\r\n");
@@ -854,8 +859,8 @@ fn an_admin_s_app_session_does_nothing_the_page_does_and_the_page_s_nothing_an_a
     use nexus_music_server::head::{Callers, ROUTES};
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("kinds");
-    let port = free_port();
-    let mut settings = folders.settings(port);
+    let listen = own_address();
+    let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let code = set_up(&settings, EMAIL);
     let member_email = "member@example.org";
@@ -863,7 +868,7 @@ fn an_admin_s_app_session_does_nothing_the_page_does_and_the_page_s_nothing_an_a
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     let at = said.find("one-time code ").expect("a code") + "one-time code ".len();
     let member_code = OneTimeCode::new(&said[at..at + 13].replace('-', "")).unwrap();
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, listen);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
     let app = signed_in(status, &body);
     assert!(app.person.admin);
