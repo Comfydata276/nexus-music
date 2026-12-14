@@ -175,6 +175,15 @@ up already; that counts as no try, and nothing has been sent by then:
   and for the whole of that person's import if the artist is in it.
 - A removal, and a person's next import: for that person's import to end.
 
+A request for an album, for everything from an artist or for chosen releases is done once Lidarr
+has been told to search for it. If an answer was lost on the way, or the server stopped, it looks
+whether the album is on Lidarr's list and then at Lidarr's own list of jobs, and starts the search
+only if it isn't among them. If the jobs can't be read it sends nothing: it waits for Lidarr like
+any other request, up to three times, and then says that Lidarr is not available, with the album
+on the list. What has been taken off the list meanwhile is not searched for.
+(Lidarr forgets a job about five minutes after it has ended. If it was away for longer just after
+it took a search, it can be told to search for that album once more, which does no harm.)
+
 Lidarr is looked at once a minute. While a request waits because Lidarr was away, it is looked
 at after 5 seconds, then 10, then every 15. Another request, a device's answer to an import, or
 a try that failed starts that again at 5, so while somebody goes on asking it can be looked at

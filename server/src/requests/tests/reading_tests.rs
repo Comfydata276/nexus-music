@@ -403,6 +403,7 @@ fn s19b_a_single_waits_for_lidarr_before_its_artists_setting_is_touched() {
 fn s19c_an_ordinary_album_held_by_a_failed_read_goes_at_the_next_look_lidarr_answers() {
     let lidarr = MockLidarr::start();
     let (server, [member, other]) = start(&lidarr, "s19c-unread", ReadingIn::new(14, &[13], SECOND));
+    let lines = kept_lines(&server);
     let known = by_hand(&server, &member, "BatchAlbum", 13);
     let new = by_hand(&server, &other, "BatchAlbum", 14);
     let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
@@ -416,7 +417,9 @@ fn s19c_an_ordinary_album_held_by_a_failed_read_goes_at_the_next_look_lidarr_ans
     thread::sleep(SECOND);
     assert!(lidarr_now(&lidarr).0 > 2, "Lidarr was done by then");
     assert_eq!(states(&server, &member)[1], (known, QueueState::Working));
+    // The other was let wait, and has not had to find out again that it must.
     assert!(in_line_again(&server, &[new]));
+    assert_eq!(lock(&lines).iter().filter(|line| line.ends_with("waits for an import")).count(), 2);
     for (who, job) in [(&member, known), (&other, new)] {
         assert_eq!(ended(&server, who, job, 60), Ok(Completed::Requested { placed: true }));
         assert_eq!(kept(&server, job).1, 0);
