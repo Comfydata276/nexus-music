@@ -185,6 +185,12 @@ export global App {
     // the Account tab offers the sign-in screen, which is then shown over the app.
     in property <bool> nexus-sign-in-wanted;
     in-out property <bool> show-sign-in;
+    // The form opened from Settings, and put away by "Back" or Escape: what had the keyboard
+    // has it again (src/keyboard.rs, C100).
+    callback open-sign-in();
+    callback leave-sign-in();
+    // Escape over the form: bumped, for the form to judge.
+    in-out property <int> form-escape;
     // The Nexus server's machine has not shown its first screen yet (src/nexus/signin.rs): the
     // window shows neither the sign-in form nor the player until it has.
     in property <bool> nexus-starting;

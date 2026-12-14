@@ -2068,7 +2068,7 @@ component NexusAccount inherits VerticalLayout {
             keyboard: true;
             primary: true;
             text: "Sign in";
-            clicked => { App.show-sign-in = true; }
+            clicked => { App.open-sign-in(); }
         }
     }
 
@@ -3309,6 +3309,15 @@ export component LoginPage inherits Rectangle {
         root.again-in = "";
     }
 
+    // Escape is "Back", where there is a window to go back to; but not with a password typed,
+    // which only the form's own actions throw away.
+    property <int> escape: App.form-escape;
+    changed escape => {
+        if App.signed-in && root.password-in == "" && root.code-in == "" && root.again-in == "" {
+            App.leave-sign-in();
+        }
+    }
+
     // A try answered: what was typed as a password goes.
     property <bool> busy: App.login-busy;
     changed busy => {
@@ -3494,6 +3503,7 @@ export component LoginPage inherits Rectangle {
                         }
                         TextButton {
                             text: "Turn off Offline mode";
+                            keyboard: true;
                             clicked => { Settings.set-offline(false); }
                         }
                     }
@@ -3533,10 +3543,7 @@ export component LoginPage inherits Rectangle {
                         if App.signed-in: LinkText {
                             text: "Back";
                             keyboard: true;
-                            clicked => {
-                                App.show-sign-in = false;
-                                App.form-closed();
-                            }
+                            clicked => { App.leave-sign-in(); }
                         }
                     }
 

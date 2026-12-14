@@ -450,25 +450,49 @@ export component MainWindow inherits Window {
         KeyHome.on-offer = false;
         Jam.has-keys = false;
         Jam.strip-keys = false;
-        keys.focus();
+        if !self.over { keys.focus(); }
     }
+    // A notice, a sheet or a question is over the window, and the keyboard is its own (C100):
+    // the window has it again when that is done (src/keyboard.rs).
+    property <bool> over: self.notice-up || self.sheet-up || self.held-drawn || Prompt.open;
     // A question, a notice, a sheet or the sign-in is up: the shortcuts wait until it is done.
     property <bool> asked: Listening.page != "" || App.nexus-notice != "" || App.recap-open || App.requests-upgrade != ""
         || self.held-drawn || Prompt.open || !App.signed-in || App.show-sign-in;
     // A key came while nothing had the keyboard: what had it is gone (src/keyboard.rs, C99).
-    public function keys-to-window() {
-        if !self.asked { root.take-keys(); }
-    }
+    // (With the sign-in form up too: from there Tab goes to its first field.)
+    public function keys-to-window() { root.take-keys(); }
     // The Rust side bumps this to return the keyboard to the window's shortcuts.
     property <int> focus-request: App.main-focus;
-    changed focus-request => { keys.focus(); }
+    changed focus-request => { if !self.over { keys.focus(); } }
 
     keys := FocusScope {
         changed has-focus => {
             if self.has-focus { Held.fields-with-keys = 0; }
         }
+        // An open menu has Tab, Return and the arrows before whatever behind it has the keyboard
+        // (C100).
+        capture-key-pressed(event) => {
+            if !Menu.open || root.asked {
+                return reject;
+            }
+            if event.text == Key.DownArrow || (event.text == Key.Tab && !event.modifiers.shift) {
+                Menu.move(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow || event.text == Key.Backtab || event.text == Key.Tab {
+                Menu.move(-1);
+                return accept;
+            }
+            // (Space too once the keyboard is on an entry; before that it is the player's.)
+            if event.text == Key.Return || (event.text == " " && Menu.cursor >= 0) {
+                Menu.accept();
+                return accept;
+            }
+            return reject;
+        }
         key-pressed(event) => {
             if root.asked {
+                if event.text == Key.Escape && App.show-sign-in && !root.over { App.form-escape += 1; }
                 return reject;
             }
             if Linked.open && event.text == Key.Escape {
@@ -493,19 +517,6 @@ export component MainWindow inherits Window {
                 if Linked.open {
                     Linked.opened();
                 }
-                return accept;
-            }
-            // A menu that's open takes the arrow keys and Enter.
-            if Menu.open && event.text == Key.DownArrow {
-                Menu.move(1);
-                return accept;
-            }
-            if Menu.open && event.text == Key.UpArrow {
-                Menu.move(-1);
-                return accept;
-            }
-            if Menu.open && event.text == Key.Return {
-                Menu.accept();
                 return accept;
             }
             if event.text == " " {
@@ -687,7 +698,10 @@ export component MainWindow inherits Window {
         }
 
         // Panels are placed by hand, not by a layout, so their sizes can follow the window.
+        // (With the sign-in form over them they are not drawn, so neither the keyboard nor the
+        // mouse reaches them, and they are as they were after it: C100.)
         if App.signed-in: Rectangle {
+            visible: !App.show-sign-in;
             property <length> gap: Theme.gap;
             property <length> bar: 84px;
             // One-host mode: the accent strip under the player bar (design D2 3.2); none otherwise.
@@ -878,35 +892,48 @@ export component MainWindow inherits Window {
         }
 
         if Menu.open: MenuOverlay { }
+    }
 
-        if Listening.page == "recording" || Listening.page == "recap": ListeningOverlay { }
-        if App.nexus-notice != "": NoticeOverlay {
-            heading: "What your Nexus server records";
-            message: App.nexus-notice;
-            seen => { App.notice-seen(); }
-        }
-        if App.recap-open && App.recap-text != "" && App.nexus-notice == "": NoticeOverlay {
-            heading: App.recap-title;
-            message: App.recap-text;
-            deferrable: true;
-            accepting: App.recap-accepting;
-            status: App.recap-words;
-            seen => { App.recap-accept(); }
+    // What comes over the window, one at a time, each a popup: Slint keeps the keyboard and the
+    // mouse in the popup on top and gives the keyboard back to what had it (C100). First a
+    // prompt and the sheet that asks for a password; then the notices, in this order; then a
+    // sheet that is only read; and last the held question (below).
+    property <string> notice-on: App.requests-upgrade != "" ? "requests" : App.nexus-notice != "" ? "nexus"
+        : App.recap-open && App.recap-text != "" ? "recap" : "";
+    property <bool> notice-up: self.notice-on != "" && !Prompt.open && Listening.page != "delete";
+    changed notice-up => {
+        if self.notice-up { notice-popup.show(); } else { notice-popup.close(); }
+    }
+    notice-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        NoticeOverlay {
+            init => { self.take-keys(); }
+            which: root.notice-on;
+            heading: root.notice-on == "requests" ? App.requests-upgrade-title
+                : root.notice-on == "nexus" ? "What your Nexus server records" : App.recap-title;
+            message: root.notice-on == "requests" ? App.requests-upgrade
+                : root.notice-on == "nexus" ? App.nexus-notice : App.recap-text;
+            deferrable: root.notice-on == "recap";
+            accepting: root.notice-on == "recap" && App.recap-accepting;
+            status: root.notice-on == "recap" ? App.recap-words : "";
+            seen => {
+                if root.notice-on == "requests" { App.requests-upgrade-seen(); }
+                else if root.notice-on == "nexus" { App.notice-seen(); }
+                else if root.notice-on == "recap" { App.recap-accept(); }
+            }
             later => { App.recap-later(); }
-        }
-        if App.requests-upgrade != "": NoticeOverlay {
-            heading: App.requests-upgrade-title;
-            message: App.requests-upgrade;
-            seen => { App.requests-upgrade-seen(); }
         }
     }
 
-    // C53: the recap dialog on screen and not covered. The notice above takes its place, the
-    // requests notice and the prompt are drawn over it. A yes is never sent for a dialog the
+    // C53: the recap dialog on screen and not covered: the other notices and the prompt are
+    // before it. A yes is never sent for a dialog the
     // person cannot see: core keeps "not on screen" as a state, told both ways (and by the
     // close to the tray and the way back from it, in the controller).
-    out property <bool> recap-drawn: App.recap-open && App.recap-text != "" && App.nexus-notice == ""
-        && App.requests-upgrade == "" && !Prompt.open;
+    out property <bool> recap-drawn: self.notice-up && self.notice-on == "recap";
     changed recap-drawn => {
         if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }
     }
@@ -966,9 +993,6 @@ export component MainWindow inherits Window {
         } else {
             held-popup.close();
             Held.fields-with-keys = 0; // its own password field, gone with it
-            // What had the keyboard before is gone if it was the sign-in form's. (A prompt or
-            // a sheet in its place has it already.)
-            if App.signed-in && !App.show-sign-in && !Prompt.open && Listening.page == "" { root.take-keys(); }
         }
     }
     held-popup := PopupWindow {
@@ -982,23 +1006,23 @@ export component MainWindow inherits Window {
         }
     }
 
-    property <bool> history-password-open: Listening.page == "delete";
-    changed history-password-open => {
-        if self.history-password-open {
+    property <bool> sheet-up: Listening.page == "delete" || (Listening.page != "" && self.notice-on == "" && !Prompt.open);
+    changed sheet-up => {
+        if self.sheet-up {
             prompt-popup.close();
-            history-password-popup.show();
+            sheet-popup.show();
         } else {
-            history-password-popup.close();
+            sheet-popup.close();
         }
     }
-    history-password-popup := PopupWindow {
+    sheet-popup := PopupWindow {
         x: 0px;
         y: 0px;
         width: root.width;
         height: root.height;
         close-policy: no-auto-close;
         ListeningOverlay {
-            init => { self.focus-password(); }
+            init => { self.take-keys(); }
         }
     }
 }

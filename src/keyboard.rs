@@ -1,26 +1,86 @@
-//! The keyboard, when nothing in the window has it (C99).
+//! Where a key goes (C99, C100).
 //!
 //! Slint gives the keyboard to nothing when the element that had it is removed (a form put
 //! away, a notice answered, another tab of Settings) and tells nobody; from then on every key
 //! was lost until a click. So a key pressed while nothing has the keyboard first gives it to
-//! the window's own shortcuts. One rule, here, for whatever had it: no page needs its own.
+//! the window's own shortcuts. And while a notice, a sheet or a question is over the window, a
+//! key is for that: whatever behind it has come by the keyboard meanwhile loses it again. One
+//! rule, here, for whatever had it: no page needs its own.
+
+use std::cell::RefCell;
 
 use slint::ComponentHandle;
+use slint::private_unstable_api::re_exports::{FocusReason, ItemRc, ItemTreeRc, ItemWeak, WindowInner, WindowKind};
 
 use crate::ui;
 
+// (Slint says none of this in its public part. The window's generated code is built on this
+// same module, of this same version.)
+
 /// A key is about to come to the window.
 pub fn key_comes(ui: &ui::MainWindow) {
-    if nothing_has_it(ui.window()) {
-        ui.invoke_keys_to_window();
+    let window = WindowInner::from_pub(ui.window());
+    // (The name a button shows under the pointer is in that list too, and takes no keys.)
+    let on_top = window.active_popups().iter().rev()
+        .find(|popup| !matches!(popup.window_kind, WindowKind::ToolTip))
+        .map(|popup| popup.component.clone());
+    let Some(on_top) = on_top else {
+        if nothing_has_it(ui.window()) { ui.invoke_keys_to_window(); }
+        return;
+    };
+    if window.focus_item.borrow().upgrade().is_some_and(|item| is_in(item.item_tree(), &on_top)) {
+        return;
+    }
+    // The first in it that takes keys: the box itself, on none of its buttons. (Not by
+    // `focus_next_item`: that begins in the last of the list, whatever it is.)
+    window.set_focus_item(&ItemRc::new_root(on_top), true, FocusReason::Programmatic);
+}
+
+/// Whether `part` is in `whole`: itself, or made in it by a condition or a list.
+fn is_in(part: &ItemTreeRc, whole: &ItemTreeRc) -> bool {
+    let mut at = part.clone();
+    loop {
+        if ItemTreeRc::ptr_eq(&at, whole) { return true; }
+        let mut parent = ItemWeak::default();
+        ItemTreeRc::borrow_pin(&at).as_ref().parent_node(&mut parent);
+        let Some(parent) = parent.upgrade() else { return false };
+        at = parent.item_tree().clone();
     }
 }
 
-/// Whether what had the keyboard is gone. (Slint says this nowhere in its public part. The
-/// window's generated code is built on this same module, of this same version.)
+/// Whether what had the keyboard is gone.
 fn nothing_has_it(window: &slint::Window) -> bool {
-    slint::private_unstable_api::re_exports::WindowInner::from_pub(window).focus_item.borrow().upgrade().is_none()
+    WindowInner::from_pub(window).focus_item.borrow().upgrade().is_none()
 }
+
+thread_local! {
+    /// What had the keyboard when the sign-in form came over the window.
+    static BEFORE_FORM: RefCell<ItemWeak> = RefCell::default();
+}
+
+/// The sign-in form, opened from Settings and put away again by the person.
+pub fn install(ui: &ui::MainWindow) {
+    let app = ui.global::<ui::App>();
+    let window = ui.as_weak();
+    app.on_open_sign_in(move || {
+        let Some(ui) = window.upgrade() else { return };
+        BEFORE_FORM.set(WindowInner::from_pub(ui.window()).focus_item.borrow().clone());
+        ui.global::<ui::App>().set_show_sign_in(true);
+    });
+    let window = ui.as_weak();
+    app.on_leave_sign_in(move || {
+        let Some(ui) = window.upgrade() else { return };
+        let app = ui.global::<ui::App>();
+        app.set_show_sign_in(false);
+        app.invoke_form_closed();
+        if let Some(item) = BEFORE_FORM.take().upgrade() {
+            WindowInner::from_pub(ui.window()).set_focus_item(&item, true, FocusReason::Programmatic);
+        }
+    });
+}
+
+#[cfg(test)]
+mod notices;
 
 #[cfg(test)]
 mod tests {
@@ -33,10 +93,10 @@ mod tests {
     use crate::config;
     use crate::controller::Controller;
 
-    struct Shown { ctl: Rc<Controller>, dir: std::path::PathBuf, plays: Rc<Cell<u32>> }
+    pub(super) struct Shown { pub(super) ctl: Rc<Controller>, dir: std::path::PathBuf, plays: Rc<Cell<u32>> }
 
     impl Shown {
-        fn new(name: &str, width: f32, height: f32) -> Self {
+        pub(super) fn new(name: &str, width: f32, height: f32) -> Self {
             let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new(name)));
             let ctl = Controller::test_window(config::Paths::in_dir(&dir));
             let plays = Rc::new(Cell::new(0));
@@ -46,6 +106,7 @@ mod tests {
             ctl.ui.global::<ui::Listening>().on_dismiss(move || listening.unwrap().global::<ui::Listening>().set_page("".into()));
             let recap = ctl.ui.as_weak();
             ctl.ui.global::<ui::App>().on_recap_later(move || recap.unwrap().global::<ui::App>().set_recap_open(false));
+            install(&ctl.ui);
             ctl.ui.window().set_size(slint::LogicalSize::new(width, height));
             ctl.ui.show().unwrap();
             ctl.ui.global::<ui::App>().set_signed_in(true);
@@ -54,7 +115,7 @@ mod tests {
             shown
         }
 
-        fn settle(&self) {
+        pub(super) fn settle(&self) {
             for _ in 0..4 {
                 slint::platform::update_timers_and_animations();
                 self.ctl.ui.window().take_snapshot().unwrap();
@@ -62,7 +123,7 @@ mod tests {
         }
 
         /// A key as the window gets it: the rule first, then the key itself.
-        fn key(&self, text: impl Into<slint::SharedString>) {
+        pub(super) fn key(&self, text: impl Into<slint::SharedString>) {
             let text = text.into();
             key_comes(&self.ctl.ui);
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -70,14 +131,14 @@ mod tests {
             self.settle();
         }
 
-        fn click(&self, x: f32, y: f32) {
+        pub(super) fn click(&self, x: f32, y: f32) {
             let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
             self.ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
             self.ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
             self.settle();
         }
 
-        fn picture(&self, name: &str) {
+        pub(super) fn picture(&self, name: &str) {
             let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") else { return };
             self.settle();
             let picture = self.ctl.ui.window().take_snapshot().unwrap();
@@ -92,6 +153,10 @@ mod tests {
         fn shortcuts_work(&self, what: &str) {
             self.settle();
             assert!(self.lost(), "{what}: something still had the keyboard, so this shows nothing");
+            self.shortcuts_are_there(what);
+        }
+
+        fn shortcuts_are_there(&self, what: &str) {
             let (app, before) = (self.ctl.ui.global::<ui::App>(), self.plays.get());
             self.key(" ");
             assert_eq!(self.plays.get(), before + 1, "{what}: the first key was lost");
@@ -161,7 +226,8 @@ mod tests {
             shown.key(Key::Return);
         }
         assert!(!app.get_recap_open(), "Later was not reached");
-        shown.shortcuts_work("the recap notice");
+        // (It gives the keyboard back itself since C100.)
+        shown.shortcuts_are_there("the recap notice");
 
         // A field of Settings, and another of its tabs chosen with the mouse.
         app.set_route("settings".into());
@@ -186,7 +252,7 @@ mod tests {
         shown.shortcuts_work("the password form");
     }
 
-    /// What has the keyboard keeps it: the search box, and a button of Settings.
+    /// What has the keyboard keeps it: the search box, here.
     #[test]
     fn nothing_that_has_the_keyboard_loses_it_to_a_key() {
         let _loop = crate::controller::test_loop::take();

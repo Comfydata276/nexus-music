@@ -846,6 +846,7 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));
     app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));
     held::install(ui);
+    crate::keyboard::install(ui);
     // C54: the one row opens the form of the notice core's state says (the row's own words say
     // the same): with Later and Accept while not accepted, the accepted text with Done once it is.
     let weak = ui.as_weak();
@@ -2383,7 +2384,7 @@ mod tests {
         assert!(!recap.contains("show-recording"), "{recap}");
         // The notice OK'd at sign-in, under the name it had there.
         let app = include_str!("../../ui/app.slint");
-        assert!(app.contains("heading: \"What your Nexus server records\";"));
+        assert!(app.contains("? \"What your Nexus server records\" :"));
         let older = setting_row(pages, "What your Nexus server records");
         assert!(older.contains("clicked => { Listening.show-recording(); }"), "{older}");
         // One row leads to each; no second recap row on the Account page.
@@ -2396,7 +2397,6 @@ mod tests {
         assert!(listening.contains("Listening.page == \"recap\" ? \"What this server records\""));
         assert!(listening.contains("Listening.page == \"recording\" ? \"What your Nexus server records\""));
         assert!(listening.contains("text: Listening.page == \"recap\" ? Listening.recap-accepted : Listening.recording-notice;"));
-        assert!(app.contains("if Listening.page == \"recording\" || Listening.page == \"recap\": ListeningOverlay { }"));
     }
 
     // C54: the accepted text is set only from core's Accepted, and a "recap" page left open

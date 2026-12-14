@@ -27,18 +27,24 @@ component ListeningText inherits Text {
 
 export component ListeningOverlay inherits Rectangle {
     background: #000000a6;
-    callback focus-password();
-    focus-password => { password-input.focus(); }
+    // To the password's field, or on a page that is only read to none of its buttons yet.
+    callback take-keys();
+    take-keys => {
+        if Listening.page == "delete" { password-input.focus(); } else { modal-keys.focus(); }
+    }
 
-    // Only the sheet's own actions may dismiss a typed password.
-    TouchArea { }
+    TouchArea {
+        scroll-event => { return accept; }
+    }
 
-    FocusScope {
+    // The keyboard is the sheet's own (C100): Tab goes round it, Escape is "Done" or "Cancel".
+    modal-keys := FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape && Listening.page == "delete" {
-                return accept;
+            // Only the sheet's own actions may dismiss a typed password.
+            if event.text == Key.Escape && (Listening.page != "delete" || (!Listening.busy && sheet.password == "")) {
+                Listening.dismiss();
             }
-            return reject;
+            return event.text == Key.Tab || event.text == Key.Backtab ? reject : accept;
         }
 
         sheet := Rectangle {
@@ -126,6 +132,7 @@ export component ListeningOverlay inherits Rectangle {
 
                     if Listening.page != "delete": TextButton {
                         text: "Done";
+                        keyboard: true;
                         primary: true;
                         clicked => { Listening.dismiss(); }
                     }

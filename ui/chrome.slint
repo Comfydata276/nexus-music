@@ -455,13 +455,16 @@ export component TopBar inherits Rectangle {
     property <int> focus-request: App.search-focus;
     changed focus-request => { search.focus(); }
     height: 60px;
+    // What the bar has of the signed-in window's; with the sign-in form over the window it is
+    // only how the window is moved and closed (C100).
+    property <bool> in-use: App.signed-in && !App.show-sign-in;
 
     // Where the controls are, so the rest of the bar can be treated as the title bar.
-    property <length> nav-right: App.signed-in ? 112px : 0px;
+    property <length> nav-right: root.in-use ? 112px : 0px;
     property <length> buttons-width: App.custom-frame ? 3 * 48px : 0px;
-    property <length> pill-width: App.signed-in && App.offline ? offline-label.preferred-width + 24px + 8px : 0px;
-    property <length> controls-left: self.width - self.buttons-width - (App.signed-in ? 56px : 0px) - self.pill-width;
-    out property <length> search-width: !App.signed-in ? 0px
+    property <length> pill-width: root.in-use && App.offline ? offline-label.preferred-width + 24px + 8px : 0px;
+    property <length> controls-left: self.width - self.buttons-width - (root.in-use ? 56px : 0px) - self.pill-width;
+    out property <length> search-width: !root.in-use ? 0px
         : clamp(self.width - 2 * max(self.nav-right, self.width - self.controls-left) - 48px, 160px, 520px);
     out property <length> search-x: (self.width - self.search-width) / 2;
     // The search box has the keyboard, with a list under it or not.
@@ -475,7 +478,7 @@ export component TopBar inherits Rectangle {
     changed controls-left => { self.report(); }
     changed search-width => { self.report(); }
 
-    if App.signed-in: HorizontalLayout {
+    if root.in-use: HorizontalLayout {
         x: 16px;
         width: 92px;
         spacing: 8px;
@@ -509,7 +512,7 @@ export component TopBar inherits Rectangle {
     }
 
     Rectangle {
-        visible: App.signed-in;
+        visible: root.in-use;
         x: root.search-x;
         y: (parent.height - self.height) / 2;
         width: root.search-width;
@@ -620,7 +623,7 @@ export component TopBar inherits Rectangle {
 
     // The offline chip: it says why only downloads play, and opens what can be done about it.
     offline-chip := Rectangle {
-        visible: App.signed-in && App.offline;
+        visible: root.in-use && App.offline;
         x: root.controls-left;
         y: (parent.height - self.height) / 2;
         height: 28px;
@@ -661,7 +664,7 @@ export component TopBar inherits Rectangle {
         }
     }
 
-    if App.signed-in: cog := IconButton {
+    if root.in-use: cog := IconButton {
         x: root.width - root.buttons-width - 48px;
         y: (parent.height - self.height) / 2;
         width: 40px;

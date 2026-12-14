@@ -175,6 +175,7 @@ export component PromptOverlay inherits Rectangle {
                 Prompt.dismissed();
                 return accept;
             }
+            // (Any other question's buttons, and its field, are gone round by Tab as they stand.)
             if Prompt.danger {
                 if event.text == Key.Tab || event.text == Key.Backtab {
                     root.confirm-selected = !root.confirm-selected;
@@ -248,12 +249,14 @@ export component PromptOverlay inherits Rectangle {
 
                     // Something that's only there to be read has one button, to close it.
                     if Prompt.cancel-label != "": TextButton {
+                        keyboard: !Prompt.danger;
                         text: Prompt.cancel-label;
                         dialog-focus: Prompt.danger && !root.confirm-selected && modal-keys.has-focus;
                         clicked => { Prompt.cancelled(); }
                     }
 
                     TextButton {
+                        keyboard: !Prompt.danger;
                         text: Prompt.confirm-label;
                         primary: !Prompt.danger;
                         danger: Prompt.danger;
@@ -269,8 +272,21 @@ export component PromptOverlay inherits Rectangle {
 
 // What the Nexus server records (design 13.6), as its admin or the server asks a person to be
 // told: the whole of it, scrolling if it is long, until the person presses OK. Nothing else
-// (a click outside, a time) marks it seen (W7c item 10).
+// (a click outside, a time, Escape) marks it seen (W7c item 10). One that can be put off has
+// "Later", and Escape is that. It has the keyboard to itself (C100): Tab goes round its buttons,
+// and starts on none of them, so a key meant for the window behind answers nothing.
 export component NoticeOverlay inherits Rectangle {
+    // Which notice this is: another one in its place starts as if it had just come up.
+    in property <string> which;
+    changed which => {
+        // (None: it is put away, and the keyboard is the window's again.)
+        if self.which != "" {
+            notice-scroll.content-y = 0;
+            modal-keys.focus();
+        }
+    }
+    callback take-keys();
+    take-keys => { modal-keys.focus(); }
     in property <string> heading;
     in property <string> message;
     in property <bool> deferrable;
@@ -283,7 +299,17 @@ export component NoticeOverlay inherits Rectangle {
     background: #000000a6;
 
     // Taken here: nothing behind it is pressed, and a click outside does not close it.
-    TouchArea { }
+    TouchArea {
+        scroll-event => { return accept; }
+    }
+
+    modal-keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && root.deferrable {
+                root.later();
+            }
+            return event.text == Key.Tab || event.text == Key.Backtab ? reject : accept;
+        }
 
     box := Rectangle {
         width: min(root.deferrable ? 680px : 520px, root.width - 32px);
@@ -345,14 +371,19 @@ export component NoticeOverlay inherits Rectangle {
                 }
                 TextButton {
                     horizontal-stretch: 0;
-                    keyboard: root.deferrable;
+                    keyboard: true;
                     text: root.deferrable ? "Accept" : "OK";
                     enabled: !root.accepting;
                     primary: true;
-                    clicked => { root.seen(); }
+                    clicked => {
+                        // Read and done with: the next one is not answered by the same key.
+                        if !root.deferrable { modal-keys.focus(); }
+                        root.seen();
+                    }
                 }
             }
         }
+    }
     }
 }
 
