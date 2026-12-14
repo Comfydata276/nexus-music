@@ -245,10 +245,19 @@ have the listening history of a person who **deleted their listening data after 
 server does not give it back by itself, and does not delete it either: it holds it. How many accounts
 that is stands in the log's line above, and in what `put-back` prints: "… accounts' listening data is
 held until each person answers". (0 is the usual number, and then there is nothing to do.) For each of
-those people, and nobody else, **new plays are refused and their history can't be read**, though music
-plays as ever. No app has the question to answer yet. What works today: that person signs in, and
-**deletes their listening data once more** (Windows: Settings, Account, "Delete history…"). The old
-history is gone for good then, and what they play from there on is recorded.
+those people, and nobody else, **new plays wait on their device and their history can't be read**, though
+music plays as ever. **That person is the only one who can answer**: no admin can, and no command of this
+server does it for them.
+
+- **The Windows app made with this server, or a later one**, asks them once they have signed in again:
+  "Your server was put back to an older copy, which has listening history you had deleted. Keep it, or
+  delete it again?" With "Later" it asks again at its next start, and "Your stats" leads to the question
+  meanwhile. "Delete it again" wants their Nexus password. What they played since goes into their history
+  after either answer.
+- **An older app has no such question, and cannot delete the history again either**: its "Delete
+  history…" reads the history first, which is refused, and says that the server couldn't complete it.
+  The person needs the newer Windows app once; the answer is for the account, so it then holds for
+  every device they have.
 
 ## Setting it up beside the proxy
 
