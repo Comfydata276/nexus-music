@@ -20,7 +20,8 @@ impl Controller {
         self.asked_place.take();
         self.asked_wait.start(slint::TimerMode::SingleShot, FIRST_WAIT, || {
             super::with(|ctl| {
-                if ctl.asked_for.borrow_mut().waited() {
+                // (Left meanwhile: the next opening has a second of its own.)
+                if ctl.current_route() == Some(Route::Requests) && ctl.asked_for.borrow_mut().waited() {
                     ctl.draw_known();
                 }
             });
@@ -381,6 +382,26 @@ mod tests {
         let took = began.elapsed().as_millis();
         assert!(took >= 900, "drawn after {took} ms, with no answer of Lidarr's");
         assert_eq!((page.rows().len(), page.arrived().len(), page.words().as_str()), (1, 2, ""));
+    }
+
+    /// Left within the first second, before Lidarr has answered, and opened again after it: as
+    /// the first opening. The second that began then does not go on without the page.
+    #[test]
+    fn a_first_opening_left_within_its_second_is_not_over() {
+        let _loop = crate::controller::test_loop::take();
+        let page = Page::new("nexus-c100-left");
+        page.history(vec![asked(3), here(2)]);
+        page.leave();
+        let began = Instant::now();
+        while began.elapsed().as_millis() < 1300 {
+            page.settle();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        page.open(Some(ON));
+        assert_eq!((page.rows(), page.arrived(), page.words().as_str()), (vec![], vec![], "Checking requests…"));
+        page.lidarr(vec![coming(2, Some(40))]);
+        page.history(vec![asked(3), here(2)]);
+        assert_eq!((page.rows().len(), page.arrived().len()), (2, 0));
     }
 
     /// Left within the first second and opened again, and then it cannot be read: that is what
