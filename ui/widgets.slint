@@ -702,7 +702,7 @@ export component Field inherits Rectangle {
     property <bool> revealed;
     property <int> wipe: App.form-wipe;
     changed input-focus => {
-        Held.field-has-keys = self.input-focus;
+        Held.fields-with-keys = self.input-focus ? Held.fields-with-keys + 1 : max(0, Held.fields-with-keys - 1);
         if !self.input-focus { self.revealed = false; }
     }
     property <bool> input-focus: input.has-focus;

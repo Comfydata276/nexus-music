@@ -269,6 +269,25 @@ mod tests {
             shown.click(1000.0, 433.0);
             shown.key("w");
         }
+
+        // From one field to another is not left: the form that changes the password.
+        app.set_route("settings".into());
+        leave();
+        shown.click(1036.0, 361.0);
+        shown.picture("held-settings-fields");
+        for y in [455.0, 530.0, 455.0] {
+            shown.click(500.0, y);
+            held.set_ask(true);
+            assert!(!shown.up(), "over the field at {y}");
+            shown.key(Key::Tab);
+            assert!(!shown.up(), "from the field at {y} by Tab");
+            held.set_ask(false);
+            shown.settle();
+        }
+        shown.picture("held-settings-fields-after");
+        held.set_ask(true);
+        shown.click(1036.0, 361.0);
+        assert!(shown.up(), "not after the form was put away");
     }
 
     /// Every word and button in sight at the sizes a laptop has, each reached and pressed by
