@@ -3205,8 +3205,10 @@ impl Job {
                 let records = recovered_asks(asked, artist, &current, &self.plan.placements)?;
                 let mut search = Vec::new();
                 for now in current.iter().filter(|now| albums.iter().any(|album| i64::from(album.id) == now.id)) {
-                    let before = self.plan.placements.iter().find(|before| before.release == now.album);
-                    if searches::due(now, before)? { search.push(now.id); }
+                    // One that was wanted or there when the request had its turn isn't among
+                    // these: it was neither marked nor searched for.
+                    let Some(before) = self.plan.placements.iter().find(|before| before.release == now.album) else { continue };
+                    if searches::due(now, Some(before))? { search.push(now.id); }
                 }
                 Ok(((Completed::Wanted, records, None), (!search.is_empty()).then_some(SearchFor::Albums(search))))
             }

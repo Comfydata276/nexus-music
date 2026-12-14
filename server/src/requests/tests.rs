@@ -296,6 +296,8 @@ struct LidarrState {
     long_artist_cover: Option<(String, String)>,
     mutation_delay_ms: u64,
     extra_albums: Vec<(i64, String, String, bool)>,
+    /// Albums Lidarr has files of.
+    held: Vec<i64>,
     many_artists: Vec<(i64, String, String, i64, String, String, bool)>,
     new_artist_albums: Option<(bool, Vec<(i64, String, String, bool)>)>,
     /// An album of the new artist that Lidarr lists, wanted, once all of theirs is asked for.
@@ -517,6 +519,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
         r["foreignAlbumId"] = json!(mbid);
         r["artistId"] = json!(artist_id);
         r["artist"] = artist_obj.clone();
+        r["statistics"]["trackFileCount"] = json!(u8::from(state.held.contains(&id)));
         r
     };
     let cinder_artist = |added: bool| json!({
