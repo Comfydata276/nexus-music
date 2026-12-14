@@ -155,7 +155,8 @@ impl Drop for PageRead {
         self.steps.whole(self.what.words(), took, went);
         let lines = std::mem::take(&mut *lock(&self.parts));
         let quick = ok && took < self.what.slow();
-        for line in &lines[if quick { lines.len() - 1 } else { 0 }..] {
+        // Saturating: this runs as an answer leaves, where nothing may panic.
+        for line in lines.iter().skip(if quick { lines.len().saturating_sub(1) } else { 0 }) {
             (self.say)(line);
         }
         let (service, what, say) = (Arc::downgrade(&self.service), self.what, self.say.clone());
