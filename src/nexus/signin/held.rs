@@ -243,8 +243,9 @@ mod tests {
         let page = crate::pages::stats_page(0, None, words::HELD_STATS, None, &[]);
         assert_eq!((page.notice.as_str(), page.notice_action.as_str(), page.empty.as_str()), (words::HELD_STATS, words::HELD_ANSWER, ""));
         let controller = include_str!("../../controller.rs");
-        assert!(controller.contains("Some(Route::Stats(_)) => crate::nexus::open_held_question(),"));
+        assert!(controller.contains("Some(Route::Stats(_)) => crate::listening::answer_held(),"));
         let listening = include_str!("../../listening.rs");
+        assert!(listening.contains("pub(crate) fn answer_held() {\n    crate::nexus::open_held_question();"));
         assert!(listening.contains("if HELD.get() { return crate::nexus::open_held_question(); }"), "Settings' Delete leads there too");
     }
 }
