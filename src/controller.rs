@@ -611,6 +611,8 @@ pub struct Controller {
     import_missing: RefCell<Vec<crate::import::Wanted>>,
     /// The same songs with the playlist each belongs in: (album, the song for that playlist).
     import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
+    /// The copy of the library and the artist whose page could not be brought up to it (C98).
+    arrived_in_vain: RefCell<Option<(u64, String)>>,
     /// What the Requests page knows and is reading (C98).
     asked_for: RefCell<nexus_core::requests::AskedFor>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
@@ -835,6 +837,7 @@ impl Controller {
             import_report: RefCell::new(None),
             import_missing: RefCell::default(),
             import_fills: RefCell::default(),
+            arrived_in_vain: Default::default(),
             asked_for: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
@@ -3031,6 +3034,7 @@ impl Controller {
             }).unwrap_or_default();
             post(move |ctl| {
                 ctl.library_busy.set(false);
+                ctl.look_for_arrived_albums();
                 if arrived.is_empty() {
                     return;
                 }
@@ -3044,6 +3048,40 @@ impl Controller {
                 }
             });
         });
+    }
+
+    /// C98: an album that came in while its artist's page is open goes to the albums there by
+    /// itself. Looked at whenever this PC's copy of the library has been (once a minute while
+    /// Requests is on): only when the copy has an album the page still says is missing is the
+    /// artist asked of the music server, once, and nothing of Lidarr.
+    fn look_for_arrived_albums(self: &Rc<Self>) {
+        let Some(Route::Artist(id)) = self.current_route() else { return };
+        let Some((number, index)) = crate::search::numbered() else { return };
+        let shows = { let id = id.clone(); move |page: &PageData| page.tracks_route == format!("artist-songs:{id}") };
+        let seen = (number, id.clone());
+        if !shows(&self.page.borrow()) || !pages::an_album_came_in(&self.page.borrow(), index.as_ref())
+            || self.arrived_in_vain.borrow().as_ref() == Some(&seen)
+        {
+            return;
+        }
+        let route = Route::Artist(id);
+        let key = route.cache_key();
+        self.request(
+            move |client| pages::load(client, &route),
+            move |ctl, now| {
+                let Ok(now) = now else { return };
+                if now.local || !shows(&ctl.page.borrow()) {
+                    return;
+                }
+                let page = pages::with_library_albums(&ctl.page.borrow(), now);
+                // (The server does not list it under this artist: not asked again for this copy.)
+                if pages::an_album_came_in(&page, index.as_ref()) {
+                    ctl.arrived_in_vain.replace(Some(seen));
+                }
+                ctl.remember(&key, Instant::now(), page.clone());
+                ctl.apply_if_changed(page);
+            },
+        );
     }
 
     /// Looks up what's being typed in the search box and offers the best few matches.
@@ -3692,6 +3730,7 @@ impl Controller {
                 note_search_results(search_ticket, &data);
                 self.apply_page(data, scroll);
                 if age < FRESH_FOR {
+                    self.look_for_arrived_albums();
                     return;
                 }
                 true
@@ -6607,6 +6646,63 @@ mod artist_revisit {
         assert_eq!(view.get_tracks_route(), "artist-songs:art");
         assert!(view.get_tracks_title().is_empty());
         ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// C98: the copy of the library has an album the open page says is missing: the page is
+    /// brought up to it by one question to the music server, none to Lidarr, in one step.
+    #[test]
+    fn an_album_that_came_in_goes_to_the_albums_of_the_open_page_by_itself() {
+        let event_loop = test_loop::take();
+        let enter = |albums: &[(&str, &str)]| {
+            let scene = albums.iter().fold(crate::pins::Scene::new(), |scene, (id, title)| scene.album(id, title, "Slow Signal"));
+            scene.enter_in(&event_loop);
+        };
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let server = fake::server(move |target, _, stream| {
+            heard.lock().unwrap().push(target.split('?').next().unwrap().to_string());
+            fake::ok(stream, r#""artist":{"id":"art","name":"Slow Signal","album":[
+                {"id":"a1","name":"Long Hours","artist":"Slow Signal","artistId":"art","year":2020},
+                {"id":"a2","name":"Tides","artist":"Slow Signal","artistId":"art","year":2021}]}"#);
+        });
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-arrival")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Artist("art".into()), scroll: 0. });
+        let card = |kind: Kind, id: &str, title: &str| CardData { kind, id: id.into(), title: title.into(), ..Default::default() };
+        ctl.apply_page(PageData {
+            label: "Artist".into(), title: "Slow Signal".into(), about: "Who they are".into(), tracks_route: "artist-songs:art".into(),
+            shelves: vec![
+                ShelfData { title: "Albums".into(), cards: vec![card(Kind::Album, "a1", "Long Hours")], ..Default::default() },
+                ShelfData { title: pages::NOT_HERE.into(), cards: vec![card(Kind::Request, "m1", "Sky"), card(Kind::Request, "m2", "Tides")], ..Default::default() },
+            ],
+            ..Default::default()
+        }, 0.);
+        let shown = || ctl.page.borrow().shelves.iter().map(|shelf| {
+            format!("{}: {}", shelf.title, shelf.cards.iter().map(|card| card.title.as_str()).collect::<Vec<_>>().join(", "))
+        }).collect::<Vec<_>>();
+
+        enter(&[("a1", "Long Hours")]);
+        ctl.look_for_arrived_albums();
+        assert!(event_loop.jobs.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(asked.lock().unwrap().is_empty(), "nothing came in: nothing is asked");
+
+        enter(&[("a1", "Long Hours"), ("a2", "Tides")]);
+        ctl.look_for_arrived_albums();
+        event_loop.jobs.recv_timeout(Duration::from_secs(10)).expect("the artist as they are now")();
+        assert_eq!(shown(), ["Albums: Tides, Long Hours", "Not in your library: Sky"]);
+        assert_eq!(ctl.page.borrow().about, "Who they are");
+        ctl.look_for_arrived_albums();
+        // One the server does not list under this artist is asked about once for a copy.
+        enter(&[("a1", "Long Hours"), ("a2", "Tides"), ("a3", "Sky")]);
+        for _ in 0..2 {
+            ctl.look_for_arrived_albums();
+            while let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(500)) { job(); }
+        }
+        assert_eq!(*asked.lock().unwrap(), ["/rest/getArtist", "/rest/getArtist"]);
+        ctl.release_test_window();
+        drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
     }
 

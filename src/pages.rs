@@ -1452,11 +1452,36 @@ fn artist_offline(index: Option<&crate::search::Index>, downloads: &[Song], id: 
     }
 }
 
+/// The shelf of what an artist made that the library has not.
+pub(crate) const NOT_HERE: &str = "Not in your library";
+
 impl PageData {
     pub(crate) fn has_artist_album(&self, title: &str) -> bool {
         self.shelves.iter().flat_map(|s| &s.cards)
             .any(|card| card.kind == Kind::Album && crate::musicbrainz::same_words(&card.title, title))
     }
+}
+
+/// Whether the library now has an album this artist's page still shows as not in it (C98).
+pub(crate) fn an_album_came_in(page: &PageData, library: &dyn nexus_core::requests::Library) -> bool {
+    let offered: Vec<&str> = page.shelves.iter().filter(|shelf| shelf.title == NOT_HERE).flat_map(|shelf| &shelf.cards).map(|card| card.title.as_str()).collect();
+    let listed: Vec<&str> = page.shelves.iter().flat_map(|shelf| &shelf.cards).filter(|card| card.kind == Kind::Album).map(|card| card.id.as_str()).collect();
+    !page.local && nexus_core::requests::came_in(library, &page.title, &offered, &listed)
+}
+
+/// An artist's page with the albums the library has now, as `now` gives them, and everything
+/// else on it left as it is: an album that came in goes from one shelf to the other in one step.
+pub(crate) fn with_library_albums(page: &PageData, now: PageData) -> PageData {
+    let mut shown = page.clone();
+    let rest = std::mem::take(&mut shown.shelves).into_iter().filter(|shelf| !matches!(shelf.title.as_str(), "Albums" | "Singles and EPs")).map(|mut shelf| {
+        if shelf.title == NOT_HERE {
+            shelf.cards.retain(|card| !now.has_artist_album(&card.title));
+        }
+        shelf
+    }).filter(|shelf| !shelf.cards.is_empty()).collect::<Vec<_>>();
+    shown.shelves = now.shelves.into_iter().chain(rest).collect();
+    (shown.meta, shown.can_play, shown.play) = (now.meta, now.can_play, now.play);
+    shown
 }
 
 /// Popular songs, biography and (with requests on) missing albums. The server gets popular
@@ -1731,6 +1756,48 @@ mod tests {
         assert!(asked_for_page(12, &known).is_none());
         let _ = known.pending(12, Ok(Vec::new()), true);
         assert_eq!(asked_for_page(12, &known).unwrap().empty, nexus_core::nexus::requests::APP_EMPTY);
+    }
+
+    /// C98: the album goes from "Not in your library" to "Albums" in one step, and nothing
+    /// else on the page changes.
+    #[test]
+    fn c98_an_album_that_came_in_goes_to_the_albums_and_the_rest_stays() {
+        let card = |kind: Kind, id: &str, title: &str| CardData { kind, id: id.into(), title: title.into(), ..Default::default() };
+        let shelf = |title: &str, cards: Vec<CardData>| ShelfData { title: title.into(), cards, ..Default::default() };
+        let page = PageData {
+            title: "Slow Signal".into(), meta: "1 album".into(), about: "Who they are".into(), tracks_title: "Popular".into(),
+            songs: vec![Song { id: "s".into(), ..Default::default() }],
+            shelves: vec![
+                shelf("Albums", vec![card(Kind::Album, "a1", "Long Hours")]),
+                shelf("Singles and EPs", vec![card(Kind::Album, "a0", "First")]),
+                shelf(NOT_HERE, vec![card(Kind::Request, "m1", "Sky"), card(Kind::Request, "m2", "Tides")]),
+            ],
+            ..Default::default()
+        };
+        let album = |id: &str, title: &str| nexus_core::requests::LibraryAlbum { id: id.into(), title: title.into(), artist: "Slow Signal".into(), ..Default::default() };
+        let mut library = nexus_core::requests::Snapshot { albums: vec![album("a1", "Long Hours"), album("a0", "First")], ..Default::default() };
+        assert!(!an_album_came_in(&page, &library));
+        library.albums.push(album("a2", "Tides"));
+        assert!(an_album_came_in(&page, &library));
+
+        let now = PageData {
+            title: "Slow Signal".into(), meta: "2 albums".into(), can_play: true, play: PlaySource::Albums(vec!["a2".into(), "a1".into()]),
+            shelves: vec![
+                shelf("Albums", vec![card(Kind::Album, "a2", "Tides"), card(Kind::Album, "a1", "Long Hours")]),
+                shelf("Singles and EPs", vec![card(Kind::Album, "a0", "First")]),
+            ],
+            ..Default::default()
+        };
+        let shown = with_library_albums(&page, now.clone());
+        assert!(!an_album_came_in(&shown, &library));
+        let mut rest = shown.shelves.clone();
+        assert_eq!(rest.pop(), Some(shelf(NOT_HERE, vec![card(Kind::Request, "m1", "Sky")])));
+        assert_eq!(rest, now.shelves);
+        assert_eq!((shown.about, shown.songs, shown.tracks_title, shown.meta, shown.play), (page.about.clone(), page.songs.clone(), page.tracks_title.clone(), now.meta, now.play.clone()));
+        // The last one: the shelf goes with it. None of it on a page made while out of reach.
+        let last = PageData { shelves: vec![shelf(NOT_HERE, vec![card(Kind::Request, "m2", "Tides")])], ..page.clone() };
+        assert_eq!(with_library_albums(&last, PageData { shelves: rest.clone(), ..Default::default() }).shelves, rest);
+        assert!(!an_album_came_in(&PageData { local: true, ..page }, &library));
     }
 
     #[test]

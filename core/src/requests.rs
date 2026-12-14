@@ -149,6 +149,16 @@ pub trait Library: Send + Sync {
     }
 }
 
+/// Whether the library has an album by `artist` that an open page of theirs still offers as
+/// not in it (C98): one of the titles `offered`, by an album that is not among the ones the
+/// page lists (`listed`, the library's ids).
+pub fn came_in(library: &dyn Library, artist: &str, offered: &[&str], listed: &[&str]) -> bool {
+    !offered.is_empty()
+        && library.albums().any(|album| {
+            !listed.contains(&album.id) && offered.iter().any(|title| same_words(album.title, title)) && same_artist(album.artist, artist)
+        })
+}
+
 /// The library as it is now: each call gives the app's copy at that moment (see `Library`).
 pub type CurrentLibrary<'a> = &'a dyn Fn() -> std::sync::Arc<dyn Library>;
 
@@ -1039,6 +1049,18 @@ pub fn count(n: usize, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::lidarr::Lidarr;
+
+    #[test]
+    fn an_album_came_in_once_the_library_has_one_the_page_offers_and_does_not_list() {
+        let album = |id: &str, title: &str, artist: &str| LibraryAlbum { id: id.into(), title: title.into(), artist: artist.into(), ..Default::default() };
+        let library = Snapshot { albums: vec![album("a1", "Long Hours", "Slow Signal"), album("a2", "Tides", "Slow Signal"), album("b1", "Echo", "Finch")], ..Default::default() };
+        let came = |offered: &[&str], listed: &[&str]| came_in(&library, "slow signal", offered, listed);
+        assert!(came(&["Sky", "TIDES"], &["a1"]));
+        assert!(!came(&["Sky"], &["a1"]), "still to come");
+        assert!(!came(&["Sky", "Tides"], &["a1", "a2"]), "listed already");
+        assert!(!came(&["Echo"], &["a1"]), "another artist's of that name");
+        assert!(!came(&[], &[]));
+    }
 
     #[test]
     fn a_request_by_itself_writes_its_way_back_down_before_lidarr_is_changed() {
