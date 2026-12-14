@@ -181,6 +181,18 @@ whether the album is on Lidarr's list and then at Lidarr's own list of jobs, and
 only if it isn't among them. If the jobs can't be read it sends nothing: it waits for Lidarr like
 any other request, up to three times, and then says that Lidarr is not available, with the album
 on the list. What has been taken off the list meanwhile is not searched for.
+An import has that for each album it marks itself; with an artist it adds, Lidarr is told in the one
+call to add them, mark the albums and search for them. (If the jobs can't be read, the import goes
+back in line, up to 30 times without getting any further.)
+
+An import that was cut short, by the server stopping or by Lidarr not answering once, goes on where
+it was. What it had not asked for yet is asked for now. An artist it had given Lidarr is not given
+again, and is waited for, after the rest has been asked for: nothing of theirs has failed while
+Lidarr has a job queued or under way that names the artist or reads every artist in. An album has failed once Lidarr has had no such job for ten seconds, lists other albums of the
+artist and not this one, and still has none at a last look; or if Lidarr has listed nothing at all
+of theirs ten minutes after that; or if it still does not have the artist after a minute. If nothing
+moves at Lidarr for half an hour, the import ends, as any other.
+
 (Lidarr forgets a job about five minutes after it has ended. If it was away for longer just after
 it took a search, it can be told to search for that album once more, which does no harm.)
 

@@ -265,3 +265,25 @@ fn s19c_what_is_there_and_what_was_there_before_say_whether_a_search_is_due() {
         assert_eq!(due(&is, was.as_ref()), says, "{is:?} {was:?}");
     }
 }
+
+/// What was wanted or there already when they were chosen is neither marked nor searched for
+/// by this request, and says nothing about it.
+#[test]
+fn s19d_chosen_releases_that_were_there_or_wanted_already_do_not_hinder_the_rest() {
+    for name in ["held", "wanted"] {
+        let lidarr = MockLidarr::start();
+        let (mut server, member, _) = started_child(&lidarr, &format!("s19d-chosen-{name}"));
+        {
+            let mut state = lock(&lidarr.state);
+            if name == "held" { state.held = vec![101] } else { state.extra_albums[0].3 = true }
+        }
+        let Change::Want { artist, .. } = chosen(&server, &member) else { unreachable!() };
+        let Answer::Listed { releases, .. } = server.call(&member, Call::Listed { artist: artist.id, after: None }) else { panic!("no list") };
+        let albums: Vec<_> = releases.iter().map(|row| wire::AlbumTarget { id: row.id, release: row.album.clone() }).collect();
+        assert_eq!(albums.len(), 2);
+        let job = stopped_at(&lidarr, &mut server, &member, Change::Want { artist, albums }, MARK, || {});
+        assert_eq!(server.outcome(&member, job), Ok(Completed::Wanted), "{name}");
+        assert_eq!(searched(&lidarr), [album_search(9)], "{name}");
+        assert_eq!(writes(&lidarr).iter().filter(|call| *call == MARKED).count(), 1);
+    }
+}
