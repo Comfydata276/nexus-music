@@ -140,6 +140,9 @@ export struct PasswordMatch {
     words: string,
 }
 
+// Where in the window the mouse was pressed, as far as the keys go (src/keyboard.rs).
+export enum PressedIn { elsewhere, page, queue }
+
 export global App {
     pure callback password-prefix(string, int) -> string;
     pure callback confirm-password(string, string) -> PasswordMatch;
@@ -280,7 +283,8 @@ export global App {
     callback set-queue-open(open: bool);
     // Which tab the queue panel shows: 0 the queue, 1 recently played.
     in-out property <int> queue-tab;
-    // The arrow keys act on the queue panel instead of the page.
+    // The arrow keys act on the queue panel instead of the page: after a press in it, or the key
+    // that flips (src/keyboard.rs).
     in-out property <bool> keys-in-queue;
     // Bumped to move keyboard focus into the search box.
     in-out property <int> search-focus;
@@ -655,6 +659,8 @@ export global Player {
     callback seek-by(seconds: float);
     // The row of the queue panel the keyboard is on, -1 for none.
     in-out property <int> queue-cursor: -1;
+    // It was put there by the mouse: the list is not moved under the pointer to show all of it.
+    in-out property <bool> queue-cursor-pressed;
     callback queue-remove(index: int);
     callback toggle-shuffle();
     callback cycle-repeat();

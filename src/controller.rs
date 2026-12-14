@@ -517,6 +517,9 @@ pub struct Controller {
     /// on that song wherever the list has moved it, or (a reorder) on nothing.
     drag_from: RefCell<Option<(String, usize)>>,
     pub queue_model: Rc<VecModel<ui::Track>>,
+    /// This PC's queue as `sync_queue` last showed it, from the song that plays: each song's id
+    /// as a number, to see where the keyboard's song has gone (C101).
+    pub queue_shown: RefCell<Vec<u64>>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
     /// Which rows of the song list on screen show each song, so one song's rows can be
@@ -796,6 +799,7 @@ impl Controller {
             selection_cursor: Cell::new(None),
             drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
+            queue_shown: RefCell::default(),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
@@ -3656,6 +3660,9 @@ impl Controller {
             if !force {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }
+        }
+        if !force {
+            crate::keyboard::page_opened(&self.ui);
         }
 
         let view = self.ui.global::<ui::View>();

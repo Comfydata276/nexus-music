@@ -1,4 +1,4 @@
-//! Where a key goes (C99, C100).
+//! Where a key goes (C99, C100, C101).
 //!
 //! Slint gives the keyboard to nothing when the element that had it is removed (a form put
 //! away, a notice answered, another tab of Settings) and tells nobody; from then on every key
@@ -6,9 +6,14 @@
 //! the window's own shortcuts. And while a notice, a sheet or a question is over the window, a
 //! key is for that: whatever behind it has come by the keyboard meanwhile loses it again. One
 //! rule, here, for whatever had it: no page needs its own.
+//!
+//! The arrows, Return and Delete are for one of two lists, the page's or the queue's: the one
+//! that was pressed last (`core::queue_keys` says which). A press is asked about here, before
+//! the window has it, as a key is; a row of the queue then takes the keyboard itself.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use nexus_core::queue_keys::{Keys, Pressed};
 use slint::ComponentHandle;
 use slint::private_unstable_api::re_exports::{FocusReason, ItemRc, ItemTreeRc, ItemWeak, WindowInner, WindowKind};
 
@@ -19,6 +24,7 @@ use crate::ui;
 
 /// A key is about to come to the window.
 pub fn key_comes(ui: &ui::MainWindow) {
+    BY_MOUSE.set(false);
     let window = WindowInner::from_pub(ui.window());
     // (The name a button shows under the pointer is in that list too, and takes no keys.)
     let on_top = window.active_popups().iter().rev()
@@ -34,6 +40,39 @@ pub fn key_comes(ui: &ui::MainWindow) {
     // The first in it that takes keys: the box itself, on none of its buttons. (Not by
     // `focus_next_item`: that begins in the last of the list, whatever it is.)
     window.set_focus_item(&ItemRc::new_root(on_top), true, FocusReason::Programmatic);
+}
+
+thread_local! {
+    /// The last thing that came was a press, not a key.
+    static BY_MOUSE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The mouse is about to be pressed in the window, there.
+pub fn press_comes(ui: &ui::MainWindow, x: f32, y: f32) {
+    BY_MOUSE.set(true);
+    let pressed = match ui.invoke_pressed_in(x, y) {
+        ui::PressedIn::Queue => Pressed::Queue,
+        ui::PressedIn::Page => Pressed::Page,
+        ui::PressedIn::Elsewhere => Pressed::Elsewhere,
+    };
+    keys_after(ui, pressed);
+    // Out of the search box, or whatever field had it, as a click on a song of the page does.
+    if pressed == Pressed::Queue {
+        let app = ui.global::<ui::App>();
+        app.set_main_focus(app.get_main_focus().wrapping_add(1));
+    }
+}
+
+/// Another page is opened. With the mouse, wherever that was pressed: the keys are for it.
+pub fn page_opened(ui: &ui::MainWindow) {
+    if BY_MOUSE.get() { keys_after(ui, Pressed::Page); }
+}
+
+fn keys_after(ui: &ui::MainWindow, pressed: Pressed) {
+    let (app, player) = (ui.global::<ui::App>(), ui.global::<ui::Player>());
+    let keys = Keys { in_queue: app.get_keys_in_queue(), row: usize::try_from(player.get_queue_cursor()).ok() }.after(pressed);
+    app.set_keys_in_queue(keys.in_queue);
+    player.set_queue_cursor(keys.row.map_or(-1, |row| row as i32));
 }
 
 /// Whether `part` is in `whole`: itself, or made in it by a condition or a list.
@@ -79,8 +118,12 @@ pub fn install(ui: &ui::MainWindow) {
     });
 }
 
+
 #[cfg(test)]
 mod notices;
+
+#[cfg(test)]
+mod queue;
 
 #[cfg(test)]
 mod tests {

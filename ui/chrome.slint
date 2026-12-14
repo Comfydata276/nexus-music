@@ -592,6 +592,7 @@ export component TopBar inherits Rectangle {
                         // the arrow keys then move through the songs found.
                         if !Search.open && event.text == Key.DownArrow && App.page == Page.search {
                             App.main-focus += 1;
+                            App.keys-in-queue = false;
                             View.move-selection(1, false);
                             return accept;
                         }
@@ -873,6 +874,8 @@ component QueueRow inherits Rectangle {
     callback menu(x: length, y: length);
     callback reordered(from: int, delta: int, revision: int);
     callback nudge(by: length);
+    // Pressed, with either button, or one of the buttons on it.
+    callback pressed;
     property <int> drag-revision;
 
     height: 64px;
@@ -900,6 +903,9 @@ component QueueRow inherits Rectangle {
         mouse-cursor: reorder.dragging ? grabbing : default;
         double-clicked => { root.play(); }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.pressed();
+            }
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
@@ -945,7 +951,10 @@ component QueueRow inherits Rectangle {
 
                         play-touch := TouchArea {
                             mouse-cursor: pointer;
-                            clicked => { root.play(); }
+                            clicked => {
+                                root.pressed();
+                                root.play();
+                            }
                         }
 
                         Icon {
@@ -1015,6 +1024,7 @@ component QueueRow inherits Rectangle {
                     icon: Icons.ellipsis;
                     label: "More options for " + root.track.title;
                     clicked => {
+                        root.pressed();
                         root.menu(more.absolute-position.x, more.absolute-position.y + more.height);
                     }
                 }
@@ -1268,7 +1278,7 @@ export component QueuePanel inherits Rectangle {
                 // Keep the row the keyboard is on in view.
                 property <int> cursor: App.keys-in-queue ? Player.queue-cursor : -1;
                 changed cursor => {
-                    if self.cursor >= 0 {
+                    if self.cursor >= 0 && !Player.queue-cursor-pressed {
                         if -self.content-y > self.cursor * 64px {
                             self.content-y = -self.cursor * 64px;
                         } else if -self.content-y + self.visible-height < (self.cursor + 1) * 64px {
@@ -1331,6 +1341,11 @@ export component QueuePanel inherits Rectangle {
                         focused: App.keys-in-queue && index == Player.queue-cursor;
                         list-top: upcoming.absolute-position.y;
                         list-bottom: upcoming.absolute-position.y + upcoming.height;
+                        pressed => {
+                            App.keys-in-queue = true;
+                            Player.queue-cursor-pressed = true;
+                            Player.queue-cursor = index;
+                        }
                         // C58: rows kept from the last Full while a summary is ahead of it
                         // take no press: core would judge each on that older view.
                         play => { if !Linked.partial { Player.queue-activated(index); } }

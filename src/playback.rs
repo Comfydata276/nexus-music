@@ -3,7 +3,8 @@
 
 use nexus_core::link::{command::SourceList, sound::{SoundTick, SoundTracker}, view::Press as LinkPress};
 
-use std::collections::HashSet;
+use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
+use nexus_core::queue_keys::{Stands, row_of, stands};
 
 use crate::diagnostics::{self, FaultPlace, FaultShape, SoundOutput};
 use crate::audio::engine::{Event, TrackRequest};
@@ -29,6 +31,13 @@ const QUEUE_ROWS: usize = 400;
 const UP_NEXT_ROWS: usize = 6;
 use crate::sync::HISTORY_LENGTH;
 use crate::ways::{What, Who};
+/// A song's id as a number: enough to see which song of the queue is which (`sync_queue`).
+fn song_number(id: &str) -> u64 {
+    let mut number = DefaultHasher::new();
+    id.hash(&mut number);
+    number.finish()
+}
+
 /// File types that are always lossless. (M4A and CAF can be either; those are judged by
 /// whether the server reports a bit depth, which lossy formats don't have.)
 const LOSSLESS_SUFFIXES: [&str; 4] = ["flac", "wav", "aiff", "aif"];
@@ -2331,8 +2340,21 @@ impl Controller {
             .filter_map(|&i| pb.queue.get(i))
             .map(|song| self.track_row(song))
             .collect();
+        let is: Vec<u64> = pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song_number(&song.id)).collect();
         drop(pb);
+        let player = self.ui.global::<ui::Player>();
+        let place = self.queue_place(player.get_queue_cursor());
+        let (songs, stands) = {
+            let was = self.queue_shown.replace(is);
+            (rows.len(), place.map(|place| stands(&was, &self.queue_shown.borrow(), place)))
+        };
         self.show_queue(rows, ahead);
+        // The keyboard stays on its song: a key is never for one that came under it unasked.
+        match stands {
+            Some(Stands::At(place)) if place < songs => player.set_queue_cursor(row_of(place, ahead, songs) as i32),
+            Some(Stands::At(_) | Stands::Gone) => player.set_queue_cursor(-1),
+            Some(Stands::Kept) | None => {}
+        }
     }
 
     /// Shows what's to come in the queue panel. The first `ahead` rows were queued by hand
@@ -2385,6 +2407,13 @@ impl Controller {
             (row - 1, target - 1, false)
         };
         self.move_upcoming(from as usize, to as usize, joins);
+        // The keyboard goes with the song, if it was on it: to its row in the queue as it is
+        // now. (Another device's shows the move when that device has made it.)
+        if !self.link_steering() && self.ui.global::<ui::App>().get_keys_in_queue() {
+            let songs = self.queue_model.row_count() - usize::from(player.get_queue_gap() >= 0);
+            let row = row_of(to as usize, player.get_queued().max(0) as usize, songs);
+            if (to as usize) < songs { player.set_queue_cursor(row as i32); }
+        }
     }
 
     /// Does `change` to every row showing this song: in the queue, Recently played and the

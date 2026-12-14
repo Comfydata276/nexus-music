@@ -1,0 +1,418 @@
+//! The keys are for the list that was pressed last, the queue's or the page's (C101): in the
+//! window, at both sizes of a laptop, with the queue beside the page and over it.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
+
+use super::tests::Shown;
+use crate::subsonic::Song;
+use crate::ui;
+
+const SIZES: [(f32, f32); 2] = [(1143.0, 746.0), (820.0, 560.0)];
+/// The middle of the queue's first row, and from there to the next.
+const FIRST: f32 = 292.0;
+const ROW: f32 = 64.0;
+
+/// A playlist open, one of its songs chosen, and songs coming up beside it. What the page is
+/// asked to do is written down; the queue's own keys act on the queue.
+struct Both { shown: Shown, page: Rc<RefCell<Vec<String>>>, x: f32 }
+
+impl Both {
+    /// `hand`: how many of the songs were queued by hand.
+    fn new(name: &str, (width, height): (f32, f32), coming: &str, hand: usize) -> Self {
+        let shown = Shown::new(name, width, height);
+        let ctl = &shown.ctl;
+        ctl.wire_playback();
+        let (app, player, view) = (ctl.ui.global::<ui::App>(), ctl.ui.global::<ui::Player>(), ctl.ui.global::<ui::View>());
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            let titles = std::iter::once('P').chain(coming.chars());
+            pb.queue = titles.enumerate().map(|(at, title)| Song {
+                id: format!("id-{title}"), title: title.to_string(), queued: (1..=hand).contains(&at), duration: 200, ..Default::default()
+            }).collect();
+            pb.order = (0..pb.queue.len()).collect();
+            pb.cursor = 0;
+        }
+        player.set_queue(ModelRc::from(ctl.queue_model.clone()));
+        player.set_has_track(true);
+        player.set_context("Porch".into());
+        ctl.sync_queue();
+
+        let page = Rc::new(RefCell::new(Vec::new()));
+        let row = |title: &str| ui::Track { id: title.into(), title: title.into(), ..Default::default() };
+        view.set_tracks(ModelRc::new(VecModel::from(vec![row("Copper"), row("Harbour"), row("Lantern")])));
+        view.set_title("Window Walk".into());
+        view.set_cursor_row(1);
+        view.set_loading(false);
+        app.set_page(ui::Page::Tracklist);
+        let said = page.clone();
+        view.on_move_selection(move |by, _| said.borrow_mut().push(format!("move {by}")));
+        let said = page.clone();
+        view.on_remove_selection(move || said.borrow_mut().push("remove".into()));
+        let said = page.clone();
+        view.on_activate_selection(move || said.borrow_mut().push("play".into()));
+        let said = page.clone();
+        view.on_track_clicked(move |row, _, _| said.borrow_mut().push(format!("pick {row}")));
+        let said = page.clone();
+        view.on_track_menu(move |row, _, _| said.borrow_mut().push(format!("menu {row}")));
+        app.set_queue_open(width >= 1100.0);
+        app.set_queue_over(width < 1100.0);
+        shown.settle();
+        Self { shown, page, x: width - 120.0 }
+    }
+
+    fn app(&self) -> ui::App<'_> { self.shown.ctl.ui.global::<ui::App>() }
+    fn player(&self) -> ui::Player<'_> { self.shown.ctl.ui.global::<ui::Player>() }
+
+    /// The songs coming up, as the panel lists them; `|` is the heading between its parts.
+    fn coming(&self) -> String {
+        self.player().get_queue().iter().map(|row| if row.title.is_empty() { "|".into() } else { row.title.to_string() }).collect()
+    }
+
+    /// The song the keyboard's ring is on.
+    fn ring(&self) -> Option<String> {
+        if !self.app().get_keys_in_queue() { return None; }
+        let row = usize::try_from(self.player().get_queue_cursor()).ok()?;
+        Some(self.player().get_queue().row_data(row)?.title.to_string())
+    }
+
+    fn page_did(&self) -> Vec<String> { std::mem::take(&mut *self.page.borrow_mut()) }
+
+    /// A press as the window gets it: the rule first, then the press itself.
+    fn press(&self, x: f32, y: f32, button: PointerEventButton) {
+        let window = self.shown.ctl.ui.window();
+        let position = slint::LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        super::press_comes(&self.shown.ctl.ui, x, y);
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    }
+
+    fn let_go(&self, x: f32, y: f32, button: PointerEventButton) {
+        let position = slint::LogicalPosition::new(x, y);
+        self.shown.ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        self.shown.settle();
+    }
+
+    fn click(&self, x: f32, y: f32) {
+        self.press(x, y, PointerEventButton::Left);
+        self.let_go(x, y, PointerEventButton::Left);
+    }
+
+    fn click_row(&self, row: usize) { self.click(self.x, FIRST + ROW * row as f32); }
+
+    fn alt(&self, key: Key) {
+        let window = self.shown.ctl.ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Alt.into() });
+        self.shown.key(key);
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Alt.into() });
+        self.shown.settle();
+    }
+
+    /// The queue's next song comes on by itself.
+    fn plays_on(&self) {
+        self.shown.ctl.playback.borrow_mut().cursor += 1;
+        self.shown.ctl.sync_queue();
+        self.shown.settle();
+    }
+}
+
+/// The morning tester's fault: a click on a row, then the key.
+#[test]
+fn a_key_after_a_click_on_a_queue_row_is_for_that_row() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-click", size, "ABCDEF", 0);
+        both.click_row(1);
+        assert_eq!(both.ring().as_deref(), Some("B"), "{size:?}");
+        both.shown.picture(&format!("queue-clicked-{}", size.0));
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ACDEF", vec![]), "{size:?}: Delete");
+        both.click_row(0);
+        both.shown.key(Key::DownArrow);
+        assert_eq!(both.ring().as_deref(), Some("C"), "{size:?}: Down");
+        both.shown.key(Key::Backspace);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ADEF", vec![]), "{size:?}: Down, Backspace");
+        both.click_row(2);
+        both.shown.key(Key::UpArrow);
+        assert_eq!(both.ring().as_deref(), Some("D"), "{size:?}: Up");
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let to = played.clone();
+        both.player().on_queue_activated(move |row| to.borrow_mut().push(row));
+        both.shown.key(Key::Return);
+        assert_eq!((played.take(), both.page_did()), (vec![1], vec![]), "{size:?}: Return");
+    }
+}
+
+/// The search box had the keyboard: a click on a row takes it out, as one on the page does.
+#[test]
+fn a_click_on_a_queue_row_takes_the_keyboard_out_of_a_field() {
+    let _loop = crate::controller::test_loop::take();
+    let both = Both::new("nexus-queue-field", SIZES[0], "ABC", 0);
+    both.app().set_search_focus(both.app().get_search_focus() + 1);
+    both.shown.settle();
+    both.shown.key("a");
+    assert_eq!(both.app().get_search_text(), "a");
+    both.click_row(1);
+    both.shown.key(Key::Backspace);
+    assert_eq!((both.app().get_search_text().as_str(), both.coming().as_str()), ("a", "AC"));
+}
+
+#[test]
+fn the_ring_stays_on_a_song_that_is_moved() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-move", size, "ABCDE", 0);
+        both.click_row(1);
+        both.alt(Key::DownArrow);
+        assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("ACBDE", Some("B")), "{size:?}");
+        both.alt(Key::UpArrow);
+        both.alt(Key::UpArrow);
+        assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("BACDE", Some("B")), "{size:?}");
+        // Dragged two places down, with the mouse.
+        let y = FIRST;
+        both.press(both.x, y, PointerEventButton::Left);
+        for step in 1..=16 {
+            let position = slint::LogicalPosition::new(both.x, y + 8.0 * step as f32);
+            both.shown.ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        }
+        both.let_go(both.x, y + 128.0, PointerEventButton::Left);
+        assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("ACBDE", Some("B")), "{size:?}: dragged");
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ACDE", vec![]), "{size:?}");
+    }
+}
+
+/// Past the heading, which goes when nothing is left over it.
+#[test]
+fn the_ring_stays_on_a_song_that_is_moved_past_the_heading() {
+    let _loop = crate::controller::test_loop::take();
+    let both = Both::new("nexus-queue-heading", SIZES[0], "ABCD", 1);
+    assert_eq!(both.coming(), "A|BCD");
+    both.click_row(0);
+    both.alt(Key::DownArrow);
+    assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("ABCD", Some("A")));
+    let both = Both::new("nexus-queue-heading-2", SIZES[0], "ABCD", 2);
+    assert_eq!(both.coming(), "AB|CD");
+    both.click_row(1);
+    both.alt(Key::DownArrow);
+    assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("A|BCD", Some("B")));
+    both.alt(Key::UpArrow);
+    assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("AB|CD", Some("B")));
+    both.click_row(3);
+    assert_eq!(both.ring().as_deref(), Some("C"), "the rows after the heading");
+    both.shown.key(Key::Delete);
+    assert_eq!(both.coming(), "AB|D");
+}
+
+/// In the panel and not on a row: no list takes Delete, and the arrows begin at the top.
+#[test]
+fn a_press_beside_the_rows_leaves_delete_nothing_to_take() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let (left, right) = (size.0 - 270.0, size.0 - 60.0);
+        for (what, x, y, tab) in [
+            ("the song that plays", left + 100.0, 180.0, 0),
+            ("the heading", left + 60.0, 238.0, 0),
+            ("the heading between the parts", left + 60.0, FIRST + 2.0 * ROW + 12.0, 0),
+            ("the panel's top", right - 10.0, 72.0, 0),
+            ("Recently played", left + 120.0, 92.0, 1),
+        ] {
+            let both = Both::new("nexus-queue-beside", size, "AB|CD".replace('|', "").as_str(), 2);
+            both.click_row(0);
+            both.click(x, y);
+            assert_eq!((both.app().get_queue_tab(), both.app().get_keys_in_queue(), both.ring()), (tab, true, None), "{size:?}: {what}");
+            for key in [Key::Delete, Key::Backspace, Key::Return] { both.shown.key(key); }
+            assert_eq!((both.coming().as_str(), both.page_did()), ("AB|CD", vec![]), "{size:?}: {what}");
+            both.shown.key(Key::DownArrow);
+            both.shown.key(Key::Delete);
+            let left = if tab == 0 { "B|CD" } else { "AB|CD" };
+            assert_eq!((both.coming().as_str(), both.page_did()), (left, vec![]), "{size:?}: {what}, Down");
+        }
+    }
+}
+
+#[test]
+fn a_press_on_the_page_gives_it_the_keys_again() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        for button in [PointerEventButton::Left, PointerEventButton::Right] {
+            let both = Both::new("nexus-queue-page", size, "ABC", 0);
+            both.click_row(1);
+            // Into a row of the page's list. (By the key that flips, it was the same.)
+            both.app().set_keys_in_queue(true);
+            let y = if size.1 > 600.0 { 480.0 } else { 440.0 };
+            both.press(size.0 * 0.4, y, button);
+            both.let_go(size.0 * 0.4, y, button);
+            let pressed = both.page_did();
+            assert_eq!(pressed.len(), 1, "{size:?}: no row of the page there: {pressed:?}");
+            both.shown.key(Key::DownArrow);
+            both.shown.key(Key::Delete);
+            assert_eq!((both.coming().as_str(), both.page_did()), ("ABC", vec!["move 1".to_string(), "remove".into()]), "{size:?}");
+            // The key that flips goes back to the row it left.
+            both.shown.key(Key::F6);
+            assert_eq!(both.ring().as_deref(), Some("B"), "{size:?}");
+        }
+    }
+}
+
+/// Neither list: the player bar, the title bar, a message with its "Undo", a menu.
+#[test]
+fn a_press_on_neither_list_moves_nothing() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-neither", size, "ABC", 0);
+        let toast = both.shown.ctl.ui.global::<ui::Toast>();
+        toast.set_text("Removed from the playlist".into());
+        toast.set_action("Undo".into());
+        toast.set_visible(true);
+        both.shown.settle();
+        for (what, x, y) in [
+            ("the player bar", 60.0, size.1 - 20.0), ("the title bar", size.0 * 0.22, 8.0),
+            ("the message", if size.0 > 1100.0 { 571.0 } else { 330.0 }, size.1 - 122.0),
+        ] {
+            both.click_row(1);
+            both.click(x, y);
+            assert_eq!(both.ring().as_deref(), Some("B"), "{size:?}: {what}, from the queue");
+            both.click(size.0 * 0.4, 300.0);
+            both.page_did();
+            both.click(x, y);
+            assert_eq!(both.ring(), None, "{size:?}: {what}, from the page");
+        }
+    }
+}
+
+/// A right click puts the ring on the row; the menu has the keys while it is up.
+#[test]
+fn a_row_s_menu_leaves_the_keyboard_on_the_row() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-menu", size, "ABC", 0);
+        let (menu, window) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.as_weak());
+        both.player().on_queue_menu(move |_, _, _| window.unwrap().global::<ui::Menu>().set_open(true));
+        let window = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || window.unwrap().global::<ui::Menu>().set_open(false));
+        let y = FIRST + ROW;
+        both.press(both.x, y, PointerEventButton::Right);
+        both.let_go(both.x, y, PointerEventButton::Right);
+        assert!(menu.get_open(), "{size:?}");
+        let muted = both.player().get_muted();
+        for key in [Key::Delete, Key::Backspace] { both.shown.key(key); }
+        both.alt(Key::DownArrow);
+        both.shown.key("m");
+        assert_eq!((both.coming().as_str(), both.player().get_muted()), ("ABC", muted), "{size:?}: a key went past the menu");
+        // Away with it by a click over the page, which is the menu's and not the page's.
+        both.click(size.0 * 0.4, 300.0);
+        assert!(!menu.get_open(), "{size:?}");
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("AC", vec![]), "{size:?}");
+    }
+}
+
+/// The next song comes on while a row is chosen: the ring goes with its song, and from the one
+/// that came on to none.
+#[test]
+fn the_ring_stays_on_its_song_while_the_queue_plays_on() {
+    let _loop = crate::controller::test_loop::take();
+    let both = Both::new("nexus-queue-on", SIZES[0], "ABCDE", 1);
+    assert_eq!(both.coming(), "A|BCDE");
+    both.click_row(3);
+    assert_eq!(both.ring().as_deref(), Some("C"));
+    both.plays_on();
+    assert_eq!((both.coming().as_str(), both.ring().as_deref()), ("BCDE", Some("C")));
+    both.plays_on();
+    both.shown.key(Key::Delete);
+    assert_eq!(both.coming(), "DE");
+    both.click_row(0);
+    both.plays_on();
+    both.shown.key(Key::Delete);
+    assert_eq!((both.coming().as_str(), both.ring(), both.page_did()), ("E", None, vec![]), "the song clicked plays now");
+}
+
+/// What a click did it still does: a row half out of view is not moved under the pointer, so
+/// the second click of two is on the same row, and plays it.
+#[test]
+fn a_click_does_not_scroll_the_queue() {
+    let _loop = crate::controller::test_loop::take();
+    let both = Both::new("nexus-queue-scroll", SIZES[1], "ABCDEFGH", 0);
+    let played = Rc::new(RefCell::new(Vec::new()));
+    let to = played.clone();
+    both.player().on_queue_activated(move |row| to.borrow_mut().push(row));
+    let y = 458.0;
+    both.click(both.x, y);
+    both.click(both.x, y);
+    assert_eq!((both.ring().as_deref(), played.take()), (Some("D"), vec![3]));
+    // The arrows still bring theirs into view.
+    both.shown.key(Key::DownArrow);
+    both.shown.picture("queue-down-820");
+    both.click(both.x, y - 4.0);
+    assert_eq!(both.ring().as_deref(), Some("E"));
+}
+
+/// With no queue to be in, the page has the keys, or they can be given back to it.
+#[test]
+fn the_keyboard_is_not_left_in_a_queue_that_is_gone() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        // Put away.
+        let both = Both::new("nexus-queue-gone", size, "AB", 0);
+        both.click_row(1);
+        both.app().set_queue_open(false);
+        both.app().set_queue_over(false);
+        both.shown.settle();
+        both.shown.key(Key::DownArrow);
+        assert_eq!(both.page_did(), ["move 1"], "{size:?}");
+        // Emptied, by Delete: one more takes nothing of the page's, and Tab goes back to it.
+        let both = Both::new("nexus-queue-empty", size, "AB", 0);
+        both.click_row(0);
+        for _ in 0..3 { both.shown.key(Key::Delete); }
+        assert_eq!((both.coming().as_str(), both.page_did()), ("", vec![]), "{size:?}");
+        both.shown.key(Key::Tab);
+        both.shown.key(Key::DownArrow);
+        assert_eq!(both.page_did(), ["move 1"], "{size:?}");
+    }
+}
+
+/// Another page opened with the mouse, from anywhere, has the keys; opened by a key, the
+/// queue keeps them if it had them.
+#[test]
+fn a_page_opened_with_the_mouse_has_the_keys() {
+    let _loop = crate::controller::test_loop::take();
+    let both = Both::new("nexus-queue-route", SIZES[0], "ABC", 0);
+    both.click_row(1);
+    super::page_opened(&both.shown.ctl.ui);
+    assert_eq!(both.ring(), None, "with the mouse");
+    both.shown.key(Key::F6);
+    super::page_opened(&both.shown.ctl.ui);
+    assert_eq!(both.ring().as_deref(), Some("B"), "by a key");
+}
+
+/// The key that flips, with nothing clicked: as it was.
+#[test]
+fn the_key_that_flips_does_as_before() {
+    let _loop = crate::controller::test_loop::take();
+    for (size, flip) in SIZES.into_iter().zip([Key::Tab, Key::F6]) {
+        let both = Both::new("nexus-queue-flip", size, "ABC", 0);
+        both.shown.key(Key::DownArrow);
+        both.shown.key(Key::Delete);
+        assert_eq!(both.page_did(), ["move 1", "remove"], "{size:?}");
+        both.shown.key(flip);
+        assert_eq!(both.ring().as_deref(), Some("A"), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.ring().as_deref(), both.page_did()), ("AC", Some("C"), vec![]), "{size:?}");
+        both.shown.key(flip);
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("AC", vec!["remove".to_string()]), "{size:?}");
+    }
+}
+
+/// Real presses come by winit, as real keys do.
+#[test]
+fn every_real_press_is_asked_about_first() {
+    let source = include_str!("../nexus/signin.rs");
+    let hook = source.split("on_winit_window_event").nth(1).unwrap();
+    assert!(hook[..hook.find("EventResult::Propagate").unwrap()].contains("keyboard::press_comes("));
+}
