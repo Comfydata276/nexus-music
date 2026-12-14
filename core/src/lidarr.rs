@@ -1747,6 +1747,7 @@ pub(crate) mod tests {
                             serde_json::json!({ "albumIds": [7, 8, 9], "monitored": true }));
                         "{}"
                     }
+                    ("command", Method::Get) => "[]",
                     ("command", Method::Post(_)) => "{}",
                     _ => panic!("unexpected Lidarr call"),
                 };
@@ -1763,7 +1764,7 @@ pub(crate) mod tests {
         assert_eq!(result.monitored_count, 3);
         let [row] = result.newly_marked.as_slice() else { panic!("expected one release") };
         assert_eq!((row.number, row.offer.artist_id.as_str(), row.offer.artist.as_str()), (7, "artist1", "Marrow Lake"));
-        assert_eq!(*http.paths.lock().unwrap(), ["artist", "artist/1", "artist/1", "album?artistId=1", "album/monitor", "command"]);
+        assert_eq!(*http.paths.lock().unwrap(), ["artist", "command", "artist/1", "artist/1", "album?artistId=1", "album/monitor", "command"]);
     }
 
     #[test]
