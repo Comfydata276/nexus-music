@@ -2149,6 +2149,10 @@ mod tests {
         reading: Option<(i64, BTreeSet<i64>, usize)>,
         /// A change of profile has it read the artist in, this much later.
         profile: bool,
+        /// How many looks at its jobs don't show yet that it is to read someone in.
+        unseen: usize,
+        /// Begins to read an artist in again just after their albums have been read here.
+        again: bool,
         /// How many marks it loses by itself straight away.
         loses: usize,
         calls: Vec<String>,
@@ -2194,7 +2198,11 @@ mod tests {
                     let artist: i64 = path.strip_prefix("album?artistId=").unwrap().parse().unwrap();
                     let mut listed = vec![(artist * 10, artist + 100), (artist * 10 + 1, artist + 200)];
                     if now.profile && now.reading.is_none() { listed.push((artist * 10 + 2, artist + 300)); }
-                    serde_json::json!(listed.iter().map(|(album, release)| serde_json::json!({ "id": album, "foreignAlbumId": mbid(*release), "albumType": "Album", "monitored": now.wanted.contains(album) })).collect::<Vec<_>>())
+                    let answer = serde_json::json!(listed.iter().map(|(album, release)| serde_json::json!({ "id": album, "foreignAlbumId": mbid(*release), "albumType": "Album", "monitored": now.wanted.contains(album) })).collect::<Vec<_>>());
+                    if now.reading.is_none() && std::mem::take(&mut now.again) {
+                        now.reading = Some((artist, now.wanted.clone(), 3));
+                    }
+                    answer
                 }
                 (path, Method::Get) if path.starts_with("artist/") =>
                     serde_json::json!({ "monitored": true, "metadataProfileId": if now.profile { 2 } else { 1 }, "monitorNewItems": "none" }),
@@ -2209,6 +2217,10 @@ mod tests {
                     let ids: serde_json::Value = serde_json::from_str(body).unwrap();
                     if now.loses > 0 { now.loses -= 1; } else { now.wanted.extend(ids["albumIds"].as_array().unwrap().iter().map(|id| id.as_i64().unwrap())); }
                     serde_json::json!({})
+                }
+                ("command", Method::Get) if now.reading.is_some() && now.unseen > 0 => {
+                    now.unseen -= 1;
+                    serde_json::json!([])
                 }
                 ("command", Method::Get) => {
                     let jobs = match &mut now.reading {
@@ -2288,13 +2300,45 @@ mod tests {
 
     #[test]
     fn s19h_an_album_is_not_marked_while_lidarr_reads_the_artist_in_for_a_single_of_the_same_import() {
-        let upstream = Arc::new(WritesBack::default());
-        let mut single = prepared_want(1);
-        single.offer = single.offer.map(|offer| Offer { album: mbid(301), kind: "Single".into(), ..offer });
-        let (batch, disk) = batch_of(vec![prepared_want(1), single]);
-        assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
-        assert_eq!(upstream.wanted(), [10, 12]);
-        assert_eq!(upstream.marks(), ["PUT album/monitor [10,12]"]);
+        // Also if Lidarr's jobs don't show it yet when the album's turn comes.
+        for unseen in [0, 1] {
+            let upstream = Arc::new(WritesBack::default());
+            upstream.0.lock().unwrap().unseen = unseen;
+            let mut single = prepared_want(1);
+            single.offer = single.offer.map(|offer| Offer { album: mbid(301), kind: "Single".into(), ..offer });
+            let (batch, disk) = batch_of(vec![prepared_want(1), single]);
+            assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
+            assert_eq!(upstream.wanted(), [10, 12]);
+            assert_eq!(upstream.marks(), ["PUT album/monitor [10,12]"]);
+        }
+    }
+
+    /// Lidarr was done with the artist, and begins again between settling's look and its mark.
+    #[test]
+    fn s19h_an_album_put_aside_waits_for_a_second_reading_that_begins_as_it_is_to_be_marked() {
+        let upstream = WritesBack::reading(1, 3);
+        upstream.0.lock().unwrap().again = true;
+        let (batch, disk) = batch_of([1].map(prepared_want).into());
+        assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true)]);
+        assert!(!upstream.0.lock().unwrap().again, "it never began again");
+        // It gets to the end of what it is doing.
+        let lidarr = Lidarr::new(HERE, "key", None, upstream.clone());
+        while lidarr.mark_at_risk(1).unwrap() {}
+        assert_eq!((upstream.wanted(), upstream.marks().len()), (vec![10], 1));
+    }
+
+    /// An app that works through a batch by itself does as it did.
+    #[test]
+    fn s19h_a_batch_the_server_has_not_prepared_puts_nothing_aside() {
+        let upstream = WritesBack::reading(1, usize::MAX);
+        let batch = Job::new(Nowhere);
+        batch.with(|batch| batch.wants = [1, 2].map(prepared_want).into());
+        batch.ask_all(&Lidarr::new(HERE, "key", None, upstream.clone()), &|_| {}, None).unwrap();
+        assert!(batch.with(|batch| batch.wants.iter().all(|want| want.state == State::Done)));
+        assert_eq!(upstream.0.lock().unwrap().calls, [
+            "GET artist", "GET album?artistId=1", "GET artist/1", "PUT album/monitor [10]", "POST command",
+            "GET album?artistId=2", "GET artist/2", "PUT album/monitor [20]", "POST command",
+        ]);
     }
 
     #[test]
