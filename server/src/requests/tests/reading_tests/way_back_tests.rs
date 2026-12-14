@@ -325,7 +325,7 @@ fn s19f_a_request_whose_album_was_asked_for_keeps_the_words_for_that() {
     let single = by_hand(&server, &member, "BatchSingle", 1);
     lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
     let single = begun(server.call(&member, begin(1, single)));
-    lidarr.wait_for_call(MARKED);
+    within(30, "its album is marked", || sent(&lidarr, MARKED) == 1);
     server.kill_child();
     lidarr.hold_response(None);
     for _ in 0..40 { failing(&lidarr, "PUT", "artist/101", "400 Bad Request"); }
@@ -375,6 +375,11 @@ fn s19f_a_request_does_not_wait_for_the_setting_for_ever() {
     let waits = || lock(&service.left).waits(row_id(single).unwrap());
     within(20, "it waits for the setting", waits);
     lock(&service.left).has_waited(row_id(single).unwrap(), 29 * 60 * SECOND);
+    // Something new, such as another artist's setting put back: it asks, and waits again.
+    lock(&service.left).let_go();
+    assert!(!waits());
+    service.wake.notify_one();
+    within(20, "it waits again", waits);
     thread::sleep(11 * SECOND);
     assert!(waits());
     assert_eq!(queue_state(&server, &member, import), Some(QueueState::BatchQueued { total: 1 }));
@@ -396,7 +401,7 @@ fn s19f_a_request_whose_album_was_asked_for_is_looked_at_after_the_longest_wait(
     let single = by_hand(&server, &member, "BatchSingle", 1);
     lidarr.hold_response(Some(("PUT", "/api/v1/album/monitor")));
     let single = begun(server.call(&member, begin(1, single)));
-    lidarr.wait_for_call(MARKED);
+    within(30, "its album is marked", || sent(&lidarr, MARKED) == 1);
     lock(&lidarr.state).reading_in.as_mut().unwrap().line.push((101, Some((Instant::now(), 3600 * SECOND))));
     for (method, path) in [("POST", "command"), ("GET", "command"), ("GET", "command")] { failing(&lidarr, method, path, GAVE_WAY); }
     lidarr.hold_response(None);
@@ -519,6 +524,22 @@ fn s19f_a_reading_lidarr_drops_is_asked_for_once_more() {
         nothing_comes_of_the_next_reading(&lidarr, wanted);
         assert_eq!(read_again(&lidarr), 1);
     }
+}
+
+/// With a Lidarr that answers throughout: the request looks for its single for a minute and a
+/// half, gives up, and leaves the setting to whoever asks for the reading.
+#[test]
+fn s19f_a_request_that_gives_up_does_not_put_the_setting_back_before_the_artist_is_read_in_again() {
+    let (lidarr, server, [member, _]) = one_known("s19f-gives-up", "all", 6);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    drop_the_reading(&lidarr);
+    assert!(ended(&server, &member, single, 150).is_err());
+    within(40, "the setting is put back", || setting(&lidarr) == "all");
+    assert_eq!(read_again(&lidarr), 1);
+    nothing_comes_of_the_next_reading(&lidarr, &[]);
 }
 
 #[test]

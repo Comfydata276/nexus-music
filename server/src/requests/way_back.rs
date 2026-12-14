@@ -75,7 +75,7 @@ impl Left {
         self.read_in.remove(&artist);
     }
 
-    fn let_go(&mut self) {
+    pub(super) fn let_go(&mut self) {
         self.waiting.values_mut().for_each(|wait| wait.in_line = false);
     }
 
