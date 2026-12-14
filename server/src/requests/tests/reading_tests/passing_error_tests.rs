@@ -102,3 +102,18 @@ fn s19g_a_change_that_is_refused_is_not_sent_again_and_fails_only_its_own_line()
         assert_eq!(sent(&lidarr, &format!("{method} {path}")), expected, "{:?}", writes(&lidarr));
     }
 }
+
+/// Its own last read: what the setting is by then, before it is put back.
+#[test]
+fn s19g_an_artists_singles_are_listed_though_every_read_for_it_is_refused_once() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19g-list", ReadingIn::new(1, &[1], SECOND));
+    let Change::Request { offer } = by_hand(&server, &member, "BatchSingle", 1) else { unreachable!() };
+    let artist = wire::ArtistTarget { id: LidarrNumber::new(101).unwrap(), artist: wire::MusicBrainzId::new(&artist_id(101)).unwrap() };
+    stumbles(&lidarr, true);
+    let list = begun(server.call(&member, begin(1, Change::ListSingles { artist, offer })));
+    let result = ended(&server, &member, list, 120);
+    stumbles(&lidarr, false);
+    assert_eq!(result, Ok(Completed::ListedSingles));
+    assert_eq!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(101).new_releases, "all");
+}

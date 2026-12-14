@@ -287,7 +287,8 @@ fn s19d_an_import_that_cannot_read_lidarrs_searches_sends_nothing_and_looks_agai
     lidarr.wait_for_call(MARKED);
     server.kill_child();
     lidarr.hold_response(None);
-    failing(&lidarr, "GET", "command", "500 Internal Server Error");
+    // Each time it is read again as well.
+    for _ in 0..3 { failing(&lidarr, "GET", "command", "500 Internal Server Error"); }
     server.launch(lidarr.address);
     within(20, "the import is in line again", || kept(&server, import).1 == 1);
     assert!(matches!(server.call(&member, Call::After { job: import }), Answer::Working));

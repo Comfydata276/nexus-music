@@ -103,8 +103,9 @@ impl Endpoint {
         aside: Aside,
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
+        let reads_again = before_write.is_some() || batch_outage.is_some();
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, refusing: AtomicBool::new(false), aside,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, reads_again, refusing: AtomicBool::new(false), aside,
         }))
     }
 
@@ -115,7 +116,7 @@ impl Endpoint {
         let within = deadline.saturating_duration_since(Instant::now());
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
             endpoint: self.clone(), runtime, deadline: Some(deadline), within, before_write: None,
-            batch_outage: None, ran_out: Some(ran_out), refusing: AtomicBool::new(false), aside,
+            batch_outage: None, ran_out: Some(ran_out), reads_again: false, refusing: AtomicBool::new(false), aside,
         }))
     }
 
@@ -202,6 +203,8 @@ struct Line {
     batch_outage: Option<Arc<AtomicBool>>,
     /// Set when an exchange ended because its time ran out.
     ran_out: Option<Arc<AtomicBool>>,
+    /// For a request or an import: what it reads is read again after an error.
+    reads_again: bool,
     /// Lidarr went on answering the last read with an error, each time it was asked.
     refusing: AtomicBool,
     aside: Aside,
@@ -287,8 +290,7 @@ impl http::Http for Line {
     /// that costs this wait once, not at every read after it.
     fn send(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
         let mut answer = self.once(question);
-        let works = self.before_write.is_some() || self.batch_outage.is_some();
-        if question.method != http::Method::Get || !works {
+        if question.method != http::Method::Get || !self.reads_again {
             return answer;
         }
         let refused = |answer: &Result<http::Response, http::Failure>|

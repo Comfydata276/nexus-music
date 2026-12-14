@@ -69,7 +69,7 @@ impl Endpoint {
     ) -> Option<(u16, String)> {
         let line = Line {
             endpoint: self.clone(), runtime, deadline: None, within: UPSTREAM_TIMEOUT, before_write: None,
-            batch_outage: outage, ran_out: None, refusing: AtomicBool::new(false), aside: Aside { pairs: None, ..aside },
+            batch_outage: outage, ran_out: None, reads_again: true, refusing: AtomicBool::new(false), aside: Aside { pairs: None, ..aside },
         };
         let url = format!("{}/api/v1/{path}", self.url.as_str().trim_end_matches('/'));
         let headers = [("X-Api-Key", key), ("Content-Type", "application/json")];
