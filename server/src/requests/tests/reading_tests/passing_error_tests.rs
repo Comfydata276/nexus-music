@@ -78,6 +78,25 @@ fn s19g_an_import_at_a_lidarr_that_goes_on_refusing_to_be_read_ends_as_failed() 
     assert!(lidarr_now(&lidarr).1.is_empty());
 }
 
+/// The same while it looks its lines up: the waits are there for the first, not for each.
+#[test]
+fn s19g_an_import_at_a_lidarr_that_refuses_every_look_up_waits_once() {
+    const LINES: i64 = 5;
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19g-look-ups", ReadingIn::new(LINES, &[], SECOND));
+    for i in 1..=LINES {
+        for _ in 0..20 { failing(&lidarr, "GET", &format!("album/lookup?term=BatchAlbum{i:02}%20BatchArtist{i:02}"), REFUSED); }
+    }
+    lidarr.take_calls();
+    let import = begun(server.call(&member, begin(1, import_of(1..=LINES))));
+    let _ = ended(&server, &member, import, 60);
+    let lines = in_batch(&server, &member, import);
+    assert!(lines.iter().all(|line| matches!(line, BatchLineProgress::Failed { .. })), "{lines:?}");
+    let calls: Vec<_> = lidarr.take_calls().into_iter().filter(|call| call.starts_with("GET album/lookup")).collect();
+    let each: HashSet<_> = calls.iter().collect();
+    assert_eq!((each.len() as i64, calls.len() as i64), (LINES, LINES + 2), "{calls:?}");
+}
+
 /// Each change an import sends, refused once. Lidarr may have made it all the same, so it is
 /// not sent a second time: its own line fails, and the rest goes on.
 #[test]

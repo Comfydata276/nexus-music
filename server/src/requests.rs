@@ -94,18 +94,17 @@ impl Endpoint {
     }
 
     fn lidarr(&self, runtime: Handle, key: &str, deadline: Option<Instant>) -> Lidarr {
-        self.lidarr_with(runtime, key, deadline, None, None, Aside::default())
+        self.lidarr_with(runtime, key, deadline, None, None, None, Aside::default())
     }
 
     fn lidarr_with(
         &self, runtime: Handle, key: &str, deadline: Option<Instant>,
         before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>, batch_outage: Option<Arc<AtomicBool>>,
-        aside: Aside,
+        refusing: Option<Arc<AtomicBool>>, aside: Aside,
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
-        let reads_again = before_write.is_some() || batch_outage.is_some();
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, reads_again, refusing: AtomicBool::new(false), aside,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None, refusing, aside,
         }))
     }
 
@@ -116,7 +115,7 @@ impl Endpoint {
         let within = deadline.saturating_duration_since(Instant::now());
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
             endpoint: self.clone(), runtime, deadline: Some(deadline), within, before_write: None,
-            batch_outage: None, ran_out: Some(ran_out), reads_again: false, refusing: AtomicBool::new(false), aside,
+            batch_outage: None, ran_out: Some(ran_out), refusing: None, aside,
         }))
     }
 
@@ -203,10 +202,9 @@ struct Line {
     batch_outage: Option<Arc<AtomicBool>>,
     /// Set when an exchange ended because its time ran out.
     ran_out: Option<Arc<AtomicBool>>,
-    /// For a request or an import: what it reads is read again after an error.
-    reads_again: bool,
-    /// Lidarr went on answering the last read with an error, each time it was asked.
-    refusing: AtomicBool,
+    /// For a request or an import: what it reads is read again after an error. Set while
+    /// Lidarr goes on answering with one, each time it is asked.
+    refusing: Option<Arc<AtomicBool>>,
     aside: Aside,
 }
 
@@ -290,12 +288,10 @@ impl http::Http for Line {
     /// that costs this wait once, not at every read after it.
     fn send(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
         let mut answer = self.once(question);
-        if question.method != http::Method::Get || !self.reads_again {
-            return answer;
-        }
+        let Some(refusing) = self.refusing.as_ref().filter(|_| question.method == http::Method::Get) else { return answer };
         let refused = |answer: &Result<http::Response, http::Failure>|
             answer.as_ref().is_ok_and(|answer| matches!(answer.status, 500..=599) && !matches!(answer.status, 502..=504));
-        if !self.refusing.load(Ordering::Relaxed) {
+        if !refusing.load(Ordering::Relaxed) {
             for wait in READ_AGAIN {
                 if !refused(&answer) || self.deadline.is_some_and(|deadline| deadline <= Instant::now() + wait) {
                     break;
@@ -304,7 +300,7 @@ impl http::Http for Line {
                 answer = self.once(question);
             }
         }
-        self.refusing.store(refused(&answer), Ordering::Relaxed);
+        refusing.store(refused(&answer), Ordering::Relaxed);
         answer
     }
 
@@ -2669,7 +2665,7 @@ impl Requests {
             })
         };
         let outage = batch.then(|| Arc::new(AtomicBool::new(false)));
-        let lidarr = endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, Some(pre_write), outage.clone(), aside.clone());
+        let lidarr = endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, Some(pre_write), outage.clone(), Some(Arc::default()), aside.clone());
         if let Change::Batch { singles, lines } = &job.change {
             let outage = outage.expect("batch has an outage guard");
             let result = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied, &outage);
@@ -3357,6 +3353,8 @@ impl Requests {
     ) -> Result<Left, Refusal> {
         let aside = || Aside { pairs: None, steps: Some(job.steps.clone()) };
         let desk = || BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
+        // One for all its lines: a Lidarr that goes on refusing is waited for once.
+        let refusing = Arc::<AtomicBool>::default();
         let mut batch = if let Some(payload) = &job.plan.prepared_batch {
             loaded_bulk(payload, desk())?
         } else {
@@ -3368,7 +3366,7 @@ impl Requests {
                 let _place = journal.runtime.block_on(self.upstream_for_job(job));
                 let deadline = Instant::now() + SEARCH_TIMEOUT;
                 let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-                let lookup = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, Some(deadline), None, Some(outage.clone()), aside());
+                let lookup = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, Some(deadline), None, Some(outage.clone()), Some(refusing.clone()), aside());
                 match prepare_line(journal, &lookup, index, line, singles, outage)? {
                     Some(want) => wants.push(want),
                     None => waiting.push(BatchLineView { index, placed: false, progress: BatchLineProgress::NeedsResolution }),
@@ -3417,7 +3415,7 @@ impl Requests {
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-            let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
+            let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), Some(refusing.clone()), aside());
             if job.plan.prepared_batch.is_some() {
                 // What is still to be put back is put back by core, when it has seen Lidarr
                 // through the artist. The rest has been since this import was last at work.
@@ -3455,7 +3453,7 @@ impl Requests {
         }
         if !in_hand.is_empty() && let Some(endpoint) = &self.endpoint {
             // Without the import's `outage`: no answer here isn't one it has to go back in line for.
-            let looking = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, None, aside());
+            let looking = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, None, None, aside());
             journal.read_dropped(&looking, in_hand, || self.mutation_turn(job, &journal.runtime));
         }
 

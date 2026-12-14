@@ -309,7 +309,9 @@ impl Journal {
         let lookup = endpoint.clone();
         let key = self.ask(move |keeper, _, _| credential(keeper, &lookup))?.ok_or(Refusal::LidarrNotSetUp)?;
         let aside = Aside { pairs: None, steps: self.steps.clone() };
-        let (status, record) = endpoint.call(self.runtime.clone(), key.key.expose(), aside, outage, http::Method::Get, &format!("artist/{artist}"))
+        // Without a job it is looked at again in a few seconds anyway, and others have the turn until then.
+        let again = self.row != NO_JOB;
+        let (status, record) = endpoint.call(self.runtime.clone(), key.key.expose(), aside, outage, again, http::Method::Get, &format!("artist/{artist}"))
             .ok_or(Refusal::LidarrUnavailable)?;
         // Answered, and not with the artist: as if it had refused the setting.
         if !(200..300).contains(&status) { return Err(Refusal::LidarrCouldNotRestore); }
@@ -341,7 +343,7 @@ impl Journal {
         let say = lock(&self.service.say).clone();
         say("Requests: Lidarr is asked to read an artist in again");
         let body = serde_json::json!({ "name": "RefreshArtist", "artistId": artist }).to_string();
-        let _ = endpoint.call(self.runtime.clone(), credential.key.expose(), Aside::default(), None, http::Method::Post(&body), "command");
+        let _ = endpoint.call(self.runtime.clone(), credential.key.expose(), Aside::default(), None, false, http::Method::Post(&body), "command");
         // Without an answer too: Lidarr may have it, and is looked at again either way.
         Ok(true)
     }

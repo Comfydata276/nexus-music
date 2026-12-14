@@ -63,13 +63,14 @@ pub(super) fn due(now: &Listed, before: Option<&AlbumPlacement>) -> Result<bool,
 }
 
 impl Endpoint {
-    /// One call that core has none for: Lidarr's status and answer, or nothing.
+    /// One call that core has none for: Lidarr's status and answer, or nothing. `again`: a
+    /// read is read again after an error.
     pub(super) fn call(
-        &self, runtime: Handle, key: &str, aside: Aside, outage: Option<Arc<AtomicBool>>, method: http::Method<'_>, path: &str,
+        &self, runtime: Handle, key: &str, aside: Aside, outage: Option<Arc<AtomicBool>>, again: bool, method: http::Method<'_>, path: &str,
     ) -> Option<(u16, String)> {
         let line = Line {
             endpoint: self.clone(), runtime, deadline: None, within: UPSTREAM_TIMEOUT, before_write: None,
-            batch_outage: outage, ran_out: None, reads_again: true, refusing: AtomicBool::new(false), aside: Aside { pairs: None, ..aside },
+            batch_outage: outage, ran_out: None, refusing: again.then(Arc::default), aside: Aside { pairs: None, ..aside },
         };
         let url = format!("{}/api/v1/{path}", self.url.as_str().trim_end_matches('/'));
         let headers = [("X-Api-Key", key), ("Content-Type", "application/json")];
@@ -81,7 +82,7 @@ impl Endpoint {
     /// be read, in which case nothing was sent, or it didn't say that it took the search.
     pub(super) fn see_searched(&self, runtime: Handle, key: &str, aside: Aside, search: SearchFor) -> bool {
         let send = |method| {
-            let (status, body) = self.call(runtime.clone(), key, aside.clone(), None, method, "command")?;
+            let (status, body) = self.call(runtime.clone(), key, aside.clone(), None, true, method, "command")?;
             (200..300).contains(&status).then_some(body)
         };
         let Some(jobs) = send(http::Method::Get).and_then(|body| serde_json::from_str::<Vec<Value>>(&body).ok()) else { return false };

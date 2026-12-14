@@ -722,6 +722,26 @@ fn s19f_the_setting_goes_back_if_it_never_can_be_told_what_lidarr_lists() {
     assert_eq!(read_again(&lidarr), 0);
 }
 
+/// It looks again every few seconds by itself, so a read that is refused isn't asked for again
+/// in the turn it has.
+#[test]
+fn s19g_the_look_at_a_setting_is_not_repeated_within_its_turn() {
+    let (lidarr, server, [member, _]) = one_known("s19g-watcher", "all", 3);
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &member, single, 20).is_err());
+    lidarr.take_calls();
+    for _ in 0..3 { failing(&lidarr, "GET", "artist/101", "500 Internal Server Error"); }
+    within(60, "the setting was looked at three times", || lock(&lidarr.state).failing.is_empty());
+    let calls = lock(&lidarr.state).calls.clone();
+    let looks: Vec<_> = calls.iter().enumerate().filter(|(_, call)| *call == "GET artist/101").map(|(at, _)| at).take(3).collect();
+    assert!(looks.windows(2).all(|two| calls[two[0]..two[1]].iter().any(|call| call == "GET command")), "{calls:?}");
+    within(30, "the setting is put back", || setting(&lidarr) == "all");
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+}
+
 /// No request is taken up while Lidarr is away, so that time is not held against one.
 #[test]
 fn s19f_the_time_lidarr_is_away_does_not_count_as_waiting() {

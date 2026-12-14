@@ -106,7 +106,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
     let runtime = runtime();
     let endpoint = endpoint(address);
     let line = Line { endpoint: endpoint.clone(), runtime: runtime.handle().clone(), deadline: None,
-        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None, reads_again: false, refusing: AtomicBool::new(false), aside: Aside::default() };
+        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None, refusing: None, aside: Aside::default() };
     assert!(line.send(&http::Request::get(&trap_url)).is_err());
     let lidarr = endpoint.lidarr(runtime.handle().clone(), TEST_KEY, None);
     let error = lidarr.artist_numbers().unwrap_err();
