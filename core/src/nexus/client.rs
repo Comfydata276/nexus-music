@@ -162,6 +162,8 @@ mod sending;
 mod parked;
 mod reconcile;
 pub use reconcile::{RECONCILE_GAP_MS, RECONCILE_MS};
+mod held_history;
+pub use held_history::{HELD_LOOK_MS, HeldInput, HeldStatus};
 mod recap_recording;
 pub use recap_recording::{RecapInput, RecapJournalDo, RecapRow, RecapStatus};
 pub mod words;
@@ -521,6 +523,8 @@ impl Note {
 /// content (its events show as `Placed(..)`): lengths and counts only.
 pub enum Happened {
     Recap(RecapInput),
+    /// H1: a listening history the server holds: the person's answer, or "later".
+    Held(HeldInput),
     /// The person pressed something.
     Pressed(Press),
     /// Start one typed feature POST. The caller's request number only correlates effects.
@@ -593,6 +597,7 @@ impl fmt::Debug for Happened {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Happened::Recap(event) => f.debug_tuple("Recap").field(event).finish(),
+            Happened::Held(event) => f.debug_tuple("Held").field(event).finish(),
             Happened::AppPost { request, scope, path, .. } => f.debug_struct("AppPost").field("request", request).field("scope", scope).field("path", path).finish(),
             Happened::AppCancelled { request } => f.debug_struct("AppCancelled").field("request", request).finish(),
             Happened::AppTaken { request } => f.debug_struct("AppTaken").field("request", request).finish(),
@@ -1238,6 +1243,7 @@ struct Live {
     /// The sending half's events (13.3).
     sending: sending::Sending,
     recap: recap_recording::RecapSending,
+    held: held_history::HeldHistory,
     /// Diagnostics (14).
     diagnostics: sending::Diagnostics,
     /// C29: the session's check asked again while it is unverified.
@@ -1338,6 +1344,8 @@ enum Purpose {
     /// A batch of the journal's events, for this account (13.3).
     Events { account: JournalAccount, batch: events::Batch },
     RecapNotice { scope: AppScope, accept: bool },
+    /// H1: what a held history is now (`said`: none), or the person's answer to it.
+    HeldHistory { scope: AppScope, said: Option<held_history::Said> },
     RecapEvents { scope: AppScope, batch: events::recap::Upload },
     /// The Diagnostics report (14.4).
     Diagnostics,
@@ -1374,6 +1382,7 @@ impl Purpose {
         match self {
             Purpose::App { endpoint, .. } => !endpoint.sharing(),
             Purpose::RecapNotice { accept, .. } => *accept,
+            Purpose::HeldHistory { said, .. } => said.is_some(),
             Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
             _ => false,
         }
@@ -1646,6 +1655,7 @@ impl Client {
             Purpose::RecapNotice { scope, accept: true } => self.recap_authority().is_some_and(|(current, _)| current == scope)
                 && self.accept_press_live(scope),
             Purpose::RecapNotice { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope),
+            Purpose::HeldHistory { scope, .. } => self.app_session().is_some_and(|session| session.scope == scope),
             Purpose::RecapEvents { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope)
                 && self.recap_status().is_some_and(|status| status.confirmed),
             _ => true,
@@ -1803,6 +1813,7 @@ impl Client {
             stranger: false,
             sending: sending::Sending::default(),
             recap: recap_recording::RecapSending::default(),
+            held: held_history::HeldHistory::default(),
             diagnostics,
             recheck: recheck::Recheck::default(),
             music_check: music_check::MusicCheck::default(),
@@ -1883,6 +1894,7 @@ impl Client {
             Happened::AppCancelled { request } => self.app_cancelled(request, &mut out),
             Happened::AppTaken { request } => { self.calls.remove(&request); }
             Happened::Recap(event) => self.recap_input(event, &mut out),
+            Happened::Held(event) => self.held_input(event, given, &mut out),
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
             Happened::ResponseHead { ask, backend } => { self.reject_foreign_answer(ask, Some(backend), given, &mut out); }
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
@@ -1944,6 +1956,7 @@ impl Client {
                 self.in_use(on)
             }
         }
+        self.held_due(&mut out);
         self.recap_due(given, &mut out);
         self.rows_wait_for_server(&mut out);
         self.reconcile_step(&mut out);

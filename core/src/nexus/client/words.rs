@@ -31,6 +31,36 @@ pub const RECAP_ROW_OFFLINE: &str = "Offline mode is on. Turn it off to check fo
 /// core could use; it asks again the next time it comes into view (C54 closing round).
 pub const RECAP_ROW_UNREACHED: &str = "Couldn't reach your Nexus server.";
 
+/// H1: the question about a listening history the server holds, in the owner's words.
+pub const HELD_TITLE: &str = "Your deleted listening history is back";
+pub const HELD_QUESTION: &str = "Your server was put back to an older copy, which has listening history you had deleted. Keep it, or delete it again?";
+/// Under the question.
+pub const HELD_MEANWHILE: &str = "What you play until you answer is kept on this device, and added to your history afterwards either way.";
+pub const HELD_KEEP: &str = "Keep it";
+pub const HELD_DELETE: &str = "Delete it again";
+pub const HELD_LATER: &str = "Later";
+/// Over the password, after "Delete it again".
+pub const HELD_PASSWORD: &str = "Enter your Nexus password to delete it again.";
+pub const HELD_WORKING: &str = "Telling your Nexus server…";
+/// Where the history itself would be shown.
+pub const HELD_STATS: &str = "Your server has listening history you had deleted. Answer what becomes of it to see your listening again.";
+pub const HELD_ANSWER: &str = "Answer now";
+pub const HELD_KEPT: &str = "Your listening history was kept.";
+pub const HELD_DELETED: &str = "Your listening history was deleted again.";
+/// It is answered, and this device does not know how: elsewhere, or its own answer's reply was lost.
+pub const HELD_SETTLED: &str = "That has been answered. Your listening is being added to your history again.";
+pub const HELD_UNREACHED: &str = "Couldn't reach your Nexus server. Try again.";
+pub const HELD_NOT_TAKEN: &str = "Your Nexus server didn't take that. Try again.";
+pub const HELD_WRONG_PASSWORD: &str = "That password didn't match. Try again.";
+pub const HELD_NO_PASSWORD: &str = "Enter your current Nexus password.";
+
+pub(super) fn held_busy(seconds: u64) -> String {
+    match seconds {
+        1 => "Your Nexus server is busy. Try again in 1 second.".to_owned(),
+        n => format!("Your Nexus server is busy. Try again in {n} seconds."),
+    }
+}
+
 /// The live feedback and submit decision shared by both password-choosing forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PasswordConfirmation {

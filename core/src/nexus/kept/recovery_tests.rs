@@ -209,6 +209,87 @@ fn restore_allows_new_sign_in_but_hold_blocks_history_until_the_person_chooses()
     Ok(())
 }
 
+/// A person who deleted their history, and a copy from before it put back: held (12.5).
+fn held_person() -> Result<(Stored, Rows), Denied> {
+    let mut person = Stored::new(state("alice@example.test"));
+    person.sign_in(8, 1, 1, 0)?;
+    let older = person.data.clone();
+    person.leave(1, 1, LeaveFor::DeleteHistory, 1)?;
+    person.step(1, |turn| turn.delete_history(bearer(1, &hash(1))))?;
+    person.restore_copy(&older, RestoreMode::DataOnly, 2)?;
+    person.sign_in(8, 1, 2, 2)?;
+    assert!(person.apart.account.history_held);
+    Ok((person, older))
+}
+
+/// H1: the two answers are for a history that is held and for nothing else: with nothing held
+/// neither does anything, and the second of two answers is refused, so it can never undo the first.
+#[test]
+fn the_answers_to_a_held_history_need_one_held() -> Result<(), Denied> {
+    let mut person = Stored::new(state("alice@example.test"));
+    person.sign_in(8, 1, 1, 0)?;
+    assert_eq!(person.step(1, |turn| turn.keep_history(bearer(1, &hash(1)))), Err(Denied::WrongPurpose));
+    person.leave(1, 1, LeaveFor::DeleteHistory, 1)?;
+    assert_eq!(person.step(1, |turn| turn.erase_held_history(bearer(1, &hash(1)))), Err(Denied::WrongPurpose));
+    assert_eq!(person.apart.account.life, 1);
+
+    let (mut person, _) = held_person()?;
+    person.leave(1, 2, LeaveFor::DeleteHistory, 2)?;
+    person.step(2, |turn| turn.keep_history(bearer(1, &hash(2))))?;
+    assert_eq!(person.step(2, |turn| turn.erase_held_history(bearer(1, &hash(2)))), Err(Denied::WrongPurpose));
+    Ok(())
+}
+
+/// H1: "delete it again" deletes what the copy brought back and keeps the life: the plays the
+/// person's devices hold were made after the deletion, under this life, and still go up. It
+/// asks for the password's grant as a deletion does, and is spent once.
+#[test]
+fn deleting_a_held_history_again_keeps_the_life() -> Result<(), Denied> {
+    let (mut person, _) = held_person()?;
+    assert_eq!(person.step(2, |turn| turn.erase_held_history(bearer(1, &hash(2)))), Err(Denied::LeaveRequired));
+    person.leave(1, 2, LeaveFor::DeleteHistory, 2)?;
+    let life = person.apart.account.life;
+    person
+        .account
+        .request(person.apart.account.restore, clock(2, person.mark), |turn| turn.erase_held_history(bearer(1, &hash(2))))
+        .apply(|effects| {
+            let [update] = effects.updates.as_slice() else { panic!("one account's") };
+            assert_eq!(update.change, DataChange::EraseHeldHistory);
+            assert!(update.apart_first.account.history_held, "cut off before the data's step, it is still held");
+            assert!(!update.data.account.history_held);
+            person.apart = update.apart_last.clone();
+            person.data = update.data.clone();
+            Ok::<_, Denied>(())
+        })??;
+    person.reload();
+    assert_eq!((person.apart.account.life, person.apart.account.history_held), (life, false));
+    let request = person.step(2, |turn| turn.arrive(bearer(1, &hash(2)), Access::WriteHistory))?;
+    person.step(2, |turn| turn.complete(request))?;
+    assert_eq!(person.step(2, |turn| turn.erase_held_history(bearer(1, &hash(2)))), Err(Denied::WrongPurpose), "nothing is held now");
+    Ok(())
+}
+
+/// H1: a nightly copy made while a history was held has it still, marked so. Put back after
+/// "delete it again", it is held again, though the life did not move.
+#[test]
+fn a_copy_made_while_held_comes_back_held() -> Result<(), Denied> {
+    for erase in [false, true] {
+        let (mut person, _) = held_person()?;
+        let copy = person.data.clone();
+        assert!(copy.account.history_held);
+        if erase {
+            person.leave(1, 2, LeaveFor::DeleteHistory, 2)?;
+            person.step(2, |turn| turn.erase_held_history(bearer(1, &hash(2))))?;
+        } else {
+            person.step(2, |turn| turn.keep_history(bearer(1, &hash(2))))?;
+        }
+        assert!(!person.apart.account.history_held);
+        person.restore_copy(&copy, RestoreMode::DataOnly, 3)?;
+        assert!(person.apart.account.history_held, "erase {erase}");
+    }
+    Ok(())
+}
+
 #[test]
 fn admin_grants_name_the_action_and_target_and_die_with_the_role() -> Result<(), Denied> {
     let mut admin = Stored::admin()?;

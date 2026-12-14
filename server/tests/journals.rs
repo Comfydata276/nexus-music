@@ -2396,3 +2396,206 @@ fn a_shipped_apps_unmeasured_stop_does_not_change_the_measured_play() {
     assert_eq!(overview(&fixture, &who, &stamp, 0, 100_000).0, before);
     assert_eq!(read_totals(), totals);
 }
+
+/// H1: a history a put-back copy brought back, over the program's own calls.
+mod held_history {
+    use super::*;
+    use nexus_core::nexus::events::held::{self, Answer, History, Now};
+    use nexus_music_server::store::{copies, keeper};
+
+    const DENIED: &str = r#"{"refused":{"not_allowed":"denied"}}"#;
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    fn ask(fixture: &Fixture, who: Option<&SignedIn>, stamp: &Stamp, answer: Option<Answer>) -> (u16, Vec<u8>) {
+        fixture.post(held::PATH, who, account::encode(&held::Request { head: head(stamp), answer }).unwrap().bytes())
+    }
+
+    fn history(reply: (u16, Vec<u8>)) -> History {
+        match account::read_reply::<Now>(reply.0, &reply.1).unwrap() {
+            Reply::Done { result, .. } => result.history,
+            refused => panic!("{refused:?}"),
+        }
+    }
+
+    fn delete_again(password: &str) -> Option<Answer> {
+        Some(Answer::DeleteAgain { request_id: RequestId::new(7).unwrap(), password: Password::presented(password).unwrap() })
+    }
+
+    fn revision(who: &SignedIn) -> u64 { who.person.revision }
+
+    /// "Delete my listening data", as every app out there does it: the two old calls.
+    fn delete(fixture: &Fixture, who: &SignedIn, stamp: &Stamp) -> u16 {
+        let request_id = RequestId::new(17).unwrap();
+        let grant = account::encode(&GrantRequest {
+            head: head(stamp), password: Password::presented(PASSWORD).unwrap(),
+            change: GrantChange::DeleteListeningData { account: who.person.id, target_revision: revision(who), request_id },
+        }).unwrap();
+        let (status, body) = fixture.post(account::GRANT, Some(who), grant.bytes());
+        let Reply::Done { result: GrantIssued { grant }, .. } = account::read_reply(status, &body).unwrap() else { panic!("grant refused") };
+        let delete = account::encode(&DeleteListeningData {
+            head: head(stamp), request_id, grant,
+            change: DeleteListeningDataTarget { account: who.person.id, target_revision: revision(who) },
+        }).unwrap();
+        fixture.post(account::DELETE_LISTENING_DATA, Some(who), delete.bytes()).0
+    }
+
+    /// Two people with a play each (the first an admin, with a recap row too); a copy; the
+    /// first deletes their history; the copy put back; both signed in again.
+    struct Held { fixture: Fixture, who: (SignedIn, Stamp), other: (SignedIn, Stamp) }
+
+    fn other_password() -> Credential {
+        Credential::Password { email: Email::new(OTHER).unwrap(), password: Password::presented(PASSWORD).unwrap() }
+    }
+
+    fn held(name: &str) -> Held {
+        let mut fixture = Fixture::new(name);
+        let code = fixture.set_up();
+        let other = fixture.other();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        let (other, other_stamp) = fixture.sign_in(with_code(other), 2);
+        assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+        for (who, stamp, n) in [(&who, &stamp, 1), (&other, &other_stamp, 2)] {
+            let play = batch(stamp, &[start(n, 100, 0)]);
+            assert_outcomes(send(&fixture, who, &play), &play, &[Outcome::Taken]);
+            assert_eq!(history(ask(&fixture, Some(who), stamp, None)), History::Open, "nothing is held yet");
+        }
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[future_event(3, 200)]), &["taken"]);
+        let copy = copies::nightly(&fixture.root.join("data"), now_ms()).unwrap();
+        assert_eq!(delete(&fixture, &who, &stamp), 200);
+        assert_eq!(count(&fixture, "listening_events"), 1);
+        fixture.stop();
+        keeper::put_back(&fixture.root.join("state"), &fixture.root.join("data"), &copy.path, now_ms() + 180_000).unwrap();
+        fixture.start();
+        let who = fixture.sign_in(with_password(), 1);
+        let other = fixture.sign_in(other_password(), 2);
+        assert_eq!(who.1.life, stamp.life + 1, "the deletion is still known");
+        Held { fixture, who, other }
+    }
+
+    fn kept(fixture: &Fixture, who: &SignedIn) -> i64 {
+        fixture.db().query_row("SELECT count(*) FROM listening_events WHERE account = ?1", [who.person.id.get() as i64], |row| row.get(0)).unwrap()
+    }
+
+    /// What an app that never asks is told, exactly as before H1.
+    fn as_ever(held: &Held) {
+        let (who, stamp) = (&held.who.0, &held.who.1);
+        let play = batch(stamp, &[start(9, 900, 0)]);
+        let stats = page(stamp, None);
+        for (path, body) in [
+            (events::SEND_PATH, play.write().unwrap().bytes().to_vec()),
+            (events::recap::PATH, recap_body(stamp, &[future_event(8, 200)]).into_bytes()),
+            (events::STATS_PATH, stats.bytes().to_vec()),
+        ] {
+            let (status, body) = held.fixture.post(path, Some(who), &body);
+            assert_eq!((status, std::str::from_utf8(&body).unwrap()), (403, DENIED), "{path}");
+        }
+    }
+
+    #[test]
+    fn only_the_person_whose_history_it_is_is_told_and_may_answer() {
+        let held = held("held-whose");
+        let (fixture, (who, stamp), (other, other_stamp)) = (&held.fixture, &held.who, &held.other);
+        as_ever(&held);
+        assert_eq!(history(ask(fixture, Some(who), stamp, None)), History::Held);
+        as_ever(&held);
+
+        // Another account has no history to answer for, and cannot answer for somebody else.
+        assert_eq!(history(ask(fixture, Some(other), other_stamp, None)), History::Open);
+        for answer in [Some(Answer::Keep {}), delete_again(PASSWORD)] {
+            assert_eq!(ask(fixture, Some(other), other_stamp, answer).0, 403);
+        }
+        // Nobody signed in, and an admin's page (its own kind of session): refused.
+        let (admin, admin_stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        for answer in [None, Some(Answer::Keep {}), delete_again(PASSWORD)] {
+            let body = account::encode(&held::Request { head: head(stamp), answer }).unwrap();
+            assert_eq!(fixture.post(held::PATH, None, body.bytes()).0, 401);
+        }
+        for answer in [None, Some(Answer::Keep {}), delete_again(PASSWORD)] {
+            let body = account::encode(&held::Request { head: head(&admin_stamp), answer }).unwrap();
+            assert_eq!(fixture.post_with(held::PATH, Some(&admin), BROWSER, body.bytes()).0, 403);
+        }
+        // A wrong password answers nothing.
+        assert_eq!(ask(fixture, Some(who), stamp, delete_again("not the password at all")).0, 403);
+        assert_eq!(history(ask(fixture, Some(who), stamp, None)), History::Held);
+        assert_eq!((kept(fixture, who), kept(fixture, other)), (2, 1));
+        assert_eq!(overview(fixture, other, other_stamp, 0, 1_000).0.starts, 1);
+    }
+
+    #[test]
+    fn kept_it_is_read_and_added_to_again_and_an_answer_is_taken_once() {
+        let mut held = held("held-keep");
+        // The server started again meanwhile: it is held still.
+        held.fixture.stop();
+        held.fixture.start();
+        let (fixture, (who, stamp)) = (&held.fixture, &held.who);
+        as_ever(&held);
+        assert_eq!(history(ask(fixture, Some(who), stamp, Some(Answer::Keep {}))), History::Open);
+        assert_eq!(ask(fixture, Some(who), stamp, Some(Answer::Keep {})).0, 403, "there is nothing to answer now");
+        assert_eq!(ask(fixture, Some(who), stamp, delete_again(PASSWORD)).0, 403, "a late answer does not undo the first");
+        let plays = batch(stamp, &[start(9, 900, 0), start(10, 950, 0)]);
+        for _ in 0..2 {
+            assert_outcomes(send(fixture, who, &plays), &plays, &[Outcome::Taken; 2]);
+        }
+        assert_eq!(overview(fixture, who, stamp, 0, 1_000).0.starts, 3);
+        assert_eq!(delete(fixture, who, stamp), 200, "it can be deleted as ever");
+        assert_eq!((kept(fixture, who), count(fixture, "listening_events")), (0, 1));
+        let log = held.fixture.stop();
+        assert_eq!(log.matches("was kept: its person said so").count(), 1);
+        for private in [EMAIL, OTHER, "Journal owner", TITLE, PASSWORD] { assert!(!log.contains(private)); }
+    }
+
+    /// The plays a device kept while it was held were made after the deletion: they go up
+    /// after "delete it again" too, so the life they were made under stays.
+    #[test]
+    fn deleted_again_only_what_the_copy_brought_back_goes() {
+        let mut held = held("held-again");
+        let (fixture, (who, stamp), (other, _)) = (&held.fixture, &held.who, &held.other);
+        let (status, body) = ask(fixture, Some(who), stamp, delete_again(PASSWORD));
+        let Reply::Done { result, receipt } = account::read_reply::<Now>(status, &body).unwrap() else { panic!("refused") };
+        assert_eq!((result.history, receipt.stamp.life), (History::Open, stamp.life));
+        assert_eq!((kept(fixture, who), kept(fixture, other)), (0, 1));
+        assert_eq!(json::<i64>(&fixture.stats(who, stamp, None), "$.done.result.starts"), 0);
+        let labels: i64 = fixture.db().query_row("SELECT count(*) FROM listening_device_labels", [], |row| row.get(0)).unwrap();
+        let recap: (i64, i64) = fixture.db().query_row("SELECT recap_bytes, recap_notice_version FROM accounts WHERE number = ?1",
+            [who.person.id.get() as i64], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!((labels, recap), (0, (0, 4)), "the yes to the recap stays, as it does at any deletion");
+        let plays = batch(stamp, &[start(9, 900, 0), start(10, 950, 0)]);
+        assert_outcomes(send(fixture, who, &plays), &plays, &[Outcome::Taken; 2]);
+        assert_recap_outcomes(recap_upload(fixture, who, stamp, &[future_event(8, 200)]), &["taken"]);
+        assert_eq!(json::<i64>(&fixture.stats(who, stamp, None), "$.done.result.starts"), 2);
+        let log = held.fixture.stop();
+        assert_eq!(log.matches("was deleted again: its person said so").count(), 1);
+        for private in [EMAIL, OTHER, "Journal owner", TITLE, PASSWORD] { assert!(!log.contains(private)); }
+        held.fixture.start();
+        assert_eq!(history(ask(&held.fixture, Some(&held.who.0), &held.who.1, None)), History::Open);
+    }
+
+    /// The calls an app before H1 deletes with do what they did: the life moves on.
+    #[test]
+    fn an_older_app_s_deletion_of_a_held_history_is_as_it_was() {
+        let held = held("held-older");
+        let (fixture, (who, stamp)) = (&held.fixture, &held.who);
+        assert_eq!(delete(fixture, who, stamp), 200);
+        let (status, body) = ask(fixture, Some(who), stamp, None);
+        let Reply::Done { result, receipt } = account::read_reply::<Now>(status, &body).unwrap() else { panic!("refused") };
+        assert_eq!((result.history, receipt.stamp.life, kept(fixture, who)), (History::Open, stamp.life + 1, 0));
+    }
+
+    /// The night's copy made while it was held, and put back after the answer: held again.
+    #[test]
+    fn a_copy_made_while_held_is_asked_about_again() {
+        let mut held = held("held-copy");
+        let copy = copies::nightly(&held.fixture.root.join("data"), now_ms()).unwrap();
+        assert_eq!(history(ask(&held.fixture, Some(&held.who.0), &held.who.1, delete_again(PASSWORD))), History::Open);
+        held.fixture.stop();
+        keeper::put_back(&held.fixture.root.join("state"), &held.fixture.root.join("data"), &copy.path, now_ms() + 360_000).unwrap();
+        held.fixture.start();
+        let (who, stamp) = held.fixture.sign_in(with_password(), 1);
+        assert_eq!(kept(&held.fixture, &who), 2);
+        assert_eq!(history(ask(&held.fixture, Some(&who), &stamp, None)), History::Held);
+    }
+}

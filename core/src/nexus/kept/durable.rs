@@ -118,6 +118,9 @@ pub enum DataChange {
         verifier: Fingerprint,
     },
     EraseHistory,
+    /// H1: delete the history a copy put back, in a data step of its own. The life stays, so
+    /// the data's triggers on a moved life do not take it: the keeper deletes it by name.
+    EraseHeldHistory,
     /// Delete the password verifier and every code in the same transaction as
     /// the data rows that drop the sessions.
     DiscardCredentials,
@@ -147,6 +150,7 @@ impl fmt::Debug for DataChange {
             Self::OwnerRecovery { .. } => "OwnerRecovery",
             Self::RedeemCode { .. } => "RedeemCode",
             Self::EraseHistory => "EraseHistory",
+            Self::EraseHeldHistory => "EraseHeldHistory",
             Self::DiscardCredentials => "DiscardCredentials",
             Self::DeleteAccount => "DeleteAccount",
             Self::ApplyAdmin { .. } => "ApplyAdmin",
@@ -228,7 +232,9 @@ impl Account {
                 state.code = state.code.map(|code| LiveCode { used: true, ..code });
             }
             if let Some(rows) = data {
-                state.history_held |= state.life > rows.account.life;
+                // A copy made while it was held says so itself: "delete it again" does not move
+                // the life (H1), so the life alone would not tell that copy from today's data.
+                state.history_held |= state.life > rows.account.life || rows.account.history_held;
                 if rows.account.music_login != state.music_login {
                     state.music_recovery = Some(state.music_recovery());
                 }
@@ -1265,8 +1271,39 @@ impl Turn<'_> {
         Ok(())
     }
 
-    pub fn keep_history(self, bearer: Bearer<'_>) -> Result<(), Denied> {
+    /// Whether this account's history is held: brought back by a copy after the person had
+    /// deleted it, and not answered for. Any session of the person's own may ask.
+    pub fn history_is_held(self, bearer: Bearer<'_>) -> Result<bool, Denied> {
         self.account.session(bearer.device, bearer.hash, self.now)?;
+        Ok(self.account.state.history_held)
+    }
+
+    /// H1, the first answer to a held history: "delete it again". What the copy brought back
+    /// goes. While it is held nothing is written to it, so all of it is from before the
+    /// person's deletion; the plays their devices kept meanwhile were made after it, under the
+    /// life there is now. So unlike [`Turn::delete_history`] the life does not move: moved, it
+    /// would retire those plays unsent.
+    pub fn erase_held_history(mut self, bearer: Bearer<'_>) -> Result<(), Denied> {
+        self.held_history(&bearer)?;
+        self.consume_leave(bearer, LeaveFor::DeleteHistory)?;
+        self.account.state.history_held = false;
+        // As at a deletion, no other leave outlives it.
+        for session in self.account.devices.values_mut().filter_map(|device| device.session.as_mut()) {
+            session.leave = None;
+        }
+        *self.change = DataChange::EraseHeldHistory;
+        Ok(())
+    }
+
+    /// The session is the person's, and there is a held history to answer for.
+    fn held_history(&mut self, bearer: &Bearer<'_>) -> Result<(), Denied> {
+        self.account.session(bearer.device, bearer.hash, self.now)?;
+        if self.account.state.history_held { Ok(()) } else { Err(Denied::WrongPurpose) }
+    }
+
+    /// H1, the other answer: the history stays as the copy brought it back.
+    pub fn keep_history(mut self, bearer: Bearer<'_>) -> Result<(), Denied> {
+        self.held_history(&bearer)?;
         self.account.state.history_held = false;
         Ok(())
     }

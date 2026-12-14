@@ -287,6 +287,15 @@ impl RecapSending {
         self.retry_at = None;
     }
 
+    /// H1: the account's history was held, and is open: whatever held a round back was that.
+    pub(super) fn history_opened(&mut self) {
+        self.held = false;
+        self.storage_held = false;
+        self.storage_held_now = false;
+        self.blocked_read = None;
+        self.retry_at = None;
+    }
+
     pub(super) fn reached(&mut self) {
         if self.storage_held && !self.storage_held_now {
             self.storage_held = false;
@@ -453,6 +462,7 @@ impl Client {
                 if live.journal() != Some((account, life)) { return; }
                 let more = live.recap.waiting.is_none_or(|waiting| waiting.pending < pending || waiting.from_sequence != from_sequence);
                 live.recap.waiting = Some(Waiting { account, life, pending, from_sequence });
+                live.held.more_waits(more);
                 if more {
                     live.recap.serial = live.recap.serial.wrapping_add(1);
                     live.recap.held = false;
@@ -482,6 +492,7 @@ impl Client {
             self.ask_recap_notice(None, out);
             return;
         }
+        if live.held.held(scope) { return; }
         let account = JournalAccount { backend_id: scope.backend, account: scope.account };
         let legacy_ready = live.sending.legacy_drained(account, scope.life);
         if let Some(blocked) = &live.recap.blocked_read {

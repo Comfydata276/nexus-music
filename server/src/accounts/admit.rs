@@ -432,6 +432,7 @@ mod tests {
             account::DELETE_LISTENING_DATA,
             nexus_core::nexus::events::SEND_PATH,
             nexus_core::nexus::events::DELETE_PATH,
+            nexus_core::nexus::events::held::PATH,
             crate::events::STATS_PATH,
             nexus_core::nexus::events::stats::PATH,
             crate::diag::SEND_PATH,

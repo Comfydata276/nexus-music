@@ -1735,6 +1735,8 @@ impl Client {
                     self.line.read(kind).notice(kind, ready.revisions.get(kind));
                 }
             }
+            // Whatever the line missed while it was away may have been an answer.
+            self.held_may_have_changed();
             update.effects.push(LineEffect::Ready { line: id, ready });
             if let Some(host) = self.line.host_mut() {
                 host.first_by = Some(at.saturating_add(JUDGE_WITHIN_MS));
@@ -1784,6 +1786,7 @@ impl Client {
                 update.effects.push(LineEffect::Places { line: id, places: new.places });
             }
             ServerFrame::Notice(notice) => {
+                if notice.kind == Kind::Recent { self.held_may_have_changed(); }
                 if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
                     self.line.read(notice.kind).notice(notice.kind, notice.revision);
                 }
@@ -2228,7 +2231,7 @@ impl Client {
 
     pub fn next_line_ms(&self) -> Option<u64> {
         // The session's re-check is woken by the same timer (C29).
-        let recheck = [self.recheck_due(), self.recheck_checking_from(), self.confirmation_wake(), self.recap_hold_due(), self.recap_view_due(), self.reconcile_due(), self.music_check_due()]
+        let recheck = [self.recheck_due(), self.recheck_checking_from(), self.confirmation_wake(), self.recap_hold_due(), self.recap_view_due(), self.held_look_due(), self.reconcile_due(), self.music_check_due()]
             .into_iter().flatten().min();
         let Some(policy) = self.line.policy.as_ref() else { return recheck };
         let at = self.line.at_ms;
