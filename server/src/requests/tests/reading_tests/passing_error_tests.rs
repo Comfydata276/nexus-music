@@ -153,3 +153,42 @@ fn s19h_a_read_that_goes_on_being_refused_is_waited_for_once_whatever_is_answere
         .map(|look| look.iter().filter(|call| *call == "GET album?artistId=102").count()).filter(|count| *count > 0).collect();
     assert_eq!(looks, [3, 1, 1, 1, 1, 1], "{calls:?}");
 }
+
+/// Lidarr refuses to say what it is doing, and answers everything else: whether an album of an
+/// artist it has would stay marked can't be told. The import is in line again, not failed.
+#[test]
+fn s19h_an_import_waits_in_line_while_lidarr_does_not_say_what_it_is_doing() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19h-no-jobs", ReadingIn::new(6, &[1, 2, 3, 4, 5, 6], SECOND));
+    for _ in 0..100 { failing(&lidarr, "GET", "command", REFUSED); }
+    lidarr.take_calls();
+    let import = begun(server.call(&member, begin(1, import_of(1..=6))));
+    within(30, "it is in line again", || kept(&server, import).1 >= 1);
+    assert_eq!(queue_state(&server, &member, import), Some(QueueState::BatchQueued { total: 6 }));
+    let lines = in_batch(&server, &member, import);
+    assert!(lines.iter().all(|line| matches!(line, BatchLineProgress::Found { .. })), "{lines:?}");
+    assert_eq!(writes(&lidarr), Vec::<String>::new());
+    lock(&lidarr.state).failing.clear();
+    ends_with_all(&server, &member, import, 6, 120);
+    assert_eq!(lidarr_now(&lidarr).1, (201..=206).collect::<Vec<_>>());
+}
+
+/// The same once its albums have been put aside.
+#[test]
+fn s19h_an_import_with_albums_put_aside_waits_in_line_for_lidarrs_jobs_too() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, _]) = start(&lidarr, "s19h-no-jobs-aside", ReadingIn::new(2, &[1, 2], 20 * SECOND));
+    {
+        let mut state = lock(&lidarr.state);
+        let reading = state.reading_in.as_mut().unwrap();
+        reading.line.push((102, None));
+        reading.go_on();
+    }
+    let import = begun(server.call(&member, begin(1, import_of(1..=2))));
+    within(8, "one is put aside", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }]));
+    for _ in 0..100 { failing(&lidarr, "GET", "command", REFUSED); }
+    within(60, "it is in line again", || kept(&server, import).1 >= 1);
+    lock(&lidarr.state).failing.clear();
+    ends_with_all(&server, &member, import, 2, 120);
+    assert_eq!(lidarr_now(&lidarr).1, [201, 202]);
+}

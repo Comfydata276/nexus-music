@@ -75,3 +75,24 @@ fn s19h_everything_from_an_artist_is_still_wanted_when_lidarr_has_read_them_in()
     within(20, "Lidarr has read them in", || lidarr_now(&lidarr).0 == 0);
     assert_eq!(lidarr_now(&lidarr), (0, vec![202, 302]));
 }
+
+/// Someone deletes an artist in Lidarr while the import waits for it. Their lines have failed,
+/// nothing is left to put back, and the others' albums are asked for as ever.
+#[test]
+fn s19h_an_artist_deleted_from_lidarr_meanwhile_fails_only_their_lines() {
+    let (lidarr, server, [member, _]) = one_read_in("s19h-deleted", 8);
+    read_in(&lidarr, 101);
+    let line = |title: &str, i: i64| BatchLine { artist: format!("BatchArtist{i:02}"), album: format!("{title}{i:02}"), song: format!("Track {i:02}") };
+    let lines = vec![line("BatchAlbum", 1), line("BatchAlbum", 2), line("BatchSingle", 2), line("BatchAlbum", 3)];
+    let import = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines })));
+    within(8, "three are put aside", || matches!(in_batch(&server, &member, import)[..],
+        [BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Done { .. }]));
+    lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).added = false;
+    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    let gone = |line: &BatchLineProgress| matches!(line, BatchLineProgress::Failed { reason: Refusal::SearchAgain, .. });
+    let ends = in_batch(&server, &member, import);
+    assert!(matches!(&ends[..], [BatchLineProgress::Done { .. }, two, three, BatchLineProgress::Done { .. }] if gone(two) && gone(three)), "{ends:?}");
+    assert_eq!(lidarr_now(&lidarr).1, [201, 203]);
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+}

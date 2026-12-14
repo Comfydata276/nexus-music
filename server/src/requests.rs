@@ -3975,8 +3975,10 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
         self.lidarr.busy_with(artists)
     }
 
+    /// If that can't be told, the import goes back in line, as if Lidarr hadn't answered at
+    /// all: its albums are neither marked blindly nor have they failed.
     fn mark_at_risk(&self, artist: i64) -> Result<bool, String> {
-        self.lidarr.mark_at_risk(artist)
+        self.lidarr.mark_at_risk(artist).inspect_err(|_| self.outage.store(true, Ordering::Relaxed))
     }
 
     fn start_listing_singles_kept(
