@@ -151,6 +151,28 @@ only if any was slow (a second at Lidarr, 50 ms in the server's own records) or 
 parts are said for a read that was slow or failed. "In progress" and "state", which the apps
 ask for all the time, are only said when slow.
 
+One change is made at Lidarr at a time, in the order the requests and the imports at work ask
+for it; an import asks again for each of its artists. Between two artists of an import, also of the
+same person's, go an album of an artist Lidarr already has and releases chosen for an artist it
+does not have. (With such an album the turn can be kept for a minute and a half: Lidarr is to be
+done with the artists it is at, but is not waited for any longer than that.)
+
+These wait, as "queued" in the apps and "waits for an import" in the log if they had been taken
+up already; that counts as no try, and nothing has been sent by then:
+
+- What Lidarr has to read an artist in for, while an import is asking or settling and Lidarr
+  still has artists to read in: an album of, or everything from, an artist Lidarr does not have;
+  a single, an EP or a soundtrack, or an artist's list of them, if the artist's metadata profile
+  has to change for it; and an album of an artist an import has just added. An import asks for all
+  its artists before it looks whether Lidarr has read them in, so this is nearly the whole of an
+  import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
+  it has nothing left to read in or search for, or no import is at work.
+- A request for an artist the same person's import still has to deal with. For an artist that is
+  new to Lidarr that too is nearly the whole import.
+- "Everything from this artist": for anyone's import that is seeing Lidarr through that artist,
+  and for the whole of that person's import if the artist is in it.
+- A removal, and a person's next import: for that person's import to end.
+
 Lidarr is looked at once a minute. While a request waits because Lidarr was away, it is looked
 at after 5 seconds, then 10, then every 15. Another request, a device's answer to an import, or
 a try that failed starts that again at 5, so while somebody goes on asking it can be looked at

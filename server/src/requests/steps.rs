@@ -60,6 +60,8 @@ pub(super) enum Ended {
     BackInLine,
     /// An import waits for its device's answers.
     ForItsDevice,
+    /// An import is still at the same artist: it waits in line again.
+    ForAnImport,
 }
 
 impl std::fmt::Display for Ended {
@@ -71,6 +73,7 @@ impl std::fmt::Display for Ended {
                 .and_then(|code| code.as_str().map(str::to_owned)).unwrap_or_default()),
             Ended::BackInLine => write!(f, "back in line"),
             Ended::ForItsDevice => write!(f, "waits for its device"),
+            Ended::ForAnImport => write!(f, "waits for an import"),
         }
     }
 }
