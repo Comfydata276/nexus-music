@@ -1822,7 +1822,7 @@ fn startup_puts_back_a_recorded_artist_setting_for_the_same_lidarr() {
     let calls = lidarr.take_calls();
     assert!(calls.iter().filter(|&call| call == "GET command").count() >= 3, "{calls:?}");
     assert_eq!(calls.into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(),
-        ["GET system/status", "GET artist", "GET artist", "GET artist/5", "PUT artist/5"]);
+        ["GET system/status", "GET artist", "GET artist", "GET artist/5", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]
@@ -2225,7 +2225,7 @@ fn a_cut_singles_batch_leaves_recovery_even_when_its_account_is_switched_off() {
     }
     assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
     assert_eq!(lidarr.take_calls().into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(),
-        ["GET system/status", "GET artist", "GET artist/5", "PUT artist/5"]);
+        ["GET system/status", "GET artist", "GET artist/5", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]

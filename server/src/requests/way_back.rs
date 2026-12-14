@@ -6,16 +6,18 @@
 //! Lidarr has had nothing to do for the artist for a while.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use nexus_core::bulk::SavedWayBack;
+use nexus_core::http;
 use nexus_core::lidarr::Lidarr;
 use nexus_core::offer::{Offer, VARIOUS};
 use rusqlite::params;
 use tokio::runtime::Handle;
 
-use super::{Change, Job, Journal, Keeper, Place, Plan, QUEUED, Refusal, Requests, STARTED, binding, credential, lidarr_result, lock, sql_error};
+use super::{Aside, Change, Job, Journal, Keeper, Place, Plan, QUEUED, Refusal, Requests, STARTED, binding, credential, lidarr_result, lock, sql_error, wire};
 
 // As core has them, for an import that was not interrupted (`bulk.rs`).
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -26,12 +28,22 @@ const REFUSALS: u8 = 3;
 /// How long a request waits for its artist's setting, all in all, as an import for Lidarr. The
 /// setting itself waits without end. Kept in memory only: a restart starts it again.
 const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
+/// How long a setting that was never off is kept in mind: the call that turns it off may have
+/// had no answer, and Lidarr may yet do it.
+const MAY_BE_LATE: Duration = Duration::from_secs(60);
+
+/// The watcher's own journal is for no job.
+const NO_JOB: i64 = 0;
+/// What the setting is while Lidarr lists an artist's singles.
+const OFF: &str = "none";
 
 /// What no job at work has in hand.
 #[derive(Default)]
 pub(super) struct Left {
     /// Since when Lidarr has had nothing to do for an artist, by Lidarr's number.
     quiet: HashMap<i64, Instant>,
+    /// Since when a setting left behind was found not to be off.
+    not_off: HashMap<i64, Instant>,
     /// How often in a row, up to [`REFUSALS`], Lidarr would not take an artist's setting.
     refused: HashMap<i64, u8>,
     /// The requests that have had to wait for their artist's setting.
@@ -106,7 +118,7 @@ impl Requests {
         let Some(place) = Place::upstream(self.rooms.clone(), 0) else { return };
         let runtime = Handle::current();
         let journal = Journal {
-            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: 0, artist: None, steps: None,
+            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: NO_JOB, artist: None, steps: None,
         };
         let _ = tokio::task::spawn_blocking(move || {
             let lidarr = endpoint.lidarr(runtime, key.key.expose(), None);
@@ -191,6 +203,7 @@ impl Journal {
             let Ok(busy) = busy else { return left.quiet.clear() };
             left.quiet.retain(|artist, _| artists.contains(artist) && !busy.contains(artist));
             left.refused.retain(|artist, _| artists.contains(artist));
+            left.not_off.retain(|artist, _| artists.contains(artist));
             entries.into_iter().filter(|entry| !busy.contains(&entry.artist)
                 && left.quiet.entry(entry.artist).or_insert_with(Instant::now).elapsed() >= QUIET).collect()
         };
@@ -201,7 +214,7 @@ impl Journal {
         // Again, now that nothing else here changes them.
         let Ok(busy) = lidarr.busy_with(&due.iter().map(|entry| entry.artist).collect()) else { return };
         for entry in due.iter().filter(|entry| !busy.contains(&entry.artist)) {
-            let put = self.restore_saved_artist(lidarr, entry.artist, &entry.setting);
+            let put = self.restore_saved_artist(lidarr, entry.artist, &entry.setting, None);
             let mut left = lock(&self.service.left);
             match put {
                 Ok(()) => { left.refused.remove(&entry.artist); }
@@ -211,12 +224,50 @@ impl Journal {
                     *refused += 1;
                     if *refused < REFUSALS { continue; }
                 }
-                // An import has taken it over, or Lidarr doesn't answer: next time.
+                // An import has taken it over, Lidarr doesn't answer, or it may be late: next time.
                 Err(_) => continue,
             }
             left.let_go();
             self.service.wake.notify_one();
         }
+    }
+
+    /// An artist's setting as Lidarr has it now. `outage` as an import's other calls have it.
+    fn new_releases(&self, artist: i64, outage: Option<Arc<AtomicBool>>) -> Result<String, Refusal> {
+        let endpoint = self.service.endpoint.clone().ok_or(Refusal::LidarrNotSetUp)?;
+        let lookup = endpoint.clone();
+        let key = self.ask(move |keeper, _, _| credential(keeper, &lookup))?.ok_or(Refusal::LidarrNotSetUp)?;
+        let aside = Aside { pairs: None, steps: self.steps.clone() };
+        let (status, record) = endpoint.call(self.runtime.clone(), key.key.expose(), aside, outage, http::Method::Get, &format!("artist/{artist}"))
+            .ok_or(Refusal::LidarrUnavailable)?;
+        // Answered, and not with the artist: as if it had refused the setting.
+        if !(200..300).contains(&status) { return Err(Refusal::LidarrCouldNotRestore); }
+        let record: serde_json::Value = serde_json::from_str(&record).map_err(|_| Refusal::LidarrCouldNotRestore)?;
+        // (What core takes it for if Lidarr doesn't say.)
+        Ok(record["monitorNewItems"].as_str().unwrap_or("all").to_owned())
+    }
+
+    /// Puts a setting back if it is still off, as it was set for the singles. If it isn't,
+    /// someone has chosen another in Lidarr since, and that one stays.
+    pub(super) fn set_back(&self, lidarr: &Lidarr, artist: i64, setting: &str, outage: Option<Arc<AtomicBool>>) -> Result<(), Refusal> {
+        let now = self.new_releases(artist, outage)?;
+        {
+            let mut left = lock(&self.service.left);
+            // One that no job has in hand is let go only when it has been as it was for a while.
+            if now == setting && setting != OFF && self.row == NO_JOB
+                && left.not_off.entry(artist).or_insert_with(Instant::now).elapsed() < MAY_BE_LATE { return Err(Refusal::Busy); }
+            left.not_off.remove(&artist);
+        }
+        if now == setting { return Ok(()); }
+        if now != OFF {
+            let say = lock(&self.service.say).clone();
+            say("Requests: an artist's setting was changed in Lidarr meanwhile and stays as it is");
+            return Ok(());
+        }
+        lidarr.set_new_releases(artist, setting).map_err(|why| match wire::refusal_for(&why, None) {
+            Refusal::LidarrUnavailable => Refusal::LidarrUnavailable,
+            _ => Refusal::LidarrCouldNotRestore,
+        })
     }
 
     /// Notes that this job has the artist's setting in hand from now on.
@@ -261,7 +312,7 @@ impl Journal {
     /// told, it stays written down, and is put back later.
     pub(super) fn put_back_if_done(&self, lidarr: &Lidarr, artist: i64, before: String) {
         if matches!(lidarr.busy_with(&HashSet::from([artist])), Ok(busy) if busy.is_empty())
-            && lidarr.set_new_releases(artist, &before).is_ok()
+            && self.set_back(lidarr, artist, &before, None).is_ok()
         {
             let _ = self.cross_off(artist, before);
         }

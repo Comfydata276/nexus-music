@@ -2955,20 +2955,17 @@ impl Journal {
         }).map_err(|_| "Couldn't keep the selected releases before placing them.".to_owned())
     }
 
-    fn restore_artist(&self, lidarr: &Lidarr, artist: i64, artist_key: &str, setting: String) -> Result<(), Refusal> {
+    fn restore_artist(&self, lidarr: &Lidarr, artist: i64, artist_key: &str, setting: String, outage: Option<Arc<AtomicBool>>) -> Result<(), Refusal> {
         let known = lidarr_result(lidarr.known_artist(artist_key), None)?;
         if known.is_some_and(|(number, _)| number == artist) {
-            lidarr.set_new_releases(artist, &setting).map_err(|why| match wire::refusal_for(&why, None) {
-                Refusal::LidarrUnavailable => Refusal::LidarrUnavailable,
-                _ => Refusal::LidarrCouldNotRestore,
-            })?;
+            self.set_back(lidarr, artist, &setting, outage)?;
         } else {
             eprintln!("An obsolete Lidarr setting recovery entry was discarded.");
         }
         self.cross_off(artist, setting)
     }
 
-    fn restore_saved_artist(&self, lidarr: &Lidarr, artist: i64, setting: &str) -> Result<(), Refusal> {
+    fn restore_saved_artist(&self, lidarr: &Lidarr, artist: i64, setting: &str, outage: Option<Arc<AtomicBool>>) -> Result<(), Refusal> {
         let binding = self.binding;
         if lock(&self.service.rooms).recovery_jobs.get(&(binding, artist)).is_some_and(|job| *job != self.row) {
             return Err(Refusal::Busy);
@@ -2982,7 +2979,7 @@ impl Journal {
             ).optional().map_err(sql_error)
         })?;
         if let Some(artist_key) = artist_key {
-            self.restore_artist(lidarr, artist, &artist_key, setting)?;
+            self.restore_artist(lidarr, artist, &artist_key, setting, outage)?;
         }
         Ok(())
     }
@@ -3144,7 +3141,7 @@ impl Job {
                         }
                         Ok(())
                     })()?;
-                    let restored = lidarr.set_new_releases(artist, &before).map_err(|_| Refusal::LidarrCouldNotRestore);
+                    let restored = journal.set_back(lidarr, artist, &before, None).map_err(|_| Refusal::LidarrCouldNotRestore);
                     if restored.is_ok() && wrote {
                         journal.cross_off(artist, before)?;
                     }
@@ -3416,7 +3413,7 @@ impl Requests {
             }
         }
 
-        let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied, search: &search };
+        let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied, outage, search: &search };
         let worked = batch.work_prepared_in_turns(&upstream, &|_| {}, &control);
         require_batch_connection(outage)?;
         let mut refusal = (*lock(denied)).or_else(|| match worked {
@@ -3769,6 +3766,7 @@ struct BatchUpstream<'a> {
     journal: &'a Journal,
     batch: &'a bulk::Job,
     denied: &'a Mutex<Option<Refusal>>,
+    outage: &'a Arc<AtomicBool>,
     search: &'a (dyn Fn(SearchFor) -> bool + Sync),
 }
 
@@ -3810,7 +3808,11 @@ impl lidarr::WayBack for BatchWayBack<'_> {
         if self.journal.artist.as_ref().is_none_or(|known| known.as_str() != artist_id) {
             return Err("Couldn't keep the way back.".into());
         }
-        let left = self.journal.left_for(artist, artist_id).map_err(|_| "Couldn't keep the way back.")?;
+        let mut left = self.journal.left_for(artist, artist_id).map_err(|_| "Couldn't keep the way back.")?;
+        // It isn't off any more: someone has chosen another since, and theirs is put back.
+        if let Some(old) = left.take_if(|old| before != "none" && before != old) {
+            self.journal.cross_off(artist, old).map_err(|_| "Couldn't keep the way back.")?;
+        }
         if !self.batch.keep_for_artist(address, artist, left.as_deref().unwrap_or(before), artist_id)? {
             return Ok(false);
         }
@@ -3964,7 +3966,7 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
     }
 
     fn set_new_releases(&self, artist: i64, setting: &str) -> Result<(), String> {
-        self.after_write(self.journal.restore_saved_artist(self.lidarr, artist, setting))
+        self.after_write(self.journal.restore_saved_artist(self.lidarr, artist, setting, Some(self.outage.clone())))
             .map_err(|reason| reason.sentence(None).to_string())
     }
 }

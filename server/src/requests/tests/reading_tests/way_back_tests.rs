@@ -410,6 +410,69 @@ fn s19f_a_request_whose_album_was_asked_for_is_looked_at_after_the_longest_wait(
     assert_eq!((sent(&lidarr, MARKED), searched(&lidarr), setting(&lidarr).as_str()), (1, vec![401], "none"));
 }
 
+/// Someone chose another setting in Lidarr while ours was off: theirs stays.
+#[test]
+fn s19f_a_setting_changed_in_lidarr_meanwhile_is_left_as_it_is() {
+    for cut in [None, Some(Cut::Restart)] {
+        let (lidarr, mut server, [member, _]) = one_known(&format!("s19f-changed-{cut:?}"), "all", 8);
+        let single = by_hand(&server, &member, "BatchSingle", 1);
+        let single = begun(server.call(&member, begin(1, single)));
+        lidarr.wait_for_call(TURNED_OFF);
+        within(5, "it is off", || setting(&lidarr) == "none");
+        if let Some(cut) = cut { cut.now(&lidarr, &mut server); }
+        set(&lidarr, "new");
+        assert_eq!(ended(&server, &member, single, 60), Ok(Completed::Requested { placed: true }));
+        within(20, "nothing is left to put back", || no_way_back_left(&server));
+        assert_eq!((setting(&lidarr).as_str(), sent(&lidarr, TURNED_OFF)), ("new", 1));
+    }
+}
+
+/// The same for an import that needs the artist before the setting left is dealt with: what
+/// is put back is what was chosen since.
+#[test]
+fn s19f_an_import_keeps_a_setting_changed_in_lidarr_meanwhile() {
+    let (lidarr, server, [member, other]) = one_known("s19f-over", "all", 4);
+    let single = by_hand(&server, &other, "BatchSingle", 1);
+    let single = begun(server.call(&other, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &other, single, 20).is_err());
+    within(10, "Lidarr has read the artist in", || lidarr_now(&lidarr).0 == 0);
+    {
+        let mut state = lock(&lidarr.state);
+        let artist = state.reading_in.as_mut().unwrap().artist(101);
+        (artist.profile, artist.new_releases) = (1, "new".into());
+        artist.albums.iter_mut().filter(|album| album.number > 400).for_each(|album| album.listed = false);
+    }
+    assert!(!no_way_back_left(&server));
+    let import = begun(server.call(&member, begin(1, import_of_single("BatchFlip"))));
+    put_back_after_reading(&lidarr, "new", &[501]);
+    ends_with_all(&server, &member, import, 1, 60);
+    assert_eq!(lidarr_now(&lidarr).1, [501]);
+    within(20, "nothing is left to put back", || no_way_back_left(&server));
+    assert_eq!(setting(&lidarr), "new");
+}
+
+/// The change that turns the setting off had no answer, and Lidarr only makes it when the
+/// server has been there again for a while.
+#[test]
+fn s19f_a_setting_turned_off_late_is_put_back_too() {
+    let lidarr = MockLidarr::start();
+    let (mut server, [member, _]) = start_to_restart(&lidarr, "s19f-late", ReadingIn::new(1, &[1], SECOND));
+    let single = by_hand(&server, &member, "BatchSingle", 1);
+    begun(server.call(&member, begin(1, single)));
+    lidarr.wait_for_call(TURNED_OFF);
+    server.kill_child();
+    within(5, "Lidarr has read the artist in", || lidarr_now(&lidarr).0 == 0);
+    set(&lidarr, "all");
+    server.launch(lidarr.address);
+    thread::sleep(25 * SECOND);
+    assert_eq!(setting(&lidarr), "all");
+    set(&lidarr, "none");
+    within(25, "the setting is put back", || setting(&lidarr) == "all");
+    within(5, "nothing is left to put back", || no_way_back_left(&server));
+}
+
 /// Lidarr is at something else for longer than anyone waits for it, such as its own daily
 /// look at every artist: what the artist's singles come to is not to be taken then either.
 fn listed_after_the_request_has_given_up(name: &str, seconds: u32, change: impl Fn(Change) -> Change) {

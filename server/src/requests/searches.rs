@@ -4,6 +4,9 @@
 //! second one, and no "done" without one. (Lidarr takes the same search twice as one while it
 //! is in its line or under way, and forgets one about five minutes after it has ended.)
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use nexus_core::http::{self, Http as _};
 use nexus_core::lidarr::{AlbumPlacement, Listed};
 use serde_json::{Value, json};
@@ -60,19 +63,26 @@ pub(super) fn due(now: &Listed, before: Option<&AlbumPlacement>) -> Result<bool,
 }
 
 impl Endpoint {
+    /// One call that core has none for: Lidarr's status and answer, or nothing.
+    pub(super) fn call(
+        &self, runtime: Handle, key: &str, aside: Aside, outage: Option<Arc<AtomicBool>>, method: http::Method<'_>, path: &str,
+    ) -> Option<(u16, String)> {
+        let line = Line {
+            endpoint: self.clone(), runtime, deadline: None, within: UPSTREAM_TIMEOUT, before_write: None,
+            batch_outage: outage, ran_out: None, aside: Aside { pairs: None, ..aside },
+        };
+        let url = format!("{}/api/v1/{path}", self.url.as_str().trim_end_matches('/'));
+        let headers = [("X-Api-Key", key), ("Content-Type", "application/json")];
+        let answer = line.send(&http::Request { method, url: &url, headers: &headers, patience: None }).ok()?;
+        Some((answer.status, answer.body().ok()?))
+    }
+
     /// Sees to it that Lidarr has this search. False if that can't be told: its jobs couldn't
     /// be read, in which case nothing was sent, or it didn't say that it took the search.
     pub(super) fn see_searched(&self, runtime: Handle, key: &str, aside: Aside, search: SearchFor) -> bool {
-        let line = Line {
-            endpoint: self.clone(), runtime, deadline: None, within: UPSTREAM_TIMEOUT, before_write: None,
-            batch_outage: None, ran_out: None, aside: Aside { pairs: None, ..aside },
-        };
-        let url = format!("{}/api/v1/command", self.url.as_str().trim_end_matches('/'));
         let send = |method| {
-            let headers = [("X-Api-Key", key), ("Content-Type", "application/json")];
-            let answer = line.send(&http::Request { method, url: &url, headers: &headers, patience: None }).ok()?;
-            if !(200..300).contains(&answer.status) { return None; }
-            answer.body().ok()
+            let (status, body) = self.call(runtime.clone(), key, aside.clone(), None, method, "command")?;
+            (200..300).contains(&status).then_some(body)
         };
         let Some(jobs) = send(http::Method::Get).and_then(|body| serde_json::from_str::<Vec<Value>>(&body).ok()) else { return false };
         match search.missing(&jobs) {
