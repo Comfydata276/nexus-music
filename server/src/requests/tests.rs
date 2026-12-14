@@ -825,7 +825,9 @@ impl TestServer {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(5);
+        // One that first brings older data forward takes longer, and any of them on a busy
+        // machine. It is waited for as long as it lives.
+        let until = Instant::now() + Duration::from_secs(60);
         while Socket::connect(self.address).is_err() {
             assert!(Instant::now() < until, "the loopback fixture did not start");
             assert!(self.child.as_mut().unwrap().try_wait().unwrap().is_none(), "the loopback fixture exited");
@@ -1806,7 +1808,8 @@ fn startup_puts_back_a_recorded_artist_setting_for_the_same_lidarr() {
     keeper.close();
     server.launch(lidarr.address);
     let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
-    let until = Instant::now() + Duration::from_secs(4);
+    // Lidarr is looked at until it has had nothing to do for the artist for ten seconds.
+    let until = Instant::now() + Duration::from_secs(16);
     loop {
         let current = db.query_row("SELECT count(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap();
         if current == 0 {
@@ -1816,7 +1819,10 @@ fn startup_puts_back_a_recorded_artist_setting_for_the_same_lidarr() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
-    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist", "GET artist", "GET artist/5", "PUT artist/5"]);
+    let calls = lidarr.take_calls();
+    assert!(calls.iter().filter(|&call| call == "GET command").count() >= 3, "{calls:?}");
+    assert_eq!(calls.into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(),
+        ["GET system/status", "GET artist", "GET artist", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]
@@ -1839,12 +1845,12 @@ fn startup_discards_a_gone_artist_and_a_later_request_can_place_an_album() {
     server.launch(lidarr.address);
 
     let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(16);
     while db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap() != 0 {
         assert!(Instant::now() < until, "the gone artist's recovery row was still kept");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist"]);
+    assert_eq!(lidarr.take_calls().into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(), ["GET system/status", "GET artist"]);
     assert_eq!(lock(&lidarr.state).new_releases, None);
     let member = server.redeem(member, 2, "");
     let offer = server.offer(&member);
@@ -2168,7 +2174,7 @@ fn a_batch_that_fails_while_settling_leaves_an_exact_way_back_for_recovery() {
         assert_eq!(state.new_releases.as_deref(), Some("none"));
         state.fail_batch_settle = false;
     }
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(16);
     while db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap() != 0 {
         assert!(Instant::now() < until, "the way back was not recovered");
         thread::sleep(Duration::from_millis(20));
@@ -2202,22 +2208,24 @@ fn a_cut_singles_batch_leaves_recovery_even_when_its_account_is_switched_off() {
     lidarr.hold_response(None);
     lidarr.take_calls();
     server.launch(lidarr.address);
-    let until = Instant::now() + Duration::from_secs(8);
+    let until = Instant::now() + Duration::from_secs(18);
     loop {
         let status: (i64, Option<String>) = db.query_row(
             "SELECT stage, result FROM requests_jobs WHERE id = ?1", [row_id(job).unwrap()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
-        let recovered = lock(&lidarr.state).new_releases.as_deref() == Some("all");
-        if status.0 == FINISHED && recovered {
+        // The note of it is crossed off just after Lidarr has taken the setting.
+        let noted: i64 = db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get(0)).unwrap();
+        if status.0 == FINISHED && noted == 0 {
             assert!(matches!(read_job_result(&status.1.unwrap()).unwrap(), JobResult::Failed(Refusal::SwitchedOff)));
             break;
         }
         assert!(Instant::now() < until, "startup did not restore the setting and refuse the cut job");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist", "GET artist/5", "PUT artist/5"]);
+    assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
+    assert_eq!(lidarr.take_calls().into_iter().filter(|call| call != "GET command").collect::<Vec<_>>(),
+        ["GET system/status", "GET artist", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]

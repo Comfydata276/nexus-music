@@ -175,6 +175,19 @@ up already; that counts as no try, and nothing has been sent by then:
   and for the whole of that person's import if the artist is in it.
 - A removal, and a person's next import: for that person's import to end.
 
+**An artist's "new releases" setting in Lidarr** is turned off before Lidarr is made to list the
+artist's singles for a request or an import, or Lidarr would take every one of them for a new
+release. It is put back when Lidarr has read the artist in. If the server stops meanwhile, Lidarr
+does not answer, or it takes longer than the request waits, the setting stays written down, and
+Lidarr is looked at every 5 seconds until it has had nothing to do for the artist for 10 seconds;
+then it is put back. Until then a request for a single, an EP, a soundtrack or everything from that
+artist waits, as "queued" in the apps and "waits for the artist's setting" in the log. If Lidarr
+refuses the setting, such a request fails with that, and it is tried again every 5 seconds.
+
+A request for an album or a single that had not been named to Lidarr yet when the server stopped,
+because Lidarr was still reading the artist in, goes on when the server is there again, if the
+person may still ask.
+
 A request for an album, for everything from an artist or for chosen releases is done once Lidarr
 has been told to search for it. If an answer was lost on the way, or the server stopped, it looks
 whether the album is on Lidarr's list and then at Lidarr's own list of jobs, and starts the search

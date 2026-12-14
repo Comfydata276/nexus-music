@@ -320,6 +320,7 @@ mod reading;
 mod searches;
 mod steps;
 mod taken_up;
+mod way_back;
 #[cfg(test)]
 mod tests;
 
@@ -360,6 +361,8 @@ pub(crate) struct Requests {
     look: Arc<Notify>,
     /// Told when a request begins to wait for Lidarr to read artists in (see `reading`).
     reading: Arc<Notify>,
+    /// The "new releases" settings no job at work has in hand (see `way_back`).
+    left: Mutex<way_back::Left>,
     /// When a worker last found Lidarr away: as good as a look.
     found_away: Mutex<Option<tokio::time::Instant>>,
     /// For the log's lines alone (see `steps`): where they go, how many requests there have
@@ -388,6 +391,7 @@ impl Requests {
             health: Arc::default(),
             look: Arc::new(Notify::new()),
             reading: Arc::new(Notify::new()),
+            left: Mutex::default(),
             found_away: Mutex::default(),
             say: Mutex::new(steps::log()),
             counted: Default::default(),
@@ -589,6 +593,7 @@ struct Rooms {
     tickets: u64,
     jobs: HashMap<i64, ClaimedJob>,
     working_jobs: HashSet<i64>,
+    /// The artists whose "new releases" setting a job at work has turned off, with that job.
     recovery_jobs: HashMap<([u8; 32], i64), i64>,
     /// Requests that wait for Lidarr to have read in the artists of the imports at work, until
     /// a look finds it has (see `reading`). None once no import is at work.
@@ -2174,6 +2179,7 @@ impl Requests {
                 cancel_queued(keeper, actor, job)?;
                 lock(&self.in_line).remove(&row_id(job)?);
                 lock(&self.rooms).held.remove(&row_id(job)?);
+                lock(&self.left).forget(row_id(job)?);
                 Answer::QueueCancelled
             }
             Call::ResolveBatchLine { job, index, release } => {
@@ -2223,11 +2229,11 @@ impl Requests {
         let service = Arc::downgrade(self);
         tokio::spawn(pace::watch(service.clone(), self.look.clone()));
         tokio::spawn(reading::watch(service.clone(), self.reading.clone()));
+        tokio::spawn(way_back::watch(service.clone()));
         let wake = self.wake.clone();
         tokio::spawn(async move {
             loop {
                 let Some(state) = service.upgrade() else { return };
-                state.restore_at_start().await;
                 loop {
                     let dispatching = state.clone();
                     let clock = state.accounts.clock.clone();
@@ -2247,35 +2253,6 @@ impl Requests {
                 let _ = tokio::time::timeout(Duration::from_secs(2), wake.notified()).await;
             }
         });
-    }
-
-    async fn restore_at_start(self: &Arc<Self>) {
-        let Some(endpoint) = self.endpoint.clone() else { return };
-        let identity = binding(&endpoint);
-        let lookup = endpoint.clone();
-        let found = self.accounts.desk.ask(move |keeper| {
-            let pending = keeper.data().connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM requests_way_back WHERE binding = ?1)",
-                [identity.as_slice()], |row| row.get::<_, bool>(0),
-            ).map_err(sql_error)?;
-            if !pending {
-                return Ok(None);
-            }
-            Ok(credential(keeper, &lookup)?.map(|credential| (keeper.restore(), credential)))
-        }).await;
-        let Ok(Ok::<_, Refusal>(Some((restore, key)))) = found else { return };
-        let Ok(turn) = self.mutation.clone().try_lock_owned() else { return };
-        let Some(place) = Place::upstream(self.rooms.clone(), 0) else { return };
-        let runtime = Handle::current();
-        let journal = Journal {
-            service: self.clone(), runtime: runtime.clone(), binding: identity, restore, row: 0, artist: None, steps: None,
-        };
-        let _ = tokio::task::spawn_blocking(move || {
-            let _place = place;
-            let _turn = turn;
-            let lidarr = endpoint.lidarr(runtime, key.key.expose(), None);
-            journal.restore_pending(&lidarr)
-        }).await;
     }
 
     fn claim(&self, keeper: &mut Keeper, now: u64) -> Result<Option<(Job, JobReservation, Credential)>, Refusal> {
@@ -2334,7 +2311,7 @@ impl Requests {
                 if between { beside.push(account); }
                 continue;
             }
-            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains_key(&row) || matches!(change, Change::AddArtist { .. })
+            if lock(&self.left).waits(row) || stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains_key(&row) || matches!(change, Change::AddArtist { .. })
                 && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?)))
             {
                 beside.push(account);
@@ -2375,6 +2352,9 @@ impl Requests {
             if lock(&self.rooms).jobs.contains_key(row) || matches!(change, Change::Cancel { .. }) {
                 return Ok(None);
             }
+            if lock(&self.left).waits(*row) {
+                continue;
+            }
             // One that may have changed something is only looked at.
             if *stage == MAY_HAVE_CHANGED {
                 return Ok(Some(candidate));
@@ -2401,7 +2381,7 @@ impl Requests {
             let held = lock(&self.rooms);
             let imports: Vec<i64> = held.jobs.iter().filter(|(_, job)| job.batch).map(|(row, _)| *row).collect();
             let own = held.jobs.iter().find(|(_, job)| job.batch && job.account == account).map(|(row, _)| *row);
-            let open: Vec<(i64, i64)> = held.recovery_jobs.iter().filter(|((known, _), _)| *known == binding)
+            let open: Vec<(i64, i64)> = held.recovery_jobs.iter().filter(|((known, _), row)| *known == binding && imports.contains(row))
                 .map(|((_, artist), row)| (*artist, *row)).collect();
             (imports, own, open)
         };
@@ -2687,7 +2667,12 @@ impl Requests {
             self.keep_number(&job);
             return;
         }
-        let cleaned = journal.restore_pending(&endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, None, None, aside.clone()));
+        let waits = self.waits_for_setting(&job, &journal);
+        if matches!(waits, Ok(true)) {
+            job.steps.ended(Ended::ForItsSetting);
+            self.keep_number(&job);
+            return;
+        }
         // Set if what it changed is there, and whether it is searched for can't be told.
         let mut unsure = false;
         let mut recover = |job: &Job| {
@@ -2695,9 +2680,14 @@ impl Requests {
             unsure = search.is_some_and(|search| !endpoint.see_searched(runtime.clone(), credential.key.expose(), aside.clone(), search));
             if unsure { Err(Refusal::LidarrUnavailable) } else { Ok(changed) }
         };
-        let mut result = cleaned.and_then(|()| {
+        let mut result = waits.and_then(|_| {
             if job.recovering {
-                return recover(&job);
+                let found = recover(&job);
+                if !matches!(found, Err(Refusal::NotDealtWith)) || !job.album_not_named(&lidarr) {
+                    return found;
+                }
+                // What is left of it was never sent, so it goes on, if its account still may.
+                journal.ask(move |keeper, now, _| check_job_actor(keeper, account.get(), session, false, now))?;
             }
             let result = job.run(&journal, &lidarr);
             if result.is_err() && ready.load(Ordering::Relaxed) {
@@ -2955,31 +2945,13 @@ impl Journal {
         }).map_err(|_| "Couldn't keep the selected releases before placing them.".to_owned())
     }
 
-    fn restore_pending(&self, lidarr: &Lidarr) -> Result<(), Refusal> {
-        let binding = self.binding;
-        let active: Vec<_> = lock(&self.service.rooms).recovery_jobs.keys()
-            .filter_map(|&(endpoint, artist)| (endpoint == binding).then_some(artist)).collect();
-        let active = serde_json::to_string(&active).map_err(|_| Refusal::NotDealtWith)?;
-        let pending = self.ask(move |keeper, _, _| {
-            let mut query = keeper.data().connection().prepare(
-                "SELECT artist, artist_key, setting FROM requests_way_back WHERE binding = ?1
-                 AND artist NOT IN (SELECT value FROM json_each(?2)) ORDER BY id LIMIT 20",
-            ).map_err(sql_error)?;
-            let rows = query.query_map(params![binding.as_slice(), active], |row| Ok((
-                row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-            ))).map_err(sql_error)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(sql_error)
-        })?;
-        for (artist, artist_key, setting) in pending {
-            self.restore_artist(lidarr, artist, &artist_key, setting)?;
-        }
-        Ok(())
-    }
-
     fn restore_artist(&self, lidarr: &Lidarr, artist: i64, artist_key: &str, setting: String) -> Result<(), Refusal> {
         let known = lidarr_result(lidarr.known_artist(artist_key), None)?;
         if known.is_some_and(|(number, _)| number == artist) {
-            lidarr.set_new_releases(artist, &setting).map_err(|_| Refusal::LidarrCouldNotRestore)?;
+            lidarr.set_new_releases(artist, &setting).map_err(|why| match wire::refusal_for(&why, None) {
+                Refusal::LidarrUnavailable => Refusal::LidarrUnavailable,
+                _ => Refusal::LidarrCouldNotRestore,
+            })?;
         } else {
             eprintln!("An obsolete Lidarr setting recovery entry was discarded.");
         }
@@ -3042,7 +3014,13 @@ impl lidarr::WayBack for Journal {
                 params![binding.as_slice(), artist, artist_key.as_str(), before],
             ).map(|count| (count != 0, count != 0))).map_err(|_| Refusal::NotDealtWith)
         }).map_err(|_| fail())?;
-        if kept { Ok(true) } else { Err(fail()) }
+        if !kept {
+            // This job wrote it down itself a moment ago: there is nothing more to keep.
+            let own = lock(&self.service.rooms).recovery_jobs.get(&(binding, artist)) == Some(&self.row);
+            return if own { Ok(false) } else { Err(fail()) };
+        }
+        self.in_hand(artist);
+        Ok(true)
     }
 
     fn before_request_album(&self, placement: &AlbumPlacement) -> Result<(), String> {
@@ -3094,7 +3072,12 @@ impl Job {
                 let placed = if known && matches!(confirmed_placement(lidarr, &wanted, None)?, PlacementRecovery::Listed { .. }) {
                     false
                 } else {
-                    lidarr_result(lidarr.request_placement(&wanted, journal), Some(&wanted))?
+                    let turned_off = journal.list_singles(lidarr, &wanted)?;
+                    let placed = lidarr_result(lidarr.request_placement(&wanted, journal), Some(&wanted));
+                    if let Some((artist, before)) = turned_off {
+                        journal.put_back_if_done(lidarr, artist, before);
+                    }
+                    placed?
                 };
                 Ok((Completed::Requested { placed }, vec![RecordedAsk { asked, placed }], None))
             }
@@ -3140,7 +3123,8 @@ impl Job {
                     let artist = i64::from(artist.id);
                     let started = Instant::now();
                     let watched = HashSet::from([artist]);
-                    let wait = (|| {
+                    // Without an answer, or at its end, the setting stays written down.
+                    (|| {
                         lidarr_result(lidarr.pause(Duration::from_secs(3)), Some(&wanted))?;
                         while lidarr_result(lidarr.busy_with(&watched), Some(&wanted))?.contains(&artist) {
                             if started.elapsed() >= Duration::from_secs(90) {
@@ -3149,12 +3133,12 @@ impl Job {
                             lidarr_result(lidarr.pause(Duration::from_secs(2)), Some(&wanted))?;
                         }
                         Ok(())
-                    })();
+                    })()?;
                     let restored = lidarr.set_new_releases(artist, &before).map_err(|_| Refusal::LidarrCouldNotRestore);
                     if restored.is_ok() && wrote {
                         journal.cross_off(artist, before)?;
                     }
-                    wait.and(restored)?;
+                    restored?;
                 }
                 done(Completed::ListedSingles)
             }
@@ -3371,14 +3355,11 @@ impl Requests {
         if job.recovering {
             let account = job.account.get();
             if let Some(reason) = journal.ask(move |keeper, now, _| Ok(check_job_actor(keeper, account, 0, true, now).err()))? {
-                let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-                let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
                 *lock(denied) = Some(reason);
                 if job.plan.prepared_batch.is_some() {
                     let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
                     if indexed.iter().any(|line| line.before_effect && line.placement.is_some()) {
                         let _turn = control.turn()?;
-                        journal.restore_pending(&recovery)?;
                         control.publish(None, indexed, Some(reason), false)?;
                     }
                 }
@@ -3391,17 +3372,18 @@ impl Requests {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
             let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()), aside());
-            journal.restore_pending(&recovery)?;
             if job.plan.prepared_batch.is_some() {
-                // Startup and other workers can restore a cut job's durable settings.
-                // Discard its local copy only after checking the shared journal.
-                if let Ok(saved) = batch.saved_way_backs() {
+                // What is still to be put back is put back by core, when it has seen Lidarr
+                // through the artist. The rest has been since this import was last at work.
+                if let Ok(saved) = batch.saved_way_backs() && !saved.is_empty() {
+                    let numbers = lidarr_result(recovery.artist_numbers(), None)?;
                     for entry in saved {
                         if endpoint_binding(&entry.address) != journal.binding {
                             return Err(Refusal::LidarrCouldNotRestore);
                         }
-                        journal.restore_saved_artist(&recovery, entry.artist, &entry.before)?;
-                        batch.clear_saved_way_back(&entry)?;
+                        if !journal.still_to_put_back(&entry, &numbers)? {
+                            batch.clear_saved_way_back(&entry)?;
+                        }
                     }
                 }
                 let indexed = batch.indexed_lines().ok_or(Refusal::NotDealtWith)?;
@@ -3818,16 +3800,18 @@ impl lidarr::WayBack for BatchWayBack<'_> {
         if self.journal.artist.as_ref().is_none_or(|known| known.as_str() != artist_id) {
             return Err("Couldn't keep the way back.".into());
         }
-        let kept = self.batch.keep_for_artist(address, artist, before, artist_id)?;
-        if !kept {
+        let left = self.journal.left_for(artist, artist_id).map_err(|_| "Couldn't keep the way back.")?;
+        if !self.batch.keep_for_artist(address, artist, left.as_deref().unwrap_or(before), artist_id)? {
             return Ok(false);
+        }
+        if left.is_some() {
+            self.journal.in_hand(artist);
+            return Ok(true);
         }
         if let Err(reason) = self.journal.keep(address, artist, before) {
             self.batch.put_back(address, artist, before);
             return Err(reason);
         }
-        let journal = &self.journal;
-        lock(&journal.service.rooms).recovery_jobs.insert((journal.binding, artist), journal.row);
         Ok(true)
     }
 
