@@ -3378,6 +3378,7 @@ impl Requests {
             }
         }
         let mut open = taken_up::Open::default();
+        let mut in_hand = Vec::new();
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
@@ -3393,8 +3394,8 @@ impl Requests {
                         }
                         if !journal.still_to_put_back(&entry, &numbers)? {
                             batch.clear_saved_way_back(&entry)?;
-                        } else if !lidarr_result(recovery.busy_with(&HashSet::from([entry.artist])), None)?.contains(&entry.artist) {
-                            journal.read_in_again(&recovery, entry.artist, entry.artist_id.as_str(), Some(outage.clone()));
+                        } else {
+                            in_hand.push(entry);
                         }
                     }
                 }
@@ -3416,6 +3417,11 @@ impl Requests {
                     batch = loaded_bulk(&rest?, desk())?;
                 }
             }
+        }
+        if !in_hand.is_empty() && let Some(endpoint) = &self.endpoint {
+            // Without the import's `outage`: no answer here isn't one it has to go back in line for.
+            let looking = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, None, aside());
+            journal.read_dropped(&looking, in_hand, || self.mutation_turn(job, &journal.runtime));
         }
 
         let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied, outage, search: &search };

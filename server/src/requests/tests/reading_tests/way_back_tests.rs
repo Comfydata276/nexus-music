@@ -615,3 +615,79 @@ fn s19e_slow_singles_listed_only_after_their_request_has_given_up_are_not_asked_
 fn s19e_slow_a_single_listed_only_after_its_request_has_given_up_brings_no_other() {
     listed_after_the_request_has_given_up("s19e-slow-single", 200, |single| single);
 }
+
+/// A single of each of these artists.
+fn import_of_singles(of: std::ops::RangeInclusive<u32>) -> Change {
+    Change::Batch { singles: true, lines: of.map(|i| BatchLine {
+        artist: format!("BatchArtist{i:02}"), album: format!("BatchSingle{i:02}"), song: format!("Track {i:02}"),
+    }).collect() }
+}
+
+/// Every artist of an import whose setting is off and Lidarr has nothing to do for: that is
+/// one look at its jobs, not one for each. And others go between two of them.
+#[test]
+fn s19f_an_import_of_many_looks_once_at_what_lidarr_dropped_and_lets_others_between() {
+    const MANY: i64 = 8;
+    let lidarr = MockLidarr::start();
+    let known: Vec<i64> = (1..=MANY + 1).collect();
+    let (mut server, [member, other]) = start_to_restart(&lidarr, "s19f-many", ReadingIn::new(MANY + 1, &known, 30 * SECOND));
+    let import = begun(server.call(&member, begin(1, import_of_singles(1..=MANY as u32))));
+    within(60, "it waits for Lidarr", || {
+        in_batch(&server, &member, import).iter().filter(|line| matches!(line, BatchLineProgress::Asked { .. })).count() as i64 == MANY
+    });
+    server.kill_child();
+    drop_the_reading(&lidarr);
+    {
+        let mut state = lock(&lidarr.state);
+        state.calls.clear();
+        state.read_delay_ms = 250;
+        state.reading_in.as_mut().unwrap().each = SECOND;
+    }
+    server.launch(lidarr.address);
+    let album = by_hand(&server, &other, "BatchAlbum", MANY + 1);
+    within(30, "the first is asked for again", || read_again(&lidarr) > 0);
+    let album = begun(server.call(&other, begin(1, album)));
+    within(30, "the other's album is marked", || lidarr_now(&lidarr).1.contains(&(201 + MANY)));
+    assert!((read_again(&lidarr) as i64) < MANY, "it waited for all of them");
+    assert_eq!(ended(&server, &other, album, 30), Ok(Completed::Requested { placed: true }));
+    within(60, "all are asked for again", || read_again(&lidarr) as i64 == MANY);
+    let looks = {
+        let state = lock(&lidarr.state);
+        let last = state.calls.iter().rposition(|call| call == "POST command").unwrap();
+        let first = state.calls.iter().position(|call| call == "POST command").unwrap();
+        (state.calls[..first].iter().filter(|call| *call == "GET command").count(),
+            state.calls[first..last].iter().filter(|call| *call == "GET command").count())
+    };
+    // (The watcher may look as well before the import has them in hand, and the other's request does.)
+    assert!(looks.0 <= 2 && looks.1 <= 3, "{looks:?} looks at Lidarr's jobs");
+    ends_with_all(&server, &member, import, MANY, 120);
+}
+
+/// It is an extra: an import goes on without it if Lidarr answers that look with an error, or
+/// not at all. That is not one of the times it may go back in line either.
+#[test]
+fn s19f_an_import_does_not_end_because_it_could_not_look_for_a_dropped_reading() {
+    for (at, (path, status)) in [
+        ("command", "500 Internal Server Error"), ("album?artistId=101", "500 Internal Server Error"), ("command", GAVE_WAY),
+    ].into_iter().enumerate() {
+        let lidarr = MockLidarr::start();
+        let (mut server, [member, _]) = start_to_restart(&lidarr, &format!("s19f-no-look-{at}"), ReadingIn::new(3, &[1, 2, 3], 4 * SECOND));
+        let import = begun(server.call(&member, begin(1, import_of_singles(1..=3))));
+        within(30, "it waits for Lidarr", || {
+            in_batch(&server, &member, import).iter().filter(|line| matches!(line, BatchLineProgress::Asked { .. })).count() == 3
+        });
+        server.kill_child();
+        within(20, "Lidarr has read them in", || lidarr_now(&lidarr).0 == 0);
+        lidarr.take_calls();
+        lidarr.hold_response(Some(("GET", "/api/v1/artist")));
+        server.launch(lidarr.address);
+        lidarr.wait_for_call("GET artist");
+        failing(&lidarr, "GET", path, status);
+        lidarr.hold_response(None);
+        within(10, "it was told so", || lock(&lidarr.state).failing.is_empty());
+        thread::sleep(SECOND);
+        assert_eq!(kept(&server, import).1, 0, "it went back in line");
+        ends_with_all(&server, &member, import, 3, 90);
+        assert_eq!(lidarr_now(&lidarr).1, [401, 402, 403]);
+    }
+}

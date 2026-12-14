@@ -247,7 +247,7 @@ impl Journal {
         // Again, now that nothing else here changes them.
         let Ok(busy) = lidarr.busy_with(&due.iter().map(|entry| entry.artist).collect()) else { return };
         for entry in due.iter().filter(|entry| !busy.contains(&entry.artist)) {
-            if self.read_in_again(lidarr, entry.artist, &entry.key, None) {
+            if self.read_in_again(lidarr, entry.artist, &entry.key) == Ok(true) {
                 lock(&self.service.left).quiet.remove(&entry.artist);
                 continue;
             }
@@ -288,27 +288,42 @@ impl Journal {
     /// The artist's singles would then be listed by some later reading, and all of them taken,
     /// with the setting long back. So if it has nothing to do for the artist and what was asked
     /// for isn't listed, it is asked to read them in again, with the setting still off. True if
-    /// it has been.
-    pub(super) fn read_in_again(&self, lidarr: &Lidarr, artist: i64, key: &str, outage: Option<Arc<AtomicBool>>) -> bool {
-        if lock(&self.service.left).read_in.contains(&artist) { return false; }
+    /// it has been, and an error if it couldn't be told whether it has to be.
+    fn read_in_again(&self, lidarr: &Lidarr, artist: i64, key: &str) -> Result<bool, Refusal> {
+        if lock(&self.service.left).read_in.contains(&artist) { return Ok(false); }
         let (binding, key) = (self.binding, key.to_owned());
-        let Ok(asked) = self.ask(move |keeper, _, _| releases_asked_for(keeper, &binding, &key)) else { return false };
-        if asked.is_empty() || !matches!(self.new_releases(artist, outage.clone()), Ok(now) if now == OFF) { return false; }
-        let Ok(listed) = lidarr.listed(artist) else { return false };
+        let asked = self.ask(move |keeper, _, _| releases_asked_for(keeper, &binding, &key))?;
+        if asked.is_empty() { return Ok(false); }
+        let listed = lidarr_result(lidarr.listed(artist), None)?;
         if asked.iter().all(|release| listed.iter().any(|album| album.album == *release)) {
             lock(&self.service.left).read_in.insert(artist);
-            return false;
+            return Ok(false);
         }
-        let Some(endpoint) = self.service.endpoint.clone() else { return false };
+        if self.new_releases(artist, None)? != OFF { return Ok(false); }
+        let endpoint = self.service.endpoint.clone().ok_or(Refusal::LidarrNotSetUp)?;
         let lookup = endpoint.clone();
-        let Ok(Some(credential)) = self.ask(move |keeper, _, _| credential(keeper, &lookup)) else { return false };
+        let credential = self.ask(move |keeper, _, _| credential(keeper, &lookup))?.ok_or(Refusal::LidarrNotSetUp)?;
         lock(&self.service.left).read_in.insert(artist);
         let say = lock(&self.service.say).clone();
         say("Requests: Lidarr is asked to read an artist in again");
         let body = serde_json::json!({ "name": "RefreshArtist", "artistId": artist }).to_string();
-        let _ = endpoint.call(self.runtime.clone(), credential.key.expose(), Aside::default(), outage, http::Method::Post(&body), "command");
+        let _ = endpoint.call(self.runtime.clone(), credential.key.expose(), Aside::default(), None, http::Method::Post(&body), "command");
         // Without an answer too: Lidarr may have it, and is looked at again either way.
-        true
+        Ok(true)
+    }
+
+    /// `read_in_again` for what an import that is taken up again has in hand. One look at what
+    /// Lidarr does is for all of them, and then each has a turn of its own, so that others'
+    /// requests go between. It is an extra: the first thing that can't be told ends it, and
+    /// the import goes on as if there had been nothing to ask for.
+    pub(super) fn read_dropped<T>(&self, lidarr: &Lidarr, in_hand: Vec<SavedWayBack>, turn: impl Fn() -> T) {
+        let first = turn();
+        let Ok(busy) = lidarr.busy_with(&in_hand.iter().map(|entry| entry.artist).collect()) else { return };
+        drop(first);
+        for entry in in_hand.iter().filter(|entry| !busy.contains(&entry.artist)) {
+            let _turn = turn();
+            if self.read_in_again(lidarr, entry.artist, entry.artist_id.as_str()).is_err() { return; }
+        }
     }
 
     /// Puts a setting back if it is still off, as it was set for the singles. If it isn't,
