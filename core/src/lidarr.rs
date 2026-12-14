@@ -395,6 +395,8 @@ struct ArtistRes {
     foreign_artist_id: String,
     disambiguation: String,
     images: Vec<ImageRes>,
+    /// What was chosen when they were added, until Lidarr has done it.
+    add_options: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -693,22 +695,42 @@ fn made_profile(template: &serde_json::Value, soundtracks: bool) -> serde_json::
 /// job that reads every artist in keeps them all busy.
 fn busy_among(commands: &[serde_json::Value], artists: &std::collections::HashSet<i64>) -> std::collections::HashSet<i64> {
     let mut busy = std::collections::HashSet::new();
-    for command in commands {
-        let status = command.get("status").and_then(|status| status.as_str()).unwrap_or_default().to_lowercase();
-        if status != "queued" && status != "started" {
-            continue;
-        }
-        let name = command.get("name").and_then(|name| name.as_str()).unwrap_or_default();
-        let body = command.get("body");
-        let mut named: Vec<i64> =
-            body.and_then(|body| body.get("artistIds")).and_then(|ids| ids.as_array()).into_iter().flatten().filter_map(|id| id.as_i64()).collect();
-        named.extend(body.and_then(|body| body.get("artistId")).and_then(|id| id.as_i64()));
+    for (name, named) in open_jobs(commands) {
         if named.is_empty() && name == "RefreshArtist" {
             return artists.clone();
         }
         busy.extend(named.into_iter().filter(|id| artists.contains(id)));
     }
     busy
+}
+
+/// The jobs queued or under way: their name, and the artists each names.
+fn open_jobs(commands: &[serde_json::Value]) -> impl Iterator<Item = (&str, Vec<i64>)> {
+    commands.iter().filter_map(|command| {
+        let status = command.get("status").and_then(|status| status.as_str()).unwrap_or_default().to_lowercase();
+        if status != "queued" && status != "started" {
+            return None;
+        }
+        let name = command.get("name").and_then(|name| name.as_str()).unwrap_or_default();
+        let body = command.get("body");
+        let mut named: Vec<i64> =
+            body.and_then(|body| body.get("artistIds")).and_then(|ids| ids.as_array()).into_iter().flatten().filter_map(|id| id.as_i64()).collect();
+        named.extend(body.and_then(|body| body.get("artistId")).and_then(|id| id.as_i64()));
+        Some((name, named))
+    })
+}
+
+/// Whether a mark made now on an album of this artist could be lost again. Tried on Lidarr
+/// 3.1.6: when it has read an artist in, it writes their albums back as they were when it
+/// began. A job that names nobody reads everyone, and doesn't say whom it is at. And if their
+/// adding isn't finished (`adding`), it ends with what was chosen then, nothing wanted, once
+/// their folder has been looked through, which is a job of its own and may come much later.
+/// What it does for other artists changes nothing here.
+fn mark_at_risk(commands: &[serde_json::Value], artist: i64, adding: bool) -> bool {
+    open_jobs(commands).any(|(name, named)| {
+        let reads = name.contains("Artist");
+        named.contains(&artist) && (reads || adding) || named.is_empty() && reads
+    })
 }
 
 /// A number that stands for the jobs Lidarr has queued or under way, and how far each has got.
@@ -1024,15 +1046,16 @@ impl Lidarr {
         // An album by an artist Lidarr lists the albums of needs nothing special.
         let plain = kind == "Album" && !wanted.soundtrack;
         let artists: Vec<ArtistRes> = self.get("artist")?;
-        let known = artists.into_iter().find(|artist| artist.foreign_artist_id == wanted.artist_id).map(|artist| artist.id);
+        let known = artists.into_iter().find(|artist| artist.foreign_artist_id == wanted.artist_id);
+        let adding = known.as_ref().is_none_or(|artist| artist.add_options.is_some());
         // What the artist's "new releases" setting was, if it had to be turned off meanwhile.
         let mut put_back: Option<(String, bool)> = None;
         let artist = match known {
             Some(artist) => {
                 if !plain {
-                    put_back = self.list_singles(artist, wanted, way_back)?;
+                    put_back = self.list_singles(artist.id, wanted, way_back)?;
                 }
-                artist
+                artist.id
             }
             None => {
                 // New to Lidarr. Added with none of their albums wanted, or Lidarr would
@@ -1062,7 +1085,7 @@ impl Lidarr {
                 added.id
             }
         };
-        let outcome = self.place(artist, wanted, way_back);
+        let outcome = self.place(artist, adding, wanted, way_back);
         match put_back {
             Some((before, wrote)) => {
                 let restored = self.restore_new_releases(artist, &before);
@@ -1378,7 +1401,8 @@ impl Lidarr {
     }
 
     /// Marks a release of an artist Lidarr has as wanted, and starts the search for it.
-    fn place(&self, artist: i64, wanted: &Offer, way_back: &dyn WayBack) -> Result<bool, String> {
+    /// `adding`: their own adding may not be finished.
+    fn place(&self, artist: i64, adding: bool, wanted: &Offer, way_back: &dyn WayBack) -> Result<bool, String> {
         // Lidarr learns an artist's albums a little after the artist is added.
         let started = std::time::Instant::now();
         let before = loop {
@@ -1397,9 +1421,8 @@ impl Lidarr {
             self.pause(Duration::from_secs(3))?;
         };
         let album = before.album_number.ok_or_else(|| not_among_releases(wanted))?;
-        // Lidarr goes on setting a new artist up for a few seconds after their albums appear,
-        // and finishes by marking everything unwanted: wait for that, or the request is lost.
-        while self.busy_with_artists()? && started.elapsed() < LEARN_ARTIST {
+        // Wait for what Lidarr does with this artist, or the request is lost; not for the rest.
+        while mark_at_risk(&self.get::<Vec<serde_json::Value>>("command")?, artist, adding) && started.elapsed() < LEARN_ARTIST {
             self.pause(Duration::from_secs(2))?;
         }
         // Mark the album wanted, then make sure it stayed that way.
@@ -1881,6 +1904,111 @@ pub(crate) mod tests {
 
         fn pause(&self, _: Duration) -> Result<(), crate::http::Failure> {
             Err(crate::http::Failure::Stopped)
+        }
+    }
+
+    /// A Lidarr with one album of artist 5 to ask for, whose list of jobs is `jobs`, one look
+    /// after the other, and empty after that. Everything asked of it is written down, the
+    /// waits too.
+    struct AtWork {
+        /// What the list of artists has of artist 5; none, and it is added.
+        artist: Option<serde_json::Value>,
+        jobs: std::sync::Mutex<Vec<serde_json::Value>>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::http::Http for AtWork {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response, crate::http::Failure> {
+            use crate::http::Method;
+            let method = match request.method { Method::Get => "GET", Method::Post(_) => "POST", Method::Put(_) => "PUT" };
+            let path = request.url.trim_start_matches("http://lidarr.test/api/v1/");
+            let marked = self.asked.lock().unwrap().iter().any(|asked| asked == "PUT album/monitor");
+            self.asked.lock().unwrap().push(format!("{method} {path}"));
+            let answer = match (method, path) {
+                ("GET", "artist") => serde_json::json!(self.artist.iter().collect::<Vec<_>>()),
+                ("GET", "rootfolder") => serde_json::json!([{ "path": "/music", "defaultMetadataProfileId": 1, "defaultQualityProfileId": 1 }]),
+                ("GET", "album?artistId=5") => serde_json::json!([{ "id": 9, "title": "An Album", "foreignAlbumId": "al1", "albumType": "Album" }]),
+                ("GET", "album/9") => serde_json::json!({ "id": 9, "foreignAlbumId": "al1", "monitored": marked }),
+                ("GET" | "POST", "artist/5" | "artist") => serde_json::json!({ "id": 5, "foreignArtistId": "ar1", "monitored": true }),
+                ("GET", "command") => {
+                    let mut jobs = self.jobs.lock().unwrap();
+                    if jobs.is_empty() { serde_json::json!([]) } else { jobs.remove(0) }
+                }
+                _ => serde_json::json!({}),
+            };
+            Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer.to_string())))
+        }
+
+        fn pause(&self, wait: Duration) -> Result<(), crate::http::Failure> {
+            self.asked.lock().unwrap().push(format!("{} s", wait.as_secs()));
+            Ok(())
+        }
+    }
+
+    /// Asks for the album, and says how many of these looks at Lidarr's jobs it took before it
+    /// was marked.
+    fn looks_before_the_mark(artist: Option<serde_json::Value>, jobs: &[serde_json::Value]) -> usize {
+        let known = artist.is_some();
+        let http = Arc::new(AtWork { artist, jobs: std::sync::Mutex::new(jobs.to_vec()), asked: Default::default() });
+        let lidarr = Lidarr::new("lidarr.test", "key", None, http.clone());
+        let wanted = Offer { album: "al1".into(), artist_id: "ar1".into(), title: "An Album".into(), artist: "Someone".into(), ..Default::default() };
+        assert_eq!(lidarr.request_placement(&wanted, &Noted::default()), Ok(true));
+        let asked = http.asked.lock().unwrap();
+        let looks = asked.iter().filter(|asked| *asked == "GET command").count();
+        // The same calls in the same order whatever it waited for.
+        let mut whole = if known { vec!["GET artist"] } else { vec!["GET artist", "GET rootfolder", "POST artist"] };
+        whole.extend(["GET album?artistId=5", "GET command"]);
+        for _ in 1..looks { whole.extend(["2 s", "GET command"]); }
+        whole.extend(["GET artist/5", "PUT album/monitor", "3 s", "GET album/9", "GET artist/5", "POST command"]);
+        assert_eq!(*asked, whole);
+        looks
+    }
+
+    fn job(name: &str, status: &str, artists: &[i64]) -> serde_json::Value {
+        serde_json::json!([{ "name": name, "status": status, "body": { "artistIds": artists } }])
+    }
+
+    fn an_artist() -> Option<serde_json::Value> {
+        Some(serde_json::json!({ "id": 5, "foreignArtistId": "ar1", "artistName": "Someone" }))
+    }
+
+    /// As Lidarr 3.1.6 has one whose adding is not finished: until their folder is looked through.
+    fn one_being_added() -> Option<serde_json::Value> {
+        let mut artist = an_artist().unwrap();
+        artist["addOptions"] = serde_json::json!({ "monitor": "none", "albumsToMonitor": [], "searchForMissingAlbums": false });
+        Some(artist)
+    }
+
+    #[test]
+    fn an_album_does_not_wait_for_what_lidarr_does_for_other_artists() {
+        let others = serde_json::json!([
+            { "name": "RefreshArtist", "status": "started", "body": { "artistIds": [6] } },
+            { "name": "RefreshArtist", "status": "queued", "body": { "artistIds": [7, 8], "isNewArtist": true } },
+            { "name": "ArtistSearch", "status": "queued", "body": { "artistId": 6 } },
+            { "name": "RescanFolders", "status": "queued", "body": { "artistIds": [6] } },
+        ]);
+        for artist in [an_artist(), one_being_added(), None] {
+            assert_eq!(looks_before_the_mark(artist, std::slice::from_ref(&others)), 1);
+        }
+        // Nor for a look through folders, which changes no mark once the adding is done.
+        assert_eq!(looks_before_the_mark(an_artist(), &[job("RescanFolders", "started", &[5, 6])]), 1);
+    }
+
+    #[test]
+    fn an_album_waits_while_lidarr_reads_its_artist_in_or_everyone() {
+        // Lidarr ends a reading by writing the albums back as they were when it began.
+        for jobs in [job("RefreshArtist", "queued", &[5]), job("RefreshArtist", "started", &[6, 5]), job("RefreshArtist", "started", &[]), job("BulkRefreshArtist", "Started", &[5])] {
+            assert_eq!(looks_before_the_mark(an_artist(), &[jobs.clone(), jobs.clone()]), 3, "{jobs}");
+        }
+        assert_eq!(looks_before_the_mark(an_artist(), &[job("RefreshArtist", "completed", &[5])]), 1);
+    }
+
+    #[test]
+    fn an_album_of_an_artist_just_added_waits_until_their_folder_is_looked_through() {
+        // That is when Lidarr does what was chosen at the adding: nothing is wanted.
+        let jobs = [job("RefreshArtist", "started", &[5]), job("RescanFolders", "queued", &[5]), job("RescanFolders", "started", &[5])];
+        for artist in [one_being_added(), None] {
+            assert_eq!(looks_before_the_mark(artist, &jobs), 4);
         }
     }
 
