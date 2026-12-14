@@ -99,8 +99,11 @@ fn s19d_an_artist_lidarr_begins_with_again_is_waited_for_and_left_alone_meanwhil
     let (mut server, [member, _]) = start_to_restart(&lidarr, "s19d-again", state);
     let import = begun(server.call(&member, begin(1, import_of(1..=1))));
     within(20, "it is with Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
+    let listed = || lock(&lidarr.state).reading_in.as_mut().unwrap().album(201).listed;
+    within(20, "Lidarr lists the album", listed);
     server.kill_child();
     lock(&lidarr.state).reading_in.as_mut().unwrap().line.clear();
+    assert!(lidarr_now(&lidarr).1.is_empty());
     lidarr.take_calls();
     lidarr.hold_response(Some(("GET", "/api/v1/album?artistId=101")));
     server.launch(lidarr.address);

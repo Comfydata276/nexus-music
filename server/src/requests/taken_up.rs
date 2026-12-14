@@ -136,13 +136,12 @@ impl BatchControl<'_> {
                     jobs = stamp;
                     moved = Instant::now();
                 }
+                // While Lidarr has something to do for an artist, their quiet hasn't begun.
                 quiet.retain(|artist, _| !numbers.get(artist).is_some_and(|number| busy.contains(number)));
-                busy
             });
-            if let Ok(busy) = &went {
+            if went.is_ok() {
                 for (artist, lines) in &waiting {
                     let number = numbers.get(artist).copied();
-                    if number.is_some_and(|number| busy.contains(&number)) { continue; }
                     let since = quiet.entry(artist.clone()).or_insert_with(Instant::now).elapsed();
                     if since < if number.is_some() { QUIET } else { NOT_THERE } { continue; }
                     match self.look_at(batch, artist, number, lines, &mut quiet, &mut empty) {
@@ -158,7 +157,7 @@ impl BatchControl<'_> {
             require_batch_connection(self.outage)?;
             self.check_access()?;
             match went {
-                Ok(_) => errors = 0,
+                Ok(()) => errors = 0,
                 Err(reason) => {
                     errors += 1;
                     if errors >= GIVE_UP { return Err(reason); }
