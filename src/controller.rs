@@ -3066,9 +3066,13 @@ impl Controller {
         }
         let route = Route::Artist(id);
         let key = route.cache_key();
+        let generation = self.nav.borrow().generation;
         self.request(
             move |client| pages::load(client, &route),
             move |ctl, now| {
+                // `page` is still the artist's while another page loads or has no page of its own.
+                // Coming back to the artist looks again, so nothing is kept for them either.
+                if ctl.nav.borrow().generation != generation { return; }
                 let Ok(now) = now else { return };
                 if now.local || !shows(&ctl.page.borrow()) {
                     return;
@@ -6704,6 +6708,68 @@ mod artist_revisit {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// C98, round 1: the person left the artist's page while the artist was asked of the music
+    /// server. The answer draws nothing where they are now, and keeps nothing.
+    fn the_artists_answer_comes_after_going_to(to: Route) {
+        let event_loop = test_loop::take();
+        crate::pins::Scene::new().without_lidarr().album("a1", "Long Hours", "Slow Signal").album("a2", "Tides", "Slow Signal").enter_in(&event_loop);
+        let server = fake::server(|target, _, stream| fake::ok(stream, if target.starts_with("/rest/getArtist?") {
+            r#""artist":{"id":"art","name":"Slow Signal","album":[
+                {"id":"a1","name":"Long Hours","artist":"Slow Signal","artistId":"art","year":2020},
+                {"id":"a2","name":"Tides","artist":"Slow Signal","artistId":"art","year":2021}]}"#
+        } else { "" }));
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-left")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        let artist = Route::Artist("art".into());
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: artist.clone(), scroll: 0. });
+        let card = |kind: Kind, id: &str, title: &str| CardData { kind, id: id.into(), title: title.into(), ..Default::default() };
+        ctl.apply_page(PageData {
+            label: "Artist".into(), title: "Slow Signal".into(), tracks_route: "artist-songs:art".into(),
+            shelves: vec![
+                ShelfData { title: "Albums".into(), cards: vec![card(Kind::Album, "a1", "Long Hours")], ..Default::default() },
+                ShelfData { title: pages::NOT_HERE.into(), cards: vec![card(Kind::Request, "m2", "Tides")], ..Default::default() },
+            ],
+            ..Default::default()
+        }, 0.);
+        let before = ctl.page.borrow().clone();
+        ctl.look_for_arrived_albums();
+        let late = event_loop.jobs.recv_timeout(Duration::from_secs(10)).expect("the artist's answer");
+        ctl.navigate(to.clone());
+        let view = ctl.ui.global::<ui::View>();
+        let (loading, list) = (view.get_loading(), ctl.track_view.borrow().key.clone());
+        assert_eq!(loading, matches!(to, Route::Album(_) | Route::Search(_)), "{to:?}");
+        late();
+        assert_eq!(view.get_loading(), loading, "{to:?} is still what it was");
+        assert!(*ctl.page.borrow() == before, "{to:?}: nothing was drawn");
+        assert!(ctl.search_whole.borrow().is_none(), "{to:?}: an artist is nothing a search found");
+        assert_eq!(ctl.track_view.borrow().key, list, "{to:?}");
+        assert!(!ctl.cache.borrow().contains_key(&artist.cache_key()), "{to:?}");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn an_album_that_came_in_is_not_drawn_on_a_page_that_is_loading() {
+        the_artists_answer_comes_after_going_to(Route::Album("other".into()));
+    }
+
+    #[test]
+    fn an_album_that_came_in_is_not_drawn_on_the_settings() {
+        the_artists_answer_comes_after_going_to(Route::Settings);
+    }
+
+    #[test]
+    fn an_album_that_came_in_is_not_drawn_on_now_playing() {
+        the_artists_answer_comes_after_going_to(Route::NowPlaying);
+    }
+
+    #[test]
+    fn an_album_that_came_in_is_not_drawn_on_a_search() {
+        the_artists_answer_comes_after_going_to(Route::Search("Echo".into()));
     }
 
     #[test]
