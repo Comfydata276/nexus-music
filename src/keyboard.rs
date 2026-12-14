@@ -186,7 +186,7 @@ mod tests {
         shown.shortcuts_work("the password form");
     }
 
-    /// What has the keyboard keeps it: the search box, and a button of Settings.
+    /// What has the keyboard keeps it: the search box, here.
     #[test]
     fn nothing_that_has_the_keyboard_loses_it_to_a_key() {
         let _loop = crate::controller::test_loop::take();
