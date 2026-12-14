@@ -787,11 +787,14 @@ pub(crate) fn asked_for_words(connection: u64, words: &str) -> PageData {
     PageData { request_connection: connection, empty: words.into(), ..opening_requests() }
 }
 
-/// The Requests page as it is known now. The history is shown while the first answer about
-/// what is still to arrive is waited for (`None`: there is nothing to show of it yet). Only
-/// that answer gives a right to remove.
+/// The Requests page as it is known now (`None`: it is not ready to be drawn). The history,
+/// and what was last known of the rest, is shown while the first answer about what is still to
+/// arrive is waited for. Only that answer gives a right to remove.
 pub(crate) fn asked_for_page(connection: u64, known: &nexus_core::requests::AskedFor) -> Option<PageData> {
     use nexus_core::requests::AskedRow;
+    if !known.ready() {
+        return None;
+    }
     let mut page = asked_for_words(connection, known.words());
     let arrived = known.arrived().map(|row| CardData {
         kind: Kind::Album,
@@ -808,15 +811,12 @@ pub(crate) fn asked_for_page(connection: u64, known: &nexus_core::requests::Aske
             AskedRow::Asked(row) => (0, row.album, row.title, row.artist, "Asked".to_string()),
             AskedRow::Coming(row) => {
                 let state = row.progress.map_or_else(|| "Being looked for".to_string(), |percent| format!("Downloading, {percent}%"));
-                (crate::requests::removal_id(&row), row.album.into(), row.title, row.artist, state)
+                (if known.checking() { 0 } else { crate::requests::removal_id(&row) }, row.album.into(), row.title, row.artist, state)
             }
         };
         page.songs.push(Song { title, artist: format!("{artist} • {state}"), ..Default::default() });
         page.request_ids.push(id);
         page.request_albums.push((album, artist));
-    }
-    if known.checking() && page.songs.is_empty() && page.lead.is_empty() {
-        return None;
     }
     if !page.songs.is_empty() {
         page.tracks_title = if known.checking() { "Asked for · Checking progress…" } else { "Asked for" }.into();

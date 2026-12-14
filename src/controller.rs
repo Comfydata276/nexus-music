@@ -615,6 +615,8 @@ pub struct Controller {
     arrived_in_vain: RefCell<Option<(u64, String)>>,
     /// What the Requests page knows and is reading (C98).
     asked_for: RefCell<nexus_core::requests::AskedFor>,
+    /// The first opening's wait.
+    asked_wait: slint::Timer,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -839,6 +841,7 @@ impl Controller {
             import_fills: RefCell::default(),
             arrived_in_vain: Default::default(),
             asked_for: Default::default(),
+            asked_wait: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),
@@ -3658,8 +3661,7 @@ impl Controller {
             Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
                 if self.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
-                self.asked_for.borrow_mut().open();
-                self.apply_page(pages::opening_requests(), scroll);
+                self.open_asked_for(crate::requests::reachable(), scroll);
                 crate::requests::refresh();
                 return;
             }
