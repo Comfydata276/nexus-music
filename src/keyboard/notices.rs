@@ -712,3 +712,37 @@ fn a_notice_is_answered_with_the_pointer_resting_on_a_button() {
         }
     }
 }
+
+/// OK on "Earlier requests on this PC" puts it away for this run also when that cannot be
+/// written down (a full disk), and then it is there again at the next start.
+#[test]
+fn a_notice_goes_when_its_ok_cannot_be_written() {
+    let _loop = crate::controller::test_loop::take();
+    let over = Over::new("nexus-over-unwritten", SIZES[0]);
+    let ctl = over.shown.ctl.clone();
+    let window = Rc::downgrade(&ctl);
+    over.app().on_requests_upgrade_seen(move || window.upgrade().unwrap().requests_upgrade_seen());
+    let folder = ctl.paths.settings.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&ctl.paths.asking, br#"{"wants":[{"album":"Glass Orchard","state":"Waiting"}]}"#).unwrap();
+    let start = || crate::requests::upgrade::run(&ctl.paths).unwrap();
+    let words = start().unwrap();
+    // A file where its folder should be: nothing can be written in it.
+    let aside = folder.with_extension("aside");
+    for writable in [false, true] {
+        if !writable {
+            std::fs::rename(&folder, &aside).unwrap();
+            std::fs::write(&folder, b"").unwrap();
+        }
+        over.app().set_requests_upgrade(words.as_str().into());
+        over.shown.settle();
+        over.key(Key::Tab);
+        over.key(Key::Return);
+        if !writable {
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&aside, &folder).unwrap();
+        }
+        assert_eq!(over.app().get_requests_upgrade(), "", "still over the window, writable {writable}");
+        assert_eq!(start().is_some(), !writable, "at the next start, writable {writable}");
+    }
+}

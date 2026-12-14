@@ -734,6 +734,13 @@ impl Controller {
         ctl
     }
 
+    /// OK on it. Where that can't be written down (a full disk), it is there again at the next
+    /// start; it never stays over the window.
+    pub(crate) fn requests_upgrade_seen(&self) {
+        let _ = crate::requests::upgrade::acknowledge(&self.paths);
+        self.ui.global::<ui::App>().set_requests_upgrade("".into());
+    }
+
     pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths, upgrade_note: Option<String>) -> Self {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
@@ -5631,13 +5638,7 @@ impl Controller {
             });
         });
         settings.on_check_requests_source(crate::requests::refresh);
-        self.ui.global::<ui::App>().on_requests_upgrade_seen(|| {
-            with(|ctl| {
-                if crate::requests::upgrade::acknowledge(&ctl.paths).is_ok() {
-                    ctl.ui.global::<ui::App>().set_requests_upgrade("".into());
-                }
-            });
-        });
+        self.ui.global::<ui::App>().on_requests_upgrade_seen(|| { with(|ctl| ctl.requests_upgrade_seen()); });
         self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
         view.on_toggle_server_batch(|| {
             with(|ctl| {
