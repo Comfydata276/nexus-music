@@ -194,8 +194,9 @@ If the setting isn't off any more when it is to be put back, someone has chosen 
 since, and that one stays; the log says so. If it is still as it was before, the call that turns it
 off may have had no answer and Lidarr may yet do it, so it is kept in mind for a minute more.
 
-A request waits for that for half an hour at most, all in all, and then fails as "busy", with
-nothing sent for it; the setting still waits for Lidarr, without end. The half hour is kept in
+A request waits for that for half an hour at most, all in all and without the time that Lidarr is
+away, and then fails as "busy", with nothing sent for it; the setting still waits for Lidarr,
+without end. The half hour is kept in
 memory, so a restart starts it again. Behind a request that waits stand the same person's next
 import and their removals. Their other requests go past it, and so does everything of other people.
 One that was cut short before it named its album to Lidarr is "queued" like the others, and can be

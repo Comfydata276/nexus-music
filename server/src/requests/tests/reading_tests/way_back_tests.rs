@@ -726,3 +726,30 @@ fn s19f_the_setting_goes_back_if_it_never_can_be_told_what_lidarr_lists() {
     within(5, "nothing is left to put back", || no_way_back_left(&server));
     assert_eq!(read_again(&lidarr), 0);
 }
+
+/// No request is taken up while Lidarr is away, so that time is not held against one.
+#[test]
+fn s19f_the_time_lidarr_is_away_does_not_count_as_waiting() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, other]) = start(&lidarr, "s19f-away", ReadingIn::new(1, &[1], 3600 * SECOND));
+    let first = by_hand(&server, &other, "BatchSingle", 1);
+    let first = begun(server.call(&other, begin(1, first)));
+    lidarr.wait_for_call(TURNED_OFF);
+    away_for_two_calls(&lidarr);
+    assert!(ended(&server, &other, first, 20).is_err());
+    let single = by_hand(&server, &member, "BatchFlip", 1);
+    let single = begun(server.call(&member, begin(1, single)));
+    let service = requests_of(&server);
+    let waits = || lock(&service.left).waits(row_id(single).unwrap());
+    within(20, "it waits for the setting", waits);
+    let away = |away| { lock(&lidarr.state).status_down = away; probe_now(&server); };
+    away(true);
+    lock(&service.left).has_waited(row_id(single).unwrap(), 30 * 60 * SECOND - 15 * SECOND);
+    thread::sleep(20 * SECOND);
+    away(false);
+    thread::sleep(3 * SECOND);
+    assert_eq!(queue_state(&server, &member, single), Some(QueueState::Queued));
+    assert!(waits());
+    lock(&service.left).has_waited(row_id(single).unwrap(), 15 * SECOND);
+    assert_eq!(ended(&server, &member, single, 15), Err(Refusal::Busy));
+}

@@ -60,20 +60,38 @@ pub(super) struct Left {
 }
 
 struct Wait {
-    since: Instant,
+    /// How long, without the time that Lidarr was held to be away.
+    waited: Duration,
+    /// Up to when that is counted.
+    counted: Instant,
     /// Still in line for it. Not once there is something new: it then asks again in its turn.
     in_line: bool,
 }
 
 impl Wait {
     fn over(&self) -> bool {
-        self.since.elapsed() >= LONGEST_WAIT
+        self.waited >= LONGEST_WAIT
+    }
+}
+
+impl Default for Wait {
+    fn default() -> Self {
+        Self { waited: Duration::ZERO, counted: Instant::now(), in_line: true }
     }
 }
 
 impl Left {
     pub(super) fn waits(&self, row: i64) -> bool {
         self.waiting.get(&row).is_some_and(|wait| wait.in_line && !wait.over())
+    }
+
+    /// No request is taken up while Lidarr is away, so that isn't held against one that waits.
+    fn count(&mut self, away: bool) {
+        for wait in self.waiting.values_mut() {
+            let now = Instant::now();
+            if !away { wait.waited += now - wait.counted; }
+            wait.counted = now;
+        }
     }
 
     /// The artist's setting is put back.
@@ -91,7 +109,7 @@ impl Left {
 
     #[cfg(test)]
     pub(super) fn has_waited(&mut self, row: i64, wait: Duration) {
-        self.waiting.get_mut(&row).unwrap().since -= wait;
+        self.waiting.get_mut(&row).unwrap().waited += wait;
     }
 }
 
@@ -114,8 +132,13 @@ pub(super) async fn watch(service: Weak<Requests>) {
 impl Requests {
     async fn put_back_left(self: &Arc<Self>) {
         let Some(endpoint) = self.endpoint.clone() else { return };
-        // Whatever Lidarr says, or if it says nothing.
-        if lock(&self.left).waiting.values().any(|wait| wait.in_line && wait.over()) { self.wake.notify_one(); }
+        let away = lock(&self.health).as_ref().is_some_and(|health| !health.reachable);
+        {
+            let mut left = lock(&self.left);
+            left.count(away);
+            // Whatever comes of the look below. (While Lidarr is held to be away none is taken up.)
+            if left.waiting.values().any(|wait| wait.in_line && wait.over()) { self.wake.notify_one(); }
+        }
         let identity = binding(&endpoint);
         let (state, lookup) = (self.clone(), endpoint.clone());
         let found = self.accounts.desk.ask(move |keeper| {
@@ -206,14 +229,14 @@ impl Requests {
         let (service, binding) = (journal.service.clone(), journal.binding);
         let left = journal.ask(move |keeper, _, _| service.left_behind(keeper, &binding))?;
         let mut mine = lock(&self.left);
-        let since = mine.waiting.remove(&job.row).map(|wait| (wait.since, wait.over()));
+        let waited = mine.waiting.remove(&job.row);
         let Some(entry) = left.into_iter().find(|entry| entry.key == artist) else { return Ok(false) };
         if mine.refused.get(&entry.artist) == Some(&REFUSALS) {
             // Only of one that had named its album can it be said that it was asked for.
             let asked_for = job.recovering && !job.plan.placements.is_empty();
             return Err(if asked_for { Refusal::LidarrCouldNotRestore } else { Refusal::LidarrRefused });
         }
-        if since.is_some_and(|(_, over)| over) {
+        if waited.as_ref().is_some_and(Wait::over) {
             // One that had got further is only looked at, and that needs no setting.
             return if job.recovering && !unnamed(&job.change, &job.plan) { Ok(false) } else { Err(Refusal::Busy) };
         }
@@ -224,8 +247,7 @@ impl Requests {
                     .map(|count| ((), count != 0))
             }).map_err(|_| Refusal::NotDealtWith)
         })?;
-        let since = since.map_or_else(Instant::now, |(since, _)| since);
-        lock(&self.left).waiting.insert(job.row, Wait { since, in_line: true });
+        lock(&self.left).waiting.insert(job.row, Wait { in_line: true, ..waited.unwrap_or_default() });
         Ok(true)
     }
 }
