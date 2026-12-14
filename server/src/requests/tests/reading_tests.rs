@@ -397,6 +397,34 @@ fn s19b_a_single_waits_for_lidarr_before_its_artists_setting_is_touched() {
     assert_eq!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(111).new_releases, "all");
 }
 
+/// It would go between two artists, and could only not be asked about: it has not to wait for
+/// Lidarr to be done with all of them.
+#[test]
+fn s19c_an_ordinary_album_held_by_a_failed_read_goes_at_the_next_look_lidarr_answers() {
+    let lidarr = MockLidarr::start();
+    let (server, [member, other]) = start(&lidarr, "s19c-unread", ReadingIn::new(14, &[13], SECOND));
+    let known = by_hand(&server, &member, "BatchAlbum", 13);
+    let new = by_hand(&server, &other, "BatchAlbum", 14);
+    let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
+    let new = begun(server.call(&other, begin(2, new)));
+    waiting_for("the new artist's album waits", || in_line_again(&server, &[new]));
+    lock(&lidarr.state).failing.push(("GET", "album?artistId=113".into(), "500 Internal Server Error"));
+    let known = begun(server.call(&member, begin(2, known)));
+    waiting_for("the ordinary album waits too", || in_line_again(&server, &[new, known]));
+    within(20, "the ordinary album has its turn again", || kept(&server, known).0 != QUEUED);
+    // Long enough for it to have been put back, had it to wait.
+    thread::sleep(SECOND);
+    assert!(lidarr_now(&lidarr).0 > 2, "Lidarr was done by then");
+    assert_eq!(states(&server, &member)[1], (known, QueueState::Working));
+    assert!(in_line_again(&server, &[new]));
+    for (who, job) in [(&member, known), (&other, new)] {
+        assert_eq!(ended(&server, who, job, 60), Ok(Completed::Requested { placed: true }));
+        assert_eq!(kept(&server, job).1, 0);
+    }
+    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    assert_eq!(lidarr_now(&lidarr), (0, (201..=214).collect()));
+}
+
 #[test]
 fn s19b_with_no_import_at_work_a_busy_lidarr_holds_nobody() {
     let lidarr = MockLidarr::start();
@@ -454,7 +482,7 @@ fn kept(server: &TestServer, job: JobId) -> (i64, u8) {
 /// Whether just these wait for Lidarr, each written down as not taken up.
 fn in_line_again(server: &TestServer, jobs: &[JobId]) -> bool {
     let held = lock(&requests_of(server).rooms).held.clone();
-    held.len() == jobs.len() && jobs.iter().all(|&job| held.contains(&row_id(job).unwrap()) && kept(server, job).0 == QUEUED)
+    held.len() == jobs.len() && jobs.iter().all(|&job| held.contains_key(&row_id(job).unwrap()) && kept(server, job).0 == QUEUED)
 }
 
 fn each_searched_once(lidarr: &MockLidarr, albums: &[i64]) {

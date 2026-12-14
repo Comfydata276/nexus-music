@@ -166,7 +166,9 @@ up already; that counts as no try, and nothing has been sent by then:
   has to change for it; and an album of an artist an import has just added. An import asks for all
   its artists before it looks whether Lidarr has read them in, so this is nearly the whole of an
   import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
-  it has nothing left to read in or search for, or no import is at work.
+  it has nothing left to read in or search for, or no import is at work. If Lidarr does not
+  answer when it is asked about a request, that one waits too, also an album of an artist Lidarr
+  already has, and is asked about again after the next look Lidarr answers.
 - A request for an artist the same person's import still has to deal with. For an artist that is
   new to Lidarr that too is nearly the whole import.
 - "Everything from this artist": for anyone's import that is seeing Lidarr through that artist,

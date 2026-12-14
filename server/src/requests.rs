@@ -589,7 +589,7 @@ struct Rooms {
     recovery_jobs: HashMap<([u8; 32], i64), i64>,
     /// Requests that wait for Lidarr to have read in the artists of the imports at work, until
     /// a look finds it has (see `reading`). None once no import is at work.
-    held: HashSet<i64>,
+    held: HashMap<i64, reading::Why>,
     /// Last account whose queued job was claimed, for round-robin across accounts.
     last_account: u64,
     available: Arc<Notify>,
@@ -2331,7 +2331,7 @@ impl Requests {
                 if between { beside.push(account); }
                 continue;
             }
-            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains(&row) || matches!(change, Change::AddArtist { .. })
+            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains_key(&row) || matches!(change, Change::AddArtist { .. })
                 && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?)))
             {
                 beside.push(account);
@@ -2376,7 +2376,7 @@ impl Requests {
             if *stage == MAY_HAVE_CHANGED {
                 return Ok(Some(candidate));
             }
-            if lock(&self.rooms).held.contains(row) {
+            if lock(&self.rooms).held.contains_key(row) {
                 continue;
             }
             let at_imports = match &at_imports {
@@ -2461,14 +2461,18 @@ impl Requests {
         let (service, endpoint, account) = (journal.service.clone(), endpoint.clone(), job.account.get());
         let at_imports = journal.ask(move |keeper, _, _| service.at_imports(keeper, &endpoint, account))?;
         if !at_imports.hold(&About::of(&job.change, &job.plan)) {
-            // If Lidarr can't be asked, it waits too: not for longer than the imports.
-            if !at_imports.at_lidarr || !reading::must_wait(&job.change, &job.plan, lidarr, &at_imports.asked).unwrap_or(true) {
+            if !at_imports.at_lidarr {
                 return Ok(false);
             }
+            let why = match reading::must_wait(&job.change, &job.plan, lidarr, &at_imports.asked) {
+                Ok(false) => return Ok(false),
+                Ok(true) => reading::Why::ReadingIn,
+                Err(_) => reading::Why::NotAnswered,
+            };
             let mut rooms = lock(&self.rooms);
             // (The last import may have ended while Lidarr was asked.)
             if rooms.jobs.values().any(|job| job.batch) {
-                rooms.held.insert(job.row);
+                rooms.held.insert(job.row, why);
                 self.reading.notify_one();
             }
         }

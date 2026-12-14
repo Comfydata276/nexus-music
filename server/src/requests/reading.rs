@@ -19,6 +19,16 @@ use super::{Change, Plan, Refusal, Requests, credential, lock, read_place};
 /// in the turn for changes.
 const LOOK_EVERY: Duration = Duration::from_secs(15);
 
+/// Why a request waits.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Why {
+    /// Lidarr still had artists to read in: until it has none.
+    ReadingIn,
+    /// Lidarr could not be asked whether the request has to wait: until it answers again. The
+    /// request then asks once more in its turn.
+    NotAnswered,
+}
+
 /// Whether the request has to wait. Asked in its turn for changes, just before its first
 /// write. `asked`: the artists an import at work has asked for and not yet seen Lidarr through.
 pub(super) fn must_wait(change: &Change, plan: &Plan, lidarr: &Lidarr, asked: &HashSet<String>) -> Result<bool, String> {
@@ -99,20 +109,22 @@ pub(super) async fn watch(service: Weak<Requests>, held: Arc<Notify>) {
             if lock(&state.rooms).held.is_empty() {
                 break;
             }
-            if !state.imports_left().await {
-                lock(&state.rooms).held.clear();
-                state.wake.notify_one();
-                break;
+            match state.imports_left().await {
+                // Not answered: they all wait on.
+                None => continue,
+                Some(true) => lock(&state.rooms).held.retain(|_, why| *why == Why::ReadingIn),
+                Some(false) => lock(&state.rooms).held.clear(),
             }
+            state.wake.notify_one();
         }
     }
 }
 
 impl Requests {
-    /// Whether an import at work may still have artists with Lidarr. If Lidarr can't be
-    /// asked, it may.
-    async fn imports_left(&self) -> bool {
-        let Some(endpoint) = self.endpoint.clone() else { return false };
+    /// Whether an import at work may still have artists with Lidarr. None: Lidarr can't be
+    /// asked.
+    async fn imports_left(&self) -> Option<bool> {
+        let Some(endpoint) = self.endpoint.clone() else { return Some(false) };
         let lookup = endpoint.clone();
         let (imports, asking) = {
             let held = lock(&self.rooms);
@@ -120,7 +132,7 @@ impl Requests {
             (imports, held.import_asking())
         };
         if imports.is_empty() {
-            return false;
+            return Some(false);
         }
         let key = self.accounts.desk.ask(move |keeper| {
             if !asking && super::asked_for(keeper, &imports)?.is_empty() {
@@ -130,17 +142,17 @@ impl Requests {
         }).await;
         let key = match key {
             Ok(Ok::<_, Refusal>(Some(key))) => key,
-            Ok(Ok(None)) => return false,
-            _ => return true,
+            Ok(Ok(None)) => return Some(false),
+            _ => return None,
         };
         // Nobody's in particular: account 0, as at the start.
         let until = tokio::time::Instant::now() + LOOK_EVERY;
-        let Ok((place, _)) = read_place(&self.rooms, 0, until, &mut None).await else { return true };
+        let Ok((place, _)) = read_place(&self.rooms, 0, until, &mut None).await else { return None };
         let runtime = Handle::current();
         tokio::task::spawn_blocking(move || {
             let _place = place;
             let lidarr = endpoint.lidarr(runtime, key.key.expose(), None);
-            lidarr.artist_numbers().and_then(|artists| any_left(&lidarr, artists)).unwrap_or(true)
-        }).await.unwrap_or(true)
+            lidarr.artist_numbers().and_then(|artists| any_left(&lidarr, artists)).ok()
+        }).await.ok()?
     }
 }
