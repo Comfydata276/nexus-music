@@ -7,6 +7,8 @@ use std::thread;
 use nexus_core::http::Http;
 use serde_json::{Value, json};
 
+mod reading_tests;
+
 pub(super) const TEST_KEY: &str = "standinkeystandinkeystandinkey12";
 const REFUSED_KEY: &str = "rejected-standin-key";
 const ARTIST: &str = "10000000-0000-0000-0000-000000000001";
@@ -309,6 +311,8 @@ struct LidarrState {
     undone: usize,
     /// How many looks at the jobs find an artist being set up.
     busy_looks: usize,
+    /// A Lidarr that reads artists in a few at a time.
+    reading_in: Option<reading_tests::ReadingIn>,
 }
 
 type HeldResponse = (Mutex<Option<(&'static str, &'static str)>>, Condvar);
@@ -472,6 +476,9 @@ impl Drop for MockLidarr {
 fn mock(request: &Question, state: &mut LidarrState) -> Value {
     let target = request.target.strip_prefix("/api/v1/").unwrap();
     state.calls.push(format!("{} {target}", request.method));
+    if let Some(answer) = state.reading_in.as_mut().and_then(|reading| reading.answer(request, target)) {
+        return answer;
+    }
     let dirty = state.dirty_names;
     let name = if dirty { "فرقة\u{200f}\u{2029}  الوادي\u{0085}" } else { "Quillon Vane" };
     let mut artist = json!({"id":5,"monitored":true,"artistName":name,"foreignArtistId":ARTIST,
@@ -4812,12 +4819,6 @@ fn done_in_time(server: &TestServer, who: &Person, job: JobId) -> Completed {
     }
 }
 
-fn second_device(server: &TestServer, who: &Person, device: u8) -> Person {
-    server.sign_in(SignInCredential::Password {
-        email: who.signed_in.person.email.clone(), password: Password::presented(PASSWORD).unwrap(),
-    }, device, "")
-}
-
 #[test]
 fn s19b_an_album_by_hand_goes_between_two_artists_of_its_own_import() {
     let lidarr = MockLidarr::start();
@@ -5083,7 +5084,7 @@ fn s19b_a_restart_with_an_import_and_a_request_at_lidarr_loses_and_repeats_nothi
 }
 
 #[test]
-fn s19b_lidarr_away_between_two_artists_puts_both_back_in_line_each_with_its_own_count() {
+fn s19b_lidarr_away_between_two_artists_puts_both_back_in_line_and_counts_only_the_import() {
     let lidarr = MockLidarr::start();
     seed_many(&lidarr, 4);
     let (server, [admin, member, _]) = TestServer::start("s19b-away", Some(endpoint(lidarr.address)));
@@ -5106,7 +5107,8 @@ fn s19b_lidarr_away_between_two_artists_puts_both_back_in_line_each_with_its_own
     }
     lidarr.hold_response(None);
     waiting_for("both back in line", || lock(&requests_of(&server).rooms).jobs.is_empty());
-    assert_eq!((returns(import), returns(single)), (1, 1));
+    // The request could not ask whether it has to wait for Lidarr, so it waits: no try of its own.
+    assert_eq!((returns(import), returns(single)), (1, 0));
     {
         let mut state = lock(&lidarr.state);
         state.fail_artist_list = false;

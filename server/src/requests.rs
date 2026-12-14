@@ -316,6 +316,7 @@ impl Drop for ConnectionDriver {
 
 mod pace;
 mod pages;
+mod reading;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -354,6 +355,8 @@ pub(crate) struct Requests {
     health: Arc<Mutex<Option<Health>>>,
     /// Told when someone begins to wait for Lidarr (see `pace`).
     look: Arc<Notify>,
+    /// Told when a request begins to wait for Lidarr to read artists in (see `reading`).
+    reading: Arc<Notify>,
     /// When a worker last found Lidarr away: as good as a look.
     found_away: Mutex<Option<tokio::time::Instant>>,
     /// For the log's lines alone (see `steps`): where they go, how many requests there have
@@ -381,6 +384,7 @@ impl Requests {
             mutation: Arc::default(),
             health: Arc::default(),
             look: Arc::new(Notify::new()),
+            reading: Arc::new(Notify::new()),
             found_away: Mutex::default(),
             say: Mutex::new(steps::log()),
             counted: Default::default(),
@@ -583,6 +587,9 @@ struct Rooms {
     jobs: HashMap<i64, ClaimedJob>,
     working_jobs: HashSet<i64>,
     recovery_jobs: HashMap<([u8; 32], i64), i64>,
+    /// Requests that wait for Lidarr to have read in the artists of the imports at work, until
+    /// a look finds it has (see `reading`). None once no import is at work.
+    held: HashSet<i64>,
     /// Last account whose queued job was claimed, for round-robin across accounts.
     last_account: u64,
     available: Arc<Notify>,
@@ -602,6 +609,10 @@ struct Waiter {
 }
 
 impl Rooms {
+    fn import_asking(&self) -> bool {
+        self.jobs.values().any(|job| job.batch && job.between)
+    }
+
     fn places(&self) -> usize {
         self.upstream.len() + self.reading.values().sum::<usize>() + self.beside.values().sum::<usize>()
     }
@@ -816,6 +827,10 @@ impl Drop for JobReservation {
         let mut rooms = lock(&self.rooms);
         rooms.jobs.remove(&self.row);
         rooms.recovery_jobs.retain(|_, job| *job != self.row);
+        // With the last import, whatever Lidarr is still at.
+        if !rooms.jobs.values().any(|job| job.batch) {
+            rooms.held.clear();
+        }
     }
 }
 
@@ -832,6 +847,10 @@ struct AtImports {
     /// itself, and puts the "new releases" setting back as it was. And every artist of the
     /// account's own import, until that has ended.
     not_everything: HashSet<String>,
+    /// Those anyone's import has asked for and not yet seen Lidarr through.
+    asked: HashSet<String>,
+    /// Anyone's import is asking or settling, so Lidarr may have artists of it to read in.
+    at_lidarr: bool,
 }
 
 impl AtImports {
@@ -2151,6 +2170,7 @@ impl Requests {
             Call::CancelQueued { job } => {
                 cancel_queued(keeper, actor, job)?;
                 lock(&self.in_line).remove(&row_id(job)?);
+                lock(&self.rooms).held.remove(&row_id(job)?);
                 Answer::QueueCancelled
             }
             Call::ResolveBatchLine { job, index, release } => {
@@ -2199,6 +2219,7 @@ impl Requests {
         self.probe_health().await;
         let service = Arc::downgrade(self);
         tokio::spawn(pace::watch(service.clone(), self.look.clone()));
+        tokio::spawn(reading::watch(service.clone(), self.reading.clone()));
         let wake = self.wake.clone();
         tokio::spawn(async move {
             loop {
@@ -2290,16 +2311,28 @@ impl Requests {
         let last = lock(&self.rooms).last_account;
         let split = candidates.iter().position(|(_, account, ..)| *account > last).unwrap_or(0);
         let (before, after) = candidates.split_at(split);
+        // An import with artists still at Lidarr, not at work after a restart or an outage,
+        // goes before anyone's request: one that has to wait for those must find it at work.
+        let mut at_lidarr = HashSet::new();
+        for (row, _, _, change, ..) in &candidates {
+            if matches!(change, Change::Batch { .. }) && !lock(&self.rooms).jobs.contains_key(row)
+                && !asked_for(keeper, &[*row])?.is_empty()
+            {
+                at_lidarr.insert(*row);
+            }
+        }
+        let mut order: Vec<_> = after.iter().chain(before).collect();
+        order.sort_by_key(|candidate| !at_lidarr.contains(&candidate.0));
         let mut beside = Vec::new();
-        for candidate in after.iter().chain(before.iter()) {
+        for candidate in order {
             let &(row, account, _, ref change, ref plan, stage) = candidate;
             let at_work = lock(&self.rooms).jobs.get(&row).map(|job| job.between);
             if let Some(between) = at_work {
                 if between { beside.push(account); }
                 continue;
             }
-            if stage != MAY_HAVE_CHANGED && matches!(change, Change::AddArtist { .. })
-                && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?))
+            if stage != MAY_HAVE_CHANGED && (lock(&self.rooms).held.contains(&row) || matches!(change, Change::AddArtist { .. })
+                && self.at_imports(keeper, endpoint, account)?.hold(&About::of(change, &decode(plan)?)))
             {
                 beside.push(account);
                 continue;
@@ -2343,6 +2376,9 @@ impl Requests {
             if *stage == MAY_HAVE_CHANGED {
                 return Ok(Some(candidate));
             }
+            if lock(&self.rooms).held.contains(row) {
+                continue;
+            }
             let at_imports = match &at_imports {
                 Some(known) => known,
                 None => at_imports.insert(self.at_imports(keeper, endpoint, account)?),
@@ -2370,6 +2406,9 @@ impl Requests {
         if imports.is_empty() {
             return Ok(at);
         }
+        at.asked = asked_for(keeper, &imports)?;
+        // After a restart an import may have to ask for the rest before it has any as asked.
+        at.at_lidarr = !at.asked.is_empty() || lock(&self.rooms).import_asking();
         let db = keeper.data().connection();
         let mut lines = db.prepare(
             "WITH lines AS (SELECT job, json_extract(progress, '$.offer.artist_id') AS artist,
@@ -2411,18 +2450,29 @@ impl Requests {
         self.wake.notify_one();
     }
 
-    /// Whether an import has got to the request's artist while the request waited for the
-    /// turn it has now; if so it is in line again, as if it had not been taken up.
-    fn waits_for_import(&self, job: &Job, journal: &Journal, endpoint: &Endpoint) -> Result<bool, Refusal> {
+    /// Whether the request has to wait for an import after all, now that it has its turn: an
+    /// import has got to its artist meanwhile, or Lidarr, which it needs for an artist of its
+    /// own, still has an import's to read in. If so it is in line again, as if it had not been
+    /// taken up.
+    fn waits_for_import(&self, job: &Job, journal: &Journal, endpoint: &Endpoint, lidarr: &Lidarr) -> Result<bool, Refusal> {
         if job.recovering || !lock(&self.rooms).jobs.values().any(|job| job.batch) {
             return Ok(false);
         }
         let (service, endpoint, account) = (journal.service.clone(), endpoint.clone(), job.account.get());
-        let about = About::of(&job.change, &job.plan);
-        journal.ask(move |keeper, now, row| {
-            if !service.at_imports(keeper, &endpoint, account)?.hold(&about) {
+        let at_imports = journal.ask(move |keeper, _, _| service.at_imports(keeper, &endpoint, account))?;
+        if !at_imports.hold(&About::of(&job.change, &job.plan)) {
+            // If Lidarr can't be asked, it waits too: not for longer than the imports.
+            if !at_imports.at_lidarr || !reading::must_wait(&job.change, &job.plan, lidarr, &at_imports.asked).unwrap_or(true) {
                 return Ok(false);
             }
+            let mut rooms = lock(&self.rooms);
+            // (The last import may have ended while Lidarr was asked.)
+            if rooms.jobs.values().any(|job| job.batch) {
+                rooms.held.insert(job.row);
+                self.reading.notify_one();
+            }
+        }
+        journal.ask(move |keeper, now, row| {
             keeper.write_data(now, |tx| {
                 tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![QUEUED, row, STARTED])
                     .map(|count| (count != 0, count != 0))
@@ -2481,6 +2531,7 @@ impl Requests {
                 return Ok(None);
             }
         }
+        lock(&self.rooms).held.remove(&row);
         Ok(Some(Some((Job {
             row,
             account: account_id,
@@ -2624,7 +2675,7 @@ impl Requests {
             return;
         }
         let _turn = self.mutation_turn(&job, &runtime);
-        if matches!(self.waits_for_import(&job, &journal, endpoint), Ok(true)) {
+        if matches!(self.waits_for_import(&job, &journal, endpoint, &lidarr), Ok(true)) {
             job.steps.ended(Ended::ForAnImport);
             self.keep_number(&job);
             return;
@@ -2683,6 +2734,17 @@ impl Requests {
         });
         job.steps.ended(ended.unwrap_or_else(Ended::Failed));
     }
+}
+
+/// The artists these imports have asked for and not yet seen Lidarr through.
+fn asked_for(keeper: &Keeper, imports: &[i64]) -> Result<HashSet<String>, Refusal> {
+    let imports = serde_json::to_string(imports).map_err(|_| Refusal::NotDealtWith)?;
+    let mut lines = keeper.data().connection().prepare(
+        "SELECT DISTINCT json_extract(progress, '$.offer.artist_id') FROM requests_lines
+         WHERE job IN (SELECT value FROM json_each(?1)) AND json_extract(progress, '$.progress.state') = 'asked'",
+    ).map_err(sql_error)?;
+    let found = lines.query_map([imports], |row| row.get::<_, Option<String>>(0)).map_err(sql_error)?;
+    found.filter_map(Result::transpose).collect::<Result<_, _>>().map_err(sql_error)
 }
 
 /// A job that could be taken up: its row, account, session, change, plan and stage.
