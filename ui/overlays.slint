@@ -372,6 +372,14 @@ export component HeldOverlay inherits Rectangle {
         }
     }
 
+    // To the three buttons again, with nothing of the try before.
+    function back() {
+        root.password = "";
+        root.deleting = false;
+        Held.turned();
+        modal-keys.focus();
+    }
+
     // Taken here: nothing behind it is pressed, and a click outside does not close it.
     TouchArea {
         scroll-event => { return accept; }
@@ -380,10 +388,10 @@ export component HeldOverlay inherits Rectangle {
     modal-keys := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape {
-                if root.deleting && !Held.working {
-                    root.password = "";
-                    root.deleting = false;
-                    self.focus();
+                // Not while an answer is on its way: how it ended is said here.
+                if Held.working {
+                } else if root.deleting {
+                    root.back();
                 } else {
                     Held.later();
                 }
@@ -455,13 +463,17 @@ export component HeldOverlay inherits Rectangle {
                     if !root.deleting: TextButton {
                         keyboard: true;
                         text: Held.later-label;
+                        enabled: !Held.working;
                         clicked => { Held.later(); }
                     }
                     if !root.deleting: TextButton {
                         keyboard: true;
                         text: Held.delete-label;
                         enabled: !Held.working;
-                        clicked => { root.deleting = true; }
+                        clicked => {
+                            root.deleting = true;
+                            Held.turned();
+                        }
                     }
                     if !root.deleting: TextButton {
                         keyboard: true;
@@ -474,11 +486,7 @@ export component HeldOverlay inherits Rectangle {
                         keyboard: true;
                         text: "Back";
                         enabled: !Held.working;
-                        clicked => {
-                            root.password = "";
-                            root.deleting = false;
-                            modal-keys.focus();
-                        }
+                        clicked => { root.back(); }
                     }
                     if root.deleting: TextButton {
                         keyboard: true;

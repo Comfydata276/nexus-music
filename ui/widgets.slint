@@ -3,7 +3,7 @@
 import { Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag, Menu } from "types.slint";
+import { App, Held, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag, Menu } from "types.slint";
 
 // The keyboard for a choice of one from several (W30): Tab reaches the group once; Left or Up
 // and Right or Down move the choice one way or the other and apply it as a click does; Home
@@ -702,6 +702,7 @@ export component Field inherits Rectangle {
     property <bool> revealed;
     property <int> wipe: App.form-wipe;
     changed input-focus => {
+        Held.field-has-keys = self.input-focus;
         if !self.input-focus { self.revealed = false; }
     }
     property <bool> input-focus: input.has-focus;

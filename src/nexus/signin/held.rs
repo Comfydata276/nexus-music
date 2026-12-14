@@ -25,10 +25,12 @@ pub(super) fn install(ui: &ui::MainWindow) {
         tell(Happened::Held(HeldInput::DeleteAgain { password: Typed::new(&password) }));
     });
     held.on_later(|| tell(Happened::Held(HeldInput::Later)));
+    held.on_turned(|| tell(Happened::Held(HeldInput::Turned)));
 }
 
-/// Asked for by the person, where the history itself would be.
+/// Asked for by the person, where the history itself would be: over whatever is beside it.
 pub fn open() {
+    crate::controller::with(|ctl| ctl.ui.global::<ui::Held>().set_opened(true));
     tell(Happened::Held(HeldInput::Open));
 }
 
@@ -38,6 +40,7 @@ pub(super) fn show(status: Option<HeldStatus>, said: Option<&'static str>) {
         held.set_working(status.as_ref().is_some_and(|status| status.working));
         held.set_words(status.as_ref().and_then(|status| status.words.as_deref()).unwrap_or_default().into());
         held.set_ask(status.as_ref().is_some_and(|status| status.ask));
+        if status.is_none() { held.set_opened(false); }
         crate::listening::held_is(ctl, status.is_some());
         if let Some(said) = said { ctl.toast_note(said); }
     });
@@ -68,6 +71,8 @@ mod tests {
             held.on_delete_again(move |password| to.borrow_mut().push(format!("delete {password}")));
             let to = pressed.clone();
             held.on_later(move || to.borrow_mut().push("later".into()));
+            let to = pressed.clone();
+            held.on_turned(move || to.borrow_mut().push("turned".into()));
             ctl.ui.window().set_size(slint::LogicalSize::new(820.0, 560.0));
             ctl.ui.show().unwrap();
             ctl.ui.global::<ui::App>().set_signed_in(true);
@@ -92,6 +97,13 @@ mod tests {
             let text = text.into();
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+            self.settle();
+        }
+
+        fn click(&self, x: f32, y: f32) {
+            let (position, button) = (slint::LogicalPosition::new(x, y), slint::platform::PointerEventButton::Left);
+            self.ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            self.ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
             self.settle();
         }
 
@@ -167,6 +179,98 @@ mod tests {
         assert!(shown.pressed().is_empty());
     }
 
+    /// "Answer now" and "Delete history…" can be pressed beside an open Connect, Jam or offer:
+    /// the question comes up over it, and it is there after. By itself it waits for those.
+    #[test]
+    fn opened_by_the_person_it_comes_up_over_what_is_beside_the_page() {
+        let _loop = crate::controller::test_loop::take();
+        let shown = Shown::new("nexus-held-opened");
+        let ui = &shown.ctl.ui;
+        let (held, jam, linked) = (ui.global::<ui::Held>(), ui.global::<ui::Jam>(), ui.global::<ui::Linked>());
+        ui.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+        jam.set_offered(true);
+        let beside: [(&str, &dyn Fn(bool), &dyn Fn() -> bool); 3] = [
+            ("jam", &|on| jam.set_open(on), &|| jam.get_open()),
+            ("connect", &|on| linked.set_open(on), &|| linked.get_open()),
+            ("offer", &|on| linked.set_offer(if on { "Play here" } else { "" }.into()), &|| !linked.get_offer().is_empty()),
+        ];
+        for (name, other, still) in beside {
+            other(true);
+            // Put off before: core has it asked again after the press.
+            assert!(!shown.up());
+            open();
+            held.set_ask(true);
+            assert!(shown.up(), "nothing came of the press beside {name}");
+            shown.picture(&format!("held-over-{name}"));
+            held.set_ask(false);
+            assert!(!shown.up() && still(), "{name} is there after it");
+            // That press was for that time.
+            held.set_ask(true);
+            assert!(!shown.up(), "by itself over {name}");
+            // Waiting for it to close, and pressed for.
+            open();
+            assert!(shown.up(), "nothing came of the press beside {name}");
+            held.set_ask(false);
+            other(false);
+            shown.settle();
+        }
+    }
+
+    /// By itself it does not take the keyboard from a field: the search box, with nothing found
+    /// or nothing typed, and a field of Settings. It comes up when the field is left, or gone.
+    #[test]
+    fn it_waits_until_a_text_field_is_left() {
+        let _loop = crate::controller::test_loop::take();
+        let shown = Shown::new("nexus-held-fields");
+        let ui = &shown.ctl.ui;
+        let (app, held, settings) = (ui.global::<ui::App>(), ui.global::<ui::Held>(), ui.global::<ui::Settings>());
+        ui.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+        let leave = || app.set_main_focus(app.get_main_focus() + 1);
+
+        app.set_search_focus(app.get_search_focus() + 1);
+        shown.settle();
+        for typed in ["", "z"] {
+            shown.key(typed);
+            held.set_ask(true);
+            assert!(!shown.up(), "over the search box");
+            shown.key("q");
+            assert!(app.get_search_text().ends_with('q'), "what is typed still goes in it");
+            leave();
+            assert!(shown.up());
+            held.set_ask(false);
+            assert!(!shown.up());
+            app.set_search_focus(app.get_search_focus() + 1);
+            shown.settle();
+        }
+        leave();
+
+        app.set_route("settings".into());
+        app.set_page(ui::Page::Settings);
+        settings.set_tab(4);
+        settings.set_device_name("Porch".into());
+        shown.settle();
+        let before = shown.picture("held-settings");
+        shown.click(1000.0, 433.0);
+        shown.key("w");
+        assert!(shown.picture("held-settings-typed") != before, "no field was found there");
+        for way_out in ["left", "its tab gone", "its page gone"] {
+            held.set_ask(true);
+            assert!(!shown.up(), "over a field of Settings");
+            match way_out {
+                "left" => leave(),
+                "its tab gone" => settings.set_tab(0),
+                _ => app.set_route("home".into()),
+            }
+            assert!(shown.up(), "not after it was {way_out}");
+            held.set_ask(false);
+            assert!(!shown.up());
+            settings.set_tab(4);
+            shown.settle();
+            shown.click(1000.0, 433.0);
+            shown.key("w");
+        }
+    }
+
     /// Every word and button in sight at the sizes a laptop has, each reached and pressed by
     /// the keyboard, and nothing answered by a key meant for the window behind.
     #[test]
@@ -203,6 +307,8 @@ mod tests {
             assert_eq!(shown.pressed(), ["keep"]);
             held.set_working(true);
             shown.picture("held-working");
+            shown.key(Key::Escape);
+            assert!(shown.pressed().is_empty() && shown.up(), "an answer on its way is not put off");
             held.set_working(false);
             shown.key(Key::Escape);
             assert_eq!(shown.pressed(), ["later"]);
@@ -212,6 +318,7 @@ mod tests {
             shown.key(Key::Tab);
             shown.key(Key::Tab);
             shown.key(Key::Return);
+            assert_eq!(shown.pressed(), ["turned"]);
             let asked = shown.picture("held-password");
             for letter in ["m", "a", "d", "e", " ", "u", "p"] { shown.key(letter); }
             assert!(shown.picture("held-password-typed") != asked);
@@ -219,16 +326,33 @@ mod tests {
             assert_eq!(shown.pressed(), ["delete made up"]);
             shown.key(Key::Return);
             assert!(shown.pressed().is_empty(), "what was typed is gone");
-            held.set_words(words::HELD_WRONG_PASSWORD.into());
-            assert!(shown.picture("held-wrong") != asked);
-            held.set_words("".into());
-            // Back, and then away.
+            // It is on its way: Escape leaves it there, to say how it ended.
+            held.set_working(true);
+            shown.picture("held-deleting");
             shown.key(Key::Escape);
             assert!(shown.pressed().is_empty() && shown.up());
+            held.set_working(false);
+            for letter in ["n", "o", "w"] { shown.key(letter); }
+            shown.key(Key::Return);
+            assert_eq!(shown.pressed(), ["delete now"], "nor back to the buttons");
+            held.set_words(words::HELD_WRONG_PASSWORD.into());
+            assert!(shown.picture("held-wrong") != asked);
+            // Back, with nothing of that try, and then away.
+            shown.key(Key::Escape);
+            assert_eq!(shown.pressed(), ["turned"]);
+            assert!(shown.up());
+            held.set_words("".into());
             shown.key(Key::Escape);
             assert_eq!(shown.pressed(), ["later"]);
             held.set_ask(false);
             assert!(!shown.up());
+            // Closed from the password's own field, it can come up again.
+            (held.set_ask(true), assert!(shown.up()));
+            (shown.key(Key::Tab), shown.key(Key::Tab), shown.key(Key::Return), shown.key("x"));
+            assert_eq!(shown.pressed(), ["turned"]);
+            (held.set_ask(false), assert!(!shown.up()));
+            (held.set_ask(true), assert!(shown.up()));
+            (held.set_ask(false), assert!(!shown.up()));
             // The window's shortcuts have the keyboard again: Escape closes the panel of Jams.
             let jam = shown.ctl.ui.global::<ui::Jam>();
             (jam.set_offered(true), jam.set_open(true));

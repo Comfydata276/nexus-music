@@ -731,6 +731,13 @@ export global Held {
     callback keep();
     callback delete-again(password: string);
     callback later();
+    // To the password, or back from it.
+    callback turned();
+    // The person opened it themselves ("Answer now", "Delete history…"): it comes up over
+    // whatever is beside the page. Until it is answered or put off.
+    in-out property <bool> opened;
+    // A text field of the page or of a form has the keyboard.
+    in-out property <bool> field-has-keys;
 }
 
 export global Toast {
