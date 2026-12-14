@@ -315,10 +315,12 @@ impl Drop for ConnectionDriver {
 }
 
 mod pace;
+mod pages;
 mod steps;
 #[cfg(test)]
 mod tests;
 
+use pages::{PageRead, Pages};
 use steps::{Ended, Say, Steps, Went};
 
 const MAX_BOOKS: usize = 64;
@@ -359,6 +361,7 @@ pub(crate) struct Requests {
     say: Mutex<Say>,
     counted: std::sync::atomic::AtomicU64,
     in_line: Mutex<HashMap<i64, InLineSince>>,
+    pages: Pages,
     /// [`READ_WAIT`] and [`READ_ANSWER_WITHIN`], shorter in tests that see a read told
     /// "busy" after them.
     read_wait_ms: std::sync::atomic::AtomicU64,
@@ -382,6 +385,7 @@ impl Requests {
             say: Mutex::new(steps::log()),
             counted: Default::default(),
             in_line: Mutex::default(),
+            pages: Pages::default(),
             read_wait_ms: std::sync::atomic::AtomicU64::new(READ_WAIT.as_millis() as u64),
             read_answer_within_ms: std::sync::atomic::AtomicU64::new(READ_ANSWER_WITHIN.as_millis() as u64),
         })
@@ -1944,6 +1948,14 @@ async fn call(
     let Some(_place) = Place::ingress(service.rooms.clone(), ingress.caller.account.get()) else {
         return events::respond(crate::accounts::session::refused(events::busy()));
     };
+    let mut timed_read = PageRead::of(&service, &message.call, arrived.into_std());
+    let steps = timed_read.as_ref().map(PageRead::steps);
+    let mut reply = |answer: Result<Answer, Refusal>, receipt| {
+        if let Some(read) = &mut timed_read {
+            read.answered(&answer);
+        }
+        send(answer, receipt)
+    };
     let for_finish = RequestHead { speaks: head.speaks, restore: head.restore };
     let state = service.clone();
     let result = service.shown(ingress.clone(), head, move |keeper, actor| {
@@ -1955,15 +1967,19 @@ async fn call(
         Ok(state.dispatch(keeper, actor, message.call))
     }).await;
     match result {
-        Ok((Ok(Dispatch::Done(answer)), receipt)) => send(Ok(answer), receipt),
-        Ok((Err(reason), receipt)) => send(Err(reason), receipt),
+        Ok((Ok(Dispatch::Done(answer)), receipt)) => reply(Ok(answer), receipt),
+        Ok((Err(reason), receipt)) => reply(Err(reason), receipt),
         Ok((Ok(Dispatch::Read { ask, actor, credential }), receipt)) => {
             let mut hangup = hangup.map(|Extension(hangup)| hangup);
             let until = arrived + service.read_wait();
             let endpoint = service.endpoint.clone().expect("a credential has an endpoint");
             let binding = binding(&endpoint);
+            let since = Instant::now();
             let found = match read_place(&service.rooms, actor.account.get(), until, &mut hangup).await {
                 Ok((place, turn)) => {
+                    if let Some(steps) = &steps {
+                        steps.waited("wait for place", since);
+                    }
                     let for_read = ask.clone();
                     let runtime = Handle::current();
                     let own = Instant::now() + for_read.timeout();
@@ -1974,7 +1990,7 @@ async fn call(
                     let shortened = turn == Turn::Waited && deadline < own;
                     let ran_out = Arc::new(AtomicBool::new(false));
                     let timed = ran_out.clone();
-                    let aside = Aside { pairs: Some((service.rooms.clone(), actor.account.get())), steps: None };
+                    let aside = Aside { pairs: Some((service.rooms.clone(), actor.account.get())), steps };
                     let found = tokio::task::spawn_blocking(move || {
                         let _place = place;
                         let lidarr = endpoint.lidarr_timed(runtime, credential.key.expose(), deadline, timed, aside);
@@ -1988,7 +2004,8 @@ async fn call(
                 // Waited its time: "busy", with a receipt of now (the step below).
                 Err(NoPlace::Late) => Err(Refusal::Busy),
                 // Nobody reads the answer to a call whose caller has gone.
-                Err(NoPlace::Full | NoPlace::Gone) => return send(Err(Refusal::Busy), receipt),
+                Err(NoPlace::Gone) => return send(Err(Refusal::Busy), receipt),
+                Err(NoPlace::Full) => return reply(Err(Refusal::Busy), receipt),
             };
             let state = service.clone();
             match service.shown(ingress, for_finish, move |keeper, actor| {
@@ -2003,7 +2020,7 @@ async fn call(
                     Ok(answer)
                 })())
             }).await {
-                Ok((answer, receipt)) => send(answer, receipt),
+                Ok((answer, receipt)) => reply(answer, receipt),
                 Err(why) => events::respond(crate::accounts::session::refused(why)),
             }
         }

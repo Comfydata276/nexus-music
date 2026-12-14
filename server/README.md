@@ -132,11 +132,29 @@ Requests: request 4, from asking to here, 9870 ms, done
 
 The number counts requests since the backend started. The steps, and how each went, are
 words fixed in the program (`src/requests/steps.rs`): a line never says what was asked for or
-searched for, who asked, or any name, address or number from Lidarr. Searches and opening
-Requests are not in the log.
+searched for, who asked, or any name, address or number from Lidarr. Searches are not in the
+log.
+
+The reads behind the Requests page are timed too, under the same rule:
+
+```
+Requests: page 12, asked for, 3 ms, ok
+Requests: page 13, read missing, 2003 ms, ok
+Requests: page 13, read downloads, 2004 ms, ok
+Requests: page 13, still to arrive, 2011 ms, ok
+Requests: page, still to arrive, 4020 ms, slowest of 2 more in that minute, 1 not ok
+```
+
+The apps read an open page again every half minute, so of each kind of read one a minute is
+said as it ends. Those after it in the same minute are one line when the minute is over, and
+only if any was slow (a second at Lidarr, 50 ms in the server's own records) or failed. The
+parts are said for a read that was slow or failed. "In progress" and "state", which the apps
+ask for all the time, are only said when slow.
 
 Lidarr is looked at once a minute. While a request waits because Lidarr was away, it is looked
-at after 5 seconds, then 10, then every 15.
+at after 5 seconds, then 10, then every 15. Another request, a device's answer to an import, or
+a try that failed starts that again at 5, so while somebody goes on asking it can be looked at
+about twelve times a minute, and never sooner than 5 seconds after the last look.
 
 ## The owner's commands
 

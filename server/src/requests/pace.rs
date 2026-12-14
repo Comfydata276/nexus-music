@@ -13,7 +13,8 @@ use super::{FINISHED, PARKED, Refusal, Requests, lock, sql, sql_error};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 /// After each look that found Lidarr away while something waited in line. The last holds
-/// for as long as both last: four small reads a minute.
+/// for as long as both last: four small reads a minute. Whoever begins to wait starts it
+/// again at the first, so up to twelve a minute while requests keep coming.
 const SOONER: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(15)];
 /// A request Lidarr failed this many times although it looked well is waited with as ever. A
 /// request may be put back in line three times before it fails for good, and those tries must

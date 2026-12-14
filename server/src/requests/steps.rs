@@ -25,7 +25,7 @@ pub(super) fn log() -> Say {
 }
 
 /// A wait for a turn, or for a place at Lidarr, shorter than this wasn't one.
-const WAITED: Duration = Duration::from_millis(50);
+pub(super) const WAITED: Duration = Duration::from_millis(50);
 /// A long wait for Lidarr to finish with an artist is said this often, not once a look.
 const IDLE_SAID_EVERY: Duration = Duration::from_secs(60);
 
@@ -216,6 +216,13 @@ impl Steps {
         let mut state = lock(&self.state);
         self.idled(&mut state);
         self.line(&state, what, took, &Went::Ok);
+    }
+
+    /// Something as a whole, its parts said before it.
+    pub(super) fn whole(&self, what: &str, took: Duration, went: &dyn std::fmt::Display) {
+        let mut state = lock(&self.state);
+        self.idled(&mut state);
+        self.line(&state, what, took, went);
     }
 
     pub(super) fn records(&self, since: Instant) {

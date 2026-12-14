@@ -4511,9 +4511,42 @@ fn s19_each_step_of_a_request_and_an_imports_group_is_one_line_that_names_nothin
     let lines = kept_lines(&server);
     let taken = || std::mem::take(&mut *lock(&lines));
     let Answer::FoundAny { albums, .. } = server.call(&member, Call::FindAny { search: Search::new("Cinder").unwrap(), after: None }) else { panic!("no offer") };
-    // A search and the pages are not steps of a request.
-    assert!(matches!(server.call(&member, pending()), Answer::Pending { .. }));
-    assert!(lock(&lines).is_empty());
+    assert!(lock(&lines).is_empty(), "a search is not in the log");
+
+    // Opening the Requests page, as both apps do. What was quick is one line, and what the
+    // server has by it and is asked for all the time is none.
+    let open = || {
+        assert!(matches!(server.call(&member, Call::Queue { after: None }), Answer::Queue { .. }));
+        assert!(matches!(server.call(&member, Call::Status), Answer::Status { .. }));
+        assert!(matches!(server.call(&member, Call::AskedHistory { after: None }), Answer::AskedHistory { .. }));
+        server.call(&member, pending())
+    };
+    let page = |lines: &[String]| lines.iter().map(|line| shape(line)).filter(|line| !line.contains("in progress") && !line.contains("state")).collect::<Vec<_>>();
+    assert!(matches!(open(), Answer::Pending { .. }));
+    let opened = taken();
+    assert_eq!(page(&opened), ["Requests: page 3, asked for, ok", "Requests: page 4, still to arrive, ok"]);
+    // A slow one within the same minute is told when the minute is over.
+    lock(&lidarr.state).read_delay_ms = 1_000;
+    assert!(matches!(open(), Answer::Pending { .. }));
+    assert_eq!(page(&taken()), [""; 0]);
+    let over = || requests_of(&server).pages.over(pages::What::StillToArrive, &lock(&requests_of(&server).say).clone());
+    over();
+    let rest = taken();
+    assert_eq!(page(&rest), ["Requests: page, still to arrive, slowest of 1 more in that minute"]);
+    // The first of a minute is told at once, with its parts if it was slow or failed.
+    assert!(matches!(open(), Answer::Pending { .. }));
+    let slow = taken();
+    let mut shapes = page(&slow);
+    shapes[..2].sort();
+    assert_eq!(shapes, ["read downloads, ok", "read missing, ok", "still to arrive, ok"].map(|step| format!("Requests: page 12, {step}")));
+    over();
+    lock(&lidarr.state).read_delay_ms = 0;
+    lock(&lidarr.state).failing.push(("GET", DOWNLOADS_CALL.strip_prefix("GET ").unwrap().into(), "500 Internal Server Error"));
+    assert!(matches!(open(), Answer::Refused { reason: Refusal::LidarrRefused }));
+    let failed = taken();
+    let mut shapes = page(&failed);
+    shapes[..2].sort();
+    assert_eq!(shapes, ["read downloads, answered 500", "read missing, ok", "still to arrive, failed lidarr_refused"].map(|step| format!("Requests: page 16, {step}")));
 
     let job = begun(server.call(&member, begin(1, Change::Request { offer: albums[0].album.clone() })));
     assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
@@ -4560,7 +4593,7 @@ fn s19_each_step_of_a_request_and_an_imports_group_is_one_line_that_names_nothin
 
     // Nothing of what was asked for, of who asked, of where Lidarr is or of its own numbers.
     let host = lidarr.address.to_string();
-    for line in single.iter().chain(&import).chain(&away) {
+    for line in [&opened, &rest, &slow, &failed, &single, &import, &away].into_iter().flatten() {
         let words = line.split(", ").map(|part| if part.ends_with(" ms") { "" } else { part }).collect::<Vec<_>>().join(" ");
         for secret in ["Quillon", "Vane", "Glass", "Orchard", "Paper", "Tides", "Coast", "Light", "Water", "Cinder", "Harbor", "Album 1",
             "0000", "person", "example", "@", "731", "http", "/", "%", "?", TEST_KEY, &host]
@@ -4629,4 +4662,32 @@ fn s19_a_request_lidarr_failed_twice_while_it_looked_well_waits_a_minute_as_befo
     // Taken back, nobody waits at all.
     assert!(matches!(server.call(&member, Call::CancelQueued { job }), Answer::QueueCancelled));
     assert!(!waits());
+}
+
+#[test]
+fn s19_a_failed_try_is_followed_by_no_look_for_five_seconds_then_by_one() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s19-failed-try", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    // The last look was long enough ago that another would be due at once.
+    thread::sleep(Duration::from_secs(6));
+    lidarr.take_calls();
+    // Lidarr looks well and fails every request.
+    lock(&lidarr.state).fail_artist_list = true;
+    let counted = |wanted: &str| lock(&lidarr.state).calls.iter().filter(|call| *call == wanted).count();
+    let (looks, tries) = (|| counted("GET system/status"), || counted("GET artist"));
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    lidarr.wait_for_calls("GET artist", 1);
+    let failed = Instant::now();
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!((looks(), tries()), (0, 1));
+    lidarr.wait_for_calls("GET artist", 2);
+    assert!(failed.elapsed() > Duration::from_secs(4), "looked again {:?} after the failure", failed.elapsed());
+    assert_eq!(looks(), 1);
+    // That was its second: the next look is a minute away.
+    thread::sleep(Duration::from_secs(7));
+    assert_eq!((looks(), tries()), (1, 2));
+    assert!(matches!(server.call(&member, Call::After { job }), Answer::Working));
 }
