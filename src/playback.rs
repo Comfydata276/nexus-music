@@ -31,11 +31,13 @@ const QUEUE_ROWS: usize = 400;
 const UP_NEXT_ROWS: usize = 6;
 use crate::sync::HISTORY_LENGTH;
 use crate::ways::{What, Who};
-/// A song's id as a number: enough to see which song of the queue is which (`sync_queue`).
-fn song_number(id: &str) -> u64 {
-    let mut number = DefaultHasher::new();
-    id.hash(&mut number);
-    number.finish()
+/// Songs' ids as numbers: enough to see which of a queue is which (`show_queue`).
+pub(crate) fn song_numbers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<u64> {
+    ids.map(|id| {
+        let mut number = DefaultHasher::new();
+        id.hash(&mut number);
+        number.finish()
+    }).collect()
 }
 
 /// File types that are always lossless. (M4A and CAF can be either; those are judged by
@@ -2340,26 +2342,19 @@ impl Controller {
             .filter_map(|&i| pb.queue.get(i))
             .map(|song| self.track_row(song))
             .collect();
-        let is: Vec<u64> = pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song_number(&song.id)).collect();
+        let songs = song_numbers(pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song.id.as_str()));
         drop(pb);
-        let player = self.ui.global::<ui::Player>();
-        let place = self.queue_place(player.get_queue_cursor());
-        let (songs, stands) = {
-            let was = self.queue_shown.replace(is);
-            (rows.len(), place.map(|place| stands(&was, &self.queue_shown.borrow(), place)))
-        };
-        self.show_queue(rows, ahead);
-        // The keyboard stays on its song: a key is never for one that came under it unasked.
-        match stands {
-            Some(Stands::At(place)) if place < songs => player.set_queue_cursor(row_of(place, ahead, songs) as i32),
-            Some(Stands::At(_) | Stands::Gone) => player.set_queue_cursor(-1),
-            Some(Stands::Kept) | None => {}
-        }
+        self.show_queue(songs, rows, ahead);
     }
 
     /// Shows what's to come in the queue panel. The first `ahead` rows were queued by hand
     /// and are listed as "Next in queue"; the rest are what's left of the list being played.
-    pub fn show_queue(&self, mut rows: Vec<ui::Track>, ahead: usize) {
+    /// `songs` is the whole of it, from the song that plays (`song_numbers`).
+    pub fn show_queue(&self, songs: Vec<u64>, mut rows: Vec<ui::Track>, ahead: usize) {
+        let place = self.queue_place(self.ui.global::<ui::Player>().get_queue_cursor());
+        let was = self.queue_shown.replace(songs);
+        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place));
+        let shown = rows.len();
         self.up_next_model.set_vec(rows.iter().take(UP_NEXT_ROWS).cloned().collect::<Vec<_>>());
         // Where one part ends and the other begins there's a heading, which takes a row of
         // its own in the list (a row with no song in it).
@@ -2372,7 +2367,13 @@ impl Controller {
         player.set_queue_gap(gap);
         // The keyboard's row in the queue panel can't be past the end of it, or on the heading.
         let cursor = player.get_queue_cursor().min(rows.len() as i32 - 1);
-        player.set_queue_cursor(if cursor == gap && gap >= 0 { cursor - 1 } else { cursor });
+        // It stays on its song, though: a key is never for one that came under it unasked (C101).
+        player.set_queue_cursor(match stands {
+            Some(Stands::At(place)) if place < shown => row_of(place, ahead, shown) as i32,
+            Some(Stands::At(_) | Stands::Gone) => -1,
+            Some(Stands::Kept) | None if cursor == gap && gap >= 0 => cursor - 1,
+            Some(Stands::Kept) | None => cursor,
+        });
         self.queue_model.set_vec(rows);
     }
 
@@ -2407,12 +2408,25 @@ impl Controller {
             (row - 1, target - 1, false)
         };
         self.move_upcoming(from as usize, to as usize, joins);
-        // The keyboard goes with the song, if it was on it: to its row in the queue as it is
-        // now. (Another device's shows the move when that device has made it.)
-        if !self.link_steering() && self.ui.global::<ui::App>().get_keys_in_queue() {
-            let songs = self.queue_model.row_count() - usize::from(player.get_queue_gap() >= 0);
-            let row = row_of(to as usize, player.get_queued().max(0) as usize, songs);
-            if (to as usize) < songs { player.set_queue_cursor(row as i32); }
+        self.keyboard_goes_along(from as usize, to as usize);
+    }
+
+    /// The keyboard goes with a song moved from `from` to `to`, if it was on it. Another
+    /// device's queue is shown moved when that device has moved it; until then what it is to be
+    /// is known here, so that the keyboard is on the song in it, and back on the song should it
+    /// not be moved after all.
+    pub(crate) fn keyboard_goes_along(&self, from: usize, to: usize) {
+        let (app, player) = (self.ui.global::<ui::App>(), self.ui.global::<ui::Player>());
+        if self.link_steering() {
+            let mut songs = self.queue_shown.borrow_mut();
+            if from + 1 < songs.len() && to + 1 < songs.len() {
+                let song = songs.remove(from + 1);
+                songs.insert(to + 1, song);
+            }
+        }
+        let songs = self.queue_model.row_count() - usize::from(player.get_queue_gap() >= 0);
+        if app.get_keys_in_queue() && to < songs {
+            player.set_queue_cursor(row_of(to, player.get_queued().max(0) as usize, songs) as i32);
         }
     }
 

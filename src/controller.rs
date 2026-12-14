@@ -517,8 +517,8 @@ pub struct Controller {
     /// on that song wherever the list has moved it, or (a reorder) on nothing.
     drag_from: RefCell<Option<(String, usize)>>,
     pub queue_model: Rc<VecModel<ui::Track>>,
-    /// This PC's queue as `sync_queue` last showed it, from the song that plays: each song's id
-    /// as a number, to see where the keyboard's song has gone (C101).
+    /// The queue as `show_queue` last had it, from the song that plays: each song's id as a
+    /// number, to see where the keyboard's song has gone (C101).
     pub queue_shown: RefCell<Vec<u64>>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
