@@ -18,6 +18,13 @@ impl Controller {
     pub(super) fn open_asked_for(self: &Rc<Self>, connection: Option<u64>, scroll: f32) {
         let at_once = self.asked_for.borrow_mut().open(connection);
         self.asked_place.take();
+        self.begin_wait();
+        let known = connection.filter(|_| at_once).and_then(|number| pages::asked_for_page(number, &self.asked_for.borrow()));
+        self.apply_page(known.unwrap_or_else(pages::opening_requests), scroll);
+    }
+
+    /// The lists are drawn after [`FIRST_WAIT`] at the latest.
+    fn begin_wait(&self) {
         self.asked_wait.start(slint::TimerMode::SingleShot, FIRST_WAIT, || {
             super::with(|ctl| {
                 // (Left meanwhile: the next opening has a second of its own.)
@@ -26,15 +33,11 @@ impl Controller {
                 }
             });
         });
-        let known = connection.filter(|_| at_once).and_then(|number| pages::asked_for_page(number, &self.asked_for.borrow()));
-        self.apply_page(known.unwrap_or_else(pages::opening_requests), scroll);
     }
 
-    /// Why there is no list to read. The first opening's wait ends with it: no older list is
-    /// drawn over it.
+    /// Why there is no list to read (and nothing that was known is, `AskedFor::forget`).
     fn say_in_its_place(self: &Rc<Self>, connection: u64, words: &str) {
         self.asked_wait.stop();
-        self.asked_for.borrow_mut().waited();
         self.draw_asked_for(pages::asked_for_words(connection, words));
     }
 
@@ -42,7 +45,12 @@ impl Controller {
     fn draw_known(self: &Rc<Self>) {
         let known = self.asked_for.borrow();
         let page = pages::asked_for_page(known.connection(), &known);
+        let waits = known.waits();
         drop(known);
+        // Read again after it could not be, or under another connection: a wait of its own.
+        if waits && !self.asked_wait.running() && self.current_route() == Some(Route::Requests) {
+            self.begin_wait();
+        }
         if let Some(page) = page {
             self.draw_asked_for(page);
         }
@@ -66,7 +74,7 @@ impl Controller {
                 }
                 let then = match history {
                     Ok(rows) => ctl.asked_for.borrow_mut().history(number, turn, rows),
-                    Err(_) if !ctl.asked_for.borrow().failed(number, turn) => return,
+                    Err(_) if !ctl.asked_for.borrow_mut().failed(number, turn) => return,
                     Err(reason) => {
                         let words = ctl.asked_for_error(&connection, reason);
                         return ctl.say_in_its_place(number, &words);
@@ -413,15 +421,49 @@ mod tests {
         page.history(vec![asked(3), here(2)]);
         page.leave();
         page.open(Some(ON));
+        let number = page.ctl.asked_for.borrow_mut().ask(ON);
+        assert!(page.ctl.asked_for.borrow_mut().failed(ON, number));
         page.ctl.say_in_its_place(ON, "Can't be read.");
+        // What is still to arrive, asked for before it: nothing is drawn with it.
+        assert!(!page.ctl.asked_for.borrow_mut().pending(ON, Ok(vec![coming(2, Some(40))]), true).draw);
+        page.draw();
         let began = Instant::now();
         while began.elapsed().as_millis() < 1300 {
             page.settle();
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!((page.rows(), page.words().as_str()), (vec![], "Can't be read."));
-        // Read again later: drawn at once, without another wait.
+        // Read again later, with Lidarr's answer after it.
         page.history(vec![asked(3), here(2)]);
-        assert_eq!((page.rows().len(), page.arrived().len()), (1, 1));
+        page.lidarr(vec![coming(2, Some(40))]);
+        assert_eq!((page.rows().len(), page.arrived().len()), (2, 0));
+    }
+
+    /// Out of reach with the page open, and back again: nothing is drawn from before it, and
+    /// the new list waits for Lidarr as at a first opening, a second at most.
+    #[test]
+    fn after_an_outage_the_list_waits_for_lidarr_as_at_a_first_opening() {
+        let _loop = crate::controller::test_loop::take();
+        let page = Page::new("nexus-c100-outage");
+        page.history(vec![asked(3), here(2), here(1)]);
+        page.lidarr(vec![coming(2, Some(40))]);
+        assert_eq!((page.rows().len(), page.arrived().len()), (2, 1));
+        page.ctl.asked_for.borrow_mut().forget();
+        page.ctl.say_in_its_place(ON, "Can't be reached.");
+        // Left and opened again before anything is read.
+        page.leave();
+        page.open(Some(ON));
+        assert_eq!((page.rows(), page.arrived()), (vec![], vec![]), "from before the outage");
+        // Or open all along.
+        page.ctl.say_in_its_place(ON, "Can't be reached.");
+        page.history(vec![asked(3), here(2), here(1)]);
+        assert_eq!((page.rows(), page.arrived()), (vec![], vec![]), "with nothing known of Lidarr");
+        let began = Instant::now();
+        while page.rows().is_empty() && began.elapsed().as_secs() < 5 {
+            page.settle();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(began.elapsed().as_millis() >= 800);
+        assert_eq!((page.rows().len(), page.arrived().len()), (1, 2), "and no longer than its second");
     }
 }

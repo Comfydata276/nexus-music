@@ -68,6 +68,8 @@ pub const FIRST_WAIT: Duration = Duration::from_secs(1);
 pub struct AskedFor {
     /// The connection all of this is of. Another's rows give no right to remove anything.
     connection: u64,
+    /// The page was opened under it, or has learned of it since.
+    known: bool,
     /// The last read of the history begun, and the one `history` is from.
     begun: u64,
     from: u64,
@@ -86,6 +88,8 @@ pub struct AskedFor {
     words: String,
     reading: bool,
     again: bool,
+    /// The read that is out began before [`Self::forget`]: its answer is not kept.
+    void: bool,
     /// Taken off the list since the read that is out began: its answer may still have them.
     gone: HashSet<String>,
 }
@@ -99,12 +103,9 @@ impl AskedFor {
         match connection {
             Some(number) if number != self.connection => self.begin(number),
             Some(_) => {}
-            None => {
-                self.history.clear();
-                (self.pending, self.settled) = (None, false);
-            }
+            None => self.forget(),
         }
-        self.waited = false;
+        (self.known, self.waited) = (connection.is_some(), false);
         self.not_new();
         self.ready()
     }
@@ -114,9 +115,12 @@ impl AskedFor {
         self.connection
     }
 
-    /// It cannot be reached: nothing known of what is still to arrive holds any longer.
+    /// It cannot be reached, or not be read: nothing that was known holds any longer, and what
+    /// is read after it is as at a first opening, with a [`FIRST_WAIT`] of its own.
     pub fn forget(&mut self) {
-        self.pending = None;
+        self.history.clear();
+        (self.pending, self.settled, self.waited) = (None, false, false);
+        self.void = self.reading;
         self.not_new();
     }
 
@@ -130,7 +134,9 @@ impl AskedFor {
     }
 
     fn begin(&mut self, connection: u64) {
-        *self = Self { connection, begun: self.begun, from: self.begun, waited: self.waited, ..Self::default() };
+        // Learning which connection it is was part of the opening; another one after it is not.
+        let waited = self.waited && !self.known;
+        *self = Self { connection, known: true, begun: self.begun, from: self.begun, waited, ..Self::default() };
     }
 
     /// [`FIRST_WAIT`] is over since the page was opened. Whether the page is to be drawn now.
@@ -143,6 +149,11 @@ impl AskedFor {
 
     fn settle(&mut self) {
         self.settled |= self.waited && !self.history.is_empty();
+    }
+
+    /// Whether there is nothing to draw yet, and this opening's [`FIRST_WAIT`] is still to end.
+    pub fn waits(&self) -> bool {
+        !self.waited && !self.ready()
     }
 
     /// Whether there is a page to draw. "Arrived" stands above "Asked for", and Lidarr's first
@@ -184,9 +195,12 @@ impl AskedFor {
         Then { draw: true, read }
     }
 
-    /// The history could not be read under `number`. Whether to say so.
-    pub fn failed(&self, connection: u64, number: u64) -> bool {
-        !self.late(connection, number)
+    /// The history could not be read under `number`. Whether to say so: then what was known
+    /// before is forgotten, and nothing still out draws it over those words.
+    pub fn failed(&mut self, connection: u64, number: u64) -> bool {
+        let said = !self.late(connection, number);
+        if said { self.forget(); }
+        said
     }
 
     /// Whether a newer history has answered already, or this one is another connection's.
@@ -199,19 +213,22 @@ impl AskedFor {
         if connection != self.connection {
             return Then::default();
         }
-        let (mut rows, words) = match answer {
-            Ok(rows) => (rows, String::new()),
-            Err(words) => (Vec::new(), words),
-        };
-        rows.retain(|row| !self.gone.contains(row.album.as_str()));
-        (self.pending, self.words) = (Some(rows), words);
-        (self.checked, self.settled) = (true, true);
+        let void = std::mem::take(&mut self.void);
+        if !void {
+            let (mut rows, words) = match answer {
+                Ok(rows) => (rows, String::new()),
+                Err(words) => (Vec::new(), words),
+            };
+            rows.retain(|row| !self.gone.contains(row.album.as_str()));
+            (self.pending, self.words) = (Some(rows), words);
+            (self.checked, self.settled) = (true, true);
+        }
         self.reading = false;
         let read = std::mem::take(&mut self.again) && open;
         if read {
             self.read_begins();
         }
-        Then { draw: self.opened, read }
+        Then { draw: self.opened && !void, read }
     }
 
     fn read_begins(&mut self) {
@@ -602,6 +619,78 @@ mod tests {
         let _ = page.waited();
         // Left after it: what was drawn is drawn again.
         assert!(page.open(Some(7)));
+        assert!(page.ready());
+    }
+
+    /// Out of reach while the page was open, or a reading of the history that failed: what was
+    /// known before is not drawn again, by the next opening or by an answer still on its way,
+    /// and what is read after it waits for Lidarr as a first opening does.
+    #[test]
+    fn nothing_from_before_an_outage_or_a_failed_reading_is_known_after_it() {
+        for outage in [true, false] {
+            let mut page = AskedFor::default();
+            let _ = page.open(Some(7));
+            let number = page.ask(7);
+            let _ = page.history(7, number, vec![asked(3), here(2)]);
+            let _ = page.pending(7, Ok(vec![coming(2, Some(90))]), true);
+            let number = page.ask(7);
+            assert!(page.history(7, number, vec![asked(3), here(2)]).read, "a read is out");
+            if outage {
+                page.forget();
+            } else {
+                let number = page.ask(7);
+                assert!(page.failed(7, number));
+            }
+            assert!(!page.ready() && page.rows().is_empty() && page.arrived().count() == 0);
+            let mut opened = page;
+            // Its own page: what was still out draws nothing over the words that say so.
+            let late = opened.pending(7, Ok(vec![coming(2, Some(91))]), true);
+            assert!(!late.draw, "outage {outage}");
+            assert!(!opened.ready() && !opened.open(Some(7)), "nor the next opening, outage {outage}");
+            // It is there again: the page open all along, and opened anew.
+            for anew in [false, true] {
+                let mut page = AskedFor::default();
+                let _ = page.open(Some(7));
+                let number = page.ask(7);
+                let _ = page.history(7, number, vec![asked(3), here(2)]);
+                let _ = page.pending(7, Ok(vec![coming(2, Some(90))]), true);
+                let _ = page.waited();
+                if outage { page.forget() } else { let number = page.ask(7); assert!(page.failed(7, number)); }
+                if anew { assert!(!page.open(Some(7)), "outage {outage}"); }
+                let number = page.ask(7);
+                assert_eq!(page.history(7, number, vec![asked(3), here(2)]), BOTH);
+                assert!(!page.ready(), "album 2 would stand in Arrived, outage {outage}, anew {anew}");
+                assert!(page.waits(), "for a second of its own");
+                assert!(page.waited(), "and no longer");
+            }
+        }
+        // A failure that comes late changes nothing.
+        let mut page = AskedFor::default();
+        let (older, newer) = (page.ask(7), page.ask(7));
+        let _ = page.history(7, newer, vec![asked(1)]);
+        assert!(!page.failed(7, older));
+        assert_eq!(shown(&page.rows()), "1 asked");
+    }
+
+    /// Another connection while the page stays open (Offline mode on and off): its first answer
+    /// waits as at a first opening. Not so the first connection known at all, whose check was
+    /// part of the second.
+    #[test]
+    fn another_connection_under_an_open_page_has_a_second_of_its_own() {
+        let mut page = AskedFor::default();
+        let _ = page.open(Some(7));
+        let number = page.ask(7);
+        let _ = page.history(7, number, vec![asked(3), here(2)]);
+        assert!(page.waited());
+        let number = page.ask(8);
+        let _ = page.history(8, number, vec![asked(3), here(2)]);
+        assert!(!page.ready() && page.waits());
+        assert!(page.waited());
+        // Opened with none known, after one was: the check of it is part of that second.
+        let _ = page.open(None);
+        let _ = page.waited();
+        let number = page.ask(9);
+        let _ = page.history(9, number, vec![asked(3), here(2)]);
         assert!(page.ready());
     }
 
