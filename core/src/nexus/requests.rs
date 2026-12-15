@@ -493,10 +493,13 @@ pub enum BatchResolutionWrite {
     Replay,
 }
 
-/// Project an unresolved line using the first persisted time it awaited the
-/// app and the same effective clock used to check the submitting session.
-/// Persist NotFound on closure, then allow the accepted batch to finish even
-/// if that original session is gone. This changes no authority for API reads.
+/// Project an unresolved line from `since_ms`, the line's persisted waiting time, and
+/// the same effective clock used to check the submitting session. Since S19k that time
+/// is the app's last accepted answer on the line's list (`batch_resolution_restarted`
+/// moves it), or when the server reached the line if no answer has come since; so a
+/// line closes five minutes after the app last answered on its list. Persist NotFound
+/// on closure, then allow the accepted batch to finish even if that original session
+/// is gone. This changes no authority for API reads.
 pub fn batch_resolution_progress(since_ms: u64, now_ms: u64, submitting_session_live: bool) -> BatchLineProgress {
     if submitting_session_live && now_ms.saturating_sub(since_ms) < RESOLUTION_WAIT_SECONDS * 1000 {
         BatchLineProgress::NeedsResolution

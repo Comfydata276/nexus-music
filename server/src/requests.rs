@@ -1729,6 +1729,9 @@ struct SavedLine {
     confirmed_placement: Option<bool>,
     #[serde(default)]
     resolution: Option<Resolution>,
+    /// When this line began waiting for the app, moved to each later accepted answer on its
+    /// list while the line is still within its limit (S19k, `batch_resolution_restarted`); a
+    /// server without S19k reads the same value as the start of the wait.
     #[serde(default)]
     awaiting_ms: Option<u64>,
 }
