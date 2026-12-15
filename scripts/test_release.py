@@ -15,12 +15,20 @@ passed before passes the same way) in a scratch clone of this repository with:
   - stand-ins for scripts/check, scripts/dx and scripts/package-windows in the clone that record
     their calls (and the shared compile cache's setting), the last leaving two made-up installers
     in dist/.
+Every git call, the setup's and the script's, reads the rig's own settings (a scratch HOME and
+GIT_CONFIG_GLOBAL, no system file), never the person's. The scratch folder is removed however the
+run ends (a rig built in part, a failure, Ctrl+C, SIGTERM); one left by a killed run is removed by
+the next run after a day.
 The steps it takes are compared call by call: the same as before I1b in every case that passed
 before, and nothing built or published in every case that is refused."""
+import atexit
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -60,7 +68,46 @@ echo made-up > "dist/NexusMusic-$version-portable.exe"
 '''
 
 
+def scratch_git(home):
+    """An environment for git that reads no settings of the person running the tests: a HOME and a
+    global settings file of the rig's own (author set there, no signing, no hooks), no system file."""
+    gitconfig = Path(home) / ".gitconfig"
+    if not gitconfig.exists():
+        gitconfig.write_text("[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n"
+                             "[tag]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n[init]\n\tdefaultBranch = main\n")
+    return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def swept(prefix):
+    """A folder of this test's own from a run that was killed (more than a day old), removed."""
+    for old in Path(tempfile.gettempdir()).glob(prefix + "*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and old.stat().st_uid == os.getuid() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def interrupted(*_):
+    """A gate stopped (SIGTERM) ends the tests as Ctrl+C does, so each rig's cleanup still runs."""
+    raise KeyboardInterrupt
+
+
+def on_every_way_out(close):
+    """`close` runs at the end however the tests end: passed, failed, Ctrl+C or SIGTERM."""
+    atexit.register(close)
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+        signal.signal(signal.SIGTERM, interrupted)
+
+
+GIT = {}   # (the rig's own git settings, scratch_git's, once a rig is built)
+
+
 def run(*args, cwd=None, env=None, check=True):
+    """A command; git, unless told otherwise, with the rig's own settings and none of the person's."""
+    if env is None and args[0] == "git" and GIT:
+        env = GIT
     done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
     if check and done.returncode:
         raise RuntimeError(f"{args}: {done.returncode}\n{done.stdout}\n{done.stderr}")
@@ -71,9 +118,20 @@ class Rig:
     """One scratch clone, remote and fake HOME for all the cases."""
 
     def __init__(self):
+        swept("release-test-")
         self.dir = Path(tempfile.mkdtemp(prefix="release-test-"))
+        on_every_way_out(self.close)
+        try:
+            self.build()
+        except BaseException:
+            self.close()
+            raise
+
+    def build(self):
         self.home = self.dir / "home"
         self.home.mkdir()
+        GIT.clear()
+        GIT.update(scratch_git(self.home))
         self.bin = self.dir / "bin"
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
@@ -134,12 +192,14 @@ class Rig:
     def release(self, *args):
         self.calls.unlink(missing_ok=True)
         env = {"PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
-               "RIG": str(self.dir), "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0"}
+               "RIG": str(self.dir), "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0",
+               "GIT_CONFIG_GLOBAL": GIT["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_NOSYSTEM": "1"}
         done = run("scripts/release", *args, cwd=self.work, env=env, check=False)
         calls = self.calls.read_text().splitlines() if self.calls.exists() else []
         return done.returncode, done.stdout + done.stderr, calls
 
     def close(self):
+        """(Safe to run twice, and on a rig built only in part.)"""
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

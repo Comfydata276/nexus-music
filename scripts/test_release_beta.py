@@ -9,20 +9,27 @@ in a scratch clone of this repository with:
   - a fake HOME (so the gate's receipts are the case's own);
   - a local bare repository as the remote for branches and tags (RELEASE_REMOTE);
   - the phone repo's stand-in for GitHub's releases (tools/github/standin.py: NEXUS_GITHUB_STANDIN,
-    else the first phone tree under ~/.cache/nexus-music-android/trees that has it), its admin
-    address as RELEASE_STAND_IN;
+    else the phone line tree's, ~/.cache/nexus-music-android/trees/nexus-build, and no other), its
+    admin address as RELEASE_STAND_IN;
+  - the rig's own git settings for every git call (a scratch HOME and GIT_CONFIG_GLOBAL, no system
+    file), never the person's; the stand-in and the scratch folder are removed however the run
+    ends (a rig built in part, a failure, Ctrl+C, SIGTERM), and a folder left by a killed run is
+    removed by the next run after a day;
   - a `gh` first on PATH that records any call and fails, and git told that github.com is a
     folder that does not exist: a case that reached GitHub would fail, and says so.
 The stand-in listens on 127.0.0.1 only, on four ports the system gives as free (I1b: never a fixed
 range, so never the walk kit's 7xxx ports), or NEXUS_TEST_PORTS..+3 if that is set.
 Without the stand-in the checks cannot run: they are skipped, and said to be skipped, loudly, on
 standard error and in unittest's result ("OK (skipped=...)"); scripts/gate shows it in its verdict."""
+import atexit
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -33,19 +40,21 @@ REPO = "Comfydata276/nexus-music"
 BRANCH = "t3/nexus-release-test"
 
 
+# The one place the stand-in is taken from when NEXUS_GITHUB_STANDIN is not set (I1b fix round 1):
+# the phone repo's line tree, never whichever tree sorts first, so no engineer's half-changed tree
+# decides a gate.
+LINE_STANDIN = Path.home() / ".cache/nexus-music-android/trees/nexus-build/tools/github/standin.py"
+
+
 def standin_path():
     given = os.environ.get("NEXUS_GITHUB_STANDIN")
-    if given:
-        return Path(given)
-    for tree in sorted((Path.home() / ".cache/nexus-music-android/trees").glob("*")):
-        found = tree / "tools/github/standin.py"
-        if found.is_file():
-            return found
-    return None
+    found = Path(given) if given else LINE_STANDIN
+    return found if found.is_file() else None
 
 
 NO_STAND_IN = ("SKIPPED: scripts/release-beta's checks did not run: no stand-in for GitHub (the phone repo's "
-               "tools/github/standin.py: set NEXUS_GITHUB_STANDIN, or keep a phone tree under ~/.cache/nexus-music-android/trees)")
+               f"tools/github/standin.py: NEXUS_GITHUB_STANDIN={os.environ.get('NEXUS_GITHUB_STANDIN', '(not set)')}, "
+               f"else {LINE_STANDIN}, is not a file)")
 
 
 def free_ports(count):
@@ -65,7 +74,49 @@ def free_ports(count):
             s.close()
 
 
+def scratch_git(home):
+    """An environment for git that reads no settings of the person running the tests: a HOME and a
+    global settings file of the rig's own (author set there, no signing, no hooks), no system file."""
+    gitconfig = Path(home) / ".gitconfig"
+    if not gitconfig.exists():
+        gitconfig.write_text("[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n"
+                             "[tag]\n\tgpgsign = false\n[core]\n\thooksPath = /dev/null\n[init]\n\tdefaultBranch = main\n")
+    return {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(home), "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def swept(prefix):
+    """A folder of this test's own from a run that was killed (more than a day old), removed."""
+    for old in Path(tempfile.gettempdir()).glob(prefix + "*"):
+        try:
+            if old.is_dir() and not old.is_symlink() and old.stat().st_uid == os.getuid() and time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def interrupted(*_):
+    """A gate stopped (SIGTERM) ends the tests as Ctrl+C does, so each rig's cleanup still runs."""
+    raise KeyboardInterrupt
+
+
+def on_every_way_out(close):
+    """`close` runs at the end however the tests end: passed, failed, Ctrl+C or SIGTERM."""
+    atexit.register(close)
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
+        signal.signal(signal.SIGTERM, interrupted)
+
+
+GIT = {}   # (the rig's own git settings, scratch_git's, once a rig is built)
+
+
+GIT = {}   # (the rig's own git settings, scratch_git's, once a rig is built)
+
+
 def run(*args, cwd=None, env=None, check=True):
+    """A command; git, unless told otherwise, with the rig's own settings and none of the person's."""
+    if env is None and args[0] == "git" and GIT:
+        env = GIT
     done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
     if check and done.returncode:
         raise RuntimeError(f"{args}: {done.returncode}\n{done.stdout}\n{done.stderr}")
@@ -76,11 +127,23 @@ class Rig:
     """One scratch clone, remote, fake HOME and stand-in for all the cases."""
 
     def __init__(self):
+        swept("release-beta-test-")
         self.dir = Path(tempfile.mkdtemp(prefix="release-beta-test-"))
+        self.standin, self.log = None, None
+        on_every_way_out(self.close)
+        try:
+            self.build()
+        except BaseException:
+            self.close()
+            raise
+
+    def build(self):
         self.api, self.site, self.assets, self.admin = free_ports(4)
         self.home = self.dir / "home"
         self.receipts = self.home / ".cache/nexus-music-android/gates/receipts"
         self.receipts.mkdir(parents=True)
+        GIT.clear()
+        GIT.update(scratch_git(self.home))
         self.bin = self.dir / "bin"
         self.bin.mkdir()
         self.gh_calls = self.dir / "gh-calls"
@@ -159,7 +222,8 @@ class Rig:
 
     def release_beta(self, *args, stand_in=True, remote=None, dry=True):
         env = {"PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
-               "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0"}
+               "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": GIT["GIT_CONFIG_GLOBAL"],
+               "GIT_CONFIG_NOSYSTEM": "1"}
         if stand_in:
             env["RELEASE_STAND_IN"] = self.stand_in
             env["RELEASE_REMOTE"] = str(self.remote) if remote is None else remote
@@ -170,9 +234,17 @@ class Rig:
         return done.returncode, done.stdout + done.stderr
 
     def close(self):
-        self.standin.terminate()
-        self.standin.wait(10)
-        self.log.close()
+        """The stand-in stopped by the handle this rig holds, and the folder removed. (Safe to run
+        twice, and on a rig built only in part.)"""
+        if self.standin is not None and self.standin.poll() is None:
+            self.standin.terminate()
+            try:
+                self.standin.wait(10)
+            except subprocess.TimeoutExpired:
+                self.standin.kill()
+                self.standin.wait(10)
+        if self.log is not None:
+            self.log.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -298,6 +370,29 @@ class ReleaseBetaChecks(unittest.TestCase):
     def test_options_after_the_version_are_refused(self):
         self.refuses("Unknown option", "--two-host", "0.41.31")
         self.refuses("Give the options first, then the version", "0.41.31", "--one-host")
+
+
+class WhereTheStandInComesFrom(unittest.TestCase):
+    """NEXUS_GITHUB_STANDIN if set, else the phone line tree's, and never another tree's (I1b fix round 1)."""
+
+    def test_only_the_named_place_or_the_line_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            mine = Path(folder) / "standin.py"
+            mine.write_text("# made-up\n")
+            before = os.environ.get("NEXUS_GITHUB_STANDIN")
+            try:
+                os.environ["NEXUS_GITHUB_STANDIN"] = str(mine)
+                self.assertEqual(standin_path(), mine)
+                os.environ["NEXUS_GITHUB_STANDIN"] = str(Path(folder) / "missing.py")
+                self.assertIsNone(standin_path())
+                del os.environ["NEXUS_GITHUB_STANDIN"]
+                self.assertEqual(standin_path(), LINE_STANDIN if LINE_STANDIN.is_file() else None)
+            finally:
+                if before is None:
+                    os.environ.pop("NEXUS_GITHUB_STANDIN", None)
+                else:
+                    os.environ["NEXUS_GITHUB_STANDIN"] = before
+        self.assertEqual(LINE_STANDIN, Path.home() / ".cache/nexus-music-android/trees/nexus-build/tools/github/standin.py")
 
 
 class PackageWindowsArguments(unittest.TestCase):
