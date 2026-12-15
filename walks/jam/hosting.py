@@ -1428,6 +1428,7 @@ async def phones_in_pockets(h):
     await asyncio.to_thread(pc.play_album, "Long Hours")
     link = await h.starts(pc)
     seen = {}
+    jo = await h.guest(link, "Jo")    # (who is there, by name, as another guest sees it)
     async with phones(h, link, ("Ottoline", "Bram")) as (one, two):
         for phone, find, title in ((one, "copper", "Copper Two"), (two, "glass", "Glass Harbour")):
             await phone.find(find)
@@ -1469,8 +1470,21 @@ async def phones_in_pockets(h):
         back = time.monotonic()
         await two.says("Connected again", 20)
         seen["back after 20 min, s"] = round(time.monotonic() - back, 1)
-        assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
+        await asyncio.sleep(2)
+        names = sorted(who["name"] for who in jo.view["people"])
+        seen["after 20 min, another guest sees"] = names
+        assert "Bram" in names and not any(name.startswith("Bram (") for name in names), names
+        # Its song has played by now (twenty minutes of music); if not, it is its own still. A new one is.
+        waiting = await two.page.locator("#picks li").filter(has_text="Glass Harbour").count()
+        seen["its song after 20 min"] = "still waiting, its own" if waiting else "played meanwhile"
+        if waiting:
+            assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
+        await two.find("lantern")
+        await two.press("Add Glass Lantern")
+        await two.says("Added: Glass Lantern")
         await two.look("46-back-after-20-min")
+        await two.press("Take back Glass Lantern")
+        await two.says("Taken back: Glass Lantern")
         h.both_sizes(pc, "46-people-after-20-min")
         # ----- In again with one press, as somebody new; away; and the link replaced meanwhile.
         await one.press("Join")
@@ -1735,8 +1749,8 @@ async def signed_out_mid_jam(h):
     began = time.monotonic()
     pc.click(out, "Sign out")
     await asyncio.sleep(1)
-    h.picture(pc, "75-sign-out-pressed")
     asked_with_jam = bool(pc.asks("ends too"))
+    h.both_sizes(pc, "75-sign-out-pressed")
     if pc.words("Sign out", box=(300, 200, 900, 600)) and not pc.words("Sign in to Nexus Music"):
         pc.key("Tab")
         pc.key("Return", "Sign out (the question)")
@@ -1753,8 +1767,10 @@ async def signed_out_mid_jam(h):
     pc.key("Escape")
     if not pc.words("Settings", box=(260, 40, 600, 130)):
         pc.click((974, 32), "Settings")
-    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-    pc.click(place, "Account")
+    # (Settings opens again on Account, whose chip is then drawn the other way round and not read.)
+    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 4, 0.5)
+    if place:
+        pc.click(place, "Account")
     time.sleep(1)
     for _ in range(12):
         out = pc.words("Sign out", box=(260, 130, 1143, 700))
@@ -1764,8 +1780,8 @@ async def signed_out_mid_jam(h):
         time.sleep(0.4)
     pc.click(out, "Sign out")
     await asyncio.sleep(1)
-    h.picture(pc, "77-sign-out-asked-with-no-jam")
     asked_without = bool(pc.asks("ends too"))
+    h.both_sizes(pc, "77-sign-out-asked-with-no-jam")
     asked_at_all = bool(pc.asks("Sign out of this PC?"))
     pc.key("Escape", "not signed out")
     await asyncio.sleep(1)
