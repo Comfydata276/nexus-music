@@ -1883,10 +1883,13 @@ async def signed_out_mid_jam(h):
     if not pc.words("Settings", box=(260, 40, 600, 130)):
         pc.click((974, 32), "Settings")
     assert wait_for(lambda: pc.words("Settings", box=(260, 40, 600, 130)), 8, 0.5), "no Settings"
-    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-    assert place, "no Account in Settings"
-    pc.click(place, "Account")
-    time.sleep(1)
+    # (Settings opens on the tab it was left on. The chosen tab's chip, dark on light, is not read: on the Account
+    # tab already, its "Nexus server" row is there instead.)
+    if not pc.words("Nexus server", box=(260, 180, 830, 300)):
+        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+        assert place, "no Account in Settings"
+        pc.click(place, "Account")
+        time.sleep(1)
     out = None
     for _ in range(12):
         out = pc.words("Sign out", box=(260, 130, 1143, 700))
