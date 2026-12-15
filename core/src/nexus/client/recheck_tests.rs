@@ -487,17 +487,128 @@ fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
     Ok(())
 }
 
+#[derive(Debug)]
+enum SequenceFailure {
+    Rule(Vec<Step>, String),
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+struct Sequences {
+    pending: std::ops::Range<u64>,
+    completed: u64,
+    first: Option<(u64, SequenceFailure)>,
+}
+
+impl Sequences {
+    fn new(n: u64) -> Self {
+        Self { pending: 0..n, completed: 0, first: None }
+    }
+
+    fn claim(&mut self) -> Option<u64> {
+        if self.first.is_some() { None } else { self.pending.next() }
+    }
+
+    // Every smaller seed has already been claimed. Let those finish before
+    // reporting the serial winner, even when a later seed panics first.
+    fn failed(&mut self, seed: u64, failure: SequenceFailure) {
+        if self.first.as_ref().is_none_or(|(earlier, _)| seed < *earlier) {
+            self.first = Some((seed, failure));
+        }
+    }
+}
+
+fn search_sequences(
+    n: u64,
+    workers: usize,
+    run: impl Fn(u64, usize) -> Result<(), (Vec<Step>, String)> + Sync + std::panic::RefUnwindSafe,
+) -> Result<u64, (u64, SequenceFailure)> {
+    let state = std::sync::Mutex::new(Sequences::new(n));
+    let worker = || loop {
+        let next = state.lock().unwrap().claim();
+        let Some(seed) = next else { break };
+        let result = std::panic::catch_unwind(|| run(seed, 40));
+        let mut state = state.lock().unwrap();
+        match result {
+            Ok(Ok(())) => state.completed += 1,
+            Ok(Err((steps, why))) => state.failed(seed, SequenceFailure::Rule(steps, why)),
+            Err(payload) => state.failed(seed, SequenceFailure::Panic(payload)),
+        }
+    };
+    std::thread::scope(|scope| {
+        let start = state.lock().unwrap();
+        let mut started = 1;
+        for _ in 1..workers {
+            if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, worker) {
+                eprintln!("re-check: could not start another worker: {error}");
+                break;
+            }
+            started += 1;
+        }
+        eprintln!("re-check workers: {started}");
+        drop(start);
+        worker();
+    });
+    let state = state.into_inner().unwrap();
+    match state.first {
+        Some(failure) => Err(failure),
+        None => Ok(state.completed),
+    }
+}
+
+#[test]
+fn recheck_runs_every_seed_once_with_forty_steps() {
+    for n in [0, 1, 101, 20_000] {
+        for workers in [1, 4] {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let completed = search_sequences(n, workers, |seed, steps| {
+                seen.lock().unwrap().push((seed, steps));
+                Ok(())
+            }).unwrap();
+            assert_eq!(completed, n);
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n).map(|seed| (seed, 40)).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn recheck_keeps_the_first_bad_seed_even_if_a_later_one_panics() {
+    let mut state = Sequences::new(3);
+    let first = state.claim().unwrap();
+    let second = state.claim().unwrap();
+    state.failed(second, SequenceFailure::Panic(Box::new("later")));
+    assert!(state.claim().is_none());
+    state.failed(first, SequenceFailure::Rule(vec![Step::SignIn], "first".into()));
+    assert!(state.claim().is_none());
+    let (seed, failure) = state.first.unwrap();
+    assert_eq!(seed, 0);
+    assert!(matches!(failure, SequenceFailure::Rule(steps, why) if matches!(&steps[..], [Step::SignIn]) && why == "first"));
+}
+
 /// The rule over random sequences of start, sign-in, sign-out, checks failing each way and
 /// succeeding, another backend answering, the session ended, Offline, the network, in use,
 /// Reconnect, and time passing (by the line's timer or only the tick), with the random spread
 /// drawn. Runs `NEXUS_RECHECK_SEQUENCES` fixed deterministic seeds (default 20,000) of 40
 /// steps, with no wall-clock cap so CPU contention never fails or trims the search.
+/// Set `NEXUS_RECHECK_SERIAL=1` to run on the calling thread alone.
 #[test]
 fn a_signed_in_unverified_account_online_always_has_a_check_in_flight_or_due() {
     let sequences: u64 = std::env::var("NEXUS_RECHECK_SEQUENCES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
-    for seed in 0..sequences {
-        if let Err((steps, why)) = run(seed, 40) {
-            panic!("seed {seed}: {why}\n  steps: {steps:?}");
+    let workers = match std::env::var("NEXUS_RECHECK_SERIAL").as_deref() {
+        Ok("1") => 1,
+        Ok("0") | Err(std::env::VarError::NotPresent) =>
+            std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
+        _ => panic!("NEXUS_RECHECK_SERIAL must be 0 or 1"),
+    };
+    match search_sequences(sequences, workers, run) {
+        Ok(completed) => assert_eq!(completed, sequences),
+        Err((seed, SequenceFailure::Rule(steps, why))) => panic!("seed {seed}: {why}\n  steps: {steps:?}"),
+        Err((seed, SequenceFailure::Panic(payload))) => {
+            let message = payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-string panic payload");
+            eprintln!("seed {seed} panicked: {message}");
+            std::panic::resume_unwind(payload);
         }
     }
     eprintln!("the re-check rule: {sequences} sequences of 40 steps, no failure");
