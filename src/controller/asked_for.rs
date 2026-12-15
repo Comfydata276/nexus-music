@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use nexus_core::nexus::requests::{Refusal, RequestError};
-use nexus_core::requests::{Chosen, FIRST_WAIT};
+use nexus_core::requests::Chosen;
 
 use slint::ComponentHandle;
 
@@ -18,26 +18,12 @@ impl Controller {
     pub(super) fn open_asked_for(self: &Rc<Self>, connection: Option<u64>, scroll: f32) {
         let at_once = self.asked_for.borrow_mut().open(connection);
         self.asked_place.take();
-        self.begin_wait();
         let known = connection.filter(|_| at_once).and_then(|number| pages::asked_for_page(number, &self.asked_for.borrow()));
         self.apply_page(known.unwrap_or_else(pages::opening_requests), scroll);
     }
 
-    /// The lists are drawn after [`FIRST_WAIT`] at the latest.
-    fn begin_wait(&self) {
-        self.asked_wait.start(slint::TimerMode::SingleShot, FIRST_WAIT, || {
-            super::with(|ctl| {
-                // (Left meanwhile: the next opening has a second of its own.)
-                if ctl.current_route() == Some(Route::Requests) && ctl.asked_for.borrow_mut().waited() {
-                    ctl.draw_known();
-                }
-            });
-        });
-    }
-
     /// Why there is no list to read (and nothing that was known is, `AskedFor::forget`).
     fn say_in_its_place(self: &Rc<Self>, connection: u64, words: &str) {
-        self.asked_wait.stop();
         self.draw_asked_for(pages::asked_for_words(connection, words));
     }
 
@@ -45,12 +31,7 @@ impl Controller {
     fn draw_known(self: &Rc<Self>) {
         let known = self.asked_for.borrow();
         let page = pages::asked_for_page(known.connection(), &known);
-        let waits = known.waits();
         drop(known);
-        // Read again after it could not be, or under another connection: a wait of its own.
-        if waits && !self.asked_wait.running() && self.current_route() == Some(Route::Requests) {
-            self.begin_wait();
-        }
         if let Some(page) = page {
             self.draw_asked_for(page);
         }
@@ -340,9 +321,11 @@ mod tests {
         let _loop = crate::controller::test_loop::take();
         let page = Page::new("nexus-c99-again");
         page.history(vec![asked(3), here(2), here(1)]);
-        page.lidarr(vec![coming(2, Some(40))]);
+        // S19i: Album 2 is in the library, so "Arrived", while Lidarr is still downloading it.
+        page.lidarr(vec![coming(2, Some(40)), coming(3, None)]);
         let known = page.rows();
-        assert_eq!((known.clone(), page.arrived()), (vec!["Album 3 Asked".to_string(), "Album 2 Downloading, 40%".into()], vec!["Album 1".to_string()]));
+        let arrived = vec!["Album 2".to_string(), "Album 1".into()];
+        assert_eq!((known.clone(), page.arrived()), (vec!["Album 3 Being looked for".to_string()], arrived.clone()));
 
         page.leave();
         assert!(page.rows().is_empty());
@@ -350,10 +333,10 @@ mod tests {
         for step in ["opened", "the history read", "Lidarr's answer"] {
             match step {
                 "the history read" => page.history(vec![asked(3), here(2), here(1)]),
-                "Lidarr's answer" => page.lidarr(vec![coming(2, Some(40))]),
+                "Lidarr's answer" => page.lidarr(vec![coming(2, Some(40)), coming(3, None)]),
                 _ => {}
             }
-            assert_eq!((page.rows(), page.arrived(), page.words()), (known.clone(), vec!["Album 1".to_string()], String::new()), "{step}");
+            assert_eq!((page.rows(), page.arrived(), page.words()), (known.clone(), arrived.clone(), String::new()), "{step}");
             // Only an answer of this visit gives a right to take a request off the list.
             let removable = page.ctl.page.borrow().request_ids.iter().any(|id| *id != 0);
             assert_eq!(removable, step == "Lidarr's answer", "{step}");
@@ -368,52 +351,44 @@ mod tests {
         }
     }
 
-    /// C99: the first opening draws "Arrived" when Lidarr has answered, or after a second.
+    /// S19i: the first opening draws "Arrived" with the history, and Lidarr's answer, however
+    /// late, moves no card: each is drawn once, in one place. An album downloading again that
+    /// is in the library already is no row as well.
     #[test]
-    fn the_first_opening_waits_a_second_at_most_with_arrived() {
+    fn s19i_the_first_opening_draws_each_card_once() {
         let _loop = crate::controller::test_loop::take();
-        let page = Page::new("nexus-c99-first");
-        page.history(vec![asked(3), here(2), here(1)]);
-        assert_eq!((page.rows(), page.arrived(), page.words().as_str()), (vec![], vec![], "Checking requests…"));
-        page.lidarr(vec![coming(2, Some(40))]);
-        assert_eq!((page.rows().len(), page.arrived().len(), page.words().as_str()), (2, 1, ""));
-
-        page.leave();
-        let began = Instant::now();
-        page.open(Some(ON + 1));
-        let number = page.ctl.asked_for.borrow_mut().ask(ON + 1);
-        let _ = page.ctl.asked_for.borrow_mut().history(ON + 1, number, vec![asked(3), here(2), here(1)]);
-        while page.rows().is_empty() && began.elapsed().as_secs() < 5 {
-            page.settle();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let took = began.elapsed().as_millis();
-        assert!(took >= 900, "drawn after {took} ms, with no answer of Lidarr's");
-        assert_eq!((page.rows().len(), page.arrived().len(), page.words().as_str()), (1, 2, ""));
+        let page = Page::new("nexus-s19i-first");
+        let drawn = |page: &Page| (page.arrived(), page.rows());
+        page.history(vec![asked(4), here(3), asked(2), here(1)]);
+        let first = drawn(&page);
+        assert_eq!(first, (vec!["Album 3".to_string(), "Album 1".into()], vec!["Album 4 Asked".to_string(), "Album 2 Asked".into()]));
+        page.picture("s19i-first-history");
+        // Lidarr: album 3 downloading, album 1 still "missing", album 4 still to be found, 2 in its line.
+        page.lidarr(vec![coming(3, Some(40)), coming(1, None), coming(4, None), coming(2, Some(0))]);
+        assert_eq!(drawn(&page), (first.0.clone(), vec!["Album 4 Being looked for".to_string(), "Album 2 Downloading, 0%".into()]));
+        page.picture("s19i-first-lidarr");
+        page.lidarr(vec![coming(3, Some(80)), coming(1, None), coming(4, None), coming(2, Some(30))]);
+        assert_eq!(drawn(&page).0, first.0, "a download moved");
     }
 
-    /// Left within the first second, before Lidarr has answered, and opened again after it: as
-    /// the first opening. The second that began then does not go on without the page.
+    /// Left before Lidarr has answered, and opened again: what is known is drawn at once (there
+    /// is no second to wait any longer, S19i), and Lidarr's answer moves nothing of it.
     #[test]
-    fn a_first_opening_left_within_its_second_is_not_over() {
+    fn a_first_opening_left_before_lidarr_answered_is_drawn_at_once_again() {
         let _loop = crate::controller::test_loop::take();
         let page = Page::new("nexus-c100-left");
         page.history(vec![asked(3), here(2)]);
         page.leave();
-        let began = Instant::now();
-        while began.elapsed().as_millis() < 1300 {
-            page.settle();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
         page.open(Some(ON));
-        assert_eq!((page.rows(), page.arrived(), page.words().as_str()), (vec![], vec![], "Checking requests…"));
+        let known = (vec!["Album 3 Asked".to_string()], vec!["Album 2".to_string()]);
+        assert_eq!((page.rows(), page.arrived()), known);
         page.lidarr(vec![coming(2, Some(40))]);
         page.history(vec![asked(3), here(2)]);
-        assert_eq!((page.rows().len(), page.arrived().len()), (2, 0));
+        assert_eq!((page.rows(), page.arrived()), known);
     }
 
-    /// Left within the first second and opened again, and then it cannot be read: that is what
-    /// it says, and the second does not put the older list over it.
+    /// Opened again, and then it cannot be read: that is what it says, and nothing puts the
+    /// older list over it.
     #[test]
     fn what_could_not_be_read_is_not_covered_by_an_older_list() {
         let _loop = crate::controller::test_loop::take();
@@ -436,18 +411,19 @@ mod tests {
         // Read again later, with Lidarr's answer after it.
         page.history(vec![asked(3), here(2)]);
         page.lidarr(vec![coming(2, Some(40))]);
-        assert_eq!((page.rows().len(), page.arrived().len()), (2, 0));
+        // S19i: album 2 is in the library: "Arrived", whatever Lidarr says, and no row.
+        assert_eq!((page.rows().len(), page.arrived().len()), (1, 1));
     }
 
     /// Out of reach with the page open, and back again: nothing is drawn from before it, and
-    /// the new list waits for Lidarr as at a first opening, a second at most.
+    /// the new list is drawn from what is read after it alone.
     #[test]
-    fn after_an_outage_the_list_waits_for_lidarr_as_at_a_first_opening() {
+    fn after_an_outage_nothing_from_before_it_is_drawn() {
         let _loop = crate::controller::test_loop::take();
         let page = Page::new("nexus-c100-outage");
         page.history(vec![asked(3), here(2), here(1)]);
-        page.lidarr(vec![coming(2, Some(40))]);
-        assert_eq!((page.rows().len(), page.arrived().len()), (2, 1));
+        page.lidarr(vec![coming(3, Some(40))]);
+        assert_eq!((page.rows(), page.arrived().len()), (vec!["Album 3 Downloading, 40%".to_string()], 2));
         page.ctl.asked_for.borrow_mut().forget();
         page.ctl.say_in_its_place(ON, "Can't be reached.");
         // Left and opened again before anything is read.
@@ -457,13 +433,7 @@ mod tests {
         // Or open all along.
         page.ctl.say_in_its_place(ON, "Can't be reached.");
         page.history(vec![asked(3), here(2), here(1)]);
-        assert_eq!((page.rows(), page.arrived()), (vec![], vec![]), "with nothing known of Lidarr");
-        let began = Instant::now();
-        while page.rows().is_empty() && began.elapsed().as_secs() < 5 {
-            page.settle();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(began.elapsed().as_millis() >= 800);
-        assert_eq!((page.rows().len(), page.arrived().len()), (1, 2), "and no longer than its second");
+        // Lidarr's 40% from before the outage isn't known any more.
+        assert_eq!((page.rows(), page.arrived().len()), (vec!["Album 3 Asked".to_string()], 2));
     }
 }

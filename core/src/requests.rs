@@ -260,7 +260,7 @@ pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
 pub const PARTLY_LOOKED: &str = "Some of what's beyond your library couldn't be looked up just now.";
 
 mod asked_for;
-pub use asked_for::{AskedFor, AskedRow, Chosen, FIRST_WAIT, Place, Then, asked_rows};
+pub use asked_for::{AskedFor, AskedRow, Chosen, Place, Then, arrived, asked_rows};
 mod progressive;
 pub use progressive::{SearchUpdate, search_progressive};
 use progressive::Progress;

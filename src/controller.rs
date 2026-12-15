@@ -622,8 +622,6 @@ pub struct Controller {
     asked_for: RefCell<nexus_core::requests::AskedFor>,
     /// Where the person is in its rows (C99).
     asked_place: RefCell<nexus_core::requests::Place>,
-    /// The first opening's wait.
-    asked_wait: slint::Timer,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -858,7 +856,6 @@ impl Controller {
             arrived_in_vain: Default::default(),
             asked_for: Default::default(),
             asked_place: Default::default(),
-            asked_wait: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),

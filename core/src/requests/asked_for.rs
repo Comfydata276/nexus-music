@@ -7,7 +7,6 @@
 //! progress comes, and a new request is the first row however far it is.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Duration;
 
 use crate::asked::Asked;
 use crate::nexus::requests::PendingView;
@@ -32,13 +31,17 @@ impl AskedRow {
 
 /// The rows, the newest request first: the history's own order (the server gives it newest
 /// first). What Lidarr is still to get that this person did not ask for comes after, in
-/// Lidarr's order. An album that is in the library already is a row for as long as Lidarr
-/// still lacks some of it.
+/// Lidarr's order.
+///
+/// An album that is in the library has arrived (see [`arrived`]) and is not a row, whatever
+/// Lidarr still lacks of it: a song short, or another release than the one it chose keeps it
+/// on Lidarr's list for good, and the person can play it.
 pub fn asked_rows(history: &[Asked], pending: &[PendingView]) -> Vec<AskedRow> {
     let mut coming: HashMap<&str, &PendingView> = pending.iter().map(|row| (row.album.as_str(), row)).collect();
     let mut rows: Vec<AskedRow> = history.iter().filter_map(|asked| match coming.remove(asked.album.as_str()) {
+        _ if asked.arrived != 0 => None,
         Some(row) => Some(AskedRow::Coming(row.clone())),
-        None => (asked.arrived == 0).then(|| AskedRow::Asked(asked.clone())),
+        None => Some(AskedRow::Asked(asked.clone())),
     }).collect();
     rows.extend(pending.iter().filter(|row| coming.remove(row.album.as_str()).is_some()).cloned().map(AskedRow::Coming));
     rows
@@ -54,8 +57,11 @@ pub struct Then {
     pub read: bool,
 }
 
-/// How long the first opening of the page waits with its lists, at most ([`AskedFor::ready`]).
-pub const FIRST_WAIT: Duration = Duration::from_secs(1);
+/// The albums asked for that are in the library: "Arrived", by the history alone. What
+/// Lidarr says of them changes nothing, so the page's first drawing and every later one agree.
+pub fn arrived(history: &[Asked]) -> impl Iterator<Item = &Asked> {
+    history.iter().filter(|row| row.arrived != 0)
+}
 
 /// What an open Requests page knows, and whether it is reading.
 ///
@@ -80,10 +86,6 @@ pub struct AskedFor {
     pending: Option<Vec<PendingView>>,
     /// Whether that answer came since the page was opened.
     checked: bool,
-    /// The page was drawn under this connection, or could have been: the first opening is over.
-    settled: bool,
-    /// This opening has had its [`FIRST_WAIT`].
-    waited: bool,
     /// Why the last read of what is still to arrive had no answer.
     words: String,
     reading: bool,
@@ -105,7 +107,7 @@ impl AskedFor {
             Some(_) => {}
             None => self.forget(),
         }
-        (self.known, self.waited) = (connection.is_some(), false);
+        self.known = connection.is_some();
         self.not_new();
         self.ready()
     }
@@ -116,10 +118,10 @@ impl AskedFor {
     }
 
     /// It cannot be reached, or not be read: nothing that was known holds any longer, and what
-    /// is read after it is as at a first opening, with a [`FIRST_WAIT`] of its own.
+    /// is read after it is as at a first opening.
     pub fn forget(&mut self) {
         self.history.clear();
-        (self.pending, self.settled, self.waited) = (None, false, false);
+        self.pending = None;
         self.void = self.reading;
         self.not_new();
     }
@@ -134,33 +136,13 @@ impl AskedFor {
     }
 
     fn begin(&mut self, connection: u64) {
-        // Learning which connection it is was part of the opening; another one after it is not.
-        let waited = self.waited && !self.known;
-        *self = Self { connection, known: true, begun: self.begun, from: self.begun, waited, ..Self::default() };
+        *self = Self { connection, known: true, begun: self.begun, from: self.begun, ..Self::default() };
     }
 
-    /// [`FIRST_WAIT`] is over since the page was opened. Whether the page is to be drawn now.
-    pub fn waited(&mut self) -> bool {
-        let before = self.ready();
-        self.waited = true;
-        self.settle();
-        !before && self.ready()
-    }
-
-    fn settle(&mut self) {
-        self.settled |= self.waited && !self.history.is_empty();
-    }
-
-    /// Whether there is nothing to draw yet, and this opening's [`FIRST_WAIT`] is still to end.
-    pub fn waits(&self) -> bool {
-        !self.waited && !self.ready()
-    }
-
-    /// Whether there is a page to draw. "Arrived" stands above "Asked for", and Lidarr's first
-    /// answer can take an album out of it and move all that is under it. So at the first opening
-    /// the lists wait for that answer, or a refusal, or [`FIRST_WAIT`], if anything has arrived.
+    /// Whether there is a page to draw. Nothing that comes later moves what is drawn from it
+    /// to another place: "Arrived" is decided by the history alone (S19i).
     pub fn ready(&self) -> bool {
-        (self.pending.is_some() || !self.history.is_empty()) && (self.settled || self.arrived().next().is_none())
+        self.pending.is_some() || !self.history.is_empty()
     }
 
     /// Something happened, or it is time: the history is to be read, under this number.
@@ -186,7 +168,6 @@ impl AskedFor {
         }
         self.history = rows;
         self.opened = true;
-        self.settle();
         let read = !self.reading;
         self.again = !read;
         if read {
@@ -221,7 +202,7 @@ impl AskedFor {
             };
             rows.retain(|row| !self.gone.contains(row.album.as_str()));
             (self.pending, self.words) = (Some(rows), words);
-            (self.checked, self.settled) = (true, true);
+            self.checked = true;
         }
         self.reading = false;
         let read = std::mem::take(&mut self.again) && open;
@@ -236,10 +217,9 @@ impl AskedFor {
         self.gone.clear();
     }
 
-    /// The albums asked for that have arrived, with nothing of them still to come.
+    /// The albums asked for that are in the library ([`arrived`]).
     pub fn arrived(&self) -> impl Iterator<Item = &Asked> {
-        let pending: HashSet<&str> = self.pending.iter().flatten().map(|row| row.album.as_str()).collect();
-        self.history.iter().filter(move |row| row.arrived != 0 && !pending.contains(row.album.as_str()))
+        arrived(&self.history)
     }
 
     pub fn rows(&self) -> Vec<AskedRow> {
@@ -350,16 +330,55 @@ mod tests {
         }
     }
 
+    /// S19i: an album the library has is "Arrived", whatever Lidarr still lacks of it (a song
+    /// short, another release than the one it chose): on its list with nothing found yet, in its
+    /// line with nothing downloaded yet, or downloading. Never a row besides.
     #[test]
-    fn what_arrived_is_a_row_only_while_some_of_it_is_still_to_come() {
-        let history = [asked(3), Asked { arrived: 5, ..asked(2) }, asked(1)];
-        assert_eq!(shown(&asked_rows(&history, &[coming(2, Some(90))])), "3 asked, 2 90%, 1 asked");
+    fn s19i_an_album_in_the_library_has_arrived_whatever_lidarr_says() {
+        let history = [asked(3), here(2), asked(1)];
+        for lidarr in [None, Some(0), Some(40)] {
+            let pending = [coming(2, lidarr), coming(1, None)];
+            assert_eq!(shown(&asked_rows(&history, &pending)), "3 asked, 1 looked for", "{lidarr:?}");
+            let mut page = AskedFor::default();
+            let _ = page.open(Some(7));
+            let number = page.ask(7);
+            let _ = page.history(7, number, history.to_vec());
+            assert_eq!(page.arrived().map(|row| row.at).collect::<Vec<_>>(), [2], "before Lidarr's answer");
+            let _ = page.pending(7, Ok(pending.to_vec()), true);
+            assert_eq!(page.arrived().map(|row| row.at).collect::<Vec<_>>(), [2], "{lidarr:?}");
+            assert_eq!(shown(&page.rows()), "3 asked, 1 looked for", "{lidarr:?}");
+        }
+    }
+
+    /// S19i: one that is no longer in the library (deleted, or not found at a rescan) is what
+    /// Lidarr says of it again, in its place.
+    #[test]
+    fn s19i_an_album_that_leaves_the_library_is_what_lidarr_says_again() {
         let mut page = AskedFor::default();
+        let _ = page.open(Some(7));
         let number = page.ask(7);
-        assert_eq!(page.history(7, number, history.to_vec()), BOTH);
+        let _ = page.history(7, number, vec![asked(3), here(2), asked(1)]);
+        let _ = page.pending(7, Ok(vec![coming(2, Some(40))]), true);
         assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked, 1 asked", 1));
-        assert_eq!(page.pending(7, Ok(vec![coming(2, Some(90))]), true), DRAW);
-        assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked, 2 90%, 1 asked", 0));
+        let number = page.ask(7);
+        let _ = page.history(7, number, vec![asked(3), asked(2), asked(1)]);
+        assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked, 2 40%, 1 asked", 0));
+    }
+
+    /// S19i: the first opening draws "Arrived" with the history, without waiting for Lidarr, and
+    /// Lidarr's answer, however late, takes nothing out of it.
+    #[test]
+    fn s19i_the_first_opening_draws_arrived_at_once_and_lidarr_moves_nothing() {
+        let mut page = AskedFor::default();
+        assert!(!page.open(Some(7)), "nothing known yet");
+        let number = page.ask(7);
+        let _ = page.history(7, number, vec![asked(3), here(2), here(1)]);
+        assert!(page.ready(), "drawn with the history");
+        let before: Vec<i64> = page.arrived().map(|row| row.at).collect();
+        assert_eq!((before.as_slice(), shown(&page.rows()).as_str()), ([2, 1].as_slice(), "3 asked"));
+        let _ = page.pending(7, Ok(vec![coming(2, Some(40)), coming(1, None), coming(3, None)]), true);
+        assert_eq!(page.arrived().map(|row| row.at).collect::<Vec<_>>(), before);
+        assert_eq!(shown(&page.rows()), "3 looked for");
     }
 
     /// A request confirmed while the page is open: its row is the first at once, the others
@@ -527,16 +546,17 @@ mod tests {
         let _ = page.history(7, number, vec![asked(3), here(2), asked(1)]);
         let _ = page.pending(7, Ok(vec![coming(2, Some(90)), coming(3, None), coming(9, None)]), true);
         let known = shown(&page.rows());
-        assert_eq!(known, "3 looked for, 2 90%, 1 asked, 9 looked for");
+        // Album 2 is in the library: "Arrived" (S19i), not a row, whatever Lidarr says of it.
+        assert_eq!(known, "3 looked for, 1 asked, 9 looked for");
 
         assert!(page.open(Some(7)));
         assert!(page.checking(), "it is not passed off as new");
         assert!(page.ready());
-        assert_eq!((shown(&page.rows()), page.arrived().count()), (known.clone(), 0));
+        assert_eq!((shown(&page.rows()), page.arrived().count()), (known.clone(), 1));
         let number = page.ask(7);
         assert_eq!(page.history(7, number, vec![asked(3), here(2), asked(1)]), BOTH);
         assert!(page.ready() && page.checking());
-        assert_eq!((shown(&page.rows()), page.arrived().count()), (known, 0));
+        assert_eq!((shown(&page.rows()), page.arrived().count()), (known, 1));
         assert_eq!(page.pending(7, Ok(vec![coming(3, Some(4)), coming(9, None)]), true), DRAW);
         assert!(!page.checking());
         assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 4%, 1 asked, 9 looked for", 1));
@@ -560,71 +580,15 @@ mod tests {
             assert!(page.rows().is_empty() && page.arrived().count() == 0 && !page.ready(), "{next:?}");
             let number = page.ask(8);
             let _ = page.history(8, number, vec![here(5)]);
-            assert!(!page.ready(), "a first opening of its own");
+            // Its own history, drawn at once, and nothing of the other's (S19i: no wait).
+            assert!(page.ready() && page.rows().is_empty(), "{next:?}");
+            assert_eq!(page.arrived().map(|row| row.at).collect::<Vec<_>>(), [5], "{next:?}");
         }
-    }
-
-    /// C99, the first opening: "Arrived" is above "Asked for", and Lidarr's first answer can take
-    /// an album out of it. With anything in it, the lists wait for that answer or that refusal.
-    #[test]
-    fn the_first_opening_waits_for_lidarrs_answer_or_refusal_before_arrived_is_drawn() {
-        for answer in [Ok(vec![coming(2, Some(90))]), Err("Out of reach.".to_string())] {
-            let mut page = AskedFor::default();
-            let _ = page.open(Some(7));
-            let number = page.ask(7);
-            assert!(!page.ready());
-            assert_eq!(page.history(7, number, vec![asked(3), here(2)]), BOTH);
-            assert!(!page.ready(), "drawn before it is known what has arrived");
-            assert!(page.pending(7, answer, true).draw);
-            assert!(page.ready());
-        }
-        // Nothing arrived: nothing of Lidarr's can come in above the rows. They do not wait.
-        let mut page = AskedFor::default();
-        let _ = page.open(Some(7));
-        let number = page.ask(7);
-        let _ = page.history(7, number, vec![asked(3), asked(2)]);
-        assert!(page.ready());
-    }
-
-    /// ... and for a second at most, however slow Lidarr, the history or the access check is.
-    #[test]
-    fn the_first_opening_does_not_wait_longer_than_its_second() {
-        let history = || vec![asked(3), here(2)];
-        // The history first, then the second is over.
-        let mut page = AskedFor::default();
-        let _ = page.open(Some(7));
-        let number = page.ask(7);
-        let _ = page.history(7, number, history());
-        assert!(page.waited(), "to be drawn now");
-        assert!(page.ready() && page.checking());
-        assert!(!page.waited(), "once");
-        assert_eq!(page.pending(7, Ok(vec![coming(2, Some(90))]), true), DRAW, "a late answer comes in as it did");
-        assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked, 2 90%", 0));
-
-        // The second over before the history, and before it is known which connection it is.
-        let mut page = AskedFor::default();
-        let _ = page.open(None);
-        assert!(!page.waited(), "nothing to draw yet");
-        let number = page.ask(7);
-        let _ = page.history(7, number, history());
-        assert!(page.ready());
-
-        // Left within the second, with Lidarr not heard: the next opening is as the first.
-        let mut page = AskedFor::default();
-        let _ = page.open(Some(7));
-        let number = page.ask(7);
-        let _ = page.history(7, number, history());
-        assert!(!page.open(Some(7)));
-        assert!(!page.ready());
-        let _ = page.waited();
-        // Left after it: what was drawn is drawn again.
-        assert!(page.open(Some(7)));
-        assert!(page.ready());
     }
 
     /// Out of reach while the page was open, or a reading of the history that failed: what was
     /// known before is not drawn again, by the next opening or by an answer still on its way,
-    /// and what is read after it waits for Lidarr as a first opening does.
+    /// and what is read after it is drawn from itself alone.
     #[test]
     fn nothing_from_before_an_outage_or_a_failed_reading_is_known_after_it() {
         for outage in [true, false] {
@@ -632,7 +596,7 @@ mod tests {
             let _ = page.open(Some(7));
             let number = page.ask(7);
             let _ = page.history(7, number, vec![asked(3), here(2)]);
-            let _ = page.pending(7, Ok(vec![coming(2, Some(90))]), true);
+            let _ = page.pending(7, Ok(vec![coming(3, Some(90))]), true);
             let number = page.ask(7);
             assert!(page.history(7, number, vec![asked(3), here(2)]).read, "a read is out");
             if outage {
@@ -644,7 +608,7 @@ mod tests {
             assert!(!page.ready() && page.rows().is_empty() && page.arrived().count() == 0);
             let mut opened = page;
             // Its own page: what was still out draws nothing over the words that say so.
-            let late = opened.pending(7, Ok(vec![coming(2, Some(91))]), true);
+            let late = opened.pending(7, Ok(vec![coming(3, Some(91))]), true);
             assert!(!late.draw, "outage {outage}");
             assert!(!opened.ready() && !opened.open(Some(7)), "nor the next opening, outage {outage}");
             // It is there again: the page open all along, and opened anew.
@@ -653,15 +617,14 @@ mod tests {
                 let _ = page.open(Some(7));
                 let number = page.ask(7);
                 let _ = page.history(7, number, vec![asked(3), here(2)]);
-                let _ = page.pending(7, Ok(vec![coming(2, Some(90))]), true);
-                let _ = page.waited();
+                let _ = page.pending(7, Ok(vec![coming(3, Some(90))]), true);
                 if outage { page.forget() } else { let number = page.ask(7); assert!(page.failed(7, number)); }
                 if anew { assert!(!page.open(Some(7)), "outage {outage}"); }
                 let number = page.ask(7);
                 assert_eq!(page.history(7, number, vec![asked(3), here(2)]), BOTH);
-                assert!(!page.ready(), "album 2 would stand in Arrived, outage {outage}, anew {anew}");
-                assert!(page.waits(), "for a second of its own");
-                assert!(page.waited(), "and no longer");
+                // Drawn from the new history alone: Lidarr's answer from before it isn't known.
+                assert!(page.ready() && page.checking(), "outage {outage}, anew {anew}");
+                assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked", 1), "outage {outage}, anew {anew}");
             }
         }
         // A failure that comes late changes nothing.
@@ -672,26 +635,19 @@ mod tests {
         assert_eq!(shown(&page.rows()), "1 asked");
     }
 
-    /// Another connection while the page stays open (Offline mode on and off): its first answer
-    /// waits as at a first opening. Not so the first connection known at all, whose check was
-    /// part of the second.
+    /// Another connection while the page stays open (Offline mode on and off): drawn from its own
+    /// history at once, with nothing of the first one's.
     #[test]
-    fn another_connection_under_an_open_page_has_a_second_of_its_own() {
+    fn another_connection_under_an_open_page_shows_its_own_at_once() {
         let mut page = AskedFor::default();
         let _ = page.open(Some(7));
         let number = page.ask(7);
         let _ = page.history(7, number, vec![asked(3), here(2)]);
-        assert!(page.waited());
+        let _ = page.pending(7, Ok(vec![coming(3, Some(90))]), true);
         let number = page.ask(8);
         let _ = page.history(8, number, vec![asked(3), here(2)]);
-        assert!(!page.ready() && page.waits());
-        assert!(page.waited());
-        // Opened with none known, after one was: the check of it is part of that second.
-        let _ = page.open(None);
-        let _ = page.waited();
-        let number = page.ask(9);
-        let _ = page.history(9, number, vec![asked(3), here(2)]);
-        assert!(page.ready());
+        assert!(page.ready() && page.checking());
+        assert_eq!((shown(&page.rows()).as_str(), page.arrived().count()), ("3 asked", 1));
     }
 
     /// A refusal is not an answer: what it left out is not shown as known at the next opening.
