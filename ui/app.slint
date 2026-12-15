@@ -371,9 +371,12 @@ export component MainWindow inherits Window {
     // Put away, or another panel in its place: the keys are the page's again.
     changed queue-there => { if !self.queue-there { App.keys-in-queue = false; } }
     // Which of the two lists was pressed (src/keyboard.rs, C101). Neither: a menu, a message,
-    // what comes over the window, another panel, the title bar and the player bar.
+    // what comes over the window (the search's list too: a press while it is up picks from it
+    // or puts it away, and reaches nothing beneath, C102), another panel, the title bar and the
+    // player bar.
     public pure function pressed-in(x: length, y: length) -> PressedIn {
-        if !App.signed-in || root.asked || Menu.open || y < root.panels-top || y >= root.height - root.bar-height - root.foot-height
+        if !App.signed-in || root.asked || Menu.open || (Search.open && Search.items.length > 0)
+            || y < root.panels-top || y >= root.height - root.bar-height - root.foot-height
             || (Toast.visible && x >= toast.x && x < toast.x + toast.width && y >= toast.y && y < toast.y + toast.height) {
             return PressedIn.elsewhere;
         }

@@ -481,6 +481,33 @@ fn with_nothing_in_the_queue_to_move_through_the_arrows_are_the_page_s() {
     }
 }
 
+/// C102 item 6: at 820x560 the search's list lies over the open queue. A press while it is up
+/// picks a suggestion or puts the list away, and reaches neither list beneath it, so it leaves
+/// the keys where they were. On 1e4c3e53 a press on a suggestion's right-hand part counted as
+/// "the queue, on no row", and on its left-hand part as the page.
+#[test]
+fn a_press_on_the_search_s_list_leaves_the_keys_where_they_were() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        for (keys_in_queue, x) in [(false, size.0 - 120.0), (true, size.0 * 0.4), (false, size.0 * 0.4)] {
+            let both = Both::new("nexus-queue-search", size, "ABC", 0);
+            if keys_in_queue { both.click_row(1); }
+            let search = both.shown.ctl.ui.global::<ui::Search>();
+            let picked = Rc::new(RefCell::new(Vec::new()));
+            let said = picked.clone();
+            search.on_activate(move |at| said.borrow_mut().push(at));
+            let one = |title: &str| ui::Suggestion { kind: 2, title: title.into(), subtitle: "Song".into(), ..Default::default() };
+            search.set_items(ModelRc::new(VecModel::from(vec![one("Hour Three"), one("Hour Four"), one("Hour One")])));
+            search.set_open(true);
+            both.shown.settle();
+            both.shown.picture(&format!("search-over-queue-{}", size.0));
+            let before = (both.app().get_keys_in_queue(), both.ring());
+            both.click(x, 146.0);
+            assert_eq!((both.app().get_keys_in_queue(), both.ring()), before, "{size:?} at {x}: {keys_in_queue}");
+        }
+    }
+}
+
 /// Another page that is opened has the keys, with the mouse and by the keyboard (a search's
 /// result, or back to the page before). The queue's row is kept for the key that flips.
 #[test]
