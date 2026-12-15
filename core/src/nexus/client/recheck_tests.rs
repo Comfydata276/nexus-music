@@ -520,6 +520,7 @@ impl Sequences {
 fn search_sequences(
     n: u64,
     workers: usize,
+    on_start: impl FnOnce(usize),
     run: impl Fn(u64, usize) -> Result<(), (Vec<Step>, String)> + Sync + std::panic::RefUnwindSafe,
 ) -> Result<u64, (u64, SequenceFailure)> {
     let state = std::sync::Mutex::new(Sequences::new(n));
@@ -544,7 +545,7 @@ fn search_sequences(
             }
             started += 1;
         }
-        eprintln!("re-check workers: {started}");
+        on_start(started);
         drop(start);
         worker();
     });
@@ -560,7 +561,7 @@ fn recheck_runs_every_seed_once_with_forty_steps() {
     for n in [0, 1, 101, 20_000] {
         for workers in [1, 4] {
             let seen = std::sync::Mutex::new(Vec::new());
-            let completed = search_sequences(n, workers, |seed, steps| {
+            let completed = search_sequences(n, workers, |_| {}, |seed, steps| {
                 seen.lock().unwrap().push((seed, steps));
                 Ok(())
             }).unwrap();
@@ -584,6 +585,31 @@ fn recheck_keeps_the_first_bad_seed_even_if_a_later_one_panics() {
     let (seed, failure) = state.first.unwrap();
     assert_eq!(seed, 0);
     assert!(matches!(failure, SequenceFailure::Rule(steps, why) if matches!(&steps[..], [Step::SignIn]) && why == "first"));
+
+    let mut state = Sequences::new(3);
+    let first = state.claim().unwrap();
+    let second = state.claim().unwrap();
+    state.failed(first, SequenceFailure::Panic(Box::new("first")));
+    assert!(state.claim().is_none());
+    state.failed(second, SequenceFailure::Rule(vec![Step::SignIn], "later".into()));
+    assert!(state.claim().is_none());
+    let (seed, failure) = state.first.unwrap();
+    assert_eq!(seed, 0);
+    assert!(matches!(failure, SequenceFailure::Panic(payload) if payload.downcast_ref::<&str>() == Some(&"first")));
+}
+
+#[test]
+fn recheck_reports_an_unwind_on_the_last_seed() {
+    for workers in [1, 4] {
+        let (seed, failure) = search_sequences(20_000, workers, |_| {}, |seed, _| {
+            if seed == 19_999 {
+                panic!("last seed");
+            }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(seed, 19_999);
+        assert!(matches!(failure, SequenceFailure::Panic(payload) if payload.downcast_ref::<&str>() == Some(&"last seed")));
+    }
 }
 
 /// The rule over random sequences of start, sign-in, sign-out, checks failing each way and
@@ -601,7 +627,12 @@ fn a_signed_in_unverified_account_online_always_has_a_check_in_flight_or_due() {
             std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4)),
         _ => panic!("NEXUS_RECHECK_SERIAL must be 0 or 1"),
     };
-    match search_sequences(sequences, workers, run) {
+    // Only the real search reports its actual worker count outside libtest capture.
+    let log_workers = |started| {
+        use std::io::Write;
+        writeln!(std::io::stdout().lock(), "re-check workers: {started}").unwrap();
+    };
+    match search_sequences(sequences, workers, log_workers, run) {
         Ok(completed) => assert_eq!(completed, sequences),
         Err((seed, SequenceFailure::Rule(steps, why))) => panic!("seed {seed}: {why}\n  steps: {steps:?}"),
         Err((seed, SequenceFailure::Panic(payload))) => {
