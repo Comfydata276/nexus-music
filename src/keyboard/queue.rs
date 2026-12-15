@@ -691,3 +691,87 @@ fn a_queue_song_s_menu_acts_on_that_song_after_the_queue_plays_on() {
         assert_eq!(both.coming(), "C|BCD", "{size:?}: play next");
     }
 }
+
+/// C102 fix round 1, item 4: a menu opened over a field or a panel that has the keyboard has
+/// the keys before them. Ctrl+F, "Hour", right-click a suggestion: no letter, Backspace or
+/// Delete edits the search behind the menu; Space and Left go to the player, as they do with
+/// the keys at the window; Escape puts the menu away and leaves the suggestions, and only the
+/// next Escape closes those. With Connect open and a row's menu beside it, Escape puts the menu
+/// away first and the next one closes Connect. On a9ee69f2 Escape closed the suggestions and
+/// Connect under the menu, and the letters, Backspace and Space edited the search.
+#[test]
+fn a_menu_over_a_field_or_a_panel_has_the_keys_before_them() {
+    let _loop = crate::controller::test_loop::take();
+    // Each miss is written down, so one run shows them all.
+    let mut missed = Vec::new();
+    let mut check = |what: String, ok: bool| if !ok { missed.push(what) };
+    for size in SIZES {
+        let both = Both::new("nexus-menu-over-field", size, "ABC", 0);
+        let window = both.shown.ctl.ui.window();
+        let (menu, search, app) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.global::<ui::Search>(), both.app());
+        let weak = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || weak.unwrap().global::<ui::Menu>().set_open(false));
+        let weak = both.shown.ctl.ui.as_weak();
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let said = asked.clone();
+        search.on_menu(move |at, _, _| {
+            said.borrow_mut().push(format!("menu {at}"));
+            weak.unwrap().global::<ui::Menu>().set_open(true);
+        });
+        let said = asked.clone();
+        both.player().on_toggle(move || said.borrow_mut().push("toggle".into()));
+        let said = asked.clone();
+        both.player().on_seek_by(move |by| said.borrow_mut().push(format!("seek {by}")));
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        both.shown.key("f");
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        for letter in ["H", "o", "u", "r"] { both.shown.key(letter); }
+        assert_eq!(app.get_search_text().as_str(), "Hour", "{size:?}: the search has the keys");
+        let one = |title: &str| ui::Suggestion { kind: 2, title: title.into(), subtitle: "Song".into(), ..Default::default() };
+        search.set_items(ModelRc::new(VecModel::from(vec![one("Hour Three"), one("Hour Four"), one("Hour One")])));
+        search.set_open(true);
+        both.shown.settle();
+        let x = size.0 * 0.4;
+        both.press(x, 146.0, PointerEventButton::Right);
+        both.let_go(x, 146.0, PointerEventButton::Right);
+        assert!(menu.get_open(), "{size:?}: no menu");
+        let opened = asked.take();
+        assert!(opened.len() == 1 && opened[0].starts_with("menu "), "{size:?}: {opened:?}");
+        for key in [slint::SharedString::from("m"), Key::Backspace.into(), Key::Delete.into(), " ".into(), Key::LeftArrow.into()] {
+            both.shown.key(key);
+        }
+        let seen = (app.get_search_text().to_string(), asked.take(), menu.get_open(), search.get_open());
+        check(format!("{size:?}: a key went to the search behind the menu: {seen:?}"),
+            seen == ("Hour".into(), vec!["toggle".to_string(), "seek -5".to_string()], true, true));
+        // (Put back as it was, to see Escape on its own.)
+        app.set_search_text("Hour".into());
+        menu.set_open(true);
+        search.set_open(true);
+        both.shown.settle();
+        both.shown.key(Key::Escape);
+        let seen = (menu.get_open(), search.get_open());
+        check(format!("{size:?}: Escape put away the wrong one: {seen:?}"), seen == (false, true));
+        menu.set_open(false);
+        both.shown.key(Key::Escape);
+        let seen = (search.get_open(), app.get_search_text().to_string());
+        check(format!("{size:?}: the next Escape: {seen:?}"), seen == (false, "Hour".into()));
+
+        // Connect open, a row's menu beside it.
+        let both = Both::new("nexus-menu-over-connect", size, "ABC", 0);
+        let (menu, linked) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.global::<ui::Linked>());
+        let weak = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || weak.unwrap().global::<ui::Menu>().set_open(false));
+        linked.set_open(true);
+        both.shown.settle();
+        menu.set_open(true);
+        both.shown.settle();
+        both.shown.key(Key::Escape);
+        let seen = (menu.get_open(), linked.get_open());
+        check(format!("{size:?}: Escape closed Connect under the menu: {seen:?}"), seen == (false, true));
+        menu.set_open(false);
+        linked.set_open(true);
+        both.shown.key(Key::Escape);
+        check(format!("{size:?}: the next Escape left Connect"), !linked.get_open());
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}

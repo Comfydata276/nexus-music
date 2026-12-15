@@ -517,7 +517,34 @@ export component MainWindow inherits Window {
                 Menu.accept();
                 return accept;
             }
-            return reject;
+            // Escape puts the menu away before a field or a panel behind it sees the key, and
+            // no other key but the player's own reaches them (C102 fix round 1).
+            if event.text == Key.Escape {
+                Menu.dismissed();
+                return accept;
+            }
+            if !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {
+                return accept;
+            }
+            // The player's own, with the window's keys: on to them, as before.
+            if self.has-focus {
+                return reject;
+            }
+            // With a field or a panel's keys: to the player as the window would send them, and
+            // not to what is behind the menu.
+            if event.text == " " {
+                Player.toggle();
+            } else if event.modifiers.control && event.text == Key.RightArrow {
+                Player.next();
+            } else if event.modifiers.control && event.text == Key.LeftArrow {
+                Player.previous();
+            } else if event.modifiers.control || event.modifiers.meta {
+            } else if event.text == Key.LeftArrow {
+                Player.seek-by(-5);
+            } else if event.text == Key.RightArrow {
+                Player.seek-by(5);
+            }
+            return accept;
         }
         key-pressed(event) => {
             if root.asked {
