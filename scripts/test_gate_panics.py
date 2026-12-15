@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -100,6 +101,66 @@ class Reader(unittest.TestCase):
             self.assertEqual(sorted(shown), sorted(f"  {prefix}  {g}" for g in subset))
             if "uncaught.omitted" not in self.fields:
                 self.assertEqual(int(self.fields["uncaught." + key]), sum(int(s.rsplit(" x", 1)[1]) for s in subset))
+
+    def test_supervisor_term_publishes_both_notes_and_reaps_the_observer(self):
+        self.verdict()
+        for path in (self.sibling, self.run_dir / "uncaught.txt", self.run_dir / "uncaught.tsv"):
+            path.unlink()
+        before = self.original()
+        files = set(self.home.rglob("*"))
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.observer.write_text(f"""import os, signal, time
+def stop(*args):
+    os.write({write}, b"T")
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+os.write({write}, b"R")
+time.sleep(300)
+""")
+        with subprocess.Popen(["bash", self.supervisor, self.run_dir, self.receipt],
+                              pass_fds=(write,), stderr=subprocess.PIPE) as supervisor:
+            os.close(write)
+            ready, _, _ = select.select([read], [], [], 5)
+            supervisor.terminate()
+            _, err = supervisor.communicate(timeout=10)
+            self.assertEqual(supervisor.returncode, 143, err)
+            self.assertTrue(ready)
+            self.assertEqual(os.read(read, 2), b"RT")
+        self.assertEqual(before, self.original())
+        self.assertEqual(set(self.home.rglob("*")) - files, {self.sibling, self.run_dir / "uncaught.txt"})
+        self.assertIn("WARNING incomplete", (self.run_dir / "uncaught.txt").read_text())
+        note = self.sibling.read_text().splitlines()
+        self.assertIn("uncaught.receipt_sha256=" + hashlib.sha256(before[self.receipt]).hexdigest(), note)
+        self.assertIn("uncaught.incomplete=observation", note)
+        self.assertIn("uncaught.observer_exit=143", note)
+
+    def test_oversized_warnings_and_fields_with_valid_digests_are_rejected(self):
+        for large in ("warnings", "fields"):
+            with self.subTest(large=large):
+                self.observer.write_text(f"""import hashlib, pathlib, sys
+scratch = pathlib.Path(sys.argv[2])
+with (scratch / "ready").open("xb") as manifest:
+    for name in ("index", "warnings", "fields"):
+        data = b"uncaught.count=0\\n" if name == "fields" else b""
+        if name == {large!r}:
+            data += b"uncaught.padding=" if name == "fields" else b""
+            data = data.ljust(65537, b"x")
+        with (scratch / name).open("xb") as f:
+            f.write(data)
+        manifest.write((hashlib.sha256(data).hexdigest() + "  " + name + "\\n").encode())
+""")
+                self.verdict(incomplete="observation")
+                self.assertEqual(self.fields["uncaught.observer_exit"], "0")
+
+    def test_observer_failure_keeps_only_its_numeric_exit(self):
+        for code, status in (("raise SystemExit(7)", "7"),
+                             ("import signal; signal.raise_signal(signal.SIGKILL)", "137")):
+            with self.subTest(status=status):
+                self.observer.write_text("print('opaque-marker')\n" + code)
+                self.verdict(incomplete="observation")
+                self.assertEqual(self.fields["uncaught.observer_exit"], status)
+                self.assertNotIn("opaque-marker", self.sibling.read_text() + (self.run_dir / "uncaught.txt").read_text())
 
     def test_own_failed_banner_only_once_and_only_in_its_binary(self):
         self.workspace(f"""running 1 test
@@ -236,8 +297,22 @@ with open(os.path.join(sys.argv[1], "returned"), "x"):
                         f.truncate(33 << 20)
                 else:
                     extra.write_text("x" * 65537)
-                self.verdict(incomplete="observation")
+                self.verdict(incomplete="long line" if kind == "line" else "observation")
                 extra.unlink()
+
+    def test_two_worker_headers_on_one_line_keep_the_row_and_mark_interleaving(self):
+        self.workspace(WORKER + " " + BANNER + "\n" + PASS)
+        self.verdict(f"warning workspace unattributed RustPanic {worker('<unnamed>')} x1",
+                     incomplete="interleaved")
+
+    def test_long_lines_skip_only_the_affected_line_and_keep_positions(self):
+        large = "é" * 200000
+        exact = WORKER.replace("src/", "é" * (65536 - len(WORKER)) + "src/")
+        (self.run_dir / "gate.log").write_text(exact + "\r\n" + large + "\u2028" + WORKER + "\r" + large)
+        self.verdict(f"warning gate unattributed RustPanic {worker('<unnamed>')} x2",
+                     incomplete="long line")
+        rows = (self.run_dir / "uncaught.tsv").read_text().splitlines()[1:]
+        self.assertEqual([row.split("\t")[1] for row in rows], ["1", "3"])
 
     def test_real_observer_timeout_ignoring_term(self):
         self.observer.write_text("""import signal, sys, time

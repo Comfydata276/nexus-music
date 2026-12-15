@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Observe visible Rust panic banners. Only gate-observe publishes the staged results."""
+import codecs
 from collections import Counter
 import hashlib
 import os
@@ -8,6 +9,8 @@ import stat
 import sys
 
 MAX_GROUPS = 64
+MAX_LINE = 65536
+BOUNDARY = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 LOG_NAMES = ("named", "workspace", "harness", "locked", "msvc", "release", "gate")
 # Exact, source-checked test names from the retained panic inventory. A path
 # that merely resembles one of these must not put arbitrary text in the output.
@@ -40,13 +43,16 @@ def test_label(name, known):
     return name if known and name in KNOWN_TESTS else hashed("test", name)
 
 
-def panic_records(lines):
+def panic_records(lines, gaps):
     """Correlate within one binary. Never use the last test printed as a worker's owner."""
     results = {}
     pending = {}
     owner = single = None
     one_test = False
     for number, line in enumerate(lines, 1):
+        if line is None:
+            gaps.add("long line")
+            continue
         summary = line.startswith(("test result: ok.", "test result: FAILED."))
         if summary or re.fullmatch(r"running \d+ tests?", line):
             # Only one own-thread banner per confirmed failed or should_panic test.
@@ -88,6 +94,8 @@ def panic_records(lines):
         panic = PANIC.fullmatch(line)
         if not panic:
             continue
+        if line.count(" panicked at ") > 1 and len(re.findall(r"""thread ['"]""", line)) > 1:
+            gaps.add("interleaved")
         case = owner or (single[0] if single else None)
         thread = panic[2]
         if case == thread and case not in pending and (case in results or (single and case == single[0])):
@@ -99,7 +107,7 @@ def panic_records(lines):
         yield n, test_label(case, case in results), "test", "warning"
 
 
-def log_lines(path, limit=32 << 20):
+def log_chunks(path, limit):
     if not stat.S_ISREG(os.lstat(path).st_mode):
         raise ValueError("nonregular log")
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -108,13 +116,32 @@ def log_lines(path, limit=32 << 20):
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("unsafe or oversized log")
         remaining = info.st_size
-        while line := f.readline(65537):
-            remaining -= len(line)
-            if len(line) > 65536 or remaining < 0:
-                raise ValueError("oversized or changing log")
-            yield from line.decode("utf-8").splitlines()
+        while chunk := f.read(16384):
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise ValueError("growing log")
+            yield chunk
         if remaining:
             raise ValueError("truncated log")
+
+
+def log_lines(path, limit=32 << 20):
+    """Yield one None per overlong line, preserving the positions of later banners."""
+    tail = ""
+    after_cr = False
+    for chunk in codecs.iterdecode(log_chunks(path, limit), "utf-8"):
+        if after_cr and chunk.startswith("\n"):
+            chunk = chunk[1:]
+        after_cr = chunk.endswith("\r")
+        parts = BOUNDARY.split(chunk)
+        parts[0] = None if tail is None else tail + parts[0]
+        tail = parts.pop()
+        if tail is not None and len(tail) > MAX_LINE:
+            tail = None
+        for line in parts:
+            yield line if line is not None and len(line) <= MAX_LINE else None
+    if tail != "":
+        yield tail
 
 
 class Output:
@@ -134,6 +161,7 @@ def scan(run, index):
     steps = os.path.join(run, "steps.tsv")
     incomplete = None
     recorded = set()
+    gaps = set()
     if os.path.lexists(steps):
         for line in log_lines(steps, 65536):
             recorded.add(line.partition("\t")[0])
@@ -149,7 +177,7 @@ def scan(run, index):
             continue
         if step not in recorded and step != "gate":
             incomplete = incomplete or "unfinished"
-        for number, case, worker, status in panic_records(log_lines(path)):
+        for number, case, worker, status in panic_records(log_lines(path), gaps):
             counts[status] += 1
             groups[status, step, case, worker] += 1
             if len(groups) > 16384 or sum(counts.values()) > 32768:
@@ -169,6 +197,8 @@ def scan(run, index):
         omitted = len(groups) - MAX_GROUPS
         fields.append(f"uncaught.omitted={omitted}")
         out.append(f"  {omitted} more panic groups in uncaught.tsv")
+    if gaps:
+        incomplete = "interleaved" if "interleaved" in gaps else "long line"
     if incomplete:
         fields.append(f"uncaught.incomplete={incomplete}")
         out.append(f"  WARNING incomplete panic evidence  {incomplete}")

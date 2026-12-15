@@ -36,7 +36,7 @@ if [[ -n "$side" ]]; then
   { header && printf 'uncaught.incomplete=observation\n'; } > "$side/incomplete" && side_note=true
 fi
 
-observe() (
+observe() {
   # Constrain only this child. Keep tighter inherited limits.
   local memory size
   memory=$(ulimit -Sv)
@@ -46,7 +46,7 @@ observe() (
   [[ -f "$here/gate_uncaught.py" && ! -L "$here/gate_uncaught.py" ]] || exit 1
   exec timeout --kill-after=5s 60s python3 -IB "$here/gate_uncaught.py" "$run" "$scratch" \
     </dev/null > "$scratch/noise" 2>&1
-)
+}
 
 publish() {
   local file n
@@ -69,7 +69,37 @@ publish() {
   mv -fT -- "$side/fields" "$receipt.uncaught" || return 1
 }
 
-if ! "$run_note" || ! "$side_note" || ! observe || ! publish; then
+incomplete() {
+  trap '' TERM
   if "$run_note"; then mv -fT -- "$scratch/incomplete" "$run/uncaught.txt"; fi
-  if "$side_note"; then mv -fT -- "$side/incomplete" "$receipt.uncaught"; fi
+  if "$side_note"; then
+    # Keep the prewritten note intact even if there is no space for the status.
+    local note="$side/incomplete"
+    if { cat "$note" && printf 'uncaught.observer_exit=%d\n' "$1"; } > "$side/status"; then
+      note="$side/status"
+    fi
+    mv -fT -- "$note" "$receipt.uncaught"
+  fi
+}
+
+observer=
+terminate() {
+  trap '' TERM
+  if [[ -n "$observer" ]]; then kill -TERM "$observer" 2>/dev/null || true; fi
+  incomplete 143
+  if [[ -n "$observer" ]]; then wait "$observer" || true; fi
+  exit 143
+}
+trap terminate TERM
+
+# A foreground child would defer bash's TERM trap until the child completed.
+if "$run_note" && "$side_note"; then
+  observe &
+  observer=$!
+  wait "$observer"
+  status=$?
+  observer=
+  if (( status != 0 )) || ! publish; then incomplete "$status"; fi
+else
+  incomplete 1
 fi
