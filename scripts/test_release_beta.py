@@ -13,9 +13,13 @@ in a scratch clone of this repository with:
     address as RELEASE_STAND_IN;
   - a `gh` first on PATH that records any call and fails, and git told that github.com is a
     folder that does not exist: a case that reached GitHub would fail, and says so.
-The stand-in listens on 127.0.0.1 only, ports NEXUS_TEST_PORTS (default 7724..7727)."""
+The stand-in listens on 127.0.0.1 only, on four ports the system gives as free (I1b: never a fixed
+range, so never the walk kit's 7xxx ports), or NEXUS_TEST_PORTS..+3 if that is set.
+Without the stand-in the checks cannot run: they are skipped, and said to be skipped, loudly, on
+standard error and in unittest's result ("OK (skipped=...)"); scripts/gate shows it in its verdict."""
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -40,6 +44,27 @@ def standin_path():
     return None
 
 
+NO_STAND_IN = ("SKIPPED: scripts/release-beta's checks did not run: no stand-in for GitHub (the phone repo's "
+               "tools/github/standin.py: set NEXUS_GITHUB_STANDIN, or keep a phone tree under ~/.cache/nexus-music-android/trees)")
+
+
+def free_ports(count):
+    """Ports the system gives as free on 127.0.0.1 (taken together, so all different)."""
+    given = os.environ.get("NEXUS_TEST_PORTS")
+    if given:
+        return [int(given) + i for i in range(count)]
+    held = []
+    try:
+        for _ in range(count):
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            held.append(s)
+        return [s.getsockname()[1] for s in held]
+    finally:
+        for s in held:
+            s.close()
+
+
 def run(*args, cwd=None, env=None, check=True):
     done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
     if check and done.returncode:
@@ -52,8 +77,7 @@ class Rig:
 
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp(prefix="release-beta-test-"))
-        base = int(os.environ.get("NEXUS_TEST_PORTS", "7724"))
-        self.api, self.site, self.assets, self.admin = base, base + 1, base + 2, base + 3
+        self.api, self.site, self.assets, self.admin = free_ports(4)
         self.home = self.dir / "home"
         self.receipts = self.home / ".cache/nexus-music-android/gates/receipts"
         self.receipts.mkdir(parents=True)
@@ -152,7 +176,7 @@ class Rig:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-@unittest.skipIf(standin_path() is None, "no stand-in for GitHub (the phone repo's tools/github/standin.py)")
+@unittest.skipIf(standin_path() is None, NO_STAND_IN)
 class ReleaseBetaChecks(unittest.TestCase):
     rig = None
 
@@ -294,6 +318,9 @@ class PackageWindowsArguments(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
                     self.assertFalse(calls.exists(), f"{args}: docker was called")
 
+
+if standin_path() is None:
+    print("\n" + "*" * 100 + "\n" + NO_STAND_IN + "\n" + "*" * 100 + "\n", file=sys.stderr, flush=True)
 
 if __name__ == "__main__":
     unittest.main()

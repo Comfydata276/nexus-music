@@ -15,6 +15,10 @@
 #   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
 #   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
 #              and three devices), built with [profile.harness]; it must report every run
+#   release    the release scripts' own tests (I1b: scripts/test_release*.py, scripts/release and
+#              scripts/release-beta run against stand-ins, never GitHub); release-beta's checks
+#              need the phone repo's stand-in for GitHub, and when it is missing they are
+#              skipped, and the verdict says so on a line of its own
 # A failed locked build stops the gate there (nothing else could build). A round gate runs
 # "named" (cargo test --locked --workspace --no-fail-fast -- A B; at least one test must run),
 # then workspace, then the harness at 4,000 runs.
@@ -210,6 +214,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
       step workspace -- "$dx" cargo test --locked --workspace --no-fail-fast
       step msvc -- "$dx" cargo xwin check --release --locked --target x86_64-pc-windows-msvc
       harness harness 20000
+      step release -- python3 -I -B -m unittest discover -s scripts -p 'test_release*.py' -v
     fi
   else
     IFS=, read -ra named <<<"$filters"
