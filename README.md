@@ -444,11 +444,14 @@ docker build -f docker/dev.Dockerfile -t nexus-music-dev docker   # once
 scripts/package-windows     # Windows .exe and installer, into dist/ (--version 0.41.31: built as that version)
 scripts/check               # compile for Linux and print diagnostics
 scripts/dx cargo test --workspace    # unit tests: the app's and the library's (core/)
-scripts/release notes.md    # build and publish a GitHub release (bump Cargo.toml and push first)
+scripts/release notes.md    # build and publish a GitHub release (bump Cargo.toml and push first;
+                            # above every version published, betas too; --dry-run: checks only)
 scripts/release-beta 0.41.31 notes.md  # a pushed, gated branch as a pre-release for the Beta channel,
                                        # built as that version (no version commit; without the
                                        # number, Cargo.toml's, bumped and pushed first, as before)
+python3 -I scripts/test_release.py       # scripts/release run whole against stand-ins, never GitHub
 python3 -I scripts/test_release_beta.py  # release-beta's checks against a stand-in for GitHub
+                                         # (both run in the full gate's release step)
 scripts/dx cargo test --manifest-path relay/Cargo.toml    # the jam relay's tests
 ```
 
