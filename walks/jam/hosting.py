@@ -1439,7 +1439,7 @@ def said_first(about):
     for words in (*ENDS_SAID.values(), "Incomplete", "On now"):
         if words in about:
             return words
-    return "whole" if re.search(r"(^|\s)\d+ (min|h)\b", about) else None
+    return "whole" if re.search(r"(^|\s)[\dlI|]\d* (min|h)\b", about) else None   # (a 1 is read as l, I or | now and then)
 
 
 def past_rows(panel):
@@ -2075,7 +2075,8 @@ async def past_jams_say_how_each_ended(h):
         pc.resize(*size)
         await asyncio.sleep(1)
         left, top, width, height = pc.panel_at()
-        pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2))
+        # (On the list's scroll bar, not on a row: the row under the mouse is lit, and its words are read worse.)
+        pc.cmd("xdotool", "mousemove", str(left + width - 20), str(top + height // 2))
         pairs, last = set(), None
         # Down the list a little at a time, the newest first, to its end.
         for step in range(60):
@@ -2091,7 +2092,7 @@ async def past_jams_say_how_each_ended(h):
                     break
                 pc.press("Show more")
                 assert until_true(lambda: not pc.says("Reading"), 10), "more Jams not read in 10 s"
-                pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2))
+                pc.cmd("xdotool", "mousemove", str(left + width - 20), str(top + height // 2))
             last = texts
             pc.cmd("xdotool", "click", "--repeat", "2", "5")
             await asyncio.sleep(0.6)
