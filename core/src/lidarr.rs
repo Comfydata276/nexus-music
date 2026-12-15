@@ -67,6 +67,11 @@ pub trait BulkLidarr: RequestLidarr {
     fn listed(&self, artist: i64) -> Result<Vec<Listed>, String>;
     fn busy(&self, artists: &HashSet<i64>) -> Result<(HashSet<i64>, u64), String>;
     fn busy_with(&self, artists: &HashSet<i64>) -> Result<HashSet<i64>, String>;
+    /// Whether a mark made now on an album of this artist could be undone by what Lidarr is
+    /// doing (`Lidarr::mark_at_risk`). One that can't tell says no.
+    fn mark_at_risk(&self, _artist: i64) -> Result<bool, String> {
+        Ok(false)
+    }
     fn start_listing_singles_kept(&self, artist: i64, wanted: &Offer, way_back: &dyn WayBack) -> Result<Option<(String, bool)>, String>;
     fn want(&self, artist: i64, albums: &[i64]) -> Result<(), String>;
     fn want_before(&self, artist: i64, albums: &[i64], before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
@@ -725,11 +730,12 @@ fn open_jobs(commands: &[serde_json::Value]) -> impl Iterator<Item = (&str, Vec<
 /// began. A job that names nobody reads everyone, and doesn't say whom it is at. And if their
 /// adding isn't finished (`adding`), it ends with what was chosen then, nothing wanted, once
 /// their folder has been looked through, which is a job of its own and may come much later.
+/// (The search for what is missing, which comes after that, undoes nothing.)
 /// What it does for other artists changes nothing here.
 fn mark_at_risk(commands: &[serde_json::Value], artist: i64, adding: bool) -> bool {
     open_jobs(commands).any(|(name, named)| {
         let reads = name.contains("Artist");
-        named.contains(&artist) && (reads || adding) || named.is_empty() && reads
+        named.contains(&artist) && (reads || adding && name == "RescanFolders") || named.is_empty() && reads
     })
 }
 
@@ -981,6 +987,7 @@ impl Lidarr {
             // Lidarr learns their albums in its own time; how many isn't known yet.
             return Ok(AddedArtist { number: added.id, artist: artist.to_owned(), learning: true, monitored_count: 0, newly_marked: Vec::new() });
         };
+        let at_risk = self.wait_to_mark(known)?;
         let mut record: serde_json::Value = self.get(&format!("artist/{known}"))?;
         record["monitored"] = true.into();
         record["monitorNewItems"] = "all".into();
@@ -1012,6 +1019,9 @@ impl Lidarr {
             way_back.before_artist_albums(&added)?;
             let _: serde_json::Value =
                 self.send("PUT", "album/monitor", Some(serde_json::json!({ "albumIds": wanted, "monitored": true })))?;
+            if at_risk {
+                self.look_after(known, &wanted)?;
+            }
         }
         let _: serde_json::Value = self.send("POST", "command", Some(serde_json::json!({ "name": "ArtistSearch", "artistId": known })))?;
         Ok(added)
@@ -1121,7 +1131,7 @@ impl Lidarr {
                 if !before.newly_placed() {
                     return Ok(false);
                 }
-                self.want_before(artist, &[there.id], || way_back.before_request_album(&before))?;
+                self.want_by_hand(artist, &[there.id], || way_back.before_request_album(&before))?;
                 return Ok(true);
             }
         }
@@ -1362,6 +1372,62 @@ impl Lidarr {
         self.send::<serde_json::Value>("POST", "command", Some(serde_json::json!({ "name": "AlbumSearch", "albumIds": albums }))).map(drop)
     }
 
+    /// The same for releases someone chose by hand: not while Lidarr could undo it, unless that
+    /// goes on for longer than `LEARN_ARTIST`. Then they are marked all the same, and looked at
+    /// again.
+    pub fn want_by_hand(&self, artist: i64, albums: &[i64], before: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if albums.is_empty() {
+            return Ok(());
+        }
+        let at_risk = self.wait_to_mark(artist)?;
+        self.want_before(artist, albums, before)?;
+        if at_risk { self.look_after(artist, albums) } else { Ok(()) }
+    }
+
+    /// Waits until a mark on this artist's albums would last. True: it still might not.
+    fn wait_to_mark(&self, artist: i64) -> Result<bool, String> {
+        let started = std::time::Instant::now();
+        while self.mark_at_risk(artist)? {
+            if started.elapsed() >= LEARN_ARTIST {
+                return Ok(true);
+            }
+            self.pause(Duration::from_secs(2))?;
+        }
+        Ok(false)
+    }
+
+    /// Sees that marks made at a risk are still there a moment later. What isn't is marked
+    /// once more, and is an error if that doesn't last either.
+    fn look_after(&self, artist: i64, albums: &[i64]) -> Result<(), String> {
+        for again in [true, false] {
+            self.pause(Duration::from_secs(3))?;
+            let listed = self.listed(artist)?;
+            let lost: Vec<i64> = albums.iter().copied().filter(|&album| listed.iter().any(|now| now.id == album && !now.wanted)).collect();
+            if lost.is_empty() {
+                return Ok(());
+            }
+            if again {
+                self.want(artist, &lost)?;
+            }
+        }
+        Err(crate::nexus::requests::Refusal::WouldNotKeep.sentence(None).into())
+    }
+
+    /// Whether a mark made now on an album of this artist could be undone by what Lidarr is
+    /// doing. One read when it is doing nothing for them.
+    pub fn mark_at_risk(&self, artist: i64) -> Result<bool, String> {
+        let commands: Vec<serde_json::Value> = self.get("command")?;
+        if mark_at_risk(&commands, artist, false) {
+            return Ok(true);
+        }
+        if !mark_at_risk(&commands, artist, true) {
+            return Ok(false);
+        }
+        // It is to look through their folder: that matters only if their adding isn't finished.
+        let record: serde_json::Value = self.get(&format!("artist/{artist}"))?;
+        Ok(record.get("addOptions").is_some_and(|options| !options.is_null()))
+    }
+
     /// Takes releases off Lidarr's list.
     pub fn unwant(&self, albums: &[i64]) -> Result<(), String> {
         if albums.is_empty() {
@@ -1600,6 +1666,10 @@ impl BulkLidarr for Lidarr {
         Lidarr::start_listing_singles_kept(self, artist, wanted, way_back)
     }
 
+    fn mark_at_risk(&self, artist: i64) -> Result<bool, String> {
+        Lidarr::mark_at_risk(self, artist)
+    }
+
     fn want(&self, artist: i64, albums: &[i64]) -> Result<(), String> {
         Lidarr::want(self, artist, albums)
     }
@@ -1677,6 +1747,7 @@ pub(crate) mod tests {
                             serde_json::json!({ "albumIds": [7, 8, 9], "monitored": true }));
                         "{}"
                     }
+                    ("command", Method::Get) => "[]",
                     ("command", Method::Post(_)) => "{}",
                     _ => panic!("unexpected Lidarr call"),
                 };
@@ -1693,7 +1764,7 @@ pub(crate) mod tests {
         assert_eq!(result.monitored_count, 3);
         let [row] = result.newly_marked.as_slice() else { panic!("expected one release") };
         assert_eq!((row.number, row.offer.artist_id.as_str(), row.offer.artist.as_str()), (7, "artist1", "Marrow Lake"));
-        assert_eq!(*http.paths.lock().unwrap(), ["artist", "artist/1", "artist/1", "album?artistId=1", "album/monitor", "command"]);
+        assert_eq!(*http.paths.lock().unwrap(), ["artist", "command", "artist/1", "artist/1", "album?artistId=1", "album/monitor", "command"]);
     }
 
     #[test]
@@ -2009,6 +2080,67 @@ pub(crate) mod tests {
         let jobs = [job("RefreshArtist", "started", &[5]), job("RescanFolders", "queued", &[5]), job("RescanFolders", "started", &[5])];
         for artist in [one_being_added(), None] {
             assert_eq!(looks_before_the_mark(artist, &jobs), 4);
+        }
+    }
+
+    #[test]
+    fn s19h_an_album_does_not_wait_for_the_search_that_follows_an_adding() {
+        // Lidarr 3.1.6 undid nothing with it, marked while that search stood in its line.
+        assert_eq!(looks_before_the_mark(one_being_added(), &[job("MissingAlbumSearch", "queued", &[5])]), 1);
+    }
+
+    #[test]
+    fn s19h_releases_chosen_by_hand_wait_as_an_album_by_hand_does() {
+        let marked = |artist: serde_json::Value, jobs: &[serde_json::Value]| {
+            let http = Arc::new(AtWork { artist: Some(artist), jobs: std::sync::Mutex::new(jobs.to_vec()), asked: Default::default() });
+            let lidarr = Lidarr::new("lidarr.test", "key", None, http.clone());
+            assert_eq!(lidarr.want_by_hand(5, &[9], || { http.asked.lock().unwrap().push("written down".into()); Ok(()) }), Ok(()));
+            let asked = http.asked.lock().unwrap().clone();
+            let start = asked.len() - 4;
+            assert_eq!(asked[start..], ["GET artist/5", "written down", "PUT album/monitor", "POST command"]);
+            asked[..start].to_vec()
+        };
+        assert_eq!(marked(an_artist().unwrap(), &[job("RefreshArtist", "started", &[6])]), ["GET command"]);
+        for jobs in [job("RefreshArtist", "queued", &[5]), job("BulkRefreshArtist", "started", &[6, 5]), job("RefreshArtist", "started", &[])] {
+            assert_eq!(marked(an_artist().unwrap(), &[jobs.clone(), jobs]), ["GET command", "2 s", "GET command", "2 s", "GET command"]);
+        }
+        // The look through their folder matters only while their adding isn't finished.
+        assert_eq!(marked(an_artist().unwrap(), &[job("RescanFolders", "started", &[5])]), ["GET command", "GET artist/5"]);
+    }
+
+    #[test]
+    fn s19h_everything_from_an_artist_lidarr_has_waits_too() {
+        let reading = job("RefreshArtist", "started", &[5]);
+        let http = Arc::new(AtWork { artist: an_artist(), jobs: std::sync::Mutex::new(vec![reading]), asked: Default::default() });
+        let lidarr = Lidarr::new("lidarr.test", "key", None, http.clone());
+        assert_eq!(lidarr.add_artist("ar1", "Someone", &Noted::default()), Ok(1));
+        assert_eq!(*http.asked.lock().unwrap(), ["GET artist", "GET command", "2 s", "GET command",
+            "GET artist/5", "PUT artist/5", "GET album?artistId=5", "PUT album/monitor", "POST command"]);
+    }
+
+    /// Marked at a risk, after the longest wait: once more if it was undone, and then not again.
+    #[test]
+    fn s19h_a_mark_made_at_a_risk_is_looked_at_and_made_once_more() {
+        struct Loses(std::sync::Mutex<(usize, usize)>);
+        impl Http for Loses {
+            fn send(&self, request: &Request) -> Result<crate::http::Response, Failure> {
+                let mut now = self.0.lock().unwrap();
+                let answer = match request.url.strip_prefix("http://lidarr.test/api/v1/").unwrap() {
+                    "album/monitor" => { now.1 += 1; "{}".into() }
+                    "album?artistId=5" => format!(r#"[{{"id":9,"foreignAlbumId":"al1","monitored":{}}},{{"id":8,"foreignAlbumId":"al2"}}]"#, now.1 >= now.0),
+                    _ => r#"{"monitored":true}"#.into(),
+                };
+                Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer)))
+            }
+            fn pause(&self, _: Duration) -> Result<(), Failure> { Ok(()) }
+        }
+        for (holds_at, marks, kept) in [(0, 0, true), (1, 1, true), (2, 1, false)] {
+            let http = Arc::new(Loses(std::sync::Mutex::new((holds_at, 0))));
+            let ended = Lidarr::new("lidarr.test", "key", None, http.clone()).look_after(5, &[9]);
+            assert_eq!((ended.is_ok(), http.0.lock().unwrap().1), (kept, marks));
+            if let Err(reason) = ended {
+                assert_eq!(crate::nexus::requests::refusal_for(&reason, None), crate::nexus::requests::Refusal::WouldNotKeep);
+            }
         }
     }
 

@@ -158,6 +158,20 @@ does not have. Such an album is marked at once, whatever Lidarr is doing for oth
 Lidarr is reading that artist in, has only just been given them and has yet to look through their
 folder, or has a job that names no artist, which is "read every artist", the turn is kept until that
 is done, and for a minute and a half at most: what Lidarr reads in meanwhile it can put back as it was.
+Releases chosen by hand, everything from an artist Lidarr has, and an album by Various Artists wait
+in the same way, and each keeps the turn meanwhile: while Lidarr reads every artist, three of them
+in a row are some five minutes for whoever comes next. An import does not keep it: it leaves such an
+artist's albums as "asked for" in the apps, goes on with the others, and marks them when Lidarr is
+done with the artist, or after half an hour all the same. Then it looks again, and what Lidarr did
+put back is marked once more or has failed. The half hour is for these marks only: what Lidarr does
+not list yet of the same artist, and their "new releases" setting, wait until it has read them in.
+If Lidarr does not say what it is doing (its list of jobs answers with an error) and answers all
+else, the import goes back in line, as if Lidarr were away. An artist deleted from Lidarr meanwhile
+fails only their own lines.
+
+So an import that has put artists aside is at work until they are dealt with, for up to half an
+hour if Lidarr is reading every artist, and longer if it also has something of such an artist to
+list yet. What has to wait for an import (below) waits that long.
 
 These wait, as "queued" in the apps and "waits for an import" in the log if they had been taken
 up already; that counts as no try, and nothing has been sent by then:
@@ -165,9 +179,9 @@ up already; that counts as no try, and nothing has been sent by then:
 - What Lidarr has to read an artist in for, while an import is asking or settling and Lidarr
   still has artists to read in: an album of, or everything from, an artist Lidarr does not have;
   a single, an EP or a soundtrack, or an artist's list of them, if the artist's metadata profile
-  has to change for it; and an album of an artist an import has just added. An import asks for all
-  its artists before it looks whether Lidarr has read them in, so this is nearly the whole of an
-  import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
+  has to change for it; and an album of an artist an import has just added or has put aside. An
+  import asks for all its artists before it looks whether Lidarr has read them in, so this is
+  nearly the whole of an import. While any wait, Lidarr is looked at every 15 seconds, once for all of them. They go when
   it has nothing left to read in or search for, or no import is at work. If Lidarr does not
   answer when it is asked about a request, that one waits too, also an album of an artist Lidarr
   already has, and is asked about again after the next look Lidarr answers.

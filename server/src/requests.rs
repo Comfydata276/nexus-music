@@ -100,7 +100,7 @@ impl Endpoint {
     fn lidarr_with(
         &self, runtime: Handle, key: &str, deadline: Option<Instant>,
         before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>, batch_outage: Option<Arc<AtomicBool>>,
-        refusing: Option<Arc<AtomicBool>>, aside: Aside,
+        refusing: Option<Arc<Refusing>>, aside: Aside,
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
@@ -193,6 +193,16 @@ fn contains_secret(body: &str, key: &str, address: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| includes(&value, &matches))
 }
 
+/// What Lidarr goes on answering with an error, each time it is asked: such a thing is asked
+/// once at a time until it has been answered.
+#[derive(Default)]
+struct Refusing {
+    /// The last read of all.
+    last: AtomicBool,
+    /// Each of these, whatever else is answered meanwhile.
+    at: Mutex<HashSet<String>>,
+}
+
 struct Line {
     endpoint: Endpoint,
     runtime: Handle,
@@ -202,9 +212,8 @@ struct Line {
     batch_outage: Option<Arc<AtomicBool>>,
     /// Set when an exchange ended because its time ran out.
     ran_out: Option<Arc<AtomicBool>>,
-    /// For a request or an import: what it reads is read again after an error. Set while
-    /// Lidarr goes on answering with one, each time it is asked.
-    refusing: Option<Arc<AtomicBool>>,
+    /// For a request or an import: what it reads is read again after an error.
+    refusing: Option<Arc<Refusing>>,
     aside: Aside,
 }
 
@@ -291,7 +300,7 @@ impl http::Http for Line {
         let Some(refusing) = self.refusing.as_ref().filter(|_| question.method == http::Method::Get) else { return answer };
         let refused = |answer: &Result<http::Response, http::Failure>|
             answer.as_ref().is_ok_and(|answer| matches!(answer.status, 500..=599) && !matches!(answer.status, 502..=504));
-        if !refusing.load(Ordering::Relaxed) {
+        if !refusing.last.load(Ordering::Relaxed) && !lock(&refusing.at).contains(question.url) {
             for wait in READ_AGAIN {
                 if !refused(&answer) || self.deadline.is_some_and(|deadline| deadline <= Instant::now() + wait) {
                     break;
@@ -300,7 +309,10 @@ impl http::Http for Line {
                 answer = self.once(question);
             }
         }
-        refusing.store(refused(&answer), Ordering::Relaxed);
+        let refused = refused(&answer);
+        refusing.last.store(refused, Ordering::Relaxed);
+        let mut at = lock(&refusing.at);
+        if refused { at.insert(question.url.to_owned()); } else { at.remove(question.url); }
         answer
     }
 
@@ -3151,7 +3163,7 @@ impl Job {
                 let placements = wire::placements_for_want(artist, albums, Some(artist.id.into()), &current)?;
                 let asked = listed_metadata(lidarr, artist, albums)?;
                 let numbers: Vec<_> = placements.iter().filter_map(|placement| placement.album_number).collect();
-                lidarr_result(lidarr.want_before(artist.id.into(), &numbers, || journal.keep_placements(&placements)), None)?;
+                lidarr_result(lidarr.want_by_hand(artist.id.into(), &numbers, || journal.keep_placements(&placements)), None)?;
                 Ok((Completed::Wanted, record_asks(asked, &placements), None))
             }
             Change::ListSingles { artist, offer } => {
@@ -3354,7 +3366,7 @@ impl Requests {
         let aside = || Aside { pairs: None, steps: Some(job.steps.clone()) };
         let desk = || BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
         // One for all its lines: a Lidarr that goes on refusing is waited for once.
-        let refusing = Arc::<AtomicBool>::default();
+        let refusing = Arc::<Refusing>::default();
         let mut batch = if let Some(payload) = &job.plan.prepared_batch {
             loaded_bulk(payload, desk())?
         } else {
@@ -3961,6 +3973,12 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
 
     fn busy_with(&self, artists: &HashSet<i64>) -> Result<HashSet<i64>, String> {
         self.lidarr.busy_with(artists)
+    }
+
+    /// If that can't be told, the import goes back in line, as if Lidarr hadn't answered at
+    /// all: its albums are neither marked blindly nor have they failed.
+    fn mark_at_risk(&self, artist: i64) -> Result<bool, String> {
+        self.lidarr.mark_at_risk(artist).inspect_err(|_| self.outage.store(true, Ordering::Relaxed))
     }
 
     fn start_listing_singles_kept(

@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod at_risk_tests;
 mod passing_error_tests;
 mod taken_up_tests;
 mod way_back_tests;
@@ -16,6 +17,9 @@ struct Artist {
     new_releases: String,
     /// What it was added with, marked when it has been read in for the first time.
     named: Option<Vec<String>>,
+    /// What was wanted when Lidarr began to read it in: written back at the end, as Lidarr
+    /// 3.1.6 does, whatever was marked meanwhile.
+    was: Option<Vec<i64>>,
     albums: Vec<Album>,
 }
 
@@ -58,7 +62,7 @@ impl ReadingIn {
             let added = known.contains(&i);
             let albums = [(200, "BatchAlbum"), (300, "BatchOther"), (400, "BatchSingle"), (500, "BatchFlip")].into_iter()
                 .map(|(from, title)| Album { number: from + i, title, listed: added && from < 400, wanted: false }).collect();
-            Artist { number: 100 + i, added, profile: 1, new_releases: "all".into(), named: None, albums }
+            Artist { number: 100 + i, added, profile: 1, new_releases: "all".into(), named: None, was: None, albums }
         }).collect();
         Self { artists, line: Vec::new(), at_once: 2, each, lists_early: false, searched: Vec::new(), read_again: Vec::new(), had_left: Vec::new() }
     }
@@ -79,6 +83,11 @@ impl ReadingIn {
 
     /// Lidarr's own work up to now.
     fn go_on(&mut self) {
+        // A test may have begun a reading, or dropped one, itself.
+        for artist in &mut self.artists {
+            let being_read = self.line.iter().any(|(number, at)| *number == artist.number && at.is_some());
+            artist.was = being_read.then(|| artist.was.take().unwrap_or_else(|| artist.wanted()));
+        }
         let mut free = None;
         loop {
             let each = self.each;
@@ -86,7 +95,9 @@ impl ReadingIn {
             if next && let Some((number, at)) = self.line.iter_mut().find(|(_, at)| at.is_none()) {
                 *at = Some((free.take().unwrap_or_else(Instant::now), each));
                 let (number, early) = (*number, self.lists_early);
-                if early { self.artist(number).list(); }
+                let artist = self.artist(number);
+                if early { artist.list(); }
+                artist.was = Some(artist.wanted());
                 continue;
             }
             let ended = self.line.iter().enumerate().filter_map(|(at, (_, since))| since.map(|(since, each)| (since + each, at))).min();
@@ -94,6 +105,8 @@ impl ReadingIn {
             let (number, _) = self.line.remove(at);
             free = Some(end);
             let artist = self.artist(number);
+            let was = artist.was.take().unwrap();
+            artist.albums.iter_mut().for_each(|album| album.wanted &= was.contains(&album.number));
             artist.list();
             if let Some(named) = artist.named.take() {
                 artist.albums.iter_mut().for_each(|album| album.wanted = named.contains(&album_id(album.number)));
@@ -181,6 +194,10 @@ impl Artist {
     fn record(&self) -> Value {
         json!({ "id": if self.added { self.number } else { 0 }, "artistName": format!("BatchArtist{:02}", self.number - 100), "monitored": true,
             "foreignArtistId": artist_id(self.number), "monitorNewItems": self.new_releases, "metadataProfileId": self.profile })
+    }
+
+    fn wanted(&self) -> Vec<i64> {
+        self.albums.iter().filter(|album| album.wanted).map(|album| album.number).collect()
     }
 
     /// What its profile lists is listed; of what it already had, what is new is wanted if

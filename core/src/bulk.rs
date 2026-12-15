@@ -314,6 +314,8 @@ enum Finished {
     Empty,
     /// Lidarr was at the artist again by the time this had the turn: nothing done yet.
     Busy,
+    /// Marked although Lidarr may undo it: looked at again at the next look.
+    Marked,
 }
 
 /// What the batch has to say to the rest of the app.
@@ -408,6 +410,23 @@ impl crate::lidarr::WayBack for Job {
     }
 }
 
+/// An artist Lidarr has whose albums weren't marked when it was their turn, because what
+/// Lidarr was doing could have undone it. Settling marks them when it is done with the artist.
+/// Only in memory: a batch taken up again asks for them anew.
+#[derive(Debug, Clone, Copy)]
+struct Aside {
+    /// When they are marked whatever Lidarr is doing.
+    until: Instant,
+    /// How often they have been marked since: once, and once more if that was undone.
+    marks: u8,
+}
+
+impl Aside {
+    fn late(self) -> bool {
+        self.until <= Instant::now()
+    }
+}
+
 /// A batch of albums being asked for, and the job that works through it. The app has one.
 pub struct Job {
     batch: Mutex<Batch>,
@@ -424,6 +443,8 @@ pub struct Job {
     /// How many times in a row finishing has found an artist busy again once it had the turn
     /// (`finish`): after `PUT_OFF`, it goes by the look before the turn.
     put_off: Mutex<HashMap<i64, u32>>,
+    /// Artists put aside while asking (`put_aside`).
+    aside: Mutex<HashMap<i64, Aside>>,
     /// Held by whoever writes the batch down, from taking the copy to writing it, so that a
     /// copy taken earlier is never written over one taken later; the batch itself is let go
     /// before the disk is touched (`save`).
@@ -456,6 +477,7 @@ impl Job {
             desk: Box::new(desk),
             turn: Mutex::new(()),
             put_off: Mutex::new(HashMap::new()),
+            aside: Mutex::new(HashMap::new()),
             writing: Mutex::new(()),
         }
     }
@@ -1324,12 +1346,20 @@ impl Job {
                 setup = None;
             }
             let offers: Vec<Offer> = self.with(|batch| places.iter().filter_map(|&at| batch.wants.get(at)?.offer.clone()).collect());
+            // What "Various Artists" already lists and is put aside (`put_aside`).
+            let mut various: Option<(i64, HashSet<String>)> = None;
             if control.is_some() {
                 check_prepared_group(&known, &artist, &offers)?;
                 if artist == VARIOUS && let Some(&number) = known.get(&artist) {
                     let listed = lidarr.listed(number)?;
                     for offer in &offers {
                         checked_release(offer, &listed)?;
+                    }
+                    let unwanted: HashSet<String> = listed.into_iter().filter(|row| !row.wanted && !row.have)
+                        .map(|row| row.album).filter(|album| offers.iter().any(|offer| offer.album == *album)).collect();
+                    if !unwanted.is_empty() && twice(lidarr, || lidarr.mark_at_risk(number))? {
+                        self.put_aside(number);
+                        various = Some((number, unwanted));
                     }
                 }
             }
@@ -1340,12 +1370,17 @@ impl Job {
                 // "Various Artists", which soundtracks are credited to, isn't an artist whose
                 // releases Lidarr can read in: its albums are put there one at a time.
                 _ if artist == VARIOUS => Ok((
-                    0,
+                    various.as_ref().map_or(0, |(number, _)| *number),
                     offers
                         .iter()
-                        .map(|offer| match lidarr.request_placement(offer, self) {
-                            Ok(placed) => Went::Listed { placed },
-                            Err(reason) => Went::Failed(reason.trim_end_matches('.').to_string()),
+                        .map(|offer| {
+                            if various.as_ref().is_some_and(|(_, albums)| albums.contains(&offer.album)) {
+                                return Went::Sent(false);
+                            }
+                            match lidarr.request_placement(offer, self) {
+                                Ok(placed) => Went::Listed { placed },
+                                Err(reason) => Went::Failed(reason.trim_end_matches('.').to_string()),
+                            }
                         })
                         .collect(),
                 )),
@@ -1463,6 +1498,17 @@ impl Job {
         Ok(())
     }
 
+    /// Leaves an artist's marks to settling, which makes them when Lidarr is done with the
+    /// artist; the batch goes on with the others. Waited for as long as settling waits for a
+    /// Lidarr that gets nowhere, and not longer whatever else Lidarr does meanwhile.
+    fn put_aside(&self, artist: i64) {
+        self.aside().entry(artist).or_insert(Aside { until: Instant::now() + STALLED, marks: 0 });
+    }
+
+    fn aside(&self) -> std::sync::MutexGuard<'_, HashMap<i64, Aside>> {
+        self.aside.lock().unwrap_or_else(|stuck| stuck.into_inner())
+    }
+
     /// Asks for releases of an artist Lidarr already has.
     fn ask_known(&self, lidarr: &dyn BulkLidarr, artist: i64, offers: &[Offer], prepared: bool) -> Result<Vec<Went>, PreparedError> {
         let listed = twice(lidarr, || lidarr.listed(artist))?;
@@ -1481,6 +1527,7 @@ impl Job {
         let mut wanted = Vec::new();
         let mut placements = Vec::new();
         let mut went = Vec::new();
+        let mut changed = false;
         for offer in offers {
             went.push(match listed.iter().find(|known| known.album == offer.album) {
                 Some(known) => {
@@ -1505,6 +1552,7 @@ impl Job {
                 } {
                     Ok(Some(_)) => {
                         reading = true;
+                        changed = true;
                         Went::Sent(false)
                     }
                     Ok(None) => Went::Failed(not_listed(offer)),
@@ -1512,6 +1560,15 @@ impl Job {
                 },
                 None => Went::Failed(not_listed(offer)),
             });
+        }
+        // Marked while Lidarr reads the artist in, it would be undone, and nobody would look
+        // again. A change of profile makes Lidarr read them in, if not yet at this moment.
+        if prepared && !wanted.is_empty() && (changed || twice(lidarr, || lidarr.mark_at_risk(artist))?) {
+            self.put_aside(artist);
+            for went in went.iter_mut().filter(|went| matches!(went, Went::Listed { placed: true })) {
+                *went = Went::Sent(false);
+            }
+            return Ok(went);
         }
         // Reading the artist's record and writing it back is a step of its own: another step
         // changing the same record meanwhile would be written over (`WayBack::turn`).
@@ -1650,6 +1707,13 @@ impl Job {
                 Err(reason) => {
                     errors += 1;
                     if errors >= GIVE_UP {
+                        // Whether the mark of one put aside would last can't be told either, and
+                        // that is the question whoever runs the batch has an answer to.
+                        if let Some(&artist) = waiting.iter().find(|artist| self.aside().contains_key(artist)) {
+                            lidarr.mark_at_risk(artist)?;
+                            errors = 0;
+                            continue;
+                        }
                         return Err(reason.into());
                     }
                 }
@@ -1660,17 +1724,23 @@ impl Job {
                         moved = Instant::now();
                     }
                     quiet.retain(|artist, _| !busy.contains(artist));
-                    for &artist in waiting.difference(&busy) {
-                        if quiet.entry(artist).or_insert_with(Instant::now).elapsed() < QUIET {
+                    for &artist in &waiting {
+                        let late = self.aside().get(&artist).is_some_and(|aside| aside.late());
+                        if !late && (busy.contains(&artist) || quiet.entry(artist).or_insert_with(Instant::now).elapsed() < QUIET) {
                             continue;
                         }
                         let given_up = empty.get(&artist).is_some_and(|since| since.elapsed() > NOTHING_LISTED);
                         let finished = if let Some(control) = control {
                             let _turn = prepared_turn(Some(control))?;
                             let artist_id = self.settling_artist(artist, &lidarr.way_back_address())?;
-                            check_current_artist(lidarr, artist_id.as_str(), artist)?;
-                            let protected = control.protected_releases(artist_id.as_str())?;
-                            let result = self.finish(lidarr, artist, given_up, tell, Some(&protected));
+                            let result = match check_current_artist(lidarr, artist_id.as_str(), artist) {
+                                Ok(()) => {
+                                    let protected = control.protected_releases(artist_id.as_str())?;
+                                    self.finish(lidarr, artist, given_up, tell, Some(&protected))
+                                }
+                                Err(PreparedError::Refused(Refusal::SearchAgain)) => self.not_there(lidarr, artist),
+                                Err(reason) => return Err(reason),
+                            };
                             if !matches!(result, Ok(Finished::Busy | Finished::Empty)) {
                                 self.checkpoint(control, artist_id.as_str())?;
                             }
@@ -1679,8 +1749,11 @@ impl Job {
                         } else {
                             self.finish(lidarr, artist, given_up, tell, None)
                         };
+                        if finished.is_ok() {
+                            errors = 0;
+                        }
                         match finished {
-                            Ok(Finished::Done) => moved = Instant::now(),
+                            Ok(Finished::Done | Finished::Marked) => moved = Instant::now(),
                             Ok(Finished::Empty) => {
                                 empty.entry(artist).or_insert_with(Instant::now);
                             }
@@ -1730,6 +1803,32 @@ impl Job {
         })
     }
 
+    /// Puts back what an artist was set to do with new releases, if that was changed.
+    fn put_back(&self, lidarr: &dyn BulkLidarr, artist: i64) -> Result<(), String> {
+        let address = lidarr.way_back_address();
+        if let Some(before) = self.with(|batch| batch.restore.iter().find(|known| known.of(&address, artist)).map(|known| known.before.clone())) {
+            lidarr.set_new_releases(artist, &before)?;
+            self.with(|batch| batch.restore.retain(|known| !known.of(&address, artist)));
+        }
+        Ok(())
+    }
+
+    /// An artist someone has taken out of Lidarr since: what was still waited for of theirs has
+    /// failed, and nothing else. (Whoever runs the batch knows that nothing is to be put back.)
+    fn not_there(&self, lidarr: &dyn BulkLidarr, artist: i64) -> Result<Finished, PreparedError> {
+        let _turn = crate::lidarr::WayBack::turn(self);
+        self.put_back(lidarr, artist)?;
+        self.aside().remove(&artist);
+        self.with(|batch| {
+            for want in batch.wants.iter_mut().filter(|want| want.state == State::Asked && want.lidarr_artist == artist) {
+                want.state = State::Failed;
+                want.reason = Refusal::SearchAgain.sentence(None).trim_end_matches('.').to_string();
+                want.again = true;
+            }
+        });
+        Ok(Finished::Done)
+    }
+
     /// Checks one artist Lidarr has finished reading in.
     fn finish(
         &self, lidarr: &dyn BulkLidarr, artist: i64, given_up: bool, tell: &Tell,
@@ -1743,7 +1842,11 @@ impl Job {
         // but not more than `PUT_OFF` times, or finishing could be put off for ever.
         let put_off = || self.put_off.lock().unwrap_or_else(|stuck| stuck.into_inner());
         let times = put_off().get(&artist).copied().unwrap_or(0);
-        if times < PUT_OFF && lidarr.busy_with(&HashSet::from([artist]))?.contains(&artist) {
+        // One put aside is waited for by time instead.
+        let aside = self.aside().get(&artist).copied();
+        let late = aside.is_some_and(Aside::late);
+        let waits = if aside.is_some() { !late } else { times < PUT_OFF };
+        if waits && lidarr.busy_with(&HashSet::from([artist]))?.contains(&artist) {
             *put_off().entry(artist).or_default() += 1;
             return Ok(Finished::Busy);
         }
@@ -1765,18 +1868,38 @@ impl Job {
             placement.newly_placed().then_some(placement)
         }).collect();
         let wanted: Vec<_> = placements.iter().filter_map(|placement| placement.album_number).collect();
-        lidarr.want_before(artist, &wanted, &|| self.keep_placements(&placements))?;
-        if let Some(before) = self.with(|batch| batch.restore.iter().find(|known| known.of(&lidarr.way_back_address(), artist)).map(|known| known.before.clone())) {
-            lidarr.set_new_releases(artist, &before)?;
-            self.with(|batch| batch.restore.retain(|known| !known.of(&lidarr.way_back_address(), artist)));
+        if protected.is_some() && waits && !wanted.is_empty() && lidarr.mark_at_risk(artist)? {
+            *put_off().entry(artist).or_default() += 1;
+            return Ok(Finished::Busy);
+        }
+        // Marked late, at the risk of it being undone: looked at again before any is said to be
+        // on the list, marked once more if it was, and not a third time.
+        let marks = aside.map_or(0, |aside| aside.marks);
+        let undone = late && marks > 1;
+        if !undone {
+            lidarr.want_before(artist, &wanted, &|| self.keep_placements(&placements))?;
+        }
+        if late && !undone && !wanted.is_empty() {
+            self.aside().entry(artist).and_modify(|aside| aside.marks += 1);
+            return Ok(Finished::Marked);
+        }
+        // The time is up for the marks and for nothing else: what Lidarr doesn't list yet, and the
+        // setting that is off until it does, are seen to as if nothing had been put aside.
+        if !late {
+            self.put_back(lidarr, artist)?;
         }
         put_off().remove(&artist);
+        self.aside().remove(&artist);
         drop(turn);
         let (notes, gone) = self.with(|batch| {
             let (mut notes, mut gone) = (Vec::new(), Vec::new());
             for (at, offer) in &places {
                 let Some(want) = batch.wants.get_mut(*at) else { continue };
-                if let Some(row) = listed.iter().find(|known| known.album == offer.album) {
+                if undone && placements.iter().any(|placement| placement.release == offer.album) {
+                    want.state = State::Failed;
+                    want.reason = crate::lidarr::would_not_keep(offer).trim_end_matches('.').to_string();
+                    want.again = true;
+                } else if let Some(row) = listed.iter().find(|known| known.album == offer.album) {
                     want.placed = placements.iter().any(|placement| placement.release == offer.album)
                         || (!protected.is_some_and(|other| other.contains(&offer.album))
                             && batch.indexed.as_ref().and_then(|index| index.placements.get(at)).is_some_and(|placement| {
@@ -1789,7 +1912,7 @@ impl Job {
                         want.noted = true;
                         notes.push(self.note(want, offer));
                     }
-                } else {
+                } else if !late {
                     want.state = State::Failed;
                     want.reason = not_listed(offer);
                     if want.noted {
@@ -1988,6 +2111,7 @@ mod tests {
                     serde_json::json!([{ "id": album, "foreignAlbumId": mbid(release + 100), "monitored": writes.contains(&album) }])
                 }
                 (path, Method::Get) if path.starts_with("artist/") => serde_json::json!({ "monitored": true }),
+                ("command", Method::Get) => serde_json::json!([]),
                 ("album/monitor", Method::Put(body)) => {
                     let ids: serde_json::Value = serde_json::from_str(body).unwrap();
                     writes.extend(ids["albumIds"].as_array().unwrap().iter().map(|id| id.as_i64().unwrap()));
@@ -2051,6 +2175,365 @@ mod tests {
             }).unwrap();
         });
         assert_eq!(*upstream.writes.lock().unwrap(), [10, 30, 40, 120, 50, 60]);
+    }
+
+    /// A Lidarr with artists 1 to 4 and "Various Artists" (9), two albums each (10 and 11 of
+    /// artist 1), that writes an artist's albums back as they were when it began to read them
+    /// in: what is marked meanwhile is lost (as Lidarr 3.1.6 does it).
+    #[derive(Default)]
+    struct WritesBack(Mutex<WritingBack>);
+
+    #[derive(Default)]
+    struct WritingBack {
+        wanted: BTreeSet<i64>,
+        /// Whom it is reading in (0: everyone, and names nobody), what was wanted then, and
+        /// after how many more looks at its jobs it is done.
+        reading: Option<(i64, BTreeSet<i64>, usize)>,
+        /// A change of profile has it read the artist in, this much later.
+        profile: bool,
+        /// How many looks at its jobs don't show yet that it is to read someone in.
+        unseen: usize,
+        /// How many looks it is before it gets to whom it is to read in: till then that stands in
+        /// its line, and their albums are as they are marked by then.
+        queued: usize,
+        /// What it is set to do with new releases ("none" if empty): those it first lists when
+        /// it has read someone in are wanted with "all".
+        new_releases: String,
+        /// How that was set while someone was still to be read in.
+        set_early: Vec<String>,
+        /// Artists someone has deleted.
+        gone: BTreeSet<i64>,
+        /// Begins to read an artist in again just after their albums have been read here.
+        again: bool,
+        /// How many marks it loses by itself straight away.
+        loses: usize,
+        calls: Vec<String>,
+    }
+
+    impl WritesBack {
+        fn reading(artist: i64, looks: usize) -> Arc<WritesBack> {
+            let at = WritesBack::default();
+            at.0.lock().unwrap().reading = Some((artist, BTreeSet::new(), looks));
+            Arc::new(at)
+        }
+
+        fn wanted(&self) -> Vec<i64> {
+            self.0.lock().unwrap().wanted.iter().copied().collect()
+        }
+
+        fn marks(&self) -> Vec<String> {
+            self.0.lock().unwrap().calls.iter().filter(|call| call.starts_with("PUT album/monitor")).cloned().collect()
+        }
+    }
+
+    impl crate::http::Http for WritesBack {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response, crate::http::Failure> {
+            use crate::http::Method;
+            let path = request.url.strip_prefix("http://lidarr.test/api/v1/").unwrap();
+            let mut now = self.0.lock().unwrap();
+            let call = match request.method {
+                Method::Get => format!("GET {path}"),
+                Method::Post(_) => format!("POST {path}"),
+                Method::Put(body) if path == "album/monitor" => format!("PUT {path} {}", serde_json::from_str::<serde_json::Value>(body).unwrap()["albumIds"]),
+                Method::Put(_) => format!("PUT {path}"),
+            };
+            now.calls.push(call);
+            let id = |artist: i64| if artist == 9 { VARIOUS.to_owned() } else { mbid(artist) };
+            let answer = match (path, request.method) {
+                ("artist", Method::Get) => serde_json::json!((1..=13).filter(|artist| !now.gone.contains(artist))
+                    .map(|artist| serde_json::json!({ "id": artist, "foreignArtistId": id(artist) })).collect::<Vec<_>>()),
+                ("metadataprofile", Method::Get) => {
+                    let profile = |id, kinds: &[&str]| serde_json::json!({ "id": id, "name": if id == 1 { "Standard" } else { "Albums, EPs and singles" }, "primaryAlbumTypes":
+                        kinds.iter().map(|kind| serde_json::json!({ "allowed": true, "albumType": { "name": kind } })).collect::<Vec<_>>() });
+                    serde_json::json!([profile(1, &["Album"]), profile(2, &["Album", "EP", "Single"])])
+                }
+                (path, Method::Get) if path.starts_with("album?artistId=") => {
+                    let artist: i64 = path.strip_prefix("album?artistId=").unwrap().parse().unwrap();
+                    let mut listed = vec![(artist * 10, artist + 100), (artist * 10 + 1, artist + 200)];
+                    if now.profile && now.reading.is_none() { listed.extend([(artist * 10 + 2, artist + 300), (artist * 10 + 3, artist + 400)]); }
+                    let answer = serde_json::json!(listed.iter().map(|(album, release)| serde_json::json!({ "id": album, "foreignAlbumId": mbid(*release), "albumType": "Album", "monitored": now.wanted.contains(album) })).collect::<Vec<_>>());
+                    if now.reading.is_none() && std::mem::take(&mut now.again) {
+                        now.reading = Some((artist, now.wanted.clone(), 3));
+                    }
+                    answer
+                }
+                (path, Method::Get) if path.starts_with("artist/") =>
+                    serde_json::json!({ "monitored": true, "metadataProfileId": if now.profile { 2 } else { 1 },
+                        "monitorNewItems": if now.new_releases.is_empty() { "none" } else { &now.new_releases } }),
+                (path, Method::Put(body)) if path.starts_with("artist/") => {
+                    let set = serde_json::from_str::<serde_json::Value>(body).unwrap()["monitorNewItems"].as_str().unwrap().to_owned();
+                    if now.reading.is_some() { now.set_early.push(set.clone()); }
+                    now.new_releases = set;
+                    if !std::mem::replace(&mut now.profile, true) {
+                        let was = now.wanted.clone();
+                        now.reading = Some((path.strip_prefix("artist/").unwrap().parse().unwrap(), was, 3));
+                    }
+                    serde_json::json!({})
+                }
+                ("album/monitor", Method::Put(body)) => {
+                    let ids: serde_json::Value = serde_json::from_str(body).unwrap();
+                    if now.loses > 0 { now.loses -= 1; } else { now.wanted.extend(ids["albumIds"].as_array().unwrap().iter().map(|id| id.as_i64().unwrap())); }
+                    serde_json::json!({})
+                }
+                ("command", Method::Get) if now.reading.is_some() && now.unseen > 0 => {
+                    now.unseen -= 1;
+                    serde_json::json!([])
+                }
+                ("command", Method::Get) if now.reading.is_some() && now.queued > 0 => {
+                    now.queued -= 1;
+                    let wanted = now.wanted.clone();
+                    let (artist, was, _) = now.reading.as_mut().unwrap();
+                    *was = wanted;
+                    serde_json::json!([{ "id": 1, "name": "RefreshArtist", "status": "queued", "body": { "artistIds": [artist] } }])
+                }
+                ("command", Method::Get) => {
+                    let jobs = match &mut now.reading {
+                        None => serde_json::json!([]),
+                        Some((artist, _, looks)) => {
+                            *looks = looks.saturating_sub(1);
+                            let named = if *artist == 0 { vec![] } else { vec![*artist] };
+                            serde_json::json!([{ "id": 1, "name": "RefreshArtist", "status": "started", "body": { "artistIds": named } }])
+                        }
+                    };
+                    if let Some((artist, was, _)) = now.reading.take_if(|(_, _, looks)| *looks == 0) {
+                        let theirs = |album: &i64| artist == 0 || album / 10 == artist;
+                        now.wanted.retain(|album| !theirs(album) || was.contains(album));
+                        if now.profile && now.new_releases == "all" { now.wanted.extend([artist * 10 + 2, artist * 10 + 3]); }
+                    }
+                    jobs
+                }
+                ("command", Method::Post(_)) => serde_json::json!({}),
+                _ => panic!("unexpected Lidarr call {path}"),
+            };
+            Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer.to_string())))
+        }
+
+        /// (Settling looks every few seconds; here it looks on, and its quiet passes for real.)
+        fn pause(&self, _: Duration) -> Result<(), crate::http::Failure> {
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(())
+        }
+    }
+
+    /// The batch worked through as the server does it, and how its lines ended.
+    fn worked(upstream: &Arc<WritesBack>, batch: &Job, disk: PreparedDisk, seen: &dyn Fn(&[IndexedLine])) -> Vec<(State, bool)> {
+        let turn = Mutex::new(());
+        batch.work_prepared_in_turns(&Lidarr::new(HERE, "key", None, upstream.clone()), &|_| {}, &GroupControl {
+            turn: &turn, disk, access: &|| Ok(()), enter: &|| {}, publish: &|lines| { seen(lines); Ok(()) },
+        }).unwrap();
+        batch.indexed_lines().unwrap().iter().map(|line| (line.state, line.placed)).collect()
+    }
+
+    fn batch_of(wants: Vec<Want>) -> (Job, PreparedDisk) {
+        let disk = PreparedDisk::default();
+        let batch = Job::new(disk.clone());
+        batch.start_indexed(wants).unwrap();
+        (batch, disk)
+    }
+
+    #[test]
+    fn s19h_an_album_of_an_artist_lidarr_is_reading_in_is_marked_when_that_is_done() {
+        for artist in [2, 0] {
+            let upstream = WritesBack::reading(artist, 8);
+            let (batch, disk) = batch_of([1, 2, 3].map(prepared_want).into());
+            let published = Mutex::new(Vec::new());
+            let ends = worked(&upstream, &batch, disk, &|lines| published.lock().unwrap().extend(lines.iter().map(|line| (line.index, line.state))));
+            // Said to be done, and it is.
+            assert_eq!((ends, upstream.wanted()), (vec![(State::Done, true); 3], vec![10, 20, 30]), "read in: {artist}");
+            let published = published.into_inner().unwrap();
+            if artist == 2 {
+                // The others didn't wait for it.
+                assert_eq!(published, [(0, State::Done), (1, State::Asked), (2, State::Done), (1, State::Done)]);
+                assert_eq!(upstream.marks(), ["PUT album/monitor [10]", "PUT album/monitor [30]", "PUT album/monitor [20]"]);
+            } else {
+                assert_eq!(published[..3], [(0, State::Asked), (1, State::Asked), (2, State::Asked)]);
+                assert_eq!(upstream.marks().len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn s19h_with_lidarr_idle_each_artist_costs_one_look_at_its_jobs_and_nothing_else_changes() {
+        let upstream = Arc::new(WritesBack::default());
+        let (batch, disk) = batch_of([1, 2].map(prepared_want).into());
+        assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
+        assert_eq!(upstream.0.lock().unwrap().calls, [
+            "GET artist", "GET album?artistId=1", "GET command", "GET artist/1", "PUT album/monitor [10]", "POST command",
+            "GET artist", "GET album?artistId=2", "GET command", "GET artist/2", "PUT album/monitor [20]", "POST command",
+        ]);
+    }
+
+    #[test]
+    fn s19h_an_album_is_not_marked_while_lidarr_reads_the_artist_in_for_a_single_of_the_same_import() {
+        // Also if Lidarr's jobs don't show it yet when the album's turn comes.
+        for unseen in [0, 1] {
+            let upstream = Arc::new(WritesBack::default());
+            upstream.0.lock().unwrap().unseen = unseen;
+            let mut single = prepared_want(1);
+            single.offer = single.offer.map(|offer| Offer { album: mbid(301), kind: "Single".into(), ..offer });
+            let (batch, disk) = batch_of(vec![prepared_want(1), single]);
+            assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
+            assert_eq!(upstream.wanted(), [10, 12]);
+            assert_eq!(upstream.marks(), ["PUT album/monitor [10,12]"]);
+        }
+    }
+
+    /// Lidarr was done with the artist, and begins again between settling's look and its mark.
+    #[test]
+    fn s19h_an_album_put_aside_waits_for_a_second_reading_that_begins_as_it_is_to_be_marked() {
+        let upstream = WritesBack::reading(1, 3);
+        upstream.0.lock().unwrap().again = true;
+        let (batch, disk) = batch_of([1].map(prepared_want).into());
+        assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true)]);
+        assert!(!upstream.0.lock().unwrap().again, "it never began again");
+        // It gets to the end of what it is doing.
+        let lidarr = Lidarr::new(HERE, "key", None, upstream.clone());
+        while lidarr.mark_at_risk(1).unwrap() {}
+        assert_eq!((upstream.wanted(), upstream.marks().len()), (vec![10], 1));
+    }
+
+    /// An album and a single of one artist, whom Lidarr only gets to long after the album's time
+    /// is up. The album is marked then, and nothing else of theirs is settled with it.
+    #[test]
+    fn s19h_the_time_is_up_for_the_mark_and_for_nothing_else_of_the_artist() {
+        // Their profile is still to be changed for the single, or has been and Lidarr is at it.
+        for changed in [false, true] {
+            let upstream = Arc::new(WritesBack::default());
+            {
+                let mut now = upstream.0.lock().unwrap();
+                now.new_releases = "all".into();
+                now.queued = 9;
+                if changed {
+                    (now.profile, now.new_releases) = (true, "none".into());
+                    now.reading = Some((1, BTreeSet::new(), 3));
+                }
+            }
+            let mut single = prepared_want(1);
+            single.offer = single.offer.map(|offer| Offer { album: mbid(301), kind: "Single".into(), ..offer });
+            let (batch, disk) = batch_of(vec![prepared_want(1), single]);
+            let seen = Mutex::new(Vec::new());
+            let ends = worked(&upstream, &batch, disk, &|lines| {
+                seen.lock().unwrap().push(lines.iter().map(|line| line.state).collect::<Vec<_>>());
+                batch.aside().values_mut().for_each(|aside| aside.until = Instant::now());
+            });
+            let now = upstream.0.lock().unwrap();
+            assert_eq!(ends, [(State::Done, true); 2], "changed before: {changed}");
+            // The album first, with Lidarr still to begin; and it is kept.
+            assert!(seen.into_inner().unwrap().contains(&vec![State::Done, State::Asked]), "changed before: {changed}");
+            assert_eq!(now.wanted, BTreeSet::from([10, 12]), "a single nobody asked for is wanted, or one that was isn't");
+            assert_eq!(now.set_early, [""; 0], "put back before Lidarr has read them in");
+            assert_eq!(now.new_releases, if changed { "none" } else { "all" });
+            assert_eq!(now.calls.iter().filter(|call| call.starts_with("PUT album/monitor")).collect::<Vec<_>>(), ["PUT album/monitor [10]", "PUT album/monitor [12]"]);
+        }
+    }
+
+    /// Someone deletes an artist in Lidarr while the import waits for it: that artist's line
+    /// has failed, and the others go on.
+    #[test]
+    fn s19h_an_artist_deleted_from_lidarr_fails_only_their_own_line() {
+        let upstream = WritesBack::reading(0, 5);
+        let (batch, disk) = batch_of([1, 2, 3].map(prepared_want).into());
+        let ends = worked(&upstream, &batch, disk, &|lines| {
+            if lines.iter().any(|line| line.index == 2) { upstream.0.lock().unwrap().gone.insert(2); }
+        });
+        assert_eq!(ends, [(State::Done, true), (State::Failed, false), (State::Done, true)]);
+        assert_eq!(upstream.wanted(), [10, 30]);
+        let line = &batch.indexed_lines().unwrap()[1];
+        assert_eq!(crate::nexus::requests::refusal_for(&line.reason, line.offer.as_ref()), Refusal::SearchAgain);
+    }
+
+    /// Five in a row end the import: not five artists among many that go well.
+    #[test]
+    fn s19h_lines_that_fail_between_others_that_go_well_do_not_end_the_import() {
+        let artists: Vec<i64> = (1..=8).chain(10..=13).collect();
+        let upstream = Arc::new(RefusesSome { lidarr: WritesBack::reading(0, 13), from: AtomicBool::new(false), seen: AtomicUsize::new(0) });
+        let (batch, disk) = batch_of(artists.iter().copied().map(prepared_want).collect());
+        let turn = Mutex::new(());
+        let result = batch.work_prepared_in_turns(&Lidarr::new(HERE, "key", None, upstream.clone()), &|_| {}, &GroupControl {
+            turn: &turn, disk, access: &|| Ok(()), enter: &|| {},
+            publish: &|lines| {
+                if lines.iter().any(|line| line.index == 11) { upstream.from.store(true, Ordering::SeqCst); }
+                Ok(())
+            },
+        });
+        assert_eq!(result, Ok(()));
+        assert!(batch.indexed_lines().unwrap().iter().all(|line| line.state == State::Done));
+        assert_eq!(upstream.lidarr.wanted(), artists.iter().map(|artist| artist * 10).collect::<Vec<_>>());
+    }
+
+    /// A Lidarr that, once everything has been asked for, refuses every second look at an
+    /// artist's albums, six times in all.
+    struct RefusesSome {
+        lidarr: Arc<WritesBack>,
+        from: AtomicBool,
+        seen: AtomicUsize,
+    }
+
+    impl crate::http::Http for RefusesSome {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response, crate::http::Failure> {
+            if self.from.load(Ordering::SeqCst) && request.url.contains("album?artistId=") {
+                let seen = self.seen.fetch_add(1, Ordering::SeqCst);
+                if seen < 12 && seen.is_multiple_of(2) {
+                    return Ok(crate::http::Response::new(500, Vec::new(), || Ok(String::new())));
+                }
+            }
+            self.lidarr.send(request)
+        }
+
+        fn pause(&self, wait: Duration) -> Result<(), crate::http::Failure> {
+            self.lidarr.pause(wait)
+        }
+    }
+
+    /// An app that works through a batch by itself does as it did.
+    #[test]
+    fn s19h_a_batch_the_server_has_not_prepared_puts_nothing_aside() {
+        let upstream = WritesBack::reading(1, usize::MAX);
+        let batch = Job::new(Nowhere);
+        batch.with(|batch| batch.wants = [1, 2].map(prepared_want).into());
+        batch.ask_all(&Lidarr::new(HERE, "key", None, upstream.clone()), &|_| {}, None).unwrap();
+        assert!(batch.with(|batch| batch.wants.iter().all(|want| want.state == State::Done)));
+        assert_eq!(upstream.0.lock().unwrap().calls, [
+            "GET artist", "GET album?artistId=1", "GET artist/1", "PUT album/monitor [10]", "POST command",
+            "GET album?artistId=2", "GET artist/2", "PUT album/monitor [20]", "POST command",
+        ]);
+    }
+
+    #[test]
+    fn s19h_an_album_by_various_artists_waits_as_well_and_one_lidarr_holds_already_does_not() {
+        let upstream = WritesBack::reading(9, 8);
+        upstream.0.lock().unwrap().wanted.insert(91);
+        upstream.0.lock().unwrap().reading.as_mut().unwrap().1.insert(91);
+        let various = |release| Want { offer: Some(Offer { artist_id: VARIOUS.into(), album: mbid(release), ..Offer::default() }), ..prepared_want(9) };
+        let (batch, disk) = batch_of(vec![various(109), various(209), prepared_want(1)]);
+        let first = Mutex::new(None);
+        let ends = worked(&upstream, &batch, disk, &|lines| {
+            first.lock().unwrap().get_or_insert(lines.iter().map(|line| line.state).collect::<Vec<_>>());
+        });
+        assert_eq!(first.into_inner().unwrap().unwrap(), [State::Asked, State::Done]);
+        assert_eq!(ends, [(State::Done, true), (State::Done, false), (State::Done, true)]);
+        assert_eq!(upstream.wanted(), [10, 90, 91]);
+    }
+
+    /// Lidarr is at something without end: it is marked when the time is up, at the old risk, and
+    /// is done only if Lidarr still has it at the next look. Marked once more, never twice more.
+    #[test]
+    fn s19h_after_its_time_an_album_is_marked_all_the_same_and_looked_at_again() {
+        for (loses, end, marks) in [(0, State::Done, 1), (1, State::Done, 2), (2, State::Failed, 2), (9, State::Failed, 2)] {
+            let upstream = WritesBack::reading(0, usize::MAX);
+            upstream.0.lock().unwrap().loses = loses;
+            let (batch, disk) = batch_of([1].map(prepared_want).into());
+            let ends = worked(&upstream, &batch, disk, &|_| {
+                // Its half hour is over as soon as it has been put aside.
+                batch.aside().values_mut().for_each(|aside| aside.until = Instant::now());
+            });
+            assert_eq!((ends[0].0, upstream.marks().len()), (end, marks), "loses {loses}");
+            assert_eq!(upstream.wanted().is_empty(), end == State::Failed);
+            let line = &batch.indexed_lines().unwrap()[0];
+            if end == State::Failed {
+                assert_eq!(crate::nexus::requests::refusal_for(&line.reason, line.offer.as_ref()), Refusal::WouldNotKeep);
+            }
+        }
     }
 
     #[test]

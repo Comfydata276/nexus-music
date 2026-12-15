@@ -4664,7 +4664,7 @@ fn s19_each_step_of_a_request_and_an_imports_group_is_one_line_that_names_nothin
     assert_eq!(server.done(&member, batch), Completed::Batch);
     let import = taken();
     let shapes: Vec<_> = import.iter().map(|line| shape(line)).collect();
-    let group = |n: u32| ["read artists, ok", "read albums, ok", "read artist, ok", "mark albums, ok", "start search, ok", "all of it, ok"]
+    let group = |n: u32| ["read artists, ok", "read albums, ok", "wait until idle, ok, 1 look", "read artist, ok", "mark albums, ok", "start search, ok", "all of it, ok"]
         .map(|step| format!("group {n} of 2, {step}"));
     let mut expected = vec!["in line, ok".to_owned()];
     expected.extend(["look up, ok", "look up, ok", "all of it, ok"].map(|step| format!("look-ups, {step}")));
