@@ -588,7 +588,17 @@ class Windows:
         field (Escape) before saying so: a Space pressed by a later check must reach the
         player, not be typed into the search."""
         try:
-            self._open_album(album)
+            try:
+                self._open_album(album)
+            except WindowsError as error:
+                # Typed just after a start, while the copy signs in, its first letters can be lost: on 16 Dec
+                # "Long Hours" reached the field as "ours" (the results said "No albums found for “ours”").
+                # A person sees that and types it again; so does the walk, once, and says so.
+                if "among the search results" not in str(error):
+                    raise
+                self.note(f"(search for {album!r} found nothing: typed again)")
+                time.sleep(2)
+                self._open_album(album)
         except WindowsError:
             self.key("Escape", "leave the search")
             raise
