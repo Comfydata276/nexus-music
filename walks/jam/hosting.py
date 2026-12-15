@@ -1699,6 +1699,9 @@ async def a_quarter_hour_of_silence(h):
     past = [row[0] for row in pc.panel()]
     pc.key("Escape")
     h.figures["a quarter hour"] = {"host told (s after the guest)": note, "ended after, s": took, "why": (jo.over or {}).get("why"), "panel": panel[:8], "past": past[:8]}
+    # The guest is told it ended, at fifteen minutes of silence (and not before), and the host is told.
+    same((jo.over or {}).get("why"), "ended", "why the guest was told")
+    assert 15 * 60 - 30 <= took <= 15 * 60 + 60 and note is not None, (took, note)
     return json.dumps(h.figures["a quarter hour"])
 
 
@@ -1729,6 +1732,9 @@ async def twelve_hours_in_four_minutes(h):
         panel = [row[0] for row in pc.panel()]
         h.figures["twelve hours as four minutes"] = {"host told (s after the guest)": note, "ended after, s": took, "why": (jo.over or {}).get("why"), "panel": panel[:8],
                                                     "sounding after": pc.sounding(2), "the panel before": told_before[:10]}
+        # The guest is told it ended at the Jam's time (four minutes here), and the host is told.
+        same((jo.over or {}).get("why"), "ended", "why the guest was told")
+        assert 4 * 60 - 30 <= took <= 4 * 60 + 60 and note is not None, (took, note)
     finally:
         rig.stop_backend(h.run)
         rig.start_backend(h.run)
