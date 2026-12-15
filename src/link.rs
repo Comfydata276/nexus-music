@@ -4016,12 +4016,42 @@ mod tests {
             player.set_queue_cursor(1);
             // (What `delete_queue_row` notes; the press itself goes by `link_press`, which this
             // stand-in has no device for: walked with a second PC.)
-            ctl.queue_deleted.set(true);
+            ctl.note_queue_delete(1);
             assert_eq!(ring().as_deref(), Some("Copper Three"), "before it is taken out");
             paint("Copper Four", &["Copper Two", "Copper Four", "Copper Five"], 15);
             assert_eq!(ring().as_deref(), Some("Copper Four"), "the place is kept for the next");
             paint("Copper Four", &["Copper Two", "Copper Five"], 16);
             assert_eq!(ring(), None, "taken out on another device");
+        });
+    }
+
+    /// C102 item 8: Delete pressed on another device's queue, and that device never answers (it
+    /// went away). What the Delete noted holds for the song it was pressed on only: a later change
+    /// there that takes out another song does not keep the keyboard's place for a song nobody
+    /// chose. On 1e4c3e53 it did, whenever that change came.
+    #[test]
+    fn c102_a_delete_never_answered_keeps_no_place_for_another_song() {
+        with_player_window(|ctl| {
+            let player = ctl.ui.global::<ui::Player>();
+            ctl.ui.global::<ui::App>().set_keys_in_queue(true);
+            ctl.link.steering.set(true);
+            let coming = ["Copper Two", "Copper Three", "Copper Four", "Copper Five"];
+            let ring = || usize::try_from(player.get_queue_cursor()).ok().map(|row| c58_rows(ctl)[row].clone());
+            let paint = |coming: &[&str], generation| c58_paint_full(ctl, &c58_full("Copper One", coming, generation), true, 100);
+            c58_paint_full(ctl, &c58_full("Copper One", &coming, 7), false, 0);
+            // Delete on Copper Three; no answer comes. Down, in the rows still shown.
+            player.set_queue_cursor(1);
+            ctl.note_queue_delete(1);
+            player.set_queue_cursor(2);
+            assert_eq!(ring().as_deref(), Some("Copper Four"));
+            // Much later, Copper Four is taken out there by somebody else.
+            paint(&["Copper Two", "Copper Three", "Copper Five"], 9);
+            assert_eq!(ring(), None, "the place was kept for a song nobody chose");
+            // A Delete that is answered still keeps the place for the next, as C101 made it.
+            player.set_queue_cursor(1);
+            ctl.note_queue_delete(1);
+            paint(&["Copper Two", "Copper Five"], 10);
+            assert_eq!(ring().as_deref(), Some("Copper Five"), "the place is kept for the next");
         });
     }
 

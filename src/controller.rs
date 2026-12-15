@@ -520,8 +520,9 @@ pub struct Controller {
     /// The queue as `show_queue` last had it, from the song that plays: each song's id as a
     /// number, to see where the keyboard's song has gone (C101).
     pub queue_shown: RefCell<Vec<u64>>,
-    /// Delete was pressed on a row of it, and what it is without that song is not shown yet.
-    pub queue_deleted: Cell<bool>,
+    /// Delete was pressed on a row of it, and what it is without that song is not shown yet:
+    /// that song's number, as in `queue_shown` (C102: for that song only).
+    pub queue_deleted: Cell<Option<u64>>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
     /// Which rows of the song list on screen show each song, so one song's rows can be
@@ -803,7 +804,7 @@ impl Controller {
             drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
             queue_shown: RefCell::default(),
-            queue_deleted: Cell::new(false),
+            queue_deleted: Cell::new(None),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
@@ -5045,13 +5046,13 @@ impl Controller {
     /// If the playlist the queue is playing from has gained or lost songs (added from another
     /// page, or on another device), fetches it so the queue can follow.
     fn follow_playing_playlist(self: &Rc<Self>) {
-        let (key, known) = {
+        let (key, known, knows) = {
             let pb = self.playback.borrow();
-            (pb.source.clone(), pb.source_list.len())
+            (pb.source.clone(), pb.source_list.len(), pb.knows_its_list())
         };
         let Some(id) = key.strip_prefix("playlist:").map(str::to_string) else { return };
         // The page on screen looks after itself (see `reload_changed_playlist`).
-        if known == 0 || self.current_route() == Some(Route::Playlist(id.clone())) {
+        if !knows || self.current_route() == Some(Route::Playlist(id.clone())) {
             return;
         }
         let listed = self.playlists.borrow().iter().find(|p| p.id == id).map(|p| p.song_count as usize);

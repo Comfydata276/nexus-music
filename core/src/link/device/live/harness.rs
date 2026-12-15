@@ -2414,28 +2414,21 @@ fn shorten(count: usize, mut actions: Vec<Action>, why: String) -> (Vec<Action>,
     (actions, why)
 }
 
-/// The runs for these seeds; the first failure, shortened, with its seed.
-pub(super) fn search(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Result<usize, String> {
-    search_runs(count, seeds, steps).map(|(runs, _)| runs)
+fn shortened(count: usize, seed: u64, path: Vec<Action>, why: String) -> String {
+    let (actions, why) = shorten(count, path, why);
+    format!("{why}\n  {count} devices, seed {seed}\n  the shortest failing sequence found ({} actions):\n    {}",
+        actions.len(), actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    "))
 }
 
-/// Count runs, and the subset that reach the source-Pause amendment.
-fn search_runs(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Result<(usize, usize), String> {
+/// The runs for these seeds; the first failure, shortened, with its seed.
+pub(super) fn search(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Result<usize, String> {
     let mut runs = 0;
-    let mut paused_gives = 0;
     for seed in seeds {
         let (path, result) = generate(count, seed, steps);
+        result.map_err(|why| shortened(count, seed, path, why))?;
         runs += 1;
-        match result {
-            Ok(amended) => paused_gives += usize::from(amended),
-            Err(why) => {
-                let (actions, why) = shorten(count, path, why);
-                return Err(format!("{why}\n  {count} devices, seed {seed}\n  the shortest failing sequence found ({} actions):\n    {}",
-                    actions.len(), actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    ")));
-            }
-        }
     }
-    Ok((runs, paused_gives))
+    Ok(runs)
 }
 
 fn runs(default: u64) -> u64 {
@@ -2522,30 +2515,231 @@ fn the_live_device_in_one_host_mode_at_random() {
     }
 }
 
+#[derive(Debug)]
+enum RunFailure {
+    Violation(Vec<Action>, String),
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+#[derive(Debug)]
+struct FailedSeed {
+    count: usize,
+    seed: u64,
+    failure: RunFailure,
+}
+
+impl FailedSeed {
+    /// Only the serial winner is replayed. A panic hook may already have printed a
+    /// losing seed, so give the gate reader an explicit result after all joins.
+    fn report(self) -> ! {
+        let Self { count, seed, failure } = self;
+        let payload = match failure {
+            RunFailure::Violation(path, why) => {
+                match std::panic::catch_unwind(|| shortened(count, seed, path, why)) {
+                    Ok(message) => {
+                        eprintln!("\nlong search failure: {count} devices, seed {seed} (violation)");
+                        panic!("{message}");
+                    }
+                    Err(payload) => payload,
+                }
+            }
+            RunFailure::Panic(payload) => payload,
+        };
+        let message = payload.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-string panic payload");
+        eprintln!("\nlong search failure: {count} devices, seed {seed} (panic): {message}");
+        std::panic::resume_unwind(payload)
+    }
+}
+
+struct LongSearch<I> {
+    pending: I,
+    total: usize,
+    paused_gives: usize,
+    failure: Option<FailedSeed>,
+}
+
+impl<I: Iterator> LongSearch<I> {
+    fn new(pending: I) -> Self {
+        Self { pending, total: 0, paused_gives: 0, failure: None }
+    }
+
+    fn claim(&mut self, deadline: Option<std::time::Instant>) -> Option<I::Item> {
+        if self.failure.is_some() || deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return None;
+        }
+        self.pending.next()
+    }
+
+    /// Batches are claimed in serial order. Every earlier seed is already
+    /// finished or in flight, even if the deadline expires before it returns.
+    fn failed(&mut self, failed: FailedSeed) {
+        if self.failure.as_ref().is_none_or(|first| (failed.count, failed.seed) < (first.count, first.seed)) {
+            self.failure = Some(failed);
+        }
+    }
+}
+
+fn long_batches(n: u64) -> impl Iterator<Item = (usize, std::ops::Range<u64>)> {
+    [(2, 100_000u64), (3, 500_000)].into_iter().flat_map(move |(count, base)| {
+        (base..base + n).step_by(100).map(move |start| (count, start..(start + 100).min(base + n)))
+    })
+}
+
+fn long_search(
+    n: u64,
+    workers: usize,
+    deadline: Option<std::time::Instant>,
+    generate: impl Fn(usize, u64, usize) -> (Vec<Action>, Result<bool, String>) + Sync + std::panic::RefUnwindSafe,
+) -> Result<(usize, usize), FailedSeed> {
+    let search = std::sync::Mutex::new(LongSearch::new(long_batches(n)));
+    let worker = || loop {
+        let batch = search.lock().unwrap().claim(deadline);
+        let Some((count, seeds)) = batch else { break };
+        let mut runs = 0;
+        let mut paused_gives = 0;
+        for seed in seeds {
+            let failure = match std::panic::catch_unwind(|| generate(count, seed, 300)) {
+                Ok((_, Ok(amended))) => {
+                    runs += 1;
+                    paused_gives += usize::from(amended);
+                    continue;
+                }
+                Ok((path, Err(why))) => RunFailure::Violation(path, why),
+                Err(payload) => RunFailure::Panic(payload),
+            };
+            search.lock().unwrap().failed(FailedSeed { count, seed, failure });
+            return;
+        }
+        let mut state = search.lock().unwrap();
+        state.total += runs;
+        state.paused_gives += paused_gives;
+    };
+    std::thread::scope(|scope| {
+        // Hold the first claim until the log can say how many workers actually started.
+        let start = search.lock().unwrap();
+        let mut started = 1;
+        for _ in 1..workers {
+            if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, worker) {
+                eprintln!("long search: could not start another worker: {error}");
+                break;
+            }
+            started += 1;
+        }
+        eprintln!("long search workers: {started}");
+        drop(start);
+        worker();
+    });
+    let state = search.into_inner().unwrap();
+    match state.failure {
+        Some(failure) => Err(failure),
+        None => Ok((state.total, state.paused_gives)),
+    }
+}
+
+#[test]
+fn long_search_covers_each_seed_once_and_sums_both_counts() {
+    for n in [0, 1, 251, 20_000] {
+        let expected: Vec<_> = (100_000..100_000 + n).map(|seed| (2, seed))
+            .chain((500_000..500_000 + n).map(|seed| (3, seed))).collect();
+        for (_, seeds) in long_batches(n) {
+            assert!((1..=100).contains(&(seeds.end - seeds.start)));
+        }
+        for workers in [1, 4] {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let totals = long_search(n, workers, None, |count, seed, steps| {
+                assert_eq!(steps, 300);
+                seen.lock().unwrap().push((count, seed));
+                (Vec::new(), Ok(seed % 7 == 0))
+            }).unwrap();
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, expected);
+            assert_eq!(totals, (expected.len(), expected.iter().filter(|(_, seed)| seed % 7 == 0).count()));
+        }
+    }
+}
+
+#[test]
+fn long_search_keeps_the_first_failure_in_seed_order() {
+    let mut state = LongSearch::new(long_batches(200));
+    let (low, first) = state.claim(None).unwrap();
+    let (high, second) = state.claim(None).unwrap();
+    let (third, last) = state.claim(None).unwrap();
+    assert_eq!((first.start, second.start, last.start), (100_000, 100_100, 500_000));
+    state.failed(FailedSeed { count: third, seed: last.start, failure: RunFailure::Violation(Vec::new(), "third".into()) });
+    assert!(state.claim(None).is_none());
+    state.failed(FailedSeed { count: high, seed: second.start, failure: RunFailure::Panic(Box::new("later")) });
+    assert!(state.claim(None).is_none());
+    assert_eq!(state.failure.as_ref().unwrap().seed, 100_100);
+    state.failed(FailedSeed {
+        count: low, seed: first.end - 1, failure: RunFailure::Violation(vec![Action::Rest], "earlier".into()),
+    });
+    assert!(state.claim(None).is_none());
+    let winner = state.failure.unwrap();
+    assert_eq!((winner.count, winner.seed), (2, 100_099));
+    assert!(matches!(winner.failure, RunFailure::Violation(_, _)));
+}
+
+#[test]
+fn long_search_starts_no_batch_after_the_deadline() {
+    let result = long_search(20_000, 4, Some(std::time::Instant::now()), |_, _, _| panic!("started a batch"));
+    assert_eq!(result.unwrap(), (0, 0));
+
+    let mut state = LongSearch::new(long_batches(100));
+    let (count, seeds) = state.claim(None).unwrap();
+    assert!(state.claim(Some(std::time::Instant::now())).is_none());
+    state.failed(FailedSeed { count, seed: seeds.start, failure: RunFailure::Panic(Box::new("outstanding")) });
+    assert_eq!(state.failure.unwrap().seed, 100_000);
+}
+
+#[test]
+fn long_search_stops_at_the_first_bad_seed_in_the_last_batch() {
+    for workers in [1, 4] {
+        let winner = long_search(102, workers, None, |_, seed, _| {
+            let result = if matches!(seed, 500_100 | 500_101) { Err("bad seed".into()) } else { Ok(false) };
+            (vec![Action::Rest], result)
+        }).unwrap_err();
+        assert_eq!((winner.count, winner.seed), (3, 500_100));
+    }
+}
+
+#[test]
+fn long_search_propagates_the_winning_panic() {
+    for workers in [1, 4] {
+        let winner = long_search(200, workers, None, |_, seed, _| {
+            if seed == 100_099 {
+                panic!("generation failed");
+            }
+            (Vec::new(), if seed == 100_100 { Err("later".into()) } else { Ok(false) })
+        }).unwrap_err();
+        assert_eq!((winner.count, winner.seed), (2, 100_099));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| winner.report())).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"generation failed"));
+    }
+}
+
 /// By hand, in a release build: `NEXUS_HARNESS_RUNS` runs for each of two and three devices
-/// (default 5,000), stopping at `NEXUS_HARNESS_SECONDS` (default 900).
+/// (default 5,000), stopping at `NEXUS_HARNESS_SECONDS` (default 900). Set
+/// `NEXUS_HARNESS_SERIAL=1` to run on the calling thread alone.
 #[test]
 #[ignore]
 fn the_live_device_in_one_host_mode_at_random_long() {
     let n = runs(5_000);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(
         std::env::var("NEXUS_HARNESS_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
-    let mut total = 0;
-    let mut paused_gives = 0;
-    for (count, base) in [(2, 100_000u64), (3, 500_000)] {
-        let mut seed = base;
-        while seed < base + n && std::time::Instant::now() < deadline {
-            let end = (seed + 100).min(base + n);
-            match search_runs(count, seed..end, 300) {
-                Ok((runs, amended)) => {
-                    total += runs;
-                    paused_gives += amended;
-                }
-                Err(failure) => panic!("{failure}"),
-            }
-            seed = end;
-        }
-    }
+    let serial = match std::env::var("NEXUS_HARNESS_SERIAL").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => panic!("NEXUS_HARNESS_SERIAL must be 0 or 1"),
+    };
+    let workers = if serial || trace() {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4))
+    };
+    let (total, paused_gives) = long_search(n, workers, Some(deadline), generate)
+        .unwrap_or_else(|failure| failure.report());
     eprintln!("the live device at random: {total} runs of 300 steps, no failure");
     eprintln!("H2 source Pause after a timed-out Give: {paused_gives} runs");
 }
