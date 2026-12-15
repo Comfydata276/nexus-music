@@ -299,9 +299,13 @@ async fn the_page_is_the_same_for_every_jam_and_takes_no_place() {
         let hash = STANDARD.encode(Sha256::digest(inside(&text, tag)));
         assert!(policy.contains(&format!("{rule} 'sha256-{hash}';")), "{rule}: the page has {hash}");
     }
-    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
+    for not in ["http:", "src=", "href=", "url(", "innerHTML", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
         assert!(!text.contains(not), "{not}");
     }
+    // What it keeps, it keeps for the browser under the link alone (J5b fix round 1: the link opened
+    // again in a new tab is the same guest), and for this tab only if the browser will not.
+    assert_eq!(text.matches("localStorage").count(), 1);
+    assert!(text.contains("const SHELF = \"jam \" + location.pathname;"));
     // A preview that fetches it is nobody: no place, and the host hears nothing.
     assert_eq!(rig.jams().totals(), (2, 0));
     assert!(matches!(one.ask(FromHost::Read(app::Ask { ask: 7 })).await, ToHost::Mine(mine) if mine.jam.as_ref().unwrap().people.is_empty()));

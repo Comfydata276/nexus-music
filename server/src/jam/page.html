@@ -24,8 +24,8 @@ h1:focus, h2:focus { outline: none; }
 #said:empty { padding: 0; }
 #said.end { background: none; color: inherit; font-size: 1.35rem; font-weight: 600; margin: 0 auto; max-width: 32rem; padding-top: 3rem; }
 #all { margin: 0 auto; max-width: 32rem; padding: 1rem 1rem 2rem; }
-#door, #jam, #songs, #side { display: grid; gap: 1rem; }
-#door, #jam { margin-top: .75rem; }
+#door, #jam, #songs, #side, #moved { display: grid; gap: 1rem; }
+#door, #jam, #moved { margin-top: .75rem; }
 #door label { font-weight: 600; margin-bottom: -.6rem; }
 section { background: var(--card); border: 1px solid var(--line); border-radius: .9rem; min-width: 0; padding: .85rem; }
 .soft { color: var(--soft); font-size: .9rem; overflow-wrap: anywhere; }
@@ -81,8 +81,12 @@ li > button { flex: none; }
 <p id="rule" class="soft">Up to 24 characters. Any name will do.</p>
 <button id="join" class="main">Join</button>
 <p id="kept" class="soft" hidden>Names and picks are kept in a history.</p>
+<p id="tab" class="soft" hidden>Already joined? Go back to the tab you joined in to keep your name and songs.</p>
 <p class="soft">The host and everyone in the Jam see this name and the songs you pick. Your internet address is seen by whatever carries this page to the host's server, as with any website. The Jam doesn't keep it.</p>
 </form>
+<div id="moved" hidden>
+<button id="take" type="button" class="main">Use this tab</button>
+</div>
 <main id="jam" hidden>
 <section id="playing" aria-labelledby="heard">
 <h2 id="heard">Now playing</h2>
@@ -143,6 +147,7 @@ const OUT = {
   removed: "The host removed you from the Jam.",
   left: "You left the Jam.",
   replaced: "You're in this Jam in another tab.",
+  moved: "This Jam is open in another tab. Tap to use this one.",
   place_gone: "Your place in this Jam was let go while you were away. Join again.",
   lost: "The connection was lost. Join again."
 };
@@ -167,9 +172,9 @@ const CHANGE = {
 };
 
 let socket = null, me = null, proof = null, view = null, art = null;
-let stage = "door";                       // door, joining, in, over
+let stage = "door";                       // door, joining, in, elsewhere, over
 let inside = false;                       // this very line has said welcome
-let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
+let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, hidAt = 0, clock = 0, quiet = 0;
 let heard = 0, beaten = 0, seen = 0, since = 0, cameAt = 0;
 let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
@@ -249,12 +254,14 @@ function mark(it, words, label, off) {
 // ----- What is shown ------------------------------------------------------------------------
 
 function drawStage() {
-  at("door").hidden = stage === "in" || stage === "over" || (stage === "joining" && proof !== null);
+  const aside = stage === "elsewhere";
+  at("door").hidden = stage === "in" || stage === "over" || aside || (stage === "joining" && proof !== null);
   at("jam").hidden = stage !== "in";
+  at("moved").hidden = !aside;
   at("join").disabled = stage === "joining";
-  // With nothing left to do the one sentence is the page.
-  at("top").hidden = stage === "over";
-  at("said").className = stage === "over" ? "end" : "";
+  // With nothing left to do (or one thing) the one sentence is the page.
+  at("top").hidden = stage === "over" || aside;
+  at("said").className = stage === "over" || aside ? "end" : "";
 }
 
 const rows = { picks: new Map(), found: new Map(), people: new Map() };
@@ -395,32 +402,70 @@ function draw() {
 
 // ----- Coming and going ---------------------------------------------------------------------
 
-// What the way back needs, for this tab alone, until it is closed: the proof, and for when the
-// place is gone the name that was typed. A browser may refuse even that.
+// What the way back needs: the proof, and for when the place is gone the name that was typed; and
+// when it was put there, so that nothing is kept for longer than a Jam can last. It is kept for the
+// browser, under the link, so that the link opened again in a new tab is the same guest, and only
+// one tab is that guest at a time. A browser that will not keep it for all its tabs may keep it for
+// this one, and one that keeps nothing leaves it to the page.
+const SHELF = "jam " + location.pathname;
+const usable = storage => {
+  try {
+    const it = storage();
+    it.setItem("jam ?", "");
+    it.removeItem("jam ?");
+    return it;
+  } catch { return null; }
+};
+const shared = usable(() => localStorage), box = shared || usable(() => sessionStorage);
+
+// What is kept for this link, if it is whole and not older than the longest Jam.
+function shelved() {
+  try {
+    const was = JSON.parse(box.getItem(SHELF));
+    if (was && typeof was.name === "string" && (was.proof === null || typeof was.proof === "string") &&
+        typeof was.at === "number" && Math.abs(Date.now() - was.at) <= HELD) return was;
+  } catch { /* as nothing */ }
+  return null;
+}
+
+// Whether what is kept is this tab's to change: it is not once another tab has put its own proof there.
+const ours = () => { const was = shelved(); return !was || was.proof === null || was.proof === proof; };
+
 function keep(value, named) {
+  // A tab that has stood aside, or is about to, takes nothing away from the tab that is the guest.
+  if (value === null && !ours()) return void (proof = value);
   proof = value;
   try {
-    if (value || named) sessionStorage.setItem("jam", JSON.stringify({ path: location.pathname, proof: value, name: at("name").value.trim() }));
-    else sessionStorage.removeItem("jam");
+    if (value || named) box.setItem(SHELF, JSON.stringify({ proof: value, name: at("name").value.trim(), at: Date.now() }));
+    else box.removeItem(SHELF);
   } catch { /* then it is held by the page alone */ }
 }
 
-// Puts the name back in its field, and gives the proof, if there is one.
+// On load: what is too old to be of any Jam goes, this link's or another's, and nothing else is
+// touched. Then the name is put back in its field, and the proof given, if there is one.
 function held() {
   try {
-    const was = JSON.parse(sessionStorage.getItem("jam"));
-    if (!was || was.path !== location.pathname) return null;
-    if (typeof was.name === "string") at("name").value = was.name;
-    return typeof was.proof === "string" ? was.proof : null;
-  } catch { return null; }
+    for (let n = box.length - 1; n >= 0; n--) {
+      const name = box.key(n);
+      if (!name || !name.startsWith("jam /jam/")) continue;
+      let was = null;
+      try { was = JSON.parse(box.getItem(name)); } catch { /* unreadable */ }
+      if (!was || typeof was.at !== "number" || Math.abs(Date.now() - was.at) > HELD || name === SHELF && !shelved()) box.removeItem(name);
+    }
+  } catch { /* nothing can be kept */ }
+  const was = shelved();
+  if (!was) return null;
+  at("name").value = was.name;
+  return was.proof;
 }
 
 function forget() {
   const line = socket;
   [socket, inside] = [null, false];
-  for (const timer of [later, hiding, pump, askLater, reading, ...jobs.map(job => job.wait)]) clearTimeout(timer);
+  // (Being out of sight has its own deadline, which no line's coming or going changes.)
+  for (const timer of [later, pump, askLater, reading, ...jobs.map(job => job.wait)]) clearTimeout(timer);
   clearInterval(clock);
-  [later, hiding, pump, askLater, clock, reading, readFor] = [0, 0, 0, 0, 0, 0, null];
+  [later, pump, askLater, clock, reading, readFor] = [0, 0, 0, 0, 0, null];
   for (const job of jobs) job.wait = 0;
   sending = [];
   if (line && line.readyState < 2) line.close();
@@ -433,7 +478,20 @@ function out(words, over) {
   const lost = words === OUT.place_gone || words === OUT.lost;
   if (me && !lost) at("name").value = "";
   keep(null, lost && proof !== null);
-  stage = over ? "over" : "door";
+  leave(over ? "over" : "door", words);
+}
+
+// Another tab of this browser is the guest now. This one asks for nothing by itself until it is
+// tapped, so that two tabs never pass the place between them; and changes nothing that is kept.
+function aside() {
+  forget();
+  leave("elsewhere", OUT.moved);
+}
+
+function leave(to, words) {
+  stage = to;
+  clearTimeout(hiding);
+  hiding = 0;
   [me, view, art, found, late] = [null, null, null, null, null];
   [want, ask, owed] = ["", null, false];
   jobs = [];
@@ -443,7 +501,7 @@ function out(words, over) {
   draw();
   drawStage();
   say(words, true);
-  at("top").focus();
+  at(to === "elsewhere" ? "take" : "top").focus();
 }
 
 // The line is gone and the place is held: it is asked for again, at first soon, and by each page
@@ -457,7 +515,16 @@ function comeBack(soon) {
   drawStage();
   say("Reconnecting…", true);
   if (document.hidden) return;
-  later = setTimeout(open, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries++, 15000)));
+  later = setTimeout(retry, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries++, 15000)));
+}
+
+// A way back that comes due while nobody looks waits until somebody does; and one that another tab
+// of this browser has taken meanwhile is left to it.
+function retry() {
+  later = 0;
+  if (document.hidden) return;
+  if (!ours()) return aside();
+  open();
 }
 
 function open() {
@@ -501,6 +568,7 @@ function hear(told) {
   if (told.over) {
     const why = told.over.why;
     if (why in ENDS) return out(ENDS[why], true);
+    if (why === "replaced" && shared) return aside();
     if (why === "removed" || why === "left" || why === "replaced") return out(OUT[why]);
     return;
   }
@@ -527,6 +595,8 @@ function refused(why) {
   // Busy says nothing of a place already held: it is asked for again as after any loss.
   if (why === "busy") return socket.close();
   if (why === "unavailable") return out("The Jam has ended, or its link was replaced.", true);
+  // What it had was given up for another tab's newer one.
+  if (!ours()) return aside();
   out(OUT.place_gone);
 }
 
@@ -543,6 +613,8 @@ function welcome(told) {
   drawStage();
   if (first) at("top").focus();
   say(first ? ["You're in as ", own(told.name), "."] : "Connected again.");
+  // In by a line that was opened just before the page was hidden: let go as any hidden page is.
+  if (document.hidden && !hiding) hiding = setTimeout(outOfSight, Math.max(0, (hidAt || Date.now()) + HIDDEN - Date.now()));
   // A change whose answer was lost: one the server never had is said again, with the number it
   // waits for, and of one it had it is asked what became of it.
   if (late && late.n >= told.next) late = null;
@@ -766,9 +838,23 @@ at("door").onsubmit = event => {
     say(name ? "That name is too long. Use 24 characters or fewer." : "Type a name first.", true);
     return at("name").focus();
   }
+  // Another tab of this browser joined since this one was loaded: this is that guest.
+  const was = shelved();
+  if (was && was.proof) proof = was.proof;
   [stage, stale, tries, lost] = ["joining", false, 0, 0];
   drawStage();
   say("Joining…", true);
+  open();
+};
+at("take").onclick = () => {
+  if (stage !== "elsewhere") return;
+  // With what the other tab was last given; or, if it kept nothing, with what this one had, and
+  // the server says what became of it.
+  const was = shelved();
+  if (was && was.proof) proof = was.proof;
+  [stage, stale, tries, lost] = ["joining", false, 0, 0];
+  drawStage();
+  say("Reconnecting…", true);
   open();
 };
 at("search").onsubmit = event => { event.preventDefault(); typed(true); };
@@ -790,23 +876,31 @@ at("leave").onclick = () => {
 // Out of sight it lets go of the line after a little, and its place is held. In sight again it
 // asks for it, if the line it had does not answer.
 function seenAgain() {
+  // Out of sight still (the network came back, say): the half minute runs on.
+  if (document.hidden) return;
   clearTimeout(hiding);
   hiding = 0;
-  if (document.hidden || !proof || (stage !== "in" && stage !== "joining")) return;
+  if (!proof || (stage !== "in" && stage !== "joining")) return;
   // (One it still has is asked within the second, by the clock.)
   if (socket && socket.readyState < 2) return;
   tries = 0;
   comeBack(true);
 }
+function outOfSight() {
+  hiding = 0;
+  if (document.hidden && stage === "in") comeBack(true);
+}
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return seenAgain();
+  hidAt = Date.now();
   clearTimeout(hiding);
-  hiding = setTimeout(() => { if (document.hidden && stage === "in") comeBack(true); }, HIDDEN);
+  hiding = setTimeout(outOfSight, HIDDEN);
 });
 addEventListener("pageshow", event => { if (event.persisted) seenAgain(); });
 addEventListener("online", seenAgain);
 addEventListener("offline", () => { if (stage === "in") comeBack(false); });
 
+at("tab").hidden = shared !== null;
 proof = held();
 if (proof) {
   // The page was loaded again: whoever it was has their place still, or is told.

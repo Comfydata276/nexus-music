@@ -397,10 +397,25 @@ rising sequence of its own.
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
   no box to tick. The line "Names and picks are kept in a history" stands in the
   page, hidden; `door.rs` (`page`) serves it seen for a Jam that keeps one.
-- **What it keeps**: the link's path, the proof and the name that was typed, in the tab's session
-  storage, so that a page the phone has thrown away and loads again is the same guest. No song or
-  search is kept. All of it is taken out at the press of Leave, when the guest is removed, when
-  the Jam ends or its link is replaced, and it is gone with the tab.
+- **What it keeps**: the proof, the name that was typed and when it was put there, in the browser's
+  local storage under `jam <the link's path>`, so that a page the phone has thrown away and loads
+  again, or the link tapped again in a message (which opens a new tab), is the same guest with
+  nothing asked (J5b fix round 1). No song or search is kept. It is taken out at the press of Leave,
+  when the guest is removed, when the Jam ends or its link is replaced, and on load once it is older
+  than the longest Jam can be (12 hours 5 minutes), for any link.
+  - **One tab is the guest.** A newer tab of the same browser takes the place: the server lets the
+    older tab's line go (`over.why` `replaced`), and that tab says "This Jam is open in another tab.
+    Tap to use this one." with one button, "Use this tab", and asks for nothing by itself until it is
+    tapped; a tab whose line was down meanwhile sees that another has put its proof there, and stands
+    aside the same way before it tries again. Two tabs never pass the place between them by
+    themselves, and a tab that has stood aside changes nothing that is kept.
+  - **Whoever uses the browser is that guest.** Anybody who opens the link in the same browser
+    profile while the Jam lasts comes in as that guest, with no name asked: they can add songs as
+    them and take back their waiting ones. A tab kept the same before; now any tab of that browser
+    does, and closing the tab no longer ends it.
+  - **A browser that will not keep it for all its tabs** (some private windows, storage switched
+    off) keeps it for the tab, as before, or for the page alone; and says beside Join "Already
+    joined? Go back to the tab you joined in to keep your name and songs."
 - **Its place let go while it was away** (`place_gone`: the host removed it, or a full Jam gave its
   place to somebody new), and the Jam goes on: it says "Your place in this Jam was let go while you
   were away. Join again.", the proof is taken out, and the name stands in its field, so that coming
@@ -410,7 +425,10 @@ rising sequence of its own.
   seconds after the last word, it says "Reconnecting…", draws nothing on, and calls the song "Was
   playing"; after 10 s without one it opens another line.
 - **Out of sight** for 30 s, once it is in, it lets go of its socket, and its place is held. In
-  sight again it comes back within a second, each page at a moment of its own.
+  sight again it comes back within a second, each page at a moment of its own. The half minute is
+  counted from when it was hidden, whatever the network does meanwhile (`online`, `offline`); a way
+  back that comes due while it is hidden is not taken until it is seen again; and a welcome that
+  comes on a line opened just before it was hidden is let go at the same half minute.
 - **Leave** is leaving at the press, whatever the line is doing: the goodbye is said if the line
   takes it, and nothing of that line is heard any more. If it did not, the server holds the place
   as for one away, and nobody comes for it.
@@ -584,8 +602,9 @@ stopped); a reader before J5b passes it over, and the app reads one that is miss
 not know as null. The words a host reads are decided in one place, `Ending::past` in
 `core/src/nexus/jam/app.rs`: a whole one says nothing but how long it lasted; `quiet`, `twelve_hours`
 and `host_lost`, which the server decides and which are never whole, say "Ended after 15 minutes
-with nothing playing", "Ended after 12 hours" and "Ended when this PC lost its connection"; any other
-that is not whole says "Incomplete", as it may truly lack its end or more.
+with nothing playing", "Ended after 12 hours" and "Ended when the server lost contact with the
+host" (the history is the account's and names no device, so it is never "this PC"); any other that
+is not whole says "Incomplete", as it may truly lack its end or more.
 
 The app offers to delete one only once it has ended. The call itself takes one that is on as well: it
 stays deleted, and nothing more of it is written.
@@ -615,8 +634,9 @@ Jam ends or the link is replaced.
 - A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
   may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
 - **The page shares its origin with the Nexus admin page**, so in one tab the two share their session
-  storage: a fault in either script could read what the other keeps there, the admin's session or
-  a guest's way back. Today neither can be made to: each names its one script by its digest, loads
+  storage, and in the whole browser their local storage: a fault in either script could read what
+  the other keeps there, the admin's session (session storage) or a guest's way back (local
+  storage, in any tab). Today neither can be made to: each names its one script by its digest, loads
   nothing else, and writes what people typed as text alone. Nothing else is ever to be served from
   the public origin, by the server or by the proxy, without reading this first; and an admin opens
   a Jam's link best in another tab than the admin page's.
