@@ -57,7 +57,11 @@ class Phone:
 
     async def says(self, text, seconds=8):
         """The one place that speaks says this."""
-        await self.page.locator("#said").filter(has_text=text).wait_for(timeout=seconds * 1000)
+        try:
+            await self.page.locator("#said").filter(has_text=text).wait_for(timeout=seconds * 1000)
+        except Exception as error:
+            said = await self.page.locator("#said").text_content()
+            raise AssertionError(f"not said in {seconds} s: {text!r}; it says {said!r}") from error
 
     async def so(self, what, test, seconds=8):
         """This comes to be true in the page. (Its policy lets nobody wait in it: it is asked again and again.)"""

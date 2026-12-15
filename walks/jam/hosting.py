@@ -1479,7 +1479,10 @@ async def phones_in_pockets(h):
         seen["its song after 20 min"] = "still waiting, its own" if waiting else "played meanwhile"
         if waiting:
             assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
+        # Its results from twenty minutes ago are still on the page, and too old to add from (the page
+        # says so, and shows them again). A person presses what the new search shows.
         await two.find("lantern")
+        await two.so("the new results", "!document.querySelector('[aria-label=\"Add Glass Meadow\"]')", 10)
         await two.press("Add Glass Lantern")
         await two.says("Added: Glass Lantern")
         await two.look("46-back-after-20-min")
