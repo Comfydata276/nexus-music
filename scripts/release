@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 # Builds the Windows release and publishes it on GitHub, which is where installed copies
 # look for updates. Bump `version` in Cargo.toml, commit and push first.
-# Usage: scripts/release [file with release notes]
+# Usage: scripts/release [--dry-run] [file with release notes]
+#   --dry-run  (I1b) makes every check below, then says what it would build and publish, and
+#              stops: nothing is built, tagged or published.
+# The version must be above every version published so far, Stables and betas alike (I1b): betas
+# are given their numbers at build time (scripts/release-beta) and no longer move Cargo.toml, so
+# a gap in their numbers could otherwise let a Stable go out below a beta, which copies on that
+# beta would never be offered. scripts/test_release.py runs this script whole against stand-ins.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+dry=""
+if [ "${1:-}" = --dry-run ]; then
+  dry=1
+  shift
+fi
 notes="${1:-}"
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -33,6 +44,51 @@ elif [ "$tagged" -ne 2 ]; then
   echo "Couldn't ask GitHub for its tags. Nothing was published." >&2
   exit 1
 fi
+# Above every published version, the latest release and every beta, as the app compares them
+# (numbers, and only tags that read as versions; a draft is not published). The same check as
+# scripts/release-beta's.
+if ! [[ "$version" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
+  echo "The version in Cargo.toml ($version) isn't three plain numbers, so the updater would pass it over." >&2
+  exit 1
+fi
+above() { # <a> <b>: a > b, both three numbers
+  local IFS=. i; local -a a=($1) b=($2)
+  for i in 0 1 2; do
+    if ((10#${a[i]} != 10#${b[i]})); then ((10#${a[i]} > 10#${b[i]})); return; fi
+  done
+  return 1
+}
+if ! listed="$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[] | "\(.tag_name) \(if .draft then "draft" else "-" end)"')"; then
+  echo "Couldn't list the releases on GitHub. Nothing was published." >&2
+  exit 1
+fi
+highest=""
+while read -r found draft; do
+  [ "$draft" != draft ] || continue
+  found="${found#v}"
+  [[ "$found" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || continue
+  if [ -z "$highest" ] || above "$found" "$highest"; then highest="$found"; fi
+done <<<"$listed"
+if [ -n "$highest" ] && ! above "$version" "$highest"; then
+  echo "Version $version isn't above $highest, the highest already published. Bump the version in Cargo.toml." >&2
+  exit 1
+fi
+files=("dist/NexusMusic-Setup-$version.exe" "dist/NexusMusic-$version-portable.exe")
+if [ -n "$notes" ]; then
+  publish=(gh release create "v$version" "${files[@]}" --target "$commit" --title "Nexus Music $version" --notes-file "$notes")
+else
+  publish=(gh release create "v$version" "${files[@]}" --target "$commit" --title "Nexus Music $version" --generate-notes)
+fi
+if [ -n "$dry" ]; then
+  echo "All checks passed for $version at $commit (highest published: ${highest:-none})."
+  echo "Would now run:"
+  echo "  scripts/check"
+  echo "  scripts/dx cargo test --workspace --quiet"
+  echo "  NEXUS_SCCACHE=0 scripts/package-windows"
+  echo "then publish:"
+  printf ' %q' "${publish[@]}"; echo
+  exit 0
+fi
 
 # Nothing is published that doesn't build cleanly and pass its tests.
 scripts/check
@@ -45,9 +101,4 @@ if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$commit" 
   echo "The source changed while the release was being built. Nothing was published." >&2
   exit 1
 fi
-files=("dist/NexusMusic-Setup-$version.exe" "dist/NexusMusic-$version-portable.exe")
-if [ -n "$notes" ]; then
-  gh release create "v$version" "${files[@]}" --target "$commit" --title "Nexus Music $version" --notes-file "$notes"
-else
-  gh release create "v$version" "${files[@]}" --target "$commit" --title "Nexus Music $version" --generate-notes
-fi
+"${publish[@]}"
