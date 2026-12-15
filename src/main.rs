@@ -58,6 +58,8 @@ mod sync;
 mod taskbar;
 mod update;
 mod version;
+// The form is checked by build.rs (which includes this file); in the app only its tests use it.
+#[cfg(test)]
 mod version_form;
 mod ways;
 

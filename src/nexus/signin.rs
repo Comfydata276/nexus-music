@@ -48,7 +48,7 @@ use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, HeldInput, HeldStatus, JournalAccount, JournalDo, Keep, Kept, LineEffect,
     LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapRow, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
 };
-use nexus_core::nexus::proto::{self, Version};
+use nexus_core::nexus::proto;
 use nexus_core::origin::{Address, HandoverSource};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use zeroize::Zeroizing;
@@ -2326,6 +2326,7 @@ fn show(shown: Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_core::nexus::proto::Version;
 
     // C54: one obvious place for the yearly-recap notice. Its row says core's state in the
     // phone's words and opens the form that state names; the notice OK'd at sign-in keeps its
