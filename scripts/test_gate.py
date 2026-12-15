@@ -397,32 +397,81 @@ class Detached(Gate):
 
 class ReleaseBuildWithoutCache(unittest.TestCase):
     """scripts/package-windows (the build step of scripts/release and scripts/release-beta)
-    builds without the shared compile cache, whatever its caller set."""
+    builds without the shared compile cache, whatever its caller set, and (I1) packages only an
+    exe whose version resource says the version it was built as."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="package-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        os.makedirs(os.path.join(self.tmp, "scripts"))
+        shutil.copy2(os.path.join(HERE, "package-windows"), os.path.join(self.tmp, "scripts"))
+        with open(os.path.join(self.tmp, "Cargo.toml"), "w") as f:
+            f.write('[package]\nversion = "9.9.9"\n')
+        # The stand-in build writes an exe whose version strings say what build.rs would: the
+        # version handed into the container (NEXUS_RELEASE_VERSION), else Cargo.toml's; or, to
+        # test the refusal, FAKE_RESOURCE.
+        Gate.write(os.path.join(self.tmp, "scripts", "dx"), """#!/usr/bin/env bash
+cd "$(dirname "$0")/.."
+echo "NEXUS_SCCACHE=${NEXUS_SCCACHE-unset} DX_DOCKER_ARGS=${DX_DOCKER_ARGS-} $*" >> calls.log
+if [ "$1" = cargo ]; then
+  mkdir -p target/x86_64-pc-windows-msvc/release
+  said="$(grep -o 'NEXUS_RELEASE_VERSION=[^ ]*' <<<"${DX_DOCKER_ARGS-}" | cut -d= -f2)"
+  said="${FAKE_RESOURCE:-${said:-9.9.9}}"
+  python3 -I -c 'import sys; open(sys.argv[1], "wb").write(b"MZ" + b"".join((k + "\\0").encode("utf-16-le") + b"\\0\\0" + (sys.argv[2] + "\\0").encode("utf-16-le") for k in ("FileVersion", "ProductVersion")))' \\
+    target/x86_64-pc-windows-msvc/release/nexus-music.exe "$said"
+fi
+""")
+
+    def package(self, *args, **env):
+        p = subprocess.run(["bash", "scripts/package-windows", *args], cwd=self.tmp, capture_output=True, text=True,
+                           env={**os.environ, "NEXUS_SCCACHE": "1", **env}, timeout=30)
+        calls_log = os.path.join(self.tmp, "calls.log")
+        calls = []
+        if os.path.exists(calls_log):
+            with open(calls_log) as f:
+                calls = f.read().splitlines()
+            os.remove(calls_log)
+        return p, calls
 
     def test_the_package_step_runs_every_container_with_the_cache_off(self):
-        tmp = tempfile.mkdtemp(prefix="package-test-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        os.makedirs(os.path.join(tmp, "scripts"))
-        shutil.copy2(os.path.join(HERE, "package-windows"), os.path.join(tmp, "scripts"))
-        with open(os.path.join(tmp, "Cargo.toml"), "w") as f:
-            f.write('[package]\nversion = "9.9.9"\n')
-        Gate.write(os.path.join(tmp, "scripts", "dx"), """#!/usr/bin/env bash
-cd "$(dirname "$0")/.."
-echo "NEXUS_SCCACHE=${NEXUS_SCCACHE-unset} $*" >> calls.log
-if [ "$1" = cargo ]; then mkdir -p target/x86_64-pc-windows-msvc/release && : > target/x86_64-pc-windows-msvc/release/nexus-music.exe; fi
-""")
-        for args in ([], ["--one-host"]):
+        for args in ([], ["--one-host"], ["--version", "0.41.31"], ["--one-host", "--version", "0.41.31"]):
             with self.subTest(args=args):
-                p = subprocess.run(["bash", "scripts/package-windows", *args], cwd=tmp, capture_output=True, text=True,
-                                   env={**os.environ, "NEXUS_SCCACHE": "1"}, timeout=30)
+                p, calls = self.package(*args)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn("The release build does not use the shared compile cache.", p.stdout)
-                with open(os.path.join(tmp, "calls.log")) as f:
-                    calls = f.read().splitlines()
-                os.remove(os.path.join(tmp, "calls.log"))
                 self.assertEqual(len(calls), 2, calls)  # the xwin build, then makensis
-                self.assertTrue(calls[0].startswith("NEXUS_SCCACHE=0 cargo xwin build --release"), calls)
+                self.assertTrue(calls[0].startswith("NEXUS_SCCACHE=0 "), calls)
+                self.assertIn(" cargo xwin build --release", calls[0])
                 self.assertTrue(all(c.startswith("NEXUS_SCCACHE=0 ") for c in calls), calls)
+
+    def test_the_version_is_the_one_given_else_cargo_tomls(self):
+        for args, version in (([], "9.9.9"), (["--version", "0.41.31"], "0.41.31"), (["--one-host", "--version", "1.0.0"], "1.0.0")):
+            with self.subTest(args=args):
+                p, calls = self.package(*args)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                build, installer = calls
+                given = "-e NEXUS_RELEASE_VERSION=" + version
+                self.assertEqual(given in build, version != "9.9.9", build)
+                self.assertIn(f"makensis -V2 -DVERSION={version} installer/nexus-music.nsi", installer)
+                self.assertTrue(os.path.exists(os.path.join(self.tmp, "dist", f"NexusMusic-{version}-portable.exe")))
+                one_host = "-e NEXUS_MUSIC_ONE_HOST=" + ("1" if "--one-host" in args else "0")
+                self.assertTrue(build.split(" cargo ")[0].endswith(one_host), build)
+
+    def test_a_version_in_the_callers_environment_is_not_taken(self):
+        # scripts/release gives no version: a stray variable never makes a Stable another number.
+        p, calls = self.package(NEXUS_RELEASE_VERSION="0.41.99")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("0.41.99", " ".join(calls))
+        self.assertIn("-DVERSION=9.9.9 ", calls[1])
+
+    def test_an_exe_saying_another_version_is_not_packaged(self):
+        for args, wrong in (([], "0.41.30"), (["--version", "0.41.31"], "9.9.9"), (["--version", "0.41.31"], "")):
+            with self.subTest(args=args, wrong=wrong):
+                p, calls = self.package(*args, FAKE_RESOURCE=wrong or "x")
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("Nothing was packaged.", p.stderr)
+                self.assertEqual(len(calls), 1, calls)  # no makensis
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "dist")))
 
 
 class OneGateLock(Gate):
