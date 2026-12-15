@@ -105,8 +105,13 @@ fn an_evening_is_kept_as_it_was() {
     party.join("Ann");
     assert_eq!(party.kept(), ["3 NotBack", "23 Ann joined"]);
     party.host.replace_link(party.rig.now);
-    let kept = party.kept();
-    assert_eq!((&kept[..2], kept.len()), (&["LinkReplaced  by 0 for -".to_owned(), "4 LinkReplaced".to_owned()][..], 1 + PLACES));
+    // Every place there is let go with the link, each by its own number and why: the nineteen
+    // guests who came after Sam (4 to 22) and Ann (23). Sam (3) and those before had gone already.
+    let replaced: Vec<String> = std::iter::once("LinkReplaced  by 0 for -".to_owned())
+        .chain((4..=23).map(|participant| format!("{participant} LinkReplaced")))
+        .collect();
+    assert_eq!(replaced.len(), 1 + PLACES);
+    assert_eq!(party.kept(), replaced);
     let todo = party.host.happened(Event::Pressed, party.rig.now);
     party.perform(todo);
     assert_eq!(party.kept(), ["over Ended"]);

@@ -346,15 +346,16 @@ impl Ending {
     /// as what they were. "Incomplete" is left for a history that may truly lack its end or more:
     /// the app's own end with something of it unwritten (a full disk, the history's limits), data
     /// put back from a copy, a server that stopped before any end was written, and a word this
-    /// version does not know. `device` is the host's own: "this PC", "this phone".
-    pub fn past(ended: Option<Self>, whole: bool, device: &str) -> Option<String> {
+    /// version does not know. The history is the account's and names no device: lost contact is
+    /// said as what the server knows, on whichever device of the account reads it.
+    pub fn past(ended: Option<Self>, whole: bool) -> Option<String> {
         if whole {
             return None;
         }
         Some(match ended {
             Some(Self::Quiet) => format!("Ended after {} minutes with nothing playing", QUIET_MS / MINUTE),
             Some(Self::TwelveHours) => format!("Ended after {} hours", LASTS_MS / (60 * MINUTE)),
-            Some(Self::HostLost) => format!("Ended when {device} lost its connection"),
+            Some(Self::HostLost) => "Ended when the server lost contact with the host".to_owned(),
             _ => "Incomplete".to_owned(),
         })
     }

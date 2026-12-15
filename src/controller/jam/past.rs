@@ -397,7 +397,7 @@ fn row(past: &Past, year: i32) -> ui::PastJam {
     let people = if past.people == 1 { "1 person".to_owned() } else { format!("{} people", past.people) };
     let lasted = length(((past.until_ms - past.started_ms.min(past.until_ms)) / 1_000) as u32);
     let mut about = vec![if past.on { "On now".to_owned() } else { lasted }, people, count(past.songs as u32, "request")];
-    if let Some(ended) = Ending::past(past.ended, past.whole, "this PC").filter(|_| !past.on) {
+    if let Some(ended) = Ending::past(past.ended, past.whole).filter(|_| !past.on) {
         // First: the end of it is what a narrow panel leaves out.
         about.insert(0, ended);
     }
@@ -469,7 +469,7 @@ mod tests {
         for (ended, words) in [
             (Ending::Quiet, "Ended after 15 minutes with nothing playing"),
             (Ending::TwelveHours, "Ended after 12 hours"),
-            (Ending::HostLost, "Ended when this PC lost its connection"),
+            (Ending::HostLost, "Ended when the server lost contact with the host"),
         ] {
             assert_eq!(about(Past { whole: false, ended: Some(ended), ..past() }), format!("{words} · {lasted} · 2 people · 9 requests"));
         }

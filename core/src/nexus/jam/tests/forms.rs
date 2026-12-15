@@ -291,14 +291,15 @@ fn what_ended_a_past_jam_is_read_by_old_and_new() {
 #[test]
 fn how_a_past_jam_ended_is_said() {
     use crate::nexus::jam::app::Ending::{self, *};
-    let said = |ended, whole| Ending::past(ended, whole, "this PC");
+    let said = Ending::past;
     for ended in [Ended, OtherDevice, HostLost, SignedOut, Restored, Left, Car, Quiet, TwelveHours] {
         assert_eq!(said(Some(ended), true), None, "{ended:?}: whole, nothing to say");
     }
     assert_eq!(said(Some(Quiet), false).as_deref(), Some("Ended after 15 minutes with nothing playing"));
     assert_eq!(said(Some(TwelveHours), false).as_deref(), Some("Ended after 12 hours"));
-    assert_eq!(said(Some(HostLost), false).as_deref(), Some("Ended when this PC lost its connection"));
-    assert_eq!(Ending::past(Some(HostLost), false, "this phone").as_deref(), Some("Ended when this phone lost its connection"));
+    // The history is the account's and names no device: read on another PC of the account, or on
+    // the one that hosted, all the server knows is that it lost the host.
+    assert_eq!(said(Some(HostLost), false).as_deref(), Some("Ended when the server lost contact with the host"));
     // The app's own end with something of it unwritten; data put back; a server that stopped; a
     // word unknown: what it says may be missing its end, or more.
     for ended in [Some(Ended), Some(OtherDevice), Some(SignedOut), Some(Left), Some(Car), Some(Restored), Some(Erased), None] {

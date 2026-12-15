@@ -1902,7 +1902,7 @@ async def past_jams_say_how_each_ended(h):
     assert until_true(lambda: pc.says("person"), 10), str([row[0] for row in pc.panel()])   # ("1 request" or "2 requests")
     # The beginnings only: a narrow panel cuts a row's end off with "…".
     wanted = {"quarter hour": "Ended after 15 minutes", "twelve hours": "Ended after 12 hours",
-              "the PC lost": "Ended when this PC lost", "the server restarted": "Incomplete"}
+              "the PC lost": "Ended when the server lost contact", "the server restarted": "Incomplete"}
     rows, found = {}, {}
     for size in ((820, 560), (1143, 746)):
         pc.resize(*size)
