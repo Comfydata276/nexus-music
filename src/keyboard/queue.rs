@@ -521,12 +521,13 @@ fn a_queue_held_just_now_keeps_the_keys_and_the_playlist_behind_it_its_songs() {
 /// C102 item 6: at 820x560 the search's list lies over the open queue. A press while it is up
 /// picks a suggestion or puts the list away, and reaches neither list beneath it, so it leaves
 /// the keys where they were. On 1e4c3e53 a press on a suggestion's right-hand part counted as
-/// "the queue, on no row", and on its left-hand part as the page.
+/// "the queue, on no row", and on its left-hand part as the page. (Fix round 1, should-know 4:
+/// x = 600, which at 820 is over both the list and the queue, and the row each press chose.)
 #[test]
 fn a_press_on_the_search_s_list_leaves_the_keys_where_they_were() {
     let _loop = crate::controller::test_loop::take();
     for size in SIZES {
-        for (keys_in_queue, x) in [(false, size.0 - 120.0), (true, size.0 * 0.4), (false, size.0 * 0.4)] {
+        for (keys_in_queue, x) in [(false, size.0 - 120.0), (true, size.0 * 0.4), (false, size.0 * 0.4), (true, 600.0), (false, 600.0)] {
             let both = Both::new("nexus-queue-search", size, "ABC", 0);
             if keys_in_queue { both.click_row(1); }
             let search = both.shown.ctl.ui.global::<ui::Search>();
@@ -541,6 +542,11 @@ fn a_press_on_the_search_s_list_leaves_the_keys_where_they_were() {
             let before = (both.app().get_keys_in_queue(), both.ring());
             both.click(x, 146.0);
             assert_eq!((both.app().get_keys_in_queue(), both.ring()), before, "{size:?} at {x}: {keys_in_queue}");
+            // Beside the list (x = width - 120) the press puts it away and picks nothing; on it,
+            // the press picks the row under it, the second ("Hour Four"), at 820 over the queue.
+            let beside = x == size.0 - 120.0;
+            let chose = if beside { vec![] } else { vec![1] };
+            assert_eq!((picked.take(), search.get_open()), (chose, !beside), "{size:?} at {x}: what the press chose");
         }
     }
 }
