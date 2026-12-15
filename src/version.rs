@@ -22,20 +22,18 @@ pub fn proto() -> nexus_core::nexus::proto::Version {
 mod tests {
     use super::*;
 
-    /// A developer's plain build, the tests and the gate: `Cargo.toml`'s version, as before.
+    /// A version given at build time is the app's version, else `Cargo.toml`'s (a developer's
+    /// plain build, the tests and the gate). The choice `build.rs` makes is checked in every run,
+    /// whatever this build was given (I1b: before, the given half checked nothing unless the tests
+    /// were built with a version); and this build is the choice made from what it was given.
     #[test]
-    fn a_build_given_no_version_is_cargo_tomls() {
-        if option_env!("NEXUS_RELEASE_VERSION").unwrap_or("").is_empty() {
-            assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
-        }
-    }
-
-    /// A build given a version is that version (run with NEXUS_RELEASE_VERSION set to check).
-    #[test]
-    fn a_build_given_a_version_is_that_version() {
-        if let Some(given) = option_env!("NEXUS_RELEASE_VERSION").filter(|given| !given.is_empty()) {
-            assert_eq!(VERSION, given);
-        }
+    fn a_version_given_at_build_time_is_chosen_over_cargo_tomls() {
+        use crate::version_form::chosen;
+        assert_eq!(chosen(Some("0.41.99"), "0.41.30"), "0.41.99");
+        assert_eq!(chosen(Some("0.41.30"), "0.42.0"), "0.41.30", "a given version may be below Cargo.toml's");
+        assert_eq!(chosen(None, "0.41.30"), "0.41.30");
+        assert_eq!(chosen(Some(""), "0.41.30"), "0.41.30", "given empty is not given");
+        assert_eq!(VERSION, chosen(option_env!("NEXUS_RELEASE_VERSION"), env!("CARGO_PKG_VERSION")));
     }
 
     /// Nothing in the app reads the crate's version itself: every place reads [VERSION] (or the
