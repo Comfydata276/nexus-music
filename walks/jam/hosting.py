@@ -1521,6 +1521,7 @@ async def phones_in_pockets(h):
         def numbers(name):
             """The participant numbers another guest sees for `name`."""
             return [who["participant"] for who in jo.view["people"] if who["name"] == name]
+        bram_added = time.monotonic()
         await until("both phones among the people", lambda: numbers("Ottoline") and numbers("Bram"), 10)
         member = {"Ottoline": numbers("Ottoline"), "Bram": numbers("Bram")}
         assert all(len(each) == 1 for each in member.values()), member
@@ -1571,7 +1572,11 @@ async def phones_in_pockets(h):
         seen["one membership each across the returns"] = member
         kept_now = people_kept(h.run)
         assert [row[0] for row in kept_now].count("Bram") == 1, ("one Bram in the history", kept_now)
-        # Its song is still waiting (Jo's sixteen minutes are ahead of it), and it is its own to take back.
+        # Its song is still waiting, and it is its own to take back. Jo's forty minutes of music are ahead of it:
+        # what counts is the music played since it was asked for, not the walk's twenty minutes (the rig plays
+        # faster than its clock). Past forty minutes of music it has had its turn and the walk proves nothing.
+        music = seen["music played since Bram's song was asked for, s"] = pc.sound.played(bram_added)
+        assert music < 40 * 60, f"KIT, not the app: {music} s of music played since Bram's song was asked for, more than Jo's 2400 s ahead of it"
         assert await two.page.locator("#picks li").filter(has_text="Glass Harbour").count() == 1, "its song is not waiting after 20 min"
         assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
         await two.press("Take back Glass Harbour")

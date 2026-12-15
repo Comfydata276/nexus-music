@@ -138,6 +138,11 @@ class Sound(threading.Thread):
             return None
         return titles.pop()
 
+    def played(self, since):
+        """Seconds of music the copy has written while sounding since `since` (the walk's monotonic clock):
+        what a song's place in the queue depends on, where the walk's own clock does not (see `pace`)."""
+        return round(sum(s[1] for s in self.samples if s[0] > since and s[2] > 1e-3) / self.RATE)
+
     def pace(self, seconds=30):
         """How fast the copy plays against the walk's clock: the frames written while it sounded over the
         last `seconds`, against 48,000 a second (1.0 is real time), or None with too little to go on. The
@@ -692,7 +697,9 @@ def wait_for(test, seconds, step=0.3):
 
 
 # Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf). The null slave
-# keeps no clock: songs run about 1.5 times as fast as the walk's clock (`Sound.pace` says how fast).
+# keeps no clock (ten seconds of sound go into it in 3 ms: aplay in this image, 16 Dec), so only Wine's own
+# timer paces the copy, and songs run about 1.5 times as fast as the walk's clock (`Sound.pace` says how
+# fast). A walk that counts on what is still to play measures music played (`Sound.played`), not its clock.
 ALSA = """pcm.walk_file {
     type file
     slave.pcm "null"
