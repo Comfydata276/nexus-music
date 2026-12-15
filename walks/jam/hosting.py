@@ -2081,7 +2081,13 @@ async def past_jams_say_how_each_ended(h):
                 h.picture(pc, f"95-past-jams-{size[0]}-{step}")
             texts = [row[0] for row in now]
             if texts == last:
-                break
+                # At the end of what is loaded: twenty to a page (JAMS_PAGE), and "Show more" for the rest, which a
+                # person presses (16 Dec: a full pass leaves about thirty).
+                if not pc.says("Show more"):
+                    break
+                pc.press("Show more")
+                assert until_true(lambda: not pc.says("Reading"), 10), "more Jams not read in 10 s"
+                pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2))
             last = texts
             pc.cmd("xdotool", "click", "--repeat", "2", "5")
             await asyncio.sleep(0.6)
