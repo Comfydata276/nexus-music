@@ -391,6 +391,11 @@ export component MainWindow inherits Window {
     property <length> bar-height: 84px;
     property <length> strip-height: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px;
     property <length> foot-height: max(self.strip-height, self.jam-on ? 22px : 0px);
+    // C102 fix round 1: the queue is there but can't be used just now: a panel over it, or
+    // another device's queue while that device is away or its rows are awaited (dimmed). A key
+    // that moves stays the queue's then, and does nothing (`Keys::before_a_move`).
+    property <bool> queue-held: Linked.open || self.jam-open || (App.queue-tab == 0 && (Linked.stale || (Linked.one-host && Linked.dimmed)
+        || Linked.awaiting-full || Linked.partial || Linked.rows-held));
     property <bool> queue-usable: !Linked.open && !self.jam-open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     // The account in use, as one value: a change to it is called out after the Rust side has
     // finished publishing it.
@@ -699,10 +704,10 @@ export component MainWindow inherits Window {
             }
             // The keys are the queue's but it has nothing to move through (its last song plays,
             // or "Recently played" is shown): a move is the page's, and the keys go with it
-            // (C102; the rule is core's `Keys::before_a_move`).
+            // (C102; the rule is core's `Keys::before_a_move`). Not while it is held just now.
             if App.keys-in-queue && !Menu.open && (event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.PageDown
                 || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End) {
-                App.move-comes(root.queue-usable, App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist);
+                App.move-comes(root.queue-usable, root.queue-held, App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist);
             }
             if !App.keys-in-queue && (App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist) {
                 if event.text == Key.DownArrow {

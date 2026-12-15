@@ -481,6 +481,43 @@ fn with_nothing_in_the_queue_to_move_through_the_arrows_are_the_page_s() {
     }
 }
 
+/// C102 fix round 1: another device's queue painted dimmed (that device asleep or its link
+/// lost, or its rows awaited) is there but can't be used just now. With the keys in it (pressed
+/// before, or on a dimmed row), Down, Delete and Return take nothing from the playlist behind it,
+/// as on C101; once the device is back, Down moves in its queue again.
+#[test]
+fn a_queue_held_just_now_keeps_the_keys_and_the_playlist_behind_it_its_songs() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        for (held, clicked_after) in [("dimmed", false), ("dimmed", true), ("rows awaited", false), ("stale", false)] {
+            // (Rows awaited: the other device's rows haven't come; none are painted.)
+            let coming = if held == "rows awaited" { "" } else { "ABC" };
+            let both = Both::new("nexus-queue-held", size, coming, 0);
+            let linked = both.shown.ctl.ui.global::<ui::Linked>();
+            let hold = |on: bool| match held {
+                "dimmed" => { linked.set_one_host(on); linked.set_dimmed(on); }
+                "rows awaited" => linked.set_awaiting_full(on),
+                _ => linked.set_stale(on),
+            };
+            if !clicked_after { both.click_row(0); }
+            hold(true);
+            if clicked_after { both.click_row(0); }
+            assert!(both.app().get_keys_in_queue(), "{size:?} {held}: the keys are the queue's");
+            for key in [Key::DownArrow, Key::Delete, Key::Return, Key::End, Key::Delete] { both.shown.key(key); }
+            assert_eq!((both.page_did(), both.app().get_keys_in_queue(), both.coming()), (vec![], true, coming.to_string()),
+                "{size:?} {held} (clicked after: {clicked_after}): nothing left the playlist or the queue");
+            hold(false);
+            both.shown.key(Key::DownArrow);
+            if coming.is_empty() {
+                // Its view came with nothing to come: a move is the page's (item 4).
+                assert_eq!((both.page_did(), both.app().get_keys_in_queue()), (vec!["move 1".to_string()], false), "{size:?} {held}: back");
+            } else {
+                assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("B")), "{size:?} {held}: back, Down is the queue's");
+            }
+        }
+    }
+}
+
 /// C102 item 6: at 820x560 the search's list lies over the open queue. A press while it is up
 /// picks a suggestion or puts the list away, and reaches neither list beneath it, so it leaves
 /// the keys where they were. On 1e4c3e53 a press on a suggestion's right-hand part counted as

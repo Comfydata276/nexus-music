@@ -119,9 +119,11 @@ thread_local! {
 pub fn install(ui: &ui::MainWindow) {
     let app = ui.global::<ui::App>();
     let window = ui.as_weak();
-    app.on_move_comes(move |queue_has_rows, page_has_list| {
+    app.on_move_comes(move |queue_has_rows, queue_held, page_has_list| {
         let Some(ui) = window.upgrade() else { return };
-        keys_become(&ui, |keys| keys.before_a_move(queue_has_rows, page_has_list));
+        use nexus_core::queue_keys::QueueForMoves;
+        let queue = if queue_has_rows { QueueForMoves::Rows } else if queue_held { QueueForMoves::Held } else { QueueForMoves::Nothing };
+        keys_become(&ui, |keys| keys.before_a_move(queue, page_has_list));
     });
     app.on_key_past_menu(|text, control, alt| nexus_core::queue_keys::past_a_menu(named(&text), control, alt));
     app.on_notice_scrolled(|text, top, shown, whole| nexus_core::queue_keys::notice_scrolled(named(&text), top, shown, whole));

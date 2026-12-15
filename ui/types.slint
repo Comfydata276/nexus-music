@@ -286,8 +286,9 @@ export global App {
     // The arrow keys act on the queue panel instead of the page: after a press in it, or the key
     // that flips (src/keyboard.rs).
     in-out property <bool> keys-in-queue;
-    // A key that moves through a list is about to act (src/keyboard.rs, C102).
-    callback move-comes(queue-has-rows: bool, page-has-list: bool);
+    // A key that moves through a list is about to act (src/keyboard.rs, C102). `queue-held`:
+    // the queue is there but can't be used just now (fix round 1).
+    callback move-comes(queue-has-rows: bool, queue-held: bool, page-has-list: bool);
     // Whether a key pressed while a menu is open goes past it (src/keyboard.rs, C102).
     pure callback key-past-menu(text: string, control: bool, alt: bool) -> bool;
     // Where a notice's words stand after a key: how far down they are scrolled (src/keyboard.rs,

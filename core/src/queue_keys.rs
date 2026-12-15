@@ -37,11 +37,24 @@ impl Keys {
     /// A key that moves through a list (an arrow, Page Up or Down, Home, End) is about to
     /// come. While the keys are the queue's but it has nothing to move through (its last song
     /// plays, or "Recently played" is shown), it is the page's, and the keys go with it, as if
-    /// the page had been pressed (C102). `queue_has_rows`: the queue has songs coming that the
-    /// keys can take; `page_has_list`: the page is one with songs to move through.
-    pub fn before_a_move(self, queue_has_rows: bool, page_has_list: bool) -> Keys {
-        if self.in_queue && !queue_has_rows && page_has_list { self.after(Pressed::Page) } else { self }
+    /// the page had been pressed (C102). A queue that is there but can't be used just now
+    /// ([`QueueForMoves::Held`]) keeps the keys, and the move does nothing (C102 fix round 1).
+    /// `page_has_list`: the page is one with songs to move through.
+    pub fn before_a_move(self, queue: QueueForMoves, page_has_list: bool) -> Keys {
+        if self.in_queue && queue == QueueForMoves::Nothing && page_has_list { self.after(Pressed::Page) } else { self }
     }
+}
+
+/// What the queue has for a key that moves, for [`Keys::before_a_move`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueForMoves {
+    /// Songs coming that the keys can take.
+    Rows,
+    /// Nothing to move through: its last song plays, or "Recently played" is shown.
+    Nothing,
+    /// There, but not usable just now: another device's queue while that device is away or
+    /// its rows are awaited, or a panel (Connect, a Jam) over it. Its rows may be painted dimmed.
+    Held,
 }
 
 /// A key as the window names it, for [`past_a_menu`].
@@ -161,17 +174,30 @@ mod tests {
     /// C102 item 4: with nothing in the queue for them, a key that moves is the page's.
     #[test]
     fn a_move_with_nothing_in_the_queue_for_it_is_the_page_s() {
+        use QueueForMoves::*;
         let (page, queue) = (Keys { in_queue: false, row: Some(3) }, Keys { in_queue: true, row: Some(3) });
         // Nothing coming, or "Recently played" shown: to the page, the row kept for Tab / F6.
-        assert_eq!(queue.before_a_move(false, true), page);
-        assert_eq!(Keys { in_queue: true, row: None }.before_a_move(false, true), Keys { in_queue: false, row: None });
+        assert_eq!(queue.before_a_move(Nothing, true), page);
+        assert_eq!(Keys { in_queue: true, row: None }.before_a_move(Nothing, true), Keys { in_queue: false, row: None });
         // Songs to move through: the queue's, as before.
-        assert_eq!(queue.before_a_move(true, true), queue);
+        assert_eq!(queue.before_a_move(Rows, true), queue);
         // A page with no list to move in: nothing changes.
-        assert_eq!(queue.before_a_move(false, false), queue);
+        assert_eq!(queue.before_a_move(Nothing, false), queue);
         // The page's already: it stays so.
-        for (rows, list) in [(true, true), (false, true), (true, false), (false, false)] {
-            assert_eq!(page.before_a_move(rows, list), page);
+        for rows in [Rows, Nothing, Held] {
+            for list in [true, false] { assert_eq!(page.before_a_move(rows, list), page); }
+        }
+    }
+
+    /// C102 fix round 1: a queue that is there but can't be used just now (another device's,
+    /// painted dimmed while that device sleeps or its rows are awaited) keeps the keys: the
+    /// move does nothing, as on C101, so a Delete after it takes nothing from the page.
+    #[test]
+    fn a_move_in_a_queue_held_just_now_stays_the_queue_s() {
+        for keys in [Keys { in_queue: true, row: Some(2) }, Keys { in_queue: true, row: None }] {
+            for list in [true, false] {
+                assert_eq!(keys.before_a_move(QueueForMoves::Held, list), keys);
+            }
         }
     }
 
