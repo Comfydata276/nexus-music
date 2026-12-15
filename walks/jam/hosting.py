@@ -1635,8 +1635,11 @@ async def phones_in_pockets(h):
     seen["the history of the phones' songs"] = [row[:4] for row in events if row[3] in ("Glass Meadow", "Glass Harbour")]
     played = [row for row in events if row[0] == "played"]
     seen["played while the phones were away"] = [row[3] for row in played]
-    # (A ten-minute song in about 400 s of the walk's clock is the rig's pace, not the product's.)
-    seen["seconds between songs played"] = [round((b[4] - a[4]) / 1000) for a, b in zip(played, played[1:])]
+    # Each song played, with the walk's seconds to the next one played and its own length: at the rig's pace
+    # a ten-minute song takes about 400 s (README, "Windows' sound file"), and every one must have taken its
+    # full length, whichever end of it the history notes.
+    seen["played, s to the next, its length"] = [[a[3], round((b[4] - a[4]) / 1000), {song["title"]: song["seconds"] for song in library.songs()}.get(a[3])]
+                                                  for a, b in zip(played, played[1:])]
     same(seen["the history of the phones' songs"], [["added", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
                                                      ["added", member["Bram"][0], member["Bram"][0], "Glass Harbour"],
                                                      ["withdrawn", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
