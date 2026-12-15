@@ -4302,3 +4302,53 @@ fn c102_undo_on_the_playing_playlist_brings_back_what_was_to_come_and_the_playin
     put_back("all put back");
     assert_eq!(queue(), before, "all put back: what was to come is to come again");
 }
+
+/// C102 fix round 2, must-fix 1: Repeat one on, the song that plays taken off the playlist, and
+/// it starts again (the same entry, a new play); then Undo: it is listed once, what was to come
+/// is to come. On 35f67522 the restart dropped where it stood, and the put-back copy joined the
+/// queue as a second "birch".
+#[test]
+fn c102_repeat_one_keeps_where_the_playing_song_stood_through_its_restart() {
+    const ALL: [&str; 3] = ["alder", "birch", "cedar"];
+    let rig = Rig::new(&[], &ALL);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &ALL);
+    {
+        let view = ctl.order_for(key, &ctl.page.borrow().songs);
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = view.iter().map(|&at| song(ALL[at])).collect();
+        playback.origins = view.iter().map(|&at| Some(at)).collect();
+        playback.order = (0..ALL.len()).collect();
+        playback.cursor = playback.queue.iter().position(|song| song.id == "birch").unwrap();
+        playback.source = key.into();
+        playback.source_list = ids(&ALL);
+        playback.repeat = 2;
+        playback.current_token = 7;
+    }
+    let queue = || {
+        let playback = ctl.playback.borrow();
+        let names: Vec<String> = playback.order.iter().enumerate().map(|(at, &entry)| {
+            let id = &playback.queue[entry].id;
+            if at == playback.cursor { format!("[{id}]") } else { id.clone() }
+        }).collect();
+        names.join(" ")
+    };
+    let before = queue();
+    assert_eq!(before, "cedar [birch] alder");
+    ctl.clear_selection();
+    ctl.track_clicked(rig.row_of("birch"), false, false);
+    ctl.remove_selection();
+    rig.until("birch taken off", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(queue(), before, "taken off: it still plays");
+    // The song ends; Repeat one starts the same entry again.
+    let turn = ctl.playback.borrow().turn;
+    ctl.on_engine_event(crate::audio::engine::Event::Finished);
+    assert_eq!((queue(), ctl.playback.borrow().turn), (before.clone(), turn + 1), "started again: a new play of the same entry");
+    ctl.undo_last();
+    rig.until("birch put back", |_| rig.lib().playlist == ids(&ALL));
+    rig.until("shown again", |_| rig.shown() == ids(&ALL));
+    rig.settle();
+    assert_eq!(queue(), before, "put back after the restart: birch once");
+}

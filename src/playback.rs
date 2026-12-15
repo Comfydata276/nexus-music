@@ -74,6 +74,8 @@ pub struct Playback {
     pub(crate) source_list_emptied: bool,
     /// Where the song that plays stood on its list once it left it while playing, for that
     /// play only (the `turn` it was noted at); nothing stored (C102 fix round 1, `follow_list`).
+    /// The same entry starting again (Repeat one) is the same song in the same place: it keeps
+    /// it (`same_entry_again`, fix round 2).
     pub(crate) lost_place: Option<(u64, nexus_core::queue::LostPlace)>,
     pub shuffle: bool,
     pub repeat: u8,
@@ -85,7 +87,7 @@ pub struct Playback {
     pub(crate) turn: u64,
     token_counter: u64,
     /// Engine token of the current track; 0 when the engine has nothing loaded.
-    current_token: u64,
+    pub(crate) current_token: u64,
     next_token: u64,
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
@@ -223,6 +225,16 @@ impl Playback {
     /// Where the current track sits in the list of the page it was played from.
     pub fn current_origin(&self) -> Option<usize> {
         self.order.get(self.cursor).and_then(|&i| self.origins.get(i).copied().flatten())
+    }
+
+    /// The entry that plays is about to start again (Repeat one, say): where it stood on its
+    /// list goes with it into the turn about to begin (C102 fix round 2).
+    fn same_entry_again(&mut self) {
+        if let Some((noted, _)) = &mut self.lost_place
+            && *noted == self.turn
+        {
+            *noted += 1;
+        }
     }
 
     /// The track that follows when the current one ends by itself.
@@ -1524,6 +1536,9 @@ impl Controller {
                         // The engine rolled into the next track by itself.
                         journal::stop(Stopped::Finished);
                         self.came_in(Who::Nobody, What::Playing);
+                        if pb.next_cursor == pb.cursor {
+                            pb.same_entry_again();
+                        }
                         pb.cursor = pb.next_cursor;
                         pb.turn += 1;
                         pb.current_token = token;
@@ -1598,6 +1613,9 @@ impl Controller {
                     let radio = pb.current().is_some_and(|s| !s.radio_url.is_empty());
                     match pb.following() {
                         Some(cursor) => {
+                            if cursor == pb.cursor {
+                                pb.same_entry_again();
+                            }
                             pb.cursor = cursor;
                             journal::beginning(pb.journal_next());
                             true
