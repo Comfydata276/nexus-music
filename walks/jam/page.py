@@ -81,12 +81,16 @@ class Phone:
     async def press(self, name, nth=0):
         await self.page.get_by_role("button", name=name).nth(nth).click()
 
-    async def look(self, name, whole=False):
+    async def look(self, name, whole=False, baseline=False):
         wide = await self.page.evaluate("document.documentElement.scrollWidth > document.documentElement.clientWidth")
         assert not wide, f"{name}: the page is wider than the phone"
         # Everything to press is big enough for a thumb.
         small = await self.page.evaluate("[...document.querySelectorAll('button, input')].filter(it => it.offsetParent && it.offsetHeight < 44).map(it => it.textContent)")
         assert not small, f"{name}: too small to press: {small}"
+        if not baseline:
+            wrapped = await self.page.evaluate("""[...document.querySelectorAll('#timeline span')].filter(it =>
+                it.offsetParent && it.offsetHeight > parseFloat(getComputedStyle(it).lineHeight) + 1).map(it => it.textContent)""")
+            assert not wrapped, f"{name}: playback times split across lines: {wrapped}"
         over = await self.page.evaluate("""[...document.querySelectorAll('li, #song')].filter(it => it.offsetParent && [...it.querySelectorAll('button, .words')]
             .some(one => one.offsetParent && (one.getBoundingClientRect().right > it.getBoundingClientRect().right + 1 ||
                 one.getBoundingClientRect().width < (one.matches('.options') ? 48 : 60)))).map(it => it.textContent)""")
@@ -145,7 +149,7 @@ async def stall(phone, before):
     live = await page.evaluate(positions)
     await phone.says("Reconnecting…", 6)
     stalled = await page.evaluate(positions)
-    await phone.look("34-before-stall" if before else "35-stalled", whole=True)
+    await phone.look("34-before-stall" if before else "35-stalled", whole=True, baseline=bool(before))
     if not before:
         for selector in ["#pause", "#skip", "#seek", "#back", "#shuffle", "#repeat", "#picks .options", "#clear"]:
             control = page.locator(selector).first
@@ -270,6 +274,7 @@ async def scripted(phone, before=None):
     await session.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
     await session.detach()
     await steer("seek", dict(song=song, to_ms=aim))
+    seek_number = number - 1
     assert int(await bar.input_value()) < aim, "seek became final before its view"
     now["position_ms"] = aim
     await publish()
@@ -369,6 +374,9 @@ async def scripted(phone, before=None):
     await phone.says("Queue cleared.")
     await phone.look("33-cleared", whole=True)
     assert await page.evaluate("standIn.sent.length") == sent
+    seeks = await page.evaluate("standIn.sent.filter(word => word.steer?.do.seek).length")
+    assert seeks == 1, seeks
+    print(f"      touchStart and two touchMove sent nothing. After touchEnd, {seeks} seek n={seek_number} to_ms={aim}")
     assert await page.evaluate("standIn.lines") == [link.replace("https:", "wss:") + "/live"]
     assert phone.calls == [link], phone.calls
     assert not phone.said, phone.said

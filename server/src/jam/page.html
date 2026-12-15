@@ -73,8 +73,15 @@ li > button { flex: none; }
 #transport .controls button { flex-basis: 4rem; }
 #transport .modes button { flex-basis: 7rem; font-size: .9rem; }
 button[aria-pressed=true], button[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
+#transport { container-type: inline-size; }
 #timeline { align-items: center; display: flex; gap: .4rem; font-variant-numeric: tabular-nums; }
+#timeline span { flex: none; white-space: nowrap; }
 #seek { accent-color: var(--accent); border: none; cursor: pointer; margin: 0; min-width: 0; padding: 0; touch-action: pan-y; }
+@container (max-width: 16rem) {
+  #timeline { display: grid; grid-template-columns: 1fr 1fr; row-gap: 0; }
+  #duration { text-align: right; }
+  #seek { grid-area: 2 / 1 / 3 / -1; }
+}
 #policy:not(:empty), #more:not(:empty), #question, #clear { margin-top: .7rem; }
 #clear { width: 100%; }
 #more:not(:empty) { padding-bottom: .5rem; }
