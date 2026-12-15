@@ -5045,13 +5045,13 @@ impl Controller {
     /// If the playlist the queue is playing from has gained or lost songs (added from another
     /// page, or on another device), fetches it so the queue can follow.
     fn follow_playing_playlist(self: &Rc<Self>) {
-        let (key, known) = {
+        let (key, known, knows) = {
             let pb = self.playback.borrow();
-            (pb.source.clone(), pb.source_list.len())
+            (pb.source.clone(), pb.source_list.len(), pb.knows_its_list())
         };
         let Some(id) = key.strip_prefix("playlist:").map(str::to_string) else { return };
         // The page on screen looks after itself (see `reload_changed_playlist`).
-        if known == 0 || self.current_route() == Some(Route::Playlist(id.clone())) {
+        if !knows || self.current_route() == Some(Route::Playlist(id.clone())) {
             return;
         }
         let listed = self.playlists.borrow().iter().find(|p| p.id == id).map(|p| p.song_count as usize);

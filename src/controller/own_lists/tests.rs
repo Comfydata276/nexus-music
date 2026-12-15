@@ -4243,3 +4243,62 @@ fn c93_a_ping_reply_belongs_to_the_window_that_asked_even_if_the_turn_is_reused(
     rig.settle();
     assert!(!rig.ctl.is_offline());
 }
+
+/// C102 item 3: songs taken off the playlist the queue plays from, then put back by Undo.
+/// What is to come follows the playlist back, and the song that plays is never listed twice.
+/// On 1e4c3e53 the playing song came back as a second copy among those to come, and after
+/// every song was taken off (Ctrl+A, Delete) the queue did not follow the put-back at all.
+#[test]
+fn c102_undo_on_the_playing_playlist_brings_back_what_was_to_come_and_the_playing_song_once() {
+    const ALL: [&str; 4] = ["alder", "birch", "cedar", "dogwood"];
+    let rig = Rig::new(&[], &ALL);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &ALL);
+    // Played from the page as it shows the playlist (newest first), "birch" playing.
+    let playing = |id: &str| {
+        let view = ctl.order_for(key, &ctl.page.borrow().songs);
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = view.iter().map(|&at| song(ALL[at])).collect();
+        playback.origins = view.iter().map(|&at| Some(at)).collect();
+        playback.order = (0..ALL.len()).collect();
+        playback.cursor = playback.queue.iter().position(|song| song.id == id).unwrap();
+        playback.source = key.into();
+        playback.source_list = ids(&ALL);
+    };
+    // The queue in playing order, the song that plays in brackets.
+    let queue = || {
+        let playback = ctl.playback.borrow();
+        let names: Vec<String> = playback.order.iter().enumerate().map(|(at, &entry)| {
+            let id = &playback.queue[entry].id;
+            if at == playback.cursor { format!("[{id}]") } else { id.clone() }
+        }).collect();
+        names.join(" ")
+    };
+    let put_back = |what: &str| {
+        ctl.undo_last();
+        rig.until(what, |_| rig.lib().playlist == ids(&ALL));
+        rig.until("shown again", |_| rig.shown() == ids(&ALL));
+        rig.settle();
+    };
+    // The song that plays, taken off and put back.
+    playing("birch");
+    let before = queue();
+    assert_eq!(before, "dogwood cedar [birch] alder");
+    ctl.clear_selection();
+    ctl.track_clicked(rig.row_of("birch"), false, false);
+    ctl.remove_selection();
+    rig.until("birch taken off", |_| rig.lib().playlist == ids(&["alder", "cedar", "dogwood"]));
+    rig.settle();
+    assert_eq!(queue(), before, "taken off: it still plays, the rest as they were");
+    put_back("birch put back");
+    assert_eq!(queue(), before, "put back: birch once, and what was to come");
+    // Every song taken off (Ctrl+A, Delete) and put back.
+    ctl.set_selection((0..ALL.len()).collect());
+    ctl.remove_selection();
+    rig.until("all taken off", |_| rig.lib().playlist.is_empty());
+    rig.settle();
+    assert_eq!(queue(), "[birch]", "all taken off: only the one that plays");
+    put_back("all put back");
+    assert_eq!(queue(), before, "all put back: what was to come is to come again");
+}

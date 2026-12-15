@@ -67,6 +67,11 @@ pub struct Playback {
     pub origins: Vec<Option<usize>>,
     /// The ids of every song in that page's list, as last seen: how changes to it are noticed.
     pub source_list: Vec<String>,
+    /// The list was last seen with no songs at all (every one taken off). An empty
+    /// `source_list` then still says how the list stood, and the queue follows it when songs
+    /// come back to it (an Undo, say); otherwise an empty one means the list isn't known
+    /// (C102). Not saved: an Undo doesn't outlive the run either.
+    pub(crate) source_list_emptied: bool,
     pub shuffle: bool,
     pub repeat: u8,
     pub playing: bool,
@@ -122,6 +127,11 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Whether the queue knows how the list it was started from stood, and so can follow it.
+    pub(crate) fn knows_its_list(&self) -> bool {
+        !self.source_list.is_empty() || self.source_list_emptied
+    }
+
     pub fn new(settings: &Settings) -> Playback {
         Playback {
             queue: Vec::new(),
@@ -135,6 +145,7 @@ impl Playback {
             link_source: None,
             origins: Vec::new(),
             source_list: Vec::new(),
+            source_list_emptied: false,
             shuffle: settings.shuffle,
             repeat: settings.repeat.min(2),
             playing: false,
@@ -511,6 +522,7 @@ impl Controller {
             pb.origins = origins;
             pb.source = source;
             pb.source_list = source_list;
+            pb.source_list_emptied = false;
             pb.journal_autoplay.clear();
             pb.journal_from = from;
             pb.journal_generation = journal::generation();
@@ -1072,6 +1084,7 @@ impl Controller {
             pb.origins.clear();
             pb.source.clear();
             pb.source_list.clear();
+            pb.source_list_emptied = false;
             pb.order.clear();
             pb.cursor = 0;
             pb.playing = false;
@@ -1297,6 +1310,7 @@ impl Controller {
                 pb.origins = vec![None; songs.len()];
                 pb.source.clear();
                 pb.source_list.clear();
+                pb.source_list_emptied = false;
                 pb.queue = songs;
                 for song in pb.queue.iter_mut() {
                     song.queued = false;
@@ -2658,6 +2672,7 @@ impl Controller {
             pb.origins.resize(saved.songs.len(), None);
             pb.source = saved.source;
             pb.source_list = saved.source_list;
+            pb.source_list_emptied = false;
             pb.queue = saved.songs;
             pb.order = saved.order;
             pb.cursor = saved.cursor;
@@ -2807,6 +2822,7 @@ impl Controller {
             pb.origins = vec![None; songs.len()];
             pb.source.clear();
             pb.source_list.clear();
+            pb.source_list_emptied = false;
             pb.order = (0..songs.len()).collect();
             pb.cursor = cursor.min(songs.len() - 1);
             // Where in the song: a number that came from another device, or from the
@@ -3218,7 +3234,7 @@ impl Controller {
         {
             let pb = self.playback.borrow();
             // (A queue from before lists were kept has nothing to compare with.)
-            if key.is_empty() || pb.source != key || pb.queue.is_empty() || pb.source_list.is_empty() {
+            if key.is_empty() || pb.source != key || pb.queue.is_empty() || !pb.knows_its_list() {
                 return;
             }
             if pb.source_list.len() == songs.len() && pb.source_list.iter().zip(songs).all(|(id, song)| *id == song.id) {
@@ -3246,6 +3262,7 @@ impl Controller {
             pb.origins = lineup.origins;
             pb.order = lineup.order;
             pb.cursor = lineup.cursor;
+            pb.source_list_emptied = ids.is_empty();
             pb.source_list = ids;
         }
         // What plays next may have changed; this also redraws and saves the queue.
