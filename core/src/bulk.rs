@@ -1710,6 +1710,7 @@ impl Job {
                         // Whether the mark of one put aside would last can't be told either, and
                         // that is the question whoever runs the batch has an answer to.
                         if let Some(&artist) = waiting.iter().find(|artist| self.aside().contains_key(artist)) {
+                            let _turn = prepared_turn(control)?;
                             lidarr.mark_at_risk(artist)?;
                             errors = 0;
                             continue;
@@ -2459,6 +2460,53 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(batch.indexed_lines().unwrap().iter().all(|line| line.state == State::Done));
         assert_eq!(upstream.lidarr.wanted(), artists.iter().map(|artist| artist * 10).collect::<Vec<_>>());
+    }
+
+    /// Lidarr's jobs can't be read while an import settles with an artist put aside: whether
+    /// their mark would last is asked once more before the import gives up on it, and in the
+    /// turn, as every other call to Lidarr there is.
+    #[test]
+    fn s19i_the_last_look_before_settling_gives_up_is_in_the_turn() {
+        let turn: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+        let upstream = Arc::new(Unturned { lidarr: WritesBack::reading(1, 50), turn, failing: AtomicBool::new(false), refused: AtomicUsize::new(0), outside: Mutex::new(Vec::new()) });
+        let (batch, disk) = batch_of(vec![prepared_want(1)]);
+        let result = batch.work_prepared_in_turns(&Lidarr::new(HERE, "key", None, upstream.clone()), &|_| {}, &GroupControl {
+            turn, disk, access: &|| Ok(()), enter: &|| {},
+            publish: &|lines| {
+                if lines.iter().any(|line| line.state == State::Asked) { upstream.failing.store(true, Ordering::SeqCst); }
+                Ok(())
+            },
+        });
+        assert!(result.is_err(), "Lidarr's jobs were never read again");
+        assert_eq!(upstream.refused.load(Ordering::SeqCst), GIVE_UP + 1, "five looks and the last one");
+        assert_eq!(upstream.outside.lock().unwrap().as_slice(), [""; 0], "sent outside the turn");
+    }
+
+    /// A Lidarr that notes every call sent while nobody has the turn, and refuses to say what
+    /// it is doing from a moment on.
+    struct Unturned {
+        lidarr: Arc<WritesBack>,
+        turn: &'static Mutex<()>,
+        failing: AtomicBool,
+        refused: AtomicUsize,
+        outside: Mutex<Vec<String>>,
+    }
+
+    impl crate::http::Http for Unturned {
+        fn send(&self, request: &crate::http::Request) -> Result<crate::http::Response, crate::http::Failure> {
+            if self.turn.try_lock().is_ok() {
+                self.outside.lock().unwrap().push(request.url.to_string());
+            }
+            if self.failing.load(Ordering::SeqCst) && request.url.ends_with("/command") && matches!(request.method, crate::http::Method::Get) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Ok(crate::http::Response::new(500, Vec::new(), || Ok(String::new())));
+            }
+            self.lidarr.send(request)
+        }
+
+        fn pause(&self, wait: Duration) -> Result<(), crate::http::Failure> {
+            self.lidarr.pause(wait)
+        }
     }
 
     /// A Lidarr that, once everything has been asked for, refuses every second look at an
