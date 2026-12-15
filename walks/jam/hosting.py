@@ -1470,6 +1470,17 @@ def people_kept(run):
                 "SELECT name, gone FROM jam_people WHERE jam = (SELECT jam FROM jams ORDER BY started_ms DESC LIMIT 1) ORDER BY participant")]
 
 
+def events_kept(run):
+    """What the newest Jam's history keeps of each song asked for: (what, by whom, whose, title, at_ms) in order."""
+    with tempfile.TemporaryDirectory() as folder:
+        tar = subprocess.run(["docker", "run", "--rm", "-v", f"{run.name('data')}:/data:ro", "alpine:3.20", "tar", "-C", "/data", "-cf", "-", "."],
+                             capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
+        with contextlib.closing(sqlite3.connect(next(Path(folder).rglob("nexus.db")))) as data:
+            return [list(row) for row in data.execute(
+                "SELECT what, actor, participant, title, at_ms FROM jam_events WHERE jam = (SELECT jam FROM jams ORDER BY started_ms DESC LIMIT 1) ORDER BY n")]
+
+
 def remove_row(h, pc, name):
     """The host's Remove on `name`'s row in People; whether it was there to press."""
     jam_open(h, pc)
@@ -1492,17 +1503,18 @@ async def phones_in_pockets(h):
     if not h.chromium:
         return "NOT RUN: no --chromium"
     pc = h.pc
-    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await asyncio.to_thread(pc.play_album, "Copper Rooms")
     link = await h.starts(pc)
-    seen = {}
+    seen = h.figures["phones in pockets"] = {}    # (printed with a failure too)
     jo = await h.guest(link, "Jo")    # (who is there, by name, as another guest sees it)
-    # Sixteen minutes of Jo's ahead of the phones' songs, after what is left of the ten-minute song playing:
-    # Bram's is still waiting when Bram comes back after twenty minutes, and is Bram's to take back.
-    for title in ("Copper One", "Copper Three", "Copper Four", "Copper Five"):
+    # Forty minutes of Jo's ahead of the phones' songs: Bram's is still waiting when Bram comes back after
+    # twenty minutes, and is Bram's to take back. (The rig plays about 1.5 times as fast as its clock, so
+    # forty minutes of songs last about 27 of the walk's: README, "Windows' sound file".)
+    for title in ("Hour One", "Hour Two", "Hour Three", "Hour Four"):
         same(await h.wants(jo, title), "added", f"Jo asked for {title}")
         await asyncio.sleep(6.5)   # (a guest's changes: two at once, then one each six seconds)
     async with phones(h, link, ("Ottoline", "Bram")) as (one, two):
-        for phone, find, title in ((one, "copper", "Copper Two"), (two, "glass", "Glass Harbour")):
+        for phone, find, title in ((one, "meadow", "Glass Meadow"), (two, "glass", "Glass Harbour")):
             await phone.find(find)
             await phone.press(f"Add {title}")
             await phone.says(f"Added: {title}")
@@ -1516,6 +1528,7 @@ async def phones_in_pockets(h):
         await one.hide(True)
         await two.hide(True)
         await asyncio.sleep(45)
+        seen["the rig plays at, times the walk's clock"] = pc.sound.pace(40)
         jam_open(h, pc)
         pc.press("People")
         seen["People while both are away"] = [row[0] for row in pc.panel()][:12]
@@ -1527,8 +1540,8 @@ async def phones_in_pockets(h):
         await one.says("Connected again", 20)
         seen["back after 3 min, s"] = round(time.monotonic() - back, 1)
         await until(f"Ottoline back as {member['Ottoline']}, one membership", lambda: numbers("Ottoline") == member["Ottoline"], 10)
-        await one.press("Take back Copper Two")
-        await one.says("Taken back: Copper Two")
+        await one.press("Take back Glass Meadow")
+        await one.says("Taken back: Glass Meadow")
         await one.look("44-back-after-3-min")
         # ----- Away again, and the host removes it meanwhile: it must not come back by itself.
         await one.hide(True)
@@ -1552,6 +1565,7 @@ async def phones_in_pockets(h):
         await asyncio.sleep(2)
         names = sorted(who["name"] for who in jo.view["people"])
         seen["after 20 min, another guest sees"] = names
+        seen["the rig plays at, times the walk's clock, at 20 min"] = pc.sound.pace(40)
         assert "Bram" in names and not any(name.startswith("Bram (") for name in names), names
         await until(f"Bram back as {member['Bram']}, one membership", lambda: numbers("Bram") == member["Bram"], 10)
         seen["one membership each across the returns"] = member
@@ -1615,6 +1629,18 @@ async def phones_in_pockets(h):
     h.ends(pc)
     await asyncio.sleep(3)
     seen["the history keeps"] = people_kept(h.run)
+    # What became of each phone's song, from the history and not the page: asked for, taken back by its own
+    # guest, never played, never removed by anybody else.
+    events = events_kept(h.run)
+    seen["the history of the phones' songs"] = [row[:4] for row in events if row[3] in ("Glass Meadow", "Glass Harbour")]
+    played = [row for row in events if row[0] == "played"]
+    seen["played while the phones were away"] = [row[3] for row in played]
+    # (A ten-minute song in about 400 s of the walk's clock is the rig's pace, not the product's.)
+    seen["seconds between songs played"] = [round((b[4] - a[4]) / 1000) for a, b in zip(played, played[1:])]
+    same(seen["the history of the phones' songs"], [["added", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
+                                                     ["added", member["Bram"][0], member["Bram"][0], "Glass Harbour"],
+                                                     ["withdrawn", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
+                                                     ["withdrawn", member["Bram"][0], member["Bram"][0], "Glass Harbour"]], "the phones' songs")
     # Each person once for each time they joined, and how each went: Ottoline twice (removed, then in again by one
     # press), Bram twice (the old link, then the new one, whose place a newcomer took).
     assert seen["the history keeps"] == [["Jo", "link_replaced"], ["Ottoline", "removed"], ["Bram", "link_replaced"],
@@ -1635,7 +1661,6 @@ async def phones_in_pockets(h):
     h.both_sizes(pc, "49-pockets-one-jam")
     pc.key("Escape")
     pc.key("Escape")
-    h.figures["phones in pockets"] = seen
     return json.dumps(seen)
 
 

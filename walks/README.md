@@ -190,6 +190,11 @@ line's frames. The screen (tesseract on Windows, uiautomator on the phone) is re
 what to press and for pages only the screen shows. A check that cannot first reach its starting
 point says NOT RUN with why, never PASS.
 
+Windows' sound file is written through ALSA's null device, which keeps no clock of its own: a song
+runs about **1.5 times as fast** as the walk's clock (a 240 s song is over in about 160 s; measured
+from the app's own song positions in J5b's pictures, 16 Dec). A walk that needs a song still
+waiting after so many minutes leaves room for that, and records `Sound.pace` with its result.
+
 ## Breaking things on purpose
 
 `--break <name>` puts in one of the faults in `kit/breaks.py`; each names what it breaks, when

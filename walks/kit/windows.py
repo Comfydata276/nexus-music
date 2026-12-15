@@ -138,6 +138,19 @@ class Sound(threading.Thread):
             return None
         return titles.pop()
 
+    def pace(self, seconds=30):
+        """How fast the copy plays against the walk's clock: the frames written while it sounded over the
+        last `seconds`, against 48,000 a second (1.0 is real time), or None with too little to go on. The
+        file is written through ALSA's null device, which keeps no clock of its own: in J5b's pictures
+        (16 Dec) the app's own song positions ran about 1.5 times as fast as the walk's clock, in the
+        pocket scene's passing run at 1ef14584 and its failing run at 9cf660d5 alike. A walk that counts
+        on a song lasting so long in the walk's time says so with this figure, or leaves room for it."""
+        recent = [s for s in self.recent(seconds) if s[2] > 1e-3]
+        if len(recent) < 10:
+            return None
+        span = recent[-1][0] - recent[0][0]
+        return round(sum(s[1] for s in recent[1:]) / (self.RATE * span), 2) if span > 0 else None
+
 
 def until_true(test, seconds, step=0.3):
     end = time.monotonic() + seconds
@@ -678,7 +691,8 @@ def wait_for(test, seconds, step=0.3):
     return None
 
 
-# Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf).
+# Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf). The null slave
+# keeps no clock: songs run about 1.5 times as fast as the walk's clock (`Sound.pace` says how fast).
 ALSA = """pcm.walk_file {
     type file
     slave.pcm "null"
