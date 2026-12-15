@@ -1905,7 +1905,34 @@ fn resolve_batch_line(
     };
     if wire::check_batch_resolution(state, release.as_ref(), actor.now, true)? == wire::BatchResolutionWrite::Save {
         line.resolution = Some(Resolution { release, lookup_started: false });
-        save_line(keeper, actor.now, row, index, &line)?;
+        // S19k: the app answers its lines one after another; this answer restarts the clock of
+        // the list's lines still waiting for it (each only within its limit), in the same write.
+        let mut restarted = Vec::new();
+        {
+            let mut read = db.prepare(
+                "SELECT line, progress FROM requests_lines WHERE job = ?1 AND line <> ?2
+                 AND json_extract(progress, '$.progress.state') = 'needs_resolution' AND json_type(progress, '$.resolution') = 'null'",
+            ).map_err(sql_error)?;
+            let waiting = read.query_map(params![row, index], |record| Ok((record.get::<_, u16>(0)?, record.get::<_, String>(1)?)))
+                .map_err(sql_error)?;
+            for waiting in waiting {
+                let (other, text) = waiting.map_err(sql_error)?;
+                let mut saved: SavedLine = decode(text.as_bytes())?;
+                let Some(since_ms) = saved.awaiting_ms else { continue };
+                if let Some(now_ms) = wire::batch_resolution_restarted(since_ms, actor.now, true) && now_ms != since_ms {
+                    saved.awaiting_ms = Some(now_ms);
+                    restarted.push((other, serde_json::to_string(&saved).map_err(|_| Refusal::NotDealtWith)?));
+                }
+            }
+        }
+        let text = serde_json::to_string(&line).map_err(|_| Refusal::NotDealtWith)?;
+        keeper.write_data(actor.now, |tx| {
+            let mut changed = keep_line(tx, row, index, &text)? != 0;
+            for (other, text) in &restarted {
+                changed |= keep_line(tx, row, *other, text)? != 0;
+            }
+            Ok(((), changed))
+        }).map_err(|_| Refusal::NotDealtWith)?;
     }
     Ok(())
 }

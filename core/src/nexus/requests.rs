@@ -505,6 +505,18 @@ pub fn batch_resolution_progress(since_ms: u64, now_ms: u64, submitting_session_
     }
 }
 
+/// S19k: an answer the app gives on a list restarts the clock of that list's lines still
+/// waiting for it, each only while it is still within its limit: `Some(now_ms)`, the time to
+/// keep as the line's `awaiting_ms`. So a line's limit is five minutes with no answer from the
+/// app on its list, not five minutes from when the server reached it: the app looks the lines
+/// up one after another, and a song that waited its turn is not "too late" for that. A line
+/// already past its limit (or whose session has ended) stays closed: `None`.
+pub fn batch_resolution_restarted(since_ms: u64, now_ms: u64, submitting_session_live: bool) -> Option<u64> {
+    (now_ms > since_ms
+        && batch_resolution_progress(since_ms, now_ms, submitting_session_live) == BatchLineProgress::NeedsResolution)
+        .then_some(now_ms)
+}
+
 /// Apply the expiry rule to every unresolved row before testing whether to
 /// park the batch. Once all name lookups have finished, NeedsResolution is
 /// the only work blocking the prepared batch, even with Found rows ready.
@@ -3804,6 +3816,81 @@ mod tests {
         let matching: Offer = AlbumView { kind: Kind::Ep, ..album(2) }.into();
         assert!(batch_fallback_offer(&release, false, &[mismatched.clone(), matching.clone()]).is_none());
         assert_eq!(batch_fallback_offer(&release, true, &[mismatched, matching.clone()]), Some(&matching));
+    }
+
+    /// S19k: a list the app answers one line after another, as both apps do. `answers` is when
+    /// (ms after the server reached the lines, all at 0) each line's answer comes, `None` for
+    /// one that never does. Gives each line's end: `true` taken, `false` refused or closed.
+    fn s19k_list(answers: &[Option<u64>], end_ms: u64) -> Vec<bool> {
+        let mut since = vec![0u64; answers.len()];
+        let mut taken = vec![false; answers.len()];
+        let mut order: Vec<(u64, usize)> = answers.iter().enumerate().filter_map(|(at, when)| when.map(|ms| (ms, at))).collect();
+        order.sort();
+        for (now_ms, line) in order {
+            let state = BatchResolutionState::Awaiting { since_ms: since[line] };
+            if check_batch_resolution(state, None, now_ms, true) == Ok(BatchResolutionWrite::Save) {
+                taken[line] = true;
+                for (other, at) in since.iter_mut().enumerate() {
+                    if other != line && !taken[other] && let Some(restarted) = batch_resolution_restarted(*at, now_ms, true) {
+                        *at = restarted;
+                    }
+                }
+            }
+        }
+        // What has had no answer closes at its limit: still open at `end_ms` only within it.
+        taken.iter().zip(&since).map(|(&taken, &at)| taken || batch_resolution_progress(at, end_ms, true) == BatchLineProgress::NeedsResolution).collect()
+    }
+
+    #[test]
+    fn s19k_a_song_looked_up_in_its_turn_is_never_too_late() {
+        // 18 lines at 22.5 s a look-up (15 Dec, L1): line 14 on came after five minutes.
+        let slow: Vec<_> = (1..=18).map(|k| Some(k * 22_500)).collect();
+        assert_eq!(s19k_list(&slow, 18 * 22_500), vec![true; 18]);
+        // 300 lines at one a second.
+        let long: Vec<_> = (1..=300).map(|k| Some(k * 1_000)).collect();
+        assert_eq!(s19k_list(&long, 300_000), vec![true; 300]);
+    }
+
+    #[test]
+    fn s19k_with_the_app_silent_the_rest_close_five_minutes_after_the_last_answer() {
+        let wait = RESOLUTION_WAIT_SECONDS * 1000;
+        // Twelve lines, the app answering the first five, ten seconds apart, then nothing.
+        let answers: Vec<_> = (1..=12).map(|k| (k <= 5).then_some(k * 10_000)).collect();
+        let last = 50_000;
+        assert_eq!(s19k_list(&answers, last + wait - 1), vec![true; 12], "open until five minutes after the last answer");
+        let closed = s19k_list(&answers, last + wait);
+        assert_eq!(closed[..5], [true; 5]);
+        assert_eq!(closed[5..], [false; 7], "then closed, as today (not found)");
+        // An app that never answers: every line closes at five minutes, as today.
+        assert_eq!(s19k_list(&[None; 4], wait), vec![false; 4]);
+    }
+
+    #[test]
+    fn s19k_only_a_line_still_within_its_limit_is_restarted() {
+        let wait = RESOLUTION_WAIT_SECONDS * 1000;
+        assert_eq!(batch_resolution_restarted(1_000, 200_000, true), Some(200_000));
+        assert_eq!(batch_resolution_restarted(1_000, 1_000 + wait - 1, true), Some(1_000 + wait - 1));
+        assert_eq!(batch_resolution_restarted(1_000, 1_000 + wait, true), None, "past its limit: closed, not reopened");
+        assert_eq!(batch_resolution_restarted(1_000, 2_000, false), None, "its session has ended");
+        // An answer stamped before the line's own time (clocks): kept as it is.
+        assert_eq!(batch_resolution_restarted(5_000, 4_000, true), None);
+    }
+
+    /// S19k across an update. Today's server keeps `awaiting_ms` when the line first waits; the
+    /// new one moves it at each answer. Either reads the other's with the same rule
+    /// ([`batch_resolution_progress`], unchanged): a line gets a little more or less time, no more.
+    #[test]
+    fn s19k_a_waiting_line_read_across_the_update_either_way() {
+        let wait = RESOLUTION_WAIT_SECONDS * 1000;
+        // Kept by today's server at 0, read by the new one at 200 s: 100 s left; an answer then
+        // restarts it, so it has five minutes from that answer.
+        assert_eq!(batch_resolution_progress(0, 200_000, true), BatchLineProgress::NeedsResolution);
+        let restarted = batch_resolution_restarted(0, 200_000, true).unwrap();
+        assert_eq!(batch_resolution_progress(restarted, 200_000 + wait - 1, true), BatchLineProgress::NeedsResolution);
+        // Kept by the new server at its last restart (200 s), read by an older one: five minutes
+        // from that restart, and no more restarts: closed at 500 s, as today's rule reads it.
+        assert_eq!(batch_resolution_progress(restarted, 200_000 + wait - 1, true), BatchLineProgress::NeedsResolution);
+        assert_eq!(batch_resolution_progress(restarted, 200_000 + wait, true), BatchLineProgress::NotFound);
     }
 
     #[test]
