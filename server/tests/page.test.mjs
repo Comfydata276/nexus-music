@@ -897,6 +897,17 @@ test("results too old to add from are fetched again", () => {
   assert.match(browser.said, /tap the song once more/);
 });
 
+test("a song already waiting is not said to be in the list, which may not show it", () => {
+  // The host's own queue counts too (a song the host put next, or one left from an earlier
+  // Jam), and the guests' list does not show those (J5).
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  browser.told(result(1, "already_waiting"));
+  assert.doesNotMatch(browser.said, /in the list/);
+  assert.match(browser.said, /already waiting to play/);
+});
+
 test("every answer to a change has its words", () => {
   for (const outcome of ["already_waiting", "playing", "full", "five_waiting", "gone", "not_yours", "host_away", "unavailable", "search_again", "unknown"]) {
     const browser = new Browser().joined().searched("One");
