@@ -56,11 +56,14 @@ def panic_records(lines, gaps):
         summary = line.startswith(("test result: ok.", "test result: FAILED."))
         if summary or re.fullmatch(r"running \d+ tests?", line):
             # Only one own-thread banner per confirmed failed or should_panic test.
-            for case, n in pending.items():
+            for case, (n, ownerless) in pending.items():
                 status = results.get(case, "warning") if summary else "warning"
                 if status == "failed" and not line.startswith("test result: FAILED."):
                     status = "warning"
-                yield n, test_label(case, case in results), "test", status
+                if ownerless and status != "failed":
+                    yield n, "unattributed", hashed("worker", case), "warning"
+                else:
+                    yield n, test_label(case, case in results), "test", status
             pending.clear()
             results.clear()
             one_test = line == "running 1 test"
@@ -99,12 +102,20 @@ def panic_records(lines, gaps):
         case = owner or (single[0] if single else None)
         thread = panic[2]
         if case == thread and case not in pending and (case in results or (single and case == single[0])):
-            pending[case] = number
+            pending[case] = number, False
+        elif (one_test and case is None and thread not in results and thread not in pending
+              and len(thread) <= 1024 and len(pending) < 16384):
+            # With parallel libtest and --nocapture, the harness banner can
+            # precede its only test line. Require a matching failure and summary.
+            pending[thread] = number, True
         else:
             worker = "test" if thread == case else hashed("worker", thread)
             yield number, test_label(case, case in results), worker, "warning"
-    for case, n in pending.items():
-        yield n, test_label(case, case in results), "test", "warning"
+    for case, (n, ownerless) in pending.items():
+        if ownerless:
+            yield n, "unattributed", hashed("worker", case), "warning"
+        else:
+            yield n, test_label(case, case in results), "test", "warning"
 
 
 def log_chunks(path, limit):
@@ -125,11 +136,15 @@ def log_chunks(path, limit):
             raise ValueError("truncated log")
 
 
-def log_lines(path, limit=32 << 20):
+def log_lines(path, gaps, limit=32 << 20):
     """Yield one None per overlong line, preserving the positions of later banners."""
     tail = ""
     after_cr = False
-    for chunk in codecs.iterdecode(log_chunks(path, limit), "utf-8"):
+    for chunk in codecs.iterdecode(log_chunks(path, limit), "utf-8", "surrogateescape"):
+        # Distinguish damaged bytes from a valid, literal U+FFFD in the log.
+        chunk, bad = re.subn(r"[\udc80-\udcff]", "\ufffd", chunk)
+        if bad:
+            gaps.add("utf8")
         if after_cr and chunk.startswith("\n"):
             chunk = chunk[1:]
         after_cr = chunk.endswith("\r")
@@ -163,7 +178,7 @@ def scan(run, index):
     recorded = set()
     gaps = set()
     if os.path.lexists(steps):
-        for line in log_lines(steps, 65536):
+        for line in log_lines(steps, gaps, 65536):
             recorded.add(line.partition("\t")[0])
     else:
         incomplete = "missing"
@@ -177,7 +192,7 @@ def scan(run, index):
             continue
         if step not in recorded and step != "gate":
             incomplete = incomplete or "unfinished"
-        for number, case, worker, status in panic_records(log_lines(path), gaps):
+        for number, case, worker, status in panic_records(log_lines(path, gaps), gaps):
             counts[status] += 1
             groups[status, step, case, worker] += 1
             if len(groups) > 16384 or sum(counts.values()) > 32768:
@@ -198,7 +213,7 @@ def scan(run, index):
         fields.append(f"uncaught.omitted={omitted}")
         out.append(f"  {omitted} more panic groups in uncaught.tsv")
     if gaps:
-        incomplete = "interleaved" if "interleaved" in gaps else "long line"
+        incomplete = next(reason for reason in ("interleaved", "long line", "utf8") if reason in gaps)
     if incomplete:
         fields.append(f"uncaught.incomplete={incomplete}")
         out.append(f"  WARNING incomplete panic evidence  {incomplete}")

@@ -218,6 +218,67 @@ successes:
         self.verdict("failed workspace nexus::tests::nothing_that_plays_names_it RustPanic test x1", rc=1)
         self.assertNotIn("WARNING", self.out)
 
+    def test_failed_line_with_ok_summary_cannot_explain_a_panic(self):
+        name = "nexus::tests::nothing_that_plays_names_it"
+        self.workspace(f"running 1 test\ntest {name} ... FAILED\nfailures:\n---- {name} stdout ----\n{BANNER}\n{PASS}")
+        self.verdict(f"warning workspace {name} RustPanic test x1", rc=1)
+
+    def test_uncaptured_harness_failure_after_a_separate_worker_panic(self):
+        # From the saved W1 mixed-fault run with four search workers. Libtest
+        # prints the result after both panics, without a test-start line.
+        (self.run_dir / "steps.tsv").write_text("named\t0\t1\nworkspace\t0\t1\nharness\t101\t1\n")
+        (self.run_dir / "harness.log").write_text("""running 1 test
+long search workers: 4
+
+thread '<unnamed>' (114) panicked at core/src/link/device/live/harness.rs:2358:13:
+I2 planted panic on 2 devices, seed 100100
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+I2 planted Rest error on seed 100099
+I2 replay: 34 actions
+
+long search failure: 2 devices, seed 100099 (violation)
+
+thread 'link::device::live::harness::the_live_device_in_one_host_mode_at_random_long' (112) panicked at core/src/link/device/live/harness.rs:2555:25:
+I2: planted violation at rest
+  2 devices, seed 100099
+  the shortest failing sequence found (1 actions):
+    Rest
+test link::device::live::harness::the_live_device_in_one_host_mode_at_random_long ... FAILED
+
+failures:
+
+failures:
+    link::device::live::harness::the_live_device_in_one_host_mode_at_random_long
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2075 filtered out; finished in 0.32s
+""")
+        name = "link::device::live::harness::the_live_device_in_one_host_mode_at_random_long"
+        self.verdict(f"failed harness {name} RustPanic test x1",
+                     f"warning harness unattributed RustPanic {worker('<unnamed>')} x1", rc=1)
+        rows = (self.run_dir / "uncaught.tsv").read_text().splitlines()[1:]
+        self.assertCountEqual(rows, [f"harness\t4\tunattributed\t{worker('<unnamed>')}\twarning",
+                                     f"harness\t12\t{name}\ttest\tfailed"])
+
+    def test_ownerless_banner_needs_a_matching_later_failure_in_this_binary(self):
+        name = "nexus::tests::nothing_that_plays_names_it"
+        self.workspace(f"running 1 test\n{BANNER}\ntest {name} ... ok\n{PASS}\n"
+                       f"running 1 test\n{BANNER}\n{BANNER}\ntest {name} ... FAILED\n{FAIL}\n"
+                       f"running 1 test\n{BANNER}\ntest {name} ... FAILED\n")
+        self.verdict(f"warning workspace unattributed RustPanic {worker(name)} x3",
+                     f"failed workspace {name} RustPanic test x1", rc=1)
+
+    def test_bad_utf8_preserves_both_sides_of_the_damage_and_other_steps(self):
+        (self.run_dir / "gate.log").write_text(WORKER)
+        (self.run_dir / "workspace.log").write_bytes(
+            (WORKER + "\n").encode() + b"\xff\xfe\n" + (WORKER + "\n" + PASS).encode())
+        label = worker("<unnamed>")
+        self.verdict(f"warning gate unattributed RustPanic {label} x1",
+                     f"warning workspace unattributed RustPanic {label} x2", incomplete="utf8")
+        rows = (self.run_dir / "uncaught.tsv").read_text().splitlines()[1:]
+        self.assertEqual([r.split("\t")[1] for r in rows if r.startswith("workspace\t")], ["1", "3"])
+        self.workspace("\ufffd\n" + PASS)
+        self.verdict(f"warning gate unattributed RustPanic {label} x1")
+
     def test_lost_partial_step(self):
         (self.run_dir / "steps.tsv").write_text("named\t0\t1\n")
         self.workspace(WORKER)
@@ -279,6 +340,20 @@ with open(os.path.join(sys.argv[1], "returned"), "x"):
 """)
         self.verdict(limit="fsize=4096", incomplete="observation")
         self.assertTrue((self.run_dir / "returned").exists())
+
+    def test_manifest_alone_rejects_a_short_warning_without_a_file_limit(self):
+        self.workspace(WORKER + "\n" + PASS)
+        source = self.observer.read_text()
+        write = 'output.write(line + "\\n")'
+        self.assertEqual(source.count(write), 1)
+        self.observer.write_text(source.replace(write, """if name == "warnings":
+                    data = b"x" * 5000
+                    output.digest.update(data)
+                    assert f.write(data[:4096]) == 4096
+                else:
+                    """ + write))
+        self.verdict(incomplete="observation")
+        self.assertEqual(self.fields["uncaught.observer_exit"], "0")
 
     def test_index_publication_failure(self):
         (self.run_dir / "uncaught.tsv").mkdir()
