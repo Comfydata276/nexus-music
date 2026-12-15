@@ -3,7 +3,7 @@ state it has, at two sizes of phone, in light and in dark, upright and on its si
 text at twice its size; what it keeps, what it asks of the network, and that the browser itself
 complains of nothing (the policy, the digests).
 
-    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>]"""
+    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]"""
 import argparse
 import asyncio
 import base64
@@ -271,7 +271,10 @@ async def main():
     words.add_argument("--port", type=int, default=8313)
     words.add_argument("--image", default="")
     words.add_argument("--shots", default="")
+    words.add_argument("--crossed", action="store_true", help="the other pairing: 412x915 light and 360x640 dark")
     asked = words.parse_args()
+    if asked.crossed:
+        SIZES.update(light=(412, 915), dark=(360, 640))
     rig = Rig(os.environ.get("NEXUS_SLICE", "jam"), asked.port, asked.image)
     said, calls = [], []
     try:
