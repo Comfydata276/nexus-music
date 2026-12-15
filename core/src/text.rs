@@ -84,6 +84,63 @@ pub fn same_artist(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.iter().all(|word| b.contains(word)) || b.iter().all(|word| a.contains(word)))
 }
 
+/// What joins two artists in one credit: these marks, and these words between two names
+/// ("Amber & The Kites", "Amber feat. Rook", "Rook, Amber", "Rook x Amber"). The one list in
+/// core (S19j); a word here counts only with a name on each side ("Malcolm X" is one name).
+const JOINING_MARKS: &[char] = &['&', ',', ';', '+'];
+const JOINING_WORDS: &[&str] = &["feat", "ft", "featuring", "with", "and", "x", "vs"];
+
+/// The names in an artist credit, each as its words, without a "The" before it: "The Kites &
+/// Amber feat. Rook" is "kites", "amber", "rook". A credit of one name is that name.
+fn names(credit: &str) -> Vec<Vec<String>> {
+    let mut names = Vec::new();
+    for part in credit.split(JOINING_MARKS) {
+        let words = words(part);
+        let mut name: Vec<String> = Vec::new();
+        for (at, word) in words.iter().enumerate() {
+            if JOINING_WORDS.contains(&word.as_str()) && !name.is_empty() && at + 1 < words.len() {
+                names.push(std::mem::take(&mut name));
+            } else {
+                name.push(word.clone());
+            }
+        }
+        names.push(name);
+    }
+    names.retain(|name| !name.is_empty());
+    for name in &mut names {
+        if name.len() > 1 && name[0] == "the" {
+            name.remove(0);
+        }
+    }
+    names
+}
+
+/// Whether an album credited to `a` is by the artist `b` names (S19j): the same words in the
+/// same order, the same names however joined, or one credit is a single name that is one of
+/// the other's whole names ("Amber"
+/// is among "Amber & The Kites"; "Queen" is not among "Queen Latifah"). "The", case and
+/// accents aside. What "in the library" means for an album asked for (`Library::same_album`,
+/// `came_in`); song matching keeps the looser `same_artist`. A credit whose own name holds a
+/// joiner ("Salt & Vinegar Club") reads as two names, so "Salt" alone is taken as among it.
+pub fn same_credit(a: &str, b: &str) -> bool {
+    let (whole_a, whole_b) = (words(a), words(b));
+    if whole_a.is_empty() || whole_b.is_empty() {
+        return false;
+    }
+    if whole_a == whole_b {
+        return true;
+    }
+    let (mut a, mut b) = (names(a), names(b));
+    let among = |one: &[Vec<String>], other: &[Vec<String>]| one.len() == 1 && other.contains(&one[0]);
+    if among(&a, &b) || among(&b, &a) {
+        return true;
+    }
+    // The same names, joined another way or in another order ("Rook & Amber", "Amber, Rook").
+    a.sort();
+    b.sort();
+    a == b
+}
+
 /// A value made safe to put in a web address.
 pub fn encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
@@ -106,6 +163,21 @@ mod tests {
     fn folds_accents_and_punctuation() {
         assert_eq!(fold("Beyoncé — Déjà Vu!"), "beyonce   deja vu ");
         assert_eq!(fold("Don’t Stop"), "dont stop");
+    }
+
+    #[test]
+    fn a_credit_names_the_artist_when_one_is_a_whole_name_among_the_others() {
+        for (a, b) in [("Amber", "Amber & The Kites"), ("Amber feat. Rook", "Amber"), ("Rook, Amber", "amber"), ("Rook x Amber", "Amber"),
+            ("The Kites", "Kites"), ("Kites, The", "The Kites"), ("Beyoncé", "BEYONCE"), ("Various Artists", "Various Artists"),
+            ("Salt & Vinegar Club", "Salt & Vinegar Club"), ("Malcolm X", "malcolm x"), ("Florence + The Machine", "Florence and the Machine"), ("Rook & Amber", "Amber, Rook")] {
+            assert!(same_credit(a, b) && same_credit(b, a), "{a} / {b}");
+        }
+        for (a, b) in [("Queen", "Queen Latifah"), ("Air", "Air Supply"), ("Prince", "Prince Royce"), ("Malcolm", "Malcolm X"),
+            ("Amber & Rook", "Amber & The Kites"), ("Various Artists", "Various"), ("", "Amber"), ("Amber", "&")] {
+            assert!(!same_credit(a, b) && !same_credit(b, a), "{a} / {b}");
+        }
+        // The looser rule song matching keeps.
+        assert!(same_artist("Queen", "Queen Latifah"));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use crate::lidarr::{ArtistOffer, Offers, Pending, RequestLidarr};
 use crate::listenbrainz::{ListenBrainz, TopSong};
 use crate::musicbrainz::{MusicBrainz, SongOffer, TrackName};
 use crate::offer::Offer;
-use crate::text::{base, fold, same_artist, same_words, words};
+use crate::text::{base, fold, same_credit, same_words, words};
 
 /// The services a page or an action asks. Each app has one MusicBrainz (see
 /// `MusicBrainz::over`) and makes the others as it likes.
@@ -131,9 +131,10 @@ pub trait Library: Send + Sync {
     }
 
     /// The album an arrival is, if it has turned up: the same words in its title, by the
-    /// same artist. Its id and cover.
+    /// artist asked for (`same_credit`: not another whose name holds theirs, S19j). Its id and
+    /// cover.
     fn same_album(&self, title: &str, artist: &str) -> Option<(String, String)> {
-        let album = self.albums().find(|album| same_words(album.title, title) && same_artist(album.artist, artist))?;
+        let album = self.albums().find(|album| same_words(album.title, title) && same_credit(album.artist, artist))?;
         Some((album.id.to_string(), album.cover.to_string()))
     }
 
@@ -155,7 +156,7 @@ pub trait Library: Send + Sync {
 pub fn came_in(library: &dyn Library, artist: &str, offered: &[&str], listed: &[&str]) -> bool {
     !offered.is_empty()
         && library.albums().any(|album| {
-            !listed.contains(&album.id) && offered.iter().any(|title| same_words(album.title, title)) && same_artist(album.artist, artist)
+            !listed.contains(&album.id) && offered.iter().any(|title| same_words(album.title, title)) && same_credit(album.artist, artist)
         })
 }
 
@@ -1102,6 +1103,56 @@ mod tests {
         assert_eq!(library.same_album("...Something To Be", "rob thomas"), Some(("a1".into(), "al-a1".into())));
         assert_eq!(library.same_album("Parachutes", "Someone Else"), None);
         assert_eq!(library.artist_names(), HashSet::from(["coldplay".to_string(), "rob thomas".to_string(), "beyonce".to_string()]));
+    }
+
+    /// S19j: "in the library" is by the artist asked for, never by one whose name holds that
+    /// name ("Queen" in "Queen Latifah"); what the loose rule was for still matches: the asked
+    /// artist with others on the library's credit ("&", "feat."), the others on the asked
+    /// credit, "The", case and accents, Various Artists.
+    #[test]
+    fn an_album_in_the_library_is_by_the_artist_asked_for_not_one_whose_name_holds_theirs() {
+        let album = |id: &str, title: &str, artist: &str| LibraryAlbum { id: id.into(), title: title.into(), artist: artist.into(), cover: format!("al-{id}") };
+        let library = Snapshot {
+            albums: vec![
+                album("q1", "Greatest Hits", "Queen Latifah"),
+                album("s1", "Lost in Love", "Air Supply"),
+                album("p1", "Formula", "Prince Royce"),
+                album("k1", "Northern Lights", "Amber & The Kites"),
+                album("k2", "Paper Boats", "Amber"),
+                album("k3", "Low Tide", "Kites, The"),
+                album("b1", "Lemonade", "Beyoncé"),
+                album("v1", "Harbour Lights", "Various Artists"),
+                album("c1", "Crisps", "Salt & Vinegar Club"),
+                album("m1", "Fair Play", "Malcolm X"),
+            ],
+            ..Default::default()
+        };
+        let found = |title: &str, artist: &str| library.same_album(title, artist).map(|(id, _)| id);
+        // Another artist whose name holds the one asked for, either way round.
+        assert_eq!(found("Greatest Hits", "Queen"), None);
+        assert_eq!(found("Lost in Love", "Air"), None);
+        assert_eq!(found("Formula", "Prince"), None);
+        let other = Snapshot { albums: vec![album("q2", "Greatest Hits", "Queen")], ..Default::default() };
+        assert_eq!(other.same_album("Greatest Hits", "Queen Latifah"), None);
+        assert_eq!(found("Fair Play", "Malcolm"), None, "a name ending in a joiner word is one name");
+        // What the loose rule was for.
+        assert_eq!(found("Northern Lights", "Amber").as_deref(), Some("k1"), "the asked artist with others on the library's credit");
+        assert_eq!(found("Northern Lights", "The Kites").as_deref(), Some("k1"));
+        assert_eq!(found("Paper Boats", "Amber feat. Rook").as_deref(), Some("k2"), "others on the asked credit");
+        assert_eq!(found("Paper Boats", "Amber, Rook").as_deref(), Some("k2"));
+        assert_eq!(found("Paper Boats", "Rook with Amber").as_deref(), Some("k2"));
+        assert_eq!(found("Low Tide", "The Kites").as_deref(), Some("k3"), "\"The\", wherever it is put");
+        assert_eq!(found("Low Tide", "Kites").as_deref(), Some("k3"));
+        assert_eq!(found("LEMONADE", "BEYONCE").as_deref(), Some("b1"), "case and accents");
+        assert_eq!(found("Harbour Lights", "Various Artists").as_deref(), Some("v1"));
+        assert_eq!(found("Crisps", "Salt & Vinegar Club").as_deref(), Some("c1"), "a name that holds a joiner, written whole");
+        assert_eq!(found("Fair Play", "Malcolm X").as_deref(), Some("m1"));
+        // The cost, kept on purpose: a name that holds a joiner reads as two names, so an
+        // artist called by one of them alone, with an album of the same title, still matches.
+        assert_eq!(found("Crisps", "Salt").as_deref(), Some("c1"));
+        // The artist page's "came in" (C98) asks the same question.
+        assert!(!came_in(&library, "Queen", &["Greatest Hits"], &[]));
+        assert!(came_in(&library, "Amber", &["Northern Lights"], &[]));
     }
 
     /// A stand-in for every service: answers by part of the address, the first that fits,
