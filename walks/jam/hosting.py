@@ -1500,6 +1500,7 @@ async def phones_in_pockets(h):
     # Bram's is still waiting when Bram comes back after twenty minutes, and is Bram's to take back.
     for title in ("Copper One", "Copper Three", "Copper Four", "Copper Five"):
         same(await h.wants(jo, title), "added", f"Jo asked for {title}")
+        await asyncio.sleep(6.5)   # (a guest's changes: two at once, then one each six seconds)
     async with phones(h, link, ("Ottoline", "Bram")) as (one, two):
         for phone, find, title in ((one, "copper", "Copper Two"), (two, "glass", "Glass Harbour")):
             await phone.find(find)
@@ -2061,8 +2062,32 @@ async def past_jams_say_how_each_ended(h):
         pc.cmd("xdotool", "click", "--repeat", "60", "4")
         await asyncio.sleep(0.6)
     pc.key("Escape")
-    h.figures["past jams, how each ended"] = {"matched": matched, "rows": rows}
-    return json.dumps({"matched": matched})
+    # Read on the account's other PC, which hosted none of them: the Jam whose host the server lost is not blamed
+    # on "this PC", in the row and in its own view.
+    other = h.pc2
+    jam_open(h, other)
+    other.press("Past Jams")
+    assert until_true(lambda: other.says("person"), 10), str([row[0] for row in other.panel()])
+    place = None
+    for _ in range(40):
+        rows_there = " ".join(row[0] for row in other.panel())
+        assert "this PC lost" not in rows_there, rows_there
+        place = other.find("Ended when the server lost")
+        if place:
+            break
+        other.cmd("xdotool", "click", "--repeat", "2", "5")
+        await asyncio.sleep(0.6)
+    assert place, "no Jam on the other PC says the server lost contact"
+    h.picture(other, "96-past-jams-other-pc-row")
+    other.click(place, "the Jam whose host was lost")
+    assert until_true(lambda: other.says("Ended when the server lost contact"), 10), str([row[0] for row in other.panel()])
+    detail = " ".join(row[0] for row in other.panel())
+    assert "this PC" not in detail, detail
+    h.picture(other, "96-past-jams-other-pc-detail")
+    other.key("Escape")
+    other.key("Escape")
+    h.figures["past jams, how each ended"] = {"matched": matched, "rows": rows, "the other PC's detail": detail[:300]}
+    return json.dumps({"matched": matched, "the other PC": "row and detail: the server lost contact with the host"})
 
 
 async def main():
