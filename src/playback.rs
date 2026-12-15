@@ -72,6 +72,9 @@ pub struct Playback {
     /// come back to it (an Undo, say); otherwise an empty one means the list isn't known
     /// (C102). Not saved: an Undo doesn't outlive the run either.
     pub(crate) source_list_emptied: bool,
+    /// Where the song that plays stood on its list once it left it while playing, for that
+    /// play only (the `turn` it was noted at); nothing stored (C102 fix round 1, `follow_list`).
+    pub(crate) lost_place: Option<(u64, nexus_core::queue::LostPlace)>,
     pub shuffle: bool,
     pub repeat: u8,
     pub playing: bool,
@@ -146,6 +149,7 @@ impl Playback {
             origins: Vec::new(),
             source_list: Vec::new(),
             source_list_emptied: false,
+            lost_place: None,
             shuffle: settings.shuffle,
             repeat: settings.repeat.min(2),
             playing: false,
@@ -3263,7 +3267,10 @@ impl Controller {
             let downloads = self.downloads.borrow();
             // Offline, a song that isn't downloaded can't join the queue.
             let song_at = |place: usize| songs.get(place).filter(|song| !offline || downloads.has(&song.id)).cloned();
-            let lineup = follow_list(lineup, pb.shuffle, &moved, &arrivals, &view, &song_at, &mut |n| fastrand::usize(..n.max(1)));
+            let turn = pb.turn;
+            let lost = pb.lost_place.filter(|&(noted, _)| noted == turn).map(|(_, lost)| lost);
+            let (lineup, lost) = follow_list(lineup, pb.shuffle, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
+            pb.lost_place = lost.map(|lost| (turn, lost));
             pb.queue = lineup.songs;
             pb.origins = lineup.origins;
             pb.order = lineup.order;
