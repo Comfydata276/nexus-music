@@ -1437,7 +1437,9 @@ export component TrackRow inherits Rectangle {
     }
 
     accessible-role: list-item;
-    accessible-label: self.track.title + ", " + self.track.artist + (self.track.removing ? " (removing)" : "");
+    accessible-label: self.track.title + ", " + self.track.artist
+        + (self.track.lyric-match ? ", Lyrics match " + self.track.lyric-line : "")
+        + (self.track.removing ? " (removing)" : "");
     accessible-action-default => { root.activated(); }
 
     touch := TouchArea {
@@ -1578,10 +1580,27 @@ export component TrackRow inherits Rectangle {
 
                     LinkText {
                         text: root.track.artist;
+                        max-width: root.track.lyric-match ? 110px : 10000px;
                         enabled: root.track.artist-id != "";
                         clicked => {
                             View.card-activated({ kind: CardKind.artist, id: root.track.artist-id, title: root.track.artist });
                         }
+                    }
+                    if root.track.lyric-match: Text {
+                        text: "Lyrics match";
+                        color: Theme.accent-bright;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    if root.track.lyric-match && root.track.lyric-line != "": Text {
+                        visible: self.width >= 56px;
+                        text: root.track.lyric-line;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        min-width: 0px;
+                        overflow: elide;
                     }
                 }
             }

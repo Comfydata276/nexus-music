@@ -58,6 +58,7 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
+pub(crate) use app_calls::{lyrics_enabled, lookup_lyrics};
 pub(super) mod held;
 mod boundaries;
 
@@ -873,6 +874,19 @@ pub fn install(ui: &ui::MainWindow) {
         let pointer = std::cell::Cell::new((0.0_f32, 0.0_f32));
         ui.window().on_winit_window_event(move |window, event| {
             let place = |x: f64, y: f64| (x as f32 / window.scale_factor(), y as f32 / window.scale_factor());
+            use crate::controller::lyric_search;
+            match event {
+                WindowEvent::CursorMoved { position, .. } => lyric_search::moved(Some(place(position.x, position.y))),
+                WindowEvent::CursorLeft { .. } => lyric_search::moved(None),
+                WindowEvent::Focused(false) => {
+                    lyric_search::moved(None);
+                    lyric_search::pressed(false);
+                }
+                WindowEvent::MouseInput { state, .. } => lyric_search::pressed(*state == ElementState::Pressed),
+                WindowEvent::Touch(touch) => lyric_search::pressed(matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved)),
+                WindowEvent::MouseWheel { .. } => lyric_search::scrolled(),
+                _ => {}
+            }
             match event {
                 WindowEvent::Focused(true)
                     if weak.upgrade().is_some_and(|ui| {

@@ -22,6 +22,7 @@ use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
 mod asked_for;
+pub(crate) mod lyric_search;
 pub(crate) mod jam;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
@@ -720,6 +721,7 @@ pub struct Controller {
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
+    lyric_search: lyric_search::State,
     search_filter: Cell<usize>,
     search_filter_query: RefCell<String>,
     /// Songs kept on this PC as they're played, what fetches the next few ahead of time,
@@ -729,6 +731,8 @@ pub struct Controller {
     pub keep_ticks: Cell<u32>,
     pub keep_rounds: Cell<u32>,
     suggestions: RefCell<Vec<Suggestion>>,
+    // The existing journal counts only what ordinary search returned.
+    ordinary_suggestions: Cell<usize>,
     preview_count: Cell<u64>,
     /// The same count, where the search thread can see it: a search that is no longer the
     /// newest when its turn comes isn't run.
@@ -951,6 +955,7 @@ impl Controller {
             requests_check_ticks: Cell::new(0),
             batch_shown: RefCell::default(),
             search_whole: RefCell::new(None),
+            lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
             song_cache: crate::songcache::SongCache::new({
@@ -970,6 +975,7 @@ impl Controller {
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
             suggestions: RefCell::default(),
+            ordinary_suggestions: Cell::new(0),
             preview_count: Cell::new(0),
             preview_latest: Default::default(),
             library_timer: slint::Timer::default(),
@@ -3205,6 +3211,7 @@ impl Controller {
         self.preview_count.set(count);
         self.preview_latest.store(count, std::sync::atomic::Ordering::Relaxed);
         if query.is_empty() {
+            self.cancel_preview();
             return self.close_preview();
         }
         // A search beyond the library is likely to follow: have the connection ready for it.
@@ -3216,6 +3223,7 @@ impl Controller {
             post(move |ctl| {
                 if let (Some(found), true) = (found, ctl.preview_count.get() == count) {
                     ctl.show_preview(found);
+                    ctl.local_preview_ready();
                 }
             });
         };
@@ -3279,6 +3287,7 @@ impl Controller {
         search.set_highlight(-1);
         search.set_open(!rows.is_empty());
         search.set_items(ModelRc::new(VecModel::from(rows)));
+        self.ordinary_suggestions.set(list.len());
         *self.suggestions.borrow_mut() = list;
     }
 
@@ -3291,6 +3300,7 @@ impl Controller {
     /// A row of the preview was chosen: go to the artist or album, or play the song.
     fn open_suggestion(self: &Rc<Self>, index: usize) {
         let Some(suggestion) = self.suggestions.borrow().get(index).cloned() else { return };
+        self.cancel_preview();
         self.close_preview();
         // The keyboard goes back to the player's shortcuts.
         let app = self.ui.global::<ui::App>();
@@ -3299,7 +3309,7 @@ impl Controller {
         if !query.trim().is_empty() {
             crate::journal::begin_search(&query, false);
             crate::journal::search_results(
-                crate::journal::search_ticket(&query), self.suggestions.borrow().len(), None,
+                crate::journal::search_ticket(&query), self.ordinary_suggestions.get(), None,
             );
         }
         match suggestion {
@@ -3310,6 +3320,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.clear_lyrics();
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);
         self.link_let_go();
@@ -3737,6 +3748,7 @@ impl Controller {
         };
         app.set_can_go_back(index > 0);
         app.set_can_go_forward(index + 1 < len);
+        self.lyrics_route(&route);
         app.set_route(route.key().into());
         self.show_submissions(Some(&route));
         app.set_page(route.page());
@@ -4123,7 +4135,8 @@ impl Controller {
                     self.search_filter.set(0);
                     self.search_filter_query.replace(query);
                 }
-                let shown = pages::search_view(&data, self.search_filter.get());
+                let mut shown = pages::search_view(&data, self.search_filter.get());
+                self.project_lyrics(&data, &mut shown);
                 self.search_whole.replace(Some(data));
                 show_chips(&view, &pages::SEARCH_FILTERS);
                 view.set_kind(self.search_filter.get() as i32);
@@ -4315,6 +4328,7 @@ impl Controller {
         }
         self.grid_loading.set(false);
         let old_map = std::mem::take(&mut self.track_view.borrow_mut().map);
+        let marks_changed = self.page.borrow().lyric_matches != data.lyric_matches;
         let old = std::mem::replace(&mut *self.page.borrow_mut(), data);
         if !same_tracks {
             // A change to the list on screen draws only the rows it changes, where they are
@@ -4329,6 +4343,9 @@ impl Controller {
             self.sync_track_view();
         }
 
+        if marks_changed {
+            self.sync_lyric_marks();
+        }
         view.set_error("".into());
         view.set_loading(false);
         if !anchored {
@@ -4998,6 +5015,10 @@ impl Controller {
         ROWS_MADE.with(|made| made.set(made.get() + 1));
         let song = &data.songs[i];
         let mut row = self.track_row(song);
+        if let Some(line) = data.lyric_matches.get(&song.id) {
+            row.lyric_match = true;
+            row.lyric_line = line.as_str().into();
+        }
         row.added = match data.song_notes.get(i) {
             Some(note) => note.as_str().into(),
             None => crate::added::date_label(self.page_added.borrow().get(i).copied().unwrap_or(0)).into(),
@@ -5010,6 +5031,8 @@ impl Controller {
 
     pub fn track_row(&self, song: &Song) -> ui::Track {
         ui::Track {
+            lyric_match: false,
+            lyric_line: SharedString::default(),
             id: song.id.as_str().into(),
             title: song.title.as_str().into(),
             artist: song.artist_label().into(),
@@ -5445,6 +5468,12 @@ impl Controller {
             with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else { ctl.undo_last() });
         });
         let search = self.ui.global::<ui::Search>();
+        search.on_edited(|text| {
+            with(|ctl| ctl.edit_lyrics(&text));
+        });
+        search.on_dismissed(|| {
+            with(|ctl| ctl.cancel_preview());
+        });
         search.on_preview(|text| {
             with(|ctl| ctl.search_preview(&text));
         });
@@ -5471,11 +5500,14 @@ impl Controller {
                         crate::journal::begin_search(&query, crate::requests::current().is_some());
                     }
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
+                        // Navigation to the current route is a no-op.
+                        ctl.resubmit_lyrics(&query);
                         if let Some(data) = ctl.search_whole.borrow().as_ref() {
                             note_search_results(crate::journal::search_ticket(&query), data);
                         }
                     }
                 }
+                if query.is_empty() { ctl.cancel_preview(); }
                 if !query.is_empty() || on_search {
                     ctl.navigate(Route::Search(query));
                 }

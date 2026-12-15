@@ -561,6 +561,8 @@ export component TopBar inherits Rectangle {
                     selection-foreground-color: white;
                     accessible-label: "Search";
                     edited => {
+                        Search.edited(self.text);
+                        Search.preview-wanted = true;
                         // Wait for a pause in typing before looking.
                         debounce.stop();
                         debounce.start();
@@ -584,7 +586,10 @@ export component TopBar inherits Rectangle {
                             Search.highlight = max(Search.highlight - 1, -1);
                             return accept;
                         }
-                        if Search.open && event.text == Key.Escape {
+                        if event.text == Key.Escape {
+                            debounce.stop();
+                            Search.dismissed();
+                            if !Search.open { return reject; }
                             Search.open = false;
                             return accept;
                         }
@@ -612,6 +617,7 @@ export component TopBar inherits Rectangle {
                     enabled: search.text != "";
                     label: "Clear search";
                     clicked => {
+                        debounce.stop();
                         App.search-text = "";
                         Search.preview("");
                         App.search("");
@@ -721,7 +727,7 @@ export component TopBar inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            Search.preview(search.text);
+            if Search.preview-wanted { Search.preview(search.text); }
         }
     }
 }
@@ -811,7 +817,7 @@ export component SearchOverlay inherits Rectangle {
     TouchArea {
         y: 60px;
         height: parent.height - 60px;
-        clicked => { Search.open = false; }
+        clicked => { Search.dismissed(); Search.open = false; }
     }
 
     Rectangle {

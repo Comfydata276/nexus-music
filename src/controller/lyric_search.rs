@@ -1,0 +1,385 @@
+//! One optional lookup per edit. The popup hands its lookup to Enter.
+//! Only the projected rows go to the window. The ordinary search and
+//! Requests keep their own unmodified copy, including in the page cache.
+use super::*;
+use crate::app_nexus_calls::{self, Context};
+use nexus_core::nexus::lyrics::{self, Answer};
+use nexus_core::search::lyrics::{Source, View, merge};
+use std::sync::{Arc, LazyLock, atomic::{AtomicBool, Ordering}};
+
+const QUIET: Duration = Duration::from_millis(250);
+const LIMIT: Duration = Duration::from_millis(lyrics::WITHIN_MS);
+static WORKER: LazyLock<Pool> = LazyLock::new(|| Pool::new("lyric-search", 1, true));
+
+fn eligible(library: &crate::search::Library, words: &str) -> bool {
+    !library.songs.is_empty() && library.count == library.songs.len() as u64 && lyrics::query_words(words).is_some()
+}
+
+struct Matches {
+    answer: Answer,
+    songs: HashMap<String, Song>,
+}
+
+impl Matches {
+    // Resolve on the worker, keeping only the few songs named by the answer.
+    fn resolve(library: &crate::search::Library, answer: Answer) -> Self {
+        let wanted: HashSet<_> = answer.hits.iter().map(|hit| hit.id.as_str()).collect();
+        let songs = library.songs.iter().filter(|s| wanted.contains(s.id.as_str()))
+            .map(|s| {
+                let mut song = s.clone();
+                song.starred = crate::search::is_liked(s).then(|| s.starred.clone().unwrap_or_default());
+                (s.id.clone(), song)
+            }).collect();
+        Self { answer, songs }
+    }
+
+    fn project(&self, whole: &PageData, shown: &mut PageData, filter: usize) {
+        let view = match filter {
+            0 => View::All,
+            1 => View::Songs,
+            _ => return,
+        };
+        let rows = |view| merge(view, whole.songs.iter().map(|s| s.id.as_str()), &self.answer.hits, |id| self.songs.contains_key(id));
+        let chosen = rows(view);
+        if filter == 0 && rows(View::Songs).len() > chosen.len() {
+            shown.tracks_route = "filter:1".into();
+        }
+        let by_id: HashMap<_, _> = whole.songs.iter().map(|s| (s.id.as_str(), s)).collect();
+        shown.songs = chosen.into_iter().map(|row| {
+            if let Source::Both(line) | Source::Lyrics(line) = row.source {
+                shown.lyric_matches.insert(row.id.to_owned(), line.unwrap_or_default().to_owned());
+            }
+            if matches!(row.source, Source::Lyrics(_)) {
+                self.songs[row.id].clone()
+            } else {
+                by_id[row.id].clone()
+            }
+        }).collect();
+        if !shown.songs.is_empty() {
+            shown.empty.clear();
+        }
+    }
+
+    fn preview(&self, ctl: &Controller, places: usize) {
+        let search = ctl.ui.global::<ui::Search>();
+        let items = search.get_items();
+        let Some(rows) = items.as_any().downcast_ref::<VecModel<ui::Suggestion>>() else { return };
+        let mut list = ctl.suggestions.borrow_mut();
+        let spare = places.saturating_sub(list.len());
+        let ids = list.iter().filter_map(|s| match s { Suggestion::Song(song) => Some(song.id.as_str()), _ => None });
+        let mut extra = Vec::new();
+        for row in merge(View::Preview { spare }, ids, &self.answer.hits, |id| self.songs.contains_key(id)) {
+            let (Source::Lyrics(line) | Source::Both(line)) = row.source else { continue };
+            let song = &self.songs[row.id];
+            let mut label = format!("Lyrics match • {}", song.artist_label());
+            if let Some(line) = line {
+                label.push_str(" • ");
+                label.push_str(line);
+            }
+            if let Some(i) = list.iter().position(|s| matches!(s, Suggestion::Song(s) if s.id == row.id)) {
+                if let Some(mut item) = rows.row_data(i) {
+                    item.subtitle = label.into();
+                    rows.set_row_data(i, item);
+                }
+            } else {
+                extra.push((song, label));
+            }
+        }
+        for (song, label) in extra {
+            list.push(Suggestion::Song(song.clone()));
+            rows.push(ui::Suggestion {
+                kind: 2, title: song.title.as_str().into(), subtitle: label.into(), cover: song.cover_art.as_str().into(),
+                liked: ctl.heart_known(&song.id).unwrap_or_else(|| crate::search::is_liked(song)),
+            });
+        }
+        let any = !list.is_empty();
+        drop(list);
+        search.set_open(any);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    preview: RefCell<Option<Lookup>>,
+    page: RefCell<Option<Lookup>>,
+    // The normal preview may finish after the lyric answer.
+    preview_ready: Cell<bool>,
+}
+
+struct Lookup {
+    ticket: Arc<Ticket>,
+    matches: Option<Matches>,
+    visible: bool,
+}
+
+struct Ticket {
+    words: String,
+    who: Context,
+    number: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+enum Target { Popup, Page }
+
+impl State {
+    // Enter moves ownership. The same edit may already have a result or
+    // still be in debounce, in the queue or in flight.
+    fn carry(&self, words: &str, current: impl Fn(&Ticket) -> bool) -> bool {
+        let valid = |lookup: &Lookup| lookup.ticket.words == words && current(&lookup.ticket);
+        if let Some(mut lookup) = self.preview.take().filter(valid) {
+            lookup.visible = lookup.matches.is_some();
+            self.page.replace(Some(lookup));
+            true
+        } else if self.page.borrow().as_ref().is_some_and(valid) {
+            true
+        } else {
+            self.page.take();
+            false
+        }
+    }
+
+    fn accept(&self, ticket: &Arc<Ticket>, matches: Matches) -> Option<Target> {
+        // The words alone cannot distinguish an edit followed by an undo.
+        for (slot, target) in [(&self.preview, Target::Popup), (&self.page, Target::Page)] {
+            if let Some(lookup) = slot.borrow_mut().as_mut().filter(|l| Arc::ptr_eq(ticket, &l.ticket)) {
+                lookup.matches = Some(matches);
+                return Some(target);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.ticket.cancelled.store(true, Ordering::Release);
+    }
+}
+
+impl Ticket {
+    fn current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && crate::nexus::lyrics_enabled()
+            && app_nexus_calls::active(self.who)
+            && crate::search::numbered().is_some_and(|(number, _)| number == self.number)
+    }
+}
+
+impl Lookup {
+    fn start(words: &str) -> Option<Self> {
+        if !crate::nexus::lyrics_enabled() { return None; }
+        let who = app_nexus_calls::current().filter(|c| c.verified && !c.offline)?;
+        let (number, index) = crate::search::numbered()?;
+        if !eligible(&index.library, words) { return None; }
+        let ticket = Arc::new(Ticket { words: words.into(), who, number, cancelled: Arc::new(AtomicBool::new(false)) });
+        // Avoid retaining a large copy during debounce. A replaced copy cancels us.
+        let work = ticket.clone();
+        slint::Timer::single_shot(QUIET, move || {
+            if !work.current() { return; }
+            let until = Instant::now() + LIMIT;
+            WORKER.spawn(move || {
+                let stop = || Instant::now() >= until || !work.current();
+                if stop() { return; }
+                let Some(answer) = crate::nexus::lookup_lyrics(work.who, work.words.clone(), work.cancelled.clone(), until) else { return };
+                if answer.hits.is_empty() || stop() { return; }
+                let Some((n, index)) = crate::search::numbered() else { return };
+                if n != work.number { return; }
+                let found = Matches::resolve(&index.library, answer);
+                if found.songs.is_empty() || stop() { return; }
+                post(move |ctl| {
+                    if Instant::now() < until && work.current() {
+                        ctl.receive_lyrics(&work, found);
+                    }
+                });
+            });
+        });
+        Some(Self { ticket, matches: None, visible: false })
+    }
+}
+
+impl Controller {
+    pub(super) fn edit_lyrics(&self, words: &str) {
+        if !crate::nexus::lyrics_enabled() && self.lyric_search.preview.borrow().is_none() { return; }
+        if self.lyric_search.preview.borrow().as_ref().is_some_and(|lookup| lookup.visible) {
+            self.close_preview();
+        }
+        self.cancel_preview();
+        if self.is_offline() { return; }
+        let words = words.trim();
+        if self.lyric_search.page.borrow().as_ref().is_some_and(|l| !l.visible && l.ticket.words != words) {
+            self.lyric_search.page.take();
+        }
+        self.lyric_search.preview.replace(Lookup::start(words));
+    }
+
+    pub(super) fn cancel_preview(&self) {
+        self.ui.global::<ui::Search>().set_preview_wanted(false);
+        let next = self.preview_count.get().wrapping_add(1);
+        self.preview_count.set(next);
+        self.preview_latest.store(next, Ordering::Relaxed);
+        self.lyric_search.preview_ready.set(false);
+        self.lyric_search.preview.take();
+    }
+
+    pub(crate) fn clear_lyrics(&self) {
+        self.cancel_preview();
+        self.lyric_search.page.take();
+    }
+
+    pub(super) fn resubmit_lyrics(self: &Rc<Self>, query: &str) {
+        if self.lyric_search.page.borrow().as_ref().is_some_and(|l| l.visible && l.ticket.current()) {
+            self.cancel_preview();
+            return;
+        }
+        if !crate::nexus::lyrics_enabled() { return; }
+        self.lyrics_route(&Route::Search(query.into()));
+        let ticket = self.lyric_search.page.borrow().as_ref().filter(|l| l.visible).map(|l| l.ticket.clone());
+        if let Some(ticket) = ticket { self.reveal_lyrics(&ticket); }
+    }
+
+    pub(super) fn lyrics_route(&self, route: &Route) {
+        let state = &self.lyric_search;
+        if !crate::nexus::lyrics_enabled() && state.preview.borrow().is_none() && state.page.borrow().is_none() {
+            return;
+        }
+        if self.is_offline() {
+            self.clear_lyrics();
+            return;
+        }
+        if let Route::Search(query) = route {
+            if !state.carry(query, Ticket::current) {
+                state.page.replace(Lookup::start(query));
+            }
+            self.cancel_preview();
+        } else {
+            self.clear_lyrics();
+        }
+    }
+
+    fn receive_lyrics(self: &Rc<Self>, ticket: &Arc<Ticket>, matches: Matches) {
+        match self.lyric_search.accept(ticket, matches) {
+            Some(Target::Popup) => self.preview_lyrics(),
+            Some(Target::Page) => self.reveal_lyrics(ticket),
+            None => {}
+        }
+    }
+
+    pub(super) fn local_preview_ready(&self) {
+        if self.lyric_search.preview.borrow().is_none() { return; }
+        self.lyric_search.preview_ready.set(true);
+        self.preview_lyrics();
+    }
+
+    fn preview_lyrics(&self) {
+        if !self.lyric_search.preview_ready.get() { return; }
+        let mut preview = self.lyric_search.preview.borrow_mut();
+        let Some(lookup) = preview.as_mut().filter(|l| !l.visible && l.ticket.current()) else { return };
+        let Some(matches) = &lookup.matches else { return };
+        let window = self.ui.window();
+        let height = window.size().height as f32 / window.scale_factor();
+        matches.preview(self, ((height - 100.0) / 56.0) as usize);
+        lookup.visible = true;
+    }
+
+    pub(super) fn project_lyrics(&self, whole: &PageData, shown: &mut PageData) {
+        let page = self.lyric_search.page.borrow();
+        let Some(lookup) = page.as_ref().filter(|l| l.visible && l.ticket.current()) else { return };
+        if let Some(found) = &lookup.matches {
+            found.project(whole, shown, self.search_filter.get());
+        }
+    }
+
+    pub(crate) fn discard_stale_lyrics(self: &Rc<Self>) {
+        let state = &self.lyric_search;
+        if state.preview.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
+            self.cancel_preview();
+            self.close_preview();
+        }
+        if state.page.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
+            let Some(old) = state.page.take() else { return };
+            if old.visible && old.ticket.words == *self.search_filter_query.borrow()
+                && self.current_route() == Some(Route::Search(old.ticket.words.clone())) {
+                self.redraw_lyrics();
+            }
+        }
+    }
+
+    fn redraw_lyrics(self: &Rc<Self>) {
+        let whole = self.search_whole.borrow().clone();
+        if let Some(data) = whole {
+            self.draw_page(data, self.ui.global::<ui::View>().get_scroll_y(), true);
+        }
+    }
+}
+
+// Observe pointer state on the same window event stream as keyboard focus.
+// A ticket may finish during a press, a scroll or a drag onto another list.
+thread_local! {
+    static POINTER: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    static DOWN: Cell<bool> = const { Cell::new(false) };
+    static WHEEL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub(crate) fn moved(position: Option<(f32, f32)>) { POINTER.set(position); }
+pub(crate) fn pressed(down: bool) { DOWN.set(down); }
+pub(crate) fn scrolled() { WHEEL.set(Some(Instant::now())); }
+
+impl Controller {
+    fn reveal_lyrics(self: &Rc<Self>, ticket: &Arc<Ticket>) {
+        if !ticket.current() { return; }
+        let view = self.ui.global::<ui::View>();
+        let mut page = self.lyric_search.page.borrow_mut();
+        let Some(lookup) = page.as_mut().filter(|l| Arc::ptr_eq(ticket, &l.ticket)) else { return };
+        if *self.search_filter_query.borrow() != ticket.words || view.get_loading() || self.search_filter.get() > 1 {
+            // The first paint of this page or chip will project the matches.
+            lookup.visible = true;
+            return;
+        }
+        let hover = POINTER.get().is_some_and(|(x, y)| self.ui.invoke_lyric_hover(x, y));
+        let wheeling = WHEEL.get().is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+        if DOWN.get() || wheeling || self.selection.borrow().len() > 1 || hover || self.ui.global::<ui::Menu>().get_open() {
+            let again = ticket.clone();
+            slint::Timer::single_shot(Duration::from_millis(80), move || {
+                with(|ctl| ctl.reveal_lyrics(&again));
+            });
+            return;
+        }
+        lookup.visible = true;
+        drop(page);
+        let old_count = self.tracks_model.row_count();
+        let scroll = view.get_scroll_y();
+        let below = view.get_after_songs() > 0.0 && -scroll >= view.get_after_songs();
+        let selected = self.selection.borrow().clone();
+        let anchor = self.selection_anchor.get();
+        let cursor = self.selection_cursor.get();
+        self.redraw_lyrics();
+        // The rows already drawn form an unchanged prefix, including keyboard targets.
+        let added = self.tracks_model.row_count().saturating_sub(old_count);
+        if added > 0 {
+            self.set_selection(selected);
+            self.selection_anchor.set(anchor);
+            self.set_cursor_row(cursor, false);
+            if below {
+                // 56px tracks, 44px heading and 8px layout gaps.
+                let heading = if old_count == 0 { 52.0 } else { 0.0 };
+                view.set_scroll_y(scroll - added as f32 * 64.0 - heading);
+            }
+        }
+    }
+
+    pub(super) fn sync_lyric_marks(&self) {
+        let page = self.page.borrow();
+        for (i, mut track) in self.tracks_model.iter().enumerate() {
+            let line = page.lyric_matches.get(track.id.as_str());
+            let text = line.map_or("", String::as_str);
+            if track.lyric_match != line.is_some() || track.lyric_line != text {
+                track.lyric_match = line.is_some();
+                track.lyric_line = text.into();
+                self.tracks_model.set_row_data(i, track);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

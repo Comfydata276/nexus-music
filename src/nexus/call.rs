@@ -109,7 +109,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
     let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
-        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS].contains(&path)
+        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS, nexus_core::nexus::lyrics::PATH].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
             line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path)
@@ -651,6 +651,17 @@ mod tests {
         assert!(!allowed(false, &format!("{}?x=1", at(account::SIGN_IN)), None));
         assert!(!allowed(false, &at("/nexus/api/signin/"), None));
         assert!(!allowed(false, "https://user:pw@nexus.example.org/nexus/api/signin", None));
+    }
+
+    #[test]
+    fn lyric_search_requires_an_authenticated_https_post() {
+        let url = format!("https://nexus.example.org{}", nexus_core::nexus::lyrics::PATH);
+        let session = account::Session::from_bytes([7; account::SECRET_BYTES]).authorization();
+        assert!(allowed(false, &url, Some(&session)));
+        assert!(!allowed(false, &url, None));
+        assert!(!allowed(true, &url, Some(&session)));
+        assert!(!allowed(false, &format!("{url}?q=a"), Some(&session)));
+        assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)));
     }
 
     /// A session only in its own form, and never with `hello` or a sign-in.

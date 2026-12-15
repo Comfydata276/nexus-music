@@ -312,6 +312,9 @@ pub fn set_current(index: Option<Index>) {
         *current = index.map(Arc::new);
         NUMBER.fetch_add(1, Ordering::Relaxed);
     }
+    if crate::nexus::lyrics_enabled() {
+        crate::controller::post(|ctl| ctl.discard_stale_lyrics());
+    }
     crate::jam::indexed(numbered().map(|(number, _)| number));
 }
 

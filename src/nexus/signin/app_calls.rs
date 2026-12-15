@@ -15,6 +15,14 @@ use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 
 static PUBLISHED: Mutex<(Option<AppSession>, bool)> = Mutex::new((None, false));
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// A cheap negative check on the typing path. The machine still checks the
+// origin, session and advertised capability when accepting and sending the call.
+static LYRICS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn lyrics_enabled() -> bool {
+    LYRICS.load(Ordering::Acquire)
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 /// C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s: core's
 /// own limits end it well inside this (a parked answer's check, 18 s; a reconciliation, 10 s
@@ -27,7 +35,26 @@ const WRITTEN_GRACE_S: u64 = 60;
 // what core decided (`post`). Lock order: the machine's, then `PENDING`; nothing holding
 // `PENDING` takes the machine's, so nothing called under the machine's lock can wait on it.
 
+// An edit or the end of the lookup budget can revoke dispatch even between
+// queuing the call and the driver's last check before the write.
+#[derive(Clone)]
+struct Lookup {
+    cancelled: Arc<AtomicBool>,
+    until: Instant,
+}
+
+fn revoked(cancelled: &AtomicBool, until: Instant) -> bool {
+    cancelled.load(Ordering::Acquire) || Instant::now() >= until
+}
+
+impl Lookup {
+    fn stopped(&self) -> bool {
+        revoked(&self.cancelled, self.until) || !lyrics_enabled()
+    }
+}
+
 struct Pending {
+    lookup: Option<Lookup>,
     context: Context,
     sharing: Option<Arc<AtomicBool>>,
     done: Sender<Result<CheckedAnswer, TransportError>>,
@@ -82,6 +109,8 @@ pub(super) fn publish() {
             && saved.get("restore").and_then(|restore| restore.as_u64()) == Some(scope.restore)
     });
     let supported = state.is_some() && machine.client.line_supported();
+    let lyrics = state.is_some() && machine.client.lyrics_search_supported();
+    let previously = LYRICS.swap(lyrics, Ordering::AcqRel);
     drop(machine);
     let republish = {
         let mut prior = PUBLISHED.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -89,6 +118,9 @@ pub(super) fn publish() {
         *prior = (state, supported);
         republish
     };
+    if previously && (!lyrics || matches!(republish, Republish::All { changed: true, .. })) {
+        crate::controller::post(|ctl| ctl.discard_stale_lyrics());
+    }
     let draws = republish.draws();
     if draws == Draws::default() {
         return;
@@ -181,8 +213,8 @@ fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {
 
 pub(super) fn waiting(request: u64, sharing_allowed: impl FnOnce(AppScope) -> bool) -> bool {
     pending().get(&request).is_some_and(|task| {
-        task.sharing.is_none()
-            || (permitted(task.sharing.as_ref()) && sharing_allowed(task.context.scope()))
+        task.lookup.as_ref().is_none_or(|lookup| !lookup.stopped())
+            && (task.sharing.is_none() || (permitted(task.sharing.as_ref()) && sharing_allowed(task.context.scope())))
     })
 }
 
@@ -226,7 +258,7 @@ pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Ar
     let waits = || app_nexus_calls::WAITS.with_borrow(|waits| waits.as_ref().is_none_or(|waits| waits()));
     loop {
         let mut no_room = false;
-        let answer = post_once(context, path, body, sharing.clone(), &mut no_room);
+        let answer = post_once(context, path, body, sharing.clone(), &mut no_room, None);
         let wait = (no_room && waits()).then(|| app_room_wait_ms(began.elapsed().as_millis() as u64)).flatten();
         let Some(wait) = wait else { app_nexus_calls::UNSENT.set(no_room); return answer };
         std::thread::sleep(Duration::from_millis(wait));
@@ -234,14 +266,29 @@ pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Ar
     }
 }
 
-fn post_once(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>, no_room: &mut bool) -> Result<TimedReply, TransportError> {
+/// A disposable read. No wait for a free place, and no retry. Use the same
+/// session driver, cancellation and result ownership as other account calls.
+pub(crate) fn lookup_lyrics(
+    who: Context, words: String, cancelled: Arc<AtomicBool>, until: Instant,
+) -> Option<nexus_core::nexus::lyrics::Answer> {
+    use nexus_core::nexus::{account, lyrics};
+    let lookup = Lookup { cancelled, until };
+    if !app_nexus_calls::active(who) || lookup.stopped() {
+        return None;
+    }
+    let body = account::encode(&lyrics::Request { head: who.head(), words }).ok()?;
+    let answer = post_once(who, lyrics::PATH, body.bytes(), None, &mut false, Some(lookup.clone())).ok()?.reply;
+    (answer.status == 200 && !lookup.stopped()).then(|| account::read(&answer.body).ok()).flatten()
+}
+
+fn post_once(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>, no_room: &mut bool, lookup: Option<Lookup>) -> Result<TimedReply, TransportError> {
     if !permitted(sharing.as_ref()) {
         return Err(TransportError::Stopped);
     }
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let text = std::str::from_utf8(body).map_err(|_| TransportError::Unreachable)?;
     let (done, result) = mpsc::channel();
-    pending().insert(request, Pending { context, done, answer: None, sharing });
+    pending().insert(request, Pending { context, done, answer: None, sharing, lookup: lookup.clone() });
     if !super::tell_taken(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) }) {
         // No machine took the call (stopped, or the app ending): core never had it.
         pending().remove(&request);
@@ -253,7 +300,18 @@ fn post_once(context: Context, path: &str, body: &[u8], sharing: Option<Arc<Atom
     // most `HELLO_WITHIN_MS` (10 s) for that hello, then the call's own limit (Requests' 35 s),
     // 45 s of the 57; the margin left for the rest is 12 s, less than before. A held call that
     // is dropped (another server found, the session ended) is answered at once by core.
-    let mut answer = result.recv_timeout(Duration::from_secs(57));
+    let mut answer = if let Some(lookup) = lookup {
+        // At most one short wait after a more recent edit or the page deadline.
+        loop {
+            if lookup.stopped() { break Err(mpsc::RecvTimeoutError::Timeout); }
+            match result.recv_timeout(Duration::from_millis(20)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                received => break received,
+            }
+        }
+    } else {
+        result.recv_timeout(Duration::from_secs(57))
+    };
     // C61 (K2, L2): a deed written, or a result core has decided and the worker has yet to hand
     // on, is core's to end: a result decided is read now; a deed written waits for core's own
     // limits (a late answer's check, a delete's reconciliation), never "not reached".
@@ -323,4 +381,14 @@ mod republish_tests {
         let other = AppSession { scope: AppScope { session: SessionId::new(4).unwrap(), ..session(false, true).scope }, ..session(false, false) };
         assert_eq!(republish(near, (Some(other), false)), Republish::All { changed: true, checking: true }, "another session");
     }
+}
+
+#[test]
+fn lyric_search_revokes_a_queued_write_on_edit_or_deadline() {
+    let cancelled = AtomicBool::new(false);
+    let later = Instant::now() + Duration::from_secs(30);
+    assert!(!revoked(&cancelled, later));
+    assert!(revoked(&cancelled, Instant::now()));
+    cancelled.store(true, Ordering::Release);
+    assert!(revoked(&cancelled, later));
 }

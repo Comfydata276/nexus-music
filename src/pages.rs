@@ -253,6 +253,9 @@ pub struct PageData {
     /// for, and the shelves beneath them.
     #[serde(skip)]
     pub(crate) outside_search: Option<OutsideSearch>,
+    /// Only on the view. Never write matched text into a page or song cache.
+    #[serde(skip)]
+    pub(crate) lyric_matches: std::collections::HashMap<String, String>,
     pub offers_title: String,
     pub offers_note: String,
     /// What's beyond the library couldn't all be looked up (core's `Outside.failed`): the
@@ -442,7 +445,7 @@ pub(crate) fn search_wanted(generation: u64, key: &str) -> bool {
 pub const SEARCH_FILTERS: [&str; 5] = ["All", "Songs", "Artists", "Albums", "Playlists"];
 /// How many songs each list shows before "Show all", and how many cards make a shelf worth
 /// a "Show all" of its own.
-const TOP_SONGS: usize = 4;
+const TOP_SONGS: usize = nexus_core::search::lyrics::ALL_SONGS;
 const SHELF_ROW: usize = 5;
 
 /// A search page as it's shown with one of its chips chosen. `whole` holds everything that
@@ -1000,7 +1003,7 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
     // is only asked while that copy hasn't arrived yet.
     let found = match crate::search::current() {
         Some(index) => {
-            let mut found = index.search(query, &crate::search::is_liked, 24, 36, 60);
+            let mut found = index.search(query, &crate::search::is_liked, 24, 36, nexus_core::search::lyrics::SONGS_LIMIT);
             for song in &mut found.songs {
                 // Whether it's liked may have changed since the copy was made.
                 song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
@@ -1008,7 +1011,7 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
             found
         }
         None => {
-            let found = client.search(query, 24, 36, 60)?;
+            let found = client.search(query, 24, 36, nexus_core::search::lyrics::SONGS_LIMIT as u32)?;
             crate::search::Results {
                 artists: found.artists.iter().map(CardData::artist).collect(),
                 albums: found.albums.iter().map(CardData::album).collect(),
