@@ -44,6 +44,35 @@ impl Keys {
     }
 }
 
+/// A key as the window names it, for [`past_a_menu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    Escape,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    /// Any other: a letter, Delete, F6, Page Down, Home, ...
+    Other,
+}
+
+/// Whether a key pressed while one of the window's menus is open goes past it (C102). The menu
+/// has its own keys first (the arrows, Tab, Return, and Space once an entry is chosen); Escape
+/// puts it away; the player's own keys reach the player, as C100 left them: Space, Left and
+/// Right (back or on a few seconds), and the arrows with Ctrl (the song before or after, the
+/// volume). Any other key would act on what is behind the menu, so it waits until the menu is
+/// put away.
+pub fn past_a_menu(key: Named, control: bool, alt: bool) -> bool {
+    match key {
+        Named::Escape => true,
+        _ if alt => false,
+        Named::Space | Named::Left | Named::Right => true,
+        Named::Up | Named::Down => control,
+        Named::Other => false,
+    }
+}
+
 /// What became of the keyboard's song when the queue changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stands {
@@ -113,6 +142,36 @@ mod tests {
         // The page's already: it stays so.
         for (rows, list) in [(true, true), (false, true), (true, false), (false, false)] {
             assert_eq!(page.before_a_move(rows, list), page);
+        }
+    }
+
+    /// C102 item 5: with a menu open, only Escape and the player's own keys go past it.
+    #[test]
+    fn with_a_menu_open_only_escape_and_the_player_s_keys_go_past_it() {
+        use Named::*;
+        // (key, Ctrl, Alt) → goes past.
+        for (key, control, alt, past) in [
+            (Escape, false, false, true),
+            (Space, false, false, true),
+            (Left, false, false, true),
+            (Right, false, false, true),
+            (Left, true, false, true),
+            (Right, true, false, true),
+            (Up, true, false, true),
+            (Down, true, false, true),
+            // Behind it: the page's or the queue's row, back and forward, moving a song.
+            (Up, false, false, false),
+            (Down, false, false, false),
+            (Left, false, true, false),
+            (Right, false, true, false),
+            (Up, false, true, false),
+            (Down, false, true, false),
+            // F6, M, Delete, Page Down, Ctrl+A, Ctrl+F, F5 and the rest.
+            (Other, false, false, false),
+            (Other, true, false, false),
+            (Other, false, true, false),
+        ] {
+            assert_eq!(past_a_menu(key, control, alt), past, "{key:?} Ctrl {control} Alt {alt}");
         }
     }
 

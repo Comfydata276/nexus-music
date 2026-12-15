@@ -288,6 +288,8 @@ export global App {
     in-out property <bool> keys-in-queue;
     // A key that moves through a list is about to act (src/keyboard.rs, C102).
     callback move-comes(queue-has-rows: bool, page-has-list: bool);
+    // Whether a key pressed while a menu is open goes past it (src/keyboard.rs, C102).
+    pure callback key-past-menu(text: string, control: bool, alt: bool) -> bool;
     // Bumped to move keyboard focus into the search box.
     in-out property <int> search-focus;
     // Bumped to move keyboard focus out of the search box, back to the window's shortcuts.

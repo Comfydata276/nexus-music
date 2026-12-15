@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 
-use nexus_core::queue_keys::{Keys, Pressed};
+use nexus_core::queue_keys::{Keys, Named, Pressed};
 use slint::ComponentHandle;
 use slint::private_unstable_api::re_exports::{FocusReason, ItemRc, ItemTreeRc, ItemWeak, WindowInner, WindowKind};
 
@@ -72,6 +72,21 @@ fn keys_become(ui: &ui::MainWindow, rule: impl FnOnce(Keys) -> Keys) {
     player.set_queue_cursor(keys.row.map_or(-1, |row| row as i32));
 }
 
+/// The key, by the name the rule for an open menu knows it by.
+fn named(text: &str) -> Named {
+    use slint::platform::Key;
+    let is = |key: Key| slint::SharedString::from(key).as_str() == text;
+    match () {
+        _ if is(Key::Escape) => Named::Escape,
+        _ if text == " " => Named::Space,
+        _ if is(Key::LeftArrow) => Named::Left,
+        _ if is(Key::RightArrow) => Named::Right,
+        _ if is(Key::UpArrow) => Named::Up,
+        _ if is(Key::DownArrow) => Named::Down,
+        _ => Named::Other,
+    }
+}
+
 /// Whether `part` is in `whole`: itself, or made in it by a condition or a list.
 fn is_in(part: &ItemTreeRc, whole: &ItemTreeRc) -> bool {
     let mut at = part.clone();
@@ -103,6 +118,7 @@ pub fn install(ui: &ui::MainWindow) {
         let Some(ui) = window.upgrade() else { return };
         keys_become(&ui, |keys| keys.before_a_move(queue_has_rows, page_has_list));
     });
+    app.on_key_past_menu(|text, control, alt| nexus_core::queue_keys::past_a_menu(named(&text), control, alt));
     let window = ui.as_weak();
     app.on_open_sign_in(move || {
         let Some(ui) = window.upgrade() else { return };

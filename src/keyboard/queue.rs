@@ -315,6 +315,71 @@ fn a_row_s_menu_leaves_the_keyboard_on_the_row() {
     }
 }
 
+/// C102 item 5: with a menu open the keys are its until it closes; none acts on what is behind
+/// it. The player's own keys still reach the player, as C100 left them: Space before an entry
+/// is chosen, Left and Right, and the arrows with Ctrl. On 1e4c3e53 F6 flipped the lists behind
+/// the menu, Ctrl+A lit the page's songs, Page Down and End moved the page's row, and Alt+Left
+/// went to the page before with the menu still open.
+#[test]
+fn with_a_menu_open_no_key_acts_on_what_is_behind_it() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-menu-keys", size, "ABC", 0);
+        let (menu, window) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.as_weak());
+        both.player().on_queue_menu(move |_, _, _| window.unwrap().global::<ui::Menu>().set_open(true));
+        let window = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || window.unwrap().global::<ui::Menu>().set_open(false));
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let app = both.app();
+        let said = asked.clone();
+        app.on_go_back(move || said.borrow_mut().push("back".into()));
+        let said = asked.clone();
+        app.on_go_forward(move || said.borrow_mut().push("forward".into()));
+        let said = asked.clone();
+        app.on_refresh(move || said.borrow_mut().push("refresh".into()));
+        let said = asked.clone();
+        app.on_undo(move || said.borrow_mut().push("undo".into()));
+        let said = asked.clone();
+        app.on_navigate(move |to| said.borrow_mut().push(format!("to {to}")));
+        let toggled = Rc::new(std::cell::Cell::new(0));
+        let count = toggled.clone();
+        both.player().on_toggle(move || count.set(count.get() + 1));
+        let y = FIRST + ROW;
+        both.press(both.x, y, PointerEventButton::Right);
+        both.let_go(both.x, y, PointerEventButton::Right);
+        assert!(menu.get_open(), "{size:?}");
+        let (muted, search) = (both.player().get_muted(), app.get_search_focus());
+        let window = both.shown.ctl.ui.window();
+        let with = |held: Key, key: slint::SharedString| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: held.into() });
+            both.shown.key(key);
+            window.dispatch_event(WindowEvent::KeyReleased { text: held.into() });
+            both.shown.settle();
+        };
+        // The player's own: Space, before an entry is chosen.
+        both.shown.key(" ");
+        assert_eq!(toggled.get(), 1, "{size:?}: Space");
+        for key in [Key::F6, Key::PageDown, Key::End, Key::Home, Key::PageUp, Key::F5, Key::Delete, Key::Backspace] {
+            both.shown.key(key);
+        }
+        both.shown.key("m");
+        for key in ["a", "f", "z", "r", ","] { with(Key::Control, key.into()); }
+        // (Alt+Down is the menu's: it moves to its first entry.)
+        for key in [Key::LeftArrow, Key::RightArrow, Key::DownArrow] { with(Key::Alt, key.into()); }
+        assert!(menu.get_open(), "{size:?}: the menu went");
+        assert_eq!(
+            (both.coming().as_str(), both.ring().as_deref(), both.page_did(), asked.take(), app.get_search_focus(), both.player().get_muted()),
+            ("ABC", Some("B"), vec![], vec![], search, muted),
+            "{size:?}: a key went past the menu"
+        );
+        // Escape puts it away; then the keys are for what they were for.
+        both.shown.key(Key::Escape);
+        assert!(!menu.get_open(), "{size:?}");
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("AC", vec![]), "{size:?}");
+    }
+}
+
 /// The next song comes on while a row is chosen: the ring goes with its song, and from the one
 /// that came on to none.
 #[test]

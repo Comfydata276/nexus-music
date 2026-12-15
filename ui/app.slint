@@ -516,6 +516,11 @@ export component MainWindow inherits Window {
                 if event.text == Key.Escape && App.show-sign-in && !root.over { App.form-escape += 1; }
                 return reject;
             }
+            // A menu is up: the keys are its until it is put away, all but Escape and the
+            // player's own (C102; the rule is core's `queue_keys::past_a_menu`).
+            if Menu.open && !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {
+                return accept;
+            }
             if Linked.open && event.text == Key.Escape {
                 Linked.open = false;
                 // One-host mode: a row of Connect may have had the keyboard; take it back.
@@ -612,11 +617,6 @@ export component MainWindow inherits Window {
             if event.text == Key.Tab && (App.route == "settings"
                 || (App.route == "requests" && self.has-focus && View.server-batch-button != "" && !View.loading && View.error == "")) {
                 return reject;
-            }
-            // A menu is up: a key is not for a song behind it.
-            if Menu.open && (event.text == "m" || event.text == Key.Delete || event.text == Key.Backspace
-                || (event.modifiers.alt && (event.text == Key.DownArrow || event.text == Key.UpArrow))) {
-                return accept;
             }
             // Tab or F6 moves the arrow keys between the page and the queue panel. (Back to the
             // page from an empty queue too, or from its "Recently played".)
