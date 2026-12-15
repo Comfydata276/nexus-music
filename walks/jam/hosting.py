@@ -1535,8 +1535,12 @@ async def phones_in_pockets(h):
     h.both_sizes(pc, "49-pockets-past")
     place = pc.panel_at()
     pc.click((place[0] + 120, place[1] + 78), "the newest")
-    assert until_true(lambda: pc.says("What was done"), 10), str([row[0] for row in pc.panel()])
-    seen["the host's Past Jams says"] = [row[0] for row in pc.panel()][:16]
+    # (Twenty-five people come first: what was done is below them, out of sight.)
+    assert until_true(lambda: pc.says("sent out by a new link"), 10), str([row[0] for row in pc.panel()])
+    rows = [row[0] for row in pc.panel()]
+    seen["the host's Past Jams says"] = rows[:24]
+    said = " ".join(rows)   # (a long line is read in two)
+    assert "did not come" in said and "their place was" not in said, said
     h.both_sizes(pc, "49-pockets-one-jam")
     pc.key("Escape")
     pc.key("Escape")

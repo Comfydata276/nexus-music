@@ -415,7 +415,7 @@ fn person_line(person: &Person, on: bool) -> ui::PastLine {
             Gone::Left => "left",
             Gone::Removed => "removed by you",
             Gone::LinkReplaced => "sent out by a new link",
-            Gone::NotBack => "away, and their place was let go",
+            Gone::NotBack => "away, and did not come back",
             Gone::Ended => "there at the end",
             Gone::Other => "for a reason this version doesn’t know",
         }),
@@ -492,7 +492,7 @@ mod tests {
             (Some(Gone::Left), false, format!("{came} to {went}, left")),
             (Some(Gone::Removed), false, format!("{came} to {went}, removed by you")),
             (Some(Gone::LinkReplaced), false, format!("{came} to {went}, sent out by a new link")),
-            (Some(Gone::NotBack), false, format!("{came} to {went}, away, and their place was let go")),
+            (Some(Gone::NotBack), false, format!("{came} to {went}, away, and did not come back")),
             (Some(Gone::Ended), false, format!("{came} to {went}, there at the end")),
             (Some(Gone::Other), false, format!("{came} to {went}, for a reason this version doesn’t know")),
         ] {
