@@ -189,7 +189,13 @@ class Release(unittest.TestCase):
         self.assertIn(words, said)
         made = [c for c in calls if not c.startswith(("gh release view", "gh api "))]
         self.assertEqual(made, [], "refused, yet something was built or published")
-        return said
+        return said, calls
+
+    def refuses_first(self, words, *args):
+        """Refused before anything is asked of GitHub or built."""
+        said, calls = self.refuses(words, *args)
+        self.assertEqual(calls, [], "something was asked of GitHub first")
+        self.assertIn("Nothing was built or published.", said)
 
     # ---- every case that passed before I1b passes the same way ---------------------------------
     def test_a_version_above_every_published_one_is_built_and_published_as_before(self):
@@ -262,6 +268,34 @@ class Release(unittest.TestCase):
         self.rig.published("v0.41.32", "v0.41.30")
         self.rig.cargo_version("0.41.31")
         self.refuses("isn't above 0.41.32", "--dry-run", str(self.rig.notes))
+
+    # ---- I1b fix round 1: the options anywhere, each spelled exactly so; the notes file checked --------
+    def test_a_dry_run_asked_for_after_the_notes_publishes_nothing(self):
+        said, calls = self.passes(str(self.rig.notes), "--dry-run")
+        self.assertEqual(self.acting(calls), ["gh release view v0.41.33"], said)
+        self.assertIn("All checks passed for 0.41.33", said)
+        self.assertFalse((self.rig.work / "dist").exists(), "a dry run built something")
+
+    def test_an_option_not_spelled_exactly_so_is_refused_before_anything_is_asked(self):
+        notes = str(self.rig.notes)
+        for args, bad in ((["--dryrun", notes], "--dryrun"), (["-n", notes], "-n"), ([notes, "--dry_run"], "--dry_run"),
+                          (["--", notes], "--")):
+            with self.subTest(args=args):
+                self.refuses_first(f"Unknown option {bad}.", *args)
+        self.refuses_first("--dry-run given twice.", "--dry-run", "--dry-run", notes)
+
+    def test_two_notes_files_are_refused(self):
+        other = self.rig.dir / "other.md"
+        other.write_text("More made-up notes.\n")
+        self.refuses_first("Give one notes file at most.", str(self.rig.notes), str(other))
+
+    def test_a_notes_file_that_is_missing_or_empty_is_refused_in_a_dry_run_too(self):
+        empty = self.rig.dir / "empty.md"
+        empty.write_text("")
+        missing = str(self.rig.dir / "missing.md")
+        for args in (["--dry-run", missing], [missing], ["--dry-run", str(empty)], ["--dry-run", str(self.rig.dir)], ["--dry-run", ""]):
+            with self.subTest(args=args):
+                self.refuses_first("isn't a file with the release notes in it.", *args)
 
 
 if __name__ == "__main__":
