@@ -2522,30 +2522,129 @@ fn the_live_device_in_one_host_mode_at_random() {
     }
 }
 
+/// Hand out the old 100-seed batches in order. Once one fails, every earlier batch
+/// is already in flight or done. Let those finish and keep the earliest failure,
+/// including the seed and shortened path from search_runs, regardless of finish order.
+fn long_search(
+    n: u64,
+    workers: usize,
+    deadline: std::time::Instant,
+    search_batch: impl Fn(usize, std::ops::Range<u64>, usize) -> Result<(usize, usize), String> + Sync,
+) -> Result<(usize, usize), String> {
+    let batches = [(2, 100_000u64), (3, 500_000)].into_iter().flat_map(|(count, base)| {
+        (base..base + n).step_by(100).map(move |start| (count, start..(start + 100).min(base + n)))
+    });
+    struct Search<I> {
+        pending: I,
+        total: usize,
+        paused_gives: usize,
+        failure: Option<(usize, String)>,
+    }
+    let search = std::sync::Mutex::new(Search {
+        pending: batches.enumerate(), total: 0, paused_gives: 0, failure: None,
+    });
+    let worker = || loop {
+        let batch = {
+            let mut state = search.lock().unwrap();
+            if state.failure.is_some() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            state.pending.next()
+        };
+        let Some((index, (count, seeds))) = batch else { break };
+        let outcome = search_batch(count, seeds, 300);
+        let mut state = search.lock().unwrap();
+        match outcome {
+            Ok((runs, amended)) => {
+                state.total += runs;
+                state.paused_gives += amended;
+            }
+            Err(failure) => {
+                if state.failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                    state.failure = Some((index, failure));
+                }
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(worker);
+        }
+        worker();
+    });
+    let state = search.into_inner().unwrap();
+    match state.failure {
+        Some((_, failure)) => Err(failure),
+        None => Ok((state.total, state.paused_gives)),
+    }
+}
+
+#[test]
+fn long_search_covers_each_seed_once_and_sums_both_counts() {
+    use std::time::{Duration, Instant};
+
+    for n in [0, 1, 251, 20_000] {
+        let expected: Vec<_> = (100_000..100_000 + n).map(|seed| (2, seed))
+            .chain((500_000..500_000 + n).map(|seed| (3, seed))).collect();
+        for workers in [1, 4] {
+            let seen = std::sync::Mutex::new(Vec::new());
+            let totals = long_search(n, workers, Instant::now() + Duration::from_secs(60), |count, seeds, steps| {
+                assert_eq!(steps, 300);
+                assert!((1..=100).contains(&(seeds.end - seeds.start)));
+                seen.lock().unwrap().extend(seeds.clone().map(|seed| (count, seed)));
+                let amended = seeds.clone().filter(|seed| seed % 7 == 0).count();
+                Ok((seeds.count(), amended))
+            });
+            let mut seen = seen.into_inner().unwrap();
+            seen.sort_unstable();
+            assert_eq!(seen, expected);
+            assert_eq!(totals, Ok((expected.len(), expected.iter().filter(|(_, seed)| seed % 7 == 0).count())));
+        }
+    }
+}
+
+#[test]
+fn long_search_keeps_the_first_failure_in_seed_order() {
+    use std::time::{Duration, Instant};
+
+    // Only two batches. Force the three-device failure to be found first.
+    let (send, recv) = std::sync::mpsc::channel();
+    let recv = std::sync::Mutex::new(recv);
+    let result = long_search(100, 2, Instant::now() + Duration::from_secs(60), |count, seeds, _| {
+        let failure = format!("{count} devices, seed {}", seeds.start + 5);
+        if count == 3 {
+            send.send(()).unwrap();
+        } else {
+            recv.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        Err(failure)
+    });
+    assert_eq!(result, Err("2 devices, seed 100005".to_string()));
+}
+
+#[test]
+fn long_search_starts_no_batch_after_the_deadline() {
+    let result = long_search(20_000, 4, std::time::Instant::now(), |_, _, _| panic!("started a batch"));
+    assert_eq!(result, Ok((0, 0)));
+}
+
 /// By hand, in a release build: `NEXUS_HARNESS_RUNS` runs for each of two and three devices
-/// (default 5,000), stopping at `NEXUS_HARNESS_SECONDS` (default 900).
+/// (default 5,000), stopping at `NEXUS_HARNESS_SECONDS` (default 900). Set
+/// `NEXUS_HARNESS_SERIAL=1` to run on the calling thread alone.
 #[test]
 #[ignore]
 fn the_live_device_in_one_host_mode_at_random_long() {
     let n = runs(5_000);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(
         std::env::var("NEXUS_HARNESS_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
-    let mut total = 0;
-    let mut paused_gives = 0;
-    for (count, base) in [(2, 100_000u64), (3, 500_000)] {
-        let mut seed = base;
-        while seed < base + n && std::time::Instant::now() < deadline {
-            let end = (seed + 100).min(base + n);
-            match search_runs(count, seed..end, 300) {
-                Ok((runs, amended)) => {
-                    total += runs;
-                    paused_gives += amended;
-                }
-                Err(failure) => panic!("{failure}"),
-            }
-            seed = end;
-        }
-    }
+    let workers = if std::env::var("NEXUS_HARNESS_SERIAL").as_deref() == Ok("1") || trace() {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 4))
+    };
+    let (total, paused_gives) = long_search(n, workers, deadline, search_runs)
+        .unwrap_or_else(|failure| panic!("{failure}"));
     eprintln!("the live device at random: {total} runs of 300 steps, no failure");
     eprintln!("H2 source Pause after a timed-out Give: {paused_gives} runs");
 }

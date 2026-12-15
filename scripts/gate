@@ -14,7 +14,8 @@
 #   workspace  scripts/dx cargo test --locked --workspace --no-fail-fast
 #   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
 #   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
-#              and three devices), built with [profile.harness]; it must report every run
+#              and three devices), built with [profile.harness]; it must report every run.
+#              Up to four workers, or one with NEXUS_HARNESS_SERIAL=1
 #   release    the release scripts' own tests (I1b: scripts/test_release*.py, scripts/release and
 #              scripts/release-beta run against stand-ins, never GitHub); release-beta's checks
 #              need the phone repo's stand-in for GitHub, and when it is missing they are
@@ -204,7 +205,9 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     return $rc
   }
   harness() { # <step name> <runs for each of two and three devices>
-    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit" \
+    local serial=0
+    [ "${NEXUS_HARNESS_SERIAL:-}" = 1 ] && serial=1
+    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit -e NEXUS_HARNESS_SERIAL=$serial" \
       step "$1" -- "$dx" cargo test --profile harness --locked -p nexus-core \
         the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture
     echo "$2" > "$run/$1.runs"
@@ -313,7 +316,7 @@ elif { [ -e "$one_gate" ] && ! flock -n "$one_gate" true 2>/dev/null; } || { [ -
 fi
 env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
   "GATE_MODE=$mode" "GATE_FILTERS=$filters" "GATE_CALLER_WRAPPED=$wrapped")
-for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
+for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT NEXUS_HARNESS_SERIAL DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
   [ -n "${!v:-}" ] && env_for+=("$v=${!v}")
 done
 unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)-$$"
