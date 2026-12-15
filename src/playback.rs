@@ -2368,7 +2368,7 @@ impl Controller {
         let place = self.queue_place(self.ui.global::<ui::Player>().get_queue_cursor());
         let was = self.queue_shown.replace(songs);
         let deleted = self.queue_deleted.take();
-        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted));
+        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted.as_ref()));
         let shown = rows.len();
         self.up_next_model.set_vec(rows.iter().take(UP_NEXT_ROWS).cloned().collect::<Vec<_>>());
         // Where one part ends and the other begins there's a heading, which takes a row of
@@ -2405,9 +2405,15 @@ impl Controller {
     /// Delete, on a row of the queue panel: the next one may be for the song after it.
     pub(crate) fn delete_queue_row(self: &Rc<Self>, row: i32) {
         if let Some(place) = self.queue_place(row) {
-            self.queue_deleted.set(true);
+            self.note_queue_delete(place);
             self.remove_upcoming(place);
         }
+    }
+
+    /// Delete is pressed on the song `place` entries after the one that plays: noted for the
+    /// next drawing of the queue, for that song only (C101, C102).
+    pub(crate) fn note_queue_delete(&self, place: usize) {
+        self.queue_deleted.set(self.queue_shown.borrow().get(place + 1).copied());
     }
 
     /// A row of the queue panel was moved `delta` rows (by dragging, or with the keyboard).

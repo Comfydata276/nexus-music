@@ -112,8 +112,11 @@ pub enum Stands {
 }
 
 /// `was` and `is` are the queue before and after, each from the song that plays; `place` is
-/// the keyboard's, counted from the song after it. `deleted`: Delete was pressed on it, here.
-pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: bool) -> Stands {
+/// the keyboard's, counted from the song after it. `deleted`: the song Delete was pressed on,
+/// here, since the queue was last shown. It counts for that song only: if no answer came (the
+/// other device went away) and the keyboard has moved on, a later change does not keep its
+/// place for another song (C102).
+pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: Option<&T>) -> Stands {
     // (Counted from the song that plays, as the lists are.)
     let at = place + 1;
     if at >= was.len() { return Stands::Gone; }
@@ -130,7 +133,7 @@ pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: bool) ->
         let mut found = (before..is.len() - after).filter(|&i| is[i] == *song);
         if let (Some(at), None) = (found.next(), found.next()) { return now(at); }
     }
-    if deleted && was.first() == is.first() { Stands::Kept } else { Stands::Gone }
+    if deleted == Some(song) && was.first() == is.first() { Stands::Kept } else { Stands::Gone }
 }
 
 /// The row of the panel that shows `place`: the heading before the rest of the list (after the
@@ -225,7 +228,7 @@ mod tests {
     fn now(was: &str, is: &str, song: char) -> Option<char> {
         let (was, is): (Vec<char>, Vec<char>) = (was.chars().collect(), is.chars().collect());
         let place = was.iter().position(|&one| one == song).unwrap() - 1;
-        match stands(&was, &is, place, false) {
+        match stands(&was, &is, place, None) {
             Stands::Kept => is.get(place + 1).copied(),
             Stands::At(place) => Some(is[place + 1]),
             Stands::Gone => None,
@@ -262,7 +265,8 @@ mod tests {
     #[test]
     fn a_song_deleted_here_leaves_the_keyboard_where_it_was() {
         let stands = |was: &str, is: &str, place| {
-            super::stands(&was.chars().collect::<Vec<_>>(), &is.chars().collect::<Vec<_>>(), place, true)
+            let was: Vec<char> = was.chars().collect();
+            super::stands(&was, &is.chars().collect::<Vec<_>>(), place, was.get(place + 1))
         };
         assert_eq!(stands("PABCDE", "PABDE", 2), Stands::Kept);
         assert_eq!(stands("PABCDE", "PABCD", 4), Stands::Kept, "the last: the window puts it on the one before");
@@ -274,13 +278,23 @@ mod tests {
         assert_eq!(stands("PABCDE", "ABDE", 2), Stands::Gone);
     }
 
+    /// C102 item 8: Delete was pressed on another song, and no answer came: the keyboard has
+    /// moved on since, and its own song went otherwise.
+    #[test]
+    fn a_delete_counts_for_the_song_it_was_pressed_on_only() {
+        let (was, is): (Vec<char>, Vec<char>) = ("PABCDE".chars().collect(), "PABDE".chars().collect());
+        assert_eq!(stands(&was, &is, 2, Some(&'C')), Stands::Kept);
+        assert_eq!(stands(&was, &is, 2, Some(&'B')), Stands::Gone, "Delete was on B, the keyboard is on C");
+        assert_eq!(stands(&was, &is, 2, Some(&'X')), Stands::Gone);
+    }
+
     /// Nobody here chose what comes to its place.
     #[test]
     fn a_song_gone_in_any_other_way_leaves_the_keyboard_on_no_row() {
         assert_eq!(now("PABCDE", "PABDE", 'C'), None, "taken out on another device");
         assert_eq!(now("PABCDE", "P", 'C'), None, "the queue was cleared");
         assert_eq!(now("PABCDE", "PDE", 'C'), None, "shuffle was switched off: it lies before the song that plays");
-        assert_eq!(stands::<char>(&[], &['P', 'A'], 0, false), Stands::Gone, "nothing was in it");
+        assert_eq!(stands::<char>(&[], &['P', 'A'], 0, None), Stands::Gone, "nothing was in it");
     }
 
     #[test]
