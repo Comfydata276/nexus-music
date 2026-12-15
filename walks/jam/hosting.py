@@ -1900,16 +1900,36 @@ async def past_jams_say_how_each_ended(h):
     jam_open(h, pc)
     pc.press("Past Jams")
     assert until_true(lambda: pc.says("requests"), 10), str([row[0] for row in pc.panel()])
-    rows = {}
+    # The beginnings only: a narrow panel cuts a row's end off with "…".
+    wanted = {"quarter hour": "Ended after 15 minutes", "twelve hours": "Ended after 12 hours",
+              "the PC lost": "Ended when this PC lost", "the server restarted": "Incomplete"}
+    rows, found = {}, {}
     for size in ((820, 560), (1143, 746)):
         pc.resize(*size)
         await asyncio.sleep(1)
-        h.picture(pc, "95-past-jams-how-each-ended")
-        rows[f"{size[0]}x{size[1]}"] = [row[0] for row in pc.panel()][:24]
+        left, top, width, height = pc.panel_at()
+        pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2))
+        seen, at = [], {}
+        # Down the list a little at a time, the newest first, until each end is found or the list ends.
+        for step in range(16):
+            now = [row[0] for row in pc.panel()]
+            said = " ".join(now)
+            for what, words in wanted.items():
+                if words in said and what not in at:
+                    at[what] = step
+                    h.picture(pc, f"95-past-jams-{what.replace(' ', '-')}")
+            seen += [row for row in now if row not in seen]
+            if len(at) == len(wanted):
+                break
+            pc.cmd("xdotool", "click", "--repeat", "2", "5")
+            await asyncio.sleep(0.6)
+        rows[f"{size[0]}x{size[1]}"] = seen[:60]
+        found[f"{size[0]}x{size[1]}"] = sorted(at)
+        assert len(at) == len(wanted), f"{size}: found {sorted(at)} of {sorted(wanted)}: {seen}"
+        pc.cmd("xdotool", "click", "--repeat", "40", "4")
+        await asyncio.sleep(0.6)
     pc.key("Escape")
-    words = " ".join(rows["1143x746"])
-    found = {said: said in words for said in ("Ended after 15 minutes with nothing playing", "Ended after 12 hours", "Ended when this PC lost its connection", "Incomplete")}
-    h.figures["past jams, how each ended"] = {"rows": rows, "found": found}
+    h.figures["past jams, how each ended"] = {"found": found, "rows": rows}
     return json.dumps(h.figures["past jams, how each ended"])
 
 
