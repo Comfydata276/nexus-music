@@ -2,6 +2,7 @@
 // made of the little it uses, on a held clock. Run by `scripts/check`, and so by every full
 // gate: `node --test server/tests/page.test.mjs`. Nothing is installed for it.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
@@ -23,6 +24,9 @@ class Element {
   constructor(tag, browser, id = "") {
     Object.assign(this, { tag, browser, id, hidden: false, disabled: false, value: "", className: "", children: [], attributes: {}, focused: 0 });
   }
+  // HTMLElement.title reflects a string attribute, even on list items.
+  set title(value) { this.setAttribute("title", value); }
+  get title() { return this.attributes.title ?? ""; }
   set textContent(text) { this.children = [String(text)]; }
   get textContent() { return this.children.map(child => typeof child === "string" ? child : child.textContent).join(""); }
   replaceChildren(...children) { this.children = children; }
@@ -120,7 +124,8 @@ class Browser {
 
   pass(ms) {
     const until = this.now + ms;
-    for (;;) {
+    for (let turns = 0; ; turns++) {
+      assert.ok(turns < 100_000, "timer loop did not settle");
       const [id, timer] = [...this.timers].sort(([, a], [, b]) => a.at - b.at)[0] ?? [];
       if (!timer || timer.at > until) break;
       this.now = Math.max(this.now, timer.at);
@@ -168,6 +173,7 @@ class Browser {
     while (this.now < until) {
       const line = this.line;
       while (line.answers < line.said.length) {
+        assert.ok(line.answers < 100_000, "reply loop did not settle");
         const said = line.said[line.answers++];
         for (const back of [said.beat ? { beat: {} } : answer(said)].flat()) if (back) this.told(back, line);
       }
@@ -179,7 +185,7 @@ class Browser {
   type(text) { this.at.find.value = text; this.at.find.oninput(); }
   enter(text) { this.at.find.value = text; this.at.search.onsubmit({ preventDefault() {} }); }
   /** The rows of a list, each as its button's words, or null, and all its text. */
-  rows(id) { return this.at[id].children.map(row => [row.named("button")[0]?.textContent ?? null, row.textContent]); }
+  rows(id) { return this.at[id].children.map(row => [row.named("button").find(it => !it.hidden)?.textContent ?? null, row.textContent]); }
   tap(id, row) { this.at[id].children[row].named("button")[0].onclick(); }
   found(titles, n = this.all("search").at(-1).n) {
     this.told({ matches: { n, found: titles.map(title => ({ handle: "h-" + title, title, artist: "Band" })) } });
@@ -193,8 +199,8 @@ class Browser {
 }
 
 const no = why => ({ no: { why, n: null } });
-const view = (n, more = {}) => ({ view: { run: "r", generation: 1, n, state: "waiting", open: true, search: true, here: 1, people: [{ participant: 1, name: "Sam" }], now: null, picks: [], ...more } });
-const pick = (title, by = 1, name = by === 1 ? "Sam" : "Ann") => ({ pick: "p-" + title, by, name, title, artist: "Band" });
+const view = (n, more = {}) => ({ view: { run: "r", generation: 1, n, state: "waiting", open: true, search: true, here: 1, people: [{ participant: 1, name: "Sam" }], now: null, revision: n + 10, queue: [], more: 0, later: [], steer: false, shuffle: false, repeat: "off", ...more } });
+const pick = (title, by = 1, name = by === 1 ? "Sam" : "Ann") => ({ entry: "p-" + title, by, name, title, artist: "Band" });
 const playing = (more = {}) => ({ song: "s", title: "Tune", artist: "Band", duration_ms: 200_000, position_ms: 10_000, ago_ms: 0, sounding: true, by: null, name: null, ...more });
 const result = (n, outcome) => ({ result: { n, outcome } });
 
@@ -348,7 +354,8 @@ test("busy on the way back is tried again with the same proof and the same waits
     const browser = new Browser().joined();
     browser.closed();
     const at = [];
-    for (let seen = 1; browser.inside && at.length < 10_000;) {
+    for (let seen = 1, until = browser.now + HELD + 60_000; browser.inside && at.length < 10_000;) {
+      assert.ok(browser.now < until, "reconnect loop did not settle");
       browser.pass(250);
       if (browser.sockets.length === seen) continue;
       seen += 1;
@@ -712,13 +719,13 @@ test("a welcome that comes while it is hidden is let go as any hidden page is", 
 test("the link opened again in another tab is the same guest, and the tab it was in stands aside", () => {
   const kept = {};
   const first = new Browser({ kept }).joined();
-  first.told(view(2, { picks: [pick("Quill")] }));
+  first.told(view(2, { queue: [pick("Quill")] }));
   const second = new Browser({ kept });
   assert.equal(second.at.door.hidden, true, "no name is asked");
   second.nextLine(2_000);
   second.welcomed("p2");
   assert.deepEqual(second.line.said[0], { resume: { proof: "p1" } });
-  second.told(view(3, { picks: [pick("Quill")] }));
+  second.told(view(3, { queue: [pick("Quill")] }));
   assert.ok(second.inside);
   assert.deepEqual(second.rows("picks").map(([button]) => button), ["Take back"], "its songs are its own");
   assert.equal(second.shelf.proof, "p2");
@@ -1111,9 +1118,9 @@ test("a song is added when the host's player says so, and not before", () => {
   browser.tap("found", 0);
   browser.tap("found", 0);
   browser.pass(GAP);
-  assert.deepEqual(browser.all("add"), [{ n: 1, run: "r", generation: 1, handle: "h-One" }]);
+  assert.deepEqual(browser.all("add"), [{ n: 1, run: "r", generation: 1, handle: "h-One", next: false }]);
   browser.told({ pending: { n: 1 } });
-  browser.told(view(2, { picks: [pick("One")] }));
+  browser.told(view(2, { queue: [pick("One")] }));
   assert.equal(browser.rows("found")[0][0], "Adding…");
   assert.doesNotMatch(browser.said, /Added/);
   browser.told(result(1, "added"));
@@ -1127,7 +1134,7 @@ test("a song is added when the host's player says so, and not before", () => {
   assert.equal(browser.all("add").length, 2);
   browser.told(result(2, "added"));
   browser.pass(3 * GAP);
-  assert.deepEqual(browser.all("add")[2], { n: 3, run: "r", generation: 1, handle: "h-Four" });
+  assert.deepEqual(browser.all("add")[2], { n: 3, run: "r", generation: 1, handle: "h-Four", next: false });
 });
 
 test("a song taken back, or played, can be added again", () => {
@@ -1135,11 +1142,11 @@ test("a song taken back, or played, can be added again", () => {
   for (const [n, title] of [[1, "One"], [2, "Two"]]) {
     browser.tap("found", n - 1);
     browser.pass(GAP);
-    browser.told(view(n + 1, { picks: ["One", "Two"].slice(0, n).map(title => pick(title)) }));
+    browser.told(view(n + 1, { queue: ["One", "Two"].slice(0, n).map(title => pick(title)) }));
     browser.told(result(n, "added"));
     assert.equal(browser.rows("found")[n - 1][0], "Added", title);
   }
-  browser.told(view(4, { picks: [pick("Two")] }));
+  browser.told(view(4, { queue: [pick("Two")] }));
   assert.deepEqual(browser.rows("found").map(([act]) => act), ["Add", "Added"]);
 });
 
@@ -1198,8 +1205,7 @@ test("results too old to add from are fetched again", () => {
 });
 
 test("a song already waiting is not said to be in the list, which may not show it", () => {
-  // The host's own queue counts too (a song the host put next, or one left from an earlier
-  // Jam), and the guests' list does not show those (J5).
+  // The song may be past the first stretch of the queue.
   const browser = new Browser().joined().searched("One");
   browser.tap("found", 0);
   browser.pass(GAP);
@@ -1231,7 +1237,7 @@ test("a change lost with the connection is neither made twice nor forgotten", ()
   unheard.pass(2_000);
   unheard.welcomed("p2", "Sam", { next: 1 });
   unheard.pass(3 * GAP);
-  assert.deepEqual(unheard.line.said.at(-1), { add: { n: 1, run: "r", generation: 1, handle: "h-One" } });
+  assert.deepEqual(unheard.line.said.at(-1), { add: { n: 1, run: "r", generation: 1, handle: "h-One", next: false } });
   // It had it: it is asked what became of it.
   const heard = new Browser().joined().searched("One");
   heard.tap("found", 0);
@@ -1354,6 +1360,7 @@ test("no answer makes it ask faster than it says it does", () => {
         const line = browser.line;
         if (line.readyState === 0) browser.opened(line);
         while (line.answers < line.said.length && line === browser.line) {
+          assert.ok(line.answers < 100_000, "refusal loop did not settle");
           const said = line.said[line.answers++];
           if (seen.has(said)) continue;
           asked.push([browser.now, word(said)]);
@@ -1387,14 +1394,14 @@ test("no answer makes it ask faster than it says it does", () => {
 
 test("one's own songs can be taken back, and nobody else's", () => {
   const browser = new Browser().joined();
-  browser.told(view(2, { picks: [pick("One", 2), pick("Two", 1), pick("Three", 2, "Sam (2)")] }));
+  browser.told(view(2, { queue: [pick("One", 2), pick("Two", 1), pick("Three", 2, "Sam (2)")] }));
   assert.deepEqual(browser.rows("picks").map(([act]) => act), [null, "Take back", null]);
   browser.tap("picks", 1);
   browser.tap("picks", 1);
   browser.pass(GAP);
   assert.deepEqual(browser.all("withdraw"), [{ n: 1, run: "r", generation: 1, pick: "p-Two" }]);
   assert.equal(browser.rows("picks")[1][0], "Taking back…");
-  browser.told(view(3, { picks: [pick("One", 2), pick("Three", 2)] }));
+  browser.told(view(3, { queue: [pick("One", 2), pick("Three", 2)] }));
   browser.told(result(1, "withdrawn"));
   assert.equal(browser.said, "Taken back: Two");
   assert.equal(browser.rows("picks").length, 2);
@@ -1404,9 +1411,9 @@ test("limits are said before they are met", () => {
   const browser = new Browser().joined().searched("Six");
   assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once.");
   const picks = ["a", "b", "c", "d"].map(title => pick(title));
-  browser.told(view(2, { picks }));
+  browser.told(view(2, { queue: picks }));
   assert.equal(browser.at.room.textContent, "4 of your 5 songs waiting.");
-  browser.told(view(3, { picks: [...picks, pick("e")] }));
+  browser.told(view(3, { queue: [...picks, pick("e")] }));
   assert.match(browser.at.room.textContent, /^You have 5 songs waiting, the most at once\. Take one back/);
   const add = browser.at.found.children[0].named("button")[0];
   assert.equal(add.attributes["aria-disabled"], "true");
@@ -1415,25 +1422,25 @@ test("limits are said before they are met", () => {
   assert.equal(browser.all("add").length, 0);
   assert.match(browser.said, /the most at once/);
   // The whole list nearly full, and then full, with none of one's own.
-  const others = many => ({ picks: Array.from({ length: many }, (_, n) => pick("x" + n, 2)) });
+  const others = many => ({ queue: Array.from({ length: many }, (_, n) => pick("x" + n, 2)) });
   browser.told(view(4, others(34)));
   assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once.");
   browser.told(view(5, others(35)));
   assert.equal(browser.at.room.textContent, "You can have 5 songs waiting at once. The list is nearly full: 35 of 40 songs.");
-  browser.told(view(6, { picks: [...others(36).picks, pick("a")] }));
+  browser.told(view(6, { queue: [...others(36).queue, pick("a")] }));
   assert.equal(browser.at.room.textContent, "1 of your 5 songs waiting. The list is nearly full: 37 of 40 songs.");
   browser.told(view(7, others(40)));
   assert.match(browser.at.room.textContent, /^The list is full: 40 songs are waiting/);
   // One on its way counts as one waiting.
-  browser.told(view(8, { picks }));
+  browser.told(view(8, { queue: picks }));
   browser.tap("found", 0);
   assert.match(browser.at.room.textContent, /the most at once/);
   // In the list already, and the answer not here yet, it is one song and not two.
   const three = new Browser().joined().searched("d");
-  three.told(view(2, { picks: picks.slice(0, 3) }));
+  three.told(view(2, { queue: picks.slice(0, 3) }));
   three.tap("found", 0);
   three.pass(GAP);
-  three.told(view(3, { picks }));
+  three.told(view(3, { queue: picks }));
   assert.equal(three.at.room.textContent, "4 of your 5 songs waiting.");
 });
 
@@ -1442,7 +1449,7 @@ test("limits are said before they are met", () => {
 test("titles and names are text, each with its own direction", () => {
   const browser = new Browser().joined();
   const [title, artist, name] = ["<b>שיר</b>", "Band & Co", "<img src=x> (2)"];
-  browser.told(view(2, { state: "playing", now: playing({ title, artist, by: 2, name }), picks: [pick(title, 2, name)], people: [{ participant: 2, name }] }));
+  browser.told(view(2, { state: "playing", now: playing({ title, artist, by: 2, name }), queue: [pick(title, 2, name)], people: [{ participant: 2, name }] }));
   const apart = element => element.named("bdi").map(child => child.textContent);
   assert.deepEqual(apart(browser.at.told), [title, artist, "<img src=x>", " (2)"]);
   assert.deepEqual(apart(browser.at.picks), [title, "Band", "<img src=x>", " (2)"]);
@@ -1459,7 +1466,7 @@ test("titles and names are text, each with its own direction", () => {
 test("nothing in a name or a title turns the words round it", () => {
   const browser = new Browser().joined();
   const turned = "Sam\u202egnos\u2066x\u200f\u061c\u2028\u0007\n";
-  browser.told(view(2, { state: "playing", now: playing({ title: turned, artist: turned, by: 2, name: turned }), picks: [pick(turned, 1, turned)], people: [{ participant: 2, name: turned }] }));
+  browser.told(view(2, { state: "playing", now: playing({ title: turned, artist: turned, by: 2, name: turned }), queue: [pick(turned, 1, turned)], people: [{ participant: 2, name: turned }] }));
   browser.enter("x");
   browser.pass(GAP);
   browser.found([turned]);
@@ -1479,7 +1486,7 @@ test("the number that tells two of one name apart is never cut off", () => {
   assert.deepEqual(other.map(part => [part.className, part.textContent]), [["cut", "A very long name in"], ["", " (2)"]]);
   assert.equal(sam.length, 1);
   // Of one's own it says that they are.
-  browser.told(view(3, { picks: [pick("One", 1), pick("Two", 2, name), pick("Three", 3, null)] }));
+  browser.told(view(3, { queue: [pick("One", 1), pick("Two", 2, name), pick("Three", 3, null)] }));
   const by = browser.at.picks.children.map(row => row.by.textContent);
   assert.deepEqual(by, ["Picked by You", "Picked by guest A very long name in (2)", "Picked by Someone who left"]);
   assert.match(browser.at.people.children[1].textContent, /^You Sam$/);
@@ -1492,7 +1499,7 @@ test("no name a guest can take reads as the page's own marks", () => {
   const names = ["you", "Sam · you", "somebody who left"];
   const people = [{ participant: 1, name: "Sam" }, ...names.map((name, n) => ({ participant: n + 2, name }))];
   const picks = [pick("Mine", 1), ...names.map((name, n) => pick("Theirs " + n, n + 2, name)), pick("Left", 9, null)];
-  browser.told(view(2, { people, picks }));
+  browser.told(view(2, { people, queue: picks }));
   assert.deepEqual(browser.at.people.children.map(marks), [[["host", "Host"]], [["me", "You"]], [], [], []]);
   assert.deepEqual(browser.at.picks.children.map(marks), [[["me", "You"]], [], [], [], [["gone", "Someone who left"]]]);
   names.forEach((name, n) => {
@@ -1504,7 +1511,7 @@ test("no name a guest can take reads as the page's own marks", () => {
   browser.told(view(10, { state: "playing", now: playing({ by: 9, name: null }) }));
   assert.deepEqual(marks(browser.at.told), [["gone", "Someone who left"]]);
   // To one who hears the page every guest's name has a word before it that none of the marks has.
-  browser.told(view(11, { people, picks }));
+  browser.told(view(11, { people, queue: picks }));
   assert.deepEqual(browser.at.people.children.map(row => row.textContent), ["Host plays the music", "You Sam", "guest you", "guest Sam · you", "guest somebody who left"]);
   assert.deepEqual(browser.at.picks.children.map(row => row.by.textContent), ["Picked by You", "Picked by guest you", "Picked by guest Sam · you", "Picked by guest somebody who left", "Picked by Someone who left"]);
 });
@@ -1565,7 +1572,7 @@ test("a picture that cannot be read takes nothing else with it", () => {
   const browser = new Browser().joined();
   browser.told(view(2, { state: "playing", now: playing() }));
   browser.told({ cover: { song: "s", pixels: "%%%" } });
-  browser.told(view(3, { state: "playing", now: playing(), picks: [pick("One", 2)] }));
+  browser.told(view(3, { state: "playing", now: playing(), queue: [pick("One", 2)] }));
   assert.equal(browser.rows("picks").length, 1);
   assert.equal(browser.at.cover.painted.dots, null);
 });
@@ -1573,14 +1580,14 @@ test("a picture that cannot be read takes nothing else with it", () => {
 // A state comes at any moment, and must not take the button from under a finger or the keyboard.
 test("a new state leaves the keyboard where it was", () => {
   const browser = new Browser().joined();
-  browser.told(view(2, { picks: [pick("One", 2), pick("Two", 1)] }));
+  browser.told(view(2, { queue: [pick("One", 2), pick("Two", 1)] }));
   const back = browser.at.picks.children[1].named("button")[0];
   back.focus();
-  browser.told(view(3, { picks: [pick("Two", 1), pick("Three", 2)] }));
+  browser.told(view(3, { queue: [pick("Two", 1), pick("Three", 2)] }));
   assert.equal(browser.at.picks.children[0].named("button")[0], back, "the same button");
   assert.equal(browser.active, back);
   // Its row gone, the keyboard is at the list, and not lost.
-  browser.told(view(4, { picks: [pick("Three", 2)] }));
+  browser.told(view(4, { queue: [pick("Three", 2)] }));
   assert.equal(browser.active, browser.at.asked);
   // New results in the place of the one it was on: it is at theirs.
   browser.searched("Four", "Five");
@@ -1588,4 +1595,551 @@ test("a new state leaves the keyboard where it was", () => {
   browser.searched("Six");
   assert.equal(browser.active, browser.at.finding);
   for (const id of ["asked", "finding"]) assert.match(PAGE, new RegExp(`<h2 id="${id}" tabindex="-1">`));
+});
+
+
+// ----- One queue, shared controls --------------------------------------------------------------
+
+const HOST_CHOOSES = "The host is choosing what plays. You can still add songs.";
+const STATION = "A station is playing: there is no queue to change.";
+const hostSong = title => pick(title, null, null);
+const order = [hostSong("Bright"), pick("Cloud", 2), pick("Dawn"), hostSong("Echo")];
+const shared = (n, extra = {}) => view(n, { steer: true, state: "playing", now: playing(), queue: order, ...extra });
+function steering(extra = {}) {
+  const b = new Browser().joined();
+  b.told(shared(2, extra));
+  return b;
+}
+function control(b, id) {
+  assert.ok(b.at[id], "missing " + id);
+  assert.ok(!b.at[id].hidden && !b.at[id].disabled, id + " unavailable");
+  return b.at[id];
+}
+function press(b, id) { control(b, id).onclick(); }
+function action(row, label) {
+  const it = row?.named("button").find(it => it.textContent === label && !it.hidden);
+  assert.ok(it, "missing " + label);
+  return it;
+}
+function menu(b, index, list = "picks") {
+  const row = b.at[list]?.children[index];
+  action(row, "⋯").onclick();
+  assert.equal(action(row, "⋯").attributes["aria-expanded"], "true");
+  return row;
+}
+function sent(b, ...actions) {
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("steer"), actions.map((doWhat, i) => ({ n: i + 1, run: "r", generation: 1, revision: 12, do: doWhat })));
+}
+function clearQueue(b) { press(b, "clear"); press(b, "confirm"); }
+
+test("one queue shows the first hundred and later requests, counting only guest songs", () => {
+  const queue = Array.from({ length: 100 }, (_, i) => hostSong("Wren " + i));
+  queue.splice(3, 2, pick("Snow", 2), pick("Glow"));
+  const later = ["A", "B", "C", "D"].map(title => pick(title));
+  const b = steering({ queue, more: 37, later }).searched("Frost");
+  assert.equal(b.at.picks.children.length, 100);
+  assert.equal(b.at.picks.children[0].by.textContent, "");
+  assert.match(b.at.picks.children[3].by.textContent, /Picked by guest Ann/);
+  assert.equal(b.at.more.textContent, "and 37 more after these");
+  assert.equal(b.at.more.named("button").length, 0);
+  assert.doesNotMatch(PAGE, /Show more|Requests in order/i);
+  assert.equal(b.at.later.children.length, 4);
+  assert.match(b.at.room.textContent, /most at once/);
+  action(b.at.found.children[0], "Play next").onclick();
+  action(b.at.later.children[2], "Take back").onclick();
+  b.pass(2 * GAP);
+  assert.deepEqual(b.all("add"), []);
+  assert.deepEqual(b.all("withdraw"), [{ n: 1, run: "r", generation: 1, pick: "p-C" }]);
+  b.told(shared(3, { queue, later: [], more: 0 }));
+  assert.equal(b.at.more.textContent, "");
+  assert.equal(b.at.later.children.length, 0);
+  assert.equal(b.at.room.textContent, "1 of your 5 songs waiting.");
+});
+
+test("steering off keeps Add and Take back in both stretches, and no other controls", () => {
+  const b = steering({ steer: false, more: 8, later: [pick("After")] }).searched("Fir");
+  assert.equal(b.at.policy?.textContent, HOST_CHOOSES);
+  assert.ok(b.at.transport.hidden && b.at.clear.hidden && b.at.seek.hidden);
+  for (const id of ["picks", "later", "found"]) {
+    const shown = b.at[id].named("button").filter(it => !it.hidden).map(it => it.textContent);
+    assert.deepEqual(shown, [id === "found" ? "Add" : "Take back"]);
+  }
+  b.tap("found", 0);
+  b.pass(GAP);
+  assert.equal(b.all("add")[0].next, false);
+  b.told(result(1, "added"));
+  action(b.at.later.children[0], "Take back").onclick();
+  b.pass(GAP);
+  assert.equal(b.all("withdraw")[0].pick, "p-After");
+});
+
+test("Play next from search, steer and Take back share the welcome count and the pressed view", () => {
+  const b = new Browser();
+  b.press();
+  b.welcomed("p", "Sam", { next: 14 });
+  b.told(shared(9, { run: "fresh", generation: 3, revision: 211 }));
+  b.pass(GAP);
+  b.searched("Aster");
+  action(b.at.found.children[0], "Play next").onclick();
+  b.tap("found", 0);
+  press(b, "skip");
+  action(b.at.picks.children[2], "Take back").onclick();
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("add"), [{ n: 14, run: "fresh", generation: 3, handle: "h-Aster", next: true }]);
+  assert.deepEqual(b.all("steer"), []);
+  b.told(shared(10, { now: playing({ song: "t" }), queue: [pick("Aster"), ...order] }));
+  b.told(result(14, "added"));
+  b.pass(2 * GAP);
+  assert.deepEqual(b.all("steer"), [{ n: 15, run: "fresh", generation: 3, revision: 211, do: { skip: { song: "s" } } }]);
+  b.told(result(15, "already"));
+  b.pass(2 * GAP);
+  assert.deepEqual(b.all("withdraw"), [{ n: 16, run: "fresh", generation: 3, pick: "p-Dawn" }]);
+});
+
+test("transport names the song, and only a view changes what is playing", () => {
+  for (const [id, sounding, outcome] of [["play", false, "done"], ["pause", true, "done"], ["back", true, "done"], ["skip", true, "skipped"]]) {
+    const b = steering({ now: playing({ sounding }) });
+    press(b, id);
+    sent(b, { [id]: { song: "s" } });
+    b.told(result(1, outcome));
+    assert.equal(b.at.heard.textContent, sounding ? "Now playing" : "Paused");
+    assert.match(b.at.told.textContent, /Tune/);
+    b.told(shared(3, { now: playing({ title: "Rain", sounding: !sounding }) }));
+    assert.match(b.at.told.textContent, /Rain/);
+    assert.equal(b.at.pause.hidden, sounding);
+    assert.equal(b.at.play.hidden, !sounding);
+  }
+  const silent = steering({ state: "waiting", now: null });
+  press(silent, "play");
+  sent(silent, { play: { song: null } });
+  assert.ok(silent.at.back.hidden && silent.at.skip.hidden && silent.at.seek.hidden);
+});
+
+test("seek advances only while sounding and commits once on release, without moving playback", () => {
+  const b = steering({ now: playing({ ago_ms: 300 }) });
+  const seek = control(b, "seek");
+  assert.match(PAGE, /<input id="seek" type="range"/);
+  assert.equal(+seek.max, 200_000);
+  assert.equal(+seek.value, 10_300);
+  b.answered(2_000);
+  assert.ok(+seek.value > 11_500 && +seek.value <= 12_300);
+  seek.onpointerdown();
+  for (const v of [60_000, 93_000]) { seek.value = String(v); seek.oninput(); }
+  b.answered(1_000);
+  assert.equal(+seek.value, 93_000);
+  assert.deepEqual(b.all("steer"), []);
+  seek.onchange();
+  sent(b, { seek: { song: "s", to_ms: 93_000 } });
+  assert.ok(+seek.value < 15_000);
+  b.told(shared(3, { now: playing({ position_ms: 93_000, sounding: false, ago_ms: 900 }) }));
+  b.answered(2_000);
+  assert.equal(+seek.value, 93_000);
+  b.told(shared(4, { now: playing({ position_ms: 199_999 }) }));
+  b.answered(2_000);
+  assert.equal(+seek.value, 200_000);
+  b.told(shared(5, { now: playing({ duration_ms: 0 }) }));
+  assert.ok(seek.hidden);
+});
+
+test("a seek cannot cross into the next song, survive cancellation or send an invalid time", () => {
+  for (const change of ["song", "cancel", "off", "bad"]) {
+    const b = steering();
+    const seek = control(b, "seek");
+    seek.onpointerdown();
+    seek.value = "45000";
+    seek.oninput();
+    if (change === "song") b.told(shared(3, { now: playing({ song: "t" }) }));
+    if (change === "cancel") seek.onpointercancel();
+    if (change === "off") b.told(shared(3, { steer: false }));
+    if (change === "bad") seek.value = "NaN";
+    seek.onchange();
+    sent(b);
+  }
+});
+
+test("shuffle and repeat report the view until the new settings arrive", () => {
+  for (const [mode, next] of [["off", "all"], ["all", "one"], ["one", "off"]]) {
+    const b = steering({ repeat: mode, shuffle: true });
+    press(b, "repeat");
+    press(b, "shuffle");
+    b.pass(GAP);
+    b.told(result(1, "done"));
+    sent(b, { repeat: { mode: next } }, { shuffle: { on: false } });
+    assert.match(b.at.repeat.textContent, new RegExp(mode, "i"));
+    assert.equal(b.at.shuffle.attributes["aria-pressed"], "true");
+    b.told(shared(3, { repeat: next }));
+    assert.match(b.at.repeat.textContent, new RegExp(next, "i"));
+    assert.equal(b.at.shuffle.attributes["aria-pressed"], "false");
+  }
+});
+
+test("row actions target handles in play order and never move after themselves", () => {
+  for (const [index, label, what, outcome] of [
+    [1, "Play now", { jump: { entry: "p-Cloud" } }, "done"],
+    [2, "Play next", { move: { entry: "p-Dawn", after: null } }, "moved"],
+    [1, "Move up", { move: { entry: "p-Cloud", after: null } }, "moved"],
+    [3, "Move up", { move: { entry: "p-Echo", after: "p-Cloud" } }, "moved"],
+    [1, "Move down", { move: { entry: "p-Cloud", after: "p-Dawn" } }, "moved"],
+    [0, "Remove", { remove: { entry: "p-Bright" } }, "removed"],
+  ]) {
+    const b = steering();
+    const row = menu(b, index);
+    action(row, label).onclick();
+    sent(b, what);
+    b.told(result(1, outcome));
+    assert.equal(b.at.picks.children[index], row);
+    assert.equal(action(row, "⋯").attributes["aria-expanded"], "false");
+    b.told(shared(3, { queue: [] }));
+    assert.equal(b.at.picks.children.length, 0);
+  }
+  for (const [index, label] of [[0, "Move up"], [0, "Play next"], [3, "Move down"]]) {
+    const b = steering();
+    const it = action(menu(b, index), label);
+    assert.ok(it.disabled, label);
+    it.onclick();
+    sent(b);
+  }
+});
+
+test("a menu follows its handle, then closes on removal, switch off or connection loss", () => {
+  for (const why of ["gone", "off", "lost"]) {
+    const b = steering().searched("Plume");
+    const row = menu(b, 1);
+    const remove = action(row, "Remove");
+    remove.focus();
+    b.told(shared(3, { queue: order.slice(1) }));
+    assert.equal(b.at.picks.children[0], row);
+    assert.ok(action(row, "Move up").disabled);
+    if (why === "lost") b.closed();
+    else b.told(shared(4, why === "off" ? { steer: false } : { queue: [order[0]] }));
+    remove.onclick();
+    sent(b);
+    if (why === "off") {
+      assert.equal(b.at.policy.textContent, HOST_CHOOSES);
+      assert.ok(b.at.found.named("button").find(it => it.textContent === "Play next")?.hidden ?? true);
+      b.told(shared(5));
+      assert.equal(action(row, "⋯").attributes["aria-expanded"], "false");
+    }
+  }
+});
+
+test("Clear needs confirmation, keeps the original revision, and waits for the view", () => {
+  const b = steering({ more: 37, later: [pick("Willow")] });
+  press(b, "clear");
+  assert.match(PAGE, /Clear the whole queue\? Songs from everyone go\./);
+  press(b, "cancel");
+  sent(b);
+  press(b, "clear");
+  b.told(shared(3, { queue: [...order, pick("New")] }));
+  press(b, "confirm");
+  sent(b, { clear: {} });
+  assert.equal(b.at.picks.children.length, 5);
+  b.told(shared(4, { queue: [pick("New")] }));
+  b.told(result(1, "cleared"));
+  assert.equal(b.said, "Queue cleared.");
+  assert.equal(b.at.picks.children.length, 1);
+  assert.match(b.at.picks.textContent, /New/);
+  press(b, "clear");
+  b.told(shared(5, { steer: false }));
+  assert.ok(b.at.question.hidden);
+  b.at.confirm.onclick();
+  sent(b, { clear: {} });
+});
+
+test("stale songs, a missing entry and refusals have the exact outcome words", () => {
+  for (const [id, outcome, words] of [
+    ["skip", "already", "Already skipped."],
+    ["back", "already", "Somebody else was first."],
+    ["pause", "changed", "That song has ended."],
+    ["play", "changed", "That song has ended."],
+    ["Remove", "gone", "That song isn't in the queue any more."],
+    ["Play now", "gone", "That song isn't in the queue any more."],
+    ["Move up", "gone", "That song isn't in the queue any more."],
+    ["Remove", "playing", "That song has already begun."],
+    ["skip", "not_allowed", HOST_CHOOSES],
+    ["skip", "radio", STATION],
+    ["skip", "host_away", "The host is away. Try again when they're back."],
+  ]) {
+    const b = steering({ now: playing({ sounding: id !== "play" }) });
+    if (/^[A-Z]/.test(id)) action(menu(b, 1), id).onclick();
+    else press(b, id);
+    b.pass(GAP);
+    if (outcome === "changed") b.told(shared(3, { now: playing({ song: "t" }) }));
+    b.told(result(1, outcome));
+    assert.equal(b.said, words);
+    b.answered(60_000);
+    assert.equal(b.all("steer").length, 1);
+  }
+  const b = steering().searched("Fir");
+  action(b.at.found.children[0], "Play next").onclick();
+  b.pass(GAP);
+  b.told(result(1, "not_allowed"));
+  assert.equal(b.said, HOST_CHOOSES);
+  assert.equal(b.rows("found")[0][0], "Add");
+});
+
+test("unknown is read, never resent, and a late answer settles it once even after another action", () => {
+  const b = steering();
+  clearQueue(b);
+  b.pass(GAP);
+  b.told(result(1, "unknown"));
+  assert.equal(b.said, "The host's player didn't say whether that was done. Look at the list before you try again.");
+  b.answered(5_000);
+  assert.deepEqual(b.all("read"), [{ n: null }]);
+  press(b, "skip");
+  b.pass(2 * GAP);
+  b.told(result(2, "already"));
+  assert.equal(b.said, "Already skipped.");
+  b.told(shared(3, { queue: [] }));
+  b.told(result(1, "cleared"));
+  assert.equal(b.said, "Queue cleared.");
+  b.answered(10_000);
+  b.told(result(1, "cleared"));
+  assert.equal(b.said, "");
+  sent(b, { clear: {} }, { skip: { song: "s" } });
+});
+
+test("a reconnect repeats only an unheard steer, with its original number and target", () => {
+  for (const next of [1, 2]) {
+    const b = steering();
+    press(b, "skip");
+    b.pass(GAP);
+    b.closed();
+    b.nextLine(2_000);
+    b.welcomed("p2", "Sam", { next });
+    b.told(shared(4, { now: playing({ song: "t" }) }));
+    b.pass(3 * GAP);
+    const first = { n: 1, run: "r", generation: 1, revision: 12, do: { skip: { song: "s" } } };
+    assert.deepEqual(b.all("steer"), next === 1 ? [first, first] : [first]);
+    assert.deepEqual(b.all("read"), next === 1 ? [] : [{ n: 1 }]);
+    b.told(result(1, "skipped"));
+    press(b, "back");
+    b.pass(2 * GAP);
+    b.told(result(1, "already"));
+    assert.notEqual(b.said, "Already skipped.");
+    assert.deepEqual(b.all("steer").at(-1), { n: 2, run: "r", generation: 1, revision: 14, do: { back: { song: "t" } } });
+  }
+});
+
+test("the phone page matches both digests in the server policy", () => {
+  const door = readFileSync(new URL("../src/jam/door.rs", import.meta.url), "utf8");
+  const digest = text => "sha256-" + createHash("sha256").update(text).digest("base64");
+  assert.deepEqual([digest(SCRIPT), digest(PAGE.match(/<style>([\s\S]*)<\/style>/)[1])],
+    ["SCRIPT", "STYLE"].map(name => door.match(new RegExp('const ' + name + ': &str = "(.*?)"'))[1]));
+});
+
+test("steering revoked while another change is pending cancels unnumbered edits", () => {
+  const b = steering().searched("Flume");
+  press(b, "pause");
+  action(menu(b, 2), "Remove").onclick();
+  const next = action(b.at.found.children[0], "Play next");
+  next.onclick();
+  b.pass(GAP);
+  b.told(shared(3, { steer: false }));
+  next.onclick();
+  b.told(result(1, "not_allowed"));
+  b.pass(3 * GAP);
+  assert.equal(b.all("steer").length, 1);
+  assert.deepEqual(b.all("add"), []);
+  b.tap("found", 0);
+  b.pass(GAP);
+  assert.equal(b.all("add")[0].next, false);
+  assert.equal(b.all("add")[0].n, 2);
+});
+
+test("an entry keeps its identity through title changes, and ownership follows the latest view", () => {
+  const b = steering();
+  const row = b.at.picks.children[2];
+  const back = action(row, "Take back");
+  b.told(shared(3, { queue: [{ ...order[2], title: "Day", by: null, name: null }] }));
+  assert.equal(b.at.picks.children[0], row);
+  assert.match(row.textContent, /Day/);
+  assert.equal(row.by.textContent, "");
+  assert.ok(back.hidden);
+  back.onclick();
+  b.pass(GAP);
+  assert.deepEqual(b.all("withdraw"), []);
+});
+
+test("later has no adjacent moves and the last visible row cannot move into the gap", () => {
+  for (const [label, what] of [["Play now", { jump: { entry: "p-Lark" } }],
+    ["Play next", { move: { entry: "p-Lark", after: null } }], ["Remove", { remove: { entry: "p-Lark" } }]]) {
+    const b = steering({ more: 37, later: [pick("Lark")] });
+    assert.ok(action(menu(b, 3), "Move down").disabled);
+    const row = menu(b, 0, "later");
+    assert.doesNotMatch(row.textContent, /Move up|Move down/);
+    action(row, label).onclick();
+    sent(b, what);
+  }
+});
+
+test("a station has Play and Pause without a song, Add and Take back, and no queue edits", () => {
+  const b = steering({ state: "radio", now: null }).searched("Hazel");
+  assert.equal(b.at.state.textContent, STATION);
+  for (const id of ["back", "skip", "seek", "clear", "shuffle", "repeat"]) assert.ok(b.at[id].hidden, id);
+  assert.ok(!b.at.queue.hidden && !b.at.transport.hidden);
+  for (const id of ["picks", "found"]) {
+    assert.deepEqual(b.at[id].named("button").filter(it => !it.hidden).map(it => it.textContent), [id === "picks" ? "Take back" : "Add"]);
+  }
+  press(b, "play");
+  b.pass(GAP);
+  b.told(result(1, "done"));
+  press(b, "pause");
+  sent(b, { play: { song: null } }, { pause: { song: null } });
+  b.told(result(2, "done"));
+  b.tap("found", 0);
+  b.pass(GAP);
+  assert.equal(b.all("add")[0].next, false);
+});
+
+test("colliding steers retry once with fresh numbers and the same target, even when tapped twice", () => {
+  for (const why of ["changed", "busy", "too_fast"]) {
+    const b = steering();
+    press(b, "skip");
+    press(b, "skip");
+    b.pass(GAP);
+    b.told(result(1, why));
+    b.told(shared(3, { revision: 98, generation: 2, run: "new" }));
+    press(b, "skip");
+    b.answered(why === "too_fast" ? 5_900 : 1_900);
+    assert.equal(b.all("steer").length, 1);
+    b.answered(800);
+    assert.deepEqual(b.all("steer")[1], { n: 2, run: "new", generation: 2, revision: 98, do: { skip: { song: "s" } } });
+    b.told(result(2, "skipped"));
+    b.told(shared(4, { now: playing({ song: "t" }) }));
+    b.answered(60_000);
+    assert.equal(b.all("steer").length, 2);
+  }
+});
+
+test("a retry is dropped as soon as the song, either move handle or permission vanishes", () => {
+  for (const target of ["song", "entry", "after", "off"]) {
+    const b = steering();
+    if (target === "song") press(b, "back");
+    else action(menu(b, 1), "Move down").onclick();
+    b.pass(GAP);
+    b.told(result(1, "changed"));
+    b.pass(500);
+    b.told(shared(3, { steer: target !== "off", now: playing({ song: "t" }),
+      queue: order.filter((_, i) => i !== (target === "after" ? 2 : 1)) }));
+    assert.equal(b.said, target === "off" ? HOST_CHOOSES : target === "song" ? "That song has ended." : "The queue changed. Have another look.");
+    b.told(shared(4));
+    b.answered(60_000);
+    assert.equal(b.all("steer").length, 1);
+  }
+});
+
+test("retry follows a handle into later, and settings and repeated collisions have a bound", () => {
+  const b = steering();
+  action(menu(b, 1), "Remove").onclick();
+  b.pass(GAP);
+  b.told(result(1, "changed"));
+  b.told(shared(3, { queue: [order[0]], more: 5, later: [order[1]] }));
+  b.answered(3_000);
+  assert.deepEqual(b.all("steer")[1].do, { remove: { entry: "p-Cloud" } });
+  for (const id of ["shuffle", "repeat", "pause"]) {
+    const never = steering();
+    press(never, id);
+    never.answered(32_000, said => said.steer && result(said.steer.n, "changed"));
+    assert.equal(never.said, "That didn't go through. Try again.");
+    never.answered(60_000);
+    assert.deepEqual(never.all("steer").map(it => it.n), [1, 2, 3, 4, 5, 6]);
+  }
+});
+
+test("a refused Clear is never retried and the question must be asked again", () => {
+  for (const why of ["changed", "too_fast", "busy"]) {
+    const b = steering();
+    clearQueue(b);
+    b.pass(GAP);
+    b.told(result(1, why));
+    assert.equal(b.said, why === "changed" ? "The queue changed. Have another look." : "That didn't go through. Try again.");
+    b.at.confirm.onclick();
+    b.answered(60_000);
+    sent(b, { clear: {} });
+    assert.ok(b.at.question.hidden && !b.at.clear.hidden);
+  }
+});
+
+test("a result before the view never announces a cleared queue early", () => {
+  const b = steering();
+  clearQueue(b);
+  b.pass(GAP);
+  b.told(result(1, "cleared"));
+  assert.notEqual(b.said, "Queue cleared.");
+  assert.equal(b.at.picks.children.length, 4);
+  b.told(shared(3, { queue: [] }));
+  assert.equal(b.said, "Queue cleared.");
+});
+
+test("moving the thumb after a new song appears cannot start a seek on that song", () => {
+  const b = steering();
+  const seek = control(b, "seek");
+  seek.onpointerdown();
+  seek.value = "80000";
+  seek.oninput();
+  b.told(shared(3, { now: playing({ song: "t" }) }));
+  seek.value = "90000";
+  seek.oninput();
+  seek.onpointerup();
+  seek.onchange();
+  sent(b);
+});
+
+test("while a retry waits behind a search it still checks both handles before sending", () => {
+  const b = steering();
+  action(menu(b, 1), "Move down").onclick();
+  b.pass(GAP);
+  b.told(result(1, "changed"));
+  // Put a search in the last slot before the retry falls due.
+  b.answered(1_900);
+  b.enter("Bell");
+  b.pass(120);
+  assert.equal(b.all("steer").length, 1);
+  b.told(shared(3, { queue: [order[1]] }));
+  b.answered(2_000);
+  assert.equal(b.all("steer").length, 1);
+  assert.equal(b.said, "The queue changed. Have another look.");
+});
+
+test("a newer seek replaces a waiting one, including one refused in a collision", () => {
+  for (const first of ["pause", "seek"]) {
+    const b = steering();
+    const seekTo = position => {
+      const seek = control(b, "seek");
+      seek.value = String(position);
+      seek.oninput();
+      seek.onchange();
+    };
+    if (first === "pause") press(b, "pause");
+    else seekTo(30_000);
+    b.pass(GAP);
+    seekTo(45_000);
+    seekTo(75_000);
+    b.told(result(1, first === "pause" ? "done" : "changed"));
+    b.answered(3_000);
+    assert.deepEqual(b.all("steer")[1].do, { seek: { song: "s", to_ms: 75_000 } });
+    b.told(result(2, "done"));
+    b.answered(30_000);
+    assert.equal(b.all("steer").length, 2);
+  }
+});
+
+test("a seek awaiting retry cannot delay or overwrite a newer seek", () => {
+  const b = steering();
+  const bar = control(b, "seek");
+  for (const value of ["60000", "30000"]) {
+    bar.value = value;
+    bar.oninput();
+    bar.onchange();
+    b.pass(GAP);
+    if (value === "60000") b.told(result(1, "changed"));
+  }
+  sent(b, { seek: { song: "s", to_ms: 60_000 } }, { seek: { song: "s", to_ms: 30_000 } });
+  b.told(shared(3, { now: playing({ song: "u" }) }));
+  b.told(result(2, "changed"));
+  assert.equal(b.said, "That song has ended.");
+  b.answered(30_000);
+  assert.equal(b.all("steer").length, 2);
 });

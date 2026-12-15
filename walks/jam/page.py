@@ -3,14 +3,17 @@ state it has, at two sizes of phone, in light and in dark, upright and on its si
 text at twice its size; what it keeps, what it asks of the network, and that the browser itself
 complains of nothing (the policy, the digests).
 
-    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]"""
+    PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]
+    Add --scripted to exercise steering in all four size/colour pairs with a local guest socket fixture."""
 import argparse
 import asyncio
 import base64
 import json
 import os
+import re
 import sys
 import time
+from pathlib import Path
 
 from people import ARTIST, TITLES, Guest, Host, fresh, until
 from servers import Rig, ready, sh
@@ -34,7 +37,7 @@ class Phone:
         self.size = SIZES[scheme]
         self.sent, self.told = [], []
 
-    async def open(self, link):
+    async def open(self, link, prepare=None):
         width, height = self.size
         self.context = await self.browser.new_context(ignore_https_errors=True, viewport={"width": width, "height": height},
                                                       color_scheme=self.scheme, has_touch=True, is_mobile=True)
@@ -43,6 +46,9 @@ class Phone:
         self.page.on("pageerror", lambda e: self.said.append(str(e)))
         self.page.on("request", lambda r: self.calls.append(r.url))
         self.page.on("websocket", self.listen)
+        self.page.set_default_timeout(10_000)
+        if prepare:
+            await prepare(self.page)
         await self.page.goto(link)
         return self
 
@@ -80,7 +86,8 @@ class Phone:
         small = await self.page.evaluate("[...document.querySelectorAll('button, input')].filter(it => it.offsetParent && it.offsetHeight < 44).map(it => it.textContent)")
         assert not small, f"{name}: too small to press: {small}"
         over = await self.page.evaluate("""[...document.querySelectorAll('li, #song')].filter(it => it.offsetParent && [...it.querySelectorAll('button, .words')]
-            .some(one => one.getBoundingClientRect().right > it.getBoundingClientRect().right + 1 || one.getBoundingClientRect().width < 60)).map(it => it.textContent)""")
+            .some(one => one.offsetParent && (one.getBoundingClientRect().right > it.getBoundingClientRect().right + 1 ||
+                one.getBoundingClientRect().width < (one.matches('.options') ? 48 : 60)))).map(it => it.textContent)""")
         assert not over, f"{name}: a row that does not fit: {over}"
         if whole:
             await self.page.evaluate("scrollTo(0, 0)")
@@ -99,6 +106,241 @@ class Phone:
         await self.page.evaluate("""hidden => {
             Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
             document.dispatchEvent(new Event('visibilitychange')); }""", hidden)
+
+
+# A guest-side fixture only. No host protocol, server, DNS lookup or account. Serve this tree's
+# whole page, with its two policy digests, and hold back every change until the walk answers it.
+SOCKET = """
+window.standIn = {
+  sent: [], lines: [],
+  tell(message) { this.line.onmessage({data: JSON.stringify(message)}); }
+};
+window.WebSocket = class {
+  constructor(url) {
+    standIn.lines.push(url);
+    standIn.line = this;
+    this.readyState = 0;
+    queueMicrotask(() => { this.readyState = 1; this.onopen(); });
+  }
+  send(frame) {
+    const word = JSON.parse(frame);
+    if (word.beat) queueMicrotask(() => standIn.tell({beat: {}}));
+    else standIn.sent.push(word);
+  }
+  close() { this.readyState = 3; }
+};
+"""
+
+
+async def scripted(phone):
+    folder = Path(__file__).resolve().parents[2] / "server/src/jam"
+    script, style = [re.search(f'const {name}: &str = "(.*?)"', (folder / "door.rs").read_text())[1] for name in ("SCRIPT", "STYLE")]
+    policy = (f"default-src 'none'; script-src '{script}'; style-src '{style}'; connect-src wss://jam.invalid; "
+              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'")
+    link = "https://jam.invalid/jam/" + fresh(24)
+
+    async def intercept(route):
+        if route.request.url != link:
+            await route.abort()
+            return
+        await route.fulfill(path=folder / "page.html", content_type="text/html; charset=utf-8", headers={"Content-Security-Policy": policy})
+
+    async def prepare(page):
+        await page.route("**/*", intercept)
+        await page.add_init_script(script=SOCKET)
+
+    await phone.open(link, prepare)
+    page = phone.page
+    run, song, handle = fresh(), fresh(), fresh()
+    now = dict(song=song, title="Glasswing", artist=ARTIST, duration_ms=200000, position_ms=31000, ago_ms=300,
+               sounding=True, by=2, name="Bram")
+    people = [dict(participant=1, name="Ottoline"), dict(participant=2, name="Bram")]
+
+    def item(title, by=None):
+        return dict(entry=fresh(), title=title, artist=ARTIST, by=by, name=people[by - 1]["name"] if by else None)
+
+    queue = [item("Glimmer Fen"), item("Larkspur Quay", 2), item("Driftglass", 1), item(LONG)]
+    view = dict(run=run, generation=1, n=0, revision=210, open=True, search=True, steer=True, state="playing",
+                here=2, people=people, now=now, queue=queue, more=0, later=[], shuffle=False, repeat="off")
+    sent, number = 0, 14
+
+    async def tell(**message):
+        await page.evaluate("word => standIn.tell(word)", message)
+
+    async def publish(**changes):
+        view.update(changes, n=view["n"] + 1, revision=view["revision"] + 1)
+        await tell(view=view)
+
+    async def receive(kind):
+        nonlocal sent
+        await phone.so(f"guest sends {kind}", f"standIn.sent.length > {sent}")
+        word = await page.evaluate("i => standIn.sent[i]", sent)
+        sent += 1
+        assert list(word) == [kind], word
+        return word[kind]
+
+    async def change(kind, fields, outcome):
+        nonlocal number
+        got = await receive(kind)
+        expected = dict(n=number, run=run, generation=1, **fields)
+        assert got == expected, (got, expected)
+        await tell(result=dict(n=number, outcome=outcome))
+        number += 1
+
+    async def steer(action, fields, outcome="done"):
+        await change("steer", dict(revision=view["revision"], do={action: fields}), outcome)
+
+    async def menu(row):
+        await row.locator(".options").click()
+        await row.locator(".choices").wait_for()
+        await row.evaluate("it => it.scrollIntoView({block: 'center'})")
+
+    await phone.join("Ottoline")
+    assert await receive("join") == dict(name="Ottoline", terms=1)
+    await tell(welcome=dict(participant=1, name="Ottoline", proof=fresh(32), run=run, generation=1, next=number,
+                            next_search=1, picks_max=5, terms=1))
+    await publish()
+    await tell(cover=dict(song=song, pixels=colours()))
+    await phone.look("22-steer")
+    await phone.look("23-one-queue", whole=True)
+    await phone.so("48px transport", "['back','pause','skip'].every(id => document.getElementById(id).offsetHeight >= 48)")
+    await phone.press("Pause")
+    await steer("pause", dict(song=song))
+    assert await page.locator("#pause").is_visible()
+    now["sounding"] = False
+    await publish()
+    await phone.shown("Paused")
+    await phone.press("Play")
+    await steer("play", dict(song=song))
+    now["sounding"] = True
+    await publish()
+    await phone.so("seek advances", "Number(document.getElementById('seek').value) > 31700")
+
+    # Real touch input, with two moves while the finger is down. Only the release sends a seek.
+    bar = page.locator("#seek")
+    bounds = await bar.bounding_box()
+    session = await phone.context.new_cdp_session(page)
+    for event, fraction in [("touchStart", .16), ("touchMove", .30), ("touchMove", .55)]:
+        point = dict(x=bounds["x"] + bounds["width"] * fraction, y=bounds["y"] + bounds["height"] / 2)
+        await session.send("Input.dispatchTouchEvent", dict(type=event, touchPoints=[point]))
+    await phone.look("24-seeking")
+    assert await page.evaluate("standIn.sent.length") == sent
+    aim = int(await bar.input_value())
+    assert 90000 < aim < 130000, aim
+    await session.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
+    await session.detach()
+    await steer("seek", dict(song=song, to_ms=aim))
+    now["position_ms"] = aim
+    await publish()
+    for control, action, fields, update in [("Shuffle off", "shuffle", dict(on=True), dict(shuffle=True)),
+                                            ("Repeat off", "repeat", dict(mode="all"), dict(repeat="all"))]:
+        await phone.press(control)
+        await steer(action, fields)
+        await publish(**update)
+    await phone.press("Back")
+    await steer("back", dict(song=song), "already")
+    await phone.says("Somebody else was first.")
+    await phone.press("Skip")
+    await steer("skip", dict(song=song), "already")
+    await phone.says("Already skipped.")
+    await phone.look("25-collision")
+
+    rows = page.locator("#picks li")
+    await menu(rows.nth(1))
+    await phone.look("26-menu")
+    await page.evaluate("document.documentElement.style.fontSize = '200%'")
+    await phone.look("27-larger-text", whole=True)
+    await page.evaluate("document.documentElement.style.fontSize = ''")
+    await phone.press("Move down")
+    await steer("move", dict(entry=queue[1]["entry"], after=queue[2]["entry"]), "moved")
+    assert "Larkspur" in await rows.nth(1).inner_text()
+    queue[1], queue[2] = queue[2], queue[1]
+    await publish()
+    await menu(rows.nth(2))
+    await phone.press("Move up")
+    await steer("move", dict(entry=queue[2]["entry"], after=queue[0]["entry"]), "moved")
+    queue[1], queue[2] = queue[2], queue[1]
+    await publish()
+    await menu(rows.nth(1))
+    await phone.press("Play next")
+    await steer("move", dict(entry=queue[1]["entry"], after=None), "moved")
+    queue.insert(0, queue.pop(1))
+    await publish()
+    await menu(rows.first)
+    await phone.press("Play now")
+    await steer("jump", dict(entry=queue[0]["entry"]), "gone")
+    await phone.says("That song isn't in the queue any more.")
+    queue.pop(0)
+    await publish()
+    await menu(rows.first)
+    await phone.press("Remove")
+    await steer("remove", dict(entry=queue[0]["entry"]), "removed")
+    queue.pop(0)
+    await publish()
+
+    await phone.find("Thistle")
+    search = await receive("search")
+    assert search["text"] == "Thistle"
+    await tell(matches=dict(n=search["n"], found=[dict(handle=handle, title="Thistle Wharf", artist=ARTIST)]))
+    await phone.look("28-search-next", whole=True)
+    await phone.press("Play next Thistle Wharf")
+    await change("add", dict(handle=handle, next=True), "added")
+    queue.insert(0, item("Thistle Wharf", 1))
+    await publish()
+    await phone.find("")
+    await menu(rows.first)
+    await publish(steer=False)
+    assert not await page.locator(".choices:visible, .options:visible, #transport:visible, #clear:visible").count()
+    await phone.shown("The host is choosing what plays. You can still add songs.")
+    await phone.look("29-host-chooses", whole=True)
+    await publish(state="radio", now=None, steer=True)
+    await phone.shown("A station is playing: there is no queue to change.")
+    await phone.look("30-station", whole=True)
+    for control in ["Pause", "Play"]:
+        await phone.press(control)
+        await steer(control.lower(), dict(song=None))
+        await publish()
+
+    later = [item("Meadowglass", 1), item("Cinder Lace", 2)]
+    await publish(state="playing", now=now, queue=queue + [item(f"Whistle Bay {n}") for n in range(4, 101)], more=37, later=later)
+    assert await rows.count() == 100
+    await phone.shown("and 37 more after these")
+    tail = page.locator("#later li").first
+    await menu(tail)
+    assert not await tail.get_by_text("Move up").count()
+    await phone.look("31-later")
+    await phone.press("Take back Meadowglass")
+    await change("withdraw", dict(pick=later[0]["entry"]), "withdrawn")
+    await publish(later=later[1:])
+    await phone.press("Clear queue")
+    await phone.shown("Clear the whole queue? Songs from everyone go.")
+    await phone.look("32-clear")
+    await phone.press("Cancel")
+    await phone.press("Clear queue")
+    await page.get_by_role("button", name="Clear", exact=True).click()
+    await steer("clear", {}, "cleared")
+    assert await rows.count() == 100
+    await publish(queue=[item("Bracken Bell", 2)], more=0, later=[])
+    await phone.says("Queue cleared.")
+    await phone.look("33-cleared", whole=True)
+    assert await page.evaluate("standIn.sent.length") == sent
+    assert await page.evaluate("standIn.lines") == [link.replace("https:", "wss:") + "/live"]
+    assert phone.calls == [link], phone.calls
+    assert not phone.said, phone.said
+    await phone.context.close()
+
+
+async def scripted_walk(play, asked):
+    browser = await play.chromium.launch(executable_path=asked.chromium, args=["--no-sandbox"])
+    try:
+        for size in SIZES.values():
+            for scheme in SIZES:
+                phone = Phone(browser, scheme, asked.shots, [], [])
+                phone.size = size
+                await asyncio.wait_for(scripted(phone), timeout=120)
+                print(f"PASS  scripted guest socket, {size[0]}x{size[1]} {scheme}")
+    finally:
+        await browser.close()
 
 
 async def walk(phone, rig, account, beside):
@@ -212,7 +454,7 @@ async def walk(phone, rig, account, beside):
     await phone.says("Connected again", 10)
     await page.reload()
     await phone.says("You're in as Ottoline.", 10)
-    assert await page.locator("#picks button").count() == 5, "its songs are still its own"
+    assert await page.locator("#picks .withdraw:visible").count() == 5, "its songs are still its own"
     await until("the same guest", lambda: [who["participant"] for who in other.view["people"]] == same)
 
     # ----- The link opened again in a new tab of the same browser (J5b fix round 1), as a tap on it in a message does:
@@ -225,7 +467,7 @@ async def walk(phone, rig, account, beside):
     await second.goto(host.link)
     await second.locator("#said").filter(has_text="You're in as Ottoline.").wait_for(timeout=10_000)
     assert not await second.get_by_label("Your name").is_visible(), "a name was asked"
-    assert await second.locator("#picks button").count() == 5, "its songs are its own in the new tab"
+    assert await second.locator("#picks .withdraw:visible").count() == 5, "its songs are its own in the new tab"
     await until("the same guest in the new tab", lambda: [who["participant"] for who in other.view["people"]] == same)
     await phone.says("This Jam is open in another tab. Tap to use this one.", 10)
     assert await page.get_by_role("button", name="Use this tab").is_visible()
@@ -239,7 +481,7 @@ async def walk(phone, rig, account, beside):
     await phone.says("You're in as Ottoline.", 10)
     await second.locator("#said").filter(has_text="This Jam is open in another tab.").wait_for(timeout=10_000)
     await until("the same guest back in the first tab", lambda: [who["participant"] for who in other.view["people"]] == same)
-    assert await page.locator("#picks button").count() == 5, "its songs are its own again"
+    assert await page.locator("#picks .withdraw:visible").count() == 5, "its songs are its own again"
     if phone.shots:
         await second.screenshot(path=f"{phone.shots}/21-the-new-tab-aside-{phone.size[0]}x{phone.size[1]}-{phone.scheme}.png")
     sockets = len([url for url in phone.calls if url.startswith("wss")])
@@ -255,7 +497,7 @@ async def walk(phone, rig, account, beside):
     await phone.look("13-removed")
     await phone.join("Ottoline")
     await phone.says("You're in as Ottoline (3)")
-    assert await page.locator("#picks button").count() == 0, "another's songs are not its own"
+    assert await page.locator("#picks .withdraw:visible").count() == 0, "another's songs are not its own"
     if beside:
         # ----- In a pocket for longer than the two minutes there once were: still itself (J5b).
         same = [who["participant"] for who in other.view["people"]]
@@ -327,7 +569,12 @@ async def main():
     words.add_argument("--image", default="")
     words.add_argument("--shots", default="")
     words.add_argument("--crossed", action="store_true", help="the other pairing: 412x915 light and 360x640 dark")
+    words.add_argument("--scripted", action="store_true", help="stand-in guest socket only, all sizes and schemes, no servers")
     asked = words.parse_args()
+    if asked.scripted:
+        async with async_playwright() as play:
+            await scripted_walk(play, asked)
+        return 0
     if asked.crossed:
         SIZES.update(light=(412, 915), dark=(360, 640))
     rig = Rig(os.environ.get("NEXUS_SLICE", "jam"), asked.port, asked.image)

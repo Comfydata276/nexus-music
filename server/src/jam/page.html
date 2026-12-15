@@ -61,7 +61,30 @@ li > button { flex: none; }
 #cover { background: var(--line); border-radius: .5rem; flex: none; height: 4.5rem; width: 4.5rem; }
 #told .title { font-size: 1.15rem; }
 #gone { accent-color: var(--accent); display: block; height: .4rem; margin-top: .7rem; width: 100%; }
-.away #playing, .away #found, .away #picks, .away #people { opacity: .5; }
+.controls { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .55rem; }
+.controls button { flex: 1 1 auto; min-height: max(48px, 3rem); padding-inline: .6rem; }
+#transport .controls { justify-content: center; }
+#transport .controls button { flex-basis: 4rem; }
+#transport .modes button { flex-basis: 7rem; font-size: .9rem; }
+button[aria-pressed=true], button[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
+#timeline { align-items: center; display: flex; gap: .4rem; font-variant-numeric: tabular-nums; }
+#seek { accent-color: var(--accent); border: none; cursor: pointer; margin: 0; min-width: 0; padding: 0; touch-action: pan-y; }
+#policy:not(:empty), #more:not(:empty), #question, #clear { margin-top: .7rem; }
+#clear { width: 100%; }
+#more:not(:empty) { padding-bottom: .5rem; }
+#found .controls { margin-top: 0; }
+#found .controls button { font-size: .9rem; min-width: 60px; }
+#found li:has(.next:not([hidden])) .words { flex-basis: 100%; }
+#found li:has(.next:not([hidden])) .controls { flex: 1; }
+.options { font-size: 1.3rem; min-width: 48px; padding: .25rem .5rem; }
+.choices { display: grid; flex: 1 0 100%; gap: .45rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr)); padding-block: .3rem; }
+.choices button { padding-inline: .4rem; }
+.choices button:last-child { color: var(--warn); grid-column: 1 / -1; }
+.withdraw { margin-top: .25rem; padding-inline: .6rem; }
+#picks .words, #later .words { flex-basis: 9rem; }
+#picks .who, #later .who { flex-wrap: wrap; }
+#picks .who > .cut, #later .who > .cut { max-width: 100%; }
+.away #playing, .away #found, .away #queue, .away #people { opacity: .5; }
 @media (min-width: 38rem) {
   #all { max-width: 60rem; }
   #door { max-width: 32rem; }
@@ -96,6 +119,24 @@ li > button { flex: none; }
 </div>
 <progress id="gone" aria-hidden="true" max="1" value="0"></progress>
 <p id="state"></p>
+<div id="transport" hidden>
+<div id="timeline" class="soft" hidden>
+<span id="elapsed"></span>
+<input id="seek" type="range" min="0" step="1" aria-label="Seek" hidden>
+<span id="duration"></span>
+</div>
+<div class="controls">
+<button id="back" type="button">Back</button>
+<button id="play" type="button" class="main">Play</button>
+<button id="pause" type="button" class="main">Pause</button>
+<button id="skip" type="button">Skip</button>
+</div>
+<div class="controls modes">
+<button id="shuffle" type="button"></button>
+<button id="repeat" type="button"></button>
+</div>
+</div>
+<p id="policy" class="soft"></p>
 </section>
 <div id="songs">
 <section aria-labelledby="finding">
@@ -108,10 +149,20 @@ li > button { flex: none; }
 <ul id="found"></ul>
 <button id="again" type="button" hidden>Try again</button>
 </section>
-<section aria-labelledby="asked">
-<h2 id="asked" tabindex="-1">Requests in order</h2>
-<p id="none" class="soft">Nothing asked for yet.</p>
+<section id="queue" aria-labelledby="asked">
+<h2 id="asked" tabindex="-1">Queue</h2>
+<p id="none" class="soft">The queue is empty.</p>
 <ol id="picks"></ol>
+<p id="more" class="soft"></p>
+<ul id="later" aria-label="Requests further down the queue"></ul>
+<button id="clear" type="button" class="wrong" hidden>Clear queue</button>
+<div id="question" role="group" aria-labelledby="warning" hidden>
+<p id="warning">Clear the whole queue? Songs from everyone go.</p>
+<div class="controls">
+<button id="confirm" type="button" class="wrong">Clear</button>
+<button id="cancel" type="button">Cancel</button>
+</div>
+</div>
 </section>
 </div>
 <div id="side">
@@ -154,7 +205,7 @@ const OUT = {
 const STATE = {
   waiting: "Waiting for the first song",
   changing: "Changing music…",
-  radio: "A radio station is playing",
+  radio: "A station is playing: there is no queue to change.",
   host_away: "Waiting for the host…"
 };
 const CHANGE = {
@@ -162,7 +213,13 @@ const CHANGE = {
   playing: "That song has already begun.",
   full: "The list is full. Try again when a song has played.",
   five_waiting: "You have as many songs waiting as one person can.",
-  gone: "That song isn't in the list any more.",
+  gone: "That song isn't in the queue any more.",
+  not_allowed: "The host is choosing what plays. You can still add songs.",
+  radio: STATE.radio,
+  ended: "That song has ended.",
+  changed: "The queue changed. Have another look.",
+  failed: "That didn't go through. Try again.",
+  cleared: "Queue cleared.",
   not_yours: "Only who asked for a song can take it back.",
   host_away: "The host is away. Try again when they're back.",
   unavailable: "That song can't be played just now, so it wasn't added. The list is up to date.",
@@ -178,7 +235,9 @@ let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, hidAt = 0, clock 
 let heard = 0, beaten = 0, seen = 0, since = 0, cameAt = 0;
 let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
-let jobs = [], nextChange = 1, late = null;
+let jobs = [], nextChange = 1;
+let opened = null, clearing = null, seeking = null, cleared = false;
+const late = new Map();
 const songs = new Map();                  // what each row of the search stands at, by its handle
 let want = "", owed = false, ask = null, nextSearch = 1, askTries = 0, askLater = 0, askTimes = [], found = null;
 
@@ -264,7 +323,7 @@ function drawStage() {
   at("said").className = stage === "over" || aside ? "end" : "";
 }
 
-const rows = { picks: new Map(), found: new Map(), people: new Map() };
+const rows = { picks: new Map(), later: new Map(), found: new Map(), people: new Map() };
 
 // Rows are kept by what they stand for, so that nothing moves under a finger, and the keyboard
 // stays on the button it was on.
@@ -283,21 +342,26 @@ function list(id, items, key, make, draw) {
   if (rest) (on.isConnected ? on : at(id === "found" ? "finding" : "asked")).focus({ preventScroll: true });
 }
 
-const mine = () => me && view ? view.picks.filter(pick => pick.by === me.participant).length : 0;
+const entries = () => view ? view.queue.concat(view.later) : [];
+const requests = () => entries().filter(item => item.by !== null);
+const mine = () => requests().filter(item => isMe(item.by)).length;
+const radio = () => view?.state === "radio";
+const canSteer = () => live() && seen && view?.steer;
+const canEdit = () => canSteer() && !radio();
 // What is on its way and not in the list yet: it may be seen there before the answer comes.
-const adding = () => jobs.filter(job => job.handle && !view.picks.some(pick => isMe(pick.by) && pick.title === job.title && pick.artist === job.artist)).length;
+const adding = () => jobs.filter(job => job.handle && !entries().some(pick => isMe(pick.by) && pick.title === job.title && pick.artist === job.artist)).length;
 
 // What keeps a song from being added now, said before it is tried.
 function kept() {
   if (!view || !me) return "";
   if (mine() + adding() >= me.picks_max) return `You have ${me.picks_max} songs waiting, the most at once. Take one back, or wait until one has played.`;
-  if (view.picks.length + adding() >= LIST) return `The list is full: ${LIST} songs are waiting. Wait until one has played.`;
+  if (requests().length + adding() >= LIST) return `The list is full: ${LIST} songs are waiting. Wait until one has played.`;
   return "";
 }
 
 function drawRoom() {
   if (!me) return;
-  const full = kept(), waiting = mine(), all = view ? view.picks.length + adding() : 0;
+  const full = kept(), waiting = mine(), all = view ? requests().length + adding() : 0;
   const mineNow = waiting ? `${waiting} of your ${me.picks_max} songs waiting.` : `You can have ${me.picks_max} songs waiting at once.`;
   at("room").textContent = full || (all >= NEARLY ? `${mineNow} The list is nearly full: ${all} of ${LIST} songs.` : mineNow);
 }
@@ -306,36 +370,107 @@ function drawFound() {
   const full = kept() !== "";
   list("found", found || [], song => song.handle, song => {
     const row = part("li", "", part("div", "words", own(song.title, "cut title"), own(song.artist, "cut soft")));
-    row.act = button("Add", "", () => add(song));
-    row.append(row.act);
+    row.act = button("Add", "", () => add(song, false));
+    row.next = button("Play next", "", () => add(song, true));
+    row.next.className = "next";
+    row.append(part("div", "controls", row.act, row.next));
     return row;
   }, (row, song) => {
     const stands = songs.get(song.handle);
     const words = stands === "adding" ? "Adding…" : stands === "added" ? "Added" : "Add";
-    mark(row.act, words, `${words} ${song.title}`.replace(TURNS, ""), Boolean(stands) || full || !live());
+    const off = Boolean(stands) || full || !live();
+    mark(row.act, words, `${words} ${song.title}`.replace(TURNS, ""), off);
+    row.next.hidden = !canEdit();
+    mark(row.next, row.next.hidden ? "" : "Play next", `Play next ${song.title}`.replace(TURNS, ""), off);
   });
 }
 
-function drawPicks() {
-  const picks = view ? view.picks : [];
-  at("none").hidden = picks.length > 0;
-  list("picks", picks, pick => pick.pick, pick => {
-    const row = part("li", "");
-    row.place = part("span", "place");
-    row.by = part("div", "soft");
-    row.append(row.place, part("div", "words", own(pick.title, "cut title"), own(pick.artist, "cut soft"), row.by));
-    if (me && pick.by === me.participant) {
-      row.act = button("Take back", "", () => takeBack(pick));
-      row.append(row.act);
-    }
-    return row;
-  }, (row, pick, place) => {
-    row.place.textContent = String(place + 1);
-    row.by.replaceChildren(pickedBy(pick.name, pick.by));
-    if (!row.act) return;
-    const going = jobs.some(job => job.pick === pick.pick);
-    mark(row.act, going ? "Taking back…" : "Take back", `Take back ${pick.title}`.replace(TURNS, ""), going || !live());
+// Only neighbours in the first stretch are known. Entries further on may have any number of
+// the host's songs between them. Look up the position again whenever the menu is drawn.
+function choices(row, item, place) {
+  const entry = item.entry;
+  const actions = [["Play now", { jump: { entry } }], ["Play next", { move: { entry, after: null } }, place === 0]];
+  if (place !== null) {
+    const up = view.queue[place - 2]?.entry ?? null, down = view.queue[place + 1]?.entry;
+    actions.push(["Move up", { move: { entry, after: up } }, place === 0 || up === entry],
+                 ["Move down", { move: { entry, after: down } }, !down || down === entry]);
+  }
+  actions.push(["Remove", { remove: { entry } }]);
+  for (const [i, [words, change, disabled]] of actions.entries()) {
+    const it = row.menu.children[i] || button(words, words, null);
+    if (!row.menu.children[i]) row.menu.append(it);
+    it.disabled = Boolean(disabled);
+    it.onclick = () => {
+      if (it.disabled || !canEdit() || opened !== row) return;
+      closeMenu(true);
+      steer(change);
+    };
+  }
+}
+
+function closeMenu(focus) {
+  if (!opened) return;
+  opened.menu.hidden = true;
+  opened.options.setAttribute("aria-expanded", "false");
+  if (focus) opened.options.focus({ preventScroll: true });
+  opened = null;
+}
+
+function queueRow(item) {
+  const row = part("li", "");
+  row.place = part("span", "place");
+  row.by = part("div", "soft");
+  row.track = own("", "cut title");
+  row.artist = own("", "cut soft");
+  row.act = button("Take back", "", () => takeBack(item.entry));
+  row.act.className = "withdraw";
+  row.options = button("⋯", "", () => {
+    if (!canEdit() || !row.isConnected) return;
+    if (opened === row) return closeMenu(true);
+    closeMenu(false);
+    opened = row;
+    drawPicks();
   });
+  row.options.className = "options";
+  row.menu = part("div", "choices");
+  row.menu.setAttribute("role", "group");
+  row.menu.onkeydown = event => { if (event.key === "Escape") closeMenu(true); };
+  row.append(row.place, part("div", "words", row.track, row.artist, row.by, row.act), row.options, row.menu);
+  return row;
+}
+
+function drawPicks() {
+  const queue = view?.queue || [], more = view?.more || 0;
+  const empty = !queue.length && !more;
+  at("none").hidden = !empty;
+  at("more").textContent = more ? `and ${more} more after these` : "";
+  if (!canEdit() || empty) {
+    if (opened && opened.contains(document.activeElement) || clearing && at("question").contains(document.activeElement)) {
+      at("asked").focus({ preventScroll: true });
+    }
+    closeMenu(false);
+    clearing = null;
+  }
+  at("clear").hidden = !canEdit() || empty || Boolean(clearing);
+  at("question").hidden = !clearing;
+  for (const [id, items] of [["picks", queue], ["later", view?.later || []]]) {
+    list(id, items, item => item.entry, queueRow, (row, item, place) => {
+      row.place.hidden = id === "later";
+      row.place.textContent = row.place.hidden ? "" : String(place + 1);
+      row.track.textContent = item.title.replace(TURNS, "");
+      row.artist.textContent = item.artist.replace(TURNS, "");
+      row.by.replaceChildren(...(item.by === null ? [] : [pickedBy(item.name, item.by)]));
+      row.act.hidden = !isMe(item.by);
+      const going = jobs.some(job => job.pick === item.entry);
+      mark(row.act, going ? "Taking back…" : "Take back", `Take back ${item.title}`.replace(TURNS, ""), going || !live());
+      row.options.hidden = !canEdit();
+      row.options.setAttribute("aria-label", `Options for ${item.title}`.replace(TURNS, ""));
+      row.options.setAttribute("aria-expanded", String(opened === row));
+      row.menu.hidden = opened !== row;
+      if (opened === row) choices(row, item, row.place.hidden ? null : place);
+    });
+  }
+  if (opened && !opened.isConnected) closeMenu(false);
 }
 
 function drawPeople() {
@@ -348,6 +483,7 @@ function drawPeople() {
 
 function drawNow() {
   const now = view && view.now;
+  drawTransport(now);
   at("heard").textContent = !live() ? "Was playing" : now && !now.sounding ? "Paused" : "Now playing";
   at("playing").setAttribute("aria-busy", String(!live()));
   at("song").hidden = at("gone").hidden = !now;
@@ -381,14 +517,44 @@ function drawCover() {
   paint.putImageData(picture, 0, 0);
 }
 
-// Drawn on only while it sounds and the line is known to be there.
+const stamp = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
+
+function drawTransport(now) {
+  at("policy").textContent = view && !view.steer ? CHANGE.not_allowed : "";
+  at("transport").hidden = !canSteer();
+  at("play").hidden = !canSteer() || Boolean(now?.sounding);
+  at("pause").hidden = !canSteer() || !(radio() || now?.sounding);
+  at("back").hidden = at("skip").hidden = !canEdit() || !now;
+  at("shuffle").hidden = at("repeat").hidden = !canEdit();
+  at("shuffle").textContent = view?.shuffle ? "Shuffle on" : "Shuffle off";
+  at("shuffle").setAttribute("aria-pressed", String(Boolean(view?.shuffle)));
+  at("repeat").textContent = "Repeat " + (view?.repeat || "off");
+  at("repeat").setAttribute("aria-pressed", String(Boolean(view && view.repeat !== "off")));
+  at("timeline").hidden = at("seek").hidden = !canEdit() || !now?.duration_ms;
+  if (seeking && (at("seek").hidden || seeking.song !== now.song)) seeking.cancelled = true;
+}
+
+// Drawn on only while it sounds and the line is known to be there. The thumb belongs to the
+// person while they are dragging it. On release it returns to what the host has actually said.
 function drawGone() {
   const now = view && view.now;
   if (!now || !live()) return;
-  const played = now.position_ms + now.ago_ms + (now.sounding ? Date.now() - since : 0);
-  at("gone").hidden = !now.duration_ms;
+  const played = now.position_ms + (now.sounding ? now.ago_ms + Date.now() - since : 0);
+  const position = Math.max(0, Math.min(played, now.duration_ms));
+  at("gone").hidden = !now.duration_ms || !at("seek").hidden;
   at("gone").max = now.duration_ms || 1;
-  at("gone").value = Math.min(played, now.duration_ms);
+  at("gone").value = position;
+  if (at("seek").hidden || (seeking && !seeking.cancelled)) return;
+  at("seek").max = now.duration_ms;
+  at("seek").value = position;
+  at("duration").textContent = stamp(now.duration_ms);
+  showTime();
+}
+
+function showTime() {
+  const time = stamp(Number(at("seek").value));
+  at("elapsed").textContent = time;
+  at("seek").setAttribute("aria-valuetext", time + " of " + at("duration").textContent);
 }
 
 function draw() {
@@ -492,7 +658,9 @@ function leave(to, words) {
   stage = to;
   clearTimeout(hiding);
   hiding = 0;
-  [me, view, art, found, late] = [null, null, null, null, null];
+  [me, view, art, found] = [null, null, null, null];
+  late.clear();
+  cleared = false;
   [want, ask, owed] = ["", null, false];
   jobs = [];
   songs.clear();
@@ -617,7 +785,7 @@ function welcome(told) {
   if (document.hidden && !hiding) hiding = setTimeout(outOfSight, Math.max(0, (hidAt || Date.now()) + HIDDEN - Date.now()));
   // A change whose answer was lost: one the server never had is said again, with the number it
   // waits for, and of one it had it is asked what became of it.
-  if (late && late.n >= told.next) late = null;
+  for (const n of late.keys()) if (n >= told.next) late.delete(n);
   const job = jobs[0];
   if (job && job.n) {
     if (told.next <= job.n) job.n = 0;
@@ -630,12 +798,15 @@ function welcome(told) {
 function show(told) {
   if (told.n < seen) return;
   [seen, view, since] = [told.n, told, Date.now()];
+  if (cleared) { cleared = false; say(CHANGE.cleared); }
+  prune();
   // One that has been taken back, or has played, can be added again.
   for (const song of found || []) {
-    const there = told.picks.some(pick => pick.by === me.participant && pick.title === song.title && pick.artist === song.artist);
+    const there = entries().some(pick => pick.by === me.participant && pick.title === song.title && pick.artist === song.artist);
     if (!there && songs.get(song.handle) === "added") songs.delete(song.handle);
   }
   draw();
+  work();
 }
 
 // ----- What is sent ---------------------------------------------------------------------------
@@ -649,7 +820,8 @@ function send(said) {
 function flush() {
   pump = 0;
   if (!sending.length || !socket || socket.readyState !== 1) return;
-  socket.send(JSON.stringify(sending.shift()));
+  const frame = sending.shift();
+  socket.send(JSON.stringify(frame.pressed ? number(frame) : frame));
   pump = setTimeout(flush, GAP);
 }
 
@@ -691,56 +863,144 @@ function tick() {
 
 // ----- Changes --------------------------------------------------------------------------------
 
-function add(song) {
-  if (songs.get(song.handle) || !live()) return;
-  const full = kept();
-  if (full) return say(full);
-  songs.set(song.handle, "adding");
-  jobs.push({ handle: song.handle, title: song.title, artist: song.artist, n: 0, tries: 0, wait: 0 });
+function target() {
+  return { run: view.run, generation: view.generation, revision: view.revision };
+}
+
+function enqueue(change, pressed = target()) {
+  jobs.push({ ...change, pressed, n: 0, tries: 0, wait: 0 });
   draw();
   work();
 }
 
-function takeBack(pick) {
-  if (!live() || jobs.some(job => job.pick === pick.pick)) return;
-  jobs.push({ pick: pick.pick, title: pick.title, n: 0, tries: 0, wait: 0 });
-  draw();
-  work();
+function add(song, next) {
+  if (!view || songs.get(song.handle) || !live() || (next && !canEdit())) return;
+  const full = kept();
+  if (full) return say(full);
+  songs.set(song.handle, "adding");
+  enqueue({ handle: song.handle, title: song.title, artist: song.artist, next });
+}
+
+function takeBack(entry) {
+  const item = entries().find(item => item.entry === entry && isMe(item.by));
+  if (!item || !live() || jobs.some(job => job.pick === entry)) return;
+  enqueue({ pick: entry, title: item.title });
+}
+
+function steer(change, pressed = target()) {
+  if (!canSteer()) return;
+  if (change.move && (change.move.after === undefined || change.move.after === change.move.entry)) return;
+  const key = JSON.stringify(change);
+  // The latest release supersedes a seek still waiting its turn, including a retry.
+  if (change.seek) {
+    const waiting = jobs.find(job => !job.n && job.change?.seek);
+    if (waiting) {
+      clearTimeout(waiting.wait);
+      Object.assign(waiting, { change, key, pressed, wait: 0, tries: 0, retry: false });
+      return work();
+    }
+  }
+  if (jobs.some(job => job.key === key)) return;
+  enqueue({ change, key }, pressed);
+}
+
+// The first press names exactly what the guest saw. Only an explicit refusal permits a new
+// attempt against a newer revision. An unheard replay after reconnect keeps the old target.
+function blocked(job) {
+  if (!job.change && !job.next) return "";
+  if (!view.steer) return "not_allowed";
+  const action = job.change && Object.values(job.change)[0];
+  if (radio() && !(job.change?.play || job.change?.pause)) return "radio";
+  if (!job.retry || !action) return "";
+  if ("song" in action && action.song !== (view.now?.song ?? null)) return "ended";
+  if (action.entry) {
+    const has = entry => entries().some(item => item.entry === entry);
+    if (!has(action.entry) || (action.after && !has(action.after))) return "changed";
+  }
+  return "";
+}
+
+// A request waiting for a slot on the socket has no number yet. Anything sent must get
+// its own answer, even if its target has just disappeared from the queue.
+function prune() {
+  let reason = "";
+  jobs = jobs.filter(job => {
+    if (job.n) return true;
+    const why = blocked(job);
+    if (!why) return true;
+    const index = sending.indexOf(job);
+    if (index >= 0) sending.splice(index, 1);
+    clearTimeout(job.wait);
+    if (job.handle) songs.delete(job.handle);
+    reason ||= why;
+    return false;
+  });
+  if (reason) say(CHANGE[reason]);
 }
 
 // One at a time, in the order they were pressed.
 function work() {
   const job = jobs[0];
-  if (!job || job.n || job.wait || !live()) return;
+  if (!job || job.n || job.wait || !live() || sending.includes(job)) return;
+  if (!seen && (job.change || job.next)) return;
+  send(job);
+}
+
+// Only at the socket: the target of a retry may have gone while a search or beat went first.
+function number(job) {
+  if (job.retry) {
+    job.pressed = target();
+    job.retry = false;
+  }
   job.n = nextChange++;
-  const to = { n: job.n, run: me.run, generation: me.generation };
-  send(job.handle ? { add: { ...to, handle: job.handle } } : { withdraw: { ...to, pick: job.pick } });
+  job.seen = seen;
+  const { run, generation, revision } = job.pressed;
+  const to = { n: job.n, run, generation };
+  if (job.change) return { steer: { ...to, revision, do: job.change } };
+  if (job.handle) return { add: { ...to, handle: job.handle, next: job.next } };
+  return { withdraw: { ...to, pick: job.pick } };
 }
 
 function changed(n, outcome) {
-  // What was not known may be told later, once.
-  const job = jobs[0] && jobs[0].n === n ? jobs[0] : late && late.n === n ? late : null;
-  if (!job) return;
-  if (job !== late && (outcome === "busy" || outcome === "changed" || outcome === "too_fast")) {
-    // It was not done, and nobody was asked: it is asked for again by itself, a few times.
-    if (job.tries < AGAIN.length) {
+  // An unknown change can settle even after another one has finished. Keep at most as many
+  // answers outstanding as the server remembers, and never act on a duplicate.
+  const job = jobs[0]?.n === n ? jobs[0] : late.get(n);
+  if (!job || !n) return;
+  const current = job === jobs[0];
+  if (!current && outcome === "unknown") return;
+  if (current && ["busy", "changed", "too_fast"].includes(outcome)) {
+    if (job.change?.seek && jobs.slice(1).some(other => other.change?.seek)) {
+      jobs.shift();
+      return work();
+    }
+    job.retry = true;
+    const stop = blocked(job);
+    if (job.change?.clear) outcome = outcome === "changed" ? "changed" : "failed";
+    else if (stop) outcome = stop;
+    else if (job.tries < AGAIN.length) {
       const wait = outcome === "too_fast" ? 6000 : AGAIN[job.tries];
       job.tries += 1;
       job.n = 0;
       job.wait = setTimeout(() => { job.wait = 0; work(); }, spread(wait));
       return;
-    }
-    outcome = "tried";
+    } else outcome = job.change ? "failed" : "tried";
   }
-  if (job === jobs[0]) jobs.shift();
-  late = outcome === "unknown" ? job : null;
+  if (current) jobs.shift();
+  late.delete(n);
+  if (outcome === "unknown") {
+    late.set(n, job);
+    if (late.size > 32) late.delete(late.keys().next().value);
+  }
   if (job.handle) {
     if (outcome === "added") songs.set(job.handle, "added"); else songs.delete(job.handle);
   }
   if (outcome === "unavailable" || outcome === "unknown") read(null);
   if (outcome === "search_again" && want) { [askTries, owed] = [0, true]; find(); }
   const done = { added: "Added: ", withdrawn: "Taken back: " }[outcome];
-  say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
+  if (outcome === "already") say(job.change?.skip ? "Already skipped." : "Somebody else was first.");
+  else if (outcome === "cleared" && seen <= job.seen) cleared = true;
+  else if (["done", "skipped", "moved", "removed"].includes(outcome)) say("");
+  else say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
   draw();
   work();
 }
@@ -824,6 +1084,64 @@ function no({ why, n }) {
 }
 
 // ----- What the person and the phone do -----------------------------------------------------------
+
+for (const name of ["play", "pause", "skip", "back"]) {
+  at(name).onclick = () => {
+    if (!canSteer() || at(name).hidden) return;
+    steer({ [name]: { song: view.now?.song ?? null } });
+  };
+}
+at("shuffle").onclick = () => { if (canEdit()) steer({ shuffle: { on: !view.shuffle } }); };
+at("repeat").onclick = () => {
+  if (canEdit()) steer({ repeat: { mode: { off: "all", all: "one", one: "off" }[view.repeat] } });
+};
+
+function beginSeek() {
+  if (!at("seek").hidden) seeking = { song: view.now.song, target: target() };
+}
+function endSeek() {
+  seeking = null;
+  drawGone();
+}
+at("seek").onpointerdown = beginSeek;
+at("seek").onpointercancel = endSeek;
+at("seek").onblur = endSeek;
+// A tap on the thumb without moving it need not fire change.
+at("seek").onpointerup = () => {
+  const held = seeking;
+  setTimeout(() => { if (held && held === seeking) endSeek(); }, 0);
+};
+at("seek").oninput = () => {
+  if (!seeking) beginSeek(); // Keyboard and assistive input have no pointer.
+  showTime();
+};
+at("seek").onchange = () => {
+  const held = seeking, to = Number(at("seek").value);
+  endSeek();
+  if (!held || held.cancelled || !canEdit() || held.song !== view.now?.song || !Number.isSafeInteger(to) || to < 0) return;
+  steer({ seek: { song: held.song, to_ms: to } }, held.target);
+};
+
+at("clear").onclick = () => {
+  if (!canEdit() || at("clear").hidden) return;
+  clearing = target();
+  closeMenu(false);
+  drawPicks();
+  at("cancel").focus();
+};
+at("cancel").onclick = () => {
+  clearing = null;
+  drawPicks();
+  at("clear").focus();
+};
+at("confirm").onclick = () => {
+  if (!canEdit() || !clearing) return;
+  const asked = clearing;
+  clearing = null;
+  steer({ clear: {} }, asked);
+  drawPicks();
+  at("clear").focus();
+};
 
 at("name").oninput = () => {
   const long = !fits(at("name").value.trim(), NAME);
