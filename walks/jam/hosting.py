@@ -1434,11 +1434,12 @@ def first_words(ended, complete):
 
 
 def said_first(about):
-    """How a row read on the screen begins, in the same words."""
+    """How a row read on the screen begins, in the same words; None for a scrap that says nothing of it. (The
+    reader catches the cut edge of a row half in sight as "nec", "ch" or "tps", sometimes before a whole line.)"""
     for words in (*ENDS_SAID.values(), "Incomplete", "On now"):
-        if about.startswith(words):
+        if words in about:
             return words
-    return "whole" if re.match(r"^\d", about) else about
+    return "whole" if re.search(r"(^|\s)\d+ (min|h)\b", about) else None
 
 
 def past_rows(panel):
@@ -2098,7 +2099,8 @@ async def past_jams_say_how_each_ended(h):
             by_minute.setdefault(when, set()).add(first_words(ended, complete))
         seen = {}
         for when, about in pairs:
-            seen.setdefault(when, set()).add(said_first(about))
+            if said_first(about) is not None:
+                seen.setdefault(when, set()).add(said_first(about))
         missing = {when: words for when, words in by_minute.items() if seen.get(when) != words}
         rows[f"{size[0]}x{size[1]}"] = sorted(pairs)[:80]
         matched[f"{size[0]}x{size[1]}"] = {when: sorted(words) for when, words in by_minute.items() if when not in missing}
