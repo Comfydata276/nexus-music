@@ -779,10 +779,13 @@ fn a_long_notice_scrolls_by_the_keys() {
         assert!(picture() != end, "{size:?}: Up did not scroll it");
         over.key(Key::Home);
         assert!(picture() == top, "{size:?}: Home is not the top");
-        // From its button too: the keys still scroll it, and Return answers it.
+        // From its button too: the keys still scroll it, and Return answers it. (Compared with
+        // the view just before End, the button's ring already drawn, so that the ring alone
+        // cannot pass it: fix round 1, the reader's "later".)
         over.key(Key::Tab);
+        let focused = picture();
         over.key(Key::End);
-        assert!(picture() != top, "{size:?}: End from the button");
+        assert!(picture() != focused, "{size:?}: End from the button");
         over.shown.picture(&format!("over-long-end-{}", size.0));
         over.key(Key::Return);
         assert_eq!(over.answered(), ["requests ok"], "{size:?}");
