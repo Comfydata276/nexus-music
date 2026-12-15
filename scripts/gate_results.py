@@ -114,7 +114,17 @@ def judge(name, rc, secs, run, meta):
         if rc != 0 and not timed_out:
             fail = re.search(r"panicked at .*\n(.+)", log)
             seed = re.search(r"(\d+ devices, seed \d+)", log)
-            if seed:
+            # Panic hooks run even for caught panics in later batches. Only
+            # the caller, after joining every worker, prints the winning seed.
+            winners = re.findall(r"^long search failure: (\d+ devices, seed \d+) \((panic|violation)\)(?:: (.*))?$", log, re.M)
+            if winners:
+                winner, kind, message = winners[-1]
+                if kind == "panic":
+                    notes.append(f"a run panicked: {winner}: {message[:160]}")
+                else:
+                    notes.append(f"a run failed: {winner} (the shortest failing sequence is in the log)")
+                named.append(f"harness {winner}")
+            elif seed:
                 notes.append(f"a run failed: {seed.group(1)} (the shortest failing sequence is in the log)")
                 named.append(f"harness {seed.group(1)}")
             elif fail:

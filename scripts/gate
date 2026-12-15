@@ -155,6 +155,11 @@ if [ -n "$wait" ]; then
   attach "$run"; exit $?
 fi
 
+case "${NEXUS_HARNESS_SERIAL-0}" in
+  0|1) ;;
+  *) refuse "NEXUS_HARNESS_SERIAL must be 0 or 1" ;;
+esac
+
 # --- the run itself, inside the build turn ----------------------------------------------
 if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   run="$NEXUS_GATE_RUN"
@@ -205,9 +210,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     return $rc
   }
   harness() { # <step name> <runs for each of two and three devices>
-    local serial=0
-    [ "${NEXUS_HARNESS_SERIAL:-}" = 1 ] && serial=1
-    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit -e NEXUS_HARNESS_SERIAL=$serial" \
+    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit -e NEXUS_HARNESS_SERIAL=${NEXUS_HARNESS_SERIAL-0}" \
       step "$1" -- "$dx" cargo test --profile harness --locked -p nexus-core \
         the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture
     echo "$2" > "$run/$1.runs"
