@@ -638,3 +638,56 @@ fn every_real_press_is_asked_about_first() {
     let hook = source.split("on_winit_window_event").nth(1).unwrap();
     assert!(hook[..hook.find("EventResult::Propagate").unwrap()].contains("keyboard::press_comes("));
 }
+
+/// C102 fix round 1, MUST 5: a queue song's menu left open while the song that plays ends (or
+/// Ctrl+Right) acts on the song it was opened on. "Remove from queue" takes that song from
+/// where it is now; if it has come on, or the queue was changed under the menu, nothing is
+/// taken and the person is told. "Play next" and "Add to queue" were always the song's own.
+/// On 1f96b373 the menu removed the song now in the old place: the neighbour.
+#[test]
+fn a_queue_song_s_menu_acts_on_that_song_after_the_queue_plays_on() {
+    let _loop = crate::controller::test_loop::take();
+    let changed = "The queue changed. Check it and try again.";
+    let toast = |both: &Both| {
+        let toast = both.shown.ctl.ui.global::<ui::Toast>();
+        let said = toast.get_visible().then(|| toast.get_text().to_string());
+        toast.set_visible(false);
+        said
+    };
+    for size in SIZES {
+        // Opened on B, then A ends: B is taken, not C now in its old place.
+        let both = Both::new("nexus-queue-menu-on", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(1, 0., 0.);
+        both.plays_on();
+        assert_eq!(both.coming(), "BCD", "{size:?}");
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("CD", None), "{size:?}: B opened on");
+
+        // Opened on A, which then comes on: nothing is taken.
+        let both = Both::new("nexus-queue-menu-came", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(0, 0., 0.);
+        both.plays_on();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("BCD", Some(changed)), "{size:?}: A came on");
+
+        // The queue changed under the menu (C taken by a key): nothing is taken.
+        let both = Both::new("nexus-queue-menu-edit", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        ctl.remove_upcoming_here(1);
+        both.shown.settle();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("ACD", Some(changed)), "{size:?}: changed under it");
+
+        // "Play next" from a menu opened on C, after A ends: C comes next, as a second copy.
+        let both = Both::new("nexus-queue-menu-next", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        both.plays_on();
+        ctl.act_on_menu("play-next");
+        both.shown.settle();
+        assert_eq!(both.coming(), "C|BCD", "{size:?}: play next");
+    }
+}

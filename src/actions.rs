@@ -21,6 +21,9 @@ pub enum Target {
         playlist: Option<(String, (String, usize))>,
         /// Set when the row is in the queue: how far after the current track.
         upcoming: Option<usize>,
+        /// Set when the row is in this PC's own queue: the entry it was opened on, which is the
+        /// one acted on, never the song the queue has moved into its old place.
+        opened_on: Option<crate::playback::OpenedOn>,
     },
     /// Several songs chosen together.
     Songs {
@@ -288,6 +291,18 @@ impl Controller {
     }
 
     fn song_menu(&self, song: Song, playlist: Option<(String, (String, usize))>, upcoming: Option<usize>, x: f32, y: f32) {
+        self.song_menu_on(song, playlist, upcoming, None, x, y);
+    }
+
+    fn song_menu_on(
+        &self,
+        song: Song,
+        playlist: Option<(String, (String, usize))>,
+        upcoming: Option<usize>,
+        opened_on: Option<crate::playback::OpenedOn>,
+        x: f32,
+        y: f32,
+    ) {
         // A radio station isn't a song in the library: none of these actions apply to it.
         // Nor is a row that only names a song an import couldn't find.
         if !song.radio_url.is_empty() || song.id.is_empty() {
@@ -349,7 +364,7 @@ impl Controller {
             entries.push(self.entry("remove-queue", "Remove from queue", icons.get_x()));
         }
         let title = song.title.clone();
-        self.open_menu(Target::Song { song, playlist, upcoming }, &title, entries, x, y);
+        self.open_menu(Target::Song { song, playlist, upcoming, opened_on }, &title, entries, x, y);
     }
 
     /// The menu for a song that isn't tied to the page on screen or the queue.
@@ -445,15 +460,16 @@ impl Controller {
 
     /// `index` is the row in the queue panel, or -1 for the track that's playing.
     pub fn open_queue_menu(self: &Rc<Self>, index: i32, x: f32, y: f32) {
-        let song = if self.link_steering() {
-            self.link_song(index)
+        let (song, opened_on) = if self.link_steering() {
+            (self.link_song(index), None)
         } else {
             let pb = self.playback.borrow();
             let at = (pb.cursor as i64 + 1 + index as i64) as usize;
-            pb.order.get(at).and_then(|&i| pb.queue.get(i)).cloned()
+            let opened_on = usize::try_from(index).ok().and_then(|offset| pb.opened_on(offset));
+            (pb.order.get(at).and_then(|&i| pb.queue.get(i)).cloned(), opened_on)
         };
         if let Some(song) = song {
-            self.song_menu(song, None, (index >= 0).then_some(index as usize), x, y);
+            self.song_menu_on(song, None, (index >= 0).then_some(index as usize), opened_on, x, y);
             if self.link_steering() {
                 self.link_queue_menu(true);
             }
@@ -898,9 +914,15 @@ impl Controller {
             ("remove-playlist", Target::Song { playlist: Some((playlist, chosen)), .. }) => {
                 self.remove_chosen_from_playlist(playlist.clone(), std::slice::from_ref(chosen))
             }
-            ("remove-queue", Target::Song { upcoming: Some(offset), .. }) => {
+            ("remove-queue", Target::Song { upcoming: Some(offset), opened_on, .. }) => {
                 if !self.link_remove_from_menu(*offset) {
-                    self.remove_upcoming(*offset);
+                    // This PC's own queue: the entry the menu was opened on, wherever it is now.
+                    // If it has come on, or the queue changed under the menu, nothing is taken.
+                    let now = opened_on.as_ref().and_then(|opened| self.playback.borrow().place_now(opened));
+                    match now {
+                        Some(place) if !self.link_steering() => self.remove_upcoming(place),
+                        _ => self.toast("The queue changed. Check it and try again."),
+                    }
                 }
             }
             ("star-all", Target::Songs { songs, .. }) | ("unstar-all", Target::Songs { songs, .. }) => {

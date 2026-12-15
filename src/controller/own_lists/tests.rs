@@ -492,9 +492,9 @@ fn c59_a_like_or_unlike_from_every_surface_shows_in_liked_songs_at_once() {
         ctl.open_menu(target, "Song", Vec::new(), 0., 0.);
         ctl.menu_activated(id);
     };
-    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None }, "star");
+    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None, opened_on: None }, "star");
     check("a song's menu (add)", &["dogwood", "birch", "alder"]);
-    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None }, "unstar");
+    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None, opened_on: None }, "unstar");
     check("a song's menu (remove)", &["birch", "alder"]);
 
     // A selection's menu: "Like all" and "Remove from Liked songs".

@@ -129,6 +129,14 @@ pub struct Playback {
     journal_generation: u64,
 }
 
+/// A queue entry as a menu was opened on it: which entry, and the queue as it stood then.
+#[derive(Clone)]
+pub(crate) struct OpenedOn {
+    entry: usize,
+    order: Vec<usize>,
+    ids: Vec<String>,
+}
+
 impl Playback {
     /// Whether the queue knows how the list it was started from stood, and so can follow it.
     pub(crate) fn knows_its_list(&self) -> bool {
@@ -266,6 +274,23 @@ impl Playback {
         for (place, entry) in ahead.into_iter().enumerate() {
             self.order.insert(self.cursor + 1 + place, entry);
         }
+    }
+
+    /// The entry `offset` places after the current track, as a menu is opened on it.
+    pub(crate) fn opened_on(&self, offset: usize) -> Option<OpenedOn> {
+        let entry = *self.order.get(self.cursor + 1 + offset)?;
+        Some(OpenedOn { entry, order: self.order.clone(), ids: self.queue.iter().map(|song| song.id.clone()).collect() })
+    }
+
+    /// Where an entry a menu was opened on is now, as a place after the current track: `None`
+    /// if it has come on (or played), or if the queue was changed under the menu. Only the
+    /// songs playing on, or more added after the last, leave the entry known (C102 fix round 1).
+    pub(crate) fn place_now(&self, opened: &OpenedOn) -> Option<usize> {
+        let same = self.order.starts_with(&opened.order)
+            && self.queue.len() >= opened.ids.len()
+            && self.queue.iter().zip(&opened.ids).all(|(song, id)| song.id == *id);
+        let at = self.order.iter().position(|&entry| entry == opened.entry)?;
+        (same && at > self.cursor).then(|| at - self.cursor - 1)
     }
 
     /// Takes the entry at this place in the playing order out of the queue.
