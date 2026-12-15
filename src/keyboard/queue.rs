@@ -46,6 +46,7 @@ impl Both {
         view.set_tracks(ModelRc::new(VecModel::from(vec![row("Copper"), row("Harbour"), row("Lantern")])));
         view.set_title("Window Walk".into());
         view.set_cursor_row(1);
+        view.set_selection_count(1);
         view.set_loading(false);
         app.set_page(ui::Page::Tracklist);
         let said = page.clone();

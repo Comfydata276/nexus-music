@@ -4496,9 +4496,13 @@ impl Controller {
     }
 
     /// Delete: takes the selected songs out of the playlist on screen, the same as the menu's
-    /// "Remove from this playlist".
+    /// "Remove from this playlist". The lit ones, and only those (C101).
     fn remove_selection(self: &Rc<Self>) {
-        let Some(row) = self.selection_cursor.get() else { return };
+        let row = {
+            let lit = self.selection.borrow();
+            self.selection_cursor.get().filter(|row| lit.contains(row)).or_else(|| lit.first().copied())
+        };
+        let Some(row) = row else { return };
         if self.page.borrow().playlist.is_none() {
             return;
         }
@@ -4507,13 +4511,14 @@ impl Controller {
     }
 
     /// The rows an action on `row` applies to: the whole selection if `row` is part of one,
-    /// otherwise that row alone (which becomes the selection).
+    /// otherwise that row alone (which becomes the selection, with the keyboard on it).
     pub fn rows_for(&self, row: usize) -> Vec<usize> {
         let selected = self.selection.borrow().clone();
         if selected.len() > 1 && selected.contains(&row) {
             return selected.into_iter().collect();
         }
         self.selection_anchor.set(Some(row));
+        self.set_cursor_row(Some(row), false);
         self.set_selection([row].into());
         vec![row]
     }

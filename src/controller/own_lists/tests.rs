@@ -970,6 +970,80 @@ fn c59_closing_a_menu_removes_the_songs_it_was_opened_on() {
     assert_eq!(rig.lib().playlist, ids(&["fir", "cedar"]), "the selection's menu removed other songs");
 }
 
+/// C101: Delete takes what is lit. On c42b9e4c a click on one song, the menu of another put
+/// away again, and Delete took the first.
+#[test]
+fn c101_delete_takes_the_songs_that_are_lit() {
+    const ALL: [&str; 5] = ["alder", "birch", "cedar", "dogwood", "elm"];
+    // Each: what is done, and what is left in the playlist after Delete.
+    type Does = fn(&Rc<Controller>, &dyn Fn(&str) -> usize);
+    let cases: [(&str, Does, &[&str]); 8] = [
+        ("one clicked, the menu of another put away", |ctl, row| {
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.open_track_menu(row("cedar"), 0., 0.);
+            ctl.ui.global::<ui::Menu>().set_open(false);
+        }, &["alder", "birch", "dogwood", "elm"]),
+        ("the same, and then Down", |ctl, row| {
+            ctl.sort_tracks(0, false);
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.open_track_menu(row("cedar"), 0., 0.);
+            ctl.ui.global::<ui::Menu>().set_open(false);
+            ctl.move_selection(1, false);
+        }, &["alder", "birch", "cedar", "elm"]),
+        ("several, and the menu of one of them put away", |ctl, row| {
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.track_clicked(row("cedar"), true, false);
+            ctl.open_track_menu(row("alder"), 0., 0.);
+            ctl.ui.global::<ui::Menu>().set_open(false);
+        }, &["birch", "dogwood", "elm"]),
+        ("several, and the menu of another put away", |ctl, row| {
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.track_clicked(row("cedar"), true, false);
+            ctl.open_track_menu(row("elm"), 0., 0.);
+            ctl.ui.global::<ui::Menu>().set_open(false);
+        }, &["alder", "birch", "cedar", "dogwood"]),
+        ("one added with Ctrl and taken off again", |ctl, row| {
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.track_clicked(row("cedar"), true, false);
+            ctl.track_clicked(row("cedar"), true, false);
+        }, &["birch", "cedar", "dogwood", "elm"]),
+        ("the only one taken off with Ctrl", |ctl, row| {
+            ctl.track_clicked(row("cedar"), false, false);
+            ctl.track_clicked(row("cedar"), true, false);
+        }, &ALL),
+        ("from one to another with Shift", |ctl, row| {
+            ctl.sort_tracks(0, false);
+            ctl.track_clicked(row("birch"), false, false);
+            ctl.track_clicked(row("dogwood"), false, true);
+        }, &["alder", "elm"]),
+        ("the keyboard, and Shift with Down", |ctl, row| {
+            ctl.sort_tracks(0, false);
+            ctl.track_clicked(row("alder"), false, false);
+            ctl.move_selection(1, false);
+            ctl.move_selection(1, true);
+        }, &["alder", "dogwood", "elm"]),
+    ];
+    let mut wrong = Vec::new();
+    let rig = Rig::new(&[], &ALL);
+    rig.open_read(Route::Playlist("p".into()), &ALL);
+    for (what, does, left) in cases {
+        does(&rig.ctl, &|id| rig.row_of(id));
+        rig.ctl.remove_selection();
+        if left.len() < ALL.len() { rig.until(what, |_| rig.lib().playlist.len() < ALL.len()); }
+        rig.settle();
+        let now = rig.lib().playlist.clone();
+        if now != ids(left) { wrong.push(format!("{what}: {now:?}")); }
+        // All of them again, as put back on the phone.
+        rig.lib().playlist = ids(&ALL);
+        rig.later(31_000);
+        rig.ctl.own_list_tick();
+        rig.until("all of them again", |_| rig.ctl.tracks_model.row_count() == ALL.len());
+        rig.settle();
+        rig.ctl.clear_selection();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A6 (MUST 12): the side bar is read once when the window comes to the front, at most once
 /// in 30 s, and never while hidden. On 3871d3b it was read again 6 s later.
 #[test]

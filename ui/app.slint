@@ -723,7 +723,7 @@ export component MainWindow inherits Window {
                     View.activate-selection();
                     return accept;
                 }
-                if event.text == Key.Delete && View.cursor-row >= 0 {
+                if event.text == Key.Delete && View.selection-count > 0 {
                     View.remove-selection();
                     return accept;
                 }
