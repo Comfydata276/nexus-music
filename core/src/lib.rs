@@ -31,6 +31,7 @@ pub mod origin;
 pub mod own_lists;
 pub mod playlists;
 pub mod queue;
+pub mod queue_keys;
 pub mod record;
 pub mod redirect;
 pub mod requests;

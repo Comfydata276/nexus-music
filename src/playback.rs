@@ -3,7 +3,8 @@
 
 use nexus_core::link::{command::SourceList, sound::{SoundTick, SoundTracker}, view::Press as LinkPress};
 
-use std::collections::HashSet;
+use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,6 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
+use nexus_core::queue_keys::{Stands, row_of, stands};
 
 use crate::diagnostics::{self, FaultPlace, FaultShape, SoundOutput};
 use crate::audio::engine::{Event, TrackRequest};
@@ -29,6 +31,15 @@ const QUEUE_ROWS: usize = 400;
 const UP_NEXT_ROWS: usize = 6;
 use crate::sync::HISTORY_LENGTH;
 use crate::ways::{What, Who};
+/// Songs' ids as numbers: enough to see which of a queue is which (`show_queue`).
+pub(crate) fn song_numbers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<u64> {
+    ids.map(|id| {
+        let mut number = DefaultHasher::new();
+        id.hash(&mut number);
+        number.finish()
+    }).collect()
+}
+
 /// File types that are always lossless. (M4A and CAF can be either; those are judged by
 /// whether the server reports a bit depth, which lossy formats don't have.)
 const LOSSLESS_SUFFIXES: [&str; 4] = ["flac", "wav", "aiff", "aif"];
@@ -2331,13 +2342,20 @@ impl Controller {
             .filter_map(|&i| pb.queue.get(i))
             .map(|song| self.track_row(song))
             .collect();
+        let songs = song_numbers(pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song.id.as_str()));
         drop(pb);
-        self.show_queue(rows, ahead);
+        self.show_queue(songs, rows, ahead);
     }
 
     /// Shows what's to come in the queue panel. The first `ahead` rows were queued by hand
     /// and are listed as "Next in queue"; the rest are what's left of the list being played.
-    pub fn show_queue(&self, mut rows: Vec<ui::Track>, ahead: usize) {
+    /// `songs` is the whole of it, from the song that plays (`song_numbers`).
+    pub fn show_queue(&self, songs: Vec<u64>, mut rows: Vec<ui::Track>, ahead: usize) {
+        let place = self.queue_place(self.ui.global::<ui::Player>().get_queue_cursor());
+        let was = self.queue_shown.replace(songs);
+        let deleted = self.queue_deleted.take();
+        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted));
+        let shown = rows.len();
         self.up_next_model.set_vec(rows.iter().take(UP_NEXT_ROWS).cloned().collect::<Vec<_>>());
         // Where one part ends and the other begins there's a heading, which takes a row of
         // its own in the list (a row with no song in it).
@@ -2350,7 +2368,13 @@ impl Controller {
         player.set_queue_gap(gap);
         // The keyboard's row in the queue panel can't be past the end of it, or on the heading.
         let cursor = player.get_queue_cursor().min(rows.len() as i32 - 1);
-        player.set_queue_cursor(if cursor == gap && gap >= 0 { cursor - 1 } else { cursor });
+        // It stays on its song, though: a key is never for one that came under it unasked (C101).
+        player.set_queue_cursor(match stands {
+            Some(Stands::At(place)) if place < shown => row_of(place, ahead, shown) as i32,
+            Some(Stands::Kept) if cursor == gap && gap >= 0 => cursor - 1,
+            Some(Stands::Kept) => cursor,
+            Some(Stands::At(_) | Stands::Gone) | None => -1,
+        });
         self.queue_model.set_vec(rows);
     }
 
@@ -2362,6 +2386,14 @@ impl Controller {
             return None;
         }
         Some(if gap >= 0 && row > gap { row - 1 } else { row } as usize)
+    }
+
+    /// Delete, on a row of the queue panel: the next one may be for the song after it.
+    pub(crate) fn delete_queue_row(self: &Rc<Self>, row: i32) {
+        if let Some(place) = self.queue_place(row) {
+            self.queue_deleted.set(true);
+            self.remove_upcoming(place);
+        }
     }
 
     /// A row of the queue panel was moved `delta` rows (by dragging, or with the keyboard).
@@ -2385,6 +2417,19 @@ impl Controller {
             (row - 1, target - 1, false)
         };
         self.move_upcoming(from as usize, to as usize, joins);
+        self.keyboard_goes_along(to as usize);
+    }
+
+    /// The keyboard goes with a song moved to `to`, if it was on it. Another device's queue is
+    /// shown moved when that device has moved it, and the keyboard goes along then
+    /// (`show_queue`): until then the neighbour is at `to`, and a key would be for that.
+    pub(crate) fn keyboard_goes_along(&self, to: usize) {
+        if self.link_steering() { return; }
+        let (app, player) = (self.ui.global::<ui::App>(), self.ui.global::<ui::Player>());
+        let songs = self.queue_model.row_count() - usize::from(player.get_queue_gap() >= 0);
+        if app.get_keys_in_queue() && to < songs {
+            player.set_queue_cursor(row_of(to, player.get_queued().max(0) as usize, songs) as i32);
+        }
     }
 
     /// Does `change` to every row showing this song: in the queue, Recently played and the
@@ -3011,11 +3056,7 @@ impl Controller {
             });
         });
         player.on_queue_remove(|index| {
-            with(|ctl| {
-                if let Some(place) = ctl.queue_place(index) {
-                    ctl.remove_upcoming(place);
-                }
-            });
+            with(|ctl| ctl.delete_queue_row(index));
         });
         player.on_toggle_mute(|| {
             with(|ctl| {

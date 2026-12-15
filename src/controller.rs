@@ -517,6 +517,11 @@ pub struct Controller {
     /// on that song wherever the list has moved it, or (a reorder) on nothing.
     drag_from: RefCell<Option<(String, usize)>>,
     pub queue_model: Rc<VecModel<ui::Track>>,
+    /// The queue as `show_queue` last had it, from the song that plays: each song's id as a
+    /// number, to see where the keyboard's song has gone (C101).
+    pub queue_shown: RefCell<Vec<u64>>,
+    /// Delete was pressed on a row of it, and what it is without that song is not shown yet.
+    pub queue_deleted: Cell<bool>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
     /// Which rows of the song list on screen show each song, so one song's rows can be
@@ -796,6 +801,8 @@ impl Controller {
             selection_cursor: Cell::new(None),
             drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
+            queue_shown: RefCell::default(),
+            queue_deleted: Cell::new(false),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
@@ -3657,6 +3664,9 @@ impl Controller {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }
         }
+        if !force {
+            crate::keyboard::page_opened(&self.ui);
+        }
 
         let view = self.ui.global::<ui::View>();
         if own_lists::own_key(&route).is_none() {
@@ -4486,9 +4496,13 @@ impl Controller {
     }
 
     /// Delete: takes the selected songs out of the playlist on screen, the same as the menu's
-    /// "Remove from this playlist".
+    /// "Remove from this playlist". The lit ones, and only those (C101).
     fn remove_selection(self: &Rc<Self>) {
-        let Some(row) = self.selection_cursor.get() else { return };
+        let row = {
+            let lit = self.selection.borrow();
+            self.selection_cursor.get().filter(|row| lit.contains(row)).or_else(|| lit.first().copied())
+        };
+        let Some(row) = row else { return };
         if self.page.borrow().playlist.is_none() {
             return;
         }
@@ -4497,13 +4511,14 @@ impl Controller {
     }
 
     /// The rows an action on `row` applies to: the whole selection if `row` is part of one,
-    /// otherwise that row alone (which becomes the selection).
+    /// otherwise that row alone (which becomes the selection, with the keyboard on it).
     pub fn rows_for(&self, row: usize) -> Vec<usize> {
         let selected = self.selection.borrow().clone();
         if selected.len() > 1 && selected.contains(&row) {
             return selected.into_iter().collect();
         }
         self.selection_anchor.set(Some(row));
+        self.set_cursor_row(Some(row), false);
         self.set_selection([row].into());
         vec![row]
     }

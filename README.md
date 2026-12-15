@@ -117,7 +117,7 @@ What's planned next is in the [roadmap](ROADMAP.md).
 | Enter | Play the song you're on |
 | Delete | Take the selected songs out of the playlist |
 | Menu key, or Shift+F10 | Open the menu for the selected songs; the arrows and Enter work in it |
-| Tab, or F6 | Move the arrow keys to the queue panel and back |
+| Tab, or F6 | Move the arrow keys to the queue panel and back. They also go where you click: to a song in the queue, or back to the page, as does opening another page |
 | In the queue: Enter, Delete, Alt+Up, Alt+Down | Play that song, remove it, move it up or down |
 | Ctrl+K | Search |
 | Ctrl+, | Settings |

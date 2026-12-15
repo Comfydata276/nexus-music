@@ -867,9 +867,12 @@ pub fn install(ui: &ui::MainWindow) {
     ui.global::<ui::Settings>().on_recap_row_wanted(|| tell(Happened::Recap(RecapInput::Wanted)));
     ui.global::<ui::Settings>().on_recap_row_unwanted(|| tell(Happened::Recap(RecapInput::Unwanted)));
     {
-        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::{ElementState, WindowEvent}};
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::{ElementState, TouchPhase, WindowEvent}};
         let weak = ui.as_weak();
-        ui.window().on_winit_window_event(move |_, event| {
+        // Where the pointer is: a press says only that there is one.
+        let pointer = std::cell::Cell::new((0.0_f32, 0.0_f32));
+        ui.window().on_winit_window_event(move |window, event| {
+            let place = |x: f64, y: f64| (x as f32 / window.scale_factor(), y as f32 / window.scale_factor());
             match event {
                 WindowEvent::Focused(true)
                     if weak.upgrade().is_some_and(|ui| {
@@ -881,6 +884,15 @@ pub fn install(ui: &ui::MainWindow) {
                 WindowEvent::Focused(false) => tell(Happened::Recap(RecapInput::Unwanted)),
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                     if let Some(ui) = weak.upgrade() { crate::keyboard::key_comes(&ui); }
+                }
+                WindowEvent::CursorMoved { position, .. } => pointer.set(place(position.x, position.y)),
+                WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+                    let (x, y) = pointer.get();
+                    if let Some(ui) = weak.upgrade() { crate::keyboard::press_comes(&ui, x, y); }
+                }
+                WindowEvent::Touch(touch) if touch.phase == TouchPhase::Started => {
+                    let (x, y) = place(touch.location.x, touch.location.y);
+                    if let Some(ui) = weak.upgrade() { crate::keyboard::press_comes(&ui, x, y); }
                 }
                 _ => {}
             }

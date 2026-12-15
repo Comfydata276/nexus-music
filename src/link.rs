@@ -1909,7 +1909,9 @@ impl Controller {
                 full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
                 full.queue.iter().take_while(|entry| entry.queued).count(),
             ));
-            self.show_queue(rows, queued);
+            let songs = full.map_or_else(Vec::new, |full| crate::playback::song_numbers(
+                full.now.iter().chain(&full.queue).map(|entry| entry.id.as_str())));
+            self.show_queue(songs, rows, queued);
         }
         drop(shown);
         if track_changed || list_changed {
@@ -3976,7 +3978,50 @@ mod tests {
             assert_eq!(c58_rows(ctl), coming, "the rows are kept");
             assert_eq!(presses(), Vec::<String>::new(), "a kept row took a press in the window");
             c58_paint_full(ctl, &c58_full("Copper Two", &coming[1..], 9), true, 900);
-            assert_eq!(presses(), ["jump 1", "move 1 1", "remove 2"], "the rows take presses again with the Full");
+            assert_eq!(presses(), ["jump 1", "move 1 1", "remove 1"], "the rows take presses again with the Full");
+        });
+    }
+
+    /// C101: on another device's queue too the keyboard stays on its song: when that device
+    /// plays on, when a song is taken out there, and over a move sent from here: on its old row,
+    /// as long as that is shown, and never on the neighbour that is to have the place.
+    #[test]
+    fn c101_the_keyboard_stays_on_its_song_in_another_device_s_queue() {
+        with_player_window(|ctl| {
+            let player = ctl.ui.global::<ui::Player>();
+            ctl.ui.global::<ui::App>().set_keys_in_queue(true);
+            ctl.link.steering.set(true);
+            let coming = ["Copper Two", "Copper Three", "Copper Four", "Copper Five"];
+            let ring = || usize::try_from(player.get_queue_cursor()).ok().map(|row| c58_rows(ctl)[row].clone());
+            let paint = |now: &str, coming: &[&str], generation| c58_paint_full(ctl, &c58_full(now, coming, generation), true, 100);
+            c58_paint_full(ctl, &c58_full("Copper One", &coming, 7), false, 0);
+            player.set_queue_cursor(2);
+            paint("Copper Two", &coming[1..], 9);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "the next song came on there");
+            paint("Copper Two", &["Copper Four", "Copper Five"], 10);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "the one above it was taken out");
+            // Moved from here: the rows are the old ones until that device has moved it.
+            ctl.keyboard_goes_along(1);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "before it is moved");
+            paint("Copper Two", &["Copper Five", "Copper Four"], 11);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "moved");
+            ctl.keyboard_goes_along(0);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "before it is moved back");
+            paint("Copper Two", &["Copper Five", "Copper Four", "Copper Six"], 12);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "not moved after all");
+            paint("Copper Four", &["Copper Six"], 13);
+            assert_eq!(ring(), None, "it plays");
+            // Taken out by Delete here, whenever that device has done it; and by somebody else.
+            paint("Copper Four", &coming, 14);
+            player.set_queue_cursor(1);
+            // (What `delete_queue_row` notes; the press itself goes by `link_press`, which this
+            // stand-in has no device for: walked with a second PC.)
+            ctl.queue_deleted.set(true);
+            assert_eq!(ring().as_deref(), Some("Copper Three"), "before it is taken out");
+            paint("Copper Four", &["Copper Two", "Copper Four", "Copper Five"], 15);
+            assert_eq!(ring().as_deref(), Some("Copper Four"), "the place is kept for the next");
+            paint("Copper Four", &["Copper Two", "Copper Five"], 16);
+            assert_eq!(ring(), None, "taken out on another device");
         });
     }
 
