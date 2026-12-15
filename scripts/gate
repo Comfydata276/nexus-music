@@ -45,6 +45,8 @@
 #                     step. The ".windows." keeps them apart from the phone's receipts
 #                     (<commit>.off+on.full and the like). scripts/release-beta reads
 #                     <commit>.windows.full. Written only for a run that finished.
+#   Advisory only: uncaught.txt and uncaught.tsv in the run, plus <receipt>.uncaught
+#   bound to the original receipt by SHA-256. Only visible Rust banners can be reported.
 # The gate removes its own run folders (*.windows.*) older than 7 days.
 #
 # Exit status: 0 passed; 1 failed (or INVALID); 2 refused (usage, a dirty tree, short of disk);
@@ -140,6 +142,7 @@ attach() { # <run folder>: block until its gate ends (no polling: a lock it hold
   flock -s "$run/lock" true
   if [ -f "$run/verdict.txt" ]; then
     cat "$run/verdict.txt"
+    if [[ -f "$run/uncaught.txt" && ! -L "$run/uncaught.txt" ]]; then cat "$run/uncaught.txt"; fi
     return "$(cat "$run/exit" 2>/dev/null || echo 3)"
   fi
   echo "$me: the gate in $run ended without a verdict (it was stopped, or failed itself): see $run/gate.log" >&2
@@ -262,6 +265,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
   board_line "$(head -1 "$run/verdict.txt")"
+  bash "$here/gate-observe" "$run" "$gates/receipts/$commit.windows.$mode" 6>&- 7>&- 8>&- || true
   exit "$status"
 fi
 
@@ -301,6 +305,7 @@ date +%s > "$run/asked"
 } > "$run/meta"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$run/bin/"
+cp -p "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
 wrapped=0
 if caller_holds_one_gate; then
   wrapped=1
