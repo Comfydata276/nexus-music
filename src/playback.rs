@@ -3294,7 +3294,7 @@ impl Controller {
             let song_at = |place: usize| songs.get(place).filter(|song| !offline || downloads.has(&song.id)).cloned();
             let turn = pb.turn;
             let lost = pb.lost_place.filter(|&(noted, _)| noted == turn).map(|(_, lost)| lost);
-            let (lineup, lost) = follow_list(lineup, pb.shuffle, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
+            let (lineup, lost) = follow_list(lineup, pb.shuffle, &pb.source_list, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
             pb.lost_place = lost.map(|lost| (turn, lost));
             pb.queue = lineup.songs;
             pb.origins = lineup.origins;
