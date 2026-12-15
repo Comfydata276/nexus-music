@@ -520,6 +520,8 @@ pub struct Controller {
     /// The queue as `show_queue` last had it, from the song that plays: each song's id as a
     /// number, to see where the keyboard's song has gone (C101).
     pub queue_shown: RefCell<Vec<u64>>,
+    /// Delete was pressed on a row of it, and what it is without that song is not shown yet.
+    pub queue_deleted: Cell<bool>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
     /// Which rows of the song list on screen show each song, so one song's rows can be
@@ -800,6 +802,7 @@ impl Controller {
             drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
             queue_shown: RefCell::default(),
+            queue_deleted: Cell::new(false),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),

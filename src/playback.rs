@@ -2353,7 +2353,8 @@ impl Controller {
     pub fn show_queue(&self, songs: Vec<u64>, mut rows: Vec<ui::Track>, ahead: usize) {
         let place = self.queue_place(self.ui.global::<ui::Player>().get_queue_cursor());
         let was = self.queue_shown.replace(songs);
-        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place));
+        let deleted = self.queue_deleted.take();
+        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted));
         let shown = rows.len();
         self.up_next_model.set_vec(rows.iter().take(UP_NEXT_ROWS).cloned().collect::<Vec<_>>());
         // Where one part ends and the other begins there's a heading, which takes a row of
@@ -2370,9 +2371,9 @@ impl Controller {
         // It stays on its song, though: a key is never for one that came under it unasked (C101).
         player.set_queue_cursor(match stands {
             Some(Stands::At(place)) if place < shown => row_of(place, ahead, shown) as i32,
-            Some(Stands::At(_) | Stands::Gone) => -1,
-            Some(Stands::Kept) | None if cursor == gap && gap >= 0 => cursor - 1,
-            Some(Stands::Kept) | None => cursor,
+            Some(Stands::Kept) if cursor == gap && gap >= 0 => cursor - 1,
+            Some(Stands::Kept) => cursor,
+            Some(Stands::At(_) | Stands::Gone) | None => -1,
         });
         self.queue_model.set_vec(rows);
     }
@@ -2385,6 +2386,14 @@ impl Controller {
             return None;
         }
         Some(if gap >= 0 && row > gap { row - 1 } else { row } as usize)
+    }
+
+    /// Delete, on a row of the queue panel: the next one may be for the song after it.
+    pub(crate) fn delete_queue_row(self: &Rc<Self>, row: i32) {
+        if let Some(place) = self.queue_place(row) {
+            self.queue_deleted.set(true);
+            self.remove_upcoming(place);
+        }
     }
 
     /// A row of the queue panel was moved `delta` rows (by dragging, or with the keyboard).
@@ -2408,22 +2417,15 @@ impl Controller {
             (row - 1, target - 1, false)
         };
         self.move_upcoming(from as usize, to as usize, joins);
-        self.keyboard_goes_along(from as usize, to as usize);
+        self.keyboard_goes_along(to as usize);
     }
 
-    /// The keyboard goes with a song moved from `from` to `to`, if it was on it. Another
-    /// device's queue is shown moved when that device has moved it; until then what it is to be
-    /// is known here, so that the keyboard is on the song in it, and back on the song should it
-    /// not be moved after all.
-    pub(crate) fn keyboard_goes_along(&self, from: usize, to: usize) {
+    /// The keyboard goes with a song moved to `to`, if it was on it. Another device's queue is
+    /// shown moved when that device has moved it, and the keyboard goes along then
+    /// (`show_queue`): until then the neighbour is at `to`, and a key would be for that.
+    pub(crate) fn keyboard_goes_along(&self, to: usize) {
+        if self.link_steering() { return; }
         let (app, player) = (self.ui.global::<ui::App>(), self.ui.global::<ui::Player>());
-        if self.link_steering() {
-            let mut songs = self.queue_shown.borrow_mut();
-            if from + 1 < songs.len() && to + 1 < songs.len() {
-                let song = songs.remove(from + 1);
-                songs.insert(to + 1, song);
-            }
-        }
         let songs = self.queue_model.row_count() - usize::from(player.get_queue_gap() >= 0);
         if app.get_keys_in_queue() && to < songs {
             player.set_queue_cursor(row_of(to, player.get_queued().max(0) as usize, songs) as i32);
@@ -3054,11 +3056,7 @@ impl Controller {
             });
         });
         player.on_queue_remove(|index| {
-            with(|ctl| {
-                if let Some(place) = ctl.queue_place(index) {
-                    ctl.remove_upcoming(place);
-                }
-            });
+            with(|ctl| ctl.delete_queue_row(index));
         });
         player.on_toggle_mute(|| {
             with(|ctl| {

@@ -38,20 +38,20 @@ impl Keys {
 /// What became of the keyboard's song when the queue changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stands {
-    /// It was taken out: the keyboard keeps its place in the list, on what came there.
+    /// Delete took it out: the keyboard keeps its place in the list, for the next one.
     Kept,
     /// It is here now, counted from the song after the one that plays.
     At(usize),
-    /// It plays, or has played: the keyboard is on no row.
+    /// It plays, or has played, or something else took it out: the keyboard is on no row.
     Gone,
 }
 
 /// `was` and `is` are the queue before and after, each from the song that plays; `place` is
-/// the keyboard's, counted from the song after it.
-pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize) -> Stands {
+/// the keyboard's, counted from the song after it. `deleted`: Delete was pressed on it, here.
+pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: bool) -> Stands {
     // (Counted from the song that plays, as the lists are.)
     let at = place + 1;
-    if at >= was.len() { return Stands::Kept; }
+    if at >= was.len() { return Stands::Gone; }
     let now = |at: usize| at.checked_sub(1).map_or(Stands::Gone, Stands::At);
     let shorter = was.len().min(is.len());
     let before = (0..shorter).take_while(|&i| was[i] == is[i]).count();
@@ -65,7 +65,7 @@ pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize) -> Stands {
         let mut found = (before..is.len() - after).filter(|&i| is[i] == *song);
         if let (Some(at), None) = (found.next(), found.next()) { return now(at); }
     }
-    if was.first() != is.first() { Stands::Gone } else { Stands::Kept }
+    if deleted && was.first() == is.first() { Stands::Kept } else { Stands::Gone }
 }
 
 /// The row of the panel that shows `place`: the heading before the rest of the list (after the
@@ -93,7 +93,7 @@ mod tests {
     fn now(was: &str, is: &str, song: char) -> Option<char> {
         let (was, is): (Vec<char>, Vec<char>) = (was.chars().collect(), is.chars().collect());
         let place = was.iter().position(|&one| one == song).unwrap() - 1;
-        match stands(&was, &is, place) {
+        match stands(&was, &is, place, false) {
             Stands::Kept => is.get(place + 1).copied(),
             Stands::At(place) => Some(is[place + 1]),
             Stands::Gone => None,
@@ -126,14 +126,29 @@ mod tests {
         assert_eq!(now("PABCDE", "VWXYZ", 'C'), None, "another list was started");
     }
 
+    /// With Delete, pressed here, the keyboard keeps its place, for the next one.
     #[test]
-    fn a_song_taken_out_leaves_the_keyboard_where_it_was() {
-        assert_eq!(now("PABCDE", "PABDE", 'C'), Some('D'));
-        assert_eq!(now("PABCDE", "PABCD", 'E'), None, "past the end: the window puts it on the last");
+    fn a_song_deleted_here_leaves_the_keyboard_where_it_was() {
+        let stands = |was: &str, is: &str, place| {
+            super::stands(&was.chars().collect::<Vec<_>>(), &is.chars().collect::<Vec<_>>(), place, true)
+        };
+        assert_eq!(stands("PABCDE", "PABDE", 2), Stands::Kept);
+        assert_eq!(stands("PABCDE", "PABCD", 4), Stands::Kept, "the last: the window puts it on the one before");
+        assert_eq!(stands("PA", "P", 0), Stands::Kept);
         // The same song further down is another row.
-        assert_eq!(stands(&['P', 'A', 'B', 'A'], &['P', 'B', 'A'], 0), Stands::Kept);
-        assert_eq!(stands(&['P', 'A'], &['P'], 0), Stands::Kept);
-        assert_eq!(stands::<char>(&[], &['P', 'A'], 0), Stands::Kept, "nothing known of before");
+        assert_eq!(stands("PABA", "PBA", 0), Stands::Kept);
+        // Not for another song than the one deleted, nor once another plays.
+        assert_eq!(stands("PABCDE", "PACDE", 2), Stands::At(1));
+        assert_eq!(stands("PABCDE", "ABDE", 2), Stands::Gone);
+    }
+
+    /// Nobody here chose what comes to its place.
+    #[test]
+    fn a_song_gone_in_any_other_way_leaves_the_keyboard_on_no_row() {
+        assert_eq!(now("PABCDE", "PABDE", 'C'), None, "taken out on another device");
+        assert_eq!(now("PABCDE", "P", 'C'), None, "the queue was cleared");
+        assert_eq!(now("PABCDE", "PDE", 'C'), None, "shuffle was switched off: it lies before the song that plays");
+        assert_eq!(stands::<char>(&[], &['P', 'A'], 0, false), Stands::Gone, "nothing was in it");
     }
 
     #[test]

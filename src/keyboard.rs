@@ -11,7 +11,7 @@
 //! that was pressed last (`core::queue_keys` says which). A press is asked about here, before
 //! the window has it, as a key is; a row of the queue then takes the keyboard itself.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use nexus_core::queue_keys::{Keys, Pressed};
 use slint::ComponentHandle;
@@ -24,7 +24,6 @@ use crate::ui;
 
 /// A key is about to come to the window.
 pub fn key_comes(ui: &ui::MainWindow) {
-    BY_MOUSE.set(false);
     let window = WindowInner::from_pub(ui.window());
     // (The name a button shows under the pointer is in that list too, and takes no keys.)
     let on_top = window.active_popups().iter().rev()
@@ -42,14 +41,8 @@ pub fn key_comes(ui: &ui::MainWindow) {
     window.set_focus_item(&ItemRc::new_root(on_top), true, FocusReason::Programmatic);
 }
 
-thread_local! {
-    /// The last thing that came was a press, not a key.
-    static BY_MOUSE: Cell<bool> = const { Cell::new(false) };
-}
-
 /// The mouse is about to be pressed in the window, there.
 pub fn press_comes(ui: &ui::MainWindow, x: f32, y: f32) {
-    BY_MOUSE.set(true);
     let pressed = match ui.invoke_pressed_in(x, y) {
         ui::PressedIn::Queue => Pressed::Queue,
         ui::PressedIn::Page => Pressed::Page,
@@ -63,9 +56,9 @@ pub fn press_comes(ui: &ui::MainWindow, x: f32, y: f32) {
     }
 }
 
-/// Another page is opened. With the mouse, wherever that was pressed: the keys are for it.
+/// Another page is opened, with the mouse or by a key: the keys are for it.
 pub fn page_opened(ui: &ui::MainWindow) {
-    if BY_MOUSE.get() { keys_after(ui, Pressed::Page); }
+    keys_after(ui, Pressed::Page);
 }
 
 fn keys_after(ui: &ui::MainWindow, pressed: Pressed) {

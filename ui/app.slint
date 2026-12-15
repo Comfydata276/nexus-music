@@ -601,6 +601,8 @@ export component MainWindow inherits Window {
             }
             if event.modifiers.control && event.text == "a" && (App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist) {
                 View.select-all();
+                // (Delete is for the songs that are lit.)
+                App.keys-in-queue = false;
                 return accept;
             }
             if event.modifiers.control || event.modifiers.meta {
@@ -637,16 +639,14 @@ export component MainWindow inherits Window {
                 if event.text == Key.DownArrow || event.text == Key.UpArrow {
                     Player.queue-cursor-pressed = false;
                 }
-                // (Of this PC's own queue, what moves the song then says which row it has: the
-                // heading between the two parts may have gone.)
+                // (What moves the song says which row the keyboard then has: of another device's
+                // queue the same one, until that device has moved it.)
                 if event.text == Key.DownArrow && event.modifiers.alt && Player.queue-cursor >= 0 && Player.queue-cursor < Player.queue.length - 1 {
-                    Player.queue-cursor += 1;
-                    Player.queue-moved(Player.queue-cursor - 1, 1);
+                    Player.queue-moved(Player.queue-cursor, 1);
                     return accept;
                 }
                 if event.text == Key.UpArrow && event.modifiers.alt && Player.queue-cursor > 0 {
-                    Player.queue-cursor -= 1;
-                    Player.queue-moved(Player.queue-cursor + 1, -1);
+                    Player.queue-moved(Player.queue-cursor, -1);
                     return accept;
                 }
                 // The heading between the queue's two parts is a row, but not one to stop on.

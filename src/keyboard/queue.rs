@@ -53,6 +53,8 @@ impl Both {
         let said = page.clone();
         view.on_remove_selection(move || said.borrow_mut().push("remove".into()));
         let said = page.clone();
+        view.on_select_all(move || said.borrow_mut().push("all".into()));
+        let said = page.clone();
         view.on_activate_selection(move || said.borrow_mut().push("play".into()));
         let said = page.clone();
         view.on_track_clicked(move |row, _, _| said.borrow_mut().push(format!("pick {row}")));
@@ -375,18 +377,70 @@ fn the_keyboard_is_not_left_in_a_queue_that_is_gone() {
     }
 }
 
-/// Another page opened with the mouse, from anywhere, has the keys; opened by a key, the
-/// queue keeps them if it had them.
+/// Another page that is opened has the keys, with the mouse and by the keyboard (a search's
+/// result, or back to the page before). The queue's row is kept for the key that flips.
 #[test]
-fn a_page_opened_with_the_mouse_has_the_keys() {
+fn a_page_that_is_opened_has_the_keys() {
     let _loop = crate::controller::test_loop::take();
-    let both = Both::new("nexus-queue-route", SIZES[0], "ABC", 0);
-    both.click_row(1);
-    super::page_opened(&both.shown.ctl.ui);
-    assert_eq!(both.ring(), None, "with the mouse");
-    both.shown.key(Key::F6);
-    super::page_opened(&both.shown.ctl.ui);
-    assert_eq!(both.ring().as_deref(), Some("B"), "by a key");
+    for size in SIZES {
+        let both = Both::new("nexus-queue-route", size, "ABC", 0);
+        both.click_row(1);
+        super::page_opened(&both.shown.ctl.ui);
+        assert_eq!(both.ring(), None, "{size:?}: with the mouse");
+        both.shown.key(Key::F6);
+        assert_eq!(both.ring().as_deref(), Some("B"), "{size:?}");
+        super::page_opened(&both.shown.ctl.ui);
+        assert_eq!(both.ring(), None, "{size:?}: by a key");
+        for key in [Key::DownArrow, Key::Return, Key::Delete] { both.shown.key(key); }
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ABC", vec!["move 1".to_string(), "play".into(), "remove".into()]), "{size:?}");
+        both.shown.key(Key::Tab);
+        assert_eq!(both.ring().as_deref(), Some("B"), "{size:?}: back to the row");
+    }
+}
+
+/// Ctrl+A lights the page's songs: Delete is then for those.
+#[test]
+fn ctrl_a_gives_the_page_the_keys() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-all", size, "ABC", 0);
+        both.click_row(1);
+        let window = both.shown.ctl.ui.window();
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        both.shown.key("a");
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ABC", vec!["all".to_string(), "remove".into()]), "{size:?}");
+    }
+}
+
+/// The ring's song gone by something else than Delete here: no row, so that the next Delete
+/// takes nothing. (Shuffle switched off, with the song before the one that plays.)
+#[test]
+fn a_song_that_goes_by_itself_leaves_no_ring() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-unshuffled", size, "ABCDE", 0);
+        both.click_row(1);
+        {
+            let mut pb = both.shown.ctl.playback.borrow_mut();
+            pb.order = vec![2, 0, 1, 3, 4, 5];
+            pb.cursor = 1;
+        }
+        both.shown.ctl.sync_queue();
+        both.shown.settle();
+        assert_eq!((both.coming().as_str(), both.ring()), ("ACDE", None), "{size:?}");
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("ACDE", vec![]), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        assert_eq!(both.ring().as_deref(), Some("A"), "{size:?}");
+        // After Delete here it keeps its place, for the next; the last goes to the one before.
+        for left in ["CDE", "DE", "E", ""] {
+            both.shown.key(Key::Delete);
+            assert_eq!(both.coming(), left, "{size:?}");
+            assert_eq!(both.ring(), left.chars().next().map(String::from), "{size:?}");
+        }
+    }
 }
 
 /// The key that flips, with nothing clicked: as it was.
