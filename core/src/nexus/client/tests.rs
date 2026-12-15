@@ -4426,3 +4426,41 @@ fn the_recap_row_says_accepted_only_on_the_servers_yes() {
     assert_eq!(status.row(), RecapRow::Accepted);
     assert_eq!(status.row().words(), "Yearly recap recording accepted.");
 }
+
+#[test]
+fn lyrics_search_requires_the_current_hello_and_checks_the_unstamped_answer() {
+    use crate::nexus::lyrics;
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    let body = account::encode(&lyrics::Request { head: scope.head(), words: "blue lantern".into() }).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, lyrics::PATH, &body);
+    assert!(asks(&send(&mut rig, 1)).is_empty());
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello());
+    assert_eq!(app_result(&send(&mut rig, 2), 2), Some(AppResult::NotAvailable));
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, lyrics::CAPABILITY]));
+    let out = send(&mut rig, 3);
+    let ask = only_ask(&out);
+    assert_eq!((ask.within_ms, ask.max_body), (800, lyrics::ANSWER_BYTES));
+    let reply = rig.reply(ask.id, (200, br#"{"hits":[{"id":"one","line":"Blue lantern"}]}"#.to_vec()));
+    assert_eq!(app_result(&reply, 3), Some(AppResult::Checked));
+    let ask = only_ask(&send(&mut rig, 4)).id;
+    let reply = rig.reply(ask, (200, br#"{"hits":[{"id":"!"}]}"#.to_vec()));
+    assert_eq!(app_result(&reply, 4), Some(AppResult::Invalid));
+    let ask = only_ask(&send(&mut rig, 5)).id;
+    rig.happen(Happened::AppCancelled { request: 5 });
+    assert!(!rig.client.waits_for(ask));
+    let ask = only_ask(&send(&mut rig, 6)).id;
+    assert!(rig.client.waits_for(ask));
+    let capabilities = |has: &[&str]| Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, has).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &capabilities(&[proto::HAS_ACCOUNTS]));
+    assert!(!rig.client.waits_for(ask));
+    assert_eq!(app_result(&send(&mut rig, 7), 7), Some(AppResult::NotAvailable));
+    rig.client.heard_search_and_overview_hello(NEXUS, &capabilities(&[proto::HAS_ACCOUNTS, lyrics::CAPABILITY]));
+    assert!(rig.client.lyrics_search_supported());
+    rig.happen(Happened::Offline(true));
+    assert!(!rig.client.lyrics_search_supported());
+    assert!(asks(&send(&mut rig, 8)).is_empty());
+}

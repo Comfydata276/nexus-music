@@ -1409,7 +1409,7 @@ impl Client {
         let was_confirmed = self.confirmed(&origin) == Some(hello.id);
         self.observed_hello(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
-        self.heard_overview_hello(&origin, &hello);
+        self.heard_search_and_overview_hello(&origin, &hello);
         if active {
             self.heard_recap_hello(&origin, &hello);
             self.heard_held_hello(&origin, &hello);
@@ -1543,7 +1543,7 @@ impl Client {
             return;
         }
         self.heard_line_hello(&at, &hello);
-        self.heard_overview_hello(&at, &hello);
+        self.heard_search_and_overview_hello(&at, &hello);
         self.heard_recap_hello(&at, &hello);
         self.heard_held_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());
