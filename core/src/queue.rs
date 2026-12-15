@@ -180,9 +180,11 @@ pub fn follow_list(
     let (new_order, new_cursor) = if shuffled {
         let mut new_order: Vec<usize> = order.iter().filter_map(|&entry| went[entry]).collect();
         let at = new_order.iter().position(|&entry| entry == playing).unwrap_or(0);
+        // What was queued by hand to play next ("Next in queue") stays next (C102 fix round 1).
+        let ahead = new_order[at + 1..].iter().take_while(|&&entry| new_songs[entry].queued).count();
         for entry in added {
-            // Somewhere after the song that's playing.
-            let slot = at + 1 + pick(new_order.len() - at);
+            // Somewhere after the song that's playing and what was queued by hand after it.
+            let slot = at + 1 + ahead + pick(new_order.len() - at - ahead);
             new_order.insert(slot.min(new_order.len()), entry);
         }
         (new_order, at)
@@ -411,6 +413,21 @@ mod tests {
         let (back, _) = follow_lost(off, lost, false, &["a", "c"], &list, None);
         assert_eq!(playing_order(&back), "a [b] b c");
         assert_eq!(back.origins, [Some(0), None, Some(1), Some(2)]);
+    }
+
+    /// C102 fix round 1, the reader's third: shuffled, with a song queued by hand under "Next in
+    /// queue", songs the list gains (an Undo of Ctrl+A, Delete, say) go among what is to come
+    /// after it, never ahead of it: here the picker takes the first slot it is offered.
+    #[test]
+    fn a_shuffled_queue_takes_arrivals_after_what_was_queued_by_hand() {
+        let mut queue = lineup(&["a", "q"], 0);
+        queue.origins = vec![Some(0), None];
+        queue.songs[1].queued = true;
+        let (moved, arrivals) = compare_lists(&ids(&["a"]), &ids(&["a", "b", "c", "d"]));
+        let new = ["a", "b", "c", "d"];
+        let song_at = |place: usize| new.get(place).map(|id| named(id));
+        let (after, _) = follow_list(queue, true, &moved, &arrivals, &[0, 1, 2, 3], None, &song_at, &mut |_| 0);
+        assert_eq!(playing_order(&after), "[a] q d c b");
     }
 
     /// C102 fix round 1: where the song that plays stood is no longer known (the song before it
