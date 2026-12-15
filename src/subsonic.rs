@@ -308,7 +308,7 @@ fn config_following(redirects: u32, idle: Duration) -> ureq::config::Config {
         .max_idle_connections(24)
         .max_idle_connections_per_host(24)
         .max_idle_age(idle)
-        .user_agent(concat!("NexusMusic/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("NexusMusic/", env!("NEXUS_APP_VERSION")))
         .build()
 }
 

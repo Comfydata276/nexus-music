@@ -81,7 +81,7 @@ fn agent_config(roots: RootCerts) -> ureq::config::ConfigBuilder<ureq::typestate
         .max_redirects_will_error(false)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(8)))
-        .user_agent(concat!("NexusMusic/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("NexusMusic/", env!("NEXUS_APP_VERSION")))
 }
 
 fn agent() -> ureq::Agent {
@@ -315,7 +315,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         }
     }
     let reader = response.into_body().into_reader();
-    let installed = env!("CARGO_PKG_VERSION");
+    let installed = crate::version::VERSION;
     if !beta {
         let api: Result<ApiRelease, _> = serde_json::from_reader(reader);
         if Instant::now() >= deadline {

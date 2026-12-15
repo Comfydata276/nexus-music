@@ -1378,7 +1378,7 @@ impl Controller {
     fn start(self: &Rc<Self>) {
         let app = self.ui.global::<ui::App>();
         let beta = if crate::update::built_as_beta() { " (beta)" } else { "" };
-        app.set_app_version(format!("{}{beta}", env!("CARGO_PKG_VERSION")).into());
+        app.set_app_version(format!("{}{beta}", crate::version::VERSION).into());
         let settings = self.settings.borrow().clone();
         app.set_server(settings.server.as_str().into());
         app.set_username(settings.username.as_str().into());

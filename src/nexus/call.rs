@@ -574,7 +574,7 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
         .timeout_global(Some(whole))
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
-        .user_agent(concat!("NexusMusic/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("NexusMusic/", env!("NEXUS_APP_VERSION")))
         .build();
     let agent = ureq::Agent::with_parts(config, DefaultConnector::new().chain(grant::Asking), ureq::unversioned::resolver::DefaultResolver::default());
     let sent = if get {

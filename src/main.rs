@@ -57,6 +57,8 @@ mod sync;
 #[cfg(windows)]
 mod taskbar;
 mod update;
+mod version;
+mod version_form;
 mod ways;
 
 /// Everything generated from the `.slint` files.

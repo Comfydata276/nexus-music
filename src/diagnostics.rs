@@ -210,11 +210,7 @@ impl Session {
 
     fn about(settings: &config::Settings, signed_in: bool) -> diag::About {
         diag::About {
-            version: Version {
-                major: env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or_default(),
-                minor: env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or_default(),
-                patch: env!("CARGO_PKG_VERSION_PATCH").parse().unwrap_or_default(),
-            },
+            version: crate::version::proto(),
             device: DeviceKind::Pc,
             os: os_version(),
             signed_in,
@@ -446,7 +442,7 @@ fn append_fault(log: &Path, at: u64, location: Option<(&str, u32)>, message: &st
     if let Some((path, number)) = location
         && SourceFile::from_location(path, env!("CARGO_MANIFEST_DIR")) == SourceFile::Other
     {
-        let said = place::describe(path, number, message, env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_VERSION"), env!("NEXUS_RUST_VERSION"));
+        let said = place::describe(path, number, message, env!("CARGO_MANIFEST_DIR"), crate::version::VERSION, env!("NEXUS_RUST_VERSION"));
         let places = places_path(log);
         // Never more than two files of the read window's size: past it, the file becomes the
         // old one (replacing any earlier) and a new one starts. A size look and a rename, no

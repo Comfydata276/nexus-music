@@ -587,7 +587,7 @@ fn given() -> Given {
 fn app() -> App {
     let device_name = crate::controller::with(|ctl| crate::config::device_name(&ctl.settings.borrow().device_name))
         .unwrap_or_else(|| crate::config::device_name(""));
-    App { version: Version::parse(env!("CARGO_PKG_VERSION")).expect("the app's own version"), kind: DeviceKind::Pc, device_name }
+    App { version: crate::version::proto(), kind: DeviceKind::Pc, device_name }
 }
 
 // ---- what is kept, read back --------------------------------------------------------------------

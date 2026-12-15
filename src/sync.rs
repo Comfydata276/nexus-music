@@ -840,7 +840,7 @@ impl Controller {
         if let Some(carries) = &write {
             // 7.1: the record as this version first found it is kept, or nothing is sent.
             let account = self.settings.borrow().account_file();
-            if keep_first(&self.paths.settings, &account, env!("CARGO_PKG_VERSION"), &carries.found).is_err() {
+            if keep_first(&self.paths.settings, &account, crate::version::VERSION, &carries.found).is_err() {
                 self.sync_says("A copy of the shared record couldn't be kept on this PC first, so nothing was written.");
                 self.say_no_links_once();
                 write = None;

@@ -622,7 +622,7 @@ fn look(url: &str) -> Option<proto::Found> {
         .timeout_global(Some(whole.unwrap_or(WHOLE)))
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
-        .user_agent(concat!("NexusMusic/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("NexusMusic/", env!("NEXUS_APP_VERSION")))
         .build()
         .new_agent();
     let mut response = agent.get(url).call().ok()?;
