@@ -622,6 +622,9 @@ pub struct Controller {
     asked_for: RefCell<nexus_core::requests::AskedFor>,
     /// Where the person is in its rows (C99).
     asked_place: RefCell<nexus_core::requests::Place>,
+    /// S19j: the history as the server gave it at the last read that was taken (its connection
+    /// and number), to be matched again when this PC's copy of the library comes or changes.
+    asked_read: RefCell<Option<(u64, u64, Vec<nexus_core::nexus::requests::AskedRelease>)>>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -856,6 +859,7 @@ impl Controller {
             arrived_in_vain: Default::default(),
             asked_for: Default::default(),
             asked_place: Default::default(),
+            asked_read: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),
@@ -3026,6 +3030,8 @@ impl Controller {
                 if let Some(library) = crate::search::Library::load(&file) {
                     crate::search::set_current(Some(crate::search::Index::new(library)));
                     renewed = true;
+                    // S19j: the first copy after a start; the renewal below may take a while.
+                    post(|ctl| ctl.asked_for_library());
                 }
             }
             let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library));
@@ -3052,6 +3058,7 @@ impl Controller {
             post(move |ctl| {
                 ctl.library_busy.set(false);
                 ctl.look_for_arrived_albums();
+                ctl.asked_for_library();
                 if arrived.is_empty() {
                     return;
                 }

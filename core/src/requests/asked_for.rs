@@ -94,6 +94,10 @@ pub struct AskedFor {
     void: bool,
     /// Taken off the list since the read that is out began: its answer may still have them.
     gone: HashSet<String>,
+    /// S19j: the history was read before this PC had a copy of the library, so it is not yet
+    /// known which of it has arrived. Nothing is drawn of it until it is matched: a row drawn
+    /// now could only jump up to "Arrived" when the copy comes.
+    unmatched: bool,
 }
 
 impl AskedFor {
@@ -121,6 +125,7 @@ impl AskedFor {
     /// is read after it is as at a first opening.
     pub fn forget(&mut self) {
         self.history.clear();
+        self.unmatched = false;
         self.pending = None;
         self.void = self.reading;
         self.not_new();
@@ -142,7 +147,7 @@ impl AskedFor {
     /// Whether there is a page to draw. Nothing that comes later moves what is drawn from it
     /// to another place: "Arrived" is decided by the history alone (S19i).
     pub fn ready(&self) -> bool {
-        self.pending.is_some() || !self.history.is_empty()
+        !self.unmatched && (self.pending.is_some() || !self.history.is_empty())
     }
 
     /// Something happened, or it is time: the history is to be read, under this number.
@@ -167,6 +172,7 @@ impl AskedFor {
             pending.retain(|row| !self.gone.contains(row.album.as_str()));
         }
         self.history = rows;
+        self.unmatched = false;
         self.opened = true;
         let read = !self.reading;
         self.again = !read;
@@ -174,6 +180,34 @@ impl AskedFor {
             self.read_begins();
         }
         Then { draw: true, read }
+    }
+
+    /// The history as read under `number`, before this PC had its copy of the library (S19j):
+    /// kept and read on from as [`Self::history`], but not drawn until [`Self::matched`] says
+    /// which of it has arrived.
+    pub fn history_unmatched(&mut self, connection: u64, number: u64, rows: Vec<Asked>) -> Then {
+        let then = self.history(connection, number, rows);
+        self.unmatched = then.draw;
+        Then { draw: false, ..then }
+    }
+
+    /// The same history (read under `number`), matched again against a copy of the library that
+    /// came or changed since (S19j): at the first copy after a start, and at every renewal.
+    /// Nothing is read for it. Whether to draw: only what was read under `number` and is still
+    /// what is known is matched again; a newer reading has been matched as it came.
+    pub fn matched(&mut self, connection: u64, number: u64, rows: Vec<Asked>) -> bool {
+        let same = connection == self.connection
+            && number == self.from
+            && rows.len() == self.history.len()
+            && rows.iter().zip(&self.history).all(|(new, old)| new.album == old.album);
+        if !same {
+            return false;
+        }
+        let changed = self.unmatched
+            || rows.iter().zip(&self.history).any(|(new, old)| (new.arrived != 0) != (old.arrived != 0) || new.library_album != old.library_album);
+        self.history = rows;
+        self.unmatched = false;
+        changed && self.opened
     }
 
     /// The history could not be read under `number`. Whether to say so: then what was known
@@ -209,7 +243,7 @@ impl AskedFor {
         if read {
             self.read_begins();
         }
-        Then { draw: self.opened && !void, read }
+        Then { draw: self.opened && !void && !self.unmatched, read }
     }
 
     fn read_begins(&mut self) {
@@ -702,5 +736,64 @@ mod tests {
         assert_eq!(page.history(8, first, vec![asked(5)]), BOTH);
         assert_eq!(page.pending(7, Ok(vec![coming(1, None)]), true), Then::default());
         assert_eq!(shown(&page.rows()), "5 asked");
+    }
+
+    /// S19j: a copy of the library that comes or changes while the page is open is matched
+    /// against the history already read, at once and without reading anything: an album that
+    /// came leaves the rows for "Arrived", one deleted comes back as a row.
+    #[test]
+    fn the_history_is_matched_again_when_the_library_copy_changes() {
+        let mut page = AskedFor::default();
+        let _ = page.open(Some(7));
+        let number = page.ask(7);
+        assert_eq!(page.history(7, number, vec![asked(3), asked(2)]), BOTH);
+        assert_eq!(page.pending(7, Ok(vec![coming(2, Some(40))]), true), DRAW);
+        assert_eq!((shown(&page.rows()), page.arrived().count()), ("3 asked, 2 40%".into(), 0));
+        // Album 2 came into the library: "Arrived", its row gone, nothing read for it.
+        assert!(page.matched(7, number, vec![asked(3), here(2)]));
+        assert_eq!((shown(&page.rows()), page.arrived().map(|row| row.at).collect::<Vec<_>>()), ("3 asked".into(), vec![2]));
+        assert!(!page.matched(7, number, vec![asked(3), here(2)]), "nothing changed: nothing to draw");
+        // Deleted from the library: a row again, in its place.
+        assert!(page.matched(7, number, vec![asked(3), asked(2)]));
+        assert_eq!((shown(&page.rows()), page.arrived().count()), ("3 asked, 2 40%".into(), 0));
+        // Not the history that is known: a newer read has been matched as it came; another
+        // connection's, or another list, is not taken.
+        let newer = page.ask(7);
+        let _ = page.history(7, newer, vec![asked(4), asked(3), asked(2)]);
+        assert!(!page.matched(7, number, vec![asked(3), here(2)]));
+        assert!(!page.matched(8, newer, vec![asked(4), asked(3), here(2)]));
+        assert!(!page.matched(7, newer, vec![asked(3), here(2)]));
+        assert_eq!(page.arrived().count(), 0);
+        assert!(page.matched(7, newer, vec![asked(4), asked(3), here(2)]));
+        assert_eq!(page.arrived().count(), 1);
+    }
+
+    /// S19j: read before this PC has its copy of the library, the history is read on from (what
+    /// is still to arrive is asked as ever) but nothing is drawn of it until it is matched, so
+    /// no album is drawn as a row and then moved up to "Arrived".
+    #[test]
+    fn a_history_read_before_the_library_copy_is_drawn_once_matched() {
+        let mut page = AskedFor::default();
+        assert!(!page.open(Some(7)));
+        let number = page.ask(7);
+        assert_eq!(page.history_unmatched(7, number, vec![asked(3), asked(2)]), Then { draw: false, read: true });
+        assert!(!page.ready(), "nothing to draw yet");
+        assert_eq!(page.pending(7, Ok(vec![coming(2, Some(40))]), true), Then::default(), "Lidarr's answer is kept, not drawn");
+        assert!(page.matched(7, number, vec![asked(3), here(2)]));
+        assert!(page.ready());
+        assert_eq!((shown(&page.rows()), page.arrived().count()), ("3 asked".into(), 1));
+        // Left and opened again before it was matched: nothing at once either.
+        let mut page = AskedFor::default();
+        let number = page.ask(7);
+        let _ = page.history_unmatched(7, number, vec![asked(2)]);
+        assert!(!page.open(Some(7)));
+        // A later read with the copy in is drawn as it comes; one that could not be read says so.
+        let newer = page.ask(7);
+        assert!(page.history(7, newer, vec![here(2)]).draw && page.ready());
+        let number = page.ask(7);
+        let _ = page.history_unmatched(7, number, vec![asked(2)]);
+        let failed = page.ask(7);
+        assert!(page.failed(7, failed));
+        assert!(!page.ready() && page.rows().is_empty());
     }
 }

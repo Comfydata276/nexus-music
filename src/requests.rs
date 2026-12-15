@@ -206,9 +206,13 @@ fn backend_pausing(
 }
 
 pub(crate) fn project_history(rows: Vec<nexus_core::nexus::requests::AskedRelease>) -> Vec<crate::asked::Asked> {
-    let index = crate::search::current();
+    project_history_in(rows, crate::search::current().as_deref())
+}
+
+/// The history, each album matched against this copy of the library (none: nothing arrived).
+pub(crate) fn project_history_in(rows: Vec<nexus_core::nexus::requests::AskedRelease>, index: Option<&crate::search::Index>) -> Vec<crate::asked::Asked> {
     project_history_with(rows, |title, artist| {
-        index.as_ref().and_then(|index| nexus_core::requests::Library::same_album(index.as_ref(), title, artist))
+        index.and_then(|index| nexus_core::requests::Library::same_album(index, title, artist))
     })
 }
 

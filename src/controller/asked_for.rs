@@ -48,13 +48,18 @@ impl Controller {
         let turn = self.asked_for.borrow_mut().ask(number);
         let client = client.clone();
         self.api_pool.spawn(move || {
-            let history = client.asked_history().map(crate::requests::project_history);
+            // Matched here, off the window's thread, against the copy of the moment (its number).
+            let history = client.asked_history().map(|read| {
+                let library = crate::search::numbered();
+                let rows = crate::requests::project_history_in(read.clone(), library.as_ref().map(|(_, index)| index.as_ref()));
+                (read, rows, library.map(|(copy, _)| copy))
+            });
             post(move |ctl| {
                 if !connection.still_selected() {
                     return;
                 }
                 let then = match history {
-                    Ok(rows) => ctl.asked_for.borrow_mut().history(number, turn, rows),
+                    Ok((read, rows, copy)) => ctl.took_asked_history(number, turn, read, rows, copy),
                     Err(_) if !ctl.asked_for.borrow_mut().failed(number, turn) => return,
                     Err(reason) => {
                         let words = ctl.asked_for_error(&connection, reason);
@@ -64,6 +69,45 @@ impl Controller {
                 ctl.asked_for_next(connection, then);
             });
         });
+    }
+
+    /// The history read under `turn`, matched against the copy of the library numbered `copy`
+    /// (none: there was none). Kept as read, to be matched again (S19j); matched again here if
+    /// the copy changed meanwhile. Read before this PC has any copy, while one is being made,
+    /// nothing is drawn of it until the copy comes: a row drawn now could only jump up to
+    /// "Arrived" then.
+    fn took_asked_history(
+        self: &Rc<Self>,
+        number: u64,
+        turn: u64,
+        read: Vec<nexus_core::nexus::requests::AskedRelease>,
+        rows: Vec<nexus_core::asked::Asked>,
+        copy: Option<u64>,
+    ) -> nexus_core::requests::Then {
+        let now = crate::search::numbered();
+        let rows = if now.as_ref().map(|(number, _)| *number) == copy {
+            rows
+        } else {
+            crate::requests::project_history_in(read.clone(), now.as_ref().map(|(_, index)| index.as_ref()))
+        };
+        self.asked_read.replace(Some((number, turn, read)));
+        if now.is_some() || !self.library_busy.get() {
+            self.asked_for.borrow_mut().history(number, turn, rows)
+        } else {
+            self.asked_for.borrow_mut().history_unmatched(number, turn, rows)
+        }
+    }
+
+    /// S19j: this PC's copy of the library came or changed (or could not be made): the history
+    /// last read is matched against it at once, nothing read for it, and the page drawn if that
+    /// changes what it shows. Also when the page is not on screen, so that it opens right.
+    pub(super) fn asked_for_library(self: &Rc<Self>) {
+        let Some((number, turn, read)) = self.asked_read.borrow().clone() else { return };
+        let rows = crate::requests::project_history_in(read, crate::search::current().as_deref());
+        let draw = self.asked_for.borrow_mut().matched(number, turn, rows);
+        if draw && self.current_route() == Some(Route::Requests) {
+            self.draw_known();
+        }
     }
 
     fn asked_for_next(self: &Rc<Self>, connection: Connection, then: nexus_core::requests::Then) {
@@ -387,6 +431,88 @@ mod tests {
         assert_eq!((page.rows(), page.arrived()), known);
     }
 
+    fn release(n: i64) -> nexus_core::nexus::requests::AskedRelease {
+        let id = MusicBrainzId::new(&album(n)).unwrap();
+        nexus_core::nexus::requests::AskedRelease {
+            release: id.clone(), artist_id: id, title: format!("Album {n}"), artist: "Finch".into(), cover: String::new(), asked_ms: n as u64 * 1000,
+        }
+    }
+
+    /// This PC's copy of the library, with these albums of Finch's.
+    fn library(albums: &[i64]) {
+        let albums = albums.iter().map(|n| crate::pages::CardData {
+            kind: crate::pages::Kind::Album, id: format!("lib-{n}"), title: format!("Album {n}"), subtitle: "Finch".into(), cover: String::new(),
+        }).collect();
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { albums, ..Default::default() })));
+    }
+
+    /// The history read as the app reads it, then what Lidarr says.
+    fn read(page: &Page, albums: &[i64], lidarr: Vec<PendingView>) {
+        let read: Vec<_> = albums.iter().map(|n| release(*n)).collect();
+        let copy = crate::search::numbered().map(|(copy, _)| copy);
+        let rows = crate::requests::project_history_in(read.clone(), crate::search::current().as_deref());
+        let turn = page.ctl.asked_for.borrow_mut().ask(ON);
+        let _ = page.ctl.took_asked_history(ON, turn, read, rows, copy);
+        page.draw();
+        page.lidarr(lidarr);
+    }
+
+    /// S19j: the copy of the library changes with the page open: matched again at once, no
+    /// reading. An album that came goes up to "Arrived"; one deleted is a row again.
+    #[test]
+    fn the_page_follows_the_library_copy_without_reading_again() {
+        let _loop = crate::controller::test_loop::take();
+        library(&[]);
+        let page = Page::new("nexus-s19j-follows");
+        read(&page, &[3, 2], vec![coming(2, Some(40))]);
+        assert_eq!((page.rows(), page.arrived()), (vec!["Album 3 Asked".to_string(), "Album 2 Downloading, 40%".to_string()], vec![]));
+        let asked = page.ctl.asked_for.borrow_mut().ask(ON);
+        library(&[2]);
+        page.ctl.asked_for_library();
+        page.settle();
+        assert_eq!((page.rows(), page.arrived()), (vec!["Album 3 Asked".to_string()], vec!["Album 2".to_string()]));
+        library(&[]);
+        page.ctl.asked_for_library();
+        page.settle();
+        assert_eq!(page.rows().len(), 2, "deleted: a row again");
+        assert_eq!(page.ctl.asked_for.borrow_mut().ask(ON), asked + 1, "nothing was read for it");
+        crate::search::set_current(None);
+    }
+
+    /// S19j: opened at a start before this PC has its copy of the library: nothing of the
+    /// history is drawn as a row that would jump to "Arrived"; it is drawn once the copy comes,
+    /// in its place; and drawn as it is if no copy can be made.
+    #[test]
+    fn opened_before_the_library_copy_it_waits_for_it() {
+        let _loop = crate::controller::test_loop::take();
+        crate::search::set_current(None);
+        let page = Page::new("nexus-s19j-waits");
+        page.ctl.library_busy.set(true);
+        read(&page, &[3, 2], vec![]);
+        assert_eq!((page.rows(), page.arrived()), (vec![], vec![]), "nothing drawn yet");
+        page.picture("s19j-waiting");
+        library(&[2]);
+        page.ctl.library_busy.set(false);
+        page.ctl.asked_for_library();
+        page.settle();
+        assert_eq!((page.rows(), page.arrived()), (vec!["Album 3 Asked".to_string()], vec!["Album 2".to_string()]));
+        page.picture("s19j-matched");
+        // No copy can be made (the music server out of reach): drawn as it is once that is known.
+        crate::search::set_current(None);
+        let page = Page::new("nexus-s19j-no-copy");
+        page.ctl.library_busy.set(true);
+        read(&page, &[4], vec![]);
+        assert!(page.rows().is_empty());
+        page.ctl.library_busy.set(false);
+        page.ctl.asked_for_library();
+        page.settle();
+        assert_eq!(page.rows(), vec!["Album 4 Asked".to_string()]);
+        // Not being made and none (no music server signed in): drawn at once.
+        let page = Page::new("nexus-s19j-no-music");
+        read(&page, &[5], vec![]);
+        assert_eq!(page.rows(), vec!["Album 5 Asked".to_string()]);
+    }
+
     /// Opened again, and then it cannot be read: that is what it says, and nothing puts the
     /// older list over it.
     #[test]
@@ -402,11 +528,7 @@ mod tests {
         // What is still to arrive, asked for before it: nothing is drawn with it.
         assert!(!page.ctl.asked_for.borrow_mut().pending(ON, Ok(vec![coming(2, Some(40))]), true).draw);
         page.draw();
-        let began = Instant::now();
-        while began.elapsed().as_millis() < 1300 {
-            page.settle();
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        page.settle();
         assert_eq!((page.rows(), page.words().as_str()), (vec![], "Can't be read."));
         // Read again later, with Lidarr's answer after it.
         page.history(vec![asked(3), here(2)]);
