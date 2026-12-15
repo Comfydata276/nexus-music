@@ -1819,6 +1819,7 @@ test("row actions target handles in play order and never move after themselves",
 test("a menu follows its handle, cannot act after removal, switch off or connection loss", () => {
   for (const why of ["gone", "off", "lost"]) {
     const b = steering().searched("Plume");
+    const next = action(b.at.found.children[0], "Play next");
     const row = menu(b, 1);
     const remove = action(row, "Remove");
     remove.focus();
@@ -1831,7 +1832,7 @@ test("a menu follows its handle, cannot act after removal, switch off or connect
     sent(b);
     if (why === "off") {
       assert.equal(b.at.policy.textContent, HOST_CHOOSES);
-      assert.ok(b.at.found.named("button").find(it => it.textContent === "Play next")?.hidden ?? true);
+      assert.ok(next.isConnected && next.hidden);
       b.told(shared(5));
       assert.equal(action(row, "⋯").attributes["aria-expanded"], "false");
     }
@@ -2414,4 +2415,103 @@ test("an expired Clear answer leaves the new view and the same uncertainty as an
   press(b, "pause");
   b.pass(2 * GAP);
   assert.equal(b.all("steer")[1].n, 2);
+});
+
+test("a suspended phone waking on the same socket retires an unsent Clear without a number", () => {
+  const b = steering();
+  clearQueue(b);
+  b.hide();
+  b.sleep(180_000);
+  b.hide(false);
+  b.pass(GAP);
+  assert.equal(b.sockets.length, 1);
+  assert.deepEqual(b.all("steer"), []);
+  assert.equal(b.said, "That didn't go through. Try again.");
+  assert.equal(b.at.working.textContent, "");
+  press(b, "skip");
+  sent(b, { skip: { song: "s" } });
+});
+
+test("even a brief hide cancels Clear behind another action and the following steer goes", () => {
+  const b = steering();
+  press(b, "skip");
+  clearQueue(b);
+  press(b, "pause");
+  b.hide();
+  b.hide(false);
+  b.pass(GAP);
+  b.told(result(1, "skipped"));
+  sent(b, { skip: { song: "s" } }, { pause: { song: "s" } });
+  assert.equal(b.said, "That didn't go through. Try again.");
+});
+
+test("an unsent Clear expires after 30 seconds even without a hide or a reconnection", () => {
+  const b = steering();
+  clearQueue(b);
+  b.sleep(30_001);
+  b.pass(0);
+  assert.deepEqual(b.all("steer"), []);
+  assert.equal(b.said, "That didn't go through. Try again.");
+  b.told({ beat: {} });
+  clearQueue(b);
+  sent(b, { clear: {} });
+});
+
+test("an ordinary Clear waits for the frame gap and the 30 second limit is inclusive", () => {
+  for (const delay of [GAP, 30_000]) {
+    const b = steering();
+    clearQueue(b);
+    b.pass(GAP - 1);
+    assert.deepEqual(b.all("steer"), []);
+    b.sleep(delay - GAP + 1);
+    b.pass(0);
+    assert.deepEqual(b.all("steer"), [{ n: 1, run: "r", generation: 1, revision: 12, do: { clear: {} } }]);
+  }
+});
+
+test("a stalled menu closes when recovery removes its row and cannot act on the replacement", () => {
+  const b = steering();
+  const row = menu(b, 1);
+  const remove = action(row, "Remove");
+  b.pass(4_500);
+  assert.equal(b.said, "Reconnecting…");
+  assert.ok(!row.menu.hidden && remove.disabled);
+  b.told(shared(3, { queue: [order[0], pick("Leaf", 2)] }));
+  assert.ok(!row.isConnected && row.menu.hidden);
+  assert.equal(action(b.at.picks.children[1], "⋯").attributes["aria-expanded"], "false");
+  remove.onclick();
+  sent(b);
+});
+
+test("an open Clear question uses the revision received on recovery, frozen at confirmation", () => {
+  const b = steering();
+  press(b, "clear");
+  b.pass(4_500);
+  assert.ok(!b.at.question.hidden && b.at.confirm.disabled);
+  b.told(shared(3, { revision: 67, queue: [...order, pick("Cove")] }));
+  assert.ok(!b.at.question.hidden);
+  press(b, "confirm");
+  b.told(shared(4, { revision: 68 }));
+  b.pass(2 * GAP);
+  assert.deepEqual(b.all("steer"), [{ n: 1, run: "r", generation: 1, revision: 67, do: { clear: {} } }]);
+});
+
+test("reading back a successful earlier steer keeps the retired Clear notice for its ordinary time", () => {
+  const b = steering();
+  press(b, "skip");
+  clearQueue(b);
+  b.pass(GAP);
+  b.closed();
+  b.nextLine(2_000);
+  b.welcomed("p2", "Sam", { next: 2 });
+  b.told(shared(3));
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("read"), [{ n: 1 }]);
+  assert.equal(b.said, "That didn't go through. Try again.");
+  b.told(result(1, "skipped"));
+  b.answered(8_000);
+  assert.equal(b.said, "That didn't go through. Try again.");
+  b.answered(200);
+  assert.equal(b.said, "");
+  assert.deepEqual(b.all("steer").map(it => it.do), [{ skip: { song: "s" } }]);
 });

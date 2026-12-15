@@ -138,25 +138,38 @@ window.WebSocket = class {
 """
 
 
-async def stall(phone, before):
-    """Compare document positions, including the search box below the player and a Take back."""
+async def stall(phone, before, with_add=False):
+    """Compare document positions and, after a search, Add under a finger in the viewport."""
     page = phone.page
-    positions = """() => Object.fromEntries(['#find', '#picks .withdraw:not([hidden])', '#here'].map(selector => {
-        const element = document.querySelector(selector);
-        return [selector, element.getBoundingClientRect().top + scrollY];
-    }))"""
+    selectors = ["#find", "#picks .withdraw:not([hidden])", "#here"]
+    if with_add:
+        selectors.append('#found button[aria-label="Add Thistle Wharf"]')
+        add = page.locator(selectors[-1])
+        await add.evaluate("it => it.scrollIntoView({block: 'center'})")
+
+    async def sample(stalled=False):
+        positions = await page.evaluate("""selectors => Object.fromEntries(selectors.map(selector =>
+            [selector, document.querySelector(selector).getBoundingClientRect().top + scrollY]))""", selectors)
+        if with_add:
+            box = await add.bounding_box()
+            assert box and 0 <= box["y"] <= phone.size[1] - box["height"], box
+            assert await add.is_disabled() == stalled
+            positions["Add in viewport"] = box["y"]
+        return positions
+
     await page.evaluate("standIn.hold = true")
-    live = await page.evaluate(positions)
+    live = await sample()
     await phone.says("Reconnecting…", 6)
-    stalled = await page.evaluate(positions)
-    await phone.look("34-before-stall" if before else "35-stalled", whole=True, baseline=bool(before))
+    stalled = await sample(stalled=True)
+    picture = "36-stalled-add" if with_add else "34-before-stall" if before else "35-stalled"
+    await phone.look(picture, whole=not with_add, baseline=bool(before))
     if not before:
         for selector in ["#pause", "#skip", "#seek", "#back", "#shuffle", "#repeat", "#picks .options", "#clear"]:
             control = page.locator(selector).first
             assert await control.is_visible() and await control.is_disabled(), selector
     await page.evaluate("() => { standIn.hold = false; standIn.tell({beat: {}}); }")
     await phone.shown("Now playing")
-    back = await page.evaluate(positions)
+    back = await sample()
     print(f"      {before or 'current'} {phone.size} {phone.scheme} y in px, live {live}, stalled {stalled}, back {back}")
     if not before:
         assert live == stalled == back, (live, stalled, back)
@@ -333,6 +346,7 @@ async def scripted(phone, before=None):
     assert search["text"] == "Thistle"
     await tell(matches=dict(n=search["n"], found=[dict(handle=handle, title="Thistle Wharf", artist=ARTIST)]))
     await phone.look("28-search-next", whole=True)
+    await stall(phone, before, with_add=True)
     await phone.press("Play next Thistle Wharf")
     await change("add", dict(handle=handle, next=True), "added")
     queue.insert(0, item("Thistle Wharf", 1))

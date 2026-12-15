@@ -200,6 +200,7 @@ const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30
 const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40, NEARLY = 35;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
+const CLEAR_AGE = 30000;
 // Searches and changes are numbered apart, from one each, and a refusal names only the number. The
 // server asks of a search's that it rises: so they begin where no change's will come.
 const SEARCH_FROM = 1e9;
@@ -871,8 +872,16 @@ function flush() {
   pump = 0;
   if (!sending.length || !socket || socket.readyState !== 1) return;
   const frame = sending.shift();
-  socket.send(JSON.stringify(frame.pressed ? number(frame) : frame));
   pump = setTimeout(flush, GAP);
+  // A phone can wake on the same socket with this timer overdue. Only the head
+  // job can be here. Retire it before it takes a number, even after a brief hide.
+  if (frame.change?.clear && (frame.hidden || document.hidden || Date.now() - frame.confirmedAt > CLEAR_AGE)) {
+    jobs.shift();
+    drawWorking();
+    say(CHANGE.failed);
+    return work();
+  }
+  socket.send(JSON.stringify(frame.pressed ? number(frame) : frame));
 }
 
 function beat() {
@@ -951,7 +960,9 @@ function steer(change, pressed = target()) {
     }
   }
   if (jobs.some(job => job.key === key)) return;
-  enqueue({ change, key }, pressed);
+  const job = { change, key };
+  if (change.clear) job.confirmedAt = Date.now();
+  enqueue(job, pressed);
 }
 
 // The first press names exactly what the guest saw. Only an explicit refusal permits a new
@@ -1050,8 +1061,10 @@ function changed(n, outcome) {
   const done = { added: "Added: ", withdrawn: "Taken back: " }[outcome];
   if (outcome === "already") say(job.change?.skip ? "Already skipped." : "Somebody else was first.");
   else if (outcome === "cleared" && seen <= job.seen) cleared = true;
-  else if (["done", "skipped", "moved", "removed"].includes(outcome)) say("");
-  else say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
+  else if (["done", "skipped", "moved", "removed"].includes(outcome)) {
+    // Reading back an earlier success must leave time to read a retired Clear's notice.
+    if (at("said").textContent !== CHANGE.failed) say("");
+  } else say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
   draw();
   work();
 }
@@ -1263,6 +1276,7 @@ function outOfSight() {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return seenAgain();
   hidAt = Date.now();
+  for (const job of jobs) if (job.change?.clear && !job.n) job.hidden = true;
   clearTimeout(hiding);
   hiding = setTimeout(outOfSight, HIDDEN);
 });
