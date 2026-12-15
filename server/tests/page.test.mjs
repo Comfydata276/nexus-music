@@ -329,7 +329,20 @@ test("refused at the door: what can be tried again, and what can not", () => {
 
 // ----- The way back ------------------------------------------------------------------------
 
-test("a lost connection comes back as the same guest, and says at once that it has", () => {
+// Supply the same line, clock and storage scenarios with each host permission.
+function bothModes(name, run) {
+  for (const steer of [false, true]) {
+    class Phone extends Browser {
+      told(message, line) {
+        super.told(message.view ? { view: { ...message.view, steer } } : message, line);
+        if (message.view && this.inside) assert.equal(this.at.transport.hidden, !steer);
+      }
+    }
+    test(name + (steer ? " (steering on)" : " (steering off)"), () => run(Phone));
+  }
+}
+
+bothModes("a lost connection comes back as the same guest, and says at once that it has", Browser => {
   const browser = new Browser().joined();
   browser.told(view(2, { state: "playing", now: playing() }));
   browser.closed();
@@ -349,7 +362,7 @@ test("a lost connection comes back as the same guest, and says at once that it h
   assert.deepEqual(browser.line.said, [{ resume: { proof: "p2" } }]);
 });
 
-test("busy on the way back is tried again with the same proof and the same waits", () => {
+bothModes("busy on the way back is tried again with the same proof and the same waits", Browser => {
   const tries = refuse => {
     const browser = new Browser().joined();
     browser.closed();
@@ -392,7 +405,7 @@ test("busy on the way back is tried again with the same proof and the same waits
   assert.ok(busy.browser.line.said[0].join);
 });
 
-test("no two pages come back at the same moment", () => {
+bothModes("no two pages come back at the same moment", Browser => {
   const first = luck => {
     const browser = new Browser({ luck }).joined();
     browser.closed();
@@ -404,7 +417,7 @@ test("no two pages come back at the same moment", () => {
   assert.ok(waits[0] < waits[1] && waits[1] < waits[2] && waits[0] >= 700, String(waits));
 });
 
-test("a place that was given up offers to join, and a link that is nobody's does not", () => {
+bothModes("a place that was given up offers to join, and a link that is nobody's does not", Browser => {
   const back = why => {
     const browser = new Browser().joined();
     browser.closed();
@@ -428,7 +441,7 @@ test("a place that was given up offers to join, and a link that is nobody's does
   assert.equal(dead.said, "The Jam has ended, or its link was replaced.");
 });
 
-test("loaded again it is the same guest, with nothing asked", () => {
+bothModes("loaded again it is the same guest, with nothing asked", Browser => {
   const kept = {};
   const before = new Browser({ kept }).joined();
   // All that is kept: which link (in the name it is kept under), the proof, the name that was
@@ -444,6 +457,7 @@ test("loaded again it is the same guest, with nothing asked", () => {
   assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
   assert.ok(browser.inside);
   assert.equal(browser.shelf.proof, "p2");
+  browser.told(view(2, { state: "playing", now: playing() }));
   // Another Jam's link is not answered with this one's proof, and takes nothing.
   const other = new Browser({ kept, path: "/jam/" + "1b".repeat(24) });
   other.pass(10_000);
@@ -464,7 +478,7 @@ test("loaded again it is the same guest, with nothing asked", () => {
 });
 
 // A phone whose place was let go while it was away: back in with one press, as somebody new.
-test("one whose place is gone finds the last name in the field, loaded again or not", () => {
+bothModes("one whose place is gone finds the last name in the field, loaded again or not", Browser => {
   const kept = {};
   const browser = new Browser({ kept });
   browser.press("  Sam ");
@@ -499,7 +513,7 @@ test("one whose place is gone finds the last name in the field, loaded again or 
   assert.equal(new Browser({ kept: { [SHELF]: JSON.stringify({ proof: null, name: 7, at: 1_000_000 }) } }).at.name.value, "");
 });
 
-test("out of sight it lets go of the line after a little, and in sight again it has its place back", () => {
+bothModes("out of sight it lets go of the line after a little, and in sight again it has its place back", Browser => {
   const browser = new Browser().joined();
   browser.hide();
   browser.answered(20_000);
@@ -521,7 +535,7 @@ test("out of sight it lets go of the line after a little, and in sight again it 
 });
 
 // A phone in a pocket is the most ordinary of guests: its place is held while the Jam lasts.
-test("a phone in a pocket for an hour comes back as the same guest, however many tries it takes", () => {
+bothModes("a phone in a pocket for an hour comes back as the same guest, however many tries it takes", Browser => {
   const browser = new Browser().joined();
   browser.hide();
   browser.answered(31_000);
@@ -540,7 +554,7 @@ test("a phone in a pocket for an hour comes back as the same guest, however many
   assert.ok(browser.inside);
 });
 
-test("woken from sleep it asks whether its line is still there, and does not wait to be told", () => {
+bothModes("woken from sleep it asks whether its line is still there, and does not wait to be told", Browser => {
   // The line was cut while nothing of the page ran, and nobody said so.
   const browser = new Browser().joined();
   browser.told(view(2, { state: "playing", now: playing() }));
@@ -567,7 +581,7 @@ test("woken from sleep it asks whether its line is still there, and does not wai
   assert.ok(told.inside, "its place is the server's to give up, not the clock's");
 });
 
-test("with no network it says so at once, and comes back with it", () => {
+bothModes("with no network it says so at once, and comes back with it", Browser => {
   const browser = new Browser().joined();
   browser.event("offline");
   assert.equal(browser.said, "Reconnecting…");
@@ -580,7 +594,7 @@ test("with no network it says so at once, and comes back with it", () => {
   assert.equal(browser.sockets.length, before + 1);
 });
 
-test("it asks every two seconds, and shows nothing as live for long that is not", () => {
+bothModes("it asks every two seconds, and shows nothing as live for long that is not", Browser => {
   const browser = new Browser().joined();
   browser.told(view(2, { state: "playing", now: playing() }));
   browser.answered(60_000);
@@ -603,7 +617,7 @@ test("it asks every two seconds, and shows nothing as live for long that is not"
   assert.ok(browser.sockets.length > 1, "or it was not");
 });
 
-test("a line gone quiet is said to be within about four seconds, and one that is cut is tried again after one", () => {
+bothModes("a line gone quiet is said to be within about four seconds, and one that is cut is tried again after one", Browser => {
   for (const phase of [0, 300, 700, 1_100, 1_900]) {
     const browser = new Browser().joined();
     browser.answered(10_000 + phase);
@@ -635,7 +649,7 @@ test("a line gone quiet is said to be within about four seconds, and one that is
 
 // A glance at a hidden tab, or a network that comes and goes while it is hidden, never makes a
 // hidden page a guest who is here.
-test("looked at and away again before its way back is taken, it asks for nothing until it is looked at", () => {
+bothModes("looked at and away again before its way back is taken, it asks for nothing until it is looked at", Browser => {
   const check = (drop) => {
     const browser = new Browser().joined();
     if (drop) {
@@ -668,7 +682,7 @@ test("looked at and away again before its way back is taken, it asks for nothing
   check(true);
 });
 
-test("the network coming and going while it is hidden does not keep it here", () => {
+bothModes("the network coming and going while it is hidden does not keep it here", Browser => {
   for (const events of [["online"], ["offline", "online"], ["online", "online", "online"]]) {
     const browser = new Browser().joined();
     browser.hide();
@@ -690,7 +704,7 @@ test("the network coming and going while it is hidden does not keep it here", ()
   }
 });
 
-test("a welcome that comes while it is hidden is let go as any hidden page is", () => {
+bothModes("a welcome that comes while it is hidden is let go as any hidden page is", Browser => {
   const browser = new Browser().joined();
   browser.closed();
   browser.nextLine(2_000);
@@ -716,7 +730,7 @@ test("a welcome that comes while it is hidden is let go as any hidden page is", 
 // ----- One browser, many tabs ----------------------------------------------------------------
 
 // On a phone the way back is to tap the link in the message again, and that opens a new tab.
-test("the link opened again in another tab is the same guest, and the tab it was in stands aside", () => {
+bothModes("the link opened again in another tab is the same guest, and the tab it was in stands aside", Browser => {
   const kept = {};
   const first = new Browser({ kept }).joined();
   first.told(view(2, { queue: [pick("Quill")] }));
@@ -758,7 +772,7 @@ test("the link opened again in another tab is the same guest, and the tab it was
   assert.equal(first.sockets.length, 2);
 });
 
-test("a tab whose line was down while another took the place does not take it back", () => {
+bothModes("a tab whose line was down while another took the place does not take it back", Browser => {
   // It finds out before it tries again.
   const kept = {};
   const first = new Browser({ kept }).joined();
@@ -785,7 +799,7 @@ test("a tab whose line was down while another took the place does not take it ba
   assert.equal(slow.sockets.length, 2);
 });
 
-test("Join pressed in a tab opened before another joined is the same guest", () => {
+bothModes("Join pressed in a tab opened before another joined is the same guest", Browser => {
   const kept = {};
   const early = new Browser({ kept });
   assert.ok(early.atDoor);
@@ -795,7 +809,7 @@ test("Join pressed in a tab opened before another joined is the same guest", () 
   assert.deepEqual(early.line.said, [{ resume: { proof: "p1" } }]);
 });
 
-test("what this browser keeps goes when the Jam is over for it, and is never older than a Jam", () => {
+bothModes("what this browser keeps goes when the Jam is over for it, and is never older than a Jam", Browser => {
   for (const why of ["ended", "link_replaced", "removed", "left"]) {
     const kept = {};
     const browser = new Browser({ kept }).joined();
@@ -842,7 +856,7 @@ test("what this browser keeps goes when the Jam is over for it, and is never old
   assert.deepEqual(young.line.said, [{ resume: { proof: "p1" } }]);
 });
 
-test("a browser that keeps nothing for all its tabs keeps the way back in the tab, and says so before Join", () => {
+bothModes("a browser that keeps nothing for all its tabs keeps the way back in the tab, and says so before Join", Browser => {
   const GUIDE = "Already joined? Go back to the tab you joined in to keep your name and songs.";
   assert.equal(new Browser().at.tab.hidden, true, "a browser that keeps it needs no warning");
   for (const refuses of ["local", true]) {
@@ -896,7 +910,7 @@ test("the end is the end", () => {
   assert.equal(browser.sockets.length, 2);
 });
 
-test("Leave works whatever the connection is doing", () => {
+bothModes("Leave works whatever the connection is doing", Browser => {
   const open = new Browser().joined();
   open.at.leave.onclick();
   open.pass(GAP);
@@ -921,7 +935,7 @@ test("Leave works whatever the connection is doing", () => {
   }
 });
 
-test("Leave is leaving, on a line that is dead and nobody has said so, and whatever is loaded again", () => {
+bothModes("Leave is leaving, on a line that is dead and nobody has said so, and whatever is loaded again", Browser => {
   // Nothing has been heard for a while, and to the browser the line is open still.
   for (const quiet of [0, 1_000, 5_000, 9_000]) {
     const kept = {};
@@ -1019,7 +1033,7 @@ test("a search turned away is made again by itself, with longer waits, and then 
   }
 });
 
-test("while the line is away a search uses up none of its tries, and nobody is called busy", () => {
+bothModes("while the line is away a search uses up none of its tries, and nobody is called busy", Browser => {
   // Quiet for a while, and then it was only slow.
   const browser = new Browser().joined();
   browser.enter("copper");
@@ -1093,7 +1107,7 @@ test("never more searches than the server takes in a minute, nor frames in a sec
   assert.equal(busy.all("search").length, 14);
 });
 
-test("a search that the connection was lost with is made again on the next one", () => {
+bothModes("a search that the connection was lost with is made again on the next one", Browser => {
   const browser = new Browser().joined();
   browser.enter("copper");
   browser.pass(GAP);
@@ -1228,7 +1242,7 @@ test("every answer to a change has its words", () => {
   }
 });
 
-test("a change lost with the connection is neither made twice nor forgotten", () => {
+bothModes("a change lost with the connection is neither made twice nor forgotten", Browser => {
   // The server never had it: the number it waits for next is still that one.
   const unheard = new Browser().joined().searched("One");
   unheard.tap("found", 0);
@@ -1262,7 +1276,7 @@ test("a change lost with the connection is neither made twice nor forgotten", ()
   assert.match(old.said, /didn't say whether/);
 });
 
-test("asked too soon what became of a change, it asks again, and the next change goes", () => {
+bothModes("asked too soon what became of a change, it asks again, and the next change goes", Browser => {
   const browser = new Browser().joined().searched("One", "Two");
   browser.tap("found", 0);
   browser.pass(GAP);
@@ -1293,7 +1307,7 @@ test("asked too soon what became of a change, it asks again, and the next change
   assert.equal(never.all("add").at(-1).handle, "h-Two");
 });
 
-test("numbers that are not the server's are put right by coming back once", () => {
+bothModes("numbers that are not the server's are put right by coming back once", Browser => {
   const browser = new Browser().joined().searched("One");
   browser.tap("found", 0);
   browser.pass(GAP);
@@ -1802,7 +1816,7 @@ test("row actions target handles in play order and never move after themselves",
   }
 });
 
-test("a menu follows its handle, then closes on removal, switch off or connection loss", () => {
+test("a menu follows its handle, cannot act after removal, switch off or connection loss", () => {
   for (const why of ["gone", "off", "lost"]) {
     const b = steering().searched("Plume");
     const row = menu(b, 1);
@@ -1824,7 +1838,7 @@ test("a menu follows its handle, then closes on removal, switch off or connectio
   }
 });
 
-test("Clear needs confirmation, keeps the original revision, and waits for the view", () => {
+test("Clear needs confirmation, uses the confirming revision, and waits for the view", () => {
   const b = steering({ more: 37, later: [pick("Willow")] });
   press(b, "clear");
   assert.match(PAGE, /Clear the whole queue\? Songs from everyone go\./);
@@ -1833,18 +1847,20 @@ test("Clear needs confirmation, keeps the original revision, and waits for the v
   press(b, "clear");
   b.told(shared(3, { queue: [...order, pick("New")] }));
   press(b, "confirm");
-  sent(b, { clear: {} });
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("steer"), [{ n: 1, run: "r", generation: 1, revision: 13, do: { clear: {} } }]);
   assert.equal(b.at.picks.children.length, 5);
-  b.told(shared(4, { queue: [pick("New")] }));
+  b.told(shared(4, { queue: [pick("After")] }));
   b.told(result(1, "cleared"));
   assert.equal(b.said, "Queue cleared.");
   assert.equal(b.at.picks.children.length, 1);
-  assert.match(b.at.picks.textContent, /New/);
+  assert.match(b.at.picks.textContent, /After/);
   press(b, "clear");
   b.told(shared(5, { steer: false }));
   assert.ok(b.at.question.hidden);
   b.at.confirm.onclick();
-  sent(b, { clear: {} });
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("steer"), [{ n: 1, run: "r", generation: 1, revision: 13, do: { clear: {} } }]);
 });
 
 test("stale songs, a missing entry and refusals have the exact outcome words", () => {
@@ -2142,4 +2158,260 @@ test("a seek awaiting retry cannot delay or overwrite a newer seek", () => {
   assert.equal(b.said, "That song has ended.");
   b.answered(30_000);
   assert.equal(b.all("steer").length, 2);
+});
+
+// ----- A quiet line, an outstanding steer, and the view on return ----------------------------
+
+test("a missed beat leaves transport, Play next, menus and Clear in place and disabled", () => {
+  for (const question of [false, true]) {
+    const b = steering({ more: 7, later: [pick("Bent Reed")] }).searched("Glass Hill");
+    const row = b.at.picks.children[2];
+    if (question) press(b, "clear");
+    else menu(b, 2);
+    const controls = ["pause", "skip", "back", "seek", "shuffle", "repeat", ...(question ? ["confirm", "cancel"] : ["clear"])]
+      .map(id => control(b, id));
+    controls.push(action(row, "⋯"), action(b.at.later.children[0], "⋯"), action(b.at.found.children[0], "Play next"));
+    if (!question) controls.push(action(row, "Remove"));
+    b.pass(4_500);
+    assert.equal(b.said, "Reconnecting…");
+    assert.ok(!b.at.transport.hidden && !b.at.timeline.hidden, "transport still laid out");
+    assert.equal(b.at.question.hidden, !question);
+    assert.equal(row.menu.hidden, question);
+    for (const it of controls) {
+      assert.ok(it.isConnected && !it.hidden, it.id || it.textContent);
+      assert.ok(it.disabled || it.attributes["aria-disabled"] === "true", it.id || it.textContent);
+      it.onclick?.();
+    }
+    assert.equal(b.at.question.hidden, !question);
+    assert.equal(row.menu.hidden, question);
+    assert.ok(b.at.gone.hidden, "no second progress bar on a stall");
+    b.told({ beat: {} });
+    sent(b);
+    assert.deepEqual(b.all("add"), []);
+    for (const it of controls) assert.ok(!it.hidden && !it.disabled && it.attributes["aria-disabled"] !== "true");
+    if (question) press(b, "confirm");
+    else action(row, "Remove").onclick();
+    sent(b, question ? { clear: {} } : { remove: { entry: "p-Dawn" } });
+  }
+});
+
+test("the last view stays laid out but inactive across a lost line until the new view arrives", () => {
+  const b = steering({ state: "radio", now: null });
+  b.closed();
+  for (const id of ["play", "pause"]) assert.ok(!b.at[id].hidden && b.at[id].disabled);
+  assert.ok(b.at.seek.hidden && b.at.clear.hidden);
+  b.nextLine(2_000);
+  b.welcomed("p2");
+  assert.ok(!b.at.transport.hidden && b.at.play.disabled);
+  b.at.play.onclick();
+  b.told(shared(3, { steer: false }));
+  assert.ok(b.at.transport.hidden);
+  sent(b);
+});
+
+test("pending steering words follow the first waiting action until its answer, including retries", () => {
+  for (const [id, words] of [["skip", "Skipping…"], ["back", "Going back…"], ["pause", "Pausing…"], ["play", "Playing…"],
+    ["Move down", "Moving…"], ["Remove", "Removing…"], ["Play now", "Playing…"], ["Play next", "Moving…"],
+    ["clear", "Clearing…"], ["shuffle", "Working…"], ["repeat", "Working…"], ["seek", "Working…"]]) {
+    const b = steering({ now: playing({ sounding: id !== "play" }) });
+    if (id === "clear") clearQueue(b);
+    else if (id === "seek") {
+      b.at.seek.value = "20000";
+      b.at.seek.oninput();
+      b.at.seek.onchange();
+    } else if (/^[A-Z]/.test(id)) action(menu(b, 1), id).onclick();
+    else press(b, id);
+    assert.equal(b.at.working?.textContent, words, id);
+    b.pass(GAP);
+    if (id === "skip") {
+      b.told(result(1, "busy"));
+      press(b, "skip");
+      press(b, "pause");
+      b.answered(12_000);
+      assert.equal(b.at.working.textContent, words);
+      assert.equal(b.all("steer").length, 2);
+      b.told(result(2, "already"));
+      assert.equal(b.said, "Already skipped.");
+      assert.equal(b.at.working.textContent, "Pausing…");
+      b.pass(2 * GAP);
+      b.told(result(3, "done"));
+    } else b.told(result(1, id === "clear" ? "cleared" : "done"));
+    assert.equal(b.at.working.textContent, "");
+  }
+});
+
+test("a waiting steer stays visible behind an Add and disappears if permission is lost", () => {
+  const b = steering().searched("Acre");
+  b.tap("found", 0);
+  press(b, "skip");
+  assert.equal(b.at.working?.textContent, "Skipping…");
+  b.told(shared(3, { steer: false }));
+  assert.equal(b.at.working.textContent, "");
+});
+
+test("unheard Clear is dropped on return, whether numbered, unsent or behind another change", () => {
+  for (const when of ["numbered", "unsent", "queued"]) {
+    const b = steering();
+    if (when === "queued") press(b, "skip");
+    clearQueue(b);
+    if (when !== "unsent") b.pass(GAP);
+    const before = b.all("steer").filter(it => it.do.clear);
+    assert.equal(before.length, when === "numbered" ? 1 : 0);
+    b.closed();
+    b.nextLine(2_000);
+    b.welcomed("p2", "Sam", { next: when === "queued" ? 2 : 1 });
+    b.told(shared(3));
+    b.pass(3 * GAP);
+    assert.equal(b.said, "That didn't go through. Try again.");
+    assert.deepEqual(b.all("steer").filter(it => it.do.clear), before);
+    if (when === "queued") b.told(result(1, "skipped"));
+    press(b, "pause");
+    b.pass(2 * GAP);
+    assert.deepEqual(b.all("steer").at(-1).do, { pause: { song: "s" } });
+    assert.equal(b.all("steer").at(-1).n, when === "queued" ? 2 : 1);
+  }
+});
+
+test("a Clear heard before the line dropped is read back exactly once and never sent again", () => {
+  const b = steering();
+  clearQueue(b);
+  b.pass(GAP);
+  b.closed();
+  b.nextLine(2_000);
+  b.welcomed("p2", "Sam", { next: 2 });
+  b.told(shared(3, { queue: [] }));
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("read"), [{ n: 1 }]);
+  assert.deepEqual(b.all("steer").map(it => it.do), [{ clear: {} }]);
+  b.told({ pending: { n: 1 } });
+  b.answered(3_000);
+  assert.equal(b.at.working?.textContent, "Clearing…");
+  assert.equal(b.all("steer").length, 1);
+  assert.equal(b.said, "Connected again.");
+  b.told(result(1, "cleared"));
+  assert.equal(b.said, "Queue cleared.");
+  assert.equal(b.at.working.textContent, "");
+});
+
+test("missing or non-list queue and later are empty and the next view still works", () => {
+  const b = steering().searched("Glade");
+  for (const [i, value] of [undefined, null, false, 4, "bad", {}].entries()) {
+    b.told(shared(3 + 2 * i, { queue: value, later: [pick("Reed")], more: 8 }));
+    assert.equal(b.at.picks.children.length, 0);
+    assert.equal(b.at.later.children.length, 1);
+    b.told(shared(4 + 2 * i, { later: value }));
+    assert.equal(b.at.picks.children.length, 4);
+    assert.equal(b.at.later.children.length, 0);
+    assert.equal(b.at.room.textContent, "1 of your 5 songs waiting.");
+  }
+});
+
+test("invalid repeat modes never produce a frame", () => {
+  const b = steering();
+  for (const [i, repeat] of [undefined, null, "bad", "constructor", "__proto__", ["all"]].entries()) {
+    b.told(shared(i + 3, { repeat }));
+    b.at.repeat.onclick();
+    b.pass(GAP);
+    assert.deepEqual(b.all("steer"), []);
+  }
+  b.told(shared(10));
+  press(b, "repeat");
+  b.pass(2 * GAP);
+  assert.deepEqual(b.all("steer")[0].do, { repeat: { mode: "all" } });
+});
+
+test("a view of the same song during a seek leaves the thumb and its original target alone", () => {
+  const b = steering();
+  const seek = control(b, "seek");
+  seek.onpointerdown();
+  seek.value = "78000";
+  seek.oninput();
+  b.told(shared(3, { now: playing({ position_ms: 14500, sounding: false }) }));
+  b.answered(1_000);
+  assert.equal(+seek.value, 78_000);
+  assert.equal(b.at.elapsed.textContent, "1:18");
+  seek.onchange();
+  sent(b, { seek: { song: "s", to_ms: 78_000 } });
+  assert.equal(+seek.value, 14_500);
+});
+
+test("only a changed song reports why a drag was cancelled", () => {
+  for (const why of ["song", "stall", "browser"]) {
+    const b = steering();
+    const seek = control(b, "seek");
+    const was = b.said;
+    seek.onpointerdown();
+    seek.value = "76000";
+    seek.oninput();
+    if (why === "song") b.told(shared(3, { now: playing({ song: "t" }) }));
+    if (why === "browser") seek.onpointercancel();
+    if (why === "stall") {
+      b.pass(4_500);
+      assert.equal(b.said, "Reconnecting…");
+      b.told({ beat: {} });
+    }
+    seek.onchange();
+    sent(b);
+    assert.equal(b.said, why === "song" ? "That song has ended." : why === "stall" ? "" : was);
+  }
+});
+
+test("row 100 cannot move down into the unshown stretch", () => {
+  const queue = Array.from({ length: 100 }, (_, i) => hostSong("Twilight " + i));
+  const b = steering({ queue, more: 37, later: [pick("Field")] });
+  const last = menu(b, 99);
+  const down = action(last, "Move down");
+  assert.ok(down.disabled);
+  down.onclick();
+  sent(b);
+  action(last, "Move up").onclick();
+  sent(b, { move: { entry: queue[99].entry, after: queue[97].entry } });
+});
+
+test("transport and row buttons use manipulation for touch", () => {
+  assert.match(PAGE.match(/<style>([\s\S]*)<\/style>/)[1], /#transport button, li button\s*\{\s*touch-action: manipulation;/);
+});
+
+test("a Clear above the welcome's next number is also unheard and cannot fire on return", () => {
+  const b = steering();
+  press(b, "skip");
+  b.pass(GAP);
+  b.told(result(1, "already"));
+  clearQueue(b);
+  b.pass(GAP);
+  assert.equal(b.all("steer")[1].n, 2);
+  b.closed();
+  b.nextLine(2_000);
+  b.welcomed("p2", "Sam", { next: 1 });
+  b.told(shared(3));
+  b.answered(12_000);
+  assert.deepEqual(b.all("read"), []);
+  assert.deepEqual(b.line.said.filter(it => it.steer), []);
+  assert.equal(b.at.working.textContent, "");
+});
+
+test("an expired Clear answer leaves the new view and the same uncertainty as an expired Add", () => {
+  const b = steering();
+  clearQueue(b);
+  b.pass(GAP);
+  b.hide();
+  b.closed();
+  b.sleep(180_000);
+  b.hide(false);
+  b.nextLine(2_000);
+  b.welcomed("p2", "Sam", { next: 2 });
+  b.told(shared(3, { queue: [pick("Hillrose")] }));
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("read"), [{ n: 1 }]);
+  assert.equal(b.said, "Connected again.");
+  b.told({ no: { why: "read_again", n: 1 } });
+  assert.equal(b.said, "The host's player didn't say whether that was done. Look at the list before you try again.");
+  assert.equal(b.at.working.textContent, "");
+  assert.match(b.at.picks.textContent, /Hillrose/);
+  b.answered(12_000);
+  assert.deepEqual(b.all("steer").map(it => it.do), [{ clear: {} }]);
+  assert.deepEqual(b.all("read"), [{ n: 1 }, { n: null }]);
+  press(b, "pause");
+  b.pass(2 * GAP);
+  assert.equal(b.all("steer")[1].n, 2);
 });

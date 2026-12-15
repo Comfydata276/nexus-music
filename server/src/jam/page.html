@@ -20,7 +20,12 @@ h1, h2, p, ol, ul { margin: 0; padding: 0; }
 h1 { font-size: 1.35rem; }
 h2 { color: var(--soft); font-size: .95rem; font-weight: 600; }
 h1:focus, h2:focus { outline: none; }
-#said { background: var(--ink); color: var(--ground); overflow-wrap: anywhere; padding: .6rem 1rem; position: sticky; top: 0; z-index: 1; }
+/* In the Jam a short notice occupies the heading's space without pushing the controls down. */
+#messages { position: sticky; top: 0; z-index: 1; }
+#messages.joined { height: 0; }
+#messages.joined:has(p:not(:empty)) + #all #top { opacity: 0; }
+#said { background: var(--ink); color: var(--ground); overflow-wrap: anywhere; padding: .6rem 1rem; }
+#working:not(:empty) { background: var(--ground); padding: .3rem 1rem; text-align: center; }
 #said:empty { padding: 0; }
 #said.end { background: none; color: inherit; font-size: 1.35rem; font-weight: 600; margin: 0 auto; max-width: 32rem; padding-top: 3rem; }
 #all { margin: 0 auto; max-width: 32rem; padding: 1rem 1rem 2rem; }
@@ -63,6 +68,7 @@ li > button { flex: none; }
 #gone { accent-color: var(--accent); display: block; height: .4rem; margin-top: .7rem; width: 100%; }
 .controls { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .55rem; }
 .controls button { flex: 1 1 auto; min-height: max(48px, 3rem); padding-inline: .6rem; }
+#transport button, li button { touch-action: manipulation; }
 #transport .controls { justify-content: center; }
 #transport .controls button { flex-basis: 4rem; }
 #transport .modes button { flex-basis: 7rem; font-size: .9rem; }
@@ -85,6 +91,7 @@ button[aria-pressed=true], button[aria-expanded=true] { border-color: var(--acce
 #picks .who, #later .who { flex-wrap: wrap; }
 #picks .who > .cut, #later .who > .cut { max-width: 100%; }
 .away #playing, .away #found, .away #queue, .away #people { opacity: .5; }
+.away button:disabled, .away button[aria-disabled=true] { opacity: 1; }
 @media (min-width: 38rem) {
   #all { max-width: 60rem; }
   #door { max-width: 32rem; }
@@ -94,7 +101,10 @@ button[aria-pressed=true], button[aria-expanded=true] { border-color: var(--acce
 </style>
 </head>
 <body>
+<div id="messages">
 <p id="said" role="status"></p>
+<p id="working" class="soft" role="status"></p>
+</div>
 <div id="all">
 <h1 id="top" tabindex="-1">Jam</h1>
 <form id="door" novalidate>
@@ -236,7 +246,7 @@ let heard = 0, beaten = 0, seen = 0, since = 0, cameAt = 0;
 let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
 let jobs = [], nextChange = 1;
-let opened = null, clearing = null, seeking = null, cleared = false;
+let opened = null, clearing = false, seeking = null, cleared = false;
 const late = new Map();
 const songs = new Map();                  // what each row of the search stands at, by its handle
 let want = "", owed = false, ask = null, nextSearch = 1, askTries = 0, askLater = 0, askTimes = [], found = null;
@@ -247,8 +257,18 @@ const fits = (text, [chars, bytes]) => [...text].length <= chars && new TextEnco
 
 // ----- Words -------------------------------------------------------------------------------
 
-// One place speaks, and it is read out: words, with names and titles among them as elements. What
-// passes is taken away again.
+// An outcome can be read while the next steer is waiting. Announce its progress only on change.
+const PROGRESS = {
+  skip: "Skipping…", back: "Going back…", pause: "Pausing…", play: "Playing…", jump: "Playing…",
+  move: "Moving…", remove: "Removing…", clear: "Clearing…"
+};
+
+function drawWorking() {
+  const pending = jobs.find(job => job.change);
+  const words = pending ? PROGRESS[Object.keys(pending.change)[0]] || "Working…" : "";
+  if (at("working").textContent !== words) at("working").textContent = words;
+}
+
 function say(words, stays) {
   clearTimeout(quiet);
   at("said").replaceChildren(...[words].flat().filter(Boolean));
@@ -320,6 +340,7 @@ function drawStage() {
   at("join").disabled = stage === "joining";
   // With nothing left to do (or one thing) the one sentence is the page.
   at("top").hidden = stage === "over" || aside;
+  at("messages").className = stage === "in" ? "joined" : "";
   at("said").className = stage === "over" || aside ? "end" : "";
 }
 
@@ -346,6 +367,8 @@ const entries = () => view ? view.queue.concat(view.later) : [];
 const requests = () => entries().filter(item => item.by !== null);
 const mine = () => requests().filter(item => isMe(item.by)).length;
 const radio = () => view?.state === "radio";
+// What is laid out follows the last view, even on a stalled line or while awaiting a fresh view.
+const showEdits = () => view?.steer && !radio();
 const canSteer = () => live() && seen && view?.steer;
 const canEdit = () => canSteer() && !radio();
 // What is on its way and not in the list yet: it may be seen there before the answer comes.
@@ -380,8 +403,8 @@ function drawFound() {
     const words = stands === "adding" ? "Adding…" : stands === "added" ? "Added" : "Add";
     const off = Boolean(stands) || full || !live();
     mark(row.act, words, `${words} ${song.title}`.replace(TURNS, ""), off);
-    row.next.hidden = !canEdit();
-    mark(row.next, row.next.hidden ? "" : "Play next", `Play next ${song.title}`.replace(TURNS, ""), off);
+    row.next.hidden = !showEdits();
+    mark(row.next, row.next.hidden ? "" : "Play next", `Play next ${song.title}`.replace(TURNS, ""), off || !canEdit());
   });
 }
 
@@ -399,7 +422,7 @@ function choices(row, item, place) {
   for (const [i, [words, change, disabled]] of actions.entries()) {
     const it = row.menu.children[i] || button(words, words, null);
     if (!row.menu.children[i]) row.menu.append(it);
-    it.disabled = Boolean(disabled);
+    it.disabled = Boolean(disabled) || !canEdit();
     it.onclick = () => {
       if (it.disabled || !canEdit() || opened !== row) return;
       closeMenu(true);
@@ -444,14 +467,15 @@ function drawPicks() {
   const empty = !queue.length && !more;
   at("none").hidden = !empty;
   at("more").textContent = more ? `and ${more} more after these` : "";
-  if (!canEdit() || empty) {
+  if (!showEdits() || empty) {
     if (opened && opened.contains(document.activeElement) || clearing && at("question").contains(document.activeElement)) {
       at("asked").focus({ preventScroll: true });
     }
     closeMenu(false);
-    clearing = null;
+    clearing = false;
   }
-  at("clear").hidden = !canEdit() || empty || Boolean(clearing);
+  at("clear").hidden = !showEdits() || empty || clearing;
+  at("clear").disabled = at("cancel").disabled = at("confirm").disabled = !canEdit();
   at("question").hidden = !clearing;
   for (const [id, items] of [["picks", queue], ["later", view?.later || []]]) {
     list(id, items, item => item.entry, queueRow, (row, item, place) => {
@@ -463,7 +487,8 @@ function drawPicks() {
       row.act.hidden = !isMe(item.by);
       const going = jobs.some(job => job.pick === item.entry);
       mark(row.act, going ? "Taking back…" : "Take back", `Take back ${item.title}`.replace(TURNS, ""), going || !live());
-      row.options.hidden = !canEdit();
+      row.options.hidden = !showEdits();
+      row.options.disabled = !canEdit();
       row.options.setAttribute("aria-label", `Options for ${item.title}`.replace(TURNS, ""));
       row.options.setAttribute("aria-expanded", String(opened === row));
       row.menu.hidden = opened !== row;
@@ -486,7 +511,8 @@ function drawNow() {
   drawTransport(now);
   at("heard").textContent = !live() ? "Was playing" : now && !now.sounding ? "Paused" : "Now playing";
   at("playing").setAttribute("aria-busy", String(!live()));
-  at("song").hidden = at("gone").hidden = !now;
+  at("song").hidden = !now;
+  at("gone").hidden = !now?.duration_ms || !at("seek").hidden;
   at("state").hidden = Boolean(now);
   if (!now) {
     at("state").textContent = view ? STATE[view.state] || "" : "";
@@ -519,19 +545,28 @@ function drawCover() {
 
 const stamp = ms => Math.floor(ms / 60000) + ":" + String(Math.floor(ms / 1000) % 60).padStart(2, "0");
 
+const modes = ["off", "all", "one"];
+
 function drawTransport(now) {
-  at("policy").textContent = view && !view.steer ? CHANGE.not_allowed : "";
-  at("transport").hidden = !canSteer();
-  at("play").hidden = !canSteer() || Boolean(now?.sounding);
-  at("pause").hidden = !canSteer() || !(radio() || now?.sounding);
-  at("back").hidden = at("skip").hidden = !canEdit() || !now;
-  at("shuffle").hidden = at("repeat").hidden = !canEdit();
+  const visible = view?.steer, mode = modes.indexOf(view?.repeat);
+  at("policy").textContent = view && !visible ? CHANGE.not_allowed : "";
+  at("transport").hidden = !visible;
+  at("play").hidden = !visible || Boolean(now?.sounding);
+  at("pause").hidden = !visible || !(radio() || now?.sounding);
+  at("back").hidden = at("skip").hidden = !showEdits() || !now;
+  at("shuffle").hidden = at("repeat").hidden = !showEdits();
   at("shuffle").textContent = view?.shuffle ? "Shuffle on" : "Shuffle off";
   at("shuffle").setAttribute("aria-pressed", String(Boolean(view?.shuffle)));
-  at("repeat").textContent = "Repeat " + (view?.repeat || "off");
-  at("repeat").setAttribute("aria-pressed", String(Boolean(view && view.repeat !== "off")));
-  at("timeline").hidden = at("seek").hidden = !canEdit() || !now?.duration_ms;
-  if (seeking && (at("seek").hidden || seeking.song !== now.song)) seeking.cancelled = true;
+  at("repeat").textContent = mode < 0 ? "Repeat" : "Repeat " + view.repeat;
+  at("repeat").setAttribute("aria-pressed", String(mode > 0));
+  at("timeline").hidden = at("seek").hidden = !showEdits() || !now?.duration_ms;
+  if (seeking && !seeking.cancelled && (!canEdit() || at("seek").hidden || seeking.song !== now?.song)) {
+    seeking.cancelled = true;
+    if (canSteer() && seeking.song !== now?.song) say(CHANGE.ended);
+  }
+  at("play").disabled = at("pause").disabled = !canSteer();
+  at("back").disabled = at("skip").disabled = at("seek").disabled = at("shuffle").disabled = !canEdit();
+  at("repeat").disabled = !canEdit() || mode < 0;
 }
 
 // Drawn on only while it sounds and the line is known to be there. The thumb belongs to the
@@ -541,7 +576,6 @@ function drawGone() {
   if (!now || !live()) return;
   const played = now.position_ms + (now.sounding ? now.ago_ms + Date.now() - since : 0);
   const position = Math.max(0, Math.min(played, now.duration_ms));
-  at("gone").hidden = !now.duration_ms || !at("seek").hidden;
   at("gone").max = now.duration_ms || 1;
   at("gone").value = position;
   if (at("seek").hidden || (seeking && !seeking.cancelled)) return;
@@ -559,6 +593,7 @@ function showTime() {
 
 function draw() {
   at("jam").className = live() ? "" : "away";
+  drawWorking();
   drawNow();
   drawRoom();
   drawFound();
@@ -783,8 +818,14 @@ function welcome(told) {
   say(first ? ["You're in as ", own(told.name), "."] : "Connected again.");
   // In by a line that was opened just before the page was hidden: let go as any hidden page is.
   if (document.hidden && !hiding) hiding = setTimeout(outOfSight, Math.max(0, (hidAt || Date.now()) + HIDDEN - Date.now()));
-  // A change whose answer was lost: one the server never had is said again, with the number it
-  // waits for, and of one it had it is asked what became of it.
+  // A confirmed Clear must never fire on return. Keep only a Clear known to have reached
+  // the server, so we can ask what became of it. Other unheard changes keep their targets.
+  const before = jobs.length;
+  jobs = jobs.filter(job => !job.change?.clear || (job.n && job.n < told.next));
+  if (jobs.length < before) {
+    drawWorking();
+    say(CHANGE.failed);
+  }
   for (const n of late.keys()) if (n >= told.next) late.delete(n);
   const job = jobs[0];
   if (job && job.n) {
@@ -797,6 +838,8 @@ function welcome(told) {
 
 function show(told) {
   if (told.n < seen) return;
+  if (!Array.isArray(told.queue)) told.queue = [];
+  if (!Array.isArray(told.later)) told.later = [];
   [seen, view, since] = [told.n, told, Date.now()];
   if (cleared) { cleared = false; say(CHANGE.cleared); }
   prune();
@@ -971,6 +1014,7 @@ function changed(n, outcome) {
   if (current && ["busy", "changed", "too_fast"].includes(outcome)) {
     if (job.change?.seek && jobs.slice(1).some(other => other.change?.seek)) {
       jobs.shift();
+      drawWorking();
       return work();
     }
     job.retry = true;
@@ -1093,11 +1137,12 @@ for (const name of ["play", "pause", "skip", "back"]) {
 }
 at("shuffle").onclick = () => { if (canEdit()) steer({ shuffle: { on: !view.shuffle } }); };
 at("repeat").onclick = () => {
-  if (canEdit()) steer({ repeat: { mode: { off: "all", all: "one", one: "off" }[view.repeat] } });
+  const mode = modes.indexOf(view?.repeat);
+  if (canEdit() && mode >= 0) steer({ repeat: { mode: modes[(mode + 1) % modes.length] } });
 };
 
 function beginSeek() {
-  if (!at("seek").hidden) seeking = { song: view.now.song, target: target() };
+  if (canEdit() && !at("seek").hidden) seeking = { song: view.now.song, target: target() };
 }
 function endSeek() {
   seeking = null;
@@ -1124,21 +1169,21 @@ at("seek").onchange = () => {
 
 at("clear").onclick = () => {
   if (!canEdit() || at("clear").hidden) return;
-  clearing = target();
+  clearing = true;
   closeMenu(false);
   drawPicks();
   at("cancel").focus();
 };
 at("cancel").onclick = () => {
-  clearing = null;
+  if (!canEdit() || !clearing) return;
+  clearing = false;
   drawPicks();
   at("clear").focus();
 };
 at("confirm").onclick = () => {
   if (!canEdit() || !clearing) return;
-  const asked = clearing;
-  clearing = null;
-  steer({ clear: {} }, asked);
+  clearing = false;
+  steer({ clear: {} });
   drawPicks();
   at("clear").focus();
 };

@@ -4,13 +4,15 @@ text at twice its size; what it keeps, what it asks of the network, and that the
 complains of nothing (the policy, the digests).
 
     PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]
-    Add --scripted to exercise steering in all four size/colour pairs with a local guest socket fixture."""
+    Add --scripted to exercise steering in all four size/colour pairs with a local guest socket fixture.
+    Add --before <commit> to measure the same stall on that page before walking the current one."""
 import argparse
 import asyncio
 import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -124,17 +126,50 @@ window.WebSocket = class {
   }
   send(frame) {
     const word = JSON.parse(frame);
-    if (word.beat) queueMicrotask(() => standIn.tell({beat: {}}));
-    else standIn.sent.push(word);
+    if (!word.beat) standIn.sent.push(word);
+    else if (!standIn.hold) queueMicrotask(() => standIn.tell({beat: {}}));
   }
   close() { this.readyState = 3; }
 };
 """
 
 
-async def scripted(phone):
-    folder = Path(__file__).resolve().parents[2] / "server/src/jam"
-    script, style = [re.search(f'const {name}: &str = "(.*?)"', (folder / "door.rs").read_text())[1] for name in ("SCRIPT", "STYLE")]
+async def stall(phone, before):
+    """Compare document positions, including the search box below the player and a Take back."""
+    page = phone.page
+    positions = """() => Object.fromEntries(['#find', '#picks .withdraw:not([hidden])', '#here'].map(selector => {
+        const element = document.querySelector(selector);
+        return [selector, element.getBoundingClientRect().top + scrollY];
+    }))"""
+    await page.evaluate("standIn.hold = true")
+    live = await page.evaluate(positions)
+    await phone.says("Reconnecting…", 6)
+    stalled = await page.evaluate(positions)
+    await phone.look("34-before-stall" if before else "35-stalled", whole=True)
+    if not before:
+        for selector in ["#pause", "#skip", "#seek", "#back", "#shuffle", "#repeat", "#picks .options", "#clear"]:
+            control = page.locator(selector).first
+            assert await control.is_visible() and await control.is_disabled(), selector
+    await page.evaluate("() => { standIn.hold = false; standIn.tell({beat: {}}); }")
+    await phone.shown("Now playing")
+    back = await page.evaluate(positions)
+    print(f"      {before or 'current'} {phone.size} {phone.scheme} y in px, live {live}, stalled {stalled}, back {back}")
+    if not before:
+        assert live == stalled == back, (live, stalled, back)
+        assert await page.locator("#skip").is_enabled()
+
+
+async def scripted(phone, before=None):
+    root = Path(__file__).resolve().parents[2]
+
+    def source(file):
+        path = f"server/src/jam/{file}"
+        if before:
+            return subprocess.check_output(["git", "show", f"{before}:{path}"], cwd=root, text=True, timeout=10)
+        return (root / path).read_text()
+
+    door, html = source("door.rs"), source("page.html")
+    script, style = [re.search(f'const {name}: &str = "(.*?)"', door)[1] for name in ("SCRIPT", "STYLE")]
     policy = (f"default-src 'none'; script-src '{script}'; style-src '{style}'; connect-src wss://jam.invalid; "
               "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'")
     link = "https://jam.invalid/jam/" + fresh(24)
@@ -143,7 +178,7 @@ async def scripted(phone):
         if route.request.url != link:
             await route.abort()
             return
-        await route.fulfill(path=folder / "page.html", content_type="text/html; charset=utf-8", headers={"Content-Security-Policy": policy})
+        await route.fulfill(body=html, content_type="text/html; charset=utf-8", headers={"Content-Security-Policy": policy})
 
     async def prepare(page):
         await page.route("**/*", intercept)
@@ -201,10 +236,15 @@ async def scripted(phone):
                             next_search=1, picks_max=5, terms=1))
     await publish()
     await tell(cover=dict(song=song, pixels=colours()))
+    if before:
+        await stall(phone, before)
+        await phone.context.close()
+        return
     await phone.look("22-steer")
     await phone.look("23-one-queue", whole=True)
     await phone.so("48px transport", "['back','pause','skip'].every(id => document.getElementById(id).offsetHeight >= 48)")
     await phone.press("Pause")
+    await phone.shown("Pausing…")
     await steer("pause", dict(song=song))
     assert await page.locator("#pause").is_visible()
     now["sounding"] = False
@@ -230,8 +270,11 @@ async def scripted(phone):
     await session.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
     await session.detach()
     await steer("seek", dict(song=song, to_ms=aim))
+    assert int(await bar.input_value()) < aim, "seek became final before its view"
     now["position_ms"] = aim
     await publish()
+    assert int(await bar.input_value()) >= aim
+    await stall(phone, before)
     for control, action, fields, update in [("Shuffle off", "shuffle", dict(on=True), dict(shuffle=True)),
                                             ("Repeat off", "repeat", dict(mode="all"), dict(repeat="all"))]:
         await phone.press(control)
@@ -249,6 +292,8 @@ async def scripted(phone):
     await menu(rows.nth(1))
     await phone.look("26-menu")
     await page.evaluate("document.documentElement.style.fontSize = '200%'")
+    await rows.nth(1).evaluate("it => it.scrollIntoView({block: 'center'})")
+    await phone.look("27-menu-larger")
     await phone.look("27-larger-text", whole=True)
     await page.evaluate("document.documentElement.style.fontSize = ''")
     await phone.press("Move down")
@@ -335,6 +380,10 @@ async def scripted_walk(play, asked):
     try:
         for size in SIZES.values():
             for scheme in SIZES:
+                if asked.before:
+                    previous = Phone(browser, scheme, asked.shots, [], [])
+                    previous.size = size
+                    await asyncio.wait_for(scripted(previous, asked.before), timeout=40)
                 phone = Phone(browser, scheme, asked.shots, [], [])
                 phone.size = size
                 await asyncio.wait_for(scripted(phone), timeout=120)
@@ -570,7 +619,10 @@ async def main():
     words.add_argument("--shots", default="")
     words.add_argument("--crossed", action="store_true", help="the other pairing: 412x915 light and 360x640 dark")
     words.add_argument("--scripted", action="store_true", help="stand-in guest socket only, all sizes and schemes, no servers")
+    words.add_argument("--before", help="also measure the stall at an earlier git commit (hex id, with --scripted)")
     asked = words.parse_args()
+    if asked.before and (not asked.scripted or not re.fullmatch(r"[0-9a-f]{8,40}", asked.before)):
+        words.error("--before needs a commit id and --scripted")
     if asked.scripted:
         async with async_playwright() as play:
             await scripted_walk(play, asked)
