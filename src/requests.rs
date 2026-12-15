@@ -205,6 +205,11 @@ fn backend_pausing(
     )
 }
 
+/// S19j: the history as last read for the Requests page (the connection's number, the read's
+/// turn, the rows), kept to be matched again against each new copy of the library. A name of
+/// its own so that the controller need not name the Nexus server's component.
+pub(crate) type HistoryRead = (u64, u64, Vec<nexus_core::nexus::requests::AskedRelease>);
+
 pub(crate) fn project_history(rows: Vec<nexus_core::nexus::requests::AskedRelease>) -> Vec<crate::asked::Asked> {
     project_history_in(rows, crate::search::current().as_deref())
 }

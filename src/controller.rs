@@ -624,7 +624,7 @@ pub struct Controller {
     asked_place: RefCell<nexus_core::requests::Place>,
     /// S19j: the history as the server gave it at the last read that was taken (its connection
     /// and number), to be matched again when this PC's copy of the library comes or changes.
-    asked_read: RefCell<Option<(u64, u64, Vec<nexus_core::nexus::requests::AskedRelease>)>>,
+    asked_read: RefCell<Option<crate::requests::HistoryRead>>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
