@@ -33,6 +33,84 @@ impl Keys {
             Pressed::Elsewhere => self,
         }
     }
+
+    /// A key that moves through a list (an arrow, Page Up or Down, Home, End) is about to
+    /// come. While the keys are the queue's but it has nothing to move through (its last song
+    /// plays, or "Recently played" is shown), it is the page's, and the keys go with it, as if
+    /// the page had been pressed (C102). A queue that is there but can't be used just now
+    /// ([`QueueForMoves::Held`]) keeps the keys, and the move does nothing (C102 fix round 1).
+    /// `page_has_list`: the page is one with songs to move through.
+    pub fn before_a_move(self, queue: QueueForMoves, page_has_list: bool) -> Keys {
+        if self.in_queue && queue == QueueForMoves::Nothing && page_has_list { self.after(Pressed::Page) } else { self }
+    }
+}
+
+/// What the queue has for a key that moves, for [`Keys::before_a_move`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueForMoves {
+    /// Songs coming that the keys can take.
+    Rows,
+    /// Nothing to move through: its last song plays, or "Recently played" is shown.
+    Nothing,
+    /// There, but not usable just now: another device's queue while that device is away or
+    /// its rows are awaited, or a panel (Connect, a Jam) over it. Its rows may be painted dimmed.
+    Held,
+}
+
+/// A key as the window names it, for [`past_a_menu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Named {
+    Escape,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// Any other: a letter, Delete, F6, F5, ...
+    Other,
+}
+
+/// Whether a key pressed while one of the window's menus is open goes past it (C102). The menu
+/// has its own keys first (the arrows, Tab, Return, and Space once an entry is chosen); Escape
+/// puts it away; the player's own keys reach the player, as C100 left them: Space, Left and
+/// Right (back or on a few seconds), and the arrows with Ctrl (the song before or after, the
+/// volume). Any other key would act on what is behind the menu, so it waits until the menu is
+/// put away.
+pub fn past_a_menu(key: Named, control: bool, alt: bool) -> bool {
+    match key {
+        Named::Escape => true,
+        _ if alt => false,
+        Named::Space | Named::Left | Named::Right => true,
+        Named::Up | Named::Down => control,
+        Named::PageUp | Named::PageDown | Named::Home | Named::End | Named::Other => false,
+    }
+}
+
+/// How far an arrow moves a notice's words: about two of their lines.
+pub const NOTICE_LINE: f32 = 40.0;
+
+/// Where a notice's words stand after a key (C102): `top` is how far down they are scrolled,
+/// `shown` how much of them is in view and `whole` how tall they are, all in the window's
+/// points. The arrows move them by about two lines, Page Up and Down by what is in view less
+/// that, Home and End to the top and to the end; never past either. Any other key leaves them
+/// where they are.
+pub fn notice_scrolled(key: Named, top: f32, shown: f32, whole: f32) -> f32 {
+    let end = (whole - shown).max(0.0);
+    let page = (shown - NOTICE_LINE).max(NOTICE_LINE);
+    let to = match key {
+        Named::Down => top + NOTICE_LINE,
+        Named::Up => top - NOTICE_LINE,
+        Named::PageDown => top + page,
+        Named::PageUp => top - page,
+        Named::Home => 0.0,
+        Named::End => end,
+        _ => return top,
+    };
+    to.clamp(0.0, end)
 }
 
 /// What became of the keyboard's song when the queue changed.
@@ -47,8 +125,11 @@ pub enum Stands {
 }
 
 /// `was` and `is` are the queue before and after, each from the song that plays; `place` is
-/// the keyboard's, counted from the song after it. `deleted`: Delete was pressed on it, here.
-pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: bool) -> Stands {
+/// the keyboard's, counted from the song after it. `deleted`: the song Delete was pressed on,
+/// here, since the queue was last shown. It counts for that song only: if no answer came (the
+/// other device went away) and the keyboard has moved on, a later change does not keep its
+/// place for another song (C102).
+pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: Option<&T>) -> Stands {
     // (Counted from the song that plays, as the lists are.)
     let at = place + 1;
     if at >= was.len() { return Stands::Gone; }
@@ -65,7 +146,7 @@ pub fn stands<T: PartialEq>(was: &[T], is: &[T], place: usize, deleted: bool) ->
         let mut found = (before..is.len() - after).filter(|&i| is[i] == *song);
         if let (Some(at), None) = (found.next(), found.next()) { return now(at); }
     }
-    if deleted && was.first() == is.first() { Stands::Kept } else { Stands::Gone }
+    if deleted == Some(song) && was.first() == is.first() { Stands::Kept } else { Stands::Gone }
 }
 
 /// The row of the panel that shows `place`: the heading before the rest of the list (after the
@@ -90,10 +171,90 @@ mod tests {
         }
     }
 
+    /// C102 item 4: with nothing in the queue for them, a key that moves is the page's.
+    #[test]
+    fn a_move_with_nothing_in_the_queue_for_it_is_the_page_s() {
+        use QueueForMoves::*;
+        let (page, queue) = (Keys { in_queue: false, row: Some(3) }, Keys { in_queue: true, row: Some(3) });
+        // Nothing coming, or "Recently played" shown: to the page, the row kept for Tab / F6.
+        assert_eq!(queue.before_a_move(Nothing, true), page);
+        assert_eq!(Keys { in_queue: true, row: None }.before_a_move(Nothing, true), Keys { in_queue: false, row: None });
+        // Songs to move through: the queue's, as before.
+        assert_eq!(queue.before_a_move(Rows, true), queue);
+        // A page with no list to move in: nothing changes.
+        assert_eq!(queue.before_a_move(Nothing, false), queue);
+        // The page's already: it stays so.
+        for rows in [Rows, Nothing, Held] {
+            for list in [true, false] { assert_eq!(page.before_a_move(rows, list), page); }
+        }
+    }
+
+    /// C102 fix round 1: a queue that is there but can't be used just now (another device's,
+    /// painted dimmed while that device sleeps or its rows are awaited) keeps the keys: the
+    /// move does nothing, as on C101, so a Delete after it takes nothing from the page.
+    #[test]
+    fn a_move_in_a_queue_held_just_now_stays_the_queue_s() {
+        for keys in [Keys { in_queue: true, row: Some(2) }, Keys { in_queue: true, row: None }] {
+            for list in [true, false] {
+                assert_eq!(keys.before_a_move(QueueForMoves::Held, list), keys);
+            }
+        }
+    }
+
+    /// C102 item 5: with a menu open, only Escape and the player's own keys go past it.
+    #[test]
+    fn with_a_menu_open_only_escape_and_the_player_s_keys_go_past_it() {
+        use Named::*;
+        // (key, Ctrl, Alt) → goes past.
+        for (key, control, alt, past) in [
+            (Escape, false, false, true),
+            (Space, false, false, true),
+            (Left, false, false, true),
+            (Right, false, false, true),
+            (Left, true, false, true),
+            (Right, true, false, true),
+            (Up, true, false, true),
+            (Down, true, false, true),
+            // Behind it: the page's or the queue's row, back and forward, moving a song.
+            (Up, false, false, false),
+            (Down, false, false, false),
+            (Left, false, true, false),
+            (Right, false, true, false),
+            (Up, false, true, false),
+            (Down, false, true, false),
+            // F6, M, Delete, Page Down, Ctrl+A, Ctrl+F, F5 and the rest.
+            (PageDown, false, false, false),
+            (PageUp, false, false, false),
+            (Home, false, false, false),
+            (End, false, false, false),
+            (Other, false, false, false),
+            (Other, true, false, false),
+            (Other, false, true, false),
+        ] {
+            assert_eq!(past_a_menu(key, control, alt), past, "{key:?} Ctrl {control} Alt {alt}");
+        }
+    }
+
+    /// C102 item 7: the keys scroll a long notice's words, never past the top or the end.
+    #[test]
+    fn the_keys_scroll_a_notice_s_words_to_its_end_and_back() {
+        use Named::*;
+        // 1000 points of words, 300 in view: the end is at 700.
+        let at = |key, top| notice_scrolled(key, top, 300.0, 1000.0);
+        assert_eq!((at(Down, 0.0), at(Up, 80.0), at(PageDown, 0.0), at(PageUp, 520.0)), (40.0, 40.0, 260.0, 260.0));
+        assert_eq!((at(End, 0.0), at(Home, 700.0)), (700.0, 0.0));
+        assert_eq!((at(Down, 690.0), at(PageDown, 600.0), at(Up, 10.0), at(PageUp, 100.0)), (700.0, 700.0, 0.0, 0.0), "never past either");
+        // Other keys leave them; words that fit move for none.
+        for key in [Escape, Space, Left, Right, Other] { assert_eq!(at(key, 123.0), 123.0, "{key:?}"); }
+        for key in [Down, PageDown, End] { assert_eq!(notice_scrolled(key, 0.0, 300.0, 200.0), 0.0, "{key:?}"); }
+        // A tiny view still moves by a line a page.
+        assert_eq!(notice_scrolled(PageDown, 0.0, 30.0, 1000.0), NOTICE_LINE);
+    }
+
     fn now(was: &str, is: &str, song: char) -> Option<char> {
         let (was, is): (Vec<char>, Vec<char>) = (was.chars().collect(), is.chars().collect());
         let place = was.iter().position(|&one| one == song).unwrap() - 1;
-        match stands(&was, &is, place, false) {
+        match stands(&was, &is, place, None) {
             Stands::Kept => is.get(place + 1).copied(),
             Stands::At(place) => Some(is[place + 1]),
             Stands::Gone => None,
@@ -130,7 +291,8 @@ mod tests {
     #[test]
     fn a_song_deleted_here_leaves_the_keyboard_where_it_was() {
         let stands = |was: &str, is: &str, place| {
-            super::stands(&was.chars().collect::<Vec<_>>(), &is.chars().collect::<Vec<_>>(), place, true)
+            let was: Vec<char> = was.chars().collect();
+            super::stands(&was, &is.chars().collect::<Vec<_>>(), place, was.get(place + 1))
         };
         assert_eq!(stands("PABCDE", "PABDE", 2), Stands::Kept);
         assert_eq!(stands("PABCDE", "PABCD", 4), Stands::Kept, "the last: the window puts it on the one before");
@@ -142,13 +304,23 @@ mod tests {
         assert_eq!(stands("PABCDE", "ABDE", 2), Stands::Gone);
     }
 
+    /// C102 item 8: Delete was pressed on another song, and no answer came: the keyboard has
+    /// moved on since, and its own song went otherwise.
+    #[test]
+    fn a_delete_counts_for_the_song_it_was_pressed_on_only() {
+        let (was, is): (Vec<char>, Vec<char>) = ("PABCDE".chars().collect(), "PABDE".chars().collect());
+        assert_eq!(stands(&was, &is, 2, Some(&'C')), Stands::Kept);
+        assert_eq!(stands(&was, &is, 2, Some(&'B')), Stands::Gone, "Delete was on B, the keyboard is on C");
+        assert_eq!(stands(&was, &is, 2, Some(&'X')), Stands::Gone);
+    }
+
     /// Nobody here chose what comes to its place.
     #[test]
     fn a_song_gone_in_any_other_way_leaves_the_keyboard_on_no_row() {
         assert_eq!(now("PABCDE", "PABDE", 'C'), None, "taken out on another device");
         assert_eq!(now("PABCDE", "P", 'C'), None, "the queue was cleared");
         assert_eq!(now("PABCDE", "PDE", 'C'), None, "shuffle was switched off: it lies before the song that plays");
-        assert_eq!(stands::<char>(&[], &['P', 'A'], 0, false), Stands::Gone, "nothing was in it");
+        assert_eq!(stands::<char>(&[], &['P', 'A'], 0, None), Stands::Gone, "nothing was in it");
     }
 
     #[test]

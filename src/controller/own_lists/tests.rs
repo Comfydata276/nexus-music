@@ -492,9 +492,9 @@ fn c59_a_like_or_unlike_from_every_surface_shows_in_liked_songs_at_once() {
         ctl.open_menu(target, "Song", Vec::new(), 0., 0.);
         ctl.menu_activated(id);
     };
-    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None }, "star");
+    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None, opened_on: None }, "star");
     check("a song's menu (add)", &["dogwood", "birch", "alder"]);
-    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None }, "unstar");
+    menu(Target::Song { song: song("dogwood"), playlist: None, upcoming: None, opened_on: None }, "unstar");
     check("a song's menu (remove)", &["birch", "alder"]);
 
     // A selection's menu: "Like all" and "Remove from Liked songs".
@@ -4242,4 +4242,113 @@ fn c93_a_ping_reply_belongs_to_the_window_that_asked_even_if_the_turn_is_reused(
     rig.until("the new window can still confirm", |_| rig.asked("/rest/ping") == 2);
     rig.settle();
     assert!(!rig.ctl.is_offline());
+}
+
+/// C102 item 3: songs taken off the playlist the queue plays from, then put back by Undo.
+/// What is to come follows the playlist back, and the song that plays is never listed twice.
+/// On 1e4c3e53 the playing song came back as a second copy among those to come, and after
+/// every song was taken off (Ctrl+A, Delete) the queue did not follow the put-back at all.
+#[test]
+fn c102_undo_on_the_playing_playlist_brings_back_what_was_to_come_and_the_playing_song_once() {
+    const ALL: [&str; 4] = ["alder", "birch", "cedar", "dogwood"];
+    let rig = Rig::new(&[], &ALL);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &ALL);
+    // Played from the page as it shows the playlist (newest first), "birch" playing.
+    let playing = |id: &str| {
+        let view = ctl.order_for(key, &ctl.page.borrow().songs);
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = view.iter().map(|&at| song(ALL[at])).collect();
+        playback.origins = view.iter().map(|&at| Some(at)).collect();
+        playback.order = (0..ALL.len()).collect();
+        playback.cursor = playback.queue.iter().position(|song| song.id == id).unwrap();
+        playback.source = key.into();
+        playback.source_list = ids(&ALL);
+    };
+    // The queue in playing order, the song that plays in brackets.
+    let queue = || {
+        let playback = ctl.playback.borrow();
+        let names: Vec<String> = playback.order.iter().enumerate().map(|(at, &entry)| {
+            let id = &playback.queue[entry].id;
+            if at == playback.cursor { format!("[{id}]") } else { id.clone() }
+        }).collect();
+        names.join(" ")
+    };
+    let put_back = |what: &str| {
+        ctl.undo_last();
+        rig.until(what, |_| rig.lib().playlist == ids(&ALL));
+        rig.until("shown again", |_| rig.shown() == ids(&ALL));
+        rig.settle();
+    };
+    // The song that plays, taken off and put back.
+    playing("birch");
+    let before = queue();
+    assert_eq!(before, "dogwood cedar [birch] alder");
+    ctl.clear_selection();
+    ctl.track_clicked(rig.row_of("birch"), false, false);
+    ctl.remove_selection();
+    rig.until("birch taken off", |_| rig.lib().playlist == ids(&["alder", "cedar", "dogwood"]));
+    rig.settle();
+    assert_eq!(queue(), before, "taken off: it still plays, the rest as they were");
+    put_back("birch put back");
+    assert_eq!(queue(), before, "put back: birch once, and what was to come");
+    // Every song taken off (Ctrl+A, Delete) and put back.
+    ctl.set_selection((0..ALL.len()).collect());
+    ctl.remove_selection();
+    rig.until("all taken off", |_| rig.lib().playlist.is_empty());
+    rig.settle();
+    assert_eq!(queue(), "[birch]", "all taken off: only the one that plays");
+    put_back("all put back");
+    assert_eq!(queue(), before, "all put back: what was to come is to come again");
+}
+
+/// C102 fix round 2, must-fix 1: Repeat one on, the song that plays taken off the playlist, and
+/// it starts again (the same entry, a new play); then Undo: it is listed once, what was to come
+/// is to come. On 35f67522 the restart dropped where it stood, and the put-back copy joined the
+/// queue as a second "birch".
+#[test]
+fn c102_repeat_one_keeps_where_the_playing_song_stood_through_its_restart() {
+    const ALL: [&str; 3] = ["alder", "birch", "cedar"];
+    let rig = Rig::new(&[], &ALL);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &ALL);
+    {
+        let view = ctl.order_for(key, &ctl.page.borrow().songs);
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = view.iter().map(|&at| song(ALL[at])).collect();
+        playback.origins = view.iter().map(|&at| Some(at)).collect();
+        playback.order = (0..ALL.len()).collect();
+        playback.cursor = playback.queue.iter().position(|song| song.id == "birch").unwrap();
+        playback.source = key.into();
+        playback.source_list = ids(&ALL);
+        playback.repeat = 2;
+        playback.current_token = 7;
+    }
+    let queue = || {
+        let playback = ctl.playback.borrow();
+        let names: Vec<String> = playback.order.iter().enumerate().map(|(at, &entry)| {
+            let id = &playback.queue[entry].id;
+            if at == playback.cursor { format!("[{id}]") } else { id.clone() }
+        }).collect();
+        names.join(" ")
+    };
+    let before = queue();
+    assert_eq!(before, "cedar [birch] alder");
+    ctl.clear_selection();
+    ctl.track_clicked(rig.row_of("birch"), false, false);
+    ctl.remove_selection();
+    rig.until("birch taken off", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(queue(), before, "taken off: it still plays");
+    // The song ends; Repeat one starts the same entry again.
+    let turn = ctl.playback.borrow().turn;
+    ctl.on_engine_event(crate::audio::engine::Event::Finished);
+    assert_eq!((queue(), ctl.playback.borrow().turn), (before.clone(), turn + 1), "started again: a new play of the same entry");
+    ctl.undo_last();
+    rig.until("birch put back", |_| rig.lib().playlist == ids(&ALL));
+    rig.until("shown again", |_| rig.shown() == ids(&ALL));
+    rig.settle();
+    assert_eq!(queue(), before, "put back after the restart: birch once");
 }

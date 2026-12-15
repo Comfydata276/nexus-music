@@ -371,9 +371,12 @@ export component MainWindow inherits Window {
     // Put away, or another panel in its place: the keys are the page's again.
     changed queue-there => { if !self.queue-there { App.keys-in-queue = false; } }
     // Which of the two lists was pressed (src/keyboard.rs, C101). Neither: a menu, a message,
-    // what comes over the window, another panel, the title bar and the player bar.
+    // what comes over the window (the search's list too: a press while it is up picks from it
+    // or puts it away, and reaches nothing beneath, C102), another panel, the title bar and the
+    // player bar.
     public pure function pressed-in(x: length, y: length) -> PressedIn {
-        if !App.signed-in || root.asked || Menu.open || y < root.panels-top || y >= root.height - root.bar-height - root.foot-height
+        if !App.signed-in || root.asked || Menu.open || (Search.open && Search.items.length > 0)
+            || y < root.panels-top || y >= root.height - root.bar-height - root.foot-height
             || (Toast.visible && x >= toast.x && x < toast.x + toast.width && y >= toast.y && y < toast.y + toast.height) {
             return PressedIn.elsewhere;
         }
@@ -388,6 +391,11 @@ export component MainWindow inherits Window {
     property <length> bar-height: 84px;
     property <length> strip-height: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px;
     property <length> foot-height: max(self.strip-height, self.jam-on ? 22px : 0px);
+    // C102 fix round 1: the queue is there but can't be used just now: a panel over it, or
+    // another device's queue while that device is away or its rows are awaited (dimmed). A key
+    // that moves stays the queue's then, and does nothing (`Keys::before_a_move`).
+    property <bool> queue-held: Linked.open || self.jam-open || (App.queue-tab == 0 && (Linked.stale || (Linked.one-host && Linked.dimmed)
+        || Linked.awaiting-full || Linked.partial || Linked.rows-held));
     property <bool> queue-usable: !Linked.open && !self.jam-open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     // The account in use, as one value: a change to it is called out after the Rust side has
     // finished publishing it.
@@ -509,12 +517,44 @@ export component MainWindow inherits Window {
                 Menu.accept();
                 return accept;
             }
-            return reject;
+            // Escape puts the menu away before a field or a panel behind it sees the key, and
+            // no other key but the player's own reaches them (C102 fix round 1).
+            if event.text == Key.Escape {
+                Menu.dismissed();
+                return accept;
+            }
+            if !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {
+                return accept;
+            }
+            // The player's own, with the window's keys: on to them, as before.
+            if self.has-focus {
+                return reject;
+            }
+            // With a field or a panel's keys: to the player as the window would send them, and
+            // not to what is behind the menu.
+            if event.text == " " {
+                Player.toggle();
+            } else if event.modifiers.control && event.text == Key.RightArrow {
+                Player.next();
+            } else if event.modifiers.control && event.text == Key.LeftArrow {
+                Player.previous();
+            } else if event.modifiers.control || event.modifiers.meta {
+            } else if event.text == Key.LeftArrow {
+                Player.seek-by(-5);
+            } else if event.text == Key.RightArrow {
+                Player.seek-by(5);
+            }
+            return accept;
         }
         key-pressed(event) => {
             if root.asked {
                 if event.text == Key.Escape && App.show-sign-in && !root.over { App.form-escape += 1; }
                 return reject;
+            }
+            // A menu is up: the keys are its until it is put away, all but Escape and the
+            // player's own (C102; the rule is core's `queue_keys::past_a_menu`).
+            if Menu.open && !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {
+                return accept;
             }
             if Linked.open && event.text == Key.Escape {
                 Linked.open = false;
@@ -613,11 +653,6 @@ export component MainWindow inherits Window {
                 || (App.route == "requests" && self.has-focus && View.server-batch-button != "" && !View.loading && View.error == "")) {
                 return reject;
             }
-            // A menu is up: a key is not for a song behind it.
-            if Menu.open && (event.text == "m" || event.text == Key.Delete || event.text == Key.Backspace
-                || (event.modifiers.alt && (event.text == Key.DownArrow || event.text == Key.UpArrow))) {
-                return accept;
-            }
             // Tab or F6 moves the arrow keys between the page and the queue panel. (Back to the
             // page from an empty queue too, or from its "Recently played".)
             if (event.text == Key.Tab || event.text == Key.F6) && !event.modifiers.alt && (root.queue-usable || App.keys-in-queue) {
@@ -693,6 +728,13 @@ export component MainWindow inherits Window {
             if event.text == "m" {
                 Player.toggle-mute();
                 return accept;
+            }
+            // The keys are the queue's but it has nothing to move through (its last song plays,
+            // or "Recently played" is shown): a move is the page's, and the keys go with it
+            // (C102; the rule is core's `Keys::before_a_move`). Not while it is held just now.
+            if App.keys-in-queue && !Menu.open && (event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.PageDown
+                || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End) {
+                App.move-comes(root.queue-usable, root.queue-held, App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist);
             }
             if !App.keys-in-queue && (App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist) {
                 if event.text == Key.DownArrow {

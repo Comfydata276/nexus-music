@@ -67,6 +67,16 @@ pub struct Playback {
     pub origins: Vec<Option<usize>>,
     /// The ids of every song in that page's list, as last seen: how changes to it are noticed.
     pub source_list: Vec<String>,
+    /// The list was last seen with no songs at all (every one taken off). An empty
+    /// `source_list` then still says how the list stood, and the queue follows it when songs
+    /// come back to it (an Undo, say); otherwise an empty one means the list isn't known
+    /// (C102). Not saved: an Undo doesn't outlive the run either.
+    pub(crate) source_list_emptied: bool,
+    /// Where the song that plays stood on its list once it left it while playing, for that
+    /// play only (the `turn` it was noted at); nothing stored (C102 fix round 1, `follow_list`).
+    /// The same entry starting again (Repeat one) is the same song in the same place: it keeps
+    /// it (`same_entry_again`, fix round 2).
+    pub(crate) lost_place: Option<(u64, nexus_core::queue::LostPlace)>,
     pub shuffle: bool,
     pub repeat: u8,
     pub playing: bool,
@@ -77,7 +87,7 @@ pub struct Playback {
     pub(crate) turn: u64,
     token_counter: u64,
     /// Engine token of the current track; 0 when the engine has nothing loaded.
-    current_token: u64,
+    pub(crate) current_token: u64,
     next_token: u64,
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
@@ -121,7 +131,20 @@ pub struct Playback {
     journal_generation: u64,
 }
 
+/// A queue entry as a menu was opened on it: which entry, and the queue as it stood then.
+#[derive(Clone)]
+pub(crate) struct OpenedOn {
+    entry: usize,
+    order: Vec<usize>,
+    ids: Vec<String>,
+}
+
 impl Playback {
+    /// Whether the queue knows how the list it was started from stood, and so can follow it.
+    pub(crate) fn knows_its_list(&self) -> bool {
+        !self.source_list.is_empty() || self.source_list_emptied
+    }
+
     pub fn new(settings: &Settings) -> Playback {
         Playback {
             queue: Vec::new(),
@@ -135,6 +158,8 @@ impl Playback {
             link_source: None,
             origins: Vec::new(),
             source_list: Vec::new(),
+            source_list_emptied: false,
+            lost_place: None,
             shuffle: settings.shuffle,
             repeat: settings.repeat.min(2),
             playing: false,
@@ -202,6 +227,16 @@ impl Playback {
         self.order.get(self.cursor).and_then(|&i| self.origins.get(i).copied().flatten())
     }
 
+    /// The entry that plays is about to start again (Repeat one, say): where it stood on its
+    /// list goes with it into the turn about to begin (C102 fix round 2).
+    fn same_entry_again(&mut self) {
+        if let Some((noted, _)) = &mut self.lost_place
+            && *noted == self.turn
+        {
+            *noted += 1;
+        }
+    }
+
     /// The track that follows when the current one ends by itself.
     fn following(&self) -> Option<usize> {
         if self.order.is_empty() {
@@ -251,6 +286,23 @@ impl Playback {
         for (place, entry) in ahead.into_iter().enumerate() {
             self.order.insert(self.cursor + 1 + place, entry);
         }
+    }
+
+    /// The entry `offset` places after the current track, as a menu is opened on it.
+    pub(crate) fn opened_on(&self, offset: usize) -> Option<OpenedOn> {
+        let entry = *self.order.get(self.cursor + 1 + offset)?;
+        Some(OpenedOn { entry, order: self.order.clone(), ids: self.queue.iter().map(|song| song.id.clone()).collect() })
+    }
+
+    /// Where an entry a menu was opened on is now, as a place after the current track: `None`
+    /// if it has come on (or played), or if the queue was changed under the menu. Only the
+    /// songs playing on, or more added after the last, leave the entry known (C102 fix round 1).
+    pub(crate) fn place_now(&self, opened: &OpenedOn) -> Option<usize> {
+        let same = self.order.starts_with(&opened.order)
+            && self.queue.len() >= opened.ids.len()
+            && self.queue.iter().zip(&opened.ids).all(|(song, id)| song.id == *id);
+        let at = self.order.iter().position(|&entry| entry == opened.entry)?;
+        (same && at > self.cursor).then(|| at - self.cursor - 1)
     }
 
     /// Takes the entry at this place in the playing order out of the queue.
@@ -511,6 +563,7 @@ impl Controller {
             pb.origins = origins;
             pb.source = source;
             pb.source_list = source_list;
+            pb.source_list_emptied = false;
             pb.journal_autoplay.clear();
             pb.journal_from = from;
             pb.journal_generation = journal::generation();
@@ -1072,6 +1125,7 @@ impl Controller {
             pb.origins.clear();
             pb.source.clear();
             pb.source_list.clear();
+            pb.source_list_emptied = false;
             pb.order.clear();
             pb.cursor = 0;
             pb.playing = false;
@@ -1297,6 +1351,7 @@ impl Controller {
                 pb.origins = vec![None; songs.len()];
                 pb.source.clear();
                 pb.source_list.clear();
+                pb.source_list_emptied = false;
                 pb.queue = songs;
                 for song in pb.queue.iter_mut() {
                     song.queued = false;
@@ -1481,6 +1536,9 @@ impl Controller {
                         // The engine rolled into the next track by itself.
                         journal::stop(Stopped::Finished);
                         self.came_in(Who::Nobody, What::Playing);
+                        if pb.next_cursor == pb.cursor {
+                            pb.same_entry_again();
+                        }
                         pb.cursor = pb.next_cursor;
                         pb.turn += 1;
                         pb.current_token = token;
@@ -1555,6 +1613,9 @@ impl Controller {
                     let radio = pb.current().is_some_and(|s| !s.radio_url.is_empty());
                     match pb.following() {
                         Some(cursor) => {
+                            if cursor == pb.cursor {
+                                pb.same_entry_again();
+                            }
                             pb.cursor = cursor;
                             journal::beginning(pb.journal_next());
                             true
@@ -2354,7 +2415,7 @@ impl Controller {
         let place = self.queue_place(self.ui.global::<ui::Player>().get_queue_cursor());
         let was = self.queue_shown.replace(songs);
         let deleted = self.queue_deleted.take();
-        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted));
+        let stands = place.map(|place| stands(&was, &self.queue_shown.borrow(), place, deleted.as_ref()));
         let shown = rows.len();
         self.up_next_model.set_vec(rows.iter().take(UP_NEXT_ROWS).cloned().collect::<Vec<_>>());
         // Where one part ends and the other begins there's a heading, which takes a row of
@@ -2391,9 +2452,15 @@ impl Controller {
     /// Delete, on a row of the queue panel: the next one may be for the song after it.
     pub(crate) fn delete_queue_row(self: &Rc<Self>, row: i32) {
         if let Some(place) = self.queue_place(row) {
-            self.queue_deleted.set(true);
+            self.note_queue_delete(place);
             self.remove_upcoming(place);
         }
+    }
+
+    /// Delete is pressed on the song `place` entries after the one that plays: noted for the
+    /// next drawing of the queue, for that song only (C101, C102).
+    pub(crate) fn note_queue_delete(&self, place: usize) {
+        self.queue_deleted.set(self.queue_shown.borrow().get(place + 1).copied());
     }
 
     /// A row of the queue panel was moved `delta` rows (by dragging, or with the keyboard).
@@ -2658,6 +2725,7 @@ impl Controller {
             pb.origins.resize(saved.songs.len(), None);
             pb.source = saved.source;
             pb.source_list = saved.source_list;
+            pb.source_list_emptied = false;
             pb.queue = saved.songs;
             pb.order = saved.order;
             pb.cursor = saved.cursor;
@@ -2807,6 +2875,7 @@ impl Controller {
             pb.origins = vec![None; songs.len()];
             pb.source.clear();
             pb.source_list.clear();
+            pb.source_list_emptied = false;
             pb.order = (0..songs.len()).collect();
             pb.cursor = cursor.min(songs.len() - 1);
             // Where in the song: a number that came from another device, or from the
@@ -3218,7 +3287,7 @@ impl Controller {
         {
             let pb = self.playback.borrow();
             // (A queue from before lists were kept has nothing to compare with.)
-            if key.is_empty() || pb.source != key || pb.queue.is_empty() || pb.source_list.is_empty() {
+            if key.is_empty() || pb.source != key || pb.queue.is_empty() || !pb.knows_its_list() {
                 return;
             }
             if pb.source_list.len() == songs.len() && pb.source_list.iter().zip(songs).all(|(id, song)| *id == song.id) {
@@ -3241,11 +3310,15 @@ impl Controller {
             let downloads = self.downloads.borrow();
             // Offline, a song that isn't downloaded can't join the queue.
             let song_at = |place: usize| songs.get(place).filter(|song| !offline || downloads.has(&song.id)).cloned();
-            let lineup = follow_list(lineup, pb.shuffle, &moved, &arrivals, &view, &song_at, &mut |n| fastrand::usize(..n.max(1)));
+            let turn = pb.turn;
+            let lost = pb.lost_place.filter(|&(noted, _)| noted == turn).map(|(_, lost)| lost);
+            let (lineup, lost) = follow_list(lineup, pb.shuffle, &pb.source_list, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
+            pb.lost_place = lost.map(|lost| (turn, lost));
             pb.queue = lineup.songs;
             pb.origins = lineup.origins;
             pb.order = lineup.order;
             pb.cursor = lineup.cursor;
+            pb.source_list_emptied = ids.is_empty();
             pb.source_list = ids;
         }
         // What plays next may have changed; this also redraws and saves the queue.
