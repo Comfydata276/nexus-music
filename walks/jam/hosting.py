@@ -1392,32 +1392,139 @@ async def asleep_through_expiry(h):
     return json.dumps(rows)
 
 
+def people_kept(run):
+    """Who the newest Jam's history keeps: each person's name and how they went."""
+    with tempfile.TemporaryDirectory() as folder:
+        tar = subprocess.run(["docker", "run", "--rm", "-v", f"{run.name('data')}:/data:ro", "alpine:3.20", "tar", "-C", "/data", "-cf", "-", "."],
+                             capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
+        with contextlib.closing(sqlite3.connect(next(Path(folder).rglob("nexus.db")))) as data:
+            return [list(row) for row in data.execute(
+                "SELECT name, gone FROM jam_people WHERE jam = (SELECT jam FROM jams ORDER BY started_ms DESC LIMIT 1) ORDER BY participant")]
+
+
+def remove_row(h, pc, name):
+    """The host's Remove on `name`'s row in People; whether it was there to press."""
+    jam_open(h, pc)
+    pc.press("People")
+    if not until_true(lambda: pc.says(name), 10):
+        return False
+    row = pc.find(name)
+    remove = [place for place in (pc.find("Remove", n) for n in range(4)) if place and abs(place[1] - row[1]) < 14]
+    if remove:
+        pc.click(remove[0], f"Remove {name}")
+    return bool(remove)
+
+
 @scene
-async def a_phone_asleep_past_its_way_back(h):
-    """A guest's phone with no network for 130 s, past its two minutes: what it says, and joining again."""
+async def phones_in_pockets(h):
+    """J5b: two guests' phones locked in pockets while the Jam plays on, one for 3 minutes and one for 20: each comes
+    back as itself, with its name, its song and the right to take it back. Removed by the host while away, and the
+    link replaced while away: neither comes back by itself. A full Jam lets the one away the longest go for a newcomer,
+    and refuses one when nobody is away. What People, the count and the history say of them."""
     if not h.chromium:
         return "NOT RUN: no --chromium"
     pc = h.pc
     await asyncio.to_thread(pc.play_album, "Long Hours")
     link = await h.starts(pc)
+    seen = {}
     async with phones(h, link, ("Ottoline", "Bram")) as (one, two):
-        await one.find("copper")
-        await one.press("Add Copper Two")
-        await one.says("Added: Copper Two")
-        await one.context.set_offline(True)
-        await asyncio.sleep(130)
-        await one.context.set_offline(False)
-        await asyncio.sleep(8)
-        said = await one.page.locator("#said").text_content()
-        await one.look("55-back-after-130s")
-        picks = await two.page.locator("#picks").text_content()
-        await one.page.reload()
-        await one.join("Ottoline")
-        await one.says("You're in as")
-        await one.look("56-joined-again")
-        h.figures["a phone away 130 s"] = {"it said": said, "its pick still listed to the others": "Copper Two" in picks}
+        for phone, find, title in ((one, "copper", "Copper Two"), (two, "glass", "Glass Harbour")):
+            await phone.find(find)
+            await phone.press(f"Add {title}")
+            await phone.says(f"Added: {title}")
+        began = time.monotonic()
+        await one.hide(True)
+        await two.hide(True)
+        await asyncio.sleep(45)
+        jam_open(h, pc)
+        pc.press("People")
+        seen["People while both are away"] = [row[0] for row in pc.panel()][:12]
+        h.both_sizes(pc, "44-pockets-both-away")
+        await asyncio.sleep(max(0, 180 - (time.monotonic() - began)))
+        # ----- Three minutes: back as itself, and its song is its own to take back.
+        await one.hide(False)
+        back = time.monotonic()
+        await one.says("Connected again", 20)
+        seen["back after 3 min, s"] = round(time.monotonic() - back, 1)
+        await one.press("Take back Copper Two")
+        await one.says("Taken back: Copper Two")
+        await one.look("44-back-after-3-min")
+        # ----- Away again, and the host removes it meanwhile: it must not come back by itself.
+        await one.hide(True)
+        await asyncio.sleep(40)
+        seen["removed while away"] = remove_row(h, pc, "Ottoline")
+        h.picture(pc, "45-removing-one-away")
+        await asyncio.sleep(3)
+        await one.hide(False)
+        await one.says("Your place in this Jam was let go while you were away", 20)
+        await asyncio.sleep(5)
+        seen["the removed one listed again on the host"] = bool(pc.says("Ottoline"))
+        assert not seen["the removed one listed again on the host"], "a removed phone came back by itself"
+        assert await one.page.get_by_label("Your name").input_value() == "Ottoline"
+        await one.look("45-removed-while-away")
+        # ----- Twenty minutes: back as itself still.
+        await asyncio.sleep(max(0, 20 * 60 - (time.monotonic() - began)))
+        await two.hide(False)
+        back = time.monotonic()
+        await two.says("Connected again", 20)
+        seen["back after 20 min, s"] = round(time.monotonic() - back, 1)
+        assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
+        await two.look("46-back-after-20-min")
+        h.both_sizes(pc, "46-people-after-20-min")
+        # ----- In again with one press, as somebody new; away; and the link replaced meanwhile.
+        await one.press("Join")
+        await one.says("You're in as Ottoline")
+        await one.hide(True)
+        await asyncio.sleep(40)
+        replaced = time.time()
+        jam_open(h, pc)
+        pc.press("Replace link")
+        h.agree(pc, "Replace link", "Replace the")
+        await two.says("This link no longer works.")
+        await one.hide(False)
+        await one.says("The Jam has ended, or its link was replaced", 20)
+        await one.look("47-replaced-while-away")
+        new = await h.link(replaced)
+        # ----- A full Jam with one away: a newcomer takes the place of the one away; with none away, one is refused.
+        await two.page.goto(new)
+        await two.join("Bram")
+        await two.says("You're in as Bram")
+        await two.hide(True)
+        await asyncio.sleep(40)
+        for number in range(19):
+            await h.guest(new, f"Guest {number + 1}")
+            await asyncio.sleep(1.6)    # (forty joins a minute)
+        late = await h.guest(new, "Late")
+        seen["a newcomer to a full Jam with one away"] = "in" if late.welcome else "refused"
+        try:
+            await h.guest(new, "Later")
+            seen["a newcomer to a full Jam with nobody away"] = "in"
+        except Exception as refused:   # (Closed, with the server's word)
+            seen["a newcomer to a full Jam with nobody away"] = f"refused: {refused}"
+        await two.hide(False)
+        await two.says("Your place in this Jam was let go while you were away", 20)
+        await two.look("48-place-given-to-a-newcomer")
+        jam_open(h, pc)
+        pc.press("People")
+        h.both_sizes(pc, "48-people-full")
+        h.let_go()
     h.ends(pc)
-    return json.dumps(h.figures["a phone away 130 s"])
+    await asyncio.sleep(3)
+    seen["the history keeps"] = people_kept(h.run)
+    jam_open(h, pc)
+    pc.press("Past Jams")
+    assert until_true(lambda: pc.says("requests"), 10), str([row[0] for row in pc.panel()])
+    h.both_sizes(pc, "49-pockets-past")
+    place = pc.panel_at()
+    pc.click((place[0] + 120, place[1] + 78), "the newest")
+    assert until_true(lambda: pc.says("What was done"), 10), str([row[0] for row in pc.panel()])
+    seen["the host's Past Jams says"] = [row[0] for row in pc.panel()][:16]
+    h.both_sizes(pc, "49-pockets-one-jam")
+    pc.key("Escape")
+    pc.key("Escape")
+    h.figures["phones in pockets"] = seen
+    return json.dumps(seen)
 
 
 @scene

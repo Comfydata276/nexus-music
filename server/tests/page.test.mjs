@@ -320,7 +320,7 @@ test("busy on the way back is tried again with the same proof and the same waits
     const browser = new Browser().joined();
     browser.closed();
     const at = [];
-    for (let seen = 1; browser.inside && at.length < 50;) {
+    for (let seen = 1; browser.inside && at.length < 10_000;) {
       browser.pass(250);
       if (browser.sockets.length === seen) continue;
       seen += 1;
@@ -337,8 +337,10 @@ test("busy on the way back is tried again with the same proof and the same waits
   };
   const [busy, lost] = [tries(true), tries(false)];
   assert.deepEqual(busy.at, lost.at);
-  // For as long as its place is held, and then it is asked to join again.
-  assert.ok(busy.at.at(-1) - 1_000_000 >= 120_000 && busy.at.length < 15, String(busy.at));
+  // For as long as a Jam can last, a few times a minute at most, and then it is asked to join again.
+  const last = busy.at.at(-1) - 1_000_000, slowest = Math.max(...busy.at.slice(1).map((at, i) => at - busy.at[i]));
+  assert.ok(last >= 12 * 3_600_000 && last < 12 * 3_600_000 + 10 * 60_000, String(last));
+  assert.ok(slowest <= 15 * 1.25 * 1_000 + 250 && busy.at.length > 2_000, String([slowest, busy.at.length]));
   assert.equal(busy.browser.said, "The connection was lost. Join again.");
   busy.browser.press();
   busy.browser.opened();
@@ -372,7 +374,7 @@ test("a place that was given up offers to join, and a link that is nobody's does
   };
   const gone = back("place_gone");
   assert.ok(gone.atDoor);
-  assert.equal(gone.said, "You were away too long to keep your place. Join again.");
+  assert.equal(gone.said, "Your place in this Jam was let go while you were away. Join again.");
   gone.press();
   gone.opened();
   assert.ok(gone.line.said[0].join, "as somebody new");
@@ -410,7 +412,7 @@ test("loaded again in the same tab it is the same guest, with nothing asked", ()
   assert.deepEqual(refuses.line.said, [{ resume: { proof: "p1" } }]);
 });
 
-// A phone locked for longer than its place is held: back in with one press, as somebody new.
+// A phone whose place was let go while it was away: back in with one press, as somebody new.
 test("one whose place is gone finds the last name in the field, loaded again or not", () => {
   const kept = {};
   const browser = new Browser({ kept });
@@ -425,7 +427,7 @@ test("one whose place is gone finds the last name in the field, loaded again or 
   back.opened();
   back.told(no("place_gone"));
   assert.ok(back.atDoor);
-  assert.equal(back.said, "You were away too long to keep your place. Join again.");
+  assert.equal(back.said, "Your place in this Jam was let go while you were away. Join again.");
   assert.equal(back.at.name.value, "Sam");
   is(null);
   // Thrown away once more at the door: the name is there still, and nothing is asked of the server.
@@ -462,6 +464,28 @@ test("out of sight it lets go of the line after a little, and in sight again it 
   browser.hide(false);
   assert.equal(browser.said, "Reconnecting…");
   browser.pass(1_000);
+  browser.welcomed("p2");
+  assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
+  assert.ok(browser.inside);
+});
+
+// A phone in a pocket is the most ordinary of guests: its place is held while the Jam lasts.
+test("a phone in a pocket for an hour comes back as the same guest, however many tries it takes", () => {
+  const browser = new Browser().joined();
+  browser.hide();
+  browser.answered(31_000);
+  browser.pass(3_600_000);
+  browser.hide(false);
+  // The network is slow to wake, and the first tries are lost.
+  for (let lost = 0; lost < 6; lost++) {
+    const seen = browser.sockets.length;
+    while (browser.sockets.length === seen) browser.pass(250);
+    browser.closed();
+    assert.equal(browser.said, "Reconnecting…", String(lost));
+    assert.ok(!browser.atDoor);
+  }
+  const seen = browser.sockets.length;
+  while (browser.sockets.length === seen) browser.pass(250);
   browser.welcomed("p2");
   assert.deepEqual(browser.line.said[0], { resume: { proof: "p1" } });
   assert.ok(browser.inside);

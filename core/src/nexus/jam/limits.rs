@@ -37,7 +37,6 @@ pub const GUEST_OUT_MAX: usize = 192 * 1024;
 pub const BEAT_MS: Time = 25_000;
 pub const GUEST_SILENT_MS: Time = 60_000;
 pub const JOIN_WITHIN_MS: Time = 5_000;
-pub const WAY_BACK_MS: Time = 2 * MINUTE;
 
 // A member.
 pub const MEMBER_PICKS: usize = 5;

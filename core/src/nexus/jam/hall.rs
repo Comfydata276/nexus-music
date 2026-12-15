@@ -521,14 +521,20 @@ impl Hall {
         }
         let name = Label::typed(join.name.as_str()).ok_or(guest::Why::Name)?;
         let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
-        if room.members.len() >= PLACES {
-            return Err(guest::Why::Full);
-        }
-        if self.rooms.values().map(|room| room.members.len()).sum::<usize>() >= GUESTS {
-            return Err(guest::Why::Busy);
+        // Every place taken: the one away the longest gives theirs up, if anybody is away.
+        let full = room.members.len() >= PLACES;
+        let crowded = self.rooms.values().map(|room| room.members.len()).sum::<usize>() >= GUESTS;
+        let making_room = (full || crowded).then(|| room.away_longest());
+        match making_room {
+            Some(None) if full => return Err(guest::Why::Full),
+            Some(None) => return Err(guest::Why::Busy),
+            _ => {}
         }
         let proof = Proof::from_bytes(random(turn).map_err(|_| guest::Why::Busy)?);
         let room = self.admit(link, turn.now)?;
+        if let Some(Some(away)) = making_room {
+            room.remove(turn, away, Gone::NotBack);
+        }
         let participant = room.join(turn, conn, name, proof);
         let account = room.account;
         self.conns.insert(conn, Conn::In { account, participant });
@@ -539,8 +545,7 @@ impl Hall {
         let now = turn.now;
         let shown = shown.digest();
         let room = self.links.get(&link).and_then(|account| self.rooms.get(account)).ok_or(guest::Why::Unavailable)?;
-        // A way back that has run out is none, though its tick has yet to come.
-        if !room.members.values().any(|member| member.holds(shown) && member.until.is_none_or(|until| now < until)) {
+        if !room.members.values().any(|member| member.holds(shown)) {
             // Counted as the opening it came by was, over all Jams, and not among this Jam's
             // joins: whoever has the link could otherwise shut it to everyone by making proofs up.
             return Err(if self.counters.attempts.take(now) { guest::Why::PlaceGone } else { guest::Why::Busy });

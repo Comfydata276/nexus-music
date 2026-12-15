@@ -424,24 +424,29 @@ async def rejoining_until_full(w):
         inside.append(guest)
         if number % 2:
             guest.close()
-    try:
-        await w.guest(host, NAMES[5])
-        raise AssertionError("a twenty-first was let in")
-    except Closed as closed:
-        same(closed.args[0], "full", "a twenty-first")
-    tries = {}
+    # Ten are away (J5b): each newcomer takes the place of the one away the longest, and once none
+    # is away a newcomer is refused. Nobody connected is let go.
+    await w.minute("for the joins")
+    newcomers, tries = [], {}
     for _ in range(25):
         try:
-            await w.guest(host, NAMES[5])
+            newcomers.append(await w.guest(host, NAMES[5]))
         except Closed as closed:
             tries[closed.args[0]] = tries.get(closed.args[0], 0) + 1
-    assert set(tries) <= {"full", "busy"}, tries
+    same(len(newcomers), 10, "newcomers let in, one for each away")
+    assert set(tries) <= {"full", "busy"} and tries.get("full"), tries
+    assert not any(guest.closed for guest in inside[::2]), "one who was connected was let go"
+    try:
+        await inside[1].resume()
+        raise AssertionError("the one away the longest came back")
+    except Closed as closed:
+        same(closed.args[0], "place_gone", "the one away the longest")
     await host.ask("remove", "done", run=host.run, participant=inside[0].me)
     await host.ask("replace", "replaced", run=host.run, generation=host.generation)
     await w.end(host)
-    for each in inside:
+    for each in inside + newcomers:
         each.close()
-    return f"twenty places, held ones counted; then {tries}; the host's Remove, Replace link and End all done in the full Jam"
+    return f"twenty places, held ones counted; ten newcomers took the places of the ten away, then {tries}; the host's Remove, Replace link and End all done in the full Jam"
 
 
 @case

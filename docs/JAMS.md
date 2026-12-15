@@ -229,7 +229,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   everyone in the Jam away. A Jam whose `started` was lost is ended, as nobody has its link; so is
   one that a new Start finds there, as after the app was closed and came back: the `proof` it would
   attach by is nowhere but in the app's memory.
-- `people`: `[{participant, name, here}]`; `here` false while a two-minute way back is held.
+- `people`: `[{participant, name, here}]`; `here` false while the place of one away is held.
 - `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
 - `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached`,
   `mine` or `show`. Under an older one a `publish` is not shown: it may say what was so before.
@@ -346,9 +346,16 @@ rising sequence of its own.
 - Before `welcome`, `no` with `unavailable`, `place_gone`, `full` or `busy` is the last
   word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
-  connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
+  connection, for as long as the Jam may last. After `name` or `terms` the guest may say `join`
   again, within the same five seconds. (The page does not: it closes, and joins anew when Join is
   pressed again.)
+- **A place is held while the Jam lasts.** One who loses their line, locks their phone or puts it
+  in a pocket keeps their place, name, picks and the right to take them back, however long they are
+  away: it goes only when they leave, when the host removes them, when the link is replaced, when
+  the Jam ends, or when the Jam has all its places taken (or the server all its guests) and somebody
+  new comes in: then the one away the longest gives up theirs, which is written `not_back`. Nobody
+  who is connected is ever let go for a newcomer, who is refused `full` (or `busy`) if nobody is
+  away. The roster says who is `here`; the guests' own count is of those connected.
 - A way back (`resume`) whose proof is not one held is `place_gone`: the link is good, as
   the page's own answer by it shows anybody, and joining again will do. By a link that is nobody's it
   is `unavailable`, as joining is. It counts against the whole server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
@@ -394,20 +401,22 @@ rising sequence of its own.
   storage, so that a page the phone has thrown away and loads again is the same guest. No song or
   search is kept. All of it is taken out at the press of Leave, when the guest is removed, when
   the Jam ends or its link is replaced, and it is gone with the tab.
-- **Away for longer than its place is held** (two minutes), and the Jam goes on: the proof is taken
-  out, and the name stands in its field, so that coming back is one press of Join. It is a new
-  guest: the songs asked for before stay in the list under the name they were asked for by, and
-  only the host can take those away.
+- **Its place let go while it was away** (`place_gone`: the host removed it, or a full Jam gave its
+  place to somebody new), and the Jam goes on: it says "Your place in this Jam was let go while you
+  were away. Join again.", the proof is taken out, and the name stands in its field, so that coming
+  back is one press of Join. It is a new guest: the songs asked for before stay in the list under
+  the name they were asked for by, and only the host can take those away.
 - **Is the line there?** In sight it says `beat` every 2 s. After 2 s without an answer, so some four
   seconds after the last word, it says "Reconnecting…", draws nothing on, and calls the song "Was
   playing"; after 10 s without one it opens another line.
-- **Out of sight** for 30 s, once it is in, it lets go of its socket, so its place is held for the
-  two minutes. In sight again it comes back within a second, each page at a moment of its own.
+- **Out of sight** for 30 s, once it is in, it lets go of its socket, and its place is held. In
+  sight again it comes back within a second, each page at a moment of its own.
 - **Leave** is leaving at the press, whatever the line is doing: the goodbye is said if the line
   takes it, and nothing of that line is heard any more. If it did not, the server holds the place
-  for its two minutes and nobody comes for it.
+  as for one away, and nobody comes for it.
 - **Trying again.** Every wait is a quarter more or less, by chance.
-  - A lost line: 1, 2, 4, 8 and then 15 s apart, for as long as the place may be held. It begins
+  - A lost line: 1, 2, 4, 8 and then 15 s apart, for as long as a Jam may last (12 hours and five
+    minutes from the loss), and only while the page is in sight. It begins
     at 1 s again only once a line has stood for 20 s, so a server that lets it in and cuts it off,
     or says `out_of_order`, is not asked any faster.
   - A search: after `busy`, `too_fast` or `search_slow`, or 5 s without an answer, 2, 4, 8, 8 and 8 s.
@@ -492,9 +501,9 @@ meanwhile.
 | Scope | Limit |
 |---|---|
 | Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
-| Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
+| Jam | 20 places, held ones counted, the one away the longest giving way to a newcomer; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
-| Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; way back 2 minutes; draft 30 s |
+| Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; a place held while the Jam lasts; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each

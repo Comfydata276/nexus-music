@@ -214,12 +214,24 @@ async def walk(phone, rig, account, beside):
     await phone.says("You're in as Ottoline (3)")
     assert await page.locator("#picks button").count() == 0, "another's songs are not its own"
     if beside:
-        # ----- Away for longer than its place is held: back in with one press.
+        # ----- In a pocket for longer than the two minutes there once were: still itself (J5b).
+        same = [who["participant"] for who in other.view["people"]]
+        mine = next(who for who in same if who != other.me)
         await phone.hide(True)
-        await asyncio.sleep(30 + 120 + 5)
+        await until("its place held, and nobody there", lambda: [who["participant"] for who in other.view["people"]] == [other.me], 45)
+        await asyncio.sleep(120 + 5)
         await phone.hide(False)
-        await phone.says("You were away too long to keep your place", 10)
+        await phone.says("Connected again", 10)
+        await until("the same guest", lambda: [who["participant"] for who in other.view["people"]] == same)
+        await phone.look("18-back-after-155s")
+        # ----- Removed while it was away: it does not come back by itself, and is told so.
+        await phone.hide(True)
+        await until("away again", lambda: [who["participant"] for who in other.view["people"]] == [other.me], 45)
+        await host.ask("remove", "done", run=host.run, participant=mine)
+        await phone.hide(False)
+        await phone.says("Your place in this Jam was let go while you were away", 10)
         assert await page.get_by_label("Your name").input_value() == "Ottoline"
+        assert [who["participant"] for who in other.view["people"]] == [other.me], "it did not come back by itself"
         await phone.look("18-place-gone")
         await phone.press("Join")
         await phone.says("You're in as Ottoline")

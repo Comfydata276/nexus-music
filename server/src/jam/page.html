@@ -123,7 +123,8 @@ li > button { flex: none; }
 <script>
 "use strict";
 // Times, in milliseconds. The server's own bounds are in docs/JAMS.md, "Limits".
-const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30000, HELD = 125000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
+// HELD: a place is held while the Jam lasts, which is twelve hours at most.
+const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30000, HELD = 43500000, PAUSE = 500, UNANSWERED = 5000, STOOD = 20000;
 const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40, NEARLY = 35;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
@@ -142,7 +143,7 @@ const OUT = {
   removed: "The host removed you from the Jam.",
   left: "You left the Jam.",
   replaced: "You're in this Jam in another tab.",
-  place_gone: "You were away too long to keep your place. Join again.",
+  place_gone: "Your place in this Jam was let go while you were away. Join again.",
   lost: "The connection was lost. Join again."
 };
 const STATE = {
@@ -481,7 +482,8 @@ function open() {
     if (line !== socket) return;
     forget();
     if (proof) {
-      // For as long as its place can be held; and, after a sleep, a few times whatever the clock says.
+      // For as long as its place can be held, which is as long as the Jam may last; and, after a
+      // sleep, a few times whatever the clock says.
       if (tries > 3 && lost && Date.now() - lost > HELD) return out(OUT.lost);
       return comeBack(false);
     }
