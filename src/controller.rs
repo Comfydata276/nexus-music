@@ -97,14 +97,60 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
 /// test process, so every such test shares this one, and they run one at a time.
 #[cfg(test)]
 pub(crate) mod test_loop {
+    use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
     use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
     pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-    /// Where what is posted goes now: the test holding the loop.
+    // The shared proxy is called on the posting thread. A worker must keep the sender
+    // of the test that queued its job, even if the next test already has the proxy.
+    // Direct calls from Slint and threads outside Pool still use the shared proxy.
+    enum Target {
+        Direct,
+        Bound(Sender<Job>),
+        NoWindow,
+    }
+
+    thread_local! {
+        static TARGET: RefCell<Target> = const { RefCell::new(Target::Direct) };
+    }
+
+    fn within(target: Target, run: impl FnOnce()) {
+        struct Restore(Target);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TARGET.set(std::mem::replace(&mut self.0, Target::Direct));
+            }
+        }
+        let _restore = Restore(TARGET.replace(target));
+        run();
+    }
+
+    pub(crate) fn bind(job: impl FnOnce() + Send) -> impl FnOnce() + Send {
+        let target = TARGET.with_borrow(|target| match target {
+            Target::Bound(sender) => Target::Bound(sender.clone()),
+            _ => Target::NoWindow,
+        });
+        move || within(target, job)
+    }
+
+    // Only workers launched by this call can answer here. Disconnection means the
+    // last such worker has returned, even if it posted nothing.
+    pub(super) fn single_reply(ask: impl FnOnce()) -> Job {
+        let (sender, replies) = channel();
+        let until = Instant::now() + Duration::from_secs(10);
+        within(Target::Bound(sender), ask);
+        let reply = replies.recv_timeout(until.saturating_duration_since(Instant::now())).expect("the artist's answer");
+        assert!(matches!(replies.recv_timeout(until.saturating_duration_since(Instant::now())),
+            Err(RecvTimeoutError::Disconnected)), "expected just the artist's answer and its worker to finish");
+        reply
+    }
+
+    /// Where direct posts go now: the test holding the loop.
     static CURRENT: Mutex<Option<Sender<Job>>> = Mutex::new(None);
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     static PROXY_GIVEN: AtomicBool = AtomicBool::new(false);
@@ -129,8 +175,12 @@ pub(crate) mod test_loop {
         fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> { Ok(()) }
 
         fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
-            let current = CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            match current.as_ref() {
+            let sender = TARGET.with_borrow(|target| match target {
+                Target::Bound(sender) => Some(sender.clone()),
+                Target::NoWindow => None,
+                Target::Direct => CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+            });
+            match sender {
                 Some(sender) => sender.send(job).map_err(|_| slint::EventLoopError::EventLoopTerminated),
                 None => Err(slint::EventLoopError::EventLoopTerminated),
             }
@@ -144,18 +194,53 @@ pub(crate) mod test_loop {
         _turn: MutexGuard<'static, ()>,
     }
 
-    impl Drop for Loop {
-        fn drop(&mut self) {
+    impl Loop {
+        // Keep the first receiver as a witness to what arrived after its window left.
+        pub(super) fn next_window(&mut self) -> Receiver<Job> {
+            std::mem::replace(&mut self.jobs, install())
+        }
+
+        fn close(&self) {
+            TARGET.set(Target::Direct);
             *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
+
+        /// After the last assertion, keep the window and its fixtures alive until all
+        /// queued workers have finished posting. Leave the UI frozen as the test did.
+        pub(super) fn finish(&self) {
+            self.close();
+            Self::wait_for_workers(&self.jobs);
+        }
+
+        pub(super) fn wait_for_workers(jobs: &Receiver<Job>) {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "window workers still posting");
+                match jobs.recv_timeout(left) {
+                    Ok(_) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => panic!("window workers did not finish"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Loop {
+        fn drop(&mut self) { self.close(); }
     }
 
     pub(crate) fn take() -> Loop {
         let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         slint::platform::set_platform(Box::new(Platform)).unwrap();
+        Loop { jobs: install(), _turn: turn }
+    }
+
+    fn install() -> Receiver<Job> {
         let (sender, jobs) = channel();
+        TARGET.set(Target::Bound(sender.clone()));
         *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
-        Loop { jobs, _turn: turn }
+        jobs
     }
 
     /// For a test whose code posts to the window without holding the loop (the sign-in
@@ -6733,6 +6818,45 @@ mod artist_revisit {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    #[test]
+    fn an_album_answer_posted_during_the_next_window_goes_only_to_its_own_loop() {
+        use std::sync::{Mutex, mpsc::{channel, TryRecvError}};
+
+        let mut events = test_loop::take();
+        let (asked, started) = channel();
+        let (answer, wait) = channel();
+        let wait = Mutex::new(wait);
+        let server = fake::server(move |target, _, stream| {
+            if target.starts_with("/rest/getAlbum?") {
+                asked.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                fake::ok(stream, r#""album":{"id":"other","name":"Late record"}"#);
+            } else {
+                fake::ok(stream, "");
+            }
+        });
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("late-album")));
+        let first = Controller::test_window(Paths::in_dir(&folder));
+        first.set_test_client(Client::new(&server, "fixture", "fixture"));
+        first.navigate(Route::Album("other".into()));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        first.release_test_window();
+        let old = events.next_window();
+        let next = Controller::test_window(Paths::in_dir(&folder.join("next")));
+        answer.send(()).unwrap();
+        let paint = old.recv_timeout(Duration::from_secs(10)).expect("the first window's Album paint");
+        test_loop::Loop::wait_for_workers(&old);
+        assert!(matches!(events.jobs.try_recv(), Err(TryRecvError::Empty)), "a post crossed windows");
+        next.release_test_window();
+        first.install_test_window();
+        paint();
+        assert_eq!(first.page.borrow().title, "Late record");
+        events.finish();
+        first.release_test_window();
+        drop((next, first));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// C98, round 1: the person left the artist's page while the artist was asked of the music
     /// server. The answer draws nothing where they are now, and keeps nothing.
     fn the_artists_answer_comes_after_going_to(to: Route) {
@@ -6758,8 +6882,7 @@ mod artist_revisit {
             ..Default::default()
         }, 0.);
         let before = ctl.page.borrow().clone();
-        ctl.look_for_arrived_albums();
-        let late = event_loop.jobs.recv_timeout(Duration::from_secs(10)).expect("the artist's answer");
+        let late = test_loop::single_reply(|| ctl.look_for_arrived_albums());
         ctl.navigate(to.clone());
         let view = ctl.ui.global::<ui::View>();
         let (loading, list) = (view.get_loading(), ctl.track_view.borrow().key.clone());
@@ -6770,6 +6893,7 @@ mod artist_revisit {
         assert!(ctl.search_whole.borrow().is_none(), "{to:?}: an artist is nothing a search found");
         assert_eq!(ctl.track_view.borrow().key, list, "{to:?}");
         assert!(!ctl.cache.borrow().contains_key(&artist.cache_key()), "{to:?}");
+        event_loop.finish();
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
@@ -6865,6 +6989,7 @@ mod artist_revisit {
             let job = event_loop.jobs.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("new artist page");
             job();
         }
+        event_loop.finish();
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
