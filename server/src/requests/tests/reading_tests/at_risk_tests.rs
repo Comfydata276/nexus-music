@@ -87,12 +87,15 @@ fn s19h_an_artist_deleted_from_lidarr_meanwhile_fails_only_their_lines() {
     let import = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines })));
     within(8, "three are put aside", || matches!(in_batch(&server, &member, import)[..],
         [BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Done { .. }]));
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    let noted = || db.query_row("SELECT artist, setting FROM requests_way_back", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional().unwrap();
+    // S19i: their "new releases" were changed for the single, and that is noted to be put back.
+    assert_eq!((noted(), lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).new_releases.clone()), (Some((102, "all".to_owned())), "none".to_owned()));
     lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).added = false;
     assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
     let gone = |line: &BatchLineProgress| matches!(line, BatchLineProgress::Failed { reason: Refusal::SearchAgain, .. });
     let ends = in_batch(&server, &member, import);
     assert!(matches!(&ends[..], [BatchLineProgress::Done { .. }, two, three, BatchLineProgress::Done { .. }] if gone(two) && gone(three)), "{ends:?}");
     assert_eq!(lidarr_now(&lidarr).1, [201, 203]);
-    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(noted(), None, "the note of what to put back is left behind");
 }
