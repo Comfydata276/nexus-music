@@ -16,3 +16,14 @@ pub fn plain(text: &str) -> Option<[u16; 3]> {
     }
     parts.next().is_none().then_some(numbers)
 }
+
+/// The version the app is built as (I1): the one given at build time (`NEXUS_RELEASE_VERSION`, by
+/// `scripts/package-windows --version`) unless it is empty or not given, else `Cargo.toml`'s.
+/// `build.rs` makes its choice here, so the app's tests can check the choice itself (I1b).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn chosen<'a>(given: Option<&'a str>, cargo: &'a str) -> &'a str {
+    match given {
+        Some(given) if !given.is_empty() => given,
+        _ => cargo,
+    }
+}

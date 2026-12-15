@@ -10,10 +10,8 @@ fn main() {
     // below. A version not in the form stops the build.
     println!("cargo:rerun-if-env-changed=NEXUS_RELEASE_VERSION");
     let cargo_version = std::env::var("CARGO_PKG_VERSION").expect("cargo gives the package's version");
-    let app_version = match std::env::var("NEXUS_RELEASE_VERSION") {
-        Ok(given) if !given.is_empty() => given,
-        _ => cargo_version,
-    };
+    let given = std::env::var("NEXUS_RELEASE_VERSION").ok();
+    let app_version = version_form::chosen(given.as_deref(), &cargo_version).to_owned();
     let Some([major, minor, patch]) = version_form::plain(&app_version) else {
         panic!("the app's version ({app_version:?}) isn't three plain numbers, each at most 65535");
     };
