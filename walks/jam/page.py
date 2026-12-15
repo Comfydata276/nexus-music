@@ -110,7 +110,11 @@ async def walk(phone, rig, account, beside):
     # ----- Before joining: nothing of the Jam, and nobody told.
     await phone.shown("pick songs for it")
     assert not any(url.startswith("wss") for url in phone.calls if host.link.rsplit("/", 1)[1] in url), "a socket before Join"
-    assert not await page.get_by_text("keeps a history").is_visible() and await page.locator("input[type=checkbox]").count() == 0
+    # The history line is in the page, word for word, and not shown: this Jam keeps none (the host gave no notice).
+    assert host.record is None
+    assert await page.locator("#kept").count() == 1 and not await page.locator("#kept").is_visible()
+    assert await page.locator("#kept").text_content() == "Names and picks are kept in a history."
+    assert await page.locator("input[type=checkbox]").count() == 0
     await phone.look("01-door")
     await page.get_by_label("Your name").fill("A name that is far too long for anybody")
     await phone.shown("That name is too long")
@@ -123,9 +127,10 @@ async def walk(phone, rig, account, beside):
     await phone.says("You're in as Ottoline")
     await phone.shown("Waiting for the first song")
     await phone.look("04-waiting")
-    # All it keeps is the way back.
-    kept = await page.evaluate("[localStorage.length, Object.keys(sessionStorage), sessionStorage.getItem('jam')]")
-    assert kept[:2] == [0, ["jam"]] and sorted(json.loads(kept[2])) == ["name", "path", "proof"], kept[:2]
+    # All it keeps is the way back, for the browser, under the link: the proof, the name and when.
+    kept = await page.evaluate("[Object.keys(localStorage), localStorage.getItem('jam ' + location.pathname), sessionStorage.length]")
+    assert len(kept[0]) == 1 and kept[0][0].startswith("jam /jam/") and kept[2] == 0, kept
+    assert sorted(json.loads(kept[1])) == ["at", "name", "proof"] and json.loads(kept[1])["name"] == "Ottoline", sorted(json.loads(kept[1]))
     assert await phone.context.cookies() == []
 
     # ----- Finding, adding, taking back.
@@ -210,6 +215,40 @@ async def walk(phone, rig, account, beside):
     assert await page.locator("#picks button").count() == 5, "its songs are still its own"
     await until("the same guest", lambda: [who["participant"] for who in other.view["people"]] == same)
 
+    # ----- The link opened again in a new tab of the same browser (J5b fix round 1), as a tap on it in a message does:
+    # the same guest with nothing asked, its songs its own; the old tab stands aside and asks for nothing; a tap
+    # there takes the place back, and the new tab stands aside in its turn. The place is never passed back by itself.
+    second = await phone.context.new_page()
+    second.on("console", lambda m: phone.said.append(m.text))
+    second.on("pageerror", lambda e: phone.said.append(str(e)))
+    second.on("request", lambda r: phone.calls.append(r.url))
+    await second.goto(host.link)
+    await second.locator("#said").filter(has_text="You're in as Ottoline.").wait_for(timeout=10_000)
+    assert not await second.get_by_label("Your name").is_visible(), "a name was asked"
+    assert await second.locator("#picks button").count() == 5, "its songs are its own in the new tab"
+    await until("the same guest in the new tab", lambda: [who["participant"] for who in other.view["people"]] == same)
+    await phone.says("This Jam is open in another tab. Tap to use this one.", 10)
+    assert await page.get_by_role("button", name="Use this tab").is_visible()
+    await phone.look("20-standing-aside")
+    if phone.shots:
+        await second.screenshot(path=f"{phone.shots}/20-the-new-tab-{phone.size[0]}x{phone.size[1]}-{phone.scheme}.png")
+    sockets = len([url for url in phone.calls if url.startswith("wss")])
+    await asyncio.sleep(20)
+    assert len([url for url in phone.calls if url.startswith("wss")]) == sockets, "a tab opened a line by itself"
+    await phone.press("Use this tab")
+    await phone.says("You're in as Ottoline.", 10)
+    await second.locator("#said").filter(has_text="This Jam is open in another tab.").wait_for(timeout=10_000)
+    await until("the same guest back in the first tab", lambda: [who["participant"] for who in other.view["people"]] == same)
+    assert await page.locator("#picks button").count() == 5, "its songs are its own again"
+    if phone.shots:
+        await second.screenshot(path=f"{phone.shots}/21-the-new-tab-aside-{phone.size[0]}x{phone.size[1]}-{phone.scheme}.png")
+    sockets = len([url for url in phone.calls if url.startswith("wss")])
+    await asyncio.sleep(20)
+    assert len([url for url in phone.calls if url.startswith("wss")]) == sockets, "the place was passed back by itself"
+    assert await second.locator("#said").text_content() == "This Jam is open in another tab. Tap to use this one."
+    await until("still the first tab's", lambda: [who["participant"] for who in other.view["people"]] == same)
+    await second.close()
+
     # ----- Removed, and in again by the same link; and then the link replaced.
     await host.ask("remove", "done", run=host.run, participant=1)
     await phone.says("The host removed you")
@@ -249,7 +288,7 @@ async def walk(phone, rig, account, beside):
             await phone.look("19-gone-quiet")
             await phone.press("Leave")
             await phone.says("You left the Jam.", 1)
-            assert await page.evaluate("sessionStorage.length") == 0
+            assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
         finally:
             sh("docker", "unpause", rig.name("front"))
         print(f"      a line gone quiet is said to be after {quiet:.1f} s")
@@ -274,7 +313,7 @@ async def walk(phone, rig, account, beside):
     await host.ask("end", "done", run=host.run, record=None, last=None)
     await phone.says("The Jam has ended.")
     await phone.look("16-ended")
-    assert await page.evaluate("sessionStorage.length") == 0
+    assert await page.evaluate("localStorage.length + sessionStorage.length") == 0
     host.close()
     other.close()
     await phone.context.close()
