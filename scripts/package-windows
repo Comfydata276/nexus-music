@@ -1,21 +1,65 @@
 #!/usr/bin/env bash
 # Cross-compiles the Windows release and builds the installer into dist/.
+#   scripts/package-windows [--one-host] [--version 0.41.31]
+# The version is the one given (--version, as scripts/release-beta <version> gives it), else
+# Cargo.toml's, as before. Only an argument gives it: nothing in the caller's environment does
+# (scripts/release never gives one). The exe (build.rs: everything the app says of itself, and
+# its version resource), the installer and both file names all take that one number.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
-# One-host linking is compiled in, off, unless asked for here: no environment the build or the
-# installed app inherits can turn it on (slice W20). The value goes last, so it wins.
 one_host=0
-if [ "${1:-}" = "--one-host" ]; then one_host=1; fi
+version=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --one-host) one_host=1 ;;
+    --version) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--version needs a version." >&2; exit 1; }; version="$2"; shift ;;
+    *) echo "Unknown argument $1. Usage: scripts/package-windows [--one-host] [--version x.y.z]" >&2; exit 1 ;;
+  esac
+  shift
+done
+given=()
+if [ -n "$version" ]; then
+  if ! [[ "$version" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]] \
+    || ((10#${BASH_REMATCH[1]} > 65535 || 10#${BASH_REMATCH[2]} > 65535 || 10#${BASH_REMATCH[3]} > 65535)); then
+    echo "The version given ($version) isn't three plain numbers, each at most 65535. Nothing was built." >&2
+    exit 1
+  fi
+  given=(-e "NEXUS_RELEASE_VERSION=$version")
+  echo "Building as version $version (given; Cargo.toml is not read for it)."
+else
+  version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+fi
+target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
+# One-host linking is compiled in, off, unless asked for here (--one-host): no environment the
+# build or the installed app inherits can turn it on (slice W20). The value goes last, so it wins.
 # What ships is compiled without the shared compile cache (the lead's ruling of 6 Dec 2026): the
 # cache is written by every tree on the machine, scratch copies included. Whatever the caller
 # set, scripts/dx then builds without it. The gate, scripts/check and other dx runs keep it.
 export NEXUS_SCCACHE=0
 echo "The release build does not use the shared compile cache."
 
-DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_MUSIC_ONE_HOST=$one_host" \
+DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} ${given[*]} -e NEXUS_MUSIC_ONE_HOST=$one_host" \
   scripts/dx cargo xwin build --release --target x86_64-pc-windows-msvc
+# The exe says the same number in its version resource (build.rs), or nothing is packaged.
+python3 -I - "$target" "$version" <<'CHECK' || exit 1
+import sys
+exe, version = sys.argv[1:3]
+data = open(exe, "rb").read()
+def said(key):
+    """Every value of that key in the exe's version strings (the key, padding, the value)."""
+    found, mark, at = [], (key + "\0").encode("utf-16-le"), 0
+    while (at := data.find(mark, at)) >= 0:
+        at += len(mark)
+        start = at
+        while data[start:start + 2] == b"\0\0" and start - at < 4: start += 2
+        end = start
+        while end + 1 < len(data) and data[end:end + 2] != b"\0\0": end += 2
+        found.append(data[start:end].decode("utf-16-le", "replace"))
+    return found
+for key in ("FileVersion", "ProductVersion"):
+    if said(key) != [version]:
+        sys.exit(f"The exe's version resource says {key} {said(key)}, not {version}. Nothing was packaged.")
+CHECK
 mkdir -p dist
 cp "$target" "dist/NexusMusic-$version-portable.exe"
 scripts/dx makensis -V2 -DVERSION="$version" installer/nexus-music.nsi

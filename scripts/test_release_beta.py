@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""scripts/release-beta's checks (I1), in its check-only form (--dry-run) against a stand-in for
+GitHub: never GitHub, never a build, never a publish.
+
+    python3 -I scripts/test_release_beta.py [-v]
+
+Each case runs the script under test (this tree's scripts/release-beta, or RELEASE_BETA_UNDER_TEST)
+in a scratch clone of this repository with:
+  - a fake HOME (so the gate's receipts are the case's own);
+  - a local bare repository as the remote for branches and tags (RELEASE_REMOTE);
+  - the phone repo's stand-in for GitHub's releases (tools/github/standin.py: NEXUS_GITHUB_STANDIN,
+    else the first phone tree under ~/.cache/nexus-music-android/trees that has it), its admin
+    address as RELEASE_STAND_IN;
+  - a `gh` first on PATH that records any call and fails, and git told that github.com is a
+    folder that does not exist: a case that reached GitHub would fail, and says so.
+The stand-in listens on 127.0.0.1 only, ports NEXUS_TEST_PORTS (default 7724..7727)."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+TREE = Path(__file__).resolve().parent.parent
+REPO = "Comfydata276/nexus-music"
+BRANCH = "t3/nexus-release-test"
+
+
+def standin_path():
+    given = os.environ.get("NEXUS_GITHUB_STANDIN")
+    if given:
+        return Path(given)
+    for tree in sorted((Path.home() / ".cache/nexus-music-android/trees").glob("*")):
+        found = tree / "tools/github/standin.py"
+        if found.is_file():
+            return found
+    return None
+
+
+def run(*args, cwd=None, env=None, check=True):
+    done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and done.returncode:
+        raise RuntimeError(f"{args}: {done.returncode}\n{done.stdout}\n{done.stderr}")
+    return done
+
+
+class Rig:
+    """One scratch clone, remote, fake HOME and stand-in for all the cases."""
+
+    def __init__(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="release-beta-test-"))
+        base = int(os.environ.get("NEXUS_TEST_PORTS", "7724"))
+        self.api, self.site, self.assets, self.admin = base, base + 1, base + 2, base + 3
+        self.home = self.dir / "home"
+        self.receipts = self.home / ".cache/nexus-music-android/gates/receipts"
+        self.receipts.mkdir(parents=True)
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.gh_calls = self.dir / "gh-calls"
+        gh = self.bin / "gh"
+        gh.write_text(f"#!/bin/sh\necho \"$@\" >> {self.gh_calls}\necho 'gh was called: GitHub is not for tests' >&2\nexit 97\n")
+        gh.chmod(0o755)
+        # The stand-in.
+        tls = self.dir / "tls"
+        tls.mkdir()
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+            "-keyout", str(tls / "key.pem"), "-out", str(tls / "cert.pem"))
+        self.log = open(self.dir / "standin.log", "w")
+        self.standin = subprocess.Popen(
+            [sys.executable, "-I", str(standin_path()), "--data", str(self.dir / "standin"), "--cert", str(tls / "cert.pem"),
+             "--key", str(tls / "key.pem"), "--repo", REPO, "--host", "127.0.0.1", "--api", str(self.api),
+             "--site", str(self.site), "--assets", str(self.assets), "--admin", str(self.admin)],
+            stdout=subprocess.DEVNULL, stderr=self.log)
+        self.stand_in = f"http://127.0.0.1:{self.admin}"
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"{self.stand_in}/__admin/log", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError("the stand-in did not start: " + (self.dir / "standin.log").read_text())
+        # The remote and the clone.
+        self.remote = self.dir / "remote.git"
+        run("git", "init", "-q", "--bare", str(self.remote))
+        self.work = self.dir / "work"
+        run("git", "clone", "-q", "--no-checkout", str(TREE), str(self.work))
+        run("git", "checkout", "-q", "-B", BRANCH, run("git", "rev-parse", "HEAD", cwd=TREE).stdout.strip(), cwd=self.work)
+        under_test = Path(os.environ.get("RELEASE_BETA_UNDER_TEST", TREE / "scripts/release-beta"))
+        shutil.copy2(under_test, self.work / "scripts/release-beta")
+        self.commit_all("the script under test")
+        run("git", "remote", "set-url", "origin", f"https://github.com/{REPO}.git", cwd=self.work)
+        # Anything that would still go to github.com goes nowhere.
+        run("git", "config", f"url.{self.dir}/no-github/.insteadOf", "https://github.com/", cwd=self.work)
+
+    def commit_all(self, message):
+        run("git", "add", "-A", cwd=self.work)
+        run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty",
+            "-m", message, cwd=self.work)
+        self.commit = run("git", "rev-parse", "HEAD", cwd=self.work).stdout.strip()
+        run("git", "push", "-q", "--force", str(self.remote), f"HEAD:refs/heads/{BRANCH}", cwd=self.work)
+
+    def cargo_version(self, version):
+        toml = self.work / "Cargo.toml"
+        lines = toml.read_text().splitlines(keepends=True)
+        at = next(i for i, line in enumerate(lines) if line.startswith("version = "))
+        lines[at] = f'version = "{version}"\n'
+        toml.write_text("".join(lines))
+        self.commit_all(f"Cargo.toml says {version}")
+
+    def receipt(self, verdict="PASS", commit=None, mode="full", repo="windows"):
+        commit = commit or self.commit
+        (self.receipts / f"{self.commit}.windows.full").write_text(
+            f"repo={repo}\ncommit={commit}\nmode={mode}\nverdict={verdict}\nslice=test\n")
+
+    def no_receipt(self):
+        for found in self.receipts.glob("*"):
+            found.unlink()
+
+    def publish(self, tag, prerelease=True, draft=False):
+        query = f"tag={tag}&name=NexusMusic-Setup-{tag[1:]}.exe&prerelease={int(prerelease)}" + ("&draft=1" if draft else "")
+        urllib.request.urlopen(urllib.request.Request(f"{self.stand_in}/__admin/release?{query}", data=b"made-up installer",
+                                                      method="POST"), timeout=5).read()
+
+    def clear(self):
+        urllib.request.urlopen(urllib.request.Request(f"{self.stand_in}/__admin/clear", data=b"", method="POST"), timeout=5).read()
+        for ref in run("git", "for-each-ref", "--format=%(refname)", "refs/tags", cwd=self.remote).stdout.split():
+            run("git", "update-ref", "-d", ref, cwd=self.remote)
+
+    def tag(self, tag):
+        run("git", "push", "-q", str(self.remote), f"{self.commit}:refs/tags/{tag}", cwd=self.work)
+
+    def release_beta(self, *args, stand_in=True, remote=None, dry=True):
+        env = {"PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
+               "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0"}
+        if stand_in:
+            env["RELEASE_STAND_IN"] = self.stand_in
+            env["RELEASE_REMOTE"] = str(self.remote) if remote is None else remote
+        notes = self.dir / "notes.md"
+        notes.write_text("Made-up notes.\n")
+        done = run("scripts/release-beta", *(["--dry-run"] if dry else []), *args, str(notes),
+                   cwd=self.work, env=env, check=False)
+        return done.returncode, done.stdout + done.stderr
+
+    def close(self):
+        self.standin.terminate()
+        self.standin.wait(10)
+        self.log.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+@unittest.skipIf(standin_path() is None, "no stand-in for GitHub (the phone repo's tools/github/standin.py)")
+class ReleaseBetaChecks(unittest.TestCase):
+    rig = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rig = Rig()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.rig:
+            cls.rig.close()
+
+    def setUp(self):
+        rig = self.rig
+        rig.clear()
+        rig.no_receipt()
+        rig.cargo_version("0.41.30")
+        rig.publish("v0.41.29", prerelease=False)
+        rig.publish("v0.41.30")
+        rig.publish("nightly")
+        rig.receipt()
+
+    def tearDown(self):
+        self.assertFalse(self.rig.gh_calls.exists(), "gh was called: " + (self.rig.gh_calls.read_text() if self.rig.gh_calls.exists() else ""))
+
+    def passes(self, *args):
+        code, said = self.rig.release_beta(*args)
+        self.assertEqual(code, 0, said)
+        return said
+
+    def refuses(self, words, *args, **kwargs):
+        code, said = self.rig.release_beta(*args, **kwargs)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn(words, said)
+        self.assertNotIn("All checks passed", said)
+        return said
+
+    # ---- a version given --------------------------------------------------------------------
+    def test_a_version_above_everything_published_with_the_gate_passed_is_built_as_that_version(self):
+        said = self.passes("--one-host", "0.41.31")
+        self.assertIn(f"All checks passed for 0.41.31 at {self.rig.commit}", said)
+        self.assertIn("highest published: 0.41.30", said)
+        self.assertIn("built as 0.41.31 (Cargo.toml says 0.41.30", said)
+        self.assertIn("scripts/package-windows --one-host --version 0.41.31", said)
+        self.assertIn("NexusMusic-Setup-0.41.31.exe", said)
+        self.assertIn("refs/tags/v0.41.31", said)
+        self.assertIn("--title Nexus\\ Music\\ 0.41.31\\ \\(beta\\)", said)
+        self.assertNotIn("scripts/check", said.split("Would now")[1])
+
+    def test_a_version_not_in_the_form_is_refused(self):
+        for wrong in ("0.41", "v0.41.31", "0.41.031", "0.41.31.1", "0.41.31-beta", "0.41.65536", "1.2.x"):
+            with self.subTest(wrong):
+                self.refuses("isn't three plain numbers", "--one-host", wrong)
+
+    def test_a_version_published_already_or_below_the_highest_is_refused(self):
+        self.refuses("Version 0.41.30 is already released. Give a higher version.", "0.41.30")
+        self.refuses("Version 0.41.29 is already released.", "0.41.29")
+        self.refuses("Version 0.41.28 isn't above 0.41.30, the highest already published. Give a higher version.", "0.41.28")
+        self.refuses("isn't above 0.41.30", "0.9.99")
+
+    def test_betas_count_as_published_and_numbers_compare_as_numbers(self):
+        self.rig.publish("v0.41.100")
+        self.refuses("Version 0.41.31 isn't above 0.41.100", "0.41.31")
+        self.passes("0.41.101")
+
+    def test_a_draft_is_not_published_but_its_version_is_taken(self):
+        self.rig.publish("v0.41.40", draft=True)
+        self.passes("0.41.31")
+        self.refuses("Version 0.41.40 is already released.", "0.41.40")
+
+    def test_a_tag_on_github_without_a_release_is_refused(self):
+        self.rig.tag("v0.41.31")
+        self.refuses("Version 0.41.31 already has a tag on GitHub (a beta, perhaps). Give a higher version.", "0.41.31")
+
+    def test_without_a_passed_gate_on_exactly_this_commit_nothing_is_built(self):
+        self.rig.no_receipt()
+        self.refuses(f"No passed full gate on exactly {self.rig.commit}: there is no", "0.41.31")
+        for receipt in (dict(verdict="FAIL"), dict(commit="0" * 40), dict(mode="round"), dict(repo="phone")):
+            with self.subTest(**receipt):
+                self.rig.receipt(**receipt)
+                self.refuses(f"No passed full gate on exactly {self.rig.commit}", "0.41.31")
+
+    def test_a_commit_not_pushed_is_refused(self):
+        run("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--allow-empty",
+            "-m", "not pushed", cwd=self.rig.work)
+        unpushed = run("git", "rev-parse", "HEAD", cwd=self.rig.work).stdout.strip()
+        (self.rig.receipts / f"{unpushed}.windows.full").write_text(f"repo=windows\ncommit={unpushed}\nmode=full\nverdict=PASS\n")
+        try:
+            self.refuses("This commit isn't what's on GitHub's", "0.41.31")
+        finally:
+            run("git", "reset", "-q", "--hard", "HEAD~1", cwd=self.rig.work)
+
+    def test_cargo_tomls_number_does_not_limit_a_given_one(self):
+        # (The rule: above every version published; Cargo.toml's own number is never compared
+        # with an installed copy's unless it is published, and then it is checked itself.)
+        self.rig.cargo_version("0.42.0")
+        self.rig.receipt()
+        said = self.passes("0.41.31")
+        self.assertIn("Cargo.toml says 0.42.0", said)
+
+    # ---- the old way, without a version ----------------------------------------------------------
+    def test_without_a_version_cargo_tomls_is_used_as_before(self):
+        self.refuses("Version 0.41.30 is already released. Bump the version in Cargo.toml.", "--one-host")
+        self.rig.cargo_version("0.41.31")
+        said = self.passes("--one-host")
+        self.assertIn("All checks passed for 0.41.31", said)
+        self.assertNotIn("--version", said)
+        # No receipt for the new commit: as before, the checks and tests are run, not refused.
+        self.assertIn("scripts/check", said.split("Would now")[1])
+        self.rig.receipt()
+        self.assertNotIn("scripts/check", self.passes("--one-host").split("Would now")[1])
+
+    # ---- the stand-in is for tests only -------------------------------------------------------------
+    def test_the_stand_in_is_only_for_a_dry_run_and_a_local_remote(self):
+        self.refuses("give --dry-run", "0.41.31", dry=False)
+        self.refuses("RELEASE_REMOTE is a local git repository", "0.41.31", remote="origin")
+        self.refuses("RELEASE_REMOTE is a local git repository", "0.41.31", remote="https://example.invalid/r.git")
+
+    def test_options_after_the_version_are_refused(self):
+        self.refuses("Unknown option", "--two-host", "0.41.31")
+        self.refuses("Give the options first, then the version", "0.41.31", "--one-host")
+
+
+class PackageWindowsArguments(unittest.TestCase):
+    """scripts/package-windows refuses a version not in the form before anything is built (a
+    `docker` first on PATH records any call)."""
+
+    def test_a_version_not_in_the_form_builds_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            calls = Path(folder) / "docker-calls"
+            docker = Path(folder) / "docker"
+            docker.write_text(f"#!/bin/sh\necho \"$@\" >> {calls}\nexit 97\n")
+            docker.chmod(0o755)
+            env = {"PATH": f"{folder}:/usr/local/bin:/usr/bin:/bin", "HOME": folder, "LANG": "C.UTF-8"}
+            for args in (["--version", "0.41"], ["--version", "v0.41.31"], ["--version", "0.41.031"],
+                         ["--version", "0.41.65536"], ["--version"], ["--version", ""], ["--one-host", "0.41.31"], ["--bogus"]):
+                with self.subTest(args=args):
+                    done = run(str(TREE / "scripts/package-windows"), *args, env=env, check=False)
+                    self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertFalse(calls.exists(), f"{args}: docker was called")
+
+
+if __name__ == "__main__":
+    unittest.main()

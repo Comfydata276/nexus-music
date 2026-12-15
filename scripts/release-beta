@@ -1,35 +1,56 @@
 #!/usr/bin/env bash
 # Builds a beta of the Windows app from this branch and publishes it on GitHub as a
 # PRE-release. Copies on the beta channel update to it; copies on stable never see it.
-# It never touches main and never makes a full release. Bump `version` in Cargo.toml above
-# every version published so far, commit and push this branch first.
-# Usage: scripts/release-beta [--dry-run] [--one-host] <file with release notes>
+# It never touches main and never makes a full release. Commit and push this branch first.
+# Usage: scripts/release-beta [--dry-run] [--one-host] [<version>] <file with release notes>
+#   <version>   (I1) the beta's version, three plain numbers each at most 65535 (0.41.31), above
+#               every version published so far (releases and betas alike). The commit is built AS
+#               that version (scripts/package-windows, NEXUS_RELEASE_VERSION): no version commit.
+#               Given a version, the commit must have passed scripts/gate's full gate (its
+#               receipt, below); without one, nothing is built.
+#               Without a version (the old way, kept to fall back on): Cargo.toml's version, which
+#               must then be bumped above every version published and committed first.
 #   --dry-run   makes every check, then says what it would build and publish, and stops.
 #   --one-host  builds with one-host linking switched on (scripts/package-windows --one-host);
 #               without it the beta is switched off, as every build before. Spelled exactly
 #               so, before the notes file; anything else is refused.
+# For testing this script without GitHub (I1), with --dry-run only: RELEASE_STAND_IN=<a stand-in's
+# address on this machine, answering GET /repos/<repo>/releases?per_page=100 as GitHub does>
+# (the phone repo's tools/github/standin.py admin port) and RELEASE_REMOTE=<a local git remote>.
+# Releases and tags are then asked of those; nothing is asked of GitHub.
 # The beta is built in its own checkout of the pushed commit (target/release-beta-checkout,
 # kept between runs so the next build is quicker), never from files that may be edited.
 # scripts/check and the workspace tests are not run again when scripts/gate's full gate passed
 # on exactly this commit: its receipt, ~/.cache/nexus-music-android/gates/receipts/
 # <full commit>.windows.full, says so (repo=windows, commit=<this commit>, mode=full,
-# verdict=PASS, each once). Any other receipt, or none, and they run as before. The release
+# verdict=PASS, each once). Without a version given, any other receipt, or none, and they run as
+# before; with a version given, nothing is built or published without that receipt. The release
 # build itself, the installer and every check on what was built run either way.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 fail() { echo "$*" >&2; exit 1; }
-usage="scripts/release-beta [--dry-run] [--one-host] <notes file>"
+usage="scripts/release-beta [--dry-run] [--one-host] [<version>] <notes file>"
 dry=""
 one_host=""
 while [ $# -gt 1 ]; do
   case "$1" in
     --dry-run) [ -z "$dry" ] || fail "--dry-run given twice. Usage: $usage"; dry=1 ;;
     --one-host) [ -z "$one_host" ] || fail "--one-host given twice. Usage: $usage"; one_host=1 ;;
-    *) fail "Unknown option $1. Usage: $usage" ;;
+    -*) fail "Unknown option $1. Usage: $usage" ;;
+    *) break ;;
   esac
   shift
 done
+[ $# -le 2 ] || fail "Give the options first, then the version (if any), then the notes file. Usage: $usage"
+given=""
+if [ $# -eq 2 ]; then
+  given="$1"
+  shift
+  [[ "$given" =~ ^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$ ]] \
+    && ((10#${BASH_REMATCH[1]} <= 65535 && 10#${BASH_REMATCH[2]} <= 65535 && 10#${BASH_REMATCH[3]} <= 65535)) \
+    || fail "The version given ($given) isn't three plain numbers, each at most 65535, so the updater would pass it over. Usage: $usage"
+fi
 notes="${1:-}"
 case "$notes" in -*) fail "Give the notes file last, after the options. Usage: $usage" ;; esac
 if [ -z "$notes" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
@@ -42,6 +63,7 @@ if [ -n "$one_host" ]; then
   kind="one-host linking ON"
   package=(env NEXUS_SCCACHE=0 scripts/package-windows --one-host)
 fi
+if [ -n "$given" ]; then package+=(--version "$given"); fi
 notes="$(realpath "$notes")"
 
 # The one repository the app updates from (core's WINDOWS project): every check and the publish go
@@ -56,13 +78,32 @@ case "$origin" in
 esac
 export GH_REPO="$repo" GH_HOST=github.com
 
+# Testing against a stand-in (above): only with --dry-run, only a local stand-in and remote.
+stand_in="${RELEASE_STAND_IN:-}"
+[ -n "$stand_in" ] || [ -z "${RELEASE_REMOTE:-}" ] || fail "RELEASE_REMOTE is only for testing against a stand-in (with RELEASE_STAND_IN). Unset it."
+remote=origin
+if [ -n "$stand_in" ]; then
+  [ -n "$dry" ] || fail "RELEASE_STAND_IN is for testing the checks: give --dry-run. Nothing is built or published with it."
+  case "$stand_in" in http://127.0.0.1:*|http://localhost:*) ;; *) fail "RELEASE_STAND_IN is a stand-in on this machine (http://127.0.0.1:<port>), not $stand_in." ;; esac
+  remote="${RELEASE_REMOTE:-}"
+  case "$remote" in /*) [ -d "$remote" ] ;; *) false ;; esac \
+    || fail "With RELEASE_STAND_IN, RELEASE_REMOTE is a local git repository (an absolute path), never origin."
+fi
+
 [ -z "$(git status --porcelain)" ] || fail "There are uncommitted changes. Commit them before releasing."
 branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't on a branch. Check out the branch the beta is built from."
 # Everything from here is about this one commit, whatever happens to the checkout.
 commit="$(git rev-parse HEAD)"
-version="$(git show "$commit:Cargo.toml" | grep -m1 '^version' | cut -d'"' -f2)"
-[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
-  || fail "The version in Cargo.toml ($version) isn't three plain numbers, so the updater would pass it over."
+cargo_version="$(git show "$commit:Cargo.toml" | grep -m1 '^version' | cut -d'"' -f2)"
+if [ -n "$given" ]; then
+  version="$given"
+  bump="Give a higher version."
+else
+  version="$cargo_version"
+  [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+    || fail "The version in Cargo.toml ($version) isn't three plain numbers, so the updater would pass it over."
+  bump="Bump the version in Cargo.toml."
+fi
 tag="v$version"
 
 # The full gate's receipt for exactly this commit (scripts/gate). Its location is fixed.
@@ -77,9 +118,16 @@ elif once repo windows && once commit "$commit" && once mode full && once verdic
 else
   gate_said="The receipt $receipt does not show a passed full gate on exactly $commit: scripts/check and the workspace tests run."
 fi
+# A version given: the gate's receipt instead of anything run here (I1), or nothing.
+if [ -n "$given" ] && [ -z "$gate_passed" ]; then
+  if [ -f "$receipt" ]; then
+    fail "No passed full gate on exactly $commit: $receipt is not repo=windows, mode=full, verdict=PASS for it. Run the gate on this commit (NEXUS_SLICE=<slice> scripts/gate), or release without a version the old way. Nothing was built or published."
+  fi
+  fail "No passed full gate on exactly $commit: there is no $receipt. Run the gate on this commit (NEXUS_SLICE=<slice> scripts/gate), or release without a version the old way. Nothing was built or published."
+fi
 
 # The branch itself (refs/heads/), never a tag of the same name.
-heads="$(git ls-remote origin "refs/heads/$branch")" || fail "Couldn't ask GitHub for its branches. Nothing was published."
+heads="$(git ls-remote "$remote" "refs/heads/$branch")" || fail "Couldn't ask GitHub for its branches. Nothing was published."
 pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
 [ -n "$pushed" ] || fail "Branch $branch isn't on GitHub. Push it before releasing."
 [ "$pushed" = "$commit" ] || fail "This commit isn't what's on GitHub's $branch branch. Push it before releasing."
@@ -87,13 +135,26 @@ pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
 # The tag on GitHub, exactly: its commit, empty when there is none.
 remote_tag() {
   local found
-  found="$(git ls-remote origin "refs/tags/$tag")" || fail "Couldn't ask GitHub for its tags. Nothing was published."
+  found="$(git ls-remote "$remote" "refs/tags/$tag")" || fail "Couldn't ask GitHub for its tags. Nothing was published."
   awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$found"
 }
-if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-  fail "Version $version is already released. Bump the version in Cargo.toml."
+# Every release on GitHub (drafts too), newest first, as "<tag> <draft>".
+releases() {
+  if [ -n "$stand_in" ]; then
+    curl -fsS "$stand_in/repos/$repo/releases?per_page=100" \
+      | python3 -I -c 'import json,sys; [print(r["tag_name"], "draft" if r.get("draft") else "-") for r in json.load(sys.stdin)]'
+  else
+    gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | "\(.tag_name) \(if .draft then "draft" else "-" end)"'
+  fi
+}
+if [ -n "$stand_in" ]; then
+  listed="$(releases)" || fail "Couldn't list the releases on the stand-in. Nothing was published."
+  ! awk -v t="$tag" '$1 == t { found=1 } END { exit !found }' <<<"$listed" \
+    || fail "Version $version is already released. $bump"
+elif gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+  fail "Version $version is already released. $bump"
 fi
-[ -z "$(remote_tag)" ] || fail "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml."
+[ -z "$(remote_tag)" ] || fail "Version $version already has a tag on GitHub (a beta, perhaps). $bump"
 
 # Above every published version, the latest release and every beta, as the app compares
 # them (numbers, and only tags that read as versions); else no copy would ever be offered it.
@@ -104,7 +165,7 @@ above() { # <a> <b>: a > b, both three numbers
   done
   return 1
 }
-published="$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')" \
+published="$(releases | awk '$2 != "draft" { print $1 }')" \
   || fail "Couldn't list the releases on GitHub. Nothing was published."
 highest=""
 while read -r found; do
@@ -113,7 +174,7 @@ while read -r found; do
   if [ -z "$highest" ] || above "$found" "$highest"; then highest="$found"; fi
 done <<<"$published"
 if [ -n "$highest" ] && ! above "$version" "$highest"; then
-  fail "Version $version isn't above $highest, the highest already published. Bump the version in Cargo.toml."
+  fail "Version $version isn't above $highest, the highest already published. $bump"
 fi
 
 checkout="$root/target/release-beta-checkout"
@@ -124,6 +185,9 @@ publish=(gh release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --pr
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version at $commit on $branch (highest published: ${highest:-none})."
+  if [ -n "$given" ]; then
+    echo "The version is given: built as $version (Cargo.toml says $cargo_version; it is not changed or read for the build)."
+  fi
   echo "$gate_said"
   echo "Would now, in $checkout at $commit, run:"
   if [ -z "$gate_passed" ]; then
@@ -164,6 +228,8 @@ echo "$gate_said"
   fi
   # The build says it is a beta (About shows "(beta)" after the version).
   # The build is switched on only when asked (--one-host); it then says so at start.
+  # A version given goes to scripts/package-windows (--version, and so to build.rs); none, and
+  # Cargo.toml's is used as before.
   DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" "${package[@]}"
 )
 echo "Built $version: $kind."
@@ -177,4 +243,4 @@ for file in "${files[@]}"; do [ -s "$file" ] || fail "The build left no $file. N
 claimed="$("${claim[@]}" 2>/dev/null)" && grep -q "^\*	$commit:refs/tags/$tag	" <<<"$claimed" \
   || fail "Version $version's tag appeared on GitHub during the build, or couldn't be made. Nothing was published."
 [ "$(remote_tag)" = "$commit" ] || fail "GitHub's tag $tag isn't at $commit. Nothing was published."
-"${publish[@]}" || fail "The tag $tag is on GitHub at $commit, but the release wasn't made. Run gh release create for that tag by hand, or bump the version."
+"${publish[@]}" || fail "The tag $tag is on GitHub at $commit, but the release wasn't made. Run gh release create for that tag by hand, or $( [ -n "$given" ] && echo "give a higher version" || echo "bump the version" )."
