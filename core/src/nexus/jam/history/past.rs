@@ -2,6 +2,7 @@
 //! calls: a list, one of them, and that one be deleted. A guest has no part in any of it.
 
 use super::{Did, Gone};
+use crate::nexus::jam::app::Ending;
 use crate::nexus::account::{ReplyResult, RequestHead, SMALL_REPLY_MAX_BYTES, SMALL_REQUEST_MAX_BYTES};
 use crate::nexus::jam::form::Upto;
 use crate::nexus::jam::ids::JamId;
@@ -47,12 +48,37 @@ impl Message for Delete {
     const MAX_BYTES: usize = SMALL_REQUEST_MAX_BYTES;
 }
 
-wire::object!(
-    /// One Jam. `on`: it has not ended. `until_ms` is when it ended, or the last that is known
-    /// of it if it never said so (the server stopped). `whole`: nothing of it is missing.
-    #[derive(Clone, Copy)]
-    Past { jam: JamId, started_ms: u64, until_ms: u64, on: bool, whole: bool, people: u64, songs: u64 }
-);
+/// One Jam. `on`: it has not ended. `until_ms` is when it ended, or the last that is known of it
+/// if it never said so (the server stopped). `whole`: nothing of it is missing. `ended`: what
+/// ended it, as the server wrote it (J5b); none while it is on, if the server stopped first, from
+/// a server before J5b, or a word this version does not know. A reader before J5b passes it over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Past {
+    pub jam: JamId,
+    pub started_ms: u64,
+    pub until_ms: u64,
+    pub on: bool,
+    pub whole: bool,
+    pub people: u64,
+    pub songs: u64,
+    pub ended: Option<Ending>,
+}
+
+impl wire::Value for Past {
+    fn read(raw: &serde_json::value::RawValue) -> Result<Self, BadMessage> {
+        let fields = wire::Fields::read(raw)?;
+        Ok(Self {
+            jam: fields.get("jam")?,
+            started_ms: fields.get("started_ms")?,
+            until_ms: fields.get("until_ms")?,
+            on: fields.get("on")?,
+            whole: fields.get("whole")?,
+            people: fields.get("people")?,
+            songs: fields.get("songs")?,
+            ended: fields.0.get("ended").and_then(|raw| <Ending as wire::Value>::read(raw).ok()),
+        })
+    }
+}
 wire::object!(
     Pasts { jams: Upto<Past, JAMS_PAGE>, next: Option<After> }
     check(it) {

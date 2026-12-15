@@ -1844,6 +1844,28 @@ async def a_server_restarted_mid_jam(h):
     return json.dumps(rows)
 
 
+@scene
+async def past_jams_say_how_each_ended(h):
+    """J5b, last of all: Past Jams at both sizes, with the Jams the scenes before left there: ended by the host, a
+    quarter hour of silence, twelve hours (as four minutes), the PC's line lost, signed out, and a server restarted
+    mid-Jam. Each row says how it ended, and "Incomplete" only where the history may truly lack its end."""
+    pc = h.pc
+    jam_open(h, pc)
+    pc.press("Past Jams")
+    assert until_true(lambda: pc.says("requests"), 10), str([row[0] for row in pc.panel()])
+    rows = {}
+    for size in ((820, 560), (1143, 746)):
+        pc.resize(*size)
+        await asyncio.sleep(1)
+        h.picture(pc, "95-past-jams-how-each-ended")
+        rows[f"{size[0]}x{size[1]}"] = [row[0] for row in pc.panel()][:24]
+    pc.key("Escape")
+    words = " ".join(rows["1143x746"])
+    found = {said: said in words for said in ("Ended after 15 minutes with nothing playing", "Ended after 12 hours", "Ended when this PC lost its connection", "Incomplete")}
+    h.figures["past jams, how each ended"] = {"rows": rows, "found": found}
+    return json.dumps(h.figures["past jams, how each ended"])
+
+
 async def main():
     words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     words.add_argument("--windows", type=Path)

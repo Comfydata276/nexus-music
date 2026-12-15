@@ -549,9 +549,10 @@ a number of its own here, which leads to neither its run nor its link.
 - **There is an end to it**: 1,000 people, past which only those already there are followed, and
   4,000 things done, past which nothing more of that Jam is written. `NEXUS_DATA_BUDGET` counts it.
 - **Whole** means that the host's app ended the Jam itself, with `end`, and that every note up to the
-  `last` it named was written. Any other end leaves one that says it is incomplete, as the server can't
-  know what the app had still to say: the host lost, another device with the music, quiet, twelve
-  hours, signed out, a server that stopped. Once one line of a Jam has been refused for want of
+  `last` it named was written. The app says `end` for the host's own End, and also when it signs
+  out, is closed, goes offline, moves the music to another device or to the car. Any other end leaves
+  one that says it is incomplete, as the server can't know what the app had still to say: the host's
+  line lost (or an `end` that never arrived), quiet, twelve hours, a server that stopped. Once one line of a Jam has been refused for want of
   room, none after it is taken.
 - **A word there that a version does not know** (how somebody went, what was done) is shown as
   such, and the rest of the page with it.
@@ -576,6 +577,15 @@ data" takes them then too.
 | `/nexus/api/jams/list` | `after` or null | 20 Jams, the newest first, and the `next` to go on `after` |
 | `/nexus/api/jams/one` | `jam`, `people`, `events` | that Jam, the 50 people after that number and the 50 things done after that one; `more` |
 | `/nexus/api/jams/delete` | `jam` | done, whether it was there or not |
+
+Each Jam is told as `{jam, started_ms, until_ms, on, whole, people, songs, ended}`. `ended` (J5b) is
+the word of what ended it, as written, or null while it is on or if none was written (the server
+stopped); a reader before J5b passes it over, and the app reads one that is missing or that it does
+not know as null. The words a host reads are decided in one place, `Ending::past` in
+`core/src/nexus/jam/app.rs`: a whole one says nothing but how long it lasted; `quiet`, `twelve_hours`
+and `host_lost`, which the server decides and which are never whole, say "Ended after 15 minutes
+with nothing playing", "Ended after 12 hours" and "Ended when this PC lost its connection"; any other
+that is not whole says "Incomplete", as it may truly lack its end or more.
 
 The app offers to delete one only once it has ended. The call itself takes one that is on as well: it
 stays deleted, and nothing more of it is written.

@@ -8,6 +8,7 @@ use std::time::Duration;
 use chrono::{Datelike, TimeZone};
 use nexus_core::nexus::account::{self, BadMessage, Refusal, Reply, WireBody};
 use nexus_core::nexus::jam::history::past::{self as calls_of, After, Delete, Deleted, Done, List, One, Past, Pasts, Person, Told};
+use nexus_core::nexus::jam::app::Ending;
 use nexus_core::nexus::jam::history::{Did, Gone};
 use nexus_core::nexus::jam::ids::JamId;
 use nexus_core::nexus::jam::text::Label;
@@ -396,9 +397,9 @@ fn row(past: &Past, year: i32) -> ui::PastJam {
     let people = if past.people == 1 { "1 person".to_owned() } else { format!("{} people", past.people) };
     let lasted = length(((past.until_ms - past.started_ms.min(past.until_ms)) / 1_000) as u32);
     let mut about = vec![if past.on { "On now".to_owned() } else { lasted }, people, count(past.songs as u32, "request")];
-    if !past.whole && !past.on {
+    if let Some(ended) = Ending::past(past.ended, past.whole, "this PC").filter(|_| !past.on) {
         // First: the end of it is what a narrow panel leaves out.
-        about.insert(0, "Incomplete".to_owned());
+        about.insert(0, ended);
     }
     ui::PastJam { jam: past.jam.to_hex().as_str().into(), when: when.into(), about: about.join(" · ").into(), on: past.on }
 }
@@ -454,7 +455,7 @@ mod tests {
     const THEN: u64 = 1_700_000_000_000;
 
     fn past() -> Past {
-        Past { jam: JamId::from_bytes([1; 16]), started_ms: THEN, until_ms: THEN + 3 * 3_600_000 + 60_000, on: false, whole: true, people: 2, songs: 9 }
+        Past { jam: JamId::from_bytes([1; 16]), started_ms: THEN, until_ms: THEN + 3 * 3_600_000 + 60_000, on: false, whole: true, people: 2, songs: 9, ended: Some(Ending::Ended) }
     }
 
     #[test]
@@ -463,6 +464,15 @@ mod tests {
         let lasted = length(3 * 3_600 + 60);
         assert_eq!(about(past()), format!("{lasted} · 2 people · 9 requests"));
         assert_eq!(about(Past { people: 1, songs: 1, whole: false, ..past() }), format!("Incomplete · {lasted} · 1 person · 1 request"));
+        assert_eq!(about(Past { whole: false, ended: None, ..past() }), format!("Incomplete · {lasted} · 2 people · 9 requests"), "the server stopped");
+        // The server's own ends, said as what they were (J5b).
+        for (ended, words) in [
+            (Ending::Quiet, "Ended after 15 minutes with nothing playing"),
+            (Ending::TwelveHours, "Ended after 12 hours"),
+            (Ending::HostLost, "Ended when this PC lost its connection"),
+        ] {
+            assert_eq!(about(Past { whole: false, ended: Some(ended), ..past() }), format!("{words} · {lasted} · 2 people · 9 requests"));
+        }
         assert_eq!(about(Past { on: true, whole: false, ..past() }), "On now · 2 people · 9 requests", "it is not over, and so not whole yet");
         let when = |year| row(&past(), year).when.to_string();
         assert_eq!(when(2026), at(THEN, "%a %-d %b %Y, %-I:%M %P"), "the year, when it was another");
