@@ -842,7 +842,12 @@ async def the_history_of_one(h):
         """The first of the list, opened."""
         place = copy.panel_at()
         copy.click((place[0] + 120, place[1] + 78), "the newest")
-        assert until_true(lambda: copy.says("What was done"), 10), str([row[0] for row in copy.panel()])
+        if not until_true(lambda: copy.says("What was done"), 10):
+            # (16 Dec: once in a full pass, under two gates' load, it still said "Reading…" after 10 s with
+            # the server's answer given in 1 ms. Slow, or stuck? Looked at for half a minute more.)
+            rows = [row[0] for row in copy.panel()]
+            late = until_true(lambda: copy.says("What was done"), 30)
+            raise AssertionError(f"not read in 10 s: {rows}; " + ("came within 30 s more" if late else f"still not in 30 s more: {[row[0] for row in copy.panel()]}"))
     # The other PC looks at it while it is on: it is not offered to be deleted, and once it has ended
     # the list there says so.
     h.opens(h.pc2)
