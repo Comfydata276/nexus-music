@@ -1736,6 +1736,7 @@ async def signed_out_mid_jam(h):
     pc.click(out, "Sign out")
     await asyncio.sleep(1)
     h.picture(pc, "75-sign-out-pressed")
+    asked_with_jam = bool(pc.asks("ends too"))
     if pc.words("Sign out", box=(300, 200, 900, 600)) and not pc.words("Sign in to Nexus Music"):
         pc.key("Tab")
         pc.key("Return", "Sign out (the question)")
@@ -1748,7 +1749,30 @@ async def signed_out_mid_jam(h):
     assert until_true(lambda: (pc.library_copy() or (0,))[0] > 0, 90), "no library after signing in again"
     jam_open(h, pc)
     assert until_true(lambda: pc.says("Before you start"), 10), "a Jam after signing in again"
-    h.figures["signed out"] = {"guest told after, s": took, "why": why}
+    # The question again with no Jam on (J5b): it does not speak of one. Asked, and not answered.
+    pc.key("Escape")
+    if not pc.words("Settings", box=(260, 40, 600, 130)):
+        pc.click((974, 32), "Settings")
+    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+    pc.click(place, "Account")
+    time.sleep(1)
+    for _ in range(12):
+        out = pc.words("Sign out", box=(260, 130, 1143, 700))
+        if out:
+            break
+        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+        time.sleep(0.4)
+    pc.click(out, "Sign out")
+    await asyncio.sleep(1)
+    h.picture(pc, "77-sign-out-asked-with-no-jam")
+    asked_without = bool(pc.asks("ends too"))
+    asked_at_all = bool(pc.asks("Sign out of this PC?"))
+    pc.key("Escape", "not signed out")
+    await asyncio.sleep(1)
+    assert asked_at_all, "the question was not seen"
+    assert asked_with_jam and not asked_without, f"the Jam named with one on: {asked_with_jam}; with none: {asked_without}"
+    h.figures["signed out"] = {"guest told after, s": took, "why": why, "the question names the Jam while one is on": asked_with_jam,
+                               "and with none on": asked_without}
     return f"the guest told {took} s after Sign out ({why}); the link 404; signed in again, no Jam"
 
 

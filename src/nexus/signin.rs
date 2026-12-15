@@ -907,7 +907,7 @@ pub fn install(ui: &ui::MainWindow) {
             let pending = ctl.downloads.borrow().pending_count();
             ctl.confirm_action(
                 "Sign out of this PC?",
-                &crate::confirmation::Message::SignOut { pending }.text(),
+                &crate::confirmation::Message::SignOut { pending, jam: crate::jam::is_on() }.text(),
                 "Sign out",
                 move |ctl| {
                     if !same_confirmation_session(session) { return; }
