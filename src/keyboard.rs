@@ -72,7 +72,7 @@ fn keys_become(ui: &ui::MainWindow, rule: impl FnOnce(Keys) -> Keys) {
     player.set_queue_cursor(keys.row.map_or(-1, |row| row as i32));
 }
 
-/// The key, by the name the rule for an open menu knows it by.
+/// The key, by the name core's rules know it by.
 fn named(text: &str) -> Named {
     use slint::platform::Key;
     let is = |key: Key| slint::SharedString::from(key).as_str() == text;
@@ -83,6 +83,10 @@ fn named(text: &str) -> Named {
         _ if is(Key::RightArrow) => Named::Right,
         _ if is(Key::UpArrow) => Named::Up,
         _ if is(Key::DownArrow) => Named::Down,
+        _ if is(Key::PageUp) => Named::PageUp,
+        _ if is(Key::PageDown) => Named::PageDown,
+        _ if is(Key::Home) => Named::Home,
+        _ if is(Key::End) => Named::End,
         _ => Named::Other,
     }
 }
@@ -109,8 +113,9 @@ thread_local! {
     static BEFORE_FORM: RefCell<ItemWeak> = RefCell::default();
 }
 
-/// The sign-in form, opened from Settings and put away again by the person. And a key that
-/// moves, with nothing in the queue for it (C102).
+/// The sign-in form, opened from Settings and put away again by the person. And the rules of
+/// C102: a key that moves with nothing in the queue for it, a key with a menu open, and the
+/// keys that scroll a notice.
 pub fn install(ui: &ui::MainWindow) {
     let app = ui.global::<ui::App>();
     let window = ui.as_weak();
@@ -119,6 +124,7 @@ pub fn install(ui: &ui::MainWindow) {
         keys_become(&ui, |keys| keys.before_a_move(queue_has_rows, page_has_list));
     });
     app.on_key_past_menu(|text, control, alt| nexus_core::queue_keys::past_a_menu(named(&text), control, alt));
+    app.on_notice_scrolled(|text, top, shown, whole| nexus_core::queue_keys::notice_scrolled(named(&text), top, shown, whole));
     let window = ui.as_weak();
     app.on_open_sign_in(move || {
         let Some(ui) = window.upgrade() else { return };

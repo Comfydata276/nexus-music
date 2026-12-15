@@ -53,7 +53,11 @@ pub enum Named {
     Right,
     Up,
     Down,
-    /// Any other: a letter, Delete, F6, Page Down, Home, ...
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    /// Any other: a letter, Delete, F6, F5, ...
     Other,
 }
 
@@ -69,8 +73,31 @@ pub fn past_a_menu(key: Named, control: bool, alt: bool) -> bool {
         _ if alt => false,
         Named::Space | Named::Left | Named::Right => true,
         Named::Up | Named::Down => control,
-        Named::Other => false,
+        Named::PageUp | Named::PageDown | Named::Home | Named::End | Named::Other => false,
     }
+}
+
+/// How far an arrow moves a notice's words: about two of their lines.
+pub const NOTICE_LINE: f32 = 40.0;
+
+/// Where a notice's words stand after a key (C102): `top` is how far down they are scrolled,
+/// `shown` how much of them is in view and `whole` how tall they are, all in the window's
+/// points. The arrows move them by about two lines, Page Up and Down by what is in view less
+/// that, Home and End to the top and to the end; never past either. Any other key leaves them
+/// where they are.
+pub fn notice_scrolled(key: Named, top: f32, shown: f32, whole: f32) -> f32 {
+    let end = (whole - shown).max(0.0);
+    let page = (shown - NOTICE_LINE).max(NOTICE_LINE);
+    let to = match key {
+        Named::Down => top + NOTICE_LINE,
+        Named::Up => top - NOTICE_LINE,
+        Named::PageDown => top + page,
+        Named::PageUp => top - page,
+        Named::Home => 0.0,
+        Named::End => end,
+        _ => return top,
+    };
+    to.clamp(0.0, end)
 }
 
 /// What became of the keyboard's song when the queue changed.
@@ -167,12 +194,32 @@ mod tests {
             (Up, false, true, false),
             (Down, false, true, false),
             // F6, M, Delete, Page Down, Ctrl+A, Ctrl+F, F5 and the rest.
+            (PageDown, false, false, false),
+            (PageUp, false, false, false),
+            (Home, false, false, false),
+            (End, false, false, false),
             (Other, false, false, false),
             (Other, true, false, false),
             (Other, false, true, false),
         ] {
             assert_eq!(past_a_menu(key, control, alt), past, "{key:?} Ctrl {control} Alt {alt}");
         }
+    }
+
+    /// C102 item 7: the keys scroll a long notice's words, never past the top or the end.
+    #[test]
+    fn the_keys_scroll_a_notice_s_words_to_its_end_and_back() {
+        use Named::*;
+        // 1000 points of words, 300 in view: the end is at 700.
+        let at = |key, top| notice_scrolled(key, top, 300.0, 1000.0);
+        assert_eq!((at(Down, 0.0), at(Up, 80.0), at(PageDown, 0.0), at(PageUp, 520.0)), (40.0, 40.0, 260.0, 260.0));
+        assert_eq!((at(End, 0.0), at(Home, 700.0)), (700.0, 0.0));
+        assert_eq!((at(Down, 690.0), at(PageDown, 600.0), at(Up, 10.0), at(PageUp, 100.0)), (700.0, 700.0, 0.0, 0.0), "never past either");
+        // Other keys leave them; words that fit move for none.
+        for key in [Escape, Space, Left, Right, Other] { assert_eq!(at(key, 123.0), 123.0, "{key:?}"); }
+        for key in [Down, PageDown, End] { assert_eq!(notice_scrolled(key, 0.0, 300.0, 200.0), 0.0, "{key:?}"); }
+        // A tiny view still moves by a line a page.
+        assert_eq!(notice_scrolled(PageDown, 0.0, 30.0, 1000.0), NOTICE_LINE);
     }
 
     fn now(was: &str, is: &str, song: char) -> Option<char> {
