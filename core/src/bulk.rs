@@ -1329,6 +1329,8 @@ impl Job {
             return Ok(());
         }
         let mut known = if control.is_some() { HashMap::new() } else { twice(lidarr, || lidarr.artist_numbers())? };
+        // Whom Lidarr is watching, by the list read in this turn (none if it wasn't).
+        let mut watched = HashSet::new();
         let mut setup: Option<Setup> = None;
         let mut errors = 0;
         let of = groups.len();
@@ -1342,7 +1344,7 @@ impl Job {
             let turn = prepared_turn(control)?;
             // Endpoint state and root defaults may have changed while another job had the turn.
             if control.is_some() {
-                known = twice(lidarr, || lidarr.artist_numbers())?;
+                (known, watched) = twice(lidarr, || lidarr.artists_watched())?;
                 setup = None;
             }
             let offers: Vec<Offer> = self.with(|batch| places.iter().filter_map(|&at| batch.wants.get(at)?.offer.clone()).collect());
@@ -1384,7 +1386,7 @@ impl Job {
                         })
                         .collect(),
                 )),
-                Some(&number) => self.ask_known(lidarr, number, &offers, control.is_some()).map(|went| (number, went)),
+                Some(&number) => self.ask_known(lidarr, number, &offers, control.is_some(), watched.contains(&number)).map(|went| (number, went)),
                 None => self.ask_new(lidarr, &mut setup, &offers).map(|(number, went, watch)| {
                     known.insert(artist.clone(), number);
                     unproven = watch;
@@ -1510,7 +1512,8 @@ impl Job {
     }
 
     /// Asks for releases of an artist Lidarr already has.
-    fn ask_known(&self, lidarr: &dyn BulkLidarr, artist: i64, offers: &[Offer], prepared: bool) -> Result<Vec<Went>, PreparedError> {
+    /// `watched`: Lidarr said it is watching them, in this turn.
+    fn ask_known(&self, lidarr: &dyn BulkLidarr, artist: i64, offers: &[Offer], prepared: bool, watched: bool) -> Result<Vec<Went>, PreparedError> {
         let listed = twice(lidarr, || lidarr.listed(artist))?;
         if prepared {
             for offer in offers {
@@ -1574,7 +1577,7 @@ impl Job {
         // changing the same record meanwhile would be written over (`WayBack::turn`).
         {
             let _turn = crate::lidarr::WayBack::turn(self);
-            lidarr.want_before(artist, &wanted, &|| self.keep_placements(&placements))?;
+            lidarr.want_before(artist, &wanted, watched, &|| self.keep_placements(&placements))?;
         }
         Ok(went)
     }
@@ -1878,7 +1881,7 @@ impl Job {
         let marks = aside.map_or(0, |aside| aside.marks);
         let undone = late && marks > 1;
         if !undone {
-            lidarr.want_before(artist, &wanted, &|| self.keep_placements(&placements))?;
+            lidarr.want_before(artist, &wanted, false, &|| self.keep_placements(&placements))?;
         }
         if late && !undone && !wanted.is_empty() {
             self.aside().entry(artist).and_modify(|aside| aside.marks += 1);
@@ -2208,6 +2211,9 @@ mod tests {
         again: bool,
         /// How many marks it loses by itself straight away.
         loses: usize,
+        /// Its list of artists says whom it watches, which is everyone but these.
+        watching: bool,
+        unwatched: BTreeSet<i64>,
         calls: Vec<String>,
     }
 
@@ -2242,7 +2248,10 @@ mod tests {
             let id = |artist: i64| if artist == 9 { VARIOUS.to_owned() } else { mbid(artist) };
             let answer = match (path, request.method) {
                 ("artist", Method::Get) => serde_json::json!((1..=13).filter(|artist| !now.gone.contains(artist))
-                    .map(|artist| serde_json::json!({ "id": artist, "foreignArtistId": id(artist) })).collect::<Vec<_>>()),
+                    .map(|artist| match now.watching {
+                        true => serde_json::json!({ "id": artist, "foreignArtistId": id(artist), "monitored": !now.unwatched.contains(&artist) }),
+                        false => serde_json::json!({ "id": artist, "foreignArtistId": id(artist) }),
+                    }).collect::<Vec<_>>()),
                 ("metadataprofile", Method::Get) => {
                     let profile = |id, kinds: &[&str]| serde_json::json!({ "id": id, "name": if id == 1 { "Standard" } else { "Albums, EPs and singles" }, "primaryAlbumTypes":
                         kinds.iter().map(|kind| serde_json::json!({ "allowed": true, "albumType": { "name": kind } })).collect::<Vec<_>>() });
@@ -2360,6 +2369,24 @@ mod tests {
         assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
         assert_eq!(upstream.0.lock().unwrap().calls, [
             "GET artist", "GET album?artistId=1", "GET command", "GET artist/1", "PUT album/monitor [10]", "POST command",
+            "GET artist", "GET album?artistId=2", "GET command", "GET artist/2", "PUT album/monitor [20]", "POST command",
+        ]);
+    }
+
+    /// Lidarr's list of artists, read in the same turn right before, says it watches them: it
+    /// isn't asked again before the mark. One it doesn't watch is asked, as before.
+    #[test]
+    fn s19i_an_artist_lidarr_said_it_watches_a_moment_ago_is_not_asked_again() {
+        let upstream = Arc::new(WritesBack::default());
+        {
+            let mut now = upstream.0.lock().unwrap();
+            now.watching = true;
+            now.unwatched.insert(2);
+        }
+        let (batch, disk) = batch_of([1, 2].map(prepared_want).into());
+        assert_eq!(worked(&upstream, &batch, disk, &|_| {}), [(State::Done, true); 2]);
+        assert_eq!(upstream.0.lock().unwrap().calls, [
+            "GET artist", "GET album?artistId=1", "GET command", "PUT album/monitor [10]", "POST command",
             "GET artist", "GET album?artistId=2", "GET command", "GET artist/2", "PUT album/monitor [20]", "POST command",
         ]);
     }
@@ -3360,7 +3387,7 @@ mod tests {
         type Step = fn(&Job, &Lidarr);
         let steps: [(&str, Step); 4] = [
             ("asking", |job, lidarr| {
-                job.ask_known(lidarr, 5, &[crate::lidarr::tests::single()], false).unwrap();
+                job.ask_known(lidarr, 5, &[crate::lidarr::tests::single()], false, false).unwrap();
             }),
             ("finishing", |job, lidarr| {
                 job.with(|batch| {

@@ -3963,6 +3963,10 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
         self.lidarr.artist_numbers()
     }
 
+    fn artists_watched(&self) -> Result<(HashMap<String, i64>, HashSet<i64>), String> {
+        self.lidarr.artists_watched()
+    }
+
     fn listed(&self, artist: i64) -> Result<Vec<lidarr::Listed>, String> {
         self.lidarr.listed(artist)
     }
@@ -3991,9 +3995,9 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
         self.after_write(self.lidarr.want(artist, albums))
     }
 
-    fn want_before(&self, artist: i64, albums: &[i64], before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+    fn want_before(&self, artist: i64, albums: &[i64], watched: bool, before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
         let marking = std::cell::Cell::new(false);
-        let mut result = self.lidarr.want_before(artist, albums, || {
+        let mut result = self.lidarr.want_before(artist, albums, watched, || {
             before()?;
             marking.set(true);
             Ok(())

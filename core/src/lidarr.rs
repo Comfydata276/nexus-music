@@ -64,6 +64,11 @@ pub trait BulkLidarr: RequestLidarr {
     fn address(&self) -> &str;
     fn way_back_address(&self) -> String;
     fn artist_numbers(&self) -> Result<HashMap<String, i64>, String>;
+    /// The same, and those of them Lidarr is watching (`Lidarr::artists_watched`). One that
+    /// can't tell says none.
+    fn artists_watched(&self) -> Result<(HashMap<String, i64>, HashSet<i64>), String> {
+        Ok((self.artist_numbers()?, HashSet::new()))
+    }
     fn listed(&self, artist: i64) -> Result<Vec<Listed>, String>;
     fn busy(&self, artists: &HashSet<i64>) -> Result<(HashSet<i64>, u64), String>;
     fn busy_with(&self, artists: &HashSet<i64>) -> Result<HashSet<i64>, String>;
@@ -74,7 +79,8 @@ pub trait BulkLidarr: RequestLidarr {
     }
     fn start_listing_singles_kept(&self, artist: i64, wanted: &Offer, way_back: &dyn WayBack) -> Result<Option<(String, bool)>, String>;
     fn want(&self, artist: i64, albums: &[i64]) -> Result<(), String>;
-    fn want_before(&self, artist: i64, albums: &[i64], before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+    /// `watched`: Lidarr has just said it is watching the artist (`Lidarr::want_before`).
+    fn want_before(&self, artist: i64, albums: &[i64], _watched: bool, before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
         if !albums.is_empty() {
             before()?;
         }
@@ -402,6 +408,8 @@ struct ArtistRes {
     images: Vec<ImageRes>,
     /// What was chosen when they were added, until Lidarr has done it.
     add_options: Option<serde_json::Value>,
+    /// Whether Lidarr is watching them: looking for the albums of theirs that are wanted.
+    monitored: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1263,8 +1271,14 @@ impl Lidarr {
 
     /// Lidarr's own numbers for the artists it keeps track of, by their MusicBrainz ids.
     pub fn artist_numbers(&self) -> Result<HashMap<String, i64>, String> {
+        Ok(self.artists_watched()?.0)
+    }
+
+    /// The same, from the same one read, and those of them Lidarr is watching.
+    pub fn artists_watched(&self) -> Result<(HashMap<String, i64>, HashSet<i64>), String> {
         let artists: Vec<ArtistRes> = self.get("artist")?;
-        Ok(artists.into_iter().map(|artist| (artist.foreign_artist_id, artist.id)).collect())
+        let watched = artists.iter().filter(|artist| artist.monitored).map(|artist| artist.id).collect();
+        Ok((artists.into_iter().map(|artist| (artist.foreign_artist_id, artist.id)).collect(), watched))
     }
 
     /// What's needed to add an artist.
@@ -1354,18 +1368,22 @@ impl Lidarr {
 
     /// Marks releases of an artist Lidarr has as wanted, and starts the search for them.
     pub fn want(&self, artist: i64, albums: &[i64]) -> Result<(), String> {
-        self.want_before(artist, albums, || Ok(()))
+        self.want_before(artist, albums, false, || Ok(()))
     }
 
-    pub fn want_before(&self, artist: i64, albums: &[i64], before: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    /// `watched`: Lidarr said so of the artist a moment ago, in the same turn (its list of
+    /// artists, read right before), and that isn't asked again.
+    pub fn want_before(&self, artist: i64, albums: &[i64], watched: bool, before: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         if albums.is_empty() {
             return Ok(());
         }
         // Lidarr only looks for albums of artists it's watching.
-        let mut record: serde_json::Value = self.get(&format!("artist/{artist}"))?;
-        if record.get("monitored").and_then(|m| m.as_bool()) != Some(true) {
-            record["monitored"] = true.into();
-            let _: serde_json::Value = self.send("PUT", &format!("artist/{artist}"), Some(record))?;
+        if !watched {
+            let mut record: serde_json::Value = self.get(&format!("artist/{artist}"))?;
+            if record.get("monitored").and_then(|m| m.as_bool()) != Some(true) {
+                record["monitored"] = true.into();
+                let _: serde_json::Value = self.send("PUT", &format!("artist/{artist}"), Some(record))?;
+            }
         }
         before()?;
         let _: serde_json::Value = self.send("PUT", "album/monitor", Some(serde_json::json!({ "albumIds": albums, "monitored": true })))?;
@@ -1380,7 +1398,7 @@ impl Lidarr {
             return Ok(());
         }
         let at_risk = self.wait_to_mark(artist)?;
-        self.want_before(artist, albums, before)?;
+        self.want_before(artist, albums, false, before)?;
         if at_risk { self.look_after(artist, albums) } else { Ok(()) }
     }
 
@@ -1650,6 +1668,10 @@ impl BulkLidarr for Lidarr {
         Lidarr::artist_numbers(self)
     }
 
+    fn artists_watched(&self) -> Result<(HashMap<String, i64>, HashSet<i64>), String> {
+        Lidarr::artists_watched(self)
+    }
+
     fn listed(&self, artist: i64) -> Result<Vec<Listed>, String> {
         Lidarr::listed(self, artist)
     }
@@ -1674,8 +1696,8 @@ impl BulkLidarr for Lidarr {
         Lidarr::want(self, artist, albums)
     }
 
-    fn want_before(&self, artist: i64, albums: &[i64], before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
-        Lidarr::want_before(self, artist, albums, before)
+    fn want_before(&self, artist: i64, albums: &[i64], watched: bool, before: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
+        Lidarr::want_before(self, artist, albums, watched, before)
     }
 
     fn setup(&self) -> Result<Setup, String> {
