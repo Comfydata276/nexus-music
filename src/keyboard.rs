@@ -62,8 +62,12 @@ pub fn page_opened(ui: &ui::MainWindow) {
 }
 
 fn keys_after(ui: &ui::MainWindow, pressed: Pressed) {
+    keys_become(ui, |keys| keys.after(pressed));
+}
+
+fn keys_become(ui: &ui::MainWindow, rule: impl FnOnce(Keys) -> Keys) {
     let (app, player) = (ui.global::<ui::App>(), ui.global::<ui::Player>());
-    let keys = Keys { in_queue: app.get_keys_in_queue(), row: usize::try_from(player.get_queue_cursor()).ok() }.after(pressed);
+    let keys = rule(Keys { in_queue: app.get_keys_in_queue(), row: usize::try_from(player.get_queue_cursor()).ok() });
     app.set_keys_in_queue(keys.in_queue);
     player.set_queue_cursor(keys.row.map_or(-1, |row| row as i32));
 }
@@ -90,9 +94,15 @@ thread_local! {
     static BEFORE_FORM: RefCell<ItemWeak> = RefCell::default();
 }
 
-/// The sign-in form, opened from Settings and put away again by the person.
+/// The sign-in form, opened from Settings and put away again by the person. And a key that
+/// moves, with nothing in the queue for it (C102).
 pub fn install(ui: &ui::MainWindow) {
     let app = ui.global::<ui::App>();
+    let window = ui.as_weak();
+    app.on_move_comes(move |queue_has_rows, page_has_list| {
+        let Some(ui) = window.upgrade() else { return };
+        keys_become(&ui, |keys| keys.before_a_move(queue_has_rows, page_has_list));
+    });
     let window = ui.as_weak();
     app.on_open_sign_in(move || {
         let Some(ui) = window.upgrade() else { return };

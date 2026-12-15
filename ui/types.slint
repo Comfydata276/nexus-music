@@ -286,6 +286,8 @@ export global App {
     // The arrow keys act on the queue panel instead of the page: after a press in it, or the key
     // that flips (src/keyboard.rs).
     in-out property <bool> keys-in-queue;
+    // A key that moves through a list is about to act (src/keyboard.rs, C102).
+    callback move-comes(queue-has-rows: bool, page-has-list: bool);
     // Bumped to move keyboard focus into the search box.
     in-out property <int> search-focus;
     // Bumped to move keyboard focus out of the search box, back to the window's shortcuts.

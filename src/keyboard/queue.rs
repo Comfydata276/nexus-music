@@ -231,8 +231,9 @@ fn a_press_beside_the_rows_leaves_delete_nothing_to_take() {
             assert_eq!((both.coming().as_str(), both.page_did()), ("AB|CD", vec![]), "{size:?}: {what}");
             both.shown.key(Key::DownArrow);
             both.shown.key(Key::Delete);
-            let left = if tab == 0 { "B|CD" } else { "AB|CD" };
-            assert_eq!((both.coming().as_str(), both.page_did()), (left, vec![]), "{size:?}: {what}, Down");
+            // (With "Recently played" shown, Down is the page's, and the keys with it: C102 item 4.)
+            let (left, page): (_, &[&str]) = if tab == 0 { ("B|CD", &[]) } else { ("AB|CD", &["move 1", "remove"]) };
+            assert_eq!((both.coming().as_str(), both.page_did()), (left, page.iter().map(|one| one.to_string()).collect()), "{size:?}: {what}, Down");
         }
     }
 }
@@ -375,6 +376,43 @@ fn the_keyboard_is_not_left_in_a_queue_that_is_gone() {
         both.shown.key(Key::Tab);
         both.shown.key(Key::DownArrow);
         assert_eq!(both.page_did(), ["move 1"], "{size:?}");
+    }
+}
+
+/// C102 item 4: with nothing in the queue to move through (its last song plays, or "Recently
+/// played" is shown), a key that moves is the page's, and the keys go with it. On 1e4c3e53 the
+/// arrows did nothing there until a press on the page, or Tab / F6.
+#[test]
+fn with_nothing_in_the_queue_to_move_through_the_arrows_are_the_page_s() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let left = size.0 - 270.0;
+        // The last song of the queue double-clicked: it plays, nothing comes after it.
+        let both = Both::new("nexus-queue-last", size, "AB", 0);
+        both.click_row(1);
+        both.plays_on();
+        both.plays_on();
+        assert_eq!((both.coming().as_str(), both.app().get_keys_in_queue()), ("", true), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        assert_eq!((both.page_did(), both.app().get_keys_in_queue()), (vec!["move 1".to_string()], false), "{size:?}: Down");
+        both.shown.key(Key::Return);
+        assert_eq!(both.page_did(), ["play"], "{size:?}: then Return");
+        // "Recently played" pressed: every key that moves.
+        let both = Both::new("nexus-queue-recent", size, "AB", 0);
+        both.click_row(0);
+        both.click(left + 120.0, 92.0);
+        assert_eq!((both.app().get_queue_tab(), both.app().get_keys_in_queue()), (1, true), "{size:?}");
+        both.shown.key(Key::PageDown);
+        assert!(!both.app().get_keys_in_queue(), "{size:?}: the keys went with it");
+        for key in [Key::UpArrow, Key::End, Key::Home, Key::PageUp] { both.shown.key(key); }
+        assert_eq!(both.page_did(), ["move 10", "move -1", "move 1000000", "move -1000000", "move -10"], "{size:?}");
+        // Where the queue has songs to move through, as before: those keys stay the queue's.
+        let both = Both::new("nexus-queue-has", size, "AB", 0);
+        both.click_row(0);
+        for key in [Key::PageDown, Key::End, Key::Home, Key::PageUp] { both.shown.key(key); }
+        assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("A")), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("B")), "{size:?}");
     }
 }
 

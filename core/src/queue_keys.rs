@@ -33,6 +33,15 @@ impl Keys {
             Pressed::Elsewhere => self,
         }
     }
+
+    /// A key that moves through a list (an arrow, Page Up or Down, Home, End) is about to
+    /// come. While the keys are the queue's but it has nothing to move through (its last song
+    /// plays, or "Recently played" is shown), it is the page's, and the keys go with it, as if
+    /// the page had been pressed (C102). `queue_has_rows`: the queue has songs coming that the
+    /// keys can take; `page_has_list`: the page is one with songs to move through.
+    pub fn before_a_move(self, queue_has_rows: bool, page_has_list: bool) -> Keys {
+        if self.in_queue && !queue_has_rows && page_has_list { self.after(Pressed::Page) } else { self }
+    }
 }
 
 /// What became of the keyboard's song when the queue changed.
@@ -87,6 +96,23 @@ mod tests {
             // (The row is kept for the key that flips back.)
             assert_eq!(keys.after(Pressed::Page), page);
             assert_eq!(keys.after(Pressed::Elsewhere), keys);
+        }
+    }
+
+    /// C102 item 4: with nothing in the queue for them, a key that moves is the page's.
+    #[test]
+    fn a_move_with_nothing_in_the_queue_for_it_is_the_page_s() {
+        let (page, queue) = (Keys { in_queue: false, row: Some(3) }, Keys { in_queue: true, row: Some(3) });
+        // Nothing coming, or "Recently played" shown: to the page, the row kept for Tab / F6.
+        assert_eq!(queue.before_a_move(false, true), page);
+        assert_eq!(Keys { in_queue: true, row: None }.before_a_move(false, true), Keys { in_queue: false, row: None });
+        // Songs to move through: the queue's, as before.
+        assert_eq!(queue.before_a_move(true, true), queue);
+        // A page with no list to move in: nothing changes.
+        assert_eq!(queue.before_a_move(false, false), queue);
+        // The page's already: it stays so.
+        for (rows, list) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(page.before_a_move(rows, list), page);
         }
     }
 
