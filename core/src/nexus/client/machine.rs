@@ -334,7 +334,7 @@ impl Client {
                 }
                 Purpose::RecapNotice { scope, accept: true } => self.recap_accept_failed(scope),
                 Purpose::Reconcile { request, .. } => self.reconcile_read_failed(request),
-                Purpose::HeldHistory { within_ms: Some(_), .. } => self.held_reconcile_read_failed(),
+                Purpose::HeldHistory { said: None, .. } => self.held_reconcile_read_failed(),
                 what => self.stale_purpose(what),
             }
         }
@@ -970,7 +970,7 @@ impl Client {
         if let Purpose::Reconcile { request, .. } = flight.what {
             self.reconcile_read_failed(request);
         }
-        if matches!(flight.what, Purpose::HeldHistory { within_ms: Some(_), .. }) {
+        if matches!(flight.what, Purpose::HeldHistory { said: None, .. }) {
             self.held_reconcile_read_failed();
         }
         if flight.granted && self.written_unconfirmed(&flight.what, out) {
@@ -1214,6 +1214,13 @@ impl Client {
             if unreadable {
                 self.invalidate(&origin);
                 self.rows_owe_check(&origin);
+                // An unreadable late reply to a held-history answer (e.g. a proxy 502) can never
+                // become a usable answer after confirmation: reconcile directly under ONE budget.
+                if let Purpose::HeldHistory { scope, said: Some(_), .. } = what {
+                    self.unsure_held(scope);
+                    self.settle(given, out);
+                    return;
+                }
             }
             self.park(origin, what, status, bytes, out);
             self.settle(given, out);
@@ -1951,7 +1958,7 @@ impl Client {
         if let Purpose::Reconcile { request, .. } = flight.what {
             self.reconcile_read_failed(request);
         }
-        if matches!(flight.what, Purpose::HeldHistory { within_ms: Some(_), .. }) {
+        if matches!(flight.what, Purpose::HeldHistory { said: None, .. }) {
             self.held_reconcile_read_failed();
         }
         // C53: an Accept that did not reach the server says so; the next press asks again.
@@ -2051,8 +2058,8 @@ impl Client {
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
             Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
-            | Purpose::HeldHistory { within_ms: None, .. } => self.unreached(given),
-            Purpose::HeldHistory { within_ms: Some(_), .. } => {
+            | Purpose::HeldHistory { said: Some(_), .. } => self.unreached(given),
+            Purpose::HeldHistory { said: None, .. } => {
                 self.unreached(given);
                 self.held_reconcile_read_failed();
             }

@@ -341,18 +341,22 @@ fn an_answer_whose_result_was_lost_is_looked_up() {
 
     for press in [held_input(HeldInput::Keep), delete_again()] {
         let mut rig = held_rig(false);
+        rig.waiting(1, 1, 1);
         let out = after(&mut rig, 1_000, press);
         let ask = answer(&out).0;
         assert!(rig.client.grant_ask(ask, rig.now));
         let out = after(&mut rig, 30_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+        assert!(read_asked(&out).is_none(), "waiting plays stay held during timeout");
         let started = rig.client.line_clock();
         let mut out = hello_next(&mut rig, out);
+        assert!(read_asked(&out).is_none());
         let mut looks = 0;
         loop {
             let view = status(&rig);
             if !view.working {
                 assert!(view.ask);
                 assert_eq!(view.words.as_deref(), Some(words::HELD_STILL_HELD));
+                assert!(read_asked(&out).is_none(), "nothing is released when still held");
                 break;
             }
             if let Some(found) = calls(&out).into_iter().find(|(_, answer)| answer.is_none()).map(|(id, _)| id) {
@@ -360,9 +364,11 @@ fn an_answer_whose_result_was_lost_is_looked_up() {
                 assert!(asked.within_ms <= RECONCILE_MS, "look wait stays inside the one limit");
                 looks += 1;
                 out = after(&mut rig, 100, answered(found, now_is(History::Held)));
+                assert!(read_asked(&out).is_none(), "still held: waiting plays stay held");
                 continue;
             }
             out = wake_next(&mut rig);
+            assert!(read_asked(&out).is_none());
             assert!(rig.client.line_clock() <= started + RECONCILE_MS + 1_000);
         }
         assert!(looks >= 2, "looked more than once before concluding still held: {looks}");
@@ -628,7 +634,8 @@ fn a_late_answer_is_parked_and_taken_when_confirmed_or_reconciled_when_not() {
     assert_eq!(rig.client.held_status(), None);
     assert_eq!(rig.client.take_held_said(), Some(words::HELD_SETTLED));
 
-    // Late unstamped 502: parked, confirmed by hello, then reconciled once (never settled twice).
+    // Late unstamped 502: goes straight into reconciliation under ONE budget (never parked for an
+    // extra wait and never settled twice).
     let mut rig = held_rig(false);
     let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
     let ask = answer(&out).0;
@@ -637,16 +644,330 @@ fn a_late_answer_is_parked_and_taken_when_confirmed_or_reconciled_when_not() {
     let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
     let out = after(&mut rig, 200, answered(ask, (502, b"<html>502 Bad Gateway</html>".to_vec())));
     assert!(status(&rig).working && status(&rig).words.is_none());
-    // The unreadable 502 moved the epoch; the earlier check is stale, and the fresh hello confirms
-    // the parked 502 and enters reconciliation.
     let _ = after(&mut rig, 100, answered(check, hello_from(backend(), &HAS)));
     let out = hello_next(&mut rig, out);
-    assert!(status(&rig).working && status(&rig).words.is_none(), "confirmed 502 enters reconciliation");
+    assert!(status(&rig).working && status(&rig).words.is_none(), "reconciling directly");
     let found = look(&out);
     after(&mut rig, 100, answered(found, now_is(History::Open)));
     assert_eq!(rig.client.held_status(), None);
     assert_eq!(rig.client.take_held_said(), Some(words::HELD_SETTLED));
     assert_eq!(rig.client.take_held_said(), None, "settled once");
+}
+
+/// Must 1: after an unconfirmed result, a retry pressed while hello is still in flight waits as
+/// working until a trusted look goes first and confirms `History::Held`. If that look finds `Open`,
+/// no second answer is ever sent and the person sees `HELD_SETTLED` directly.
+#[test]
+fn retry_after_unconfirmed_waits_for_trusted_look_before_sending() {
+    let unconfirmed_rig = |delete: bool| -> Rig {
+        let mut rig = held_rig(false);
+        rig.waiting(1, 1, 1);
+        let out = after(&mut rig, 1_000, if delete { delete_again() } else { held_input(HeldInput::Keep) });
+        let ask = answer(&out).0;
+        assert!(rig.client.grant_ask(ask, rig.now));
+        let mut out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+        while status(&rig).working {
+            if let Some(check) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+                out = after(&mut rig, 100, Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+            } else {
+                out = wake_next(&mut rig);
+            }
+        }
+        assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+        rig
+    };
+
+    for (delete, word) in [(false, words::HELD_KEPT), (true, words::HELD_DELETED)] {
+        let press = || if delete { delete_again() } else { held_input(HeldInput::Keep) };
+
+        // Branch A: server already carried out the first choice; retry pressed while hello is out.
+        let mut rig = unconfirmed_rig(delete);
+        let out = after(&mut rig, 2_000, Happened::TransportChanged);
+        let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
+        let out = after(&mut rig, 100, press());
+        assert!(calls(&out).is_empty() && status(&rig).working && status(&rig).words.is_none());
+        let out = after(&mut rig, 100, answered(check, hello_from(backend(), &HAS)));
+        // Only the look goes out — NEVER the retry answer before the look confirms Held.
+        let found = look(&out);
+        assert!(status(&rig).working);
+        let out = after(&mut rig, 100, answered(found, now_is(History::Open)));
+        assert_eq!(rig.client.held_status(), None);
+        assert_eq!(rig.client.take_held_said(), Some(words::HELD_SETTLED));
+        assert!(read_asked(&out).is_some(), "waiting plays released on Open");
+
+        // Branch B: server still holds history; trusted Held look then sends the queued retry.
+        let mut rig = unconfirmed_rig(delete);
+        let out = after(&mut rig, 2_000, Happened::TransportChanged);
+        let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
+        after(&mut rig, 100, press());
+        let out = after(&mut rig, 100, answered(check, hello_from(backend(), &HAS)));
+        let found = look(&out);
+        let out = after(&mut rig, 100, answered(found, now_is(History::Held)));
+        let (retry_ask, sent) = answer(&out);
+        match sent {
+            Answer::Keep {} => assert!(!delete),
+            Answer::DeleteAgain { .. } => assert!(delete),
+        }
+        assert!(status(&rig).working);
+        let out = after(&mut rig, 100, answered(retry_ask, now_is(History::Open)));
+        assert_eq!(rig.client.held_status(), None);
+        assert_eq!(rig.client.take_held_said(), Some(word));
+        assert!(read_asked(&out).is_some());
+
+        // Branch C: look fails up to the bound -> ends HELD_UNCONFIRMED, retry never sent.
+        let mut rig = unconfirmed_rig(delete);
+        let out = after(&mut rig, 2_000, Happened::TransportChanged);
+        let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
+        after(&mut rig, 100, press());
+        let started = rig.client.line_clock();
+        let mut out = after(&mut rig, 100, answered(check, hello_from(backend(), &HAS)));
+        while status(&rig).working {
+            assert!(calls(&out).iter().all(|(_, answer)| answer.is_none()), "retry never sent without trusted Held");
+            if let Some(found) = calls(&out).into_iter().find(|(_, answer)| answer.is_none()).map(|(id, _)| id) {
+                out = after(&mut rig, 100, answered(found, (502, b"<html>502</html>".to_vec())));
+            } else if let Some(h) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+                out = after(&mut rig, 100, answered(h, hello_from(backend(), &HAS)));
+            } else {
+                out = wake_next(&mut rig);
+            }
+            assert!(rig.client.line_clock() <= started + RECONCILE_MS + 1_000);
+        }
+        assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+    }
+}
+
+/// Must 2: "That didn't go through. Try again." may only be said when the LAST look was a fresh
+/// trusted Held and nothing after it failed or went silent. An early Held followed by a failed
+/// look, a silent look, or a sleep past the deadline ends `HELD_UNCONFIRMED`.
+#[test]
+fn stale_or_broken_held_evidence_ends_unconfirmed_not_still_held() {
+    // Case A: first look returns trusted Held, second look fails (502) and later hellos fail.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let started = rig.client.line_clock();
+    let out = hello_next(&mut rig, out);
+    let first = look(&out);
+    let out = after(&mut rig, 100, answered(first, now_is(History::Held)));
+    assert!(calls(&out).is_empty() && status(&rig).working);
+    let out = wake_next(&mut rig);
+    let second = look(&out);
+    let mut out = after(&mut rig, 100, answered(second, (502, b"<html>502</html>".to_vec())));
+    while status(&rig).working {
+        if let Some(check) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            out = after(&mut rig, 100, Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+        } else {
+            out = wake_next(&mut rig);
+        }
+        assert!(rig.client.line_clock() <= started + RECONCILE_MS + HELLO_WITHIN_MS);
+    }
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+
+    // Case B: first look returns trusted Held, second look is silently never answered.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let started = rig.client.line_clock();
+    let out = hello_next(&mut rig, out);
+    let first = look(&out);
+    after(&mut rig, 100, answered(first, now_is(History::Held)));
+    let out = wake_next(&mut rig);
+    let _silent_second = look(&out);
+    while status(&rig).working {
+        wake_next(&mut rig);
+        assert!(rig.client.line_clock() <= started + RECONCILE_MS + 1_000);
+    }
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+
+    // Case C: first look returns trusted Held early, then the device sleeps past the deadline.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let out = hello_next(&mut rig, out);
+    let first = look(&out);
+    after(&mut rig, 100, answered(first, now_is(History::Held)));
+    // Jump clock past deadline without running the looks due at +2 s, +4 s, +6 s, +8 s.
+    after(&mut rig, RECONCILE_MS + 5_000, Happened::Wake);
+    let view = status(&rig);
+    assert!(view.ask && !view.working);
+    assert_eq!(view.words.as_deref(), Some(words::HELD_UNCONFIRMED));
+}
+
+/// Must 3: an unstamped late 502 (and a parked unstamped reply that later falls back to
+/// reconciliation) share ONE `RECONCILE_MS` budget so buttons are never locked twice.
+#[test]
+fn late_unstamped_502_and_parked_reply_share_one_reconcile_budget() {
+    // Case A: late unstamped 502 after TransportChanged, with hello silent / timing out.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    after(&mut rig, 500, Happened::TransportChanged);
+    after(&mut rig, 200, answered(ask, (502, b"<html>502 Bad Gateway</html>".to_vec())));
+    let lost_at = rig.client.line_clock();
+    assert!(status(&rig).working);
+    while status(&rig).working {
+        wake_next(&mut rig);
+        assert!(rig.client.line_clock() <= lost_at + RECONCILE_MS, "one 10 s budget, never 18-20 s");
+    }
+    assert_eq!(rig.client.line_clock(), lost_at + RECONCILE_MS);
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+
+    // Case B: late unstamped 200 parked, hello fails at +4 s, then looks fail -> total <= 10 s.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 500, Happened::TransportChanged);
+    let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
+    after(&mut rig, 200, answered(ask, now_is(History::Open)));
+    let parked_at = rig.client.line_clock();
+    let mut out = after(&mut rig, 4_000, Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+    assert!(status(&rig).working);
+    while status(&rig).working {
+        if let Some(h) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            out = after(&mut rig, 100, Happened::Failed { ask: h, failure: Failure { how: How::Connect, inside: None, permission: None } });
+        } else {
+            out = wake_next(&mut rig);
+        }
+        assert!(rig.client.line_clock() <= parked_at + RECONCILE_MS, "parked + reconcile share one budget");
+    }
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+
+    // Case C: late unstamped 200 parked, hello silent -> stops at parked_at + RECONCILE_MS (10 s).
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    after(&mut rig, 500, Happened::TransportChanged);
+    after(&mut rig, 200, answered(ask, now_is(History::Open)));
+    let parked_at = rig.client.line_clock();
+    while status(&rig).working {
+        wake_next(&mut rig);
+        assert!(rig.client.line_clock() <= parked_at + RECONCILE_MS, "parked check capped to reconcile budget");
+    }
+    assert_eq!(rig.client.line_clock(), parked_at + RECONCILE_MS);
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_UNCONFIRMED));
+}
+
+/// Additional review edge cases: old reply after retry, old reply after account switch, directly
+/// stamped late replies, and life or restore changes during reconciliation.
+#[test]
+fn old_replies_directly_stamped_late_and_restore_or_life_change_during_reconciliation() {
+    // 1. Old reply arriving after a retry is ignored; the retry's own reply closes the question.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let first_ask = answer(&out).0;
+    assert!(rig.client.grant_ask(first_ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask: first_ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let mut out = hello_next(&mut rig, out);
+    while status(&rig).working {
+        if let Some(found) = calls(&out).into_iter().find(|(_, answer)| answer.is_none()).map(|(id, _)| id) {
+            out = after(&mut rig, 100, answered(found, now_is(History::Held)));
+        } else {
+            out = wake_next(&mut rig);
+        }
+    }
+    assert_eq!(status(&rig).words.as_deref(), Some(words::HELD_STILL_HELD));
+    let out = after(&mut rig, 100, delete_again());
+    let retry_ask = answer(&out).0;
+    assert!(status(&rig).working);
+    // Stale reply for first_ask (both 200 Open and WrongLogin) has no effect.
+    after(&mut rig, 100, answered(first_ask, now_is(History::Open)));
+    assert!(status(&rig).working && status(&rig).words.is_none());
+    assert_eq!(rig.client.take_held_said(), None);
+    after(&mut rig, 100, answered(retry_ask, now_is(History::Open)));
+    assert_eq!(rig.client.held_status(), None);
+    assert_eq!(rig.client.take_held_said(), Some(words::HELD_DELETED));
+
+    // 2. Old reply arriving after an account switch is ignored.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let acct1_ask = answer(&out).0;
+    assert!(rig.client.grant_ask(acct1_ask, rig.now));
+    after(&mut rig, 100, Happened::Pressed(Press::SignOut));
+    assert_eq!(rig.client.held_status(), None);
+    // Sign in as another account whose history is also held.
+    let mut other = saved(4);
+    other.account = AccountId::new(ACCOUNT + 1).unwrap();
+    rig.client.stop();
+    let out = rig.start(Kept { saved: Some(other), device_secret: Some(our_key()), ..Kept::default() });
+    rig.happen(held_input(HeldInput::Enable));
+    let out = hello_next(&mut rig, out);
+    let look2 = look(&out);
+    let acct2_held = done(Now { history: History::Held }, receipt_full(backend(), AccountId::new(ACCOUNT + 1).unwrap(), 1, 1, 4));
+    after(&mut rig, 100, answered(look2, acct2_held));
+    assert!(status(&rig).ask && !status(&rig).working);
+    // Stale reply for account 1's ask arrives: completely ignored.
+    after(&mut rig, 100, answered(acct1_ask, now_is(History::Open)));
+    assert!(status(&rig).ask && !status(&rig).working);
+    assert_eq!(rig.client.take_held_said(), None);
+
+    // 3. Directly stamped late reply (matching X-Nexus-Backend after epoch move): taken at once
+    // without parking or waiting for hello.
+    for (press, word) in [(held_input(HeldInput::Keep), words::HELD_KEPT), (delete_again(), words::HELD_DELETED)] {
+        let mut rig = held_rig(false);
+        rig.waiting(1, 1, 1);
+        let out = after(&mut rig, 1_000, press);
+        let ask = answer(&out).0;
+        assert!(rig.client.grant_ask(ask, rig.now));
+        after(&mut rig, 500, Happened::TransportChanged);
+        let (code, body) = now_is(History::Open);
+        let out = after(&mut rig, 100, Happened::Answered { ask, status: code, body: AnswerBody::new(body).with_backend(Some(backend())) });
+        assert_eq!(rig.client.held_status(), None);
+        assert_eq!(rig.client.take_held_said(), Some(word));
+        assert!(read_asked(&out).is_some());
+    }
+    // Directly stamped late Open on a reconciliation look after epoch move -> HELD_SETTLED.
+    let mut rig = held_rig(false);
+    rig.waiting(1, 1, 1);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let out = hello_next(&mut rig, out);
+    let found = look(&out);
+    assert!(rig.client.grant_ask(found, rig.now));
+    after(&mut rig, 500, Happened::TransportChanged);
+    let (code, body) = now_is(History::Open);
+    let out = after(&mut rig, 100, Happened::Answered { ask: found, status: code, body: AnswerBody::new(body).with_backend(Some(backend())) });
+    assert_eq!(rig.client.held_status(), None);
+    assert_eq!(rig.client.take_held_said(), Some(words::HELD_SETTLED));
+    assert!(read_asked(&out).is_some());
+
+    // 4. Life change during reconciliation closes the question cleanly and moves journal life.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let out = hello_next(&mut rig, out);
+    let found = look(&out);
+    let out = after(&mut rig, 100, answered(found, done(Now { history: History::Open }, receipt_full(backend(), account(), 1, 2, 4))));
+    assert!(journal(&out).iter().any(|thing| matches!(thing, JournalDo::LifeMoved { life: 2, .. })));
+    assert_eq!(rig.client.held_status(), None);
+    assert_eq!(rig.client.orphan_deed(), None);
+
+    // 5. Restore change (put-back) during reconciliation: unstamped waits for hello confirmation,
+    // then ends session (`StartAgain`) and clears held state and reconciliation cleanly.
+    let mut rig = held_rig(false);
+    let out = after(&mut rig, 1_000, held_input(HeldInput::Keep));
+    let ask = answer(&out).0;
+    assert!(rig.client.grant_ask(ask, rig.now));
+    let out = after(&mut rig, 15_000, Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } });
+    let out = hello_next(&mut rig, out);
+    let found = look(&out);
+    let out = after(&mut rig, 100, answered(found, done(Now { history: History::Held }, receipt_full(backend(), account(), 2, 1, 4))));
+    let out = hello_next(&mut rig, out);
+    assert_eq!(rig.client.held_status(), None);
+    assert_eq!(rig.client.orphan_deed(), None);
+    assert!(out.iter().any(|thing| matches!(thing, Do::Show(shown) if shown.sign_in.state == SignInState::StartAgain)));
 }
 
 /// Hostile-reader bounds:

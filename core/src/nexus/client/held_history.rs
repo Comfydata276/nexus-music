@@ -80,14 +80,17 @@ pub struct HeldStatus {
 }
 
 struct HeldReconcile {
-    /// The session and life the written answer was made under.
+    /// The session and life the written answer (or pre-retry check) was made under.
     scope: AppScope,
     /// The line's clock at which reconciliation ends: start plus [`RECONCILE_MS`].
     deadline: u64,
     /// When the next reconciliation look may go, while none is out.
     next_ms: u64,
-    /// A look core trusts (current, or late and stamped by ours) showed `History::Held`.
-    seen_held: bool,
+    /// Clock time of the last trusted `History::Held` look, cleared whenever a later look fails
+    /// or returns an untrusted/unusable reply.
+    last_held_at: Option<u64>,
+    /// A fresh retry pressed after an unconfirmed result: sent only once a trusted look says Held.
+    retry: Option<(Said, Answer)>,
 }
 
 #[derive(Default)]
@@ -105,9 +108,16 @@ pub(super) struct HeldHistory {
     answer: Option<(AppScope, Said)>,
     /// Whether the current answer's write was granted.
     pub(super) answer_written: bool,
+    /// When a late unstamped reply to the current answer was parked, so parking and any
+    /// subsequent reconciliation share ONE [`RECONCILE_MS`] budget.
+    pub(super) parked_at: Option<u64>,
+    /// After an unconfirmed result, a trusted look must confirm `History::Held` before any
+    /// fresh retry answer is sent.
+    needs_look: bool,
     /// That answer itself, while it waits for a look that was out when it was pressed.
     waits: Option<Answer>,
-    /// Bounded reconciliation of a written answer whose reply was lost.
+    /// Bounded reconciliation of a written answer whose reply was lost (or a retry waiting for
+    /// a trusted look after an unconfirmed result).
     reconcile: Option<HeldReconcile>,
     words: Option<String>,
     /// How it ended, once, for the app to say.
@@ -213,13 +223,34 @@ impl Client {
     fn answer_held(&mut self, said: Said, answer: Option<Answer>, out: &mut Vec<Do>) {
         let Some(scope) = self.app_session().map(|session| session.scope) else { return };
         if !self.history_held() || self.live.as_ref().is_some_and(|live| live.held.working()) { return; }
+        let Some(answer) = answer else {
+            if let Some(live) = self.live.as_mut() {
+                live.held.words = Some(words::HELD_NO_PASSWORD.to_owned());
+            }
+            return;
+        };
+        // After an unconfirmed result, the outstanding lookup always goes first: the retry waits
+        // as working inside the same reconciliation bound and is sent only once a trusted look
+        // has confirmed `History::Held`.
+        if self.live.as_ref().is_some_and(|live| live.held.needs_look) {
+            let now = self.line_clock();
+            let Some(live) = self.live.as_mut() else { return };
+            live.held.words = None;
+            live.held.parked_at = None;
+            live.held.reconcile = Some(HeldReconcile {
+                scope,
+                deadline: now.saturating_add(RECONCILE_MS),
+                next_ms: now,
+                last_held_at: None,
+                retry: Some((said, answer)),
+            });
+            return;
+        }
         let looking = self.live.as_ref().is_some_and(|live| live.waiting(|what| matches!(what, Purpose::HeldHistory { .. })));
-        let mut answer = answer;
+        let mut answer = Some(answer);
         let waits = if looking { answer.take() } else { None };
         let words = if waits.is_some() {
             None
-        } else if answer.is_none() {
-            Some(words::HELD_NO_PASSWORD)
         } else if self.ask_held(scope, Some(said), answer, None, out) {
             None
         } else {
@@ -228,6 +259,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         live.held.answer = words.is_none().then_some((scope, said));
         live.held.answer_written = false;
+        live.held.parked_at = None;
         live.held.waits = waits;
         live.held.words = words.map(str::to_owned);
     }
@@ -249,6 +281,7 @@ impl Client {
         if !live.held.held(scope) {
             return;
         }
+        let started = live.held.parked_at.take().unwrap_or(now);
         live.held.answer = None;
         live.held.answer_written = false;
         live.held.waits = None;
@@ -256,17 +289,19 @@ impl Client {
         live.held.checked = None;
         live.held.reconcile = Some(HeldReconcile {
             scope,
-            deadline: now.saturating_add(RECONCILE_MS),
+            deadline: started.saturating_add(RECONCILE_MS),
             next_ms: now,
-            seen_held: false,
+            last_held_at: None,
+            retry: None,
         });
     }
 
     /// After every step.
     pub(super) fn held_due(&mut self, out: &mut Vec<Do>) {
         self.waiting_answer_due(out);
-        // An answer with nothing of it out (nor parked) any more and no result: if it was written,
-        // reconcile it; if it was never written, say the server could not be reached.
+        // An answer with nothing of it out (nor parked) any more and no result: if it belongs to
+        // an older scope, drop it; if it was written, reconcile it; if it was never written, say
+        // the server could not be reached.
         let orphan = self.live.as_ref().and_then(|live| {
             let (scope, _) = live.held.answer?;
             let backed = live.held.waits.is_some()
@@ -275,11 +310,19 @@ impl Client {
             (!backed).then_some((scope, live.held.answer_written))
         });
         if let Some((scope, written)) = orphan {
-            if written {
+            if self.app_session().is_none_or(|session| session.scope != scope) {
+                if let Some(live) = self.live.as_mut() {
+                    live.held.answer = None;
+                    live.held.answer_written = false;
+                    live.held.parked_at = None;
+                    live.held.waits = None;
+                }
+            } else if written {
                 self.unsure_held(scope);
             } else if let Some(live) = self.live.as_mut() {
                 live.held.answer = None;
                 live.held.answer_written = false;
+                live.held.parked_at = None;
                 live.held.words = Some(words::HELD_UNREACHED.to_owned());
                 live.held.checked = None;
             }
@@ -302,8 +345,13 @@ impl Client {
     fn held_reconcile_step(&mut self, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_ref() else { return };
         let Some(reconcile) = live.held.reconcile.as_ref() else { return };
-        let (scope, deadline, next_ms, seen_held) =
-            (reconcile.scope, reconcile.deadline, reconcile.next_ms, reconcile.seen_held);
+        let (scope, deadline, next_ms, last_held_at, has_retry) = (
+            reconcile.scope,
+            reconcile.deadline,
+            reconcile.next_ms,
+            reconcile.last_held_at,
+            reconcile.retry.is_some(),
+        );
         let now = self.line_clock();
         let session = self.app_session().filter(|session| session.scope == scope);
         if session.is_none() || !live.held.held(scope) {
@@ -317,21 +365,27 @@ impl Client {
         if cut_off {
             return self.end_held_reconcile(words::HELD_UNCONFIRMED, false);
         }
+        let waiting = live.waiting(|what| matches!(what, Purpose::HeldHistory { .. }));
         if now >= deadline {
+            // "That didn't go through. Try again." only when the LAST look was a fresh trusted
+            // `History::Held` right up to the limit and nothing after it failed or stayed silent.
+            let fresh_held = !has_retry
+                && !waiting
+                && last_held_at.is_some_and(|at| {
+                    at.saturating_add(RECONCILE_GAP_MS) >= deadline
+                        && now.saturating_sub(at) <= RECONCILE_GAP_MS
+                });
             return self.end_held_reconcile(
-                if seen_held { words::HELD_STILL_HELD } else { words::HELD_UNCONFIRMED },
-                seen_held,
+                if fresh_held { words::HELD_STILL_HELD } else { words::HELD_UNCONFIRMED },
+                fresh_held,
             );
         }
-        if live.waiting(|what| matches!(what, Purpose::HeldHistory { .. })) || now < next_ms {
+        if waiting || now < next_ms {
             return;
         }
         let within_ms = deadline - now;
         if !self.ask_held(scope, None, None, Some(within_ms), out) {
-            self.end_held_reconcile(
-                if seen_held { words::HELD_STILL_HELD } else { words::HELD_UNCONFIRMED },
-                seen_held,
-            );
+            self.end_held_reconcile(words::HELD_UNCONFIRMED, false);
         }
     }
 
@@ -342,6 +396,8 @@ impl Client {
         live.held.reconcile = None;
         live.held.answer = None;
         live.held.answer_written = false;
+        live.held.parked_at = None;
+        live.held.needs_look = !confirmed_held;
         live.held.words = Some(words.to_owned());
         live.held.checked = authority;
         live.held.asked_at = Some(now);
@@ -351,13 +407,17 @@ impl Client {
     fn clear_held_reconcile(&mut self) {
         let Some(live) = self.live.as_mut() else { return };
         live.held.reconcile = None;
+        live.held.answer = None;
+        live.held.answer_written = false;
+        live.held.parked_at = None;
+        live.held.needs_look = false;
         live.flight.retain(|flight| !matches!(flight.what, Purpose::HeldHistory { within_ms: Some(_), .. }));
     }
 
     pub(super) fn held_reconcile_due(&self) -> Option<u64> {
         let live = self.live.as_ref()?;
         let reconcile = live.held.reconcile.as_ref()?;
-        let reading = live.waiting(|what| matches!(what, Purpose::HeldHistory { within_ms: Some(_), .. }));
+        let reading = live.waiting(|what| matches!(what, Purpose::HeldHistory { said: None, .. }));
         let due = if reading { reconcile.deadline } else { reconcile.next_ms.min(reconcile.deadline) };
         Some(due.max(self.line_clock().saturating_add(1)))
     }
@@ -369,6 +429,7 @@ impl Client {
     pub(super) fn held_reconcile_read_failed(&mut self) {
         let now = self.line_clock();
         if let Some(reconcile) = self.live.as_mut().and_then(|live| live.held.reconcile.as_mut()) {
+            reconcile.last_held_at = None;
             reconcile.next_ms = now.saturating_add(RECONCILE_GAP_MS);
         }
     }
@@ -425,6 +486,7 @@ impl Client {
         if said.is_none()
             && let Some(reconcile) = self.live.as_mut().and_then(|live| live.held.reconcile.as_mut()).filter(|reconcile| reconcile.scope == scope)
         {
+            reconcile.last_held_at = None;
             reconcile.next_ms = now_ms.saturating_add(RECONCILE_GAP_MS);
         }
         if !trusted { return; }
@@ -438,8 +500,17 @@ impl Client {
                 let was_held = live.held.held(scope);
                 live.held.now = Some((scope, now.history));
                 if now.history == History::Held {
+                    live.held.needs_look = false;
+                    let retry = live.held.reconcile.as_mut()
+                        .filter(|reconcile| reconcile.scope == scope)
+                        .and_then(|reconcile| reconcile.retry.take());
+                    if let Some((retry_said, retry_answer)) = retry {
+                        live.held.reconcile = None;
+                        self.answer_held(retry_said, Some(retry_answer), out);
+                        return;
+                    }
                     if let Some(reconcile) = live.held.reconcile.as_mut().filter(|reconcile| reconcile.scope == scope) {
-                        reconcile.seen_held = true;
+                        reconcile.last_held_at = Some(now_ms);
                     } else if live.held.words.as_deref() == Some(words::HELD_UNCONFIRMED) {
                         live.held.words = Some(words::HELD_STILL_HELD.to_owned());
                     }
@@ -448,6 +519,8 @@ impl Client {
                 let seen_by_the_person = was_held && !live.held.later.is_some_and(|later| later.same_session(scope));
                 live.held.answer = None;
                 live.held.answer_written = false;
+                live.held.parked_at = None;
+                live.held.needs_look = false;
                 live.held.waits = None;
                 live.held.reconcile = None;
                 live.held.words = None;
@@ -465,6 +538,7 @@ impl Client {
             Some(Outcome::Refused(why, _)) if said.is_some() => {
                 live.held.answer = None;
                 live.held.answer_written = false;
+                live.held.parked_at = None;
                 live.held.words = Some(match why {
                     Why::WrongLogin => words::HELD_WRONG_PASSWORD.to_owned(),
                     Why::TooManyTries { seconds } => words::too_many_tries(seconds),

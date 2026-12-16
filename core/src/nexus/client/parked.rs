@@ -52,13 +52,20 @@ impl Client {
 
     fn park_late(&mut self, origin: String, seen: Option<Seen>, deed: Option<Parked>, out: &mut Vec<Do>) {
         let generation = self.generation;
-        let until = self.line_clock().saturating_add(LATE_WITHIN_MS);
+        let now = self.line_clock();
+        let is_held = deed.as_ref().is_some_and(|parked| matches!(parked.what, Purpose::HeldHistory { .. }));
+        // Held-history answers share ONE reconciliation budget across parking and look-ups;
+        // every other call type keeps `LATE_WITHIN_MS` unchanged.
+        let until = now.saturating_add(if is_held { RECONCILE_MS } else { LATE_WITHIN_MS });
         let no_check = self.line_network_down || self.live.as_ref().is_none_or(|live| live.offline);
         if no_check {
             // No check is coming (Offline, no network): not confirmed at once.
             return self.late_not_confirmed(Late { origin, generation, seen, deed, until }, out);
         }
         let Some(live) = self.live.as_mut() else { return };
+        if is_held {
+            live.held.parked_at = Some(now);
+        }
         let oldest = (live.late.len() >= LATE_MAX).then(|| live.late.remove(0));
         live.late.push(Late { origin: origin.clone(), generation, seen, deed, until });
         if let Some(oldest) = oldest {
