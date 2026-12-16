@@ -358,10 +358,11 @@ async def a_change_of_music(h):
     pc.key("ctrl+Right", "next")
     await h.sounds(pc, "Hour Three")
     await h.shows(jo, ("playing", "Hour Three", ["Copper Five"]), "its turn")
-    # Nothing a guest was sent tells of more than that.
+    # Nothing a guest was sent tells of more than that. (Since J6 the guests see the whole queue,
+    # the host's own songs by title and artist: never an album, a library's id or the account.)
     told = json.dumps([guest.said for guest in (jo, lee)])
     ids = set(rig.song_ids(h.run).values())
-    leaks = [word for word in (*PRIVATE, *ids, "Hour Four", "Glass Meadow") if word in told]
+    leaks = [word for word in (*PRIVATE, *ids) if word in told]
     same(leaks, [], "told to a guest")
     h.opens(pc)
     h.ends(pc)
