@@ -365,10 +365,17 @@ async def scripted(phone, before=None):
         await steer(control.lower(), dict(song=None))
         await publish()
 
-    later = [item("Meadowglass", 1), item("Cinder Lace", 2)]
+    await publish(state="waiting", now=None, queue=[item("Falling Snow", 1), item("Goldfinch", 2)])
+    for button in ("#shuffle", "#repeat"):
+        assert await page.locator(button).is_disabled()
+    assert await page.locator("#play").is_enabled() and await page.locator("#clear").is_enabled()
+    await phone.look("39-waiting-modes", whole=True)
+
+    later = [item("Meadowglass", 1), dict(item("Cinder Lace"), by=17, name=None)]
     await publish(state="playing", now=now, queue=queue + [item(f"Whistle Bay {n}") for n in range(4, 101)], more=37, later=later)
     assert await rows.count() == 100
     await phone.shown("and 37 more after these")
+    assert await page.locator("#later .gone").text_content() == "Someone who left"
     tail = page.locator("#later li").first
     await menu(tail)
     assert not await tail.get_by_text("Move up").count()
@@ -403,7 +410,7 @@ class PageHost(Host):
     def __init__(self, front, who):
         super().__init__(front, who)
         self.steer, self.shuffle, self.repeat = False, False, "off"
-        self.stopped = set()  # Requests held privately in the host's stopped queue.
+        self.stopped = set()  # Visible requests held in the host's stopped queue.
         self.replace([])
 
     def replace(self, entries):
@@ -440,6 +447,8 @@ class PageHost(Host):
             return refuse("not_allowed")
         if steer and not self.replaced <= revision <= self.revision:
             return refuse("changed")
+        if self.state == "waiting" and kind in ("shuffle", "repeat"):
+            return refuse("changed")
         if self.state == "radio" and (kind not in ("play", "pause", "add", "withdraw") or fields.get("next")):
             return refuse("radio")
         song = self.now and self.now["song"]
@@ -458,7 +467,7 @@ class PageHost(Host):
             if entry == song and kind in ("remove", "withdraw"):
                 return refuse("playing")
             ahead = {row["entry"]: row for row in self.queue}
-            if self.state == "waiting" and (entry in self.stopped or fields.get("after") in self.stopped):
+            if self.state == "waiting" and kind == "move" and (entry in self.stopped or fields["after"] in self.stopped):
                 return refuse("changed")
             if entry not in ahead:
                 return refuse("gone")
@@ -530,9 +539,8 @@ def check_host():
     handle = fresh()
     host.handles[handle] = TITLES[0]
     add = dict(handle=handle, library=1, query=1, next=True)
-    stopped = fresh()
-    host.stopped.add(stopped)
-    change("remove", dict(entry=stopped), why="changed")
+    change("shuffle", dict(on=True), why="changed")
+    change("repeat", dict(mode="all"), why="changed")
     change("back", dict(song=None), why="already")
     assert change("play", dict(song=None))["now"] is None
     waiting = change("add", add)
@@ -544,7 +552,11 @@ def check_host():
     second = change("add", dict(add, handle=another, next=False))["queue"][1]["entry"]
     change("move", dict(entry=first, after=fresh()), why="gone")
     assert change("move", dict(entry=first, after=second))["picks"][0]["pick"] == second
+    host.stopped.add(second)
+    unchanged = change("move", dict(entry=second, after=first), why="changed")
+    assert [row["entry"] for row in unchanged["queue"]] == [second, first]
     assert change("remove", dict(entry=second))["queue"] == waiting["queue"]
+    host.stopped.add(first)
     assert change("play", dict(song=None))["now"]["song"] == first
     song = dict(song=first)
     actions = dict(play=song, pause=song, skip=song, back=song, seek=dict(**song, to_ms=400000),
@@ -576,8 +588,11 @@ def check_host():
     assert change("jump", dict(entry=extra["entry"]))["now"]["song"] == extra["entry"]
     assert change("remove", dict(entry=request["entry"]))["picks"] == []
     assert change("skip", dict(song=extra["entry"]))["state"] == "waiting"
+    host.stopped.add(change("add", add)["queue"][0]["entry"])
+    assert change("clear", {})["queue"] == []
     waiting = change("add", add)
     chosen = waiting["queue"][0]["entry"]
+    host.stopped.add(chosen)
     assert change("jump", dict(entry=chosen))["now"]["song"] == chosen
     host.state, host.now = "radio", None
     change("add", add, why="radio")

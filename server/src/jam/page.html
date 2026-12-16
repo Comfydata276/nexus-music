@@ -379,6 +379,7 @@ const radio = () => view?.state === "radio";
 const showEdits = () => view?.steer && !radio();
 const canSteer = () => live() && seen && view?.steer;
 const canEdit = () => canSteer() && !radio();
+const canChangeModes = () => canEdit() && view.state !== "waiting";
 // What is on its way and not in the list yet: it may be seen there before the answer comes.
 const adding = () => jobs.filter(job => job.handle && !entries().some(pick => isMe(pick.by) && pick.title === job.title && pick.artist === job.artist)).length;
 
@@ -573,8 +574,9 @@ function drawTransport(now) {
     if (canSteer() && seeking.song !== now?.song) say(CHANGE.ended);
   }
   at("play").disabled = at("pause").disabled = !canSteer();
-  at("back").disabled = at("skip").disabled = at("seek").disabled = at("shuffle").disabled = !canEdit();
-  at("repeat").disabled = !canEdit() || mode < 0;
+  at("back").disabled = at("skip").disabled = at("seek").disabled = !canEdit();
+  at("shuffle").disabled = !canChangeModes();
+  at("repeat").disabled = !canChangeModes() || mode < 0;
 }
 
 // Drawn on only while it sounds and the line is known to be there. The thumb belongs to the
@@ -982,6 +984,8 @@ function blocked(job) {
   if (!view.steer) return "not_allowed";
   const action = job.change && Object.values(job.change)[0];
   if (radio() && !(job.change?.play || job.change?.pause)) return "radio";
+  // Waiting requests can still be edited, but the host's stopped playback modes cannot.
+  if (view.state === "waiting" && (job.change?.shuffle || job.change?.repeat)) return "changed";
   if (!job.retry || !action) return "";
   if ("song" in action && action.song !== (view.now?.song ?? null)) return "ended";
   if (action.entry) {
@@ -1165,10 +1169,10 @@ for (const name of ["play", "pause", "skip", "back"]) {
     steer({ [name]: { song: view.now?.song ?? null } });
   };
 }
-at("shuffle").onclick = () => { if (canEdit()) steer({ shuffle: { on: !view.shuffle } }); };
+at("shuffle").onclick = () => { if (canChangeModes()) steer({ shuffle: { on: !view.shuffle } }); };
 at("repeat").onclick = () => {
   const mode = modes.indexOf(view?.repeat);
-  if (canEdit() && mode >= 0) steer({ repeat: { mode: modes[(mode + 1) % modes.length] } });
+  if (canChangeModes() && mode >= 0) steer({ repeat: { mode: modes[(mode + 1) % modes.length] } });
 };
 
 function beginSeek() {

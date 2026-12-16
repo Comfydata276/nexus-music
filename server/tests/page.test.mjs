@@ -1795,6 +1795,18 @@ test("one queue shows the first hundred and later requests, counting only guest 
   assert.equal(b.at.room.textContent, "1 of your 5 songs waiting.");
 });
 
+test("a later request whose picker is no longer named keeps the Someone who left mark", () => {
+  const b = steering({ more: 9, later: [pick("Haze", 17, "Nell")] });
+  const row = b.at.later.children[0];
+  assert.equal(row.by.textContent, "Picked by guest Nell");
+  b.told(shared(3, { more: 9, later: [pick("Haze", 17, null)] }));
+  assert.equal(b.at.later.children[0], row);
+  assert.equal(row.by.textContent, "Picked by Someone who left");
+  assert.ok([...row.by.all()].some(it => it.className === "gone"));
+  assert.ok(row.act.hidden);
+  assert.doesNotMatch(row.textContent, /null|Nell/);
+});
+
 test("steering off keeps Add and Take back in both stretches, and no other controls", () => {
   const b = steering({ steer: false, more: 8, later: [pick("After")] }).searched("Fir");
   assert.equal(b.at.policy?.textContent, HOST_CHOOSES);
@@ -1875,6 +1887,72 @@ test("a silent start shows just the waiting requests and starts the first or the
     b.pass(GAP);
     assert.deepEqual(b.all("steer")[1], { n: 2, run: "r", generation: 1, revision: 13, do: { pause: { song: entry } } });
   }
+});
+
+for (const id of ["shuffle", "repeat"]) {
+  test(id + " is disabled while waiting, without disabling Play or the queue", () => {
+    const b = steering({ state: "waiting", now: null, queue: [pick("Dawn")] });
+    assert.ok(b.at[id].disabled);
+    b.at[id].onclick();
+    sent(b);
+    control(b, "play");
+    control(b, "clear");
+    assert.ok(!action(menu(b, 0), "Play now").disabled);
+    b.told(shared(3));
+    press(b, id);
+    b.pass(2 * GAP);
+    assert.equal(b.all("steer")[0].n, 1);
+    assert.equal(b.all("steer")[0].revision, 13);
+  });
+
+  test(id + " refused as the player returns to waiting leaves no retry or false setting", () => {
+    for (const answerFirst of [false, true]) {
+      const b = steering();
+      press(b, id);
+      b.pass(GAP);
+      if (answerFirst) b.told(result(1, "changed"));
+      b.told(shared(3, { state: "waiting", now: null, queue: [] }));
+      if (!answerFirst) b.told(result(1, "changed"));
+      assert.equal(b.at.working.textContent, "");
+      assert.equal(b.said, "The queue changed. Have another look.");
+      assert.equal(b.at[id].attributes["aria-pressed"], "false");
+      assert.ok(b.at[id].disabled);
+      b.told(shared(4));
+      b.answered(32_000);
+      assert.equal(b.all("steer").length, 1);
+      assert.ok(!b.at[id].disabled);
+    }
+  });
+}
+
+test("returning to waiting drops both unsent settings without spending a number", () => {
+  const b = steering();
+  press(b, "shuffle");
+  press(b, "repeat");
+  b.told(shared(3, { state: "waiting", now: null, queue: [pick("Dawn")] }));
+  press(b, "play");
+  b.pass(3 * GAP);
+  assert.deepEqual(b.all("steer"), [{ n: 1, run: "r", generation: 1, revision: 13, do: { play: { song: null } } }]);
+});
+
+test("a stopped request whose move keeps returning changed stays put and ends with a failure", () => {
+  const queue = [pick("Dawn"), pick("Cloud", 2)];
+  const b = steering({ state: "waiting", now: null, queue });
+  const row = menu(b, 1);
+  action(row, "Move up").onclick();
+  b.answered(32_000, frame => {
+    if (!frame.steer) return;
+    assert.deepEqual(frame.steer.do, { move: { entry: "p-Cloud", after: null } });
+    assert.equal(b.at.working.textContent, "Moving…");
+    assert.equal(b.at.picks.children[1], row);
+    assert.ok(row.menu.hidden);
+    return [result(frame.steer.n, "changed"), shared(2 + frame.steer.n, { state: "waiting", now: null, queue })];
+  });
+  assert.deepEqual(b.all("steer").map(it => it.n), [1, 2, 3, 4, 5, 6]);
+  assert.equal(b.at.working.textContent, "");
+  assert.equal(b.said, "That didn't go through. Try again.");
+  assert.equal(b.at.picks.children[1], row);
+  assert.ok(!action(menu(b, 1), "Move up").disabled);
 });
 
 test("a seek past a revised end goes with the original revision and follows the PC's clamped view", () => {
