@@ -1124,10 +1124,23 @@ async def phones_beside_a_held_key(h):
 
 # ---- J5: the acceptance walks' own scenes -------------------------------------------------------
 def player_times(copy):
-    """The times the player bar shows (elapsed, length), read from the screen."""
+    """The times the player bar shows, [elapsed, length], read from the screen: the time nearest the
+    bar on each side of the window's middle (the bar is under it at both sizes; a time read
+    elsewhere, or a word read twice, is not taken for either)."""
     left, top, (width, height) = *copy.PLACE, copy.size
-    words = " ".join(row[0] for row in copy.panel((left, top + height - 110, width, 110)))
-    return re.findall(r"\b(\d{1,2}:\d{2})\b", words)
+    middle = width // 2
+    for _ in range(3):   # (the reader misses the small time now and then: read again, a second apart)
+        times = []
+        for _, _, _, words in copy.panel((left, top + height - 110, width, 110)):
+            for x, _, w, _, text in words:
+                if found := re.fullmatch(r"\W*(\d{1,2}:\d{2})\W*", text):
+                    times.append((x + w // 2, found[1]))
+        before = [one for one in times if one[0] < middle]
+        after = [one for one in times if one[0] > middle]
+        if before and after:
+            break
+        time.sleep(1)
+    return ([max(before)[1]] if before else []) + ([min(after)[1]] if after else [])
 
 
 def seconds_of(text):
