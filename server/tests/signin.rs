@@ -4,11 +4,13 @@
 //! owner's `set-up` command, with no browser; its person redeems the code with a password of
 //! their own, signs in with it, is accepted, signs out, and is refused after. Made-up names.
 
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
 use std::io::{BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{
@@ -48,15 +50,6 @@ impl Drop for Folders {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-/// An address for one backend, on a loopback address no other here listens on: it is let go of
-/// before the backend has it, and on 127.0.0.1 another test could be given its port meanwhile
-/// and answer in its place. (What calls it still comes from 127.0.0.1, the proxy.)
-fn own_address() -> SocketAddr {
-    static GIVEN: AtomicU16 = AtomicU16::new(1);
-    let [high, low] = GIVEN.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-    TcpListener::bind(SocketAddr::from(([127, 1, high, low], 0))).unwrap().local_addr().unwrap()
 }
 
 fn program(settings: &[(&'static str, String)], arguments: &[&str]) -> Command {
@@ -188,7 +181,7 @@ const PASSWORD: &str = "a made-up password of robin's";
 #[test]
 fn a_person_signs_in_end_to_end_and_is_refused_once_signed_out() {
     let folders = Folders::new("milestone");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let typed = code.expose().to_string();
@@ -243,7 +236,7 @@ fn a_person_signs_in_end_to_end_and_is_refused_once_signed_out() {
 #[test]
 fn a_wrong_password_an_unknown_email_and_a_note_all_answer_as_the_design_says() {
     let folders = Folders::new("refusals");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let typed = code.expose().to_string();
@@ -333,7 +326,7 @@ fn a_wrong_password_and_an_unknown_email_take_about_the_same_time() {
     const ACCOUNTS: usize = 8;
     const ROUNDS: usize = 3;
     let folders = Folders::new("a1");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let mut codes = Vec::new();
     for n in 0..ACCOUNTS {
@@ -386,7 +379,7 @@ fn list_of(backend: &Serving, session: &account::Session, restore: u64) -> u16 {
 #[test]
 fn while_not_set_up_each_start_says_a_new_set_up_code_once_and_then_never() {
     let folders = Folders::new("log");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let first = Serving::start(&settings, listen).stop().to_string();
     let second = Serving::start(&settings, listen).stop().to_string();
@@ -404,7 +397,7 @@ fn while_not_set_up_each_start_says_a_new_set_up_code_once_and_then_never() {
 #[test]
 fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
     let folders = Folders::new("recover");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let mut backend = Serving::start(&settings, listen);
@@ -435,7 +428,7 @@ fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
 #[test]
 fn a_guess_inside_the_wait_is_told_to_come_back_and_a_changed_password_ends_the_others() {
     let folders = Folders::new("wait");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     let backend = Serving::start(&settings, listen);
@@ -499,7 +492,7 @@ fn a_guess_inside_the_wait_is_told_to_come_back_and_a_changed_password_ends_the_
 fn the_admin_page_signs_in_from_its_own_origin_only_and_is_handed_no_music_login() {
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("page");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let code = set_up(&settings, EMAIL);
@@ -553,7 +546,7 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
     const OFF: usize = 6;
     const ROUNDS: usize = 3;
     let folders = Folders::new("a1-three");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let mut codes = Vec::new();
     for n in 0..ON + OFF + 1 {
@@ -655,7 +648,7 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
     use std::io::BufRead;
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("page-set-up");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let mut child = program(&settings, &[]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
@@ -713,7 +706,7 @@ fn with_strangers_holding_every_general_slot_people_already_known_still_get_in()
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let folders = Folders::new("flood");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     // A second person's one-time code, by the owner's command, redeemed during the flood.
@@ -817,7 +810,7 @@ fn a_member_at_the_page_with_the_right_password_is_a_wrong_password_over_http() 
     const PAGE: &str = "https://nexus.example.test";
     const MEMBER: &str = "member@example.org";
     let folders = Folders::new("page-member");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     set_up(&settings, EMAIL);
@@ -859,7 +852,7 @@ fn an_admin_s_app_session_does_nothing_the_page_does_and_the_page_s_nothing_an_a
     use nexus_music_server::head::{Callers, ROUTES};
     const PAGE: &str = "https://nexus.example.test";
     let folders = Folders::new("kinds");
-    let listen = own_address();
+    let (_lease, listen) = loopback::child();
     let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let code = set_up(&settings, EMAIL);

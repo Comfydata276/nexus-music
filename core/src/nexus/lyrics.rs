@@ -9,6 +9,7 @@ use super::wire::{self, BadMessage, Fields};
 
 pub const PATH: &str = "/nexus/api/lyrics-search";
 pub const CAPABILITY: &str = "lyrics_search";
+pub const WITHIN_MS: u64 = 800;
 pub const REQUEST_BYTES: usize = 4096;
 pub const ANSWER_BYTES: usize = 32 * 1024;
 pub const MAX_HITS: usize = 20;

@@ -746,3 +746,49 @@ fn a_notice_goes_when_its_ok_cannot_be_written() {
         assert_eq!(start().is_some(), !writable, "at the next start, writable {writable}");
     }
 }
+
+/// C102 item 7: a notice longer than the window has room for scrolls by the keys (the arrows,
+/// Page Up and Down, Home and End), wherever the keyboard is in it, so that it can be read to
+/// its end and answered by the keyboard alone. (The list an app update dropped is one: it has a
+/// line for each.) On 1e4c3e53 only the wheel and the bar moved it.
+#[test]
+fn a_long_notice_scrolls_by_the_keys() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let over = Over::new("nexus-over-long", size);
+        let lines: Vec<String> = (1..=150).map(|n| format!("Line {n} of the import list that was dropped.")).collect();
+        over.app().set_requests_upgrade(lines.join("\n").into());
+        let picture = || {
+            over.shown.settle();
+            over.shown.ctl.ui.window().take_snapshot().unwrap().as_bytes().to_vec()
+        };
+        let top = picture();
+        over.shown.picture(&format!("over-long-top-{}", size.0));
+        over.key(Key::DownArrow);
+        let down = picture();
+        assert!(down != top, "{size:?}: Down did not scroll it");
+        over.key(Key::PageDown);
+        let page = picture();
+        assert!(page != down, "{size:?}: Page Down did not scroll it");
+        over.key(Key::End);
+        let end = picture();
+        assert!(end != page, "{size:?}: End did not scroll it");
+        for key in [Key::DownArrow, Key::PageDown, Key::End] { over.key(key); }
+        assert!(picture() == end, "{size:?}: past the end");
+        over.key(Key::UpArrow);
+        assert!(picture() != end, "{size:?}: Up did not scroll it");
+        over.key(Key::Home);
+        assert!(picture() == top, "{size:?}: Home is not the top");
+        // From its button too: the keys still scroll it, and Return answers it. (Compared with
+        // the view just before End, the button's ring already drawn, so that the ring alone
+        // cannot pass it: fix round 1, the reader's "later".)
+        over.key(Key::Tab);
+        let focused = picture();
+        over.key(Key::End);
+        assert!(picture() != focused, "{size:?}: End from the button");
+        over.shown.picture(&format!("over-long-end-{}", size.0));
+        over.key(Key::Return);
+        assert_eq!(over.answered(), ["requests ok"], "{size:?}");
+        over.nothing_behind(&format!("{size:?}"));
+    }
+}

@@ -692,7 +692,7 @@ impl Controller {
     pub(crate) fn playlist_hint_received(self: &Rc<Self>, hint: nexus_core::link::message::PlaylistHint) {
         if self.client().is_none() { return; }
         let on_screen = self.on_screen_key();
-        let playing = { let pb = self.playback.borrow(); (!pb.source_list.is_empty() && pb.source.starts_with("playlist:")).then(|| pb.source.clone()) };
+        let playing = { let pb = self.playback.borrow(); (pb.knows_its_list() && pb.source.starts_with("playlist:")).then(|| pb.source.clone()) };
         for key in rule::playlist_hint_keys(&hint, on_screen.as_deref(), playing.as_deref()) {
             let Some(ticket) = self.list_ask(&key, Moment::Hint) else { continue };
             if key == SIDEBAR { self.read_sidebar(ticket); }

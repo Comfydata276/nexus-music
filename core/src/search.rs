@@ -6,6 +6,8 @@
 //! order: how many slips of the keyboard lie between two words, how like a library's word a
 //! typed one is, and what a song, album or artist scores against everything typed.
 
+pub mod lyrics;
+
 /// How many single-letter slips (a letter wrong, missing, extra, or two swapped) separate
 /// two words; anything over `limit` comes back as `limit + 1`.
 pub fn slips(a: &[char], b: &[char], limit: usize) -> usize {
