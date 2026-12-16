@@ -218,6 +218,12 @@ class Guest:
         try:
             while True:
                 (word, value), = (await self.line.read()).items()
+                if word == "view" and "picks" not in value:
+                    # J6: no list of requests of its own. The requests waiting are the entries
+                    # shown with whose they are, in the stretch or past it, and a waiting
+                    # request's entry is its pick: the scenes read them as before.
+                    value["picks"] = [{"pick": entry["entry"], "title": entry["title"], "artist": entry["artist"], "by": entry["by"], "name": entry.get("name")}
+                                      for entry in value.get("queue", []) + value.get("later", []) if entry.get("by") is not None]
                 self.said.append((time.perf_counter(), word, value))
                 if word == "view" and (self.view is None or value["n"] >= self.view["n"] or value["run"] != self.view["run"]):
                     self.view = value

@@ -66,7 +66,7 @@ impl Deck {
     }
 
     /// Without the one it is on it stands on the next, and past the last on the first.
-    fn take_out(&mut self, at: usize) {
+    pub(super) fn take_out(&mut self, at: usize) {
         self.entries.remove(at);
         if at == self.at {
             self.at = if self.at < self.entries.len() { self.at } else { 0 };
@@ -224,9 +224,15 @@ impl Party {
                     let at = |deck: &Deck, entry: u64| deck.entries.iter().position(|song| song.entry == entry);
                     let did = match steering {
                         Steering::Clear { upto, also } => {
+                            // The one it stands on goes too if it is named: a request the stopped
+                            // queue is on, as the app takes one not begun.
+                            let current = self.deck.entries.get(self.deck.at).is_some_and(|song| also.contains(&song.entry));
                             let (before, after) = self.deck.entries.split_at(self.deck.at + 1);
                             let kept: Vec<Track> = after.iter().filter(|song| song.entry > upto && !also.contains(&song.entry)).cloned().collect();
                             self.deck.entries = before.iter().cloned().chain(kept).collect();
+                            if current {
+                                self.deck.take_out(self.deck.at);
+                            }
                             Ok(())
                         }
                         Steering::Skip => {
@@ -244,10 +250,12 @@ impl Party {
                                 self.deck.entries.insert(self.deck.at + 1, Track { queued: true, ..song });
                                 Ok(())
                             }
+                            // After another it is queued by hand if that one is, as in the app.
                             (Some(from), Some(Some(to))) => {
+                                let queued = self.deck.entries[to].queued;
                                 let song = self.deck.entries.remove(from);
                                 let to = if from < to { to } else { to + 1 };
-                                self.deck.entries.insert(to, song);
+                                self.deck.entries.insert(to, Track { queued, ..song });
                                 Ok(())
                             }
                             _ => Err(WhyNot::Gone),
@@ -2372,25 +2380,6 @@ fn while_nothing_plays_what_waits_is_steered() {
     assert_eq!(party.ask(&mut sam, clear_at(seen)), Outcome::Cleared);
     assert_eq!(party.board(&sam), "Waiting: G(Lee)");
     assert_eq!(party.deck.order(), "", "and nothing began");
-}
-
-/// A request the host's stopped queue holds is in the host's player: while nothing plays it is
-/// shown, as it waits, but it is the host's to begin or take out (`changed`).
-#[test]
-fn a_request_the_stopped_queue_holds_is_the_hosts() {
-    let mut party = Party::playing();
-    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
-    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
-    party.falls_silent();
-    let view = shown_to(&mut party, &sam);
-    assert_eq!(view.state, State::Waiting);
-    assert_eq!(titles(&view.queue), [("D".into(), Some(jo.welcome.participant))]);
-    let d = entry_of(&view, "D");
-    for act in [guest::Act::Remove(OnEntry { entry: d }), guest::Act::Move(MoveTo { entry: d, after: None }), guest::Act::Jump(OnEntry { entry: d })] {
-        let view = shown_to(&mut party, &sam);
-        assert_eq!(steer_on(&mut party, &mut sam, view.revision, act.clone()), Outcome::Changed, "{act:?}");
-        assert_eq!(party.deck.order(), "A B D C", "{act:?}");
-    }
 }
 
 /// A steer is for the state it was pressed on: none newer than the host has sent, and none

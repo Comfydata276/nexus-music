@@ -28,10 +28,14 @@ pub use hall::{Effect, Hall, Reach, Who};
 /// What a server that serves Jams says in its `hello`, and an app that can host one looks for.
 /// Another word whenever what the two say to each other changes: each then passes over the word
 /// of an older or a newer one, and shows nothing of Jams.
-pub const HAS_JAMS: &str = "jams2";
+///
+/// `jams3` (J6): guests steer the host's player, and what a guest steered is written in Jam
+/// history under nine more words. Nothing new is stored for it: the words go in the table and
+/// columns `jams2` made, and the store keeps its form.
+pub const HAS_JAMS: &str = "jams3";
 /// The words there have been before it.
 #[cfg(test)]
-pub(super) const HAD_JAMS: &[&str] = &["jams"];
+pub(super) const HAD_JAMS: &[&str] = &["jams", "jams2"];
 /// The app adds this header, with [`JAM_VALUE`], to the opening of its line. Only together
 /// with `X-Nexus-Host: 1`.
 pub const JAM_HEADER: &str = "X-Nexus-Jam";

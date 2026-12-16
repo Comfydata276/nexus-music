@@ -621,7 +621,8 @@ fn a_guests_steering_is_kept_as_theirs() {
 mod steered {
     use super::super::host::{Party, arrives, entry_of, pressed, shown_to, steer_on, track};
     use super::*;
-    use crate::nexus::jam::app::{OnEntry, OnSong};
+    use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, Repeat, RepeatTo, SeekTo, Switch};
+    use crate::nexus::jam::host::Queue;
 
     /// A Jam kept on record, playing A with B queued by hand and C next on the album, and a guest.
     fn playing() -> (Party, Guest) {
@@ -703,5 +704,112 @@ mod steered {
         let (_, answer) = arrives(&mut party, held);
         assert_eq!(answer, Some(Ok(())));
         assert_eq!(party.kept(), ["Skipped A by 1 for -"]);
+    }
+
+    /// The nine words J6 writes, as `read_out` begins them.
+    const STEERED: [&str; 9] = ["Removed ", "Jumped ", "WentBack ", "Cleared ", "Paused ", "Resumed ", "Seeked ", "Shuffle ", "Repeat "];
+
+    /// The lead's rulings on `jams3` (16 Dec), one: with "Keep a history of my Jams" off, none of
+    /// what a guest steers is written, by the rule that keeps the rest out. Not fewer: none.
+    #[test]
+    fn a_jam_not_kept_keeps_none_of_a_guests_steering() {
+        let mut party = Party::playing();
+        let mut sam = party.join("Sam");
+        for id in ["D", "E", "F"] {
+            assert_eq!(party.add(&mut sam, id), Outcome::Added);
+        }
+        let mut outcomes = Vec::new();
+        for step in 0..11 {
+            party.pass(6_000);
+            let view = shown_to(&mut party, &sam);
+            let on = || OnSong { song: view.now.as_ref().map(|now| now.song) };
+            let act = match step {
+                0 => guest::Act::Pause(on()),
+                1 => guest::Act::Play(on()),
+                2 => guest::Act::Seek(SeekTo { song: view.now.as_ref().expect("playing").song, to_ms: 30_000 }),
+                3 => guest::Act::Skip(on()),
+                4 => guest::Act::Back(on()),
+                5 => guest::Act::Jump(OnEntry { entry: entry_of(&view, "C") }),
+                6 => guest::Act::Remove(OnEntry { entry: entry_of(&view, "D") }),
+                7 => guest::Act::Move(MoveTo { entry: entry_of(&view, "F"), after: None }),
+                8 => guest::Act::Shuffle(Switch { on: true }),
+                9 => guest::Act::Repeat(RepeatTo { mode: Repeat::All }),
+                _ => guest::Act::Clear(Default::default()),
+            };
+            outcomes.push(steer_on(&mut party, &mut sam, view.revision, act));
+            if matches!(step, 3 | 4 | 5) {
+                party.sounds();
+            }
+        }
+        use Outcome::{Cleared, Done, Moved, Removed, Skipped};
+        assert_eq!(outcomes, [Done, Done, Done, Skipped, Done, Done, Removed, Moved, Done, Done, Cleared]);
+        party.settle();
+        assert!(party.rig.kept.is_empty() && !party.host.is_recorded());
+        let all = party.sent.concat();
+        assert!(all.contains(r#""record":null"#) && !all.contains(r#""record":{"#), "{all}");
+        for word in ["removed", "jumped", "went_back", "cleared", "paused", "resumed", "seeked", "shuffle", "repeat"] {
+            assert!(!all.contains(&format!(r#""what":"{word}""#)), "{word}");
+        }
+    }
+
+    /// Two: what the host does by hand at its own player stays unwritten, as before J6, even
+    /// right after a guest's steer. Only release 1's own entries are kept of it: a song played
+    /// or passed by the player (nobody's), and a guest's request moved or taken out by the host.
+    #[test]
+    fn the_hosts_own_steering_is_not_written() {
+        let (mut party, mut sam) = playing();
+        for id in ["D", "E"] {
+            assert_eq!(party.add(&mut sam, id), Outcome::Added);
+        }
+        assert_eq!(party.deck.order(), "A B D E C");
+        party.reaches(20_000);
+        party.kept();
+        let view = shown_to(&mut party, &sam);
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Pause(OnSong { song: view.now.map(|now| now.song) })), Outcome::Done);
+        assert_eq!(party.kept(), ["Paused A by 1 for -"]);
+
+        // Play, pause and play again, and a move through the song.
+        for wants in [true, false, true] {
+            let todo = party.host.player(party.deck.facts(), wants, false, party.rig.now);
+            party.perform(todo);
+            party.settle();
+        }
+        party.reaches(120_000);
+        // Shuffle on, repeat all, and both off again.
+        for (shuffle, repeat) in [(true, Repeat::Off), (true, Repeat::All), (false, Repeat::One), (false, Repeat::Off)] {
+            let facts = Queue { shuffle, repeat, ..party.deck.facts() };
+            let todo = party.host.player(facts, true, false, party.rig.now);
+            party.perform(todo);
+            party.settle();
+        }
+        assert_eq!(party.kept(), Vec::<String>::new());
+        // A request dragged first: release 1's move, the host's.
+        party.drags(3, 1);
+        assert_eq!(party.kept(), ["Moved E by 0 for 1 2>1"]);
+        // Skip, back and a jump to C.
+        party.next();
+        assert_eq!(party.kept(), ["Skipped A by - for -", "Played E by - for 1"]);
+        party.deck.turn_to(party.deck.at - 1);
+        party.sounds();
+        assert_eq!(party.kept(), ["Skipped E by - for 1", "Played A by - for -"]);
+        // (Played from the queue, as the app does it: brought next, and begun.)
+        let c = party.deck.entries.iter().position(|song| song.id == "id-C").expect("C");
+        let song = party.deck.entries.remove(c);
+        let to = party.deck.at + 1;
+        party.deck.entries.insert(to, song);
+        party.deck.turn_to(to);
+        party.sounds();
+        assert_eq!(party.kept(), ["Skipped A by - for -", "Played C by - for -"]);
+        // A song of its own taken out, a request taken out, and the rest cleared.
+        party.deck.entries.retain(|song| song.id != "id-B");
+        party.changed();
+        party.deck.entries.retain(|song| song.id != "id-D");
+        party.changed();
+        let at = party.deck.at;
+        party.deck.entries.truncate(at + 1);
+        party.changed();
+        let kept = party.kept();
+        assert!(kept.iter().all(|line| !STEERED.iter().any(|word| line.starts_with(word))), "{kept:?}");
+        assert_eq!(kept, ["HostRemoved D by 0 for 1"]);
     }
 }

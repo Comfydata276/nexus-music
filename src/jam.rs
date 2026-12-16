@@ -280,8 +280,9 @@ pub(crate) fn has_line() -> bool {
 
 /// `recorded`: the server is to keep a history of it, which is settled here for as long as it
 /// lasts.
-pub(crate) fn start(queue: Queue, wants: bool, measure: Measure, seat: Seat, recorded: bool) {
+pub(crate) fn start(queue: Queue, wants: bool, measure: Measure, seat: Seat, recorded: bool, steer: bool) {
     turn(|host, now, todo| {
+        todo.extend(host.let_steer(steer, now));
         todo.extend(host.seated(seat, now));
         todo.extend(host.player(queue, wants, false, now));
         todo.extend(host.measured(measure, now));
@@ -318,6 +319,11 @@ pub(crate) fn wait_until_said() {
 /// The library's index is another one, or gone.
 pub(crate) fn indexed(index: Option<u64>) {
     turn(|host, _, _| host.indexed(index));
+}
+
+/// The host's "Guests can steer", whenever it changes.
+pub(crate) fn let_steer(on: bool) {
+    turn(|host, now, todo| todo.extend(host.let_steer(on, now)));
 }
 
 pub(crate) fn seated(seat: Seat) {

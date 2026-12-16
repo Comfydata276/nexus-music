@@ -114,12 +114,30 @@ impl Both {
         self.shown.settle();
     }
 
-    /// The queue's next song comes on by itself.
+    /// The queue's next song comes on by itself, as the engine rolls into it.
     fn plays_on(&self) {
-        self.shown.ctl.playback.borrow_mut().cursor += 1;
+        {
+            let mut pb = self.shown.ctl.playback.borrow_mut();
+            pb.cursor += 1;
+            pb.turned();
+        }
         self.shown.ctl.sync_queue();
         self.shown.settle();
     }
+
+    /// Back, to the song before: the one that played comes ahead again.
+    fn goes_back(&self) {
+        {
+            let mut pb = self.shown.ctl.playback.borrow_mut();
+            pb.cursor -= 1;
+            pb.turned();
+        }
+        self.shown.ctl.sync_queue();
+        self.shown.settle();
+    }
+
+    /// The row the keyboard's ring is on.
+    fn ring_row(&self) -> i32 { self.player().get_queue_cursor() }
 }
 
 /// The morning tester's fault: a click on a row, then the key.
@@ -678,14 +696,15 @@ fn a_queue_song_s_menu_acts_on_that_song_after_the_queue_plays_on() {
         ctl.act_on_menu("remove-queue");
         assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("BCD", Some(changed)), "{size:?}: A came on");
 
-        // The queue changed under the menu (C taken by a key): nothing is taken.
+        // The queue changed under the menu (B taken by a key): C is still ahead, and is taken
+        // (J6: the menu follows its song; until J6 nothing was taken).
         let both = Both::new("nexus-queue-menu-edit", size, "ABCD", 0);
         let ctl = &both.shown.ctl;
         ctl.open_queue_menu(2, 0., 0.);
         ctl.remove_upcoming_here(1);
         both.shown.settle();
         ctl.act_on_menu("remove-queue");
-        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("ACD", Some(changed)), "{size:?}: changed under it");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("AD", None), "{size:?}: changed under it");
 
         // "Play next" from a menu opened on C, after A ends: C comes next, as a second copy.
         let both = Both::new("nexus-queue-menu-next", size, "ABCD", 0);
@@ -780,4 +799,102 @@ fn a_menu_over_a_field_or_a_panel_has_the_keys_before_them() {
         check(format!("{size:?}: the next Escape left Connect"), !linked.get_open());
     }
     assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// J6 (the lead's input of 16 Dec, 09:36, and its rulings): a queue song's menu follows the entry
+/// it was opened on, by the entry's own number, wherever it has been moved and whatever else came
+/// or went. It refuses only when the entry is gone, has come on since the menu was opened (an
+/// entry that played and came back ahead by Back or Shuffle is the same entry), or the whole
+/// queue was replaced. On e2eeed13 each of the first three changes below refused, and the menu
+/// opened before Back took the song that had played.
+#[test]
+fn a_queue_song_s_menu_follows_its_entry() {
+    let _loop = crate::controller::test_loop::take();
+    let changed = "The queue changed. Check it and try again.";
+    let toast = |both: &Both| {
+        let toast = both.shown.ctl.ui.global::<ui::Toast>();
+        let said = toast.get_visible().then(|| toast.get_text().to_string());
+        toast.set_visible(false);
+        said
+    };
+    let song = |title: &str| Song { id: format!("id-{title}"), title: title.into(), duration: 200, ..Default::default() };
+    for size in SIZES {
+        // Something put to play next ahead of it: C is still taken.
+        let both = Both::new("nexus-queue-follow-next", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        ctl.enqueue_here(vec![song("X")], true);
+        both.shown.settle();
+        assert_eq!(both.coming(), "X|ABCD", "{size:?}");
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("X|ABD", None), "{size:?}: after play next");
+
+        // Moved, as a guest might move it to play next: still that song (ruling 1).
+        let both = Both::new("nexus-queue-follow-moved", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        ctl.move_upcoming_here(2, 0, true);
+        both.shown.settle();
+        assert_eq!(both.coming(), "C|ABD", "{size:?}");
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("ABD", None), "{size:?}: moved");
+
+        // Two copies of one song: the copy the menu was opened on, when the other is taken.
+        let both = Both::new("nexus-queue-follow-twin", size, "ABAC", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        ctl.remove_upcoming_here(0);
+        both.shown.settle();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("BC", None), "{size:?}: twin");
+
+        // Opened on B, which then plays, and Back brings it ahead again: the same entry, and it
+        // has been on since the menu was opened, so nothing is taken (ruling 2).
+        let both = Both::new("nexus-queue-follow-back", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        both.plays_on();
+        ctl.open_queue_menu(0, 0., 0.);
+        both.plays_on();
+        both.goes_back();
+        assert_eq!(both.coming(), "BCD", "{size:?}");
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("BCD", Some(changed)), "{size:?}: came back");
+
+        // A menu opened on it after it came back is its own: B is taken.
+        ctl.open_queue_menu(0, 0., 0.);
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("CD", None), "{size:?}: opened after");
+
+        // The whole queue replaced, even by one with the same songs: nothing is taken.
+        let both = Both::new("nexus-queue-follow-whole", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(1, 0., 0.);
+        ctl.replace_queue(["P", "A", "B", "C", "D"].map(song).to_vec(), 0, 0.0);
+        both.shown.settle();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("ABCD", Some(changed)), "{size:?}: replaced");
+    }
+}
+
+/// J6: the keys know two copies of one song apart, by each entry's own number. On e2eeed13 the
+/// ring was lost when the other copy was taken, and stayed in the old place when the two copies
+/// changed places, leaving the copy that was moved.
+#[test]
+fn the_ring_knows_two_copies_of_a_song_apart() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-twins", size, "AAB", 0);
+        both.click_row(1);
+        both.shown.ctl.remove_upcoming_here(0);
+        both.shown.settle();
+        assert_eq!((both.coming().as_str(), both.ring().as_deref(), both.ring_row()), ("AB", Some("A"), 0), "{size:?}: the other copy taken");
+        both.shown.key(Key::Delete);
+        assert_eq!(both.coming(), "B", "{size:?}");
+
+        let both = Both::new("nexus-queue-twins-moved", size, "ABA", 0);
+        both.click_row(0);
+        both.alt(Key::DownArrow);
+        both.alt(Key::DownArrow);
+        assert_eq!((both.coming().as_str(), both.ring_row()), ("BAA", 2), "{size:?}: moved past its twin");
+    }
 }

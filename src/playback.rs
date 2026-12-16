@@ -3,7 +3,7 @@
 
 use nexus_core::link::{command::SourceList, sound::{SoundTick, SoundTracker}, view::Press as LinkPress};
 
-use std::collections::{HashSet, hash_map::DefaultHasher};
+use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -85,6 +85,12 @@ pub struct Playback {
     pub position: f64,
     /// Rises each time an entry becomes the one the queue is on, the same one again included.
     pub(crate) turn: u64,
+    /// The newest number given to an entry of the queue (`Song::entry`). Numbers only rise, and
+    /// none is given twice, whatever queue it was in (J6).
+    entries: u64,
+    /// The turn at which each entry of this queue was last the one the queue was on: an entry
+    /// that has been on since a menu was opened on it is not that menu's to act on any more.
+    began: HashMap<u64, u64>,
     token_counter: u64,
     /// Engine token of the current track; 0 when the engine has nothing loaded.
     pub(crate) current_token: u64,
@@ -131,12 +137,13 @@ pub struct Playback {
     journal_generation: u64,
 }
 
-/// A queue entry as a menu was opened on it: which entry, and the queue as it stood then.
+/// A queue entry as a menu was opened on it: its number (`Song::entry`), in which queue, and
+/// the turn the queue was at then.
 #[derive(Clone)]
 pub(crate) struct OpenedOn {
-    entry: usize,
-    order: Vec<usize>,
-    ids: Vec<String>,
+    entry: u64,
+    queue: u64,
+    turn: u64,
 }
 
 impl Playback {
@@ -167,6 +174,8 @@ impl Playback {
             muted: settings.muted,
             position: 0.0,
             turn: 0,
+            entries: 0,
+            began: HashMap::new(),
             token_counter: 0,
             current_token: 0,
             next_token: 0,
@@ -288,21 +297,99 @@ impl Playback {
         }
     }
 
-    /// The entry `offset` places after the current track, as a menu is opened on it.
-    pub(crate) fn opened_on(&self, offset: usize) -> Option<OpenedOn> {
-        let entry = *self.order.get(self.cursor + 1 + offset)?;
-        Some(OpenedOn { entry, order: self.order.clone(), ids: self.queue.iter().map(|song| song.id.clone()).collect() })
+    /// The entry `offset` places after the current track, as a menu is opened on it, in the
+    /// queue numbered `queue` (`Controller::queue_number`).
+    pub(crate) fn opened_on(&mut self, offset: usize, queue: u64) -> Option<OpenedOn> {
+        self.stamp();
+        let index = *self.order.get(self.cursor + 1 + offset)?;
+        Some(OpenedOn { entry: self.queue.get(index)?.entry, queue, turn: self.turn })
     }
 
-    /// Where an entry a menu was opened on is now, as a place after the current track: `None`
-    /// if it has come on (or played), or if the queue was changed under the menu. Only the
-    /// songs playing on, or more added after the last, leave the entry known (C102 fix round 1).
-    pub(crate) fn place_now(&self, opened: &OpenedOn) -> Option<usize> {
-        let same = self.order.starts_with(&opened.order)
-            && self.queue.len() >= opened.ids.len()
-            && self.queue.iter().zip(&opened.ids).all(|(song, id)| song.id == *id);
-        let at = self.order.iter().position(|&entry| entry == opened.entry)?;
-        (same && at > self.cursor).then(|| at - self.cursor - 1)
+    /// Where an entry a menu was opened on is now, as a place after the current track. The menu
+    /// follows its entry wherever it has been moved, whatever else came or went (J6); `None` if
+    /// it is not ahead any more, if it has been on since the menu was opened (it came back
+    /// ahead after it played: Back, or Shuffle), or if the whole queue was replaced.
+    pub(crate) fn place_now(&self, opened: &OpenedOn, queue: u64) -> Option<usize> {
+        if opened.queue != queue || self.began.get(&opened.entry).is_some_and(|&turn| turn > opened.turn) {
+            return None;
+        }
+        self.place_of(opened.entry)
+    }
+
+    /// Where the entry with this number is, as a place after the current track: `None` if it is
+    /// not ahead (or, which cannot happen, is there twice).
+    pub(crate) fn place_of(&self, entry: u64) -> Option<usize> {
+        if entry == 0 {
+            return None;
+        }
+        let mut found = self.order.iter().enumerate().skip(self.cursor + 1)
+            .filter(|&(_, &index)| self.queue.get(index).is_some_and(|song| song.entry == entry));
+        match (found.next(), found.next()) {
+            (Some((at, _)), None) => Some(at - self.cursor - 1),
+            _ => None,
+        }
+    }
+
+    /// Gives every entry of the queue that has none a number of its own, and a second copy
+    /// carrying another's number (a song taken from the queue itself) a new one: by these the
+    /// queue's menus, its keys and a Jam's guests know each entry wherever it goes (J6).
+    pub(crate) fn stamp(&mut self) {
+        let mut seen = HashSet::with_capacity(self.queue.len());
+        for song in &mut self.queue {
+            if song.entry == 0 || !seen.insert(song.entry) {
+                self.entries += 1;
+                song.entry = self.entries;
+                seen.insert(song.entry);
+            }
+        }
+    }
+
+    /// The newest entry number given: every entry numbered at or below it has been in the
+    /// queue by now.
+    pub(crate) fn newest(&self) -> u64 {
+        self.entries
+    }
+
+    /// The queue is on an entry (perhaps the same one again): a new turn, and that entry is
+    /// noted as on in it.
+    pub(crate) fn turned(&mut self) {
+        self.turn += 1;
+        self.stamp();
+        if let Some(entry) = self.current().map(|song| song.entry) {
+            self.began.insert(entry, self.turn);
+        }
+    }
+
+    /// A whole queue is in the place of what was: every entry in it is a new one.
+    fn numbered_anew(&mut self) {
+        self.began.clear();
+        self.queue.iter_mut().for_each(|song| song.entry = 0);
+        self.turned();
+    }
+
+    /// Entries brought back (an Undo) are new ones: none of them carries a number an entry had
+    /// before, which a guest's Clear may have been meant for. `kept`: the numbers in the queue
+    /// just before, which stay as they were.
+    fn renumber_returning(&mut self, kept: &HashSet<u64>) {
+        self.queue.iter_mut().filter(|song| !kept.contains(&song.entry)).for_each(|song| song.entry = 0);
+        self.stamp();
+    }
+
+    /// A guest's Clear: takes out every entry ahead numbered at most `upto`, and those in
+    /// `also`, wherever they are; what came after is kept. Says how many went.
+    pub(crate) fn clear_upto(&mut self, upto: u64, also: &[u64]) -> usize {
+        let mut gone = 0;
+        let mut at = self.cursor + 1;
+        while at < self.order.len() {
+            let entry = self.queue.get(self.order[at]).map_or(0, |song| song.entry);
+            if entry != 0 && (entry <= upto || also.contains(&entry)) {
+                self.drop_at(at);
+                gone += 1;
+            } else {
+                at += 1;
+            }
+        }
+        gone
     }
 
     /// Takes the entry at this place in the playing order out of the queue.
@@ -330,7 +417,8 @@ impl Playback {
     pub(crate) fn queue_up(&mut self, songs: Vec<Song>, play_next: bool) {
         let mut at = self.cursor + 1 + if play_next { 0 } else { self.queued_ahead() };
         for mut song in songs {
-            song.queued = true;
+            // (A new entry, whichever it was a copy of.)
+            (song.queued, song.entry) = (true, 0);
             self.queue.push(song);
             self.order.insert(at, self.queue.len() - 1);
             at += 1;
@@ -634,7 +722,7 @@ impl Controller {
             let token = pb.new_token();
             pb.current_token = token;
             if new_entry {
-                pb.turn += 1;
+                pb.turned();
                 pb.link_sound.start(token);
             } else {
                 pb.link_sound.reload(token);
@@ -1171,7 +1259,7 @@ impl Controller {
             if pb.cursor >= pb.order.len() {
                 pb.cursor = 0;
             }
-            pb.turn += 1;
+            pb.turned();
             pb.current_token = 0;
             pb.next_token = 0;
             pb.position = 0.0;
@@ -1494,7 +1582,12 @@ impl Controller {
             }
         }
         self.came_in(Who::Here, What::Playing);
-        self.playback.borrow_mut().restore_lineup(before);
+        {
+            let mut pb = self.playback.borrow_mut();
+            let kept: HashSet<u64> = pb.queue.iter().map(|song| song.entry).collect();
+            pb.restore_lineup(before);
+            pb.renumber_returning(&kept);
+        }
         self.next_changed();
     }
 
@@ -1540,7 +1633,7 @@ impl Controller {
                             pb.same_entry_again();
                         }
                         pb.cursor = pb.next_cursor;
-                        pb.turn += 1;
+                        pb.turned();
                         pb.current_token = token;
                         pb.next_token = 0;
                         pb.position = 0.0;
@@ -1630,7 +1723,7 @@ impl Controller {
                         None => {
                             // End of the queue: park on the first track, ready to go again.
                             pb.cursor = 0;
-                            pb.turn += 1;
+                            pb.turned();
                             pb.playing = false;
                             pb.current_token = 0;
                             pb.position = 0.0;
@@ -2393,6 +2486,7 @@ impl Controller {
         if self.link_steering() {
             return;
         }
+        self.stamp_queue();
         let pb = self.playback.borrow();
         let ahead = pb.queued_ahead();
         let rows: Vec<ui::Track> = pb
@@ -2403,9 +2497,18 @@ impl Controller {
             .filter_map(|&i| pb.queue.get(i))
             .map(|song| self.track_row(song))
             .collect();
-        let songs = song_numbers(pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song.id.as_str()));
+        // Each entry by its own number, so that the keys know two copies of a song apart (J6).
+        let songs = pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song.entry).collect();
         drop(pb);
         self.show_queue(songs, rows, ahead);
+    }
+
+    /// Numbers the entries of the queue that have none (`Playback::stamp`), unless the queue is
+    /// being looked at or changed just now, when that is left to the next look.
+    pub(crate) fn stamp_queue(&self) {
+        if let Ok(mut pb) = self.playback.try_borrow_mut() {
+            pb.stamp();
+        }
     }
 
     /// Shows what's to come in the queue panel. The first `ahead` rows were queued by hand
@@ -2906,7 +3009,7 @@ impl Controller {
         {
             let mut pb = self.playback.borrow_mut();
             pb.link_source = None;
-            pb.turn += 1;
+            pb.numbered_anew();
         }
         self.discard_queue_undo();
         self.link_clear_mark();
@@ -3728,5 +3831,87 @@ mod tests {
         assert!((level_gain(&settings, &song(-8.0, 1.0), true) - 10f32.powf(-4.0 / 20.0)).abs() < 0.001);
         settings.level_mode = 2;
         assert!((level_gain(&settings, &song(-8.0, 1.0), false) - album).abs() < 0.001);
+    }
+}
+
+/// J6: every entry of the queue has a number of its own, which moves with it and is never given
+/// again, Jam or no Jam: by it the queue's menus and keys, and a Jam's guests, know which entry is
+/// which.
+#[cfg(test)]
+mod entries {
+    use super::*;
+
+    fn queue(ids: &str) -> Playback {
+        let mut pb = Playback::new(&Settings::default());
+        pb.queue = ids.chars().map(|id| Song { id: id.to_string(), ..Default::default() }).collect();
+        pb.order = (0..pb.queue.len()).collect();
+        pb.stamp();
+        pb
+    }
+
+    fn numbers(pb: &Playback) -> Vec<u64> {
+        pb.order.iter().map(|&at| pb.queue[at].entry).collect()
+    }
+
+    fn ahead(pb: &Playback) -> String {
+        pb.order.iter().skip(pb.cursor + 1).map(|&at| pb.queue[at].id.as_str()).collect()
+    }
+
+    #[test]
+    fn each_entry_has_a_number_of_its_own() {
+        let mut pb = queue("PAB");
+        assert_eq!(numbers(&pb), [1, 2, 3]);
+        // A copy of an entry taken from the queue itself (as "Play next" from the queue's menu
+        // would, were the number not cleared) is a new entry.
+        let copy = pb.queue[1].clone();
+        pb.queue.push(copy);
+        pb.order.push(3);
+        pb.stamp();
+        assert_eq!(numbers(&pb), [1, 2, 3, 4]);
+        // Queued by hand: always a new one.
+        let copy = pb.queue[2].clone();
+        pb.queue_up(vec![copy], true);
+        pb.stamp();
+        assert_eq!((ahead(&pb).as_str(), numbers(&pb)), ("BABA", vec![1, 5, 2, 3, 4]));
+        assert_eq!(pb.newest(), 5);
+    }
+
+    #[test]
+    fn a_whole_queue_is_all_new_entries() {
+        let mut pb = queue("PAB");
+        pb.queue.swap(1, 2);
+        pb.numbered_anew();
+        assert_eq!((numbers(&pb), pb.newest()), (vec![4, 5, 6], 6));
+        assert_eq!(pb.place_of(2), None, "a number of the queue before is nobody's");
+    }
+
+    #[test]
+    fn what_an_undo_brings_back_is_new() {
+        let mut pb = queue("PABC");
+        let before = pb.lineup();
+        pb.clear_ahead(false);
+        let kept = pb.queue.iter().map(|song| song.entry).collect();
+        pb.restore_lineup(before);
+        pb.renumber_returning(&kept);
+        assert_eq!(numbers(&pb), [1, 5, 6, 7], "the one that stayed keeps its number");
+    }
+
+    #[test]
+    fn a_clear_takes_what_was_there_and_what_it_names() {
+        let mut pb = queue("PABCD");
+        pb.queue_up(vec![Song { id: "X".into(), ..Default::default() }], false);
+        pb.stamp();
+        assert_eq!((ahead(&pb).as_str(), numbers(&pb)), ("XABCD", vec![1, 6, 2, 3, 4, 5]));
+        // Up to C's number, and D named: what came after (X) stays, and so does what plays.
+        assert_eq!(pb.clear_upto(4, &[5]), 4);
+        assert_eq!((ahead(&pb).as_str(), pb.current().map(|song| song.id.as_str())), ("X", Some("P")));
+    }
+
+    #[test]
+    fn an_entry_is_found_only_ahead() {
+        let mut pb = queue("PABA");
+        assert_eq!((pb.place_of(2), pb.place_of(4), pb.place_of(1), pb.place_of(0), pb.place_of(9)), (Some(0), Some(2), None, None, None));
+        pb.cursor = 2;
+        assert_eq!((pb.place_of(2), pb.place_of(4)), (None, Some(0)));
     }
 }

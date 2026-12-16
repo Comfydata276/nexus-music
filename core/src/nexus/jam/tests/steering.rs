@@ -188,6 +188,37 @@ fn the_player_has_its_own_share() {
     assert_eq!(clears, [Outcome::Cleared, Outcome::Cleared, Outcome::TooFast]);
 }
 
+/// While nothing plays, shuffle and repeat are the host's own: the server refuses them, and the
+/// host is not asked.
+#[test]
+fn shuffle_and_repeat_while_nothing_plays_are_not_sent_on() {
+    let (mut rig, mut sam) = steering();
+    rig.publish(|view| (view.state, view.now) = (Playing::Waiting, None));
+    for act in [Steer::Shuffle(Switch { on: true }), Steer::Repeat(crate::nexus::jam::app::RepeatTo { mode: app::Repeat::All })] {
+        rig.seen.clear();
+        assert_eq!(outcomes(&steer(&mut rig, &mut sam, act)), [Outcome::Changed]);
+        assert!(rig.applies().is_empty(), "the host is not asked");
+    }
+}
+
+/// A jump is in the Jam's share of skips with skip and back: twenty a minute, whoever presses.
+#[test]
+fn a_jump_is_in_the_share_of_skips() {
+    let (mut rig, _) = steering();
+    let mut guests: Vec<Guest> = (0..7).map(|number| rig.join(&format!("Guest {number}"))).collect();
+    let mut said = Vec::new();
+    for round in 0..3 {
+        for guest in &mut guests {
+            said.push(press(&mut rig, guest, if round == 1 { Steer::Jump(OnEntry { entry: song(1) }) } else { Steer::Skip(on(9)) }));
+        }
+    }
+    let mut expected = vec![Outcome::Skipped; 7];
+    expected.extend([Outcome::Done; 7]);
+    expected.extend([Outcome::Skipped; 6]);
+    expected.push(Outcome::TooFast);
+    assert_eq!(said, expected, "{SKIPS_PER_MINUTE} skips, backs and jumps a minute in all");
+}
+
 /// Every one of the eleven, said against a state the host never sent, is refused before the
 /// host is asked: each names the state it was pressed on, and that one is not yet.
 #[test]

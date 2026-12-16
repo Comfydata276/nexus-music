@@ -47,6 +47,8 @@ pub(super) struct Notes {
     clearing: bool,
     /// A jump or a back is being made: leaving the song is in its own note, not a skip.
     leaving: bool,
+    /// A request is being moved out from among those queued by hand: it is said as moved.
+    moving: bool,
     /// What a guest has done to the song playing that is said once for it.
     once: HashSet<(u64, u64, Noted)>,
 }
@@ -84,7 +86,8 @@ impl Notes {
         let (actor, clearing) = (self.actor, self.clearing);
         // What a guest took out is theirs, said as such; what went with a clear is in its note.
         let removed = if actor.is_some() { Noted::Removed } else { Noted::HostRemoved };
-        for gone in before.iter().filter(|gone| place(&list, gone.pick).is_none() && playing != Some(gone.pick) && !over(gone.pick) && !clearing) {
+        let moving = self.moving;
+        for gone in before.iter().filter(|gone| place(&list, gone.pick).is_none() && playing != Some(gone.pick) && !over(gone.pick) && !clearing && !moving) {
             self.push(Note { what: removed, actor, ..gone.clone() });
         }
         for pick in moved(&before, &list) {
@@ -123,7 +126,13 @@ impl Notes {
     /// steering is made. `clearing`: the requests that go are said in the clear's own note.
     /// `leaving`: a jump or a back, whose own note says that the song was left.
     pub(super) fn steering(&mut self, actor: Option<u64>, clearing: bool, leaving: bool) {
-        (self.actor, self.clearing, self.leaving) = (actor, clearing && actor.is_some(), leaving && actor.is_some());
+        (self.actor, self.clearing, self.leaving, self.moving) = (actor, clearing && actor.is_some(), leaving && actor.is_some(), false);
+    }
+
+    /// What is being steered moves a request out from among those queued by hand: its going from
+    /// the list is not a taking out.
+    pub(super) fn moves_out(&mut self) {
+        self.moving = self.actor.is_some();
     }
 
     /// What a guest did that is not seen by comparing: a pause, a song played from the queue, a

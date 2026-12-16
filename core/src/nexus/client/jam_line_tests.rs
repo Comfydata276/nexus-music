@@ -84,8 +84,8 @@ fn the_opening_asks_for_jams_only_where_they_are_offered() {
 /// nothing to an older or a newer app: none but its own is read.
 #[test]
 fn a_server_of_another_level_offers_no_jams() {
-    assert_eq!((HAS_JAMS, crate::nexus::jam::HAD_JAMS), ("jams2", &["jams"][..]));
-    for other in ["jams", "jams3", "jams22", "jams_2"] {
+    assert_eq!((HAS_JAMS, crate::nexus::jam::HAD_JAMS), ("jams3", &["jams", "jams2"][..]));
+    for other in ["jams", "jams2", "jams4", "jams33", "jams_3"] {
         let (mut client, _, open) = line_on(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE, other]);
         assert!(!client.offers_jams(), "{other}");
         let Some(LineSend::Upgrade(opening)) = client.waits_for_line(open, 1) else { panic!("upgrade grant") };
