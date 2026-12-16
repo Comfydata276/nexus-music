@@ -302,8 +302,26 @@ impl Controller {
     pub(crate) fn discard_stale_lyrics(self: &Rc<Self>) {
         let state = &self.lyric_search;
         if state.preview.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
-            self.cancel_preview();
-            self.close_preview();
+            // A refresh retires only the lyric projection. Keep ordinary rows,
+            // their highlighted index and any still-pending local search.
+            if state.preview.take().is_some_and(|lookup| lookup.visible) {
+                let search = self.ui.global::<ui::Search>();
+                let keep = self.ordinary_suggestions.get();
+                let mut list = self.suggestions.borrow_mut();
+                list.truncate(keep);
+                let items = search.get_items();
+                if let Some(rows) = items.as_any().downcast_ref::<VecModel<ui::Suggestion>>() {
+                    while rows.row_count() > keep { rows.remove(rows.row_count() - 1); }
+                    for (i, suggestion) in list.iter().enumerate() {
+                        if let (Suggestion::Song(song), Some(mut row)) = (suggestion, rows.row_data(i)) {
+                            row.subtitle = format!("Song • {}", song.artist_label()).into();
+                            rows.set_row_data(i, row);
+                        }
+                    }
+                }
+                if search.get_highlight() >= keep as i32 { search.set_highlight(-1); }
+                if keep == 0 { self.close_preview(); }
+            }
         }
         if state.page.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
             let Some(old) = state.page.take() else { return };
