@@ -1848,10 +1848,49 @@ test("transport names the song, and only a view changes what is playing", () => 
     assert.equal(b.at.pause.hidden, sounding);
     assert.equal(b.at.play.hidden, !sounding);
   }
-  const silent = steering({ state: "waiting", now: null });
+  const silent = steering({ state: "waiting", now: null, queue: [] });
   press(silent, "play");
   sent(silent, { play: { song: null } });
   assert.ok(silent.at.back.hidden && silent.at.skip.hidden && silent.at.seek.hidden);
+});
+
+test("a silent start shows just the waiting requests and starts the first or the one chosen", () => {
+  const queue = [pick("Cloud", 2), pick("Dawn")];
+  for (const index of [0, 1]) {
+    const b = steering({ state: "waiting", now: null, queue });
+    assert.ok(b.at.song.hidden);
+    assert.equal(b.at.picks.children.length, 2);
+    assert.match(b.at.picks.children[0].by.textContent, /Picked by guest Ann/);
+    assert.equal(action(b.at.picks.children[1], "Take back").attributes["aria-disabled"], "false");
+    const { entry, by, name, title } = queue[index];
+    if (index) action(menu(b, index), "Play now").onclick();
+    else press(b, "play");
+    sent(b, index ? { jump: { entry } } : { play: { song: null } });
+    b.told(result(1, "done"));
+    assert.ok(b.at.song.hidden);
+    b.told(shared(3, { now: playing({ song: entry, by, name, title }), queue: [queue[1 - index]] }));
+    assert.ok(b.at.told.textContent.includes(title));
+    assert.equal(b.at.picks.children.length, 1);
+    press(b, "pause");
+    b.pass(GAP);
+    assert.deepEqual(b.all("steer")[1], { n: 2, run: "r", generation: 1, revision: 13, do: { pause: { song: entry } } });
+  }
+});
+
+test("a seek past a revised end goes with the original revision and follows the PC's clamped view", () => {
+  const b = steering();
+  const seek = control(b, "seek");
+  seek.onpointerdown();
+  seek.value = "180000";
+  seek.oninput();
+  b.told(shared(3, { now: playing({ duration_ms: 150_000 }) }));
+  seek.onchange();
+  sent(b, { seek: { song: "s", to_ms: 180_000 } });
+  b.told(result(1, "done"));
+  b.told(shared(4, { now: playing({ duration_ms: 150_000, position_ms: 150_000, sounding: false }) }));
+  assert.equal(+seek.value, 150_000);
+  assert.equal(+seek.max, 150_000);
+  assert.equal(b.at.working.textContent, "");
 });
 
 test("seek advances only while sounding and commits once on release, without moving playback", () => {
@@ -2132,6 +2171,23 @@ test("a station has Play and Pause without a song, Add and Take back, and no que
   b.tap("found", 0);
   b.pass(GAP);
   assert.equal(b.all("add")[0].next, false);
+});
+
+test("Play next already on the way can be refused when the host starts a station or switches steering off", () => {
+  for (const why of ["radio", "not_allowed"]) {
+    const b = steering().searched("Hazel");
+    action(b.at.found.children[0], "Play next").onclick();
+    b.pass(GAP);
+    assert.deepEqual(b.all("add"), [{ n: 1, run: "r", generation: 1, handle: "h-Hazel", next: true }]);
+    b.told(shared(3, why === "radio" ? { state: "radio", now: null, queue: [] } : { steer: false }));
+    b.told(result(1, why));
+    assert.equal(b.said, why === "radio" ? STATION : HOST_CHOOSES);
+    b.answered(32_000);
+    assert.equal(b.all("add").length, 1);
+    b.tap("found", 0);
+    b.pass(2 * GAP);
+    assert.deepEqual(b.all("add")[1], { n: 2, run: "r", generation: 1, handle: "h-Hazel", next: false });
+  }
 });
 
 test("colliding steers retry once with fresh numbers and the same target, even when tapped twice", () => {
@@ -2416,6 +2472,31 @@ test("a Clear heard before the line dropped is read back exactly once and never 
   b.told(result(1, "cleared"));
   assert.equal(b.said, "Queue cleared.");
   assert.equal(b.at.working.textContent, "");
+});
+
+test("a hidden welcome speaks no steering words and waits for a visible return to settle Clear", () => {
+  for (const next of [1, 2]) {
+    const b = steering();
+    clearQueue(b);
+    b.pass(GAP);
+    b.closed();
+    b.nextLine(2_000);
+    b.opened();
+    b.hide();
+    b.welcomed("p2", "Sam", { next });
+    assert.equal(b.line.closes, 1);
+    assert.deepEqual(b.line.said.map(word => Object.keys(word)), [["resume"]]);
+    b.pass(180_000);
+    assert.equal(b.sockets.length, 2);
+    b.hide(false);
+    b.nextLine(2_000);
+    b.welcomed("p3", "Sam", { next });
+    b.told(shared(3));
+    b.pass(4 * GAP);
+    assert.equal(b.all("steer").length, 1);
+    assert.deepEqual(b.all("read"), next === 2 ? [{ n: 1 }] : []);
+    if (next === 1) assert.equal(b.said, "That didn't go through. Try again.");
+  }
 });
 
 test("missing or non-list queue and later are empty and the next view still works", () => {

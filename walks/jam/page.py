@@ -4,7 +4,7 @@ text at twice its size; what it keeps, what it asks of the network, and that the
 complains of nothing (the policy, the digests).
 
     PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]
-    Add --scripted to exercise steering in all four size/colour pairs with a local guest socket fixture.
+    Add --scripted to check the PC's replies offline and exercise all four size/colour pairs with a local guest socket fixture.
     Add --before <commit> to measure the same stall on that page before walking the current one."""
 import argparse
 import asyncio
@@ -228,14 +228,14 @@ async def scripted(phone, before=None):
         await phone.so(f"guest sends {kind}", f"standIn.sent.length > {sent}")
         word = await page.evaluate("i => standIn.sent[i]", sent)
         sent += 1
-        assert list(word) == [kind], word
+        assert list(word) == [kind], list(word)
         return word[kind]
 
     async def change(kind, fields, outcome):
         nonlocal number
         got = await receive(kind)
         expected = dict(n=number, run=run, generation=1, **fields)
-        assert got == expected, (got, expected)
+        assert got == expected, f"{kind} differs, fields {sorted(got)}"
         await tell(result=dict(n=number, outcome=outcome))
         number += 1
 
@@ -392,12 +392,206 @@ async def scripted(phone, before=None):
     assert seeks == 1, seeks
     print(f"      touchStart and two touchMove sent nothing. After touchEnd, {seeks} seek n={seek_number} to_ms={aim}")
     assert await page.evaluate("standIn.lines") == [link.replace("https:", "wss:") + "/live"]
-    assert phone.calls == [link], phone.calls
-    assert not phone.said, phone.said
+    assert phone.calls == [link], f"{len(phone.calls)} page requests"
+    assert not phone.said, f"{len(phone.said)} browser complaints"
     await phone.context.close()
 
 
+class PageHost(Host):
+    """The page walk's scripted PC. One ordered list supplies both queue and picks."""
+
+    def __init__(self, front, who):
+        super().__init__(front, who)
+        self.steer, self.shuffle, self.repeat = False, False, "off"
+        self.stopped = set()  # Requests held privately in the host's stopped queue.
+        self.replace([])
+
+    def replace(self, entries):
+        self.queue, self.first, self.replaced = entries, {}, self.revision + 1
+
+    def view(self):
+        view = super().view()
+        # Stamp even the host songs past row 100. Reordering does not make one new.
+        for row in self.queue:
+            self.first.setdefault(row["entry"], self.revision)
+        picks = [dict(pick=row["entry"], by=row["by"], title=row["title"], artist=row["artist"])
+                 for row in self.queue if row["by"] is not None]
+        if self.state == "waiting":
+            assert len(self.queue) == len(picks) <= 40
+        return dict(view, picks=picks, queue=self.queue[:100], more=max(0, len(self.queue) - 100),
+                    steer=self.steer, shuffle=self.shuffle, repeat=self.repeat)
+
+    def begin(self, row):
+        self.queue.remove(row)
+        self.state = "playing"
+        self.now = dict(song=row["entry"], by=row["by"], title=row["title"], artist=row["artist"],
+                        sounding=True, position_ms=0, duration_ms=200000, age_ms=0)
+
+    def answer(self, said):
+        (kind, fields), = said["change"].items()
+        revision = said["revision"]
+        steer = kind not in ("add", "withdraw")
+        reply = dict(run=self.run, op=said["op"])
+
+        def refuse(why):
+            return "refused", dict(reply, why=why, view=self.view())
+
+        if not self.steer and (steer or fields.get("next")):
+            return refuse("not_allowed")
+        if steer and not self.replaced <= revision <= self.revision:
+            return refuse("changed")
+        if self.state == "radio" and (kind not in ("play", "pause", "add", "withdraw") or fields.get("next")):
+            return refuse("radio")
+        song = self.now and self.now["song"]
+        if kind in ("skip", "back") and (not song or fields["song"] != song):
+            return refuse("already")
+        if kind in ("play", "pause", "seek") and fields["song"] != song:
+            return refuse("changed")
+
+        pick = None
+        if kind == "add":
+            pick = fresh()
+            row = dict(entry=pick, by=said["participant"], title=self.handles[fields["handle"]], artist=ARTIST)
+            self.queue.insert(0 if fields["next"] else len(self.queue), row)
+        elif kind in ("jump", "move", "remove", "withdraw"):
+            entry = fields["pick"] if kind == "withdraw" else fields["entry"]
+            if entry == song and kind in ("remove", "withdraw"):
+                return refuse("playing")
+            ahead = {row["entry"]: row for row in self.queue}
+            if self.state == "waiting" and (entry in self.stopped or fields.get("after") in self.stopped):
+                return refuse("changed")
+            if entry not in ahead:
+                return refuse("gone")
+            row = ahead[entry]
+            if kind == "jump":
+                self.begin(row)
+            elif kind == "move":
+                after = fields["after"]
+                if after is not None and after not in ahead:
+                    return refuse("gone")
+                assert after != entry
+                self.queue.remove(row)
+                self.queue.insert(0 if after is None else self.queue.index(ahead[after]) + 1, row)
+            else:
+                if kind == "withdraw":
+                    assert row["by"] == said["participant"]
+                    pick = entry
+                self.queue.remove(row)
+        elif kind == "clear":
+            assert fields == {}
+            self.queue = [row for row in self.queue if self.first[row["entry"]] > revision]
+        elif kind in ("play", "pause"):
+            if self.now:
+                self.now["sounding"] = kind == "play"
+            elif kind == "play" and self.state == "waiting" and self.queue:
+                self.begin(self.queue[0])
+        elif kind == "seek":
+            self.now["position_ms"] = min(fields["to_ms"], self.now["duration_ms"])
+        elif kind == "skip":
+            if self.queue:
+                self.begin(self.queue[0])
+            else:
+                self.state, self.now = "waiting", None
+        elif kind == "back":
+            self.now["position_ms"] = 0
+        elif kind == "shuffle":
+            self.shuffle = fields["on"]
+        elif kind == "repeat":
+            self.repeat = fields["mode"]
+        else:
+            raise AssertionError("unexpected apply kind")
+        return "applied", dict(reply, pick=pick, view=self.view())
+
+    async def apply(self, said):
+        word, reply = self.answer(said)
+        await self.say(word, **reply)
+
+
+def check_host():
+    """Exercise the real walk's scripted PC locally, without a server or an account."""
+    host = PageHost(None, None)
+    host.run, host.steer = fresh(), True
+    start = host.view()
+    assert "queue" in start and start["queue"] == start["picks"] == [], "silent start needs an empty queue"
+    op = 0
+
+    def change(kind, fields, *, revision=None, why=None):
+        nonlocal op
+        op += 1
+        word, reply = host.answer(dict(run=host.run, op=op, participant=1, change={kind: fields},
+                                       revision=host.revision if revision is None else revision))
+        assert reply["run"] == host.run and reply["op"] == op
+        if why:
+            assert word == "refused" and reply["why"] == why, (kind, why)
+        else:
+            assert word == "applied" and (reply["pick"] is None) == (kind not in ("add", "withdraw")), kind
+        return reply["view"]
+
+    handle = fresh()
+    host.handles[handle] = TITLES[0]
+    add = dict(handle=handle, library=1, query=1, next=True)
+    stopped = fresh()
+    host.stopped.add(stopped)
+    change("remove", dict(entry=stopped), why="changed")
+    change("back", dict(song=None), why="already")
+    assert change("play", dict(song=None))["now"] is None
+    waiting = change("add", add)
+    first = waiting["picks"][0]["pick"]
+    assert waiting["queue"] == [dict(entry=first, by=1, title=TITLES[0], artist=ARTIST)] and waiting["more"] == 0
+    assert change("pause", dict(song=None))["now"] is None
+    another = fresh()
+    host.handles[another] = TITLES[2]
+    second = change("add", dict(add, handle=another, next=False))["queue"][1]["entry"]
+    change("move", dict(entry=first, after=fresh()), why="gone")
+    assert change("move", dict(entry=first, after=second))["picks"][0]["pick"] == second
+    assert change("remove", dict(entry=second))["queue"] == waiting["queue"]
+    assert change("play", dict(song=None))["now"]["song"] == first
+    song = dict(song=first)
+    actions = dict(play=song, pause=song, skip=song, back=song, seek=dict(**song, to_ms=400000),
+                   jump=dict(entry=first), move=dict(entry=first, after=None), remove=dict(entry=first),
+                   clear={}, shuffle=dict(on=True), repeat=dict(mode="one"))
+    for kind, fields in actions.items():
+        change(kind, fields, revision=host.revision + 1, why="changed")
+    now = change("seek", actions["seek"])["now"]
+    assert now["position_ms"] == now["duration_ms"]
+    assert change("back", song)["now"]["position_ms"] == 0
+    change("remove", actions["remove"], why="playing")
+    change("skip", dict(song=fresh()), why="already")
+    assert change("shuffle", actions["shuffle"])["shuffle"]
+    assert change("repeat", actions["repeat"])["repeat"] == "one"
+    old = host.revision
+    host.replace([dict(entry=fresh(), by=None, title=LONG, artist=ARTIST) for _ in range(101)])
+    pressed = host.view()
+    assert len(pressed["queue"]) == 100 and pressed["more"] == 1
+    change("clear", {}, revision=old, why="changed")
+    added = change("add", add)
+    request = added["queue"][0]
+    extra = dict(entry=fresh(), by=None, title=TITLES[1], artist=ARTIST)
+    host.queue.append(extra)
+    host.view()
+    kept = change("clear", {}, revision=pressed["revision"])
+    assert kept["queue"] == [request, extra] and kept["more"] == 0
+    moved = change("move", dict(entry=extra["entry"], after=None))
+    assert moved["queue"] == [extra, request]
+    assert change("jump", dict(entry=extra["entry"]))["now"]["song"] == extra["entry"]
+    assert change("remove", dict(entry=request["entry"]))["picks"] == []
+    assert change("skip", dict(song=extra["entry"]))["state"] == "waiting"
+    waiting = change("add", add)
+    chosen = waiting["queue"][0]["entry"]
+    assert change("jump", dict(entry=chosen))["now"]["song"] == chosen
+    host.state, host.now = "radio", None
+    change("add", add, why="radio")
+    change("play", dict(song=None))
+    pick = change("add", dict(add, next=False))["picks"][0]["pick"]
+    assert change("withdraw", dict(pick=pick))["queue"] == []
+    host.steer = False
+    change("add", add, why="not_allowed")
+    change("pause", dict(song=None), why="not_allowed")
+    print("PASS  scripted PC replies and queue revisions offline")
+
+
 async def scripted_walk(play, asked):
+    check_host()
     browser = await play.chromium.launch(executable_path=asked.chromium, args=["--no-sandbox"])
     try:
         for size in SIZES.values():
@@ -414,8 +608,49 @@ async def scripted_walk(play, asked):
         await browser.close()
 
 
+async def steer_with_host(phone, host):
+    """Check each hop from button to apply to result on the walk's own server."""
+    page = phone.page
+    track = dict(entry=fresh(), by=None, title="Bracken Bell", artist=ARTIST)
+    host.replace([track, dict(entry=fresh(), by=None, title="Thistle Wharf", artist=ARTIST)])
+    host.steer = True
+    await host.publish()
+    await page.locator("#play").wait_for()
+    await phone.look("37-host-queue", whole=True)
+
+    async def press(button, kind, fields, outcome):
+        sent, replies, heard = len(phone.sent), len(phone.told), len(host.told)
+        await page.get_by_role("button", name=button, exact=True).click()
+        steer = await until(f"guest {kind}", lambda: next((m["steer"] for m in phone.sent[sent:] if "steer" in m), None))
+        assert steer["do"] == {kind: fields}, kind
+        result = await until(f"result of {kind}", lambda: next((m["result"] for m in phone.told[replies:]
+                                                               if m.get("result", {}).get("n") == steer["n"]), None))
+        assert result["outcome"] == outcome, kind
+        applies = [value for word, value in host.told[heard:] if word == "apply"]
+        assert len(applies) == 1 and applies[0]["change"] == steer["do"], kind
+        assert applies[0]["revision"] == steer["revision"], kind
+
+    await press("Play", "play", dict(song=host.now["song"]), "done")
+    await page.locator("#pause").wait_for()
+    rows = page.locator("#picks li")
+    await rows.first.locator(".options").click()
+    await press("Move down", "move", dict(entry=track["entry"], after=host.queue[1]["entry"]), "moved")
+    await rows.nth(1).filter(has_text=track["title"]).locator(".options").click()
+    await press("Play now", "jump", dict(entry=track["entry"]), "done")
+    await page.locator("#told").filter(has_text=track["title"]).wait_for()
+    await phone.press("Clear queue")
+    await press("Clear", "clear", {}, "cleared")
+    await phone.says("Queue cleared.")
+    await rows.first.wait_for(state="detached")
+    assert host.now["song"] == track["entry"] and not host.queue
+    await phone.look("38-host-cleared", whole=True)
+    host.steer = False
+    await host.publish()
+    await phone.shown("The host is choosing what plays. You can still add songs.")
+
+
 async def walk(phone, rig, account, beside):
-    host = Host(rig.front, account)
+    host = PageHost(rig.front, account)
     await host.open()
     await host.start(silent=True)
     await phone.open(host.link)
@@ -465,8 +700,8 @@ async def walk(phone, rig, account, beside):
         await phone.says(f"Added: {title}", 30)
     # The host fills the rest of this guest's five, and somebody of the same name comes.
     other = await Guest(rig.front, host.link).join("Ottoline")
-    host.picks += [{"pick": fresh(), "by": 1, "title": title, "artist": ARTIST} for title in TITLES[2:5]]
-    host.picks += [{"pick": fresh(), "by": other.me, "title": title, "artist": artist}
+    host.queue += [{"entry": fresh(), "by": 1, "title": title, "artist": ARTIST} for title in TITLES[2:5]]
+    host.queue += [{"entry": fresh(), "by": other.me, "title": title, "artist": artist}
                    for title, artist in ((LONG, "The Extraordinarily Long Winded Ensemble of Upper Marrow Lane"), (RIGHT_TO_LEFT, "להקה"), (MARKUP, "Band"))]
     await host.take_seat()
     await host.play()
@@ -483,15 +718,15 @@ async def walk(phone, rig, account, beside):
     assert await number.is_visible() and await number.evaluate("it => it.scrollWidth <= it.clientWidth || it.offsetWidth >= it.scrollWidth")
     # ----- Two whose names would read as the page's own words: what is the page's is a mark.
     posing = [await Guest(rig.front, host.link).join(name) for name in ("Ottoline · you", "Someone who left")]
-    picks, now = host.picks, dict(host.now)
-    host.picks = [picks[0], *({"pick": fresh(), "by": guest.me, "title": title, "artist": ARTIST} for guest, title in zip(posing, TITLES[4:]))]
+    queue, now = host.queue, dict(host.now)
+    host.queue = [queue[0], *({"entry": fresh(), "by": guest.me, "title": title, "artist": ARTIST} for guest, title in zip(posing, TITLES[4:]))]
     host.now["by"] = posing[1].me
     await host.publish()
     await phone.so("theirs shown", "document.querySelectorAll('#picks li').length === 3")
     marks = await page.evaluate("[...document.querySelectorAll('.me, .gone, .host')].filter(it => it.offsetParent).map(it => it.closest('section').id + ':' + it.textContent)")
-    assert sorted(marks) == [":Host", ":You", ":You"], marks
+    assert sorted(marks) == [":Host", ":You", "queue:You"], marks
     await phone.look("17-names-that-pose", whole=True)
-    host.picks, host.now = picks, now
+    host.queue, host.now = queue, now
     await host.publish()
     for guest in posing:
         guest.close()
@@ -610,7 +845,7 @@ async def walk(phone, rig, account, beside):
         print(f"      a line gone quiet is said to be after {quiet:.1f} s")
         await asyncio.sleep(15)
         await phone.says("You left the Jam.", 1)
-        assert len(phone.calls) == lines, phone.calls[lines:]
+        assert len(phone.calls) == lines, f"{len(phone.calls) - lines} unexpected requests"
         await phone.join("Ottoline")
         await phone.says("You're in as Ottoline")
         replaced = await host.ask("replace", "replaced", run=host.run, generation=host.generation)
@@ -626,6 +861,7 @@ async def walk(phone, rig, account, beside):
     await phone.says("You left the Jam.")
     await phone.join("Ottoline")
     await phone.says("You're in as")
+    await steer_with_host(phone, host)
     await host.ask("end", "done", run=host.run, record=None, last=None)
     await phone.says("The Jam has ended.")
     await phone.look("16-ended")
@@ -643,7 +879,7 @@ async def main():
     words.add_argument("--image", default="")
     words.add_argument("--shots", default="")
     words.add_argument("--crossed", action="store_true", help="the other pairing: 412x915 light and 360x640 dark")
-    words.add_argument("--scripted", action="store_true", help="stand-in guest socket only, all sizes and schemes, no servers")
+    words.add_argument("--scripted", action="store_true", help="offline PC checks and stand-in guest socket, all sizes and schemes, no servers")
     words.add_argument("--before", help="also measure the stall at an earlier git commit (hex id, with --scripted)")
     asked = words.parse_args()
     if asked.before and (not asked.scripted or not re.fullmatch(r"[0-9a-f]{8,40}", asked.before)):
@@ -667,9 +903,9 @@ async def main():
                 await walk(Phone(browser, scheme, asked.shots, said, calls), rig, accounts[number], number == 0)
             await browser.close()
         here = {rig.front.origin, rig.front.origin.replace("https", "wss")}
-        assert {url.split("/jam/")[0] for url in calls} == here, sorted(set(calls))
+        assert {url.split("/jam/")[0] for url in calls} == here, f"unexpected origins among {len(calls)} requests"
         strange = [line for line in said if "WebSocket connection" not in line and "ERR_" not in line and "404" not in line]
-        assert not strange, strange
+        assert not strange, f"{len(strange)} unexpected browser complaints"
         print("PASS  the page in a browser, at both sizes: joined, found, added, took back, met its limits, was lost and found again as the same "
               "guest, removed, sent away and ended; no markup from names or titles, nothing kept but the way back, nothing asked of anyone else, "
               "no complaint of the browser's")
