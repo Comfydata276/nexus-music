@@ -688,6 +688,8 @@ fn a_play_from_waiting_begins_only_if_it_still_may() {
     let (op, from, todo) = begins(&mut party, &mut sam);
     let off = party.host.let_steer(false, party.rig.now);
     party.perform(off);
+    party.pump();
+    assert_eq!(answers(&party, from, op), [Err(WhyNot::NotAllowed)], "told at the switch, not when the window comes to it");
     party.perform(todo);
     party.settle();
     assert_eq!((party.deck.order(), answers(&party, from, op)), (String::new(), vec![Err(WhyNot::NotAllowed)]));
@@ -720,6 +722,28 @@ fn a_play_from_waiting_begins_only_if_it_still_may() {
     party.settle();
     assert_eq!(party.deck.entries.first().map(|song| song.id.as_str()), Some("id-A"), "the host's own plays");
     assert_eq!(answers(&party, from, op), [Err(WhyNot::Changed)]);
+    // The host took the request out of its stopped queue between them: it is gone, and nothing
+    // else is begun in its place.
+    let mut party = Party::playing();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    party.falls_silent();
+    assert_eq!(party.deck.order(), "A B D E C");
+    let view = shown_to(&mut party, &sam);
+    let d = entry_of(&view, "D");
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Jump(OnEntry { entry: d }));
+    let from = party.sent.len();
+    let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+    assert!(matches!(&todo[..], [Do::Jump(_, Some(_), false)]), "the line took it");
+    let at = party.deck.entries.iter().position(|song| song.id == "id-D").expect("D in the stopped queue");
+    party.deck.entries.remove(at);
+    let news = party.host.player(party.deck.facts(), false, false, party.rig.now);
+    party.perform(news);
+    party.perform(todo);
+    party.settle();
+    assert_eq!((party.deck.order(), answers(&party, from, held.op)), ("A B E C".to_owned(), vec![Err(WhyNot::Gone)]));
 }
 
 /// A guest's steer the line took, still to be made at the window when the host switches steering
