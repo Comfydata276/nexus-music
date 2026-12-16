@@ -1892,11 +1892,11 @@ test("a silent start shows just the waiting requests and starts the first or the
 for (const kind of ["play", "jump"]) {
   const queue = [pick("Dawn"), pick("Cloud", 2)];
   const waiting = { state: "waiting", now: null, queue };
-  function begin() {
+  function begin(delay = 4_900) {
     const b = steering(waiting);
     if (kind === "play") press(b, "play");
     else action(menu(b, 1), "Play now").onclick();
-    b.answered(4_900);
+    b.answered(delay);
     assert.equal(b.at.working.textContent, "Playing…");
     assert.ok(b.at.song.hidden);
     assert.equal(b.at.picks.children.length, 2);
@@ -1914,15 +1914,19 @@ for (const kind of ["play", "jump"]) {
     assert.ok(b.at.song.hidden);
   });
 
-  for (const why of ["changed", "busy"]) test(kind + " that never begins and gets only " + why + " stops after six attempts", () => {
-    const b = begin();
+  for (const why of ["changed", "busy"]) test(kind + " that gets only " + (why === "busy" ? "quick busy" : why) + " stops after six attempts", () => {
+    const b = begin(why === "busy" ? 400 : 4_900);
     for (let n = 1; n <= 6; n++) {
       assert.equal(b.all("steer").length, n);
       b.told(shared(2 + n, waiting));
       b.told(result(n, why));
       if (n < 6) {
         assert.equal(b.at.working.textContent, "Playing…");
-        b.answered(11_000);
+        if (why === "changed") b.answered(11_000);
+        else {
+          const limit = b.now + 11_000;
+          while (b.all("steer").length === n && b.now < limit) b.answered(100);
+        }
       }
     }
     assert.equal(b.at.working.textContent, "");
@@ -1930,6 +1934,43 @@ for (const kind of ["play", "jump"]) {
     assert.ok(b.at.song.hidden);
     b.answered(12_000);
     assert.equal(b.all("steer").length, 6);
+  });
+
+  for (const [first, next] of [[4_900, 4_900], [4_000, 100], [400, 4_000]]) {
+    test(kind + " busy after " + first + " and " + next + " ms ends the wait within 15 seconds", () => {
+      const b = begin(first);
+      const pressed = b.now - first;
+      b.luck = 1; // Longest first retry delay.
+      b.told(result(1, "busy"));
+      assert.equal(b.at.working.textContent, "Playing…");
+      b.told(shared(3, waiting));
+      b.answered(2_500 + next);
+      const [one, two] = b.all("steer");
+      assert.deepEqual(two, { ...one, n: 2, revision: 13 });
+      b.told(result(2, "busy")); // A refusal need not carry a view.
+      b.answered(15_000 - (b.now - pressed));
+      assert.equal(b.at.working.textContent, "");
+      assert.equal(b.said, "That didn't go through. Try again.");
+      assert.ok(b.at.song.hidden);
+      b.answered(40_000);
+      assert.equal(b.all("steer").length, 2);
+      assert.equal(b.all("read").length, 0);
+    });
+  }
+
+  test(kind + " after one slow busy can still succeed on its retry", () => {
+    const b = begin();
+    b.told(result(1, "busy"));
+    b.answered(3_000);
+    assert.equal(b.all("steer").length, 2);
+    b.told(result(2, "done"));
+    assert.equal(b.at.working.textContent, "");
+    assert.ok(b.at.song.hidden);
+    const row = queue[kind === "play" ? 0 : 1];
+    b.told(shared(3, { now: playing({ song: row.entry, title: row.title }), queue: [] }));
+    assert.ok(b.at.told.textContent.includes(row.title));
+    b.answered(20_000);
+    assert.equal(b.all("steer").length, 2);
   });
 
   for (const outcome of ["changed", "busy", "done"]) {

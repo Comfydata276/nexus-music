@@ -265,7 +265,7 @@ async def scripted(phone, before=None, busy=False):
         host.view()
         await publish(state="waiting", now=None, queue=requests)
 
-        async def expired(kind):
+        async def expired(kind, slow=False):
             nonlocal number
             got = await receive("steer")
             fields = dict(song=None) if kind == "play" else dict(entry=requests[1]["entry"])
@@ -273,24 +273,36 @@ async def scripted(phone, before=None, busy=False):
             word, reply = host.answer(dict(op=number, change=got["do"], revision=got["revision"],
                                            clock=host.clock() - 5001, since_ms=0, within_ms=5000))
             assert word == "refused" and reply["why"] == "expired" and reply["view"] is None
+            if slow:
+                await page.clock.run_for(4_000)
             await tell(result=dict(n=number, outcome="busy"))
             number += 1
 
-        for kind in ("play", "jump"):
+        for kind, attempts in (("play", 6), ("jump", 6), ("play", 2), ("jump", 2)):
+            began = await page.evaluate("Date.now()")
             if kind == "play":
                 await page.locator("#play").click()
             else:
                 await menu(page.locator("#picks li").nth(1))
                 await phone.press("Play now")
-            for attempt in range(6):
+            for attempt in range(attempts):
                 await phone.shown("Playing…")
-                await expired(kind)
-                if attempt < 5:
-                    await page.clock.run_for(11_000)
+                await expired(kind, slow=attempts == 2)
+                if attempt + 1 < attempts:
+                    # Answer as soon as the page sends. Skipping past the timer
+                    # by several seconds would turn a quick busy into a slow one.
+                    for _ in range(44):
+                        await page.clock.run_for(250)
+                        if await page.evaluate("standIn.sent.length") > sent:
+                            break
+                    else:
+                        raise AssertionError("no retry within 11 seconds")
             await phone.says("That didn't go through. Try again.")
+            if attempts == 2:
+                assert await page.evaluate("Date.now()") - began <= 15_000
             assert not await page.locator("#working").text_content()
             await phone.shown("Waiting for the first song")
-            await phone.look("56-busy-" + kind, whole=True)
+            await phone.look(("56-busy-" if attempts == 6 else "58-slow-") + kind, whole=True)
             await page.clock.run_for(11_000)
             assert await page.evaluate("standIn.sent.length") == sent
         await page.locator("#play").click()
@@ -303,7 +315,7 @@ async def scripted(phone, before=None, busy=False):
         await phone.look("57-new-first", whole=True)
         assert phone.calls == [link] and not phone.said
         await phone.context.close()
-        print(f"PASS  {phone.size} scripted expired to busy, Play and Jump six attempts each, new first stops Play")
+        print(f"PASS  {phone.size} Play and Jump: six quick busy or two slow within 15 s, new first stops Play")
         return
     await publish()
     await tell(cover=dict(song=song, pixels=colours()))
@@ -554,9 +566,9 @@ class PageHost(Host):
                 self.stopped.discard(entry)
         elif kind == "clear":
             assert fields == {}
-            if revision not in self.history:
+            if self.state == "playing" and revision not in self.history:
                 return refuse("changed")
-            waiting = self.history[revision]
+            waiting = self.history.get(revision)
             self.queue = [row for row in self.queue if (row["entry"] not in waiting if waiting is not None
                                                          else self.first[row["entry"]] > revision)]
             self.stopped.intersection_update(row["entry"] for row in self.queue)
@@ -566,7 +578,9 @@ class PageHost(Host):
             elif kind == "play" and self.state == "waiting" and self.queue:
                 self.begin(self.queue[0])
         elif kind == "seek":
-            self.now["position_ms"] = min(fields["to_ms"], self.now["duration_ms"])
+            if not self.now or not self.now["duration_ms"]:
+                return refuse("changed")
+            self.now["position_ms"] = min(fields["to_ms"], max(0, self.now["duration_ms"] - 1000))
         elif kind == "skip":
             if self.queue:
                 self.begin(self.queue[0])
@@ -626,6 +640,7 @@ def check_host():
         return reply["view"]
 
     handle = fresh()
+    assert start["revision"] == 1 and change("clear", {})["queue"] == []
     host.handles[handle] = TITLES[0]
     add = dict(handle=handle, library=1, query=1, next=True)
     change("shuffle", dict(on=True), why="changed")
@@ -654,7 +669,11 @@ def check_host():
     for kind, fields in actions.items():
         change(kind, fields, revision=host.revision + 1, why="changed")
     now = change("seek", actions["seek"])["now"]
-    assert now["position_ms"] == now["duration_ms"]
+    assert now["position_ms"] == now["duration_ms"] - 1000
+    duration, position = now["duration_ms"], now["position_ms"]
+    host.now["duration_ms"] = 0
+    assert change("seek", dict(**song, to_ms=1000), why="changed")["now"]["position_ms"] == position
+    host.now["duration_ms"] = duration
     assert change("back", song)["now"]["position_ms"] == 0
     change("remove", actions["remove"], why="playing")
     change("skip", dict(song=fresh()), why="already")
@@ -678,7 +697,10 @@ def check_host():
     assert change("remove", dict(entry=request["entry"]))["picks"] == []
     assert change("skip", dict(song=extra["entry"]))["state"] == "waiting"
     host.stopped.add(change("add", add)["queue"][0]["entry"])
-    assert change("clear", {})["queue"] == []
+    old = host.revision
+    for _ in range(256):
+        host.view()
+    assert change("clear", {}, revision=old)["queue"] == []
     waiting = change("add", add)
     chosen = waiting["queue"][0]["entry"]
     host.stopped.add(chosen)
@@ -1178,6 +1200,7 @@ async def review(phone, rig, account, starts_only):
         trace("Play never starts, Bram's Remove goes through on the original number")
         await reset()
         target = host.queue[1]["entry"]
+        pressed = time.monotonic()
         n = await start(phone, "play")
         first = await pending("play")
         before = host.applies
@@ -1194,20 +1217,20 @@ async def review(phone, rig, account, starts_only):
         await other.look("54-removed-while-waiting", whole=True)
         await phone.waiting("Playing…")
         await phone.look("47-retrying", whole=True)
-        for attempt in range(1, 6):
-            await finish(await pending("play"), expire=True)
-            await phone.outcome(n + attempt, "busy")
-            if attempt < 5:
-                await phone.waiting("Playing…")
+        await finish(await pending("play"), expire=True)
+        await phone.outcome(n + 1, "busy")
         await phone.says("That didn't go through. Try again.")
         await phone.waiting("")
+        elapsed = time.monotonic() - pressed
+        assert elapsed <= 15, elapsed
         await phone.look("55-play-failed", whole=True)
-        await asyncio.sleep(1.2)  # Past the server's last five-second deadline.
-        for number in range(n, n + 6):
+        await asyncio.sleep(5.5)  # Past the second retry timer, had one been set.
+        assert not host.starts and [m["steer"]["n"] for m in phone.sent if "steer" in m][-1] == n + 1
+        for number in (n, n + 1):
             await phone.outcome(number, "busy")
         assert not any("read" in frame for frame in phone.sent)
         assert [frame["steer"]["n"] for frame in other.sent if "steer" in frame][-1] == second
-        trace("PASS  one definite busy per Play, no unknown, original Remove succeeded")
+        trace(f"PASS  two definite busy replies, failure shown in {elapsed:.3f}s, no unknown, original Remove succeeded")
         if starts_only:
             await host.ask("end", "done", run=host.run, record=None, last=None)
             return

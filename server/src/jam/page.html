@@ -200,6 +200,7 @@ const TERMS = 1, GAP = 300, BEAT = 2000, STALE = 2000, DEAD = 10000, HIDDEN = 30
 const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 40, NEARLY = 35;
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
+const SLOW_START = 2000;
 const CLEAR_AGE = 30000;
 // Searches and changes are numbered apart, from one each, and a refusal names only the number. The
 // server asks of a search's that it rises: so they begin where no change's will come.
@@ -1039,6 +1040,7 @@ function number(job) {
   }
   job.n = nextChange++;
   job.seen = seen;
+  if (job.change?.play || job.change?.jump) job.startSent = view.state === "waiting" ? Date.now() : null;
   const { run, generation, revision } = job.pressed;
   const to = { n: job.n, run, generation };
   if (job.change) return { steer: { ...to, revision, do: job.change } };
@@ -1061,8 +1063,13 @@ function changed(n, outcome) {
     }
     job.retry = true;
     const stop = blocked(job);
+    // A player that cannot begin the music can spend four seconds on each try.
+    // Allow one retry in all after a slow busy. Count from the send, not the
+    // previous answer: a quick refusal after a long retry timer is still quick.
+    if (outcome === "busy" && job.startSent != null && Date.now() - job.startSent >= SLOW_START) job.slowStart = true;
     if (job.change?.clear) outcome = outcome === "changed" ? "changed" : "failed";
     else if (stop) outcome = stop;
+    else if (job.slowStart && job.tries) outcome = "failed";
     else if (job.tries < AGAIN.length) {
       const wait = outcome === "too_fast" ? 6000 : AGAIN[job.tries];
       job.tries += 1;
