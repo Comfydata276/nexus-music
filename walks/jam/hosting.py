@@ -1145,7 +1145,9 @@ def jam_open(h, copy):
     closes the panel it meant to open: its side bar entry is a toggle)."""
     def shown():
         rows = " ".join(row[0] for row in copy.panel()).casefold().replace(" ", "")
-        return any(word in rows for word in ("beforeyoustart", "copylink", "replacelink", "requestsinorder", "people", "pastjams"))
+        return any(word in rows for word in ("beforeyoustart", "copylink", "replacelink", "requestsinorder", "people", "pastjams",
+                                             # ("Copy link" was once read "copy tink" beside the code)
+                                             "hidecode", "showcode", "requests"))
     for _ in range(3):
         if until_true(shown, 3):
             return
