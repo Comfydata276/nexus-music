@@ -2014,8 +2014,12 @@ fn dispatch(ask: Ask) {
         note(format_args!("dispatch ask{id}"));
         let sent = super::clock::Point::now();
         let grant = |write: &mut dyn FnMut()| grant_then(id, app_request, &url, write);
-        let active = || ask_active(id);
-        let identified = |backend| tell(Happened::ResponseHead { ask: id, backend });
+        let active = || ask_active(id, app_request, &url);
+        let identified = |backend| {
+            if !url.ends_with(nexus_core::nexus::lyrics::PATH) || active() {
+                tell(Happened::ResponseHead { ask: id, backend });
+            }
+        };
         let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
         drop(ask);
@@ -2039,7 +2043,12 @@ fn registered(id: u64, app_request: Option<u64>) -> bool {
         && machine.client.knows_ask(id)
 }
 
-fn ask_active(id: u64) -> bool {
+fn ask_active(id: u64, app_request: Option<u64>, url: &str) -> bool {
+    // A header or refusal can also arrive between the caller revoking its
+    // lyric read and the machine receiving AppCancelled. Discard it too.
+    if url.ends_with(nexus_core::nexus::lyrics::PATH) {
+        return registered(id, app_request);
+    }
     !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id)
 }
 
@@ -2071,7 +2080,7 @@ fn grant_then(id: u64, app_request: Option<u64>, url: &str, write: &mut dyn FnMu
 fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answer, sent: super::clock::Point, received: super::clock::Point) {
     match answer {
         Ok(call::Reply { status, body, server_ms, backend }) => {
-            if !ask_active(id) {
+            if !ask_active(id, app_request, &url) {
                 note(format_args!("ask {id} answer dropped"));
                 tell(Happened::AskCancelled { ask: id });
                 return;
