@@ -1,6 +1,9 @@
 //! The program itself, as the container runs it: its settings, its id, its health check, and
 //! what it writes to its log. Loopback only; the folders are made for each test and removed.
 
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
 use nexus_core::nexus::{line::{self, Kind, SharingPost}, proto};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -38,10 +41,6 @@ impl Drop for Folders {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn command(settings: &[(&str, &str)], arguments: &[&str]) -> Command {
     let mut command = Command::new(PROGRAM);
     command.env_clear().args(arguments);
@@ -51,18 +50,18 @@ fn command(settings: &[(&str, &str)], arguments: &[&str]) -> Command {
     command
 }
 
-fn settings_for(folders: &Folders, port: u16) -> Vec<(&'static str, String)> {
+fn settings_for(folders: &Folders, at: SocketAddr) -> Vec<(&'static str, String)> {
     // A made-up address of a documentation range: nothing on loopback is the proxy.
-    settings_with_proxy(folders, port, "192.0.2.10")
+    settings_with_proxy(folders, at, "192.0.2.10")
 }
 
-fn settings_with_proxy(folders: &Folders, port: u16, proxy: &str) -> Vec<(&'static str, String)> {
+fn settings_with_proxy(folders: &Folders, at: SocketAddr, proxy: &str) -> Vec<(&'static str, String)> {
     vec![
         ("NEXUS_MUSIC_SERVER", "http://navidrome:4533".into()),
         ("NEXUS_PROXY", proxy.into()),
         ("NEXUS_DATA", folders.data().display().to_string()),
         ("NEXUS_STATE", folders.state().display().to_string()),
-        ("NEXUS_LISTEN", format!("127.0.0.1:{port}")),
+        ("NEXUS_LISTEN", at.to_string()),
     ]
 }
 
@@ -142,10 +141,10 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
     }
 }
 
-fn proxy_call(port: u16, method: &str, path: &str) -> (u16, Vec<u8>) {
+fn proxy_call(at: SocketAddr, method: &str, path: &str) -> (u16, Vec<u8>) {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
-    socket.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+    socket.connect(&at.into()).unwrap();
     let mut stream: TcpStream = socket.into();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     write!(stream, "{method} {path} HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -160,8 +159,8 @@ fn proxy_call(port: u16, method: &str, path: &str) -> (u16, Vec<u8>) {
 #[test]
 fn the_program_advertises_and_serves_linking_together() {
     let folders = Folders::new("linking");
-    let port = free_port();
-    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    let (_lease, at) = loopback::child();
+    let mut settings = settings_with_proxy(&folders, at, "127.0.0.2");
     settings.push(("NEXUS_LIVE_LINES", "16".into()));
     for value in [None, Some("off"), Some("on")] {
         if let Some(value) = value {
@@ -170,11 +169,11 @@ fn the_program_advertises_and_serves_linking_together() {
         let child = serve(&settings);
         healthy(&settings);
         let on = value != Some("off");
-        let (status, body) = proxy_call(port, "GET", proto::HELLO);
-        let live_status = proxy_call(port, "GET", line::LIVE).0;
+        let (status, body) = proxy_call(at, "GET", proto::HELLO);
+        let live_status = proxy_call(at, "GET", line::LIVE).0;
         let post_statuses = [SharingPost::Read(Kind::Record), SharingPost::RecordWrite,
             SharingPost::Read(Kind::Recent), SharingPost::Read(Kind::Queue), SharingPost::QueueSave]
-            .map(|route| proxy_call(port, "POST", route.path()).0);
+            .map(|route| proxy_call(at, "POST", route.path()).0);
         let written = stop(child);
         assert_eq!(status, 200);
         let proto::Found::Backend(hello) = proto::classify(status, body.as_slice()) else { panic!("invalid hello") };
@@ -195,17 +194,17 @@ fn the_program_advertises_and_serves_linking_together() {
 #[test]
 fn hello_says_jams_only_where_they_are_switched_on() {
     let folders = Folders::new("jams");
-    let port = free_port();
-    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    let (_lease, at) = loopback::child();
+    let mut settings = settings_with_proxy(&folders, at, "127.0.0.2");
     settings.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
     let mut said = Vec::new();
     for value in [None, Some("off"), Some("on")] {
         settings.extend(value.map(|value| ("NEXUS_JAMS", value.into())));
         let child = serve(&settings);
         healthy(&settings);
-        let (status, body) = proxy_call(port, "GET", proto::HELLO);
-        let page = proxy_call(port, "GET", &format!("/jam/{}", "0".repeat(48)));
-        let unknown = proxy_call(port, "GET", &format!("/pam/{}", "0".repeat(48)));
+        let (status, body) = proxy_call(at, "GET", proto::HELLO);
+        let page = proxy_call(at, "GET", &format!("/jam/{}", "0".repeat(48)));
+        let unknown = proxy_call(at, "GET", &format!("/pam/{}", "0".repeat(48)));
         stop(child);
         assert_eq!(status, 200);
         if value == Some("on") {
@@ -227,7 +226,8 @@ fn hello_says_jams_only_where_they_are_switched_on() {
 #[test]
 fn it_serves_its_id_kept_across_starts_and_says_it_is_healthy() {
     let folders = Folders::new("serves");
-    let settings = settings_for(&folders, free_port());
+    let (_lease, at) = loopback::child();
+    let settings = settings_for(&folders, at);
     // Not yet started: not healthy.
     assert!(!health(&settings).status.success());
     let child = serve(&settings);
@@ -256,7 +256,8 @@ fn it_serves_its_id_kept_across_starts_and_says_it_is_healthy() {
 fn the_health_check_opens_the_store_kept_apart_and_the_data() {
     // 19.4: the container's own check opens both; hello answering is not enough.
     let folders = Folders::new("stores");
-    let settings = settings_with_proxy(&folders, free_port(), "127.0.0.1");
+    let (_lease, at) = loopback::child();
+    let settings = settings_with_proxy(&folders, at, "127.0.0.1");
     let child = serve(&settings);
     healthy(&settings);
     let kept = std::fs::read(folders.state().join("kept")).unwrap();
@@ -283,8 +284,10 @@ fn two_started_at_once_on_one_backends_folders_one_serves_and_the_other_says_so_
     // it reads anything, whichever of the two folders it shares.
     for round in 0..5 {
         let folders = Folders::new(&format!("twice-{round}"));
-        let first = settings_for(&folders, free_port());
-        let second = settings_for(&folders, free_port());
+        let (_first_lease, a) = loopback::child();
+        let (_second_lease, b) = loopback::child();
+        let first = settings_for(&folders, a);
+        let second = settings_for(&folders, b);
         let children = [serve(&first), serve(&second)];
         let start = Instant::now();
         let (mut serving, mut stopped) = (Vec::new(), Vec::new());
@@ -322,7 +325,8 @@ fn two_started_at_once_on_one_backends_folders_one_serves_and_the_other_says_so_
 fn a_kept_id_that_is_not_an_id_stops_it_and_is_left() {
     let folders = Folders::new("wrong-id");
     std::fs::write(folders.state().join("id"), "not an id\n").unwrap();
-    let settings = settings_for(&folders, free_port());
+    let (_lease, at) = loopback::child();
+    let settings = settings_for(&folders, at);
     let output = command(&borrowed(&settings), &[]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not a backend id"));
@@ -332,12 +336,11 @@ fn a_kept_id_that_is_not_an_id_stops_it_and_is_left() {
 #[test]
 fn its_log_holds_no_address_header_target_or_body() {
     let folders = Folders::new("log");
-    let port = free_port();
+    let (_lease, at) = loopback::child();
     // The proxy played from 127.0.0.2.
-    let settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    let settings = settings_with_proxy(&folders, at, "127.0.0.2");
     let child = serve(&settings);
     healthy(&settings);
-    let at: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let request = "POST /nexus/x/../marker-target HTTP/1.1\r\nHost: marker-host\r\nX-Nexus-Scheme: https\r\nX-Marker: marker-header\r\nContent-Length: 11\r\n\r\nmarker-body";
     // From the proxy (refused for its target), from this machine (asking more than hello),
     // and as a stranger.
@@ -367,8 +370,8 @@ fn its_log_holds_no_address_header_target_or_body() {
 #[test]
 fn nothing_a_jams_guest_sends_is_written_anywhere() {
     let folders = Folders::new("jam-log");
-    let port = free_port();
-    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    let (_lease, at) = loopback::child();
+    let mut settings = settings_with_proxy(&folders, at, "127.0.0.2");
     settings.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
     settings.push(("NEXUS_JAMS", "on".into()));
     let child = serve(&settings);
@@ -377,7 +380,7 @@ fn nothing_a_jams_guest_sends_is_written_anywhere() {
     let send = |request: &[u8], then: &[u8]| {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
-        socket.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+        socket.connect(&at.into()).unwrap();
         let mut stream: TcpStream = socket.into();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = stream.write_all(request);

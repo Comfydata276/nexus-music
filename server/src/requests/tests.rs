@@ -7,6 +7,8 @@ use std::thread;
 use nexus_core::http::Http;
 use serde_json::{Value, json};
 
+#[path = "../../tests/fixtures/loopback.rs"]
+mod loopback;
 mod reading_tests;
 mod search_tests;
 
@@ -119,9 +121,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
 #[test]
 fn the_line_refuses_down_slow_garbage_and_one_byte_over_the_ceiling() {
     let runtime = runtime();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let down = server.local_addr().unwrap();
-    drop(server);
+    let (_guard, down) = loopback::closed();
     let ask = |addr| endpoint(addr).lidarr(runtime.handle().clone(), TEST_KEY, None).artist_numbers();
     let reason = |result: Result<HashMap<String, i64>, String>| wire::refusal_for(&result.unwrap_err(), None);
     assert_eq!(reason(ask(down)), Refusal::LidarrUnavailable);
@@ -753,6 +753,7 @@ fn mock(request: &Question, state: &mut LidarrState) -> Value {
 // The production socket listener, the one writer, and real signed-in sessions.
 struct TestServer {
     root: PathBuf,
+    _lease: Option<socket2::Socket>,
     address: SocketAddr,
     accounts: Option<Arc<Accounts>>,
     shell: Option<std::sync::Weak<Shell>>,
@@ -801,7 +802,7 @@ impl TestServer {
             let _ = serving.await;
         }));
         let (address, shell) = address.recv_timeout(Duration::from_secs(3)).unwrap();
-        (Self { root, address, accounts: Some(accounts), shell: Some(shell), stop: Some(stop), thread: Some(thread), child: None }, codes)
+        (Self { root, address, _lease: None, accounts: Some(accounts), shell: Some(shell), stop: Some(stop), thread: Some(thread), child: None }, codes)
     }
 
     fn start_child(name: &str, endpoint: SocketAddr) -> (Self, [OneTimeCode; 3]) {
@@ -811,12 +812,8 @@ impl TestServer {
     }
 
     fn launch_saved(root: PathBuf, endpoint: SocketAddr) -> Self {
-        // Its own loopback address: it is down between two starts, and every other server here
-        // listens on 127.0.0.1, where its port could be given to one of them meanwhile.
-        static STARTED: AtomicU64 = AtomicU64::new(1);
-        let [high, low] = u16::try_from(STARTED.fetch_add(1, Ordering::Relaxed)).unwrap().to_be_bytes();
-        let address = TcpListener::bind(SocketAddr::from(([127, 1, high, low], 0))).unwrap().local_addr().unwrap();
-        let mut server = Self { root, address, accounts: None, shell: None, stop: None, thread: None, child: None };
+        let (lease, address) = loopback::child();
+        let mut server = Self { root, address, _lease: Some(lease), accounts: None, shell: None, stop: None, thread: None, child: None };
         server.launch(endpoint);
         server
     }
@@ -1869,9 +1866,7 @@ fn find_artist_call() -> Call {
 
 #[test]
 fn the_backend_answers_fixed_refusals_for_hostile_lidarr_responses() {
-    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = dead.local_addr().unwrap();
-    drop(dead);
+    let (_guard, address) = loopback::closed();
     let assert_refusal = |name, address: SocketAddr, expected| {
         let (server, [admin_code, member, _]) = TestServer::start(name, Some(endpoint(address)));
         server.configure(&server.redeem(admin_code, 1, TEST_PAGE));
