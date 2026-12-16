@@ -409,11 +409,18 @@ impl Controller {
                 self.move_upcoming_here(from, to, queued);
             }
             Steering::Clear { upto, also } => {
-                if self.playback.borrow().current().is_none() {
-                    return Err(WhyNot::Gone);
-                }
+                // While nothing plays, a request the stopped queue stands on is named with the rest
+                // that waited, and goes as a request not begun.
+                let standing = {
+                    let pb = self.playback.borrow();
+                    let Some(current) = pb.current() else { return Err(WhyNot::Gone) };
+                    (!pb.playing && current.entry != 0 && also.contains(&current.entry)).then_some(current.request)
+                };
                 self.came_in(Who::Guest, What::Playing);
                 self.guest_changes_next(|pb| { pb.clear_upto(upto, &also); });
+                if let Some(mark) = standing {
+                    self.take_unbegun(mark);
+                }
             }
             Steering::Shuffle(on) => self.link_shuffle(on),
             Steering::Repeat(mode) => self.link_repeat(match mode { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 }),
@@ -1151,6 +1158,49 @@ mod tests {
         let next = match server.searches("D") { Change::Add(add) => Change::Add(AddSong { next: true, ..add }), _ => unreachable!() };
         assert_eq!(server.steers(next), Ok(()));
         assert_eq!(order(&ctl), "A D* F C*");
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// J6, the lead's ruling 4 (16 Dec): while nothing plays, a request in the stopped queue is
+    /// the Jam's: a guest takes it out, and a clear takes the one the queue stands on too, and
+    /// nothing of the person's own goes with them.
+    #[test]
+    fn a_request_in_the_stopped_queue_is_taken_out_by_a_guest() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-stopped")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        ctl.play_songs(list(&["A", "B", "C"]), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E"]), view: None, record: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+        server.board();
+        server.adds("D").expect("added");
+        server.adds("E").expect("added");
+        assert_eq!(order(&ctl), "A D* E* B C");
+        // To D, paused before a note of it is heard, and nobody plays.
+        server.board();
+        assert_eq!(server.steers(Change::Skip(server.on())), Ok(()));
+        server.board();
+        assert_eq!(server.steers(Change::Pause(server.on())), Ok(()));
+        ctl.jam_seat(Seat::Nobody);
+        let (_, waiting) = server.board();
+        assert_eq!((server.view.as_ref().unwrap().state, waiting), (Playing::Waiting, vec!["Title D".to_owned(), "Title E".to_owned()]));
+        assert_eq!(order(&ctl), "D* E* B C");
+        assert_eq!(server.steers(Change::Remove(OnEntry { entry: server.handle("E") })), Ok(()));
+        assert_eq!(order(&ctl), "D* B C", "E alone");
+        server.board();
+        assert_eq!(server.steers(Change::Clear(Default::default())), Ok(()));
+        assert_eq!(order(&ctl), "B C", "the one it stood on, and nothing of the person's own");
+        let (_, waiting) = server.board();
+        assert!(waiting.is_empty(), "{waiting:?}");
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
     }

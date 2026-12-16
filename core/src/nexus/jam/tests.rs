@@ -6,6 +6,7 @@ mod history;
 mod host;
 mod limits;
 mod runs;
+mod steered_edges;
 mod steering;
 
 use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, Song, ToHost, Unsent, WhyNot};

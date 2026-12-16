@@ -780,6 +780,8 @@ impl Room {
             Change::Move(to) => if !ahead(to.entry) || to.after.is_some_and(|after| !ahead(after)) {
                 return Err(Outcome::Gone);
             },
+            // While nothing plays the host's stopped queue is its own: its order and its repeat too.
+            Change::Shuffle(_) | Change::Repeat(_) if view.state == Playing::Waiting => return Err(Outcome::Changed),
             Change::Clear(_) | Change::Shuffle(_) | Change::Repeat(_) => {}
             Change::Add(_) | Change::Withdraw(_) => return Err(Outcome::Changed),
         }
