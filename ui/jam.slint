@@ -138,7 +138,7 @@ component SteerRow inherits HorizontalLayout {
             font-weight: 600;
             wrap: word-wrap;
         }
-        Text {
+        if root.detail != "": Text {
             text: root.detail;
             color: Theme.muted;
             font-size: 12px;
@@ -868,9 +868,8 @@ component PeoplePane inherits Rectangle {
         }
 
         Rectangle { height: 1px; background: Theme.line; }
-        SteerRow {
-            detail: "Anyone in your Jam can play, pause, skip, reorder, remove and clear. Off, they can only add songs and take back their own.";
-        }
+        // (What it means is said in Settings and before Start: here the people have the room.)
+        SteerRow { }
         Note {
             text: "Someone you remove can come back with the same link. Replacing it sends everyone out and stops the old one.";
         }

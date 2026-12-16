@@ -2168,19 +2168,42 @@ def on_song(guest):
 
 async def steered(guest, action, **what):
     """A guest's steer, on the view it was last sent: what it was answered."""
-    n = await guest.change("steer", revision=guest.view["revision"], do={action: what})
-    return await answer(guest, n)
+    for _ in range(4):
+        n = await guest.change("steer", revision=guest.view["revision"], do={action: what})
+        said = await answer(guest, n)
+        print(f"  steer {action} {what} at revision {guest.view['revision']}: {said}", flush=True)
+        if said != "result: too_fast":
+            return said
+        # (The server's limits: play, pause, skip, back, jump and seek 12 a minute, 3 at once.
+        # A person told "too fast" waits a little.)
+        await asyncio.sleep(6)
+    return said
+
+
+async def adds(guest, title, next=False):
+    """A guest's add, to play next or not, paced as `steered` is: what it was answered."""
+    found = await guest.search(title)
+    handle = [song["handle"] for song in found if song["title"] == title][0]
+    for _ in range(4):
+        said = await answer(guest, await guest.change("add", handle=handle, next=next))
+        print(f"  add {title} next={next}: {said}", flush=True)
+        if said != "result: too_fast":
+            return said
+        await asyncio.sleep(7)
+    return said
 
 
 async def plays(h, guest, title):
     await until(f"{title} shown playing", lambda: (guest.view["now"] or {}).get("title") == title, 10)
 
 
-def steer_switch(h, pc, row_box):
-    """The switch at the end of the "Guests can steer" row found in `row_box`: where it is."""
-    place = wait_for(lambda: pc.words("Guests can steer", box=row_box), 8, 0.5)
-    assert place, f"no Guests can steer in {row_box}"
-    return place
+def steer_switch(pc):
+    """The switch at the end of the Jam panel's "Guests can steer" row: where it is (beside the row's
+    first line and the one under it)."""
+    place = wait_for(lambda: pc.find("Guests can steer"), 8, 0.5)
+    assert place, f"no Guests can steer in the panel: {[row[0] for row in pc.panel()]}"
+    left, _, width, _ = pc.panel_at()
+    return left + width - 40, place[1] + 25
 
 
 @scene
@@ -2207,12 +2230,20 @@ async def guests_steer_the_pc(h):
     told["seek"] = await steered(jo, "seek", song=on_song(jo), to_ms=300_000)
     await asyncio.sleep(3)
     told["times after seek"] = player_times(pc)
+    await asyncio.sleep(12)   # (room for two at once within the server's limit: Back must come at Hour Two's start)
     told["skip"] = await steered(jo, "skip", song=on_song(jo))
-    await h.sounds(pc, "Hour Two")
     await plays(h, jo, "Hour Two")
+    # As the PC's own Back: at a song's start it goes to the one before; a few seconds in, it
+    # begins the song again.
     told["back"] = await steered(jo, "back", song=on_song(jo))
     await h.sounds(pc, "Hour One")
     await plays(h, jo, "Hour One")
+    await asyncio.sleep(6)
+    told["times before a late back"] = player_times(pc)
+    told["late back"] = await steered(jo, "back", song=on_song(jo))
+    await asyncio.sleep(1)
+    told["times after a late back"] = player_times(pc)
+    await h.sounds(pc, "Hour One")
 
     # The queue, by the entries' handles.
     await until("the queue shown", lambda: coming(jo) == ["Hour Two", "Hour Three", "Hour Four"], 10)
@@ -2229,9 +2260,7 @@ async def guests_steer_the_pc(h):
 
     # A song to play next, then shuffle, repeat and clear.
     await plays(h, jo, "Hour Two")
-    found = await jo.search("Copper Two")
-    handle = next(song["handle"] for song in found if song["title"] == "Copper Two")
-    told["add next"] = await answer(jo, await jo.change("add", handle=handle, next=True))
+    told["add next"] = await adds(jo, "Copper Two", next=True)
     await h.queued(pc, ["Hour Two", "Copper Two", "Hour Four"], "a song to play next goes first")
     told["shuffle"] = await steered(jo, "shuffle", on=True)
     told["repeat"] = await steered(jo, "repeat", mode="all")
@@ -2249,24 +2278,18 @@ async def guests_steer_the_pc(h):
 
     # Switched off in the People tab: refused, and adding goes on.
     pc.press("People")
-    left, top, width, height = pc.panel_at()
-    place = steer_switch(h, pc, (left, top, width, height))
+    steer_switch(pc)
     h.both_sizes(pc, "84-people-steer-on")
     pc.resize(1143, 746)
-    place = steer_switch(h, pc, (left, top, width, height))
-    pc.click((left + width - 34, place[1] + 14), "the Guests can steer switch")
+    pc.click(steer_switch(pc), "the Guests can steer switch")
     await until("steering off shown", lambda: jo.view["steer"] is False, 10)
     told["file after off"] = bool(pc.settings().get("jam_steer_off"))
     h.both_sizes(pc, "85-people-steer-off")
     pc.resize(1143, 746)
     told["pause while off"] = await steered(jo, "pause", song=on_song(jo))
     told["sounds after refused pause"] = pc.sounding(1.5)
-    found = await jo.search("Glass Harbour")
-    handle = next(song["handle"] for song in found if song["title"] == "Glass Harbour")
-    told["add while off"] = await answer(jo, await jo.change("add", handle=handle))
-    found = await jo.search("Copper Three")
-    handle = next(song["handle"] for song in found if song["title"] == "Copper Three")
-    told["add next while off"] = await answer(jo, await jo.change("add", handle=handle, next=True))
+    told["add while off"] = await adds(jo, "Glass Harbour")
+    told["add next while off"] = await adds(jo, "Copper Three", next=True)
 
     # On again, in Settings > Account.
     steer_setting(h, pc, True)
@@ -2283,7 +2306,9 @@ async def guests_steer_the_pc(h):
     pc.resize(1143, 746)
     h.figures["steer"] = told
     same((told["pause"], told["sounds after pause"], told["sounds after pause again"]), ("result: done", False, False), "pause")
-    same((told["play"], told["seek"], told["skip"], told["back"]), ("result: done", "result: done", "result: skipped", "result: done"), "transport")
+    same((told["play"], told["seek"], told["skip"], told["back"], told["late back"]), ("result: done", "result: done", "result: skipped", "result: done", "result: done"), "transport")
+    same(seconds_of(told["times after seek"][0]) >= 300, True, f"sought to 5:00: {told['times after seek']}")
+    same(seconds_of(told["times after a late back"][0]) < seconds_of(told["times before a late back"][0]), True, "a late back begins the song again")
     same((told["remove"], told["move"], told["jump"], told["add next"]), ("result: removed", "result: moved", "result: done", "result: added"), "queue")
     same((told["shuffle"], told["repeat"], told["clear"]), ("result: done", "result: done", "result: cleared"), "settings and clear")
     same(told["settings after shuffle, repeat"], (True, 1), "the PC's own shuffle and repeat")
@@ -2321,11 +2346,24 @@ def steer_setting(h, pc, on):
         return not pc.settings().get("jam_steer_off")
     h.picture(pc, f"87-setting-steer-{'on' if is_on() else 'off'}")
     if is_on() is not on:
-        beside = pc.words("Queue", box=(842, 70, 930, 115))
-        pc.click((790 if beside else 1095, row()[1] + 36), "Guests can steer")
+        # (Its switch is at the end of the row, beside its two lines; the queue or the Jam panel
+        # beside it makes the row shorter.)
+        beside = pc.words("Queue", box=(842, 70, 930, 115)) or pc.words("Jam", box=(842, 70, 930, 115))
+        pc.click((790 if beside else 1095, row()[1] + 19), "Guests can steer")
         assert until_true(lambda: is_on() is on, 10), "it did not switch"
         time.sleep(0.5)
-        h.both_sizes(pc, f"87-setting-steer-{'on' if on else 'off'}")
+        h.picture(pc, f"87-setting-steer-{'on' if on else 'off'}")
+        # At the smaller size the Jam panel lies over Settings: put away, and the row found again.
+        pc.resize(820, 560)
+        if pc.words("End", box=(540, 60, 820, 120)):
+            pc.click((788, 90), "close the Jam panel")
+            time.sleep(0.6)
+        for _ in range(8):
+            if pc.words("Guests can steer", box=(240, 60, 820, 470)):
+                break
+            pc.cmd("xdotool", "mousemove", "400", "300", "click", "5")
+            time.sleep(0.4)
+        h.picture(pc, f"87-setting-steer-{'on' if on else 'off'}")
         pc.resize(1143, 746)
 
 
