@@ -2,7 +2,7 @@
 //! ([`ToHost`]). The line carries each as one bounded object it does not read
 //! ([`crate::nexus::line::Envelope`]), so that nothing wrong inside one costs a line its place.
 
-use super::form::{Says, Upto, exact, sure, whole};
+use super::form::{Nothing, Says, Upto, exact, sure, whole};
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
 use super::text::Track;
 use super::limits::*;
@@ -376,11 +376,6 @@ object!(
 );
 object!(Switch { on: bool });
 object!(RepeatTo { mode: Repeat });
-object!(
-    /// Everything ahead as it stood at `revision`: what came after that stays.
-    ClearTo { revision: u64 }
-    check(it) { whole(&[it.revision]) }
-);
 says!(Change {
     Add(AddSong) => "add",
     Withdraw(Withdraw) => "withdraw",
@@ -392,7 +387,8 @@ says!(Change {
     Jump(OnEntry) => "jump",
     Remove(OnEntry) => "remove",
     Move(MoveTo) => "move",
-    Clear(ClearTo) => "clear",
+    /// Everything ahead as it stood at the `revision` of the apply: what came after that stays.
+    Clear(Nothing) => "clear",
     Shuffle(Switch) => "shuffle",
     Repeat(RepeatTo) => "repeat",
 });

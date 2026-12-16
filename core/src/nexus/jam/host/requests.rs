@@ -48,6 +48,9 @@ pub struct Queue {
     pub ahead: Vec<Ahead>,
     /// How many follow those in `ahead`.
     pub more: u64,
+    /// The newest entry number the app has given ([`Ahead::entry`]): numbers only rise, so every
+    /// entry numbered at or below it now was in the queue by now, shown or not.
+    pub newest: u64,
     pub shuffle: bool,
     pub repeat: Repeat,
 }
@@ -63,6 +66,8 @@ pub(super) struct Request {
     /// Its turn is over: it has been heard, or the player stood on it and went on without it
     /// (one that cannot be played is skipped). Standing on it is not yet that.
     over: bool,
+    /// The revision of the first state the guests were sent with it in.
+    pub first: u64,
 }
 
 /// What goes behind the first song of a queue that takes the place of another.
@@ -151,11 +156,11 @@ impl Requests {
     }
 
     /// A request made, and held: last of those held, or with `next` first. Its song is marked
-    /// as the entry it will be.
-    pub(super) fn add(&mut self, queue: &Queue, pick: SongId, by: u64, song: Song, next: bool) -> Mark {
+    /// as the entry it will be. `first`: the revision of the next state, the first with it in.
+    pub(super) fn add(&mut self, queue: &Queue, pick: SongId, by: u64, song: Song, next: bool, first: u64) -> Mark {
         self.last += 1;
         let mark = self.last;
-        self.known.push_back(Request { mark, pick, by, song: Song { request: mark, queued: true, ..song }, over: false });
+        self.known.push_back(Request { mark, pick, by, song: Song { request: mark, queued: true, ..song }, over: false, first });
         if next { self.held.insert(0, mark) } else { self.held.push(mark) }
         while self.known.len() > NAMES_KEPT {
             let waits: HashSet<Mark> = self.waiting(queue, true).map(|request| request.mark).collect();

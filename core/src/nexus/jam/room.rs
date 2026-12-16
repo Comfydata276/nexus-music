@@ -657,7 +657,7 @@ impl Room {
         let Some(from) = self.number(turn, conn, participant, n) else { return };
         let now = turn.now;
         let (state, open) = self.showing(now);
-        let transport = asked.transport();
+        let (transport, revision) = (asked.transport(), asked.revision());
         let refuse = 'checks: {
             let Some(member) = self.members.get_mut(&participant) else { return };
             if !if transport { member.steers.open(now) } else { member.changes.open(now) } {
@@ -694,7 +694,7 @@ impl Room {
             if clears {
                 self.clears_rate.take(now);
             }
-            self.changes.ask(from, change, now);
+            self.changes.ask(from, change, revision, now);
             if let Some(member) = self.members.get_mut(&participant) {
                 if transport { member.steers.take(now) } else { member.changes.take(now) };
                 member.numbers.wait(n);
@@ -711,7 +711,7 @@ impl Room {
             return Err(Outcome::NotAllowed);
         }
         match asked {
-            Asked::Steer(change) => self.fit_steer(change),
+            Asked::Steer(change, revision) => self.fit_steer(change, revision),
             Asked::Add(handle, next) => {
                 let library = self.view.library;
                 let set = self.members.get_mut(&participant).and_then(|member| member.sets.with(handle, library, now)).ok_or(Outcome::SearchAgain)?;
@@ -722,6 +722,10 @@ impl Room {
                 }
                 if self.view.picks.len() + self.changes.adds() >= PICKS {
                     return Err(Outcome::Full);
+                }
+                // To play next is to steer the queue, and a station has none.
+                if next && self.view.state == Playing::Radio {
+                    return Err(Outcome::Radio);
                 }
                 Ok(Change::Add(app::AddSong { handle, query, library, next }))
             }
@@ -740,8 +744,12 @@ impl Room {
 
     /// Whether steering can be done, as far as the server can know: what it names is shown still.
     /// The host asks again of its player, which alone knows for sure.
-    fn fit_steer(&self, change: Change) -> Result<Change, Outcome> {
+    fn fit_steer(&self, change: Change, revision: u64) -> Result<Change, Outcome> {
         let view = &self.view;
+        // Pressed on a state the host never sent.
+        if revision > view.revision {
+            return Err(Outcome::Changed);
+        }
         let playing = view.now.as_ref().map(|now| now.song);
         // (In the stretch shown, or among the requests shown after it.)
         let ahead = |entry: SongId| view.queue.iter().any(|shown| shown.entry == entry) || view.picks.iter().any(|pick| pick.pick == entry);
@@ -761,7 +769,8 @@ impl Room {
             Change::Skip(on) | Change::Back(on) => if on.song.is_none() || on.song != playing {
                 return Err(Outcome::Already);
             },
-            Change::Seek(seek) => if Some(seek.song) != playing || view.now.as_ref().is_some_and(|now| seek.to_ms > now.duration_ms) {
+            // Past its end is the PC's to clamp: the song may be longer than it says.
+            Change::Seek(seek) => if Some(seek.song) != playing {
                 return Err(Outcome::Changed);
             },
             Change::Remove(gone) if Some(gone.entry) == playing => return Err(Outcome::Playing),
@@ -771,10 +780,7 @@ impl Room {
             Change::Move(to) => if !ahead(to.entry) || to.after.is_some_and(|after| !ahead(after)) {
                 return Err(Outcome::Gone);
             },
-            Change::Clear(clear) => if clear.revision > view.revision {
-                return Err(Outcome::Changed);
-            },
-            Change::Shuffle(_) | Change::Repeat(_) => {}
+            Change::Clear(_) | Change::Shuffle(_) | Change::Repeat(_) => {}
             Change::Add(_) | Change::Withdraw(_) => return Err(Outcome::Changed),
         }
         Ok(change)
@@ -783,17 +789,17 @@ impl Room {
     /// Send the next change that can still be made, if none is out and the host has been asked
     /// little enough.
     fn pump(&mut self, turn: &mut Turn<'_>) {
-        while self.asked.open(turn.now) && let Some(Waiting { from, change, until }) = self.changes.next() {
-            let asked = match &change {
-                Change::Add(add) => Asked::Add(add.handle, add.next),
-                Change::Withdraw(withdraw) => Asked::Withdraw(withdraw.pick),
-                steer => Asked::Steer(steer.clone()),
+        while self.asked.open(turn.now) && let Some(Waiting { from, change, revision, until }) = self.changes.next() {
+            let asked = match (&change, revision) {
+                (Change::Add(add), _) => Asked::Add(add.handle, add.next),
+                (Change::Withdraw(withdraw), _) => Asked::Withdraw(withdraw.pick),
+                (steer, revision) => Asked::Steer(steer.clone(), revision.unwrap_or(self.view.revision)),
             };
             let name = self.credits.get(&from.participant).cloned();
             match (self.fit_change(from.participant, asked, turn.now), name) {
                 (Ok(_), Some(name)) if turn.now < until => {
                     self.asked.take(turn.now);
-                    let op = self.changes.send(Waiting { from, change: change.clone(), until });
+                    let op = self.changes.send(Waiting { from, change: change.clone(), revision, until });
                     self.host(turn, ToHost::Apply(app::Apply {
                         run: self.run,
                         op,
@@ -803,7 +809,8 @@ impl Room {
                         name,
                         mode: if self.view.state == Playing::Waiting { Mode::Waiting } else { Mode::Playing },
                         change,
-                        revision: self.view.revision,
+                        // A steer's own; an add's or a take back's, the newest the server has.
+                        revision: revision.unwrap_or(self.view.revision),
                         clock: self.clock.0,
                         since_ms: turn.now.saturating_sub(self.clock.1),
                         within_ms: until.saturating_sub(turn.now),
@@ -920,14 +927,14 @@ pub(super) enum Asked {
     /// `next`: before everything ahead.
     Add(Handle, bool),
     Withdraw(SongId),
-    /// As it will be sent, but for whether it still fits.
-    Steer(Change),
+    /// As it will be sent, but for whether it still fits; and the state the guest pressed on.
+    Steer(Change, u64),
 }
 
 impl Asked {
     pub fn of(act: guest::Act, revision: u64) -> Self {
         use guest::Act;
-        Self::Steer(match act {
+        let change = match act {
             Act::Play(on) => Change::Play(on),
             Act::Pause(on) => Change::Pause(on),
             Act::Skip(on) => Change::Skip(on),
@@ -936,22 +943,28 @@ impl Asked {
             Act::Jump(on) => Change::Jump(on),
             Act::Remove(on) => Change::Remove(on),
             Act::Move(to) => Change::Move(to),
-            Act::Clear(_) => Change::Clear(app::ClearTo { revision }),
+            Act::Clear(nothing) => Change::Clear(nothing),
             Act::Shuffle(on) => Change::Shuffle(on),
             Act::Repeat(to) => Change::Repeat(to),
-        })
+        };
+        Self::Steer(change, revision)
+    }
+
+    /// A steer's state, which goes with it to the host.
+    fn revision(&self) -> Option<u64> {
+        if let Self::Steer(_, revision) = self { Some(*revision) } else { None }
     }
 
     fn steers(&self) -> bool {
         match self {
             Self::Add(_, next) => *next,
             Self::Withdraw(_) => false,
-            Self::Steer(_) => true,
+            Self::Steer(..) => true,
         }
     }
 
     fn transport(&self) -> bool {
-        matches!(self, Self::Steer(change) if change.transport())
+        matches!(self, Self::Steer(change, _) if change.transport())
     }
 }
 

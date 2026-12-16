@@ -50,6 +50,7 @@ impl Deck {
             ahead: self.entries.iter().skip(self.at + 1).map(|song| Ahead {
                 mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist.clone(), queued: song.queued,
             }).collect(),
+            newest: self.numbered,
             ..Queue::default()
         }
     }
@@ -222,9 +223,9 @@ impl Party {
                 Do::Steer { edit, steering } => {
                     let at = |deck: &Deck, entry: u64| deck.entries.iter().position(|song| song.entry == entry);
                     let did = match steering {
-                        Steering::Clear { keep } => {
+                        Steering::Clear { upto, also } => {
                             let (before, after) = self.deck.entries.split_at(self.deck.at + 1);
-                            let kept: Vec<Track> = after.iter().filter(|song| keep.contains(&song.entry)).cloned().collect();
+                            let kept: Vec<Track> = after.iter().filter(|song| song.entry > upto && !also.contains(&song.entry)).cloned().collect();
                             self.deck.entries = before.iter().cloned().chain(kept).collect();
                             Ok(())
                         }
@@ -887,10 +888,12 @@ fn an_edit_the_player_did_not_make_is_no_request() {
 
 // ----- What is shown -----------------------------------------------------------------------------
 
+/// The host's own paused queue, all of it, stays the host's while nothing plays: not its song,
+/// nor what follows it. Once the music plays, the queue ahead is the guests' to see (J6).
 #[test]
 fn nothing_private_is_in_anything_the_host_sends() {
     let mut party = Party::idle();
-    party.deck.entries = vec![track("Paused")];
+    party.deck.entries = vec![track("Paused"), track("Paused Two"), track("Paused Three")];
     let todo = party.host.player(party.deck.facts(), false, false, party.rig.now);
     party.perform(todo);
     party.start();
@@ -904,10 +907,10 @@ fn nothing_private_is_in_anything_the_host_sends() {
     party.next();
     party.pass(30_000);
     let all = party.sent.concat();
-    for private in ["id-", "Paused", "Private album", "art-", "Title B", "Title C", "Station", "radio.example", "queued", "volume", "device"] {
+    for private in ["id-", "Paused", "Private album", "art-", "Station", "radio.example", "queued", "volume", "device"] {
         assert!(!all.contains(private), "{private}");
     }
-    for public in ["Title A", "Artist A", "Title D", "Title E", r#""state":"radio""#, r#""cover""#] {
+    for public in ["Title A", "Artist A", "Title B", "Title C", "Title D", "Title E", r#""state":"radio""#, r#""cover""#] {
         assert!(all.contains(public), "{public}");
     }
 }
@@ -2141,7 +2144,7 @@ fn a_clear_meant_for_a_replaced_queue_is_changed_and_clears_nothing() {
     assert_eq!(party.ask(&mut sam, clear_at(seen)), Outcome::Changed);
     assert_eq!(party.deck.order(), "D E F");
     // Against what it now shows, it clears.
-    let seen = seen_revision(&mut party, &sam);
+    let seen = shown_to(&mut party, &sam).revision;
     assert_eq!(party.ask(&mut sam, clear_at(seen)), Outcome::Cleared);
     assert_eq!(party.deck.order(), "D");
 }
@@ -2153,10 +2156,11 @@ fn steer(party: &mut Party, guest: &mut Guest, act: guest::Act) -> Outcome {
     party.ask(guest, move |n, welcome| FromGuest::Steer(guest::Steer { n, run: welcome.run, generation: welcome.generation, revision, r#do: act }))
 }
 
-/// The newest view a guest has: what it would press on.
+/// The newest view a guest has: what it would press on. (Read afresh, as the page reads it.)
 fn shown_to(party: &mut Party, guest: &Guest) -> View {
-    party.pass(1_000);
-    party.rig.views(guest.conn).pop().expect("a view")
+    party.pass(1_100);
+    let told = party.rig.say(guest.conn, FromGuest::Read(guest::Read { n: None }));
+    told.into_iter().filter_map(|told| match told { ToGuest::View(view) => Some(view), _ => None }).next_back().expect("a view")
 }
 
 /// Two guests press Skip on the same song: it is skipped once, and the second is told so.

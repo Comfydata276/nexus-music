@@ -128,9 +128,13 @@ fn a_full_stretch_and_every_request_past_it_fit_for_the_guests() {
         view.queue = Upto::new((0..QUEUE_SHOWN).map(|number| app::Entry { entry: handle(number), title: shown(&long), artist: shown(&wide), by: by(number) }).collect()).unwrap();
         view.more = 500;
         view.picks = Upto::new((0..PICKS).map(|number| Pick { pick: handle(200 + number), by: by(number).unwrap(), title: shown(&long), artist: shown(&wide) }).collect()).unwrap();
+        // As the PC sends it: within the host's own size.
+        *view = view.clone().fitted();
     });
+    // (Read for each guest from what was sent to all of them: `views` reads once.)
+    let seen = std::mem::take(&mut rig.seen);
     for guest in &guests {
-        let view = rig.views(guest.conn).pop().expect("a view");
+        let view = told(&seen, guest.conn).into_iter().filter_map(|told| match told { ToGuest::View(view) => Some(view), _ => None }).next_back().expect("a view");
         assert_eq!((view.queue.iter().count(), view.later.iter().count()), (QUEUE_SHOWN, PICKS));
         assert!(view.later.iter().all(|entry| entry.by.is_some() && entry.name.is_some()));
         let told = ToGuest::View(view).encode().unwrap();

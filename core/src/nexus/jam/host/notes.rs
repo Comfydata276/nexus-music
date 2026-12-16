@@ -45,6 +45,8 @@ pub(super) struct Notes {
     actor: Option<u64>,
     /// A clear is being made: the requests that go with it are in its one note.
     clearing: bool,
+    /// A jump or a back is being made: leaving the song is in its own note, not a skip.
+    leaving: bool,
     /// What a guest has done to the song playing that is said once for it.
     once: HashSet<(u64, u64, Noted)>,
 }
@@ -98,6 +100,8 @@ impl Notes {
             && let Some(was) = self.on.take()
             // What the host passes over of its own was never part of the Jam.
             && if was.heard { was.left_ms > SKIPPED_MS || self.actor.is_some() } else { was.note.by.is_some() }
+            // A guest's jump or back is said once, as itself.
+            && !(self.leaving && self.actor.is_some())
         {
             let actor = self.actor;
             self.push(Note { what: Noted::Skipped, actor, ..was.note });
@@ -117,8 +121,9 @@ impl Notes {
 
     /// What changes from now is this guest's doing, until it is said that it is nobody's: the
     /// steering is made. `clearing`: the requests that go are said in the clear's own note.
-    pub(super) fn steering(&mut self, actor: Option<u64>, clearing: bool) {
-        (self.actor, self.clearing) = (actor, clearing && actor.is_some());
+    /// `leaving`: a jump or a back, whose own note says that the song was left.
+    pub(super) fn steering(&mut self, actor: Option<u64>, clearing: bool, leaving: bool) {
+        (self.actor, self.clearing, self.leaving) = (actor, clearing && actor.is_some(), leaving && actor.is_some());
     }
 
     /// What a guest did that is not seen by comparing: a pause, a song played from the queue, a

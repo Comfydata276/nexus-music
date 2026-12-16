@@ -94,6 +94,9 @@ pub struct From {
 pub struct Waiting {
     pub from: From,
     pub change: Change,
+    /// A steer's: the state the guest pressed on. None for an add or a take back, which are
+    /// sent with the newest state the server has.
+    pub revision: Option<u64>,
     pub until: Time,
 }
 
@@ -125,8 +128,8 @@ impl Changes {
         self.waiting.iter().chain(out).filter(|waiting| matches!(waiting.change, Change::Add(_))).count()
     }
 
-    pub fn ask(&mut self, from: From, change: Change, now: Time) {
-        self.waiting.push_back(Waiting { from, change, until: now + CHANGE_WITHIN_MS });
+    pub fn ask(&mut self, from: From, change: Change, revision: Option<u64>, now: Time) {
+        self.waiting.push_back(Waiting { from, change, revision, until: now + CHANGE_WITHIN_MS });
     }
 
     /// Whether one waits that nothing is before.

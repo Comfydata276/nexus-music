@@ -595,12 +595,13 @@ fn a_guests_steering_is_kept_as_theirs() {
     rig.join("Jo");
     rig.kept.clear();
     let did = |what, actor, before, after| Note { what, actor: Some(actor), before, after, ..played(4) };
+    // (Eight go in one record at most.)
     rig.notes(1, vec![
         did(Noted::Paused, 1, None, None), did(Noted::Resumed, 1, None, None), did(Noted::Seeked, 1, None, None),
         did(Noted::Skipped, 1, None, None), did(Noted::Jumped, 1, None, None), did(Noted::WentBack, 1, None, None),
-        did(Noted::Removed, 1, None, None), did(Noted::Moved, 1, Some(3), Some(1)), did(Noted::Cleared, 1, Some(12), None),
-        did(Noted::Shuffle, 1, None, Some(1)), did(Noted::Repeat, 1, None, Some(2)),
+        did(Noted::Removed, 1, None, None), did(Noted::Moved, 1, Some(3), Some(1)),
     ]);
+    rig.notes(9, vec![did(Noted::Cleared, 1, Some(12), None), did(Noted::Shuffle, 1, None, Some(1)), did(Noted::Repeat, 1, None, Some(2))]);
     assert_eq!(read_out(&rig.kept), [
         "Paused A song by 1 for -", "Resumed A song by 1 for -", "Seeked A song by 1 for -", "Skipped A song by 1 for -",
         "Jumped A song by 1 for -", "WentBack A song by 1 for -", "Removed A song by 1 for -", "Moved A song by 1 for - 3>1",
