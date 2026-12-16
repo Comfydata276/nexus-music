@@ -235,7 +235,7 @@ impl Browser {
     async fn add(&mut self, handle: Handle) -> u64 {
         self.n += 1;
         let (n, run, generation) = (self.n, self.me().run, self.me().generation);
-        self.say(&FromGuest::Add(Add { n, run, generation, handle })).await;
+        self.say(&FromGuest::Add(Add { n, run, generation, handle, next: false })).await;
         n
     }
 
@@ -654,7 +654,7 @@ async fn five_seconds_to_join_and_nothing_before_it() {
     let (run, handle) = (started.run, Handle::from_bytes([1; 16]));
     // (A sign of life from one that has not come in has no answer: the next is the next one's.)
     early.say(&FromGuest::Beat(Default::default())).await;
-    for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle })] {
+    for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle, next: false })] {
         early.say(&said).await;
         assert!(matches!(early.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::OutOfOrder), "and no state is told");
     }
@@ -1054,7 +1054,7 @@ async fn a_change_is_asked_of_the_host_once_however_often_it_is_said() {
     host.view.revision += 1;
     host.view.picks = Upto::none();
     let (run, view) = (host.run(), host.view.clone());
-    host.say(&FromHost::Applied(app::Applied { run, op: asked.op, pick: SongId::from_bytes([5; 16]), view })).await;
+    host.say(&FromHost::Applied(app::Applied { run, op: asked.op, pick: Some(SongId::from_bytes([5; 16])), view })).await;
     assert_eq!(back.result(gone).await, Outcome::Withdrawn);
 }
 

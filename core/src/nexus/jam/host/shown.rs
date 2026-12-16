@@ -1,11 +1,12 @@
-//! The state as the guests may know it: the song playing with its measured progress, and their
-//! own requests in order. Nothing else of the queue, the device or the library has a place in
-//! it, so nothing else can be shown by mistake.
+//! The state as the guests may know it: the song playing with its measured progress, their own
+//! requests in order, the first stretch of the queue ahead by its handles, and how the player
+//! goes on. Nothing else of the device or the library has a place in it, so nothing else can be
+//! shown by mistake.
 
 use super::requests::{Queue, Request};
 use crate::link::host::{Authority, Rule};
 use crate::nexus::jam::Time;
-use crate::nexus::jam::app::{HostView, Mode, Now, Pick, Playing};
+use crate::nexus::jam::app::{Entry, HostView, Mode, Now, Pick, Playing, Repeat};
 use crate::nexus::jam::form::Upto;
 use crate::nexus::jam::ids::SongId;
 use crate::nexus::jam::text::Shown;
@@ -64,6 +65,17 @@ pub(super) struct Face {
     /// `age_ms` is left at nothing here.
     pub now: Option<Now>,
     pub picks: Vec<Pick>,
+    pub ahead: Ahead,
+}
+
+/// The queue ahead as the guests are shown it, and whether they may steer it.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub(super) struct Ahead {
+    pub queue: Vec<Entry>,
+    pub more: u64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub steer: bool,
 }
 
 pub(super) fn state(queue: &Queue, seat: Seat, wants: bool, changing: bool) -> Playing {
@@ -87,8 +99,10 @@ pub(super) fn mode(state: Playing) -> Option<Mode> {
 }
 
 impl Face {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new<'a>(
         state: Playing, queue: &Queue, song: Option<SongId>, by: Option<u64>, measure: &Measure, waiting: impl Iterator<Item = &'a Request>, credit: impl Fn(u64) -> bool,
+        mut ahead: Ahead,
     ) -> Self {
         let now = queue.now.as_ref().filter(|_| state == Playing::Playing).zip(song).map(|(now, song)| Now {
             song,
@@ -106,17 +120,34 @@ impl Face {
             title: Shown::new(&request.song.title),
             artist: Shown::new(request.song.artist_label()),
         }).collect();
-        Self { state, now, picks }
+        for entry in &mut ahead.queue {
+            entry.by = entry.by.filter(|by| credit(*by));
+        }
+        Self { state, now, picks, ahead }
     }
 
     /// Whether the guests would be shown the same, progress aside.
     pub(super) fn same(&self, other: &Self) -> bool {
         let still = |face: &Self| face.now.clone().map(|now| Now { position_ms: 0, sounding: false, ..now });
-        (self.state, &self.picks, still(self)) == (other.state, &other.picks, still(other))
+        (self.state, &self.picks, &self.ahead, still(self)) == (other.state, &other.picks, &other.ahead, still(other))
     }
 
     pub(super) fn view(self, revision: u64, library: u64, search: bool, measure: &Measure, now: Time) -> HostView {
-        let mut view = HostView { revision, clock: now, library, search, state: self.state, now: self.now, picks: Upto::new(self.picks).unwrap_or_else(Upto::none) };
+        let Ahead { queue, more, shuffle, repeat, steer } = self.ahead;
+        let mut view = HostView {
+            revision,
+            clock: now,
+            library,
+            search,
+            state: self.state,
+            now: self.now,
+            picks: Upto::new(self.picks).unwrap_or_else(Upto::none),
+            queue: Upto::new(queue).unwrap_or_else(Upto::none),
+            more,
+            shuffle,
+            repeat,
+            steer,
+        };
         if let Some(song) = &mut view.now {
             song.age_ms = now.saturating_sub(measure.at);
         }

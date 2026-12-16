@@ -108,7 +108,7 @@ fn names_of_people_long_gone_are_let_go() {
         rig.seen.clear();
     }
     let guest = rig.join("Last");
-    assert_eq!(rig.views(guest.conn).pop().unwrap().picks[0].name.as_ref().unwrap().as_str(), "Keeper");
+    assert_eq!(rig.views(guest.conn).pop().unwrap().later[0].name.as_ref().unwrap().as_str(), "Keeper");
     assert!(rig.hall.names_kept() <= NAMES_KEPT + 1);
 
     // One whose name was let go, and whose song comes back: the whole state is shown, the
@@ -124,8 +124,8 @@ fn names_of_people_long_gone_are_let_go() {
     let view = rig.views(guest.conn).pop().expect("a view");
     let now = view.now.as_ref().expect("the song");
     assert_eq!((view.state, now.by, &now.name), (State::Playing, Some(2), &None));
-    let picks: Vec<_> = view.picks.iter().map(|pick| (pick.by, pick.name.as_ref().map(|name| name.as_str()))).collect();
-    assert_eq!(picks, [(1, Some("Keeper")), (3, None)]);
+    let picks: Vec<_> = view.later.iter().map(|pick| (pick.by, pick.name.as_ref().map(|name| name.as_str()))).collect();
+    assert_eq!(picks, [(Some(1), Some("Keeper")), (Some(3), None)]);
     let told = ToGuest::View(view).encode().unwrap();
     assert!(ToGuest::read(told.bytes()).is_ok());
 }
@@ -163,7 +163,7 @@ fn a_credit_that_is_nobodys_is_answered() {
     rig.seen.clear();
     rig.add(&mut sam, 1);
     let apply = rig.applies().pop().unwrap();
-    rig.host(FromHost::Applied(app::Applied { run: rig.run, op: apply.op, pick: song(8), view: view.clone() }));
+    rig.host(FromHost::Applied(app::Applied { run: rig.run, op: apply.op, pick: Some(song(8)), view: view.clone() }));
     assert_eq!(noes_to_host(&rig.seen), [(None, app::Why::NoOne)]);
     assert_eq!(outcomes(&told(&rig.seen, sam.conn)), [Outcome::Unknown]);
     // And coming back with one is refused before anything is changed.
@@ -228,7 +228,7 @@ fn whatever_happens_the_bounds_hold() {
                     let apply = open.swap_remove(index);
                     rig.do_it(&apply);
                     let (run, view) = (rig.run, rig.view.clone());
-                    rig.host(FromHost::Applied(app::Applied { run, op: apply.op, pick: song(1), view }));
+                    rig.host(FromHost::Applied(app::Applied { run, op: apply.op, pick: Some(song(1)), view }));
                 },
                 10 | 11 => if let Some(query) = queries.pop() {
                     let found = Upto::new((1..4).map(|number| Song { handle: handle(number), title: shown("x"), artist: shown("y") }).collect());

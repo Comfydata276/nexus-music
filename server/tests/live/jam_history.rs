@@ -99,7 +99,7 @@ async fn written(rig: &Rig) {
 }
 
 fn note(what: Noted, number: u8, by: Option<u64>) -> Note {
-    Note { what, pick: SongId::from_bytes([number; 16]), song: None, title: shown("River"), artist: shown("A band"), by, before: None, after: None }
+    Note { what, pick: SongId::from_bytes([number; 16]), song: None, title: shown("River"), artist: shown("A band"), by, actor: None, before: None, after: None }
 }
 
 async fn notes(host: &mut JamHost, n: u64, notes: Vec<Note>) {

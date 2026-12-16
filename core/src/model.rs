@@ -69,6 +69,11 @@ pub struct Song {
     /// (`nexus::jam::host`). 0 for every other. Never saved or sent.
     #[serde(skip)]
     pub request: u64,
+    /// Set (by this app) on every queue entry while a Jam is on: a number of its own for that
+    /// entry, which moves with it, by which the guests steer (`nexus::jam::host`). 0 for none.
+    /// Never saved or sent.
+    #[serde(skip)]
+    pub entry: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]

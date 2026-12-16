@@ -6,6 +6,7 @@ mod history;
 mod host;
 mod limits;
 mod runs;
+mod steering;
 
 use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, Song, ToHost, Unsent, WhyNot};
 use super::form::Upto;
@@ -85,7 +86,10 @@ fn seat(device: u64, act: u64, sounding: bool) -> Seat {
 }
 
 fn waiting_view() -> HostView {
-    HostView { revision: 1, clock: 1_000, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none() }
+    HostView {
+        revision: 1, clock: 1_000, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none(),
+        queue: Upto::none(), more: 0, shuffle: false, repeat: app::Repeat::Off, steer: true,
+    }
 }
 
 fn playing(number: u8) -> Option<app::Now> {
@@ -257,7 +261,7 @@ impl Rig {
     fn add(&mut self, guest: &mut Guest, number: u8) -> Vec<ToGuest> {
         guest.n += 1;
         let (run, generation) = (guest.welcome.run, guest.welcome.generation);
-        self.say(guest.conn, FromGuest::Add(guest::Add { n: guest.n, run, generation, handle: handle(number) }))
+        self.say(guest.conn, FromGuest::Add(guest::Add { n: guest.n, run, generation, handle: handle(number), next: false }))
     }
 
     fn withdraw(&mut self, guest: &mut Guest, pick: SongId) -> Vec<ToGuest> {
@@ -284,12 +288,14 @@ impl Rig {
                 let mut picks = self.view.picks.to_vec();
                 picks.push(Pick { pick, by: apply.participant, title: shown("Found"), artist: shown("Band") });
                 self.view.picks = Upto::new(picks).unwrap();
-                pick
+                Some(pick)
             }
             Change::Withdraw(gone) => {
                 self.view.picks = Upto::new(self.view.picks.iter().filter(|pick| pick.pick != gone.pick).cloned().collect()).unwrap();
-                gone.pick
+                Some(gone.pick)
             }
+            // A guest's steering: done, and nothing of it shown here but a new state.
+            _ => None,
         };
         self.view.revision += 1;
         self.view.clock = self.now;

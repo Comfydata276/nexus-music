@@ -50,7 +50,10 @@ pub(super) fn shown(text: &str) -> Shown {
 }
 
 fn waiting() -> HostView {
-    HostView { revision: 1, clock: 10, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none() }
+    HostView {
+        revision: 1, clock: 10, library: 1, search: true, state: Playing::Waiting, now: None, picks: Upto::none(),
+        queue: Upto::none(), more: 0, shuffle: false, repeat: nexus_core::nexus::jam::app::Repeat::Off, steer: true,
+    }
 }
 
 pub(super) fn now_playing(number: u8) -> Option<Now> {
@@ -205,7 +208,7 @@ impl Guest {
         let run = host.run();
         host.say(&FromHost::Matches(Matches { run, query, library: 1, found })).await;
         while !matches!(self.told().await, ToGuest::Matches(_)) {}
-        self.line.say(FromGuest::Add(Add { n, run, generation: self.welcome.generation, handle }));
+        self.line.say(FromGuest::Add(Add { n, run, generation: self.welcome.generation, handle, next: false }));
         loop {
             if let ToHost::Apply(apply) = host.told().await {
                 return apply;
@@ -425,7 +428,7 @@ async fn an_end_takes_back_what_was_on_its_way_to_the_host() {
     // After the word that it is done, nothing more of it.
     while !matches!(host.told().await, ToHost::Done(_)) {}
     assert!(!host.has_one().await);
-    let late = FromHost::Applied(Applied { run, op: 1, pick: SongId::from_bytes([5; 16]), view: HostView { revision: 9, ..waiting() } });
+    let late = FromHost::Applied(Applied { run, op: 1, pick: Some(SongId::from_bytes([5; 16])), view: HostView { revision: 9, ..waiting() } });
     assert!(matches!(host.ask(late).await, ToHost::No(no) if no.why == Why::NoJam));
 }
 

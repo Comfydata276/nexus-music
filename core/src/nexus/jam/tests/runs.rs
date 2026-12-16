@@ -20,18 +20,18 @@ fn a_jam_starts_in_silence_and_goes_on_into_the_first_song() {
     assert_eq!((jam.run, jam.grant, jam.generation, jam.revision, jam.lasts_ms, jam.quiet_ms), (rig.run, 1, 1, 1, LASTS_MS, Some(QUIET_MS)));
     let mut guest = rig.join("Sam");
     let view = rig.views(guest.conn).pop().unwrap();
-    assert_eq!((view.state, view.open, view.here, view.now.is_none(), view.picks.len()), (State::Waiting, true, 1, true, 0));
+    assert_eq!((view.state, view.open, view.here, view.now.is_none(), view.later.len()), (State::Waiting, true, 1, true, 0));
 
     let pick = rig.pick(&mut guest, 1);
     let view = rig.views(guest.conn).pop().unwrap();
-    assert_eq!((view.state, view.picks[0].pick, view.picks[0].name.as_ref().unwrap().as_str()), (State::Waiting, pick, "Sam"));
+    assert_eq!((view.state, view.later[0].entry, view.later[0].name.as_ref().unwrap().as_str()), (State::Waiting, pick, "Sam"));
 
     // The first song: the device takes the seat, then says what plays.
     rig.fact(Fact::Seat(Some(seat(1, 1, true))));
     assert_eq!(rig.views(guest.conn).pop().unwrap().state, State::Changing);
     rig.publish(|view| (view.state, view.now, view.picks) = (Playing::Playing, playing(9), view.picks.clone()));
     let view = rig.views(guest.conn).pop().unwrap();
-    assert_eq!((view.state, view.open, view.now.unwrap().ago_ms, view.picks[0].pick), (State::Playing, true, 5, pick));
+    assert_eq!((view.state, view.open, view.now.unwrap().ago_ms, view.later[0].entry), (State::Playing, true, 5, pick));
     let ToHost::Mine(mine) = rig.ask(rig.who, FromHost::Read(app::Ask { ask: 4 })) else { panic!() };
     assert_eq!(mine.jam.unwrap().quiet_ms, None);
 }
@@ -181,7 +181,7 @@ fn an_end_is_final_before_anybody_is_told() {
     rig.start(rig.who, waiting_view()).unwrap();
     rig.seen.clear();
     rig.view.revision += 1;
-    let applied = FromHost::Applied(app::Applied { run: rig.run, op: applies[0].op, pick: song(1), view: rig.view.clone() });
+    let applied = FromHost::Applied(app::Applied { run: rig.run, op: applies[0].op, pick: Some(song(1)), view: rig.view.clone() });
     assert!(matches!(rig.ask(rig.who, applied), ToHost::No(no) if no.ask.is_none() && no.why == app::Why::NoJam));
     assert!(rig.add(&mut first, 1).is_empty() && rig.seen.iter().all(|effect| matches!(effect, Effect::Host { .. })));
 }
@@ -407,7 +407,7 @@ fn a_new_link_sends_everyone_home_and_keeps_the_music() {
     let next = rig.join("Sam");
     assert_eq!((next.welcome.name.as_str(), next.welcome.generation, next.welcome.participant), ("Sam (2)", 2, 2));
     let view = rig.views(next.conn).pop().unwrap();
-    assert_eq!((view.generation, view.picks[0].pick, view.picks[0].name.as_ref().unwrap().as_str()), (2, pick, "Sam"));
+    assert_eq!((view.generation, view.later[0].entry, view.later[0].name.as_ref().unwrap().as_str()), (2, pick, "Sam"));
 }
 
 #[test]
@@ -544,7 +544,7 @@ fn a_change_out_when_the_line_goes_is_done_at_most_once() {
         for again in [false, true] {
             let (run, view) = (rig.run, rig.view.clone());
             let answer = if done {
-                FromHost::Applied(app::Applied { run, op: first.op, pick: song(9), view })
+                FromHost::Applied(app::Applied { run, op: first.op, pick: Some(song(9)), view })
             } else {
                 FromHost::Refused(app::Refused { run, op: first.op, why: WhyNot::Expired, view: None })
             };
@@ -555,7 +555,7 @@ fn a_change_out_when_the_line_goes_is_done_at_most_once() {
         }
         // Pressed again by its number, it is what it was; and the next has the next number.
         let (run, generation) = (rig.run, sam.welcome.generation);
-        let repeat = rig.say(sam.conn, FromGuest::Add(guest::Add { n: 1, run, generation, handle: handle(1) }));
+        let repeat = rig.say(sam.conn, FromGuest::Add(guest::Add { n: 1, run, generation, handle: handle(1), next: false }));
         assert_eq!(outcomes(&repeat), [if done { Outcome::Added } else { Outcome::Changed }]);
         assert_eq!(rig.applies().len(), 0);
         rig.pass(6_000, true);

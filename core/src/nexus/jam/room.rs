@@ -15,7 +15,7 @@ use super::seat::{Fact, Grant, Moved, Seat};
 use super::text::{Label, Query};
 use super::Time;
 use crate::nexus::account::AccountId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub(super) struct Member {
     pub proof: Digest,
@@ -31,6 +31,8 @@ pub(super) struct Member {
     numbers: Numbers,
     last_search: u64,
     changes: Bucket,
+    /// Play, pause, skip, back, jump and seek.
+    steers: Bucket,
     searches: Window,
     sets: Sets,
     read_at: Option<Time>,
@@ -46,6 +48,7 @@ impl Member {
             numbers: Numbers::default(),
             last_search: 0,
             changes: Bucket::new(MEMBER_CHANGES_PER_MINUTE, MEMBER_CHANGES_AT_ONCE, now),
+            steers: Bucket::new(MEMBER_STEERS_PER_MINUTE, MEMBER_STEERS_AT_ONCE, now),
             searches: Window::new(MEMBER_SEARCHES_PER_MINUTE, MINUTE),
             sets: Sets::default(),
             read_at: None,
@@ -78,6 +81,9 @@ pub(super) struct Room {
     changes: Changes,
     searches: Searches,
     changes_rate: Window,
+    /// Skip, back and jump over all the guests, and clears.
+    skips_rate: Window,
+    clears_rate: Window,
     searches_rate: Window,
     /// What the host has been asked in the last second.
     asked: Window,
@@ -132,6 +138,8 @@ impl Room {
             changes: Changes::default(),
             searches: Searches::default(),
             changes_rate: Window::new(CHANGES_PER_MINUTE, MINUTE),
+            skips_rate: Window::new(SKIPS_PER_MINUTE, MINUTE),
+            clears_rate: Window::new(CLEARS_PER_MINUTE, MINUTE),
             searches_rate: Window::new(SEARCHES_PER_MINUTE, MINUTE),
             asked: Window::new(HOST_ASKED_PER_SECOND, 1_000),
             shown: 0,
@@ -180,20 +188,30 @@ impl Room {
         let (state, open) = self.showing(now);
         let name = |by: u64| self.credits.get(&by).cloned();
         let playing = self.view.now.as_ref().filter(|_| state == State::Playing);
-        let picks = self.view.picks.iter().map(|pick| guest::Pick {
-            pick: pick.pick,
-            by: pick.by,
-            name: name(pick.by),
+        let queue = self.view.queue.iter().map(|entry| guest::Entry {
+            entry: entry.entry,
+            title: entry.title.clone(),
+            artist: entry.artist.clone(),
+            by: entry.by,
+            name: entry.by.and_then(name),
+        }).collect();
+        // The requests that wait past the stretch shown, in the order the host gives them.
+        let shown: HashSet<SongId> = self.view.queue.iter().map(|entry| entry.entry).chain(self.view.now.iter().map(|now| now.song)).collect();
+        let later = self.view.picks.iter().filter(|pick| !shown.contains(&pick.pick)).map(|pick| guest::Entry {
+            entry: pick.pick,
             title: pick.title.clone(),
             artist: pick.artist.clone(),
+            by: Some(pick.by),
+            name: name(pick.by),
         }).collect();
-        guest::View {
             run: self.run,
             generation: self.generation,
             n: self.shown,
+            revision: self.view.revision,
             state,
             open,
             search: self.view.search,
+            steer: self.view.steer,
             here: self.members.values().filter(|member| member.conn.is_some()).count() as u64,
             people: Upto::new(self.members.iter().filter(|(_, member)| member.conn.is_some()).filter_map(|(participant, _)| {
                 Some(guest::Person { participant: *participant, name: name(*participant)? })
@@ -209,7 +227,11 @@ impl Room {
                 by: song.by,
                 name: song.by.and_then(name),
             }),
-            picks: Upto::new(picks).unwrap_or_else(Upto::none),
+            queue: Upto::new(queue).unwrap_or_else(Upto::none),
+            more: self.view.more,
+            later: Upto::new(later).unwrap_or_else(Upto::none),
+            shuffle: self.view.shuffle,
+            repeat: self.view.repeat,
         }.fitted()
     }
 
@@ -379,16 +401,23 @@ impl Room {
         let Some((out, _)) = self.changes.answered(applied.op) else { return };
         let from = out.waiting.from;
         let view = &applied.view;
-        let there = view.picks.iter().any(|pick| pick.pick == applied.pick && pick.by == from.participant);
+        let pick = applied.pick;
+        let there = pick.is_some_and(|pick| view.picks.iter().any(|waiting| waiting.pick == pick && waiting.by == from.participant));
         let outcome = match &out.waiting.change {
-            Change::Add(_) if there || view.now.as_ref().is_some_and(|now| now.song == applied.pick) => Outcome::Added,
-            Change::Withdraw(gone) if gone.pick == applied.pick && !view.picks.iter().any(|pick| pick.pick == gone.pick) => Outcome::Withdrawn,
-            // It says done, and its own list says otherwise.
-            _ => Outcome::Unknown,
+            Change::Add(_) if there || pick.is_some_and(|pick| view.now.as_ref().is_some_and(|now| now.song == pick)) => Outcome::Added,
+            Change::Withdraw(gone) if pick == Some(gone.pick) && !view.picks.iter().any(|waiting| waiting.pick == gone.pick) => Outcome::Withdrawn,
+            Change::Add(_) | Change::Withdraw(_) => Outcome::Unknown,
+            // What the player did is the host's to say: the state shows it.
+            _ if pick.is_some() => Outcome::Unknown,
+            Change::Move(_) => Outcome::Moved,
+            Change::Remove(_) => Outcome::Removed,
+            Change::Clear(_) => Outcome::Cleared,
+            Change::Skip(_) => Outcome::Skipped,
+            _ => Outcome::Done,
         };
-        if outcome == Outcome::Withdrawn {
-            let gone = self.view.picks.iter().find(|pick| pick.pick == applied.pick).map(|pick| (pick.title.clone(), pick.artist.clone()));
-            self.keep(turn, |history| history.withdrawn(applied.pick, from.participant, gone));
+        if outcome == Outcome::Withdrawn && let Some(pick) = pick {
+            let gone = self.view.picks.iter().find(|waiting| waiting.pick == pick).map(|waiting| (waiting.title.clone(), waiting.artist.clone()));
+            self.keep(turn, |history| history.withdrawn(pick, from.participant, gone));
         }
         // The state first, so that the guest's list already has it when it is told.
         if self.absorb(turn, applied.view) {
@@ -627,9 +656,10 @@ impl Room {
         let Some(from) = self.number(turn, conn, participant, n) else { return };
         let now = turn.now;
         let (state, open) = self.showing(now);
+        let transport = asked.transport();
         let refuse = 'checks: {
             let Some(member) = self.members.get_mut(&participant) else { return };
-            if !member.changes.open(now) {
+            if !if transport { member.steers.open(now) } else { member.changes.open(now) } {
                 break 'checks Outcome::TooFast;
             }
             if run != self.run || generation != self.generation {
@@ -645,14 +675,27 @@ impl Room {
                 Ok(change) => change,
                 Err(outcome) => break 'checks outcome,
             };
+            // A Jam's own shares of skips and clears, whoever presses: ten skips a second are not
+            // ten skips.
+            let skips = matches!(change, Change::Skip(_) | Change::Back(_) | Change::Jump(_));
+            let clears = matches!(change, Change::Clear(_));
+            if skips && !self.skips_rate.open(now) || clears && !self.clears_rate.open(now) {
+                break 'checks Outcome::TooFast;
+            }
             // Counted last, so that what is refused spends nobody's share, its own included.
             if !self.changes_rate.open(now) || !counters.changes.take(now) {
                 break 'checks Outcome::Busy;
             }
             self.changes_rate.take(now);
+            if skips {
+                self.skips_rate.take(now);
+            }
+            if clears {
+                self.clears_rate.take(now);
+            }
             self.changes.ask(from, change, now);
             if let Some(member) = self.members.get_mut(&participant) {
-                member.changes.take(now);
+                if transport { member.steers.take(now) } else { member.changes.take(now) };
                 member.numbers.wait(n);
             }
             turn.guest(conn, ToGuest::Pending(guest::Number { n }));
@@ -663,8 +706,12 @@ impl Room {
 
     /// Whether the change can still be made, as far as the server can know.
     fn fit_change(&mut self, participant: u64, asked: Asked, now: Time) -> Result<Change, Outcome> {
+        if asked.steers() && !self.view.steer {
+            return Err(Outcome::NotAllowed);
+        }
         match asked {
-            Asked::Add(handle) => {
+            Asked::Steer(change) => self.fit_steer(change),
+            Asked::Add(handle, next) => {
                 let library = self.view.library;
                 let set = self.members.get_mut(&participant).and_then(|member| member.sets.with(handle, library, now)).ok_or(Outcome::SearchAgain)?;
                 let query = set.query;
@@ -675,7 +722,7 @@ impl Room {
                 if self.view.picks.len() + self.changes.adds() >= PICKS {
                     return Err(Outcome::Full);
                 }
-                Ok(Change::Add(app::AddSong { handle, query, library }))
+                Ok(Change::Add(app::AddSong { handle, query, library, next }))
             }
             Asked::Withdraw(pick) => {
                 if self.view.now.as_ref().is_some_and(|now| now.song == pick) {
@@ -690,13 +737,56 @@ impl Room {
         }
     }
 
+    /// Whether steering can be done, as far as the server can know: what it names is shown still.
+    /// The host asks again of its player, which alone knows for sure.
+    fn fit_steer(&self, change: Change) -> Result<Change, Outcome> {
+        let view = &self.view;
+        let playing = view.now.as_ref().map(|now| now.song);
+        // (In the stretch shown, or among the requests shown after it.)
+        let ahead = |entry: SongId| view.queue.iter().any(|shown| shown.entry == entry) || view.picks.iter().any(|pick| pick.pick == entry);
+        let radio = view.state == Playing::Radio;
+        match &change {
+            // A station plays and pauses as any song; nothing else of it can be steered.
+            Change::Play(on) | Change::Pause(on) => {
+                let fits = match on.song {
+                    None => radio || view.state == Playing::Waiting,
+                    Some(song) => playing == Some(song),
+                };
+                if !fits {
+                    return Err(Outcome::Changed);
+                }
+            }
+            _ if radio => return Err(Outcome::Radio),
+            Change::Skip(on) | Change::Back(on) => if on.song.is_none() || on.song != playing {
+                return Err(Outcome::Already);
+            },
+            Change::Seek(seek) => if Some(seek.song) != playing || view.now.as_ref().is_some_and(|now| seek.to_ms > now.duration_ms) {
+                return Err(Outcome::Changed);
+            },
+            Change::Remove(gone) if Some(gone.entry) == playing => return Err(Outcome::Playing),
+            Change::Jump(on) | Change::Remove(on) => if !ahead(on.entry) {
+                return Err(Outcome::Gone);
+            },
+            Change::Move(to) => if !ahead(to.entry) || to.after.is_some_and(|after| !ahead(after)) {
+                return Err(Outcome::Gone);
+            },
+            Change::Clear(clear) => if clear.revision > view.revision {
+                return Err(Outcome::Changed);
+            },
+            Change::Shuffle(_) | Change::Repeat(_) => {}
+            Change::Add(_) | Change::Withdraw(_) => return Err(Outcome::Changed),
+        }
+        Ok(change)
+    }
+
     /// Send the next change that can still be made, if none is out and the host has been asked
     /// little enough.
     fn pump(&mut self, turn: &mut Turn<'_>) {
         while self.asked.open(turn.now) && let Some(Waiting { from, change, until }) = self.changes.next() {
             let asked = match &change {
-                Change::Add(add) => Asked::Add(add.handle),
+                Change::Add(add) => Asked::Add(add.handle, add.next),
                 Change::Withdraw(withdraw) => Asked::Withdraw(withdraw.pick),
+                steer => Asked::Steer(steer.clone()),
             };
             let name = self.credits.get(&from.participant).cloned();
             match (self.fit_change(from.participant, asked, turn.now), name) {
@@ -824,10 +914,44 @@ impl Room {
 }
 
 /// What a guest asked for, before it is matched to anything.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Asked {
-    Add(Handle),
+    /// `next`: before everything ahead.
+    Add(Handle, bool),
     Withdraw(SongId),
+    /// As it will be sent, but for whether it still fits.
+    Steer(Change),
+}
+
+impl Asked {
+    pub fn of(act: guest::Act, revision: u64) -> Self {
+        use guest::Act;
+        Self::Steer(match act {
+            Act::Play(on) => Change::Play(on),
+            Act::Pause(on) => Change::Pause(on),
+            Act::Skip(on) => Change::Skip(on),
+            Act::Back(on) => Change::Back(on),
+            Act::Seek(to) => Change::Seek(to),
+            Act::Jump(on) => Change::Jump(on),
+            Act::Remove(on) => Change::Remove(on),
+            Act::Move(to) => Change::Move(to),
+            Act::Clear(_) => Change::Clear(app::ClearTo { revision }),
+            Act::Shuffle(on) => Change::Shuffle(on),
+            Act::Repeat(to) => Change::Repeat(to),
+        })
+    }
+
+    fn steers(&self) -> bool {
+        match self {
+            Self::Add(_, next) => *next,
+            Self::Withdraw(_) => false,
+            Self::Steer(_) => true,
+        }
+    }
+
+    fn transport(&self) -> bool {
+        matches!(self, Self::Steer(change) if change.transport())
+    }
 }
 
 fn closed(state: State) -> Outcome {
@@ -835,5 +959,5 @@ fn closed(state: State) -> Outcome {
 }
 
 fn credits(view: &HostView) -> impl Iterator<Item = u64> + '_ {
-    view.now.iter().filter_map(|now| now.by).chain(view.picks.iter().map(|pick| pick.by))
+    view.now.iter().filter_map(|now| now.by).chain(view.picks.iter().map(|pick| pick.by)).chain(view.queue.iter().filter_map(|entry| entry.by))
 }

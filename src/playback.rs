@@ -1368,8 +1368,8 @@ impl Controller {
             self.track_changed();
             return;
         }
-        // A song queued by hand is the person's, wherever it was taken from.
-        let songs = songs.into_iter().map(|song| Song { request: 0, ..song }).collect();
+        // A song queued by hand is the person's, wherever it was taken from, and a new entry.
+        let songs = songs.into_iter().map(|song| Song { request: 0, entry: 0, ..song }).collect();
         self.playback.borrow_mut().queue_up(songs, play_next);
         self.next_changed();
     }

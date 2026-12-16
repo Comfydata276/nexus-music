@@ -8,7 +8,7 @@
 //! waits no more, and is still known as that guest's if it plays.
 
 use crate::model::Song;
-use crate::nexus::jam::app::WhyNot;
+use crate::nexus::jam::app::{Repeat, WhyNot};
 use crate::nexus::jam::ids::SongId;
 use crate::nexus::jam::limits::{MEMBER_PICKS, NAMES_KEPT, PICKS};
 use std::collections::{HashSet, VecDeque};
@@ -29,7 +29,12 @@ pub struct Current {
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Ahead {
     pub mark: Mark,
+    /// A number of the app's own for this entry, which moves with it and is never another's:
+    /// what a guest steers by. 0: it has none, and cannot be steered.
+    pub entry: u64,
     pub id: String,
+    pub title: String,
+    pub artist: String,
     /// Queued by hand: among those that go before the rest of the list.
     pub queued: bool,
 }
@@ -38,8 +43,13 @@ pub struct Ahead {
 #[derive(Clone, Default)]
 pub struct Queue {
     pub now: Option<Current>,
-    /// In the order they will play. Those neither marked nor queued by hand may be left out.
+    /// In the order they will play: every one queued by hand or marked, and at least the first
+    /// that the guests are shown of the rest.
     pub ahead: Vec<Ahead>,
+    /// How many follow those in `ahead`.
+    pub more: u64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 #[derive(Clone)]
@@ -140,12 +150,13 @@ impl Requests {
         if all >= PICKS || own >= MEMBER_PICKS { Err(WhyNot::Full) } else { Ok(()) }
     }
 
-    /// A request made, and held. Its song is marked as the entry it will be.
-    pub(super) fn add(&mut self, queue: &Queue, pick: SongId, by: u64, song: Song) -> Mark {
+    /// A request made, and held: last of those held, or with `next` first. Its song is marked
+    /// as the entry it will be.
+    pub(super) fn add(&mut self, queue: &Queue, pick: SongId, by: u64, song: Song, next: bool) -> Mark {
         self.last += 1;
         let mark = self.last;
         self.known.push_back(Request { mark, pick, by, song: Song { request: mark, queued: true, ..song }, over: false });
-        self.held.push(mark);
+        if next { self.held.insert(0, mark) } else { self.held.push(mark) }
         while self.known.len() > NAMES_KEPT {
             let waits: HashSet<Mark> = self.waiting(queue, true).map(|request| request.mark).collect();
             let Some(at) = self.known.iter().position(|request| !waits.contains(&request.mark)) else { break };
@@ -162,6 +173,23 @@ impl Requests {
 
     pub(super) fn is_held(&self, mark: Mark) -> bool {
         self.held.contains(&mark)
+    }
+
+    /// Move a held one to go after another held one, or first.
+    pub(super) fn move_held(&mut self, mark: Mark, after: Option<Mark>) -> bool {
+        let there = after.is_none_or(|after| after != mark && self.held.contains(&after));
+        if !there || !self.held.contains(&mark) {
+            return false;
+        }
+        self.held.retain(|held| *held != mark);
+        let at = after.and_then(|after| self.held.iter().position(|held| *held == after)).map_or(0, |at| at + 1);
+        self.held.insert(at, mark);
+        true
+    }
+
+    /// The marks of those held, in order.
+    pub(super) fn held_marks(&self) -> Vec<Mark> {
+        self.held.clone()
     }
 
     /// The songs waiting in no queue, to go behind what the host has queued by hand.

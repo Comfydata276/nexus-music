@@ -231,7 +231,12 @@ impl Controller {
             ahead: pb.order.iter().skip(pb.cursor + 1).enumerate()
                 .filter_map(|(place, &entry)| Some((place < queued, pb.queue.get(entry)?)))
                 .filter(|(queued, song)| *queued || song.request != 0)
-                .map(|(queued, song)| Ahead { mark: song.request, id: song.id.clone(), queued }).collect(),
+                .map(|(queued, song)| Ahead {
+                    mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(), queued,
+                }).collect(),
+            // (The entries' numbers, the rest of the queue, shuffle and repeat are J6's PC slice:
+            // until then no entry has a number, and the guests are shown the requests alone.)
+            ..Queue::default()
         }
     }
 
@@ -286,14 +291,19 @@ impl Controller {
 
     pub(crate) fn jam_do(self: &Rc<Self>, what: Do) {
         match what {
-            Do::Queue { edit, songs } => self.jam_edit(edit, |ctl| {
+            Do::Queue { edit, songs, next } => self.jam_edit(edit, |ctl| {
                 if ctl.playback.borrow().current().is_none() {
                     return Err(WhyNot::Unavailable);
+                }
+                // (J6 slice 3 makes "play next" and the guests' steering at the player.)
+                if next {
+                    return Err(WhyNot::NotAllowed);
                 }
                 ctl.came_in(Who::Guest, What::Playing);
                 ctl.guest_changes_next(|pb| pb.queue_up(songs.clone(), false));
                 Ok(())
             }),
+            Do::Steer { edit, .. } => self.jam_edit(edit, |_| Err(WhyNot::NotAllowed)),
             Do::Take { edit, mark } => self.jam_edit(edit, |ctl| {
                 if entry_ahead(&ctl.playback.borrow(), mark).is_none() {
                     return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone);
@@ -645,7 +655,7 @@ mod tests {
             }));
             let said = self.pass(1_300);
             let matches = said.iter().find_map(|word| if let FromHost::Matches(it) = word { Some(it) } else { None }).expect("an answer");
-            Change::Add(AddSong { handle: matches.found.as_ref().expect("searched")[0].handle, query: self.op, library: matches.library })
+            Change::Add(AddSong { handle: matches.found.as_ref().expect("searched")[0].handle, query: self.op, library: matches.library, next: false })
         }
 
         fn adds(&mut self, id: &str) -> Result<SongId, WhyNot> {

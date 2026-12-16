@@ -156,7 +156,7 @@ fn a_jam_that_is_not_recorded_leaves_nothing_and_says_nothing_more() {
 }
 
 fn played(number: u8) -> Note {
-    Note { what: Noted::Played, pick: song(number), song: None, title: shown("A song"), artist: shown("A band"), by: None, before: None, after: None }
+    Note { what: Noted::Played, pick: song(number), song: None, title: shown("A song"), artist: shown("A band"), by: None, actor: None, before: None, after: None }
 }
 
 impl Rig {
@@ -585,4 +585,33 @@ fn a_history_takes_no_room_on_the_line() {
     let ((plain, none), (recorded, some)) = (busiest(false), busiest(true));
     assert!(none == 0 && some > 60, "{some}");
     assert!(recorded <= plain, "{recorded:?} and {plain:?} without");
+}
+
+/// J6: what a guest steered is kept as that guest's doing, under its own word; one said to be
+/// done by a guest there never was is left out, and the history says it is not whole.
+#[test]
+fn a_guests_steering_is_kept_as_theirs() {
+    let mut rig = Rig::recorded();
+    rig.join("Jo");
+    rig.kept.clear();
+    let did = |what, actor, before, after| Note { what, actor: Some(actor), before, after, ..played(4) };
+    rig.notes(1, vec![
+        did(Noted::Paused, 1, None, None), did(Noted::Resumed, 1, None, None), did(Noted::Seeked, 1, None, None),
+        did(Noted::Skipped, 1, None, None), did(Noted::Jumped, 1, None, None), did(Noted::WentBack, 1, None, None),
+        did(Noted::Removed, 1, None, None), did(Noted::Moved, 1, Some(3), Some(1)), did(Noted::Cleared, 1, Some(12), None),
+        did(Noted::Shuffle, 1, None, Some(1)), did(Noted::Repeat, 1, None, Some(2)),
+    ]);
+    assert_eq!(read_out(&rig.kept), [
+        "Paused A song by 1 for -", "Resumed A song by 1 for -", "Seeked A song by 1 for -", "Skipped A song by 1 for -",
+        "Jumped A song by 1 for -", "WentBack A song by 1 for -", "Removed A song by 1 for -", "Moved A song by 1 for - 3>1",
+        "Cleared A song by 1 for - 12>-", "Shuffle A song by 1 for - ->1", "Repeat A song by 1 for - ->2",
+    ]);
+    assert_eq!(rig.told_incomplete(), 0);
+    // The host's own move is the host's, and the player's own skip nobody's, as before.
+    rig.kept.clear();
+    rig.notes(12, vec![Note { what: Noted::Moved, before: Some(2), after: Some(1), ..played(5) }, Note { what: Noted::Skipped, ..played(6) }]);
+    assert_eq!(read_out(&rig.kept), ["Moved A song by 0 for - 2>1", "Skipped A song by - for -"]);
+    rig.kept.clear();
+    rig.notes(14, vec![did(Noted::Paused, 2, None, None)]);
+    assert_eq!((rig.kept.len(), rig.told_incomplete()), (0, 1));
 }

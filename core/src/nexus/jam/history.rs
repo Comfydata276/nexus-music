@@ -40,6 +40,22 @@ words!(
         Played => "played",
         Skipped => "skipped",
         LinkReplaced => "link_replaced",
+        // J6: what a guest steered. `actor` is that guest.
+        /// Taken out of the queue, whoever's it was.
+        Removed => "removed",
+        /// Played from the queue.
+        Jumped => "jumped",
+        WentBack => "went_back",
+        /// The queue ahead cleared: `before` is how many songs went.
+        Cleared => "cleared",
+        Paused => "paused",
+        Resumed => "resumed",
+        /// Moved through the song playing, once however often or far.
+        Seeked => "seeked",
+        /// `after`: 1 on, 0 off.
+        Shuffle => "shuffle",
+        /// `after`: 0 off, 1 all, 2 one.
+        Repeat => "repeat",
         /// What only a newer version knows. Read, and never written.
         Other => "other",
     } any other => Other
@@ -163,7 +179,7 @@ impl History {
                 continue;
             }
             self.noted = n;
-            if note.by.is_some_and(|by| !was(by)) {
+            if note.by.is_some_and(|by| !was(by)) || note.actor.is_some_and(|actor| !was(actor)) {
                 self.holed = true;
                 continue;
             }
@@ -173,12 +189,24 @@ impl History {
     }
 
     fn note(&mut self, note: &Note) -> Option<Entry> {
+        // The host's own doings are the host's (0); a guest's steering is that guest's; what the
+        // player did by itself is nobody's.
+        let host = Some(note.actor.unwrap_or(0));
         let (what, actor) = match note.what {
             Noted::Number => return note.song.clone().filter(|_| !self.stopped).map(|song| Entry::Number { pick: note.pick, song }),
-            Noted::Moved => (Did::Moved, Some(0)),
+            Noted::Moved => (Did::Moved, host),
             Noted::HostRemoved => (Did::HostRemoved, Some(0)),
             Noted::Played => (Did::Played, None),
-            Noted::Skipped => (Did::Skipped, None),
+            Noted::Skipped => (Did::Skipped, note.actor),
+            Noted::Removed => (Did::Removed, note.actor),
+            Noted::Jumped => (Did::Jumped, note.actor),
+            Noted::WentBack => (Did::WentBack, note.actor),
+            Noted::Cleared => (Did::Cleared, note.actor),
+            Noted::Paused => (Did::Paused, note.actor),
+            Noted::Resumed => (Did::Resumed, note.actor),
+            Noted::Seeked => (Did::Seeked, note.actor),
+            Noted::Shuffle => (Did::Shuffle, note.actor),
+            Noted::Repeat => (Did::Repeat, note.actor),
         };
         let about = song(what, note.pick, note.by, &note.title, &note.artist);
         self.event(Event { actor, song: note.song.clone(), before: note.before, after: note.after, ..about })

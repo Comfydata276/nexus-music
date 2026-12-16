@@ -14,7 +14,7 @@ fn the_words_of_the_document_are_the_words_on_the_wire() {
     let text = String::from_utf8(start.encode().unwrap().bytes().to_vec()).unwrap();
     assert_eq!(text, concat!(
         r#"{"v":1,"start":{"ask":2,"draft":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","view":{"revision":1,"clock":1000,"library":1,"search":true,"state":"playing","#,
-        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[]},"record":1}}"#,
+        r#""now":{"song":"03030303030303030303030303030303","title":"A song","artist":"A band","duration_ms":200000,"position_ms":1000,"age_ms":5,"sounding":true,"by":null},"picks":[],"queue":[],"more":0,"shuffle":false,"repeat":"off","steer":true},"record":1}}"#,
     ));
     assert_eq!(FromHost::read(text.as_bytes()), Ok(start.clone()));
     // Through the line and back, the line reading none of it.
@@ -28,9 +28,18 @@ fn the_words_of_the_document_are_the_words_on_the_wire() {
         r#"{"v":1,"end":{"ask":3,"run":"01010101010101010101010101010101","record":null,"last":7}}"#);
     assert!(FromHost::read(&envelope(r#""end":{"ask":3,"run":"01010101010101010101010101010101","record":null}"#)).is_err());
 
-    let add = FromGuest::Add(guest::Add { n: 1, run: RunId::from_bytes([1; 16]), generation: 1, handle: handle(2) });
+    let add = FromGuest::Add(guest::Add { n: 1, run: RunId::from_bytes([1; 16]), generation: 1, handle: handle(2), next: false });
     assert_eq!(std::str::from_utf8(add.encode().unwrap().bytes()).unwrap(),
-        r#"{"add":{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202"}}"#);
+        r#"{"add":{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202","next":false}}"#);
+    // J6: a page that does not say `next` means no; one that says it is read as it says.
+    let release_1 = r#"{"add":{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202"}}"#;
+    assert_eq!(FromGuest::read(release_1.as_bytes()), Ok(add));
+    let next = r#"{"add":{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202","next":true}}"#;
+    assert!(matches!(FromGuest::read(next.as_bytes()), Ok(FromGuest::Add(guest::Add { next: true, .. }))));
+    for bad in [r#""next":1"#, r#""next":null"#, r#""later":true"#] {
+        let said = format!(r#"{{"add":{{"n":1,"run":"01010101010101010101010101010101","generation":1,"handle":"02020202020202020202020202020202",{bad}}}}}"#);
+        assert!(FromGuest::read(said.as_bytes()).is_err(), "{bad}");
+    }
     for word in ["leave", "beat"] {
         assert!(FromGuest::read(format!(r#"{{"{word}":{{}}}}"#).as_bytes()).is_ok(), "{word}");
     }
@@ -101,6 +110,51 @@ fn a_full_list_always_fits_and_only_what_is_shown_is_cut() {
     let views = rig.views(guests.pop().unwrap().conn);
     let view = ToGuest::View(views.last().unwrap().clone());
     assert!(view.encode().unwrap().bytes().len() <= GUEST_VIEW_MAX);
+}
+
+/// J6: the whole first stretch of the queue, every entry a guest's, and forty requests waiting
+/// past it, all at the longest titles and names there can be, in a Jam of twenty: what each
+/// guest is sent still fits, and holds every entry, its own included.
+#[test]
+fn a_full_stretch_and_every_request_past_it_fit_for_the_guests() {
+    let long = "\"".repeat(SHOWN_CHARS);
+    let wide = "\"é".repeat(120);
+    let mut rig = Rig::new();
+    let quotes = "\"".repeat(NAME_CHARS);
+    let guests: Vec<Guest> = (0..PLACES).map(|_| rig.join(&quotes)).collect();
+    let handle = |number: usize| SongId::from_bytes([[1, 2][number / 200], (number % 200) as u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]);
+    let by = |number: usize| Some(guests[number % PLACES].me);
+    rig.publish(|view| {
+        view.queue = Upto::new((0..QUEUE_SHOWN).map(|number| app::Entry { entry: handle(number), title: shown(&long), artist: shown(&wide), by: by(number) }).collect()).unwrap();
+        view.more = 500;
+        view.picks = Upto::new((0..PICKS).map(|number| Pick { pick: handle(200 + number), by: by(number).unwrap(), title: shown(&long), artist: shown(&wide) }).collect()).unwrap();
+    });
+    for guest in &guests {
+        let view = rig.views(guest.conn).pop().expect("a view");
+        assert_eq!((view.queue.iter().count(), view.later.iter().count()), (QUEUE_SHOWN, PICKS));
+        assert!(view.later.iter().all(|entry| entry.by.is_some() && entry.name.is_some()));
+        let told = ToGuest::View(view).encode().unwrap();
+        assert!(told.bytes().len() <= GUEST_VIEW_MAX, "{} bytes", told.bytes().len());
+        assert!(ToGuest::read(told.bytes()).is_ok());
+    }
+}
+
+/// `queue` and `later` are always in a guest's view, as `[]` when nothing waits: never left out.
+#[test]
+fn an_empty_queue_is_still_sent_as_an_empty_list() {
+    let mut rig = Rig::new();
+    let guest = rig.join("Ottoline");
+    rig.publish(|view| {
+        view.queue = Upto::new(Vec::new()).unwrap();
+        view.more = 0;
+        view.picks = Upto::new(Vec::new()).unwrap();
+    });
+    let view = rig.views(guest.conn).pop().expect("a view");
+    let told = ToGuest::View(view).encode().unwrap();
+    let text = std::str::from_utf8(told.bytes()).unwrap();
+    for field in ["\"queue\":[]", "\"more\":0", "\"later\":[]"] {
+        assert!(text.contains(field), "{field} in {text}");
+    }
 }
 
 #[test]

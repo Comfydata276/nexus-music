@@ -14,11 +14,11 @@ pub mod pace;
 pub mod requests;
 pub mod shown;
 
-use super::app::{self, Apply, Change, FromHost, HostView, Mode, Person, ToHost, Why, WhyNot};
+use super::app::{self, Apply, Change, Entry, FromHost, HostView, Mode, Note, Noted, Person, Repeat, ToHost, Why, WhyNot};
 use super::history::NOTICE;
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
-use super::limits::{CHANGE_WITHIN_MS, FOUND_MAX, GRACE_MS, NAMES_KEPT, PLACES, PULSE_MS, QUIET_MS};
-use super::text::{Label, Query, Shown};
+use super::limits::{CHANGE_WITHIN_MS, FOUND_MAX, GRACE_MS, NAMES_KEPT, PLACES, PULSE_MS, QUEUE_SHOWN, QUIET_MS};
+use super::text::{Label, Query, Shown, Track};
 use super::{Time, Upto};
 use crate::model::Song;
 use ends::{Event, ends};
@@ -29,7 +29,7 @@ pub use requests::{Ahead, Carry, Current, Mark, Queue};
 use requests::{Request, Requests};
 use shown::{Face, mode, state};
 pub use shown::{Measure, Seat};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// How long the server is given to answer what the host asks of it. Nothing is asked twice:
 /// past this the host reads how things stand.
@@ -38,10 +38,12 @@ pub const ANSWER_WITHIN_MS: Time = CHANGE_WITHIN_MS;
 /// What the app does now, in order.
 #[derive(Clone)]
 pub enum Do {
-    /// Put these behind the last of the songs queued by hand, as they are: marked, and queued by
-    /// hand. All of them or none; then say [`Host::edited`]. [`Host::edits`] says whether it still
-    /// may, at that moment.
-    Queue { edit: u64, songs: Vec<Song> },
+    /// Put these behind the last of the songs queued by hand, or with `next` before everything
+    /// ahead, as they are: marked, and queued by hand. All of them or none; then say
+    /// [`Host::edited`]. [`Host::edits`] says whether it still may, at that moment.
+    Queue { edit: u64, songs: Vec<Song>, next: bool },
+    /// A guest steers: do this to the player or the queue, on the same terms.
+    Steer { edit: u64, steering: Steering },
     /// Take the entry with this mark out of the queue, on the same terms. It may be the one the
     /// queue is on, if that could not be begun: the queue is then on the next, as silent.
     Take { edit: u64, mark: Mark },
@@ -63,6 +65,29 @@ pub enum Do {
     Unconfirmed,
     /// Something of this Jam's history could not be kept. Said once, and the Jam goes on.
     Incomplete,
+}
+
+/// What a guest has the player or the queue do. An entry is the app's own number for it
+/// ([`Ahead::entry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Steering {
+    Play,
+    Pause,
+    /// To the next song, as the host's own Next.
+    Skip,
+    /// As the host's own Back.
+    Back,
+    Seek { to_ms: u64 },
+    /// Play this entry of the queue now.
+    Jump { entry: u64 },
+    Remove { entry: u64 },
+    /// To go after `after`, or before everything ahead. After one queued by hand, or first, it
+    /// is queued by hand; after one that is not, it is not.
+    Move { entry: u64, after: Option<u64> },
+    /// Take out everything ahead but these, the songs not listed in [`Queue::ahead`] included.
+    Clear { keep: Vec<u64> },
+    Shuffle(bool),
+    Repeat(Repeat),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +218,7 @@ enum Say {
     Remove(u64, u64),
     Replace(u64),
     End(u64, RunId, Option<Box<app::Record>>, Option<u64>),
-    Applied(u64, SongId),
+    Applied(u64, Option<SongId>),
     Refused(u64, WhyNot),
     Matches { by: u64, query: u64, library: u64, found: Option<Upto<app::Song, FOUND_MAX>>, until: Time },
 }
@@ -206,6 +231,27 @@ enum Editing {
     Add { op: u64, mark: Mark, until: Time },
     Withdraw { op: u64, mark: Mark, until: Time },
     Clear { mark: Mark },
+    Steer { op: u64, until: Time, actor: u64, then: Then },
+}
+
+/// What a guest's steering leaves to say once it is made.
+#[derive(Clone, Copy)]
+enum Then {
+    Nothing,
+    /// A note of the song the queue is on then, or of this one.
+    Note(Noted, Option<SongId>),
+    /// The request of this mark, taken out, is forgotten.
+    Forget(Mark),
+    Moved { entry: SongId, before: u64, after: u64 },
+    Cleared(u64),
+}
+
+/// An entry of the queue as the guests know it: its handle, once it has been shown, and the
+/// revision of the first view that shows it.
+#[derive(Clone, Copy)]
+struct Handled {
+    handle: SongId,
+    seen: u64,
 }
 
 struct Looking {
@@ -253,6 +299,15 @@ pub struct Host {
     notes: Notes,
     /// The host has been told that the history is not whole.
     incomplete: bool,
+    /// The host lets the guests steer.
+    steer: bool,
+    /// The entries of the queue ahead, by the app's numbers.
+    handles: HashMap<u64, Handled>,
+    /// A guest's steering of what waits while nothing plays, done; said once it is settled.
+    held_steer: Option<(u64, Then)>,
+    /// For every entry ahead, shown or not, the first view that was sent with it there: what a
+    /// guest's Clear takes is what was there when the guest pressed.
+    first: HashMap<u64, u64>,
 }
 
 /// A request as the host sees it.
@@ -297,6 +352,10 @@ impl Host {
             recorded: false,
             notes: Notes::default(),
             incomplete: false,
+            steer: true,
+            handles: HashMap::new(),
+            held_steer: None,
+            first: HashMap::new(),
         }
     }
 
@@ -380,7 +439,25 @@ impl Host {
         Some((run.lasts_until.saturating_sub(now), quiet))
     }
 
+    /// Whether the host lets the guests steer.
+    pub fn steers(&self) -> bool {
+        self.steer
+    }
+
     // ----- What the host does --------------------------------------------------------------
+
+    /// The host's setting "Guests can steer", as it is now and whenever it changes. Off, what is
+    /// on its way is refused at the player; adding and taking back stay.
+    pub fn let_steer(&mut self, on: bool, now: Time) -> Vec<Do> {
+        self.steer = on;
+        // What the app has not begun is not made: it asks [`Host::edits`] first, which says no now.
+        if !on && let Some((_, Editing::Steer { op, .. })) = self.editing {
+            self.editing = None;
+            self.notes.steering(None, false);
+            self.answer(Say::Refused(op, WhyNot::NotAllowed));
+        }
+        self.settle(now)
+    }
 
     /// The host agreed to what a Jam shows, and pressed Start. The app has asked
     /// [`Ready::blocked`]. `recorded`: by the host's setting as it is at this press a history of
@@ -414,6 +491,14 @@ impl Host {
 
     /// A change of this guest's, or of anybody's, that the player has not come to is not made.
     fn call_off(&mut self, whose: Option<u64>) {
+        if let Some((_, Editing::Steer { op, actor, .. })) = self.editing
+            && whose.is_none_or(|who| who == actor)
+        {
+            self.editing = None;
+            self.notes.steering(None, false);
+            self.answer(Say::Refused(op, WhyNot::Changed));
+            return;
+        }
         let Some((_, Editing::Add { op, mark, .. } | Editing::Withdraw { op, mark, .. })) = self.editing else { return };
         if whose.is_some_and(|who| self.requests.of(mark).is_none_or(|request| request.by != who)) {
             return;
@@ -493,6 +578,10 @@ impl Host {
         self.looking.clear();
         self.clearing.clear();
         self.editing = None;
+        self.handles.clear();
+        self.first.clear();
+        self.held_steer = None;
+        self.notes.steering(None, false);
         vec![Do::Over(end.why)]
     }
 
@@ -516,7 +605,7 @@ impl Host {
             Some((_, Editing::Add { op, mark, .. })) if !self.requests.is_held(mark) => {
                 self.editing = None;
                 let pick = self.requests.of(mark).map(|request| request.pick);
-                self.answer(pick.map_or(Say::Refused(op, WhyNot::Unavailable), |pick| Say::Applied(op, pick)));
+                self.answer(pick.map_or(Say::Refused(op, WhyNot::Unavailable), |pick| Say::Applied(op, Some(pick))));
             }
             _ => {}
         }
@@ -563,7 +652,7 @@ impl Host {
     /// meanwhile. If not, say [`WhyNot::Expired`].
     pub fn edits(&self, edit: u64, now: Time) -> bool {
         match self.editing {
-            Some((number, Editing::Add { until, .. } | Editing::Withdraw { until, .. })) => number == edit && now < until,
+            Some((number, Editing::Add { until, .. } | Editing::Withdraw { until, .. } | Editing::Steer { until, .. })) => number == edit && now < until,
             Some((number, Editing::Place(_) | Editing::Clear { .. })) => number == edit,
             None => false,
         }
@@ -581,7 +670,7 @@ impl Host {
                 // Where it went is asked of the queue, not believed of the app.
                 let placed = !self.requests.is_held(mark) && self.waiting().any(|request| request.mark == mark);
                 match (did, self.requests.of(mark).map(|request| request.pick)) {
-                    (Ok(()), Some(pick)) if placed => self.answer(Say::Applied(op, pick)),
+                    (Ok(()), Some(pick)) if placed => self.answer(Say::Applied(op, Some(pick))),
                     (did, _) => {
                         self.requests.drop(mark);
                         self.answer(Say::Refused(op, did.err().unwrap_or(WhyNot::Unavailable)));
@@ -601,8 +690,63 @@ impl Host {
                 }
                 self.requests.drop(mark);
             },
+            (Some(Editing::Steer { op, actor, then, .. }), did) => {
+                if let Err(why) = did {
+                    self.notes.steering(None, false);
+                    self.answer(Say::Refused(op, why));
+                    return self.settle(now);
+                }
+                if let Then::Forget(mark) = then {
+                    self.requests.drop(mark);
+                }
+                // What changed is the guest's, in the history too; then nobody's again.
+                let todo = self.settle(now);
+                self.notes.steering(None, false);
+                self.steered(actor, then);
+                self.answer(Say::Applied(op, None));
+                return todo;
+            }
         }
         self.settle(now)
+    }
+
+    /// Say for the history what a guest's steering did that comparing does not see.
+    fn steered(&mut self, actor: u64, then: Then) {
+        if !self.is_recorded() {
+            return;
+        }
+        let turn = self.queue.now.as_ref().map_or(0, |now| now.turn);
+        let note = |what, pick: SongId, title: &str, artist: &str, song: Option<Track>, before, after| Note {
+            what, pick, song, title: Shown::new(title), artist: Shown::new(artist), by: None, actor: Some(actor), before, after,
+        };
+        let playing = || {
+            let now = self.queue.now.as_ref();
+            (self.number().unwrap_or(SongId::from_bytes([0; 16])), now.map_or(String::new(), |now| now.song.title.clone()),
+             now.map_or(String::new(), |now| now.song.artist_label().to_owned()), now.and_then(|now| Track::new(&now.song.id)))
+        };
+        let made = match then {
+            Then::Nothing | Then::Forget(_) => None,
+            Then::Note(what, about) => {
+                let (pick, title, artist, song) = playing();
+                let (after, pick) = match what {
+                    Noted::Shuffle => (Some(u64::from(self.queue.shuffle)), pick),
+                    Noted::Repeat => (Some(self.queue.repeat.number()), pick),
+                    _ => (None, about.unwrap_or(pick)),
+                };
+                Some(note(what, pick, &title, &artist, song, None, after))
+            }
+            Then::Moved { entry, before, after } => {
+                let shown = self.queue.ahead.iter().find(|ahead| self.handles.get(&ahead.entry).map(|handled| handled.handle) == Some(entry));
+                shown.map(|ahead| note(Noted::Moved, entry, &ahead.title, &ahead.artist, Track::new(&ahead.id), Some(before), Some(after)))
+            }
+            Then::Cleared(count) => {
+                let (pick, title, artist, song) = playing();
+                Some(note(Noted::Cleared, pick, &title, &artist, song, Some(count), None))
+            }
+        };
+        if let Some(made) = made {
+            self.notes.steered(made, turn);
+        }
     }
 
     /// The small picture of `song`, if it is still the one playing.
@@ -955,7 +1099,15 @@ impl Host {
         self.name(it.participant, it.name.clone());
         match self.try_apply(&it, now) {
             Ok(Some(edit)) => vec![edit],
-            Ok(None) => self.settle(now),
+            Ok(None) => {
+                let todo = self.settle(now);
+                // What a guest did while nothing played, said in the history as theirs.
+                if let Some((actor, then)) = self.held_steer.take() {
+                    self.notes.steering(None, false);
+                    self.steered(actor, then);
+                }
+                todo
+            }
             Err(why) => {
                 self.answer(Say::Refused(it.op, why));
                 Vec::new()
@@ -970,6 +1122,10 @@ impl Host {
         if !it.in_time(now) {
             return Err(WhyNot::Expired);
         }
+        // Asked of the setting as it is now, whatever the server knew when it sent it.
+        if it.change.steers() && !self.steer {
+            return Err(WhyNot::NotAllowed);
+        }
         let still = run.line == Line::Up && it.grant == run.grant && it.generation == run.generation && it.revision >= run.from
             && mode(self.state()) == Some(it.mode) && self.editing.is_none() && self.lets_in(it.participant);
         if !still {
@@ -981,13 +1137,13 @@ impl Host {
                 let song = self.finds.song(it.participant, add, now).filter(|_| current).ok_or(WhyNot::SearchAgain)?;
                 self.requests.may_add(&self.queue, it.mode == Mode::Playing, it.participant, &song)?;
                 let pick = SongId::from_bytes(self.draw().ok_or(WhyNot::Unavailable)?);
-                let mark = self.requests.add(&self.queue, pick, it.participant, song);
+                let mark = self.requests.add(&self.queue, pick, it.participant, song, add.next);
                 if it.mode == Mode::Waiting {
-                    self.answer(Say::Applied(it.op, pick));
+                    self.answer(Say::Applied(it.op, Some(pick)));
                     return Ok(None);
                 }
                 let songs = self.requests.of(mark).map(|request| vec![request.song.clone()]).unwrap_or_default();
-                Ok(Some(Do::Queue { edit: self.edit(Editing::Add { op: it.op, mark, until: it.ends() }), songs }))
+                Ok(Some(Do::Queue { edit: self.edit(Editing::Add { op: it.op, mark, until: it.ends() }), songs, next: add.next }))
             }
             // Whose it is is asked of the number the server gives, never of a name.
             Change::Withdraw(withdraw) => {
@@ -1004,7 +1160,154 @@ impl Host {
                 }
                 Ok(Some(Do::Take { edit: self.edit(Editing::Withdraw { op: it.op, mark, until: it.ends() }), mark }))
             }
+            steer => self.steer_at(it, steer.clone(), now),
         }
+    }
+
+    /// A guest's steering, asked of the player as it is now: what it names must be there still.
+    fn steer_at(&mut self, it: &Apply, change: Change, now: Time) -> Result<Option<Do>, WhyNot> {
+        let _ = now;
+        let radio = self.state() == app::Playing::Radio;
+        let silent = it.mode == Mode::Waiting;
+        let playing = self.number().filter(|_| !silent);
+        let done = |host: &mut Self| {
+            host.answer(Say::Applied(it.op, None));
+            Ok(None)
+        };
+        let steering = match &change {
+            Change::Play(on) | Change::Pause(on) => {
+                let fits = match on.song {
+                    None => radio || silent,
+                    Some(song) => playing == Some(song),
+                };
+                if !fits {
+                    return Err(WhyNot::Changed);
+                }
+                let play = matches!(change, Change::Play(_));
+                // Already so: nothing to do, and nothing to say of it.
+                if play == self.wants && !silent || !play && silent {
+                    return done(self);
+                }
+                if play { Steering::Play } else { Steering::Pause }
+            }
+            _ if radio => return Err(WhyNot::Radio),
+            Change::Shuffle(on) if on.on == self.queue.shuffle => return done(self),
+            Change::Repeat(to) if to.mode == self.queue.repeat => return done(self),
+            Change::Shuffle(on) => Steering::Shuffle(on.on),
+            Change::Repeat(to) => Steering::Repeat(to.mode),
+            // While nothing plays the guests see only what waits: that alone is theirs to change.
+            _ if silent => return self.steer_held(it, &change),
+            Change::Skip(on) | Change::Back(on) => {
+                if on.song.is_none() || on.song != playing {
+                    return Err(WhyNot::Already);
+                }
+                if matches!(change, Change::Skip(_)) { Steering::Skip } else { Steering::Back }
+            }
+            Change::Seek(seek) => {
+                if Some(seek.song) != playing {
+                    return Err(WhyNot::Changed);
+                }
+                let duration = self.queue.now.as_ref().map_or(0, |now| u64::from(now.song.duration) * 1_000);
+                Steering::Seek { to_ms: seek.to_ms.min(duration) }
+            }
+            Change::Remove(gone) if Some(gone.entry) == playing => return Err(WhyNot::Playing),
+            Change::Jump(on) => Steering::Jump { entry: self.entry_of(on.entry).ok_or(WhyNot::Gone)?.0 },
+            Change::Remove(gone) => Steering::Remove { entry: self.entry_of(gone.entry).ok_or(WhyNot::Gone)?.0 },
+            Change::Move(to) => {
+                let entry = self.entry_of(to.entry).ok_or(WhyNot::Gone)?.0;
+                let after = to.after.map(|after| self.entry_of(after).map(|(entry, _)| entry).ok_or(WhyNot::Gone)).transpose()?;
+                Steering::Move { entry, after }
+            }
+            Change::Clear(clear) => {
+                // Newer than anything sent, or meant for a queue another has taken the place of.
+                if self.run.as_ref().is_none_or(|run| clear.revision > run.revision || clear.revision < run.from) {
+                    return Err(WhyNot::Changed);
+                }
+                // What was first seen after that state went is kept: it was not there to clear.
+                let keep = self.queue.ahead.iter().filter(|ahead| self.first.get(&ahead.entry).is_some_and(|first| *first > clear.revision)).map(|ahead| ahead.entry).collect();
+                Steering::Clear { keep }
+            }
+            Change::Add(_) | Change::Withdraw(_) => return Err(WhyNot::Changed),
+        };
+        let then = self.then(&change, &steering);
+        let clearing = matches!(steering, Steering::Clear { .. });
+        self.notes.steering(Some(it.participant), clearing);
+        let edit = self.edit(Editing::Steer { op: it.op, until: it.ends(), actor: it.participant, then });
+        Ok(Some(Do::Steer { edit, steering }))
+    }
+
+    /// What is left to say of it once it is made.
+    fn then(&self, change: &Change, steering: &Steering) -> Then {
+        let request = |entry: u64| self.queue.ahead.iter().find(|ahead| ahead.entry == entry).map(|ahead| ahead.mark).filter(|mark| self.requests.of(*mark).is_some());
+        let place = |entry: u64| self.queue.ahead.iter().position(|ahead| ahead.entry == entry).map_or(0, |at| at as u64 + 1);
+        match (change, steering) {
+            (Change::Play(_), _) => Then::Note(Noted::Resumed, None),
+            (Change::Pause(_), _) => Then::Note(Noted::Paused, None),
+            (Change::Seek(_), _) => Then::Note(Noted::Seeked, None),
+            (Change::Back(_), _) => Then::Note(Noted::WentBack, None),
+            (Change::Jump(_), _) => Then::Note(Noted::Jumped, None),
+            (Change::Shuffle(_), _) => Then::Note(Noted::Shuffle, None),
+            (Change::Repeat(_), _) => Then::Note(Noted::Repeat, None),
+            // A guest's skip is seen as the song is left.
+            (Change::Skip(_), _) => Then::Nothing,
+            // A request's going and its moving are seen in the list of them.
+            (Change::Remove(gone), Steering::Remove { entry }) => match request(*entry) {
+                Some(mark) => Then::Forget(mark),
+                None => Then::Note(Noted::Removed, Some(gone.entry)),
+            },
+            (Change::Move(to), Steering::Move { entry, after }) if request(*entry).is_none() => {
+                let before = place(*entry);
+                let mut after = after.map_or(1, |after| place(after) + 1);
+                if after > before {
+                    after -= 1;
+                }
+                Then::Moved { entry: to.entry, before, after }
+            }
+            (Change::Clear(_), Steering::Clear { keep }) => {
+                let listed = self.queue.ahead.iter().filter(|ahead| !keep.contains(&ahead.entry)).count() as u64;
+                Then::Cleared(listed + self.queue.more)
+            }
+            _ => Then::Nothing,
+        }
+    }
+
+    /// Steering while nothing plays: the requests that wait, and nothing of the host's own. Done
+    /// here and now; what the history says of it is said once [`Host::apply`] has settled.
+    fn steer_held(&mut self, it: &Apply, change: &Change) -> Result<Option<Do>, WhyNot> {
+        let held = |host: &Self, pick: SongId| host.requests.held_marks().into_iter().find(|mark| host.requests.of(*mark).is_some_and(|request| request.pick == pick));
+        let then = match change {
+            Change::Remove(gone) => {
+                let mark = held(self, gone.entry).ok_or(WhyNot::Gone)?;
+                self.requests.drop(mark);
+                Then::Nothing
+            }
+            Change::Move(to) => {
+                let mark = held(self, to.entry).ok_or(WhyNot::Gone)?;
+                let after = to.after.map(|after| held(self, after).ok_or(WhyNot::Gone)).transpose()?;
+                if !self.requests.move_held(mark, after) {
+                    return Err(WhyNot::Gone);
+                }
+                Then::Nothing
+            }
+            Change::Clear(_) => {
+                let marks = self.requests.held_marks();
+                for mark in &marks {
+                    self.requests.drop(*mark);
+                }
+                Then::Cleared(marks.len() as u64)
+            }
+            _ => return Err(WhyNot::Changed),
+        };
+        // (The requests' going and moving are seen as the list is compared, the guest's.)
+        self.notes.steering(Some(it.participant), matches!(change, Change::Clear(_)));
+        self.held_steer = Some((it.participant, then));
+        self.answer(Say::Applied(it.op, None));
+        Ok(None)
+    }
+
+    /// The app's number for the entry ahead that guests know by this handle, and its mark.
+    fn entry_of(&self, handle: SongId) -> Option<(u64, Mark)> {
+        self.queue.ahead.iter().find(|ahead| ahead.entry != 0 && self.handles.get(&ahead.entry).map(|handled| handled.handle) == Some(handle)).map(|ahead| (ahead.entry, ahead.mark))
     }
 
     fn search(&mut self, it: app::Search, now: Time) -> Vec<Do> {
@@ -1123,6 +1426,7 @@ impl Host {
     fn settle(&mut self, now: Time) -> Vec<Do> {
         self.heard |= self.is_heard();
         self.requests.see(&self.queue, self.is_heard());
+        self.hand_out();
         if let Some(current) = &self.queue.now
             && self.number().is_none()
         {
@@ -1146,7 +1450,7 @@ impl Host {
         if matches!(mode(state), Some(Mode::Playing)) {
             let songs = self.requests.held();
             if self.editing.is_none() && !self.unplaced && !songs.is_empty() {
-                todo.push(Do::Queue { edit: self.edit(Editing::Place(songs.len())), songs });
+                todo.push(Do::Queue { edit: self.edit(Editing::Place(songs.len())), songs, next: false });
             }
         } else {
             self.unplaced = false;
@@ -1192,7 +1496,56 @@ impl Host {
         let run = self.run.as_ref()?;
         let credit = |by: u64| run.credit.as_ref().is_none_or(|known| known.contains(&by));
         let by = self.queue.now.as_ref().and_then(|now| self.requests.of(now.song.request)).map(|request| request.by);
-        Some(Face::new(self.state(), &self.queue, self.number(), by, &self.measure, self.waiting(), credit))
+        Some(Face::new(self.state(), &self.queue, self.number(), by, &self.measure, self.waiting(), credit, self.ahead_shown()))
+    }
+
+    /// A handle for each entry the guests may be shown: the first stretch ahead, and the requests
+    /// wherever they are (a request's is its pick). Each keeps its handle while it is in the
+    /// queue, and is let go when it is not. With no randomness to be had, an entry is shown the
+    /// next time anything happens.
+    fn hand_out(&mut self) {
+        let Some(revision) = self.run.as_ref().map(|run| run.revision) else {
+            self.handles.clear();
+            self.first.clear();
+            return;
+        };
+        let there: HashSet<u64> = self.queue.ahead.iter().map(|ahead| ahead.entry).filter(|entry| *entry != 0).collect();
+        self.handles.retain(|entry, _| there.contains(entry));
+        self.first.retain(|entry, _| there.contains(entry));
+        for entry in &there {
+            self.first.entry(*entry).or_insert(revision + 1);
+        }
+        let wanted: Vec<(u64, Mark)> = self.queue.ahead.iter().enumerate()
+            .filter(|(at, ahead)| ahead.entry != 0 && (*at < QUEUE_SHOWN || self.requests.of(ahead.mark).is_some()))
+            .map(|(_, ahead)| (ahead.entry, ahead.mark))
+            .filter(|(entry, _)| !self.handles.contains_key(entry))
+            .collect();
+        for (entry, mark) in wanted {
+            let pick = self.requests.of(mark).map(|request| request.pick);
+            let handle = pick.or_else(|| self.draw().map(SongId::from_bytes));
+            if let Some(handle) = handle {
+                // (First shown in the view after the last that was sent.)
+                self.handles.insert(entry, Handled { handle, seen: revision + 1 });
+            }
+        }
+    }
+
+    /// The first stretch of the queue ahead as the guests are shown it, by handles.
+    fn ahead_shown(&self) -> shown::Ahead {
+        let mut queue = Vec::new();
+        let mut past = 0u64;
+        for ahead in &self.queue.ahead {
+            match self.handles.get(&ahead.entry) {
+                Some(handled) if queue.len() < QUEUE_SHOWN => queue.push(Entry {
+                    entry: handled.handle,
+                    title: Shown::new(&ahead.title),
+                    artist: Shown::new(&ahead.artist),
+                    by: self.requests.of(ahead.mark).map(|request| request.by),
+                }),
+                _ => past += 1,
+            }
+        }
+        shown::Ahead { queue, more: past + self.queue.more, shuffle: self.queue.shuffle, repeat: self.queue.repeat, steer: self.steer }
     }
 
     /// Whether the guests would be shown something else than they were last told.
@@ -1228,7 +1581,7 @@ impl Host {
             Say::Read(ask) => FromHost::Read(app::Ask { ask }),
             Say::Start(ask, draft) => {
                 // Nobody has joined, so nobody is credited and nothing waits.
-                let face = Face::new(self.state(), &self.queue, self.number(), None, &self.measure, std::iter::empty(), |_| false);
+                let face = Face::new(self.state(), &self.queue, self.number(), None, &self.measure, std::iter::empty(), |_| false, self.ahead_shown());
                 FromHost::Start(app::Start { ask, draft, view: face.view(1, self.library, self.index.is_some(), &self.measure, now), record: self.recorded.then_some(NOTICE) })
             }
             Say::End(ask, run, record, last) => FromHost::End(app::EndRun { ask, run, record: record.map(|record| *record), last }),
