@@ -348,8 +348,9 @@ rising sequence of its own.
 - Progress may be drawn on from `position_ms + ago_ms` only while `sounding`, up to
   `duration_ms`.
 - `result.outcome`: `added`, `withdrawn`, or one of `already_waiting`, `playing`, `unavailable`,
-  `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed` (the host's `expired`
-  too), `host_away`, `too_fast`, `busy`, `unknown` ("couldn't confirm: check the queue").
+  `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed`, `host_away`,
+  `too_fast`, `busy` (the host's `expired` too: not done in its time, since J6), `unknown`
+  ("couldn't confirm: check the queue").
 - Before `welcome`, `no` with `unavailable`, `place_gone`, `full` or `busy` is the last
   word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
@@ -502,8 +503,10 @@ meanwhile.
   the next, as silent as before. While it is being begun, and once it plays, it can not. One that
   cannot be played is skipped as any song is, and does not wait again.
 - **"Play first request"** beside a paused queue puts that request on, the others behind it, and
-  then what the host had paused: the song the queue stood on, from its beginning, and the rest.
-  Nobody is told of any of that until it sounds.
+  then what the host had paused: the song the queue stood on, from where it was paused (since J6;
+  that entry once, by its number, not another copy of the song; not across a restart), and the rest.
+  Nobody is told of any of that until it sounds. A guest's Play or Jump while nothing plays does the
+  same.
 - **A new queue** is asked about first (`carry`, which changes nothing) and reported once it is in
   place (`carried`): the waiting requests go straight behind its first song, in order. If that song
   is itself a waiting request it is that one, once. A state goes out after it even if it looks the
@@ -624,6 +627,11 @@ and `host_lost`, which the server decides and which are never whole, say "Ended 
 with nothing playing", "Ended after 12 hours" and "Ended when the server lost contact with the
 host" (the history is the account's and names no device, so it is never "this PC"); any other that
 is not whole says "Incomplete", as it may truly lack its end or more.
+
+A guest's steering is said under that guest's name: the app joins each thing done's `actor` to the
+people of that Jam it has read so far (J6), and one it has not read of says "A guest". A guest's move
+and skip are kept with release 1's words `moved` and `skipped`, under the guest as `actor`; the host's
+own are the host's (`actor` 0) and say "You".
 
 The app offers to delete one only once it has ended. The call itself takes one that is on as well: it
 stays deleted, and nothing more of it is written.

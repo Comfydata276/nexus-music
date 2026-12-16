@@ -549,14 +549,15 @@ fn a_change_out_when_the_line_goes_is_done_at_most_once() {
                 FromHost::Refused(app::Refused { run, op: first.op, why: WhyNot::Expired, view: None })
             };
             rig.host(answer);
-            let wanted = if again { vec![] } else { vec![if done { Outcome::Added } else { Outcome::Changed }] };
+            // (Not done in its time at the PC: `busy`, as one that ran out waiting at the server. 16 Dec.)
+            let wanted = if again { vec![] } else { vec![if done { Outcome::Added } else { Outcome::Busy }] };
             assert_eq!(outcomes(&told(&rig.seen, sam.conn)), wanted, "{done} {late} {again}");
             rig.seen.clear();
         }
         // Pressed again by its number, it is what it was; and the next has the next number.
         let (run, generation) = (rig.run, sam.welcome.generation);
         let repeat = rig.say(sam.conn, FromGuest::Add(guest::Add { n: 1, run, generation, handle: handle(1), next: false }));
-        assert_eq!(outcomes(&repeat), [if done { Outcome::Added } else { Outcome::Changed }]);
+        assert_eq!(outcomes(&repeat), [if done { Outcome::Added } else { Outcome::Busy }]);
         assert_eq!(rig.applies().len(), 0);
         rig.pass(6_000, true);
         rig.add(&mut sam, 2);

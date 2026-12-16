@@ -255,7 +255,10 @@ impl From<WhyNot> for Outcome {
             WhyNot::Full => Self::Full,
             WhyNot::Gone => Self::Gone,
             WhyNot::SearchAgain => Self::SearchAgain,
-            WhyNot::Changed | WhyNot::Expired => Self::Changed,
+            WhyNot::Changed => Self::Changed,
+            // Not done in its time at the PC, and nothing else is known to have changed: as one
+            // that ran out waiting at the server (the lead's ruling, 16 Dec).
+            WhyNot::Expired => Self::Busy,
             WhyNot::NotAllowed => Self::NotAllowed,
             WhyNot::Already => Self::Already,
             WhyNot::Radio => Self::Radio,

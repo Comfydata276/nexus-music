@@ -215,10 +215,11 @@ fn a_press_that_begins_the_music_is_answered_once_it_has() {
     let from = party.sent.len();
     let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
     assert!(matches!(&todo[..], [Do::Jump(_)]), "the request begun");
-    party.pass(2_000);
+    party.pass(1_000);
     let said = |party: &Party, op: u64| party.sent[from..].iter().any(|text| matches!(FromHost::read(text.as_bytes()), Ok(FromHost::Applied(it)) if it.op == op));
     assert!(!said(&party, held.op), "not answered before the player has it");
-    // Jo's Play on the same state meanwhile. (As the server would send it, were Sam's not out.)
+    // Jo's Play on the same state meanwhile, as the server sends it once it has given up on
+    // Sam's: the host is still bringing the player to E, and refuses it.
     let name = Label::typed("Jo").expect("a name");
     let second = Apply { op: held.op + 1, participant: jo.welcome.participant, name, change: Change::Play(OnSong { song: None }), ..held.clone() };
     let (did, answer) = arrives(&mut party, second);
@@ -379,4 +380,62 @@ fn a_guests_pauses_are_kept_once_for_a_song() {
         assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Seek(SeekTo { song, to_ms: 60_000 })), Outcome::Done);
     }
     assert_eq!(party.kept(), ["Paused A by 1 for -", "Resumed A by 1 for -", "Seeked A by 1 for -"]);
+}
+
+/// The page engineer's point 1 (16 Dec): the server sends the host one change at a time, so a
+/// steer pressed while a guest's Play is being begun waits at the server, not at the host. The
+/// music then changes under it: once the PC has begun, the state is `changing` and the server
+/// answers every change still waiting `changed`, as it does whenever the music changes. Pressed
+/// again on what is shown then, it is judged as the player is. One whose own time runs out
+/// while it waits is told `busy`; nothing of either is done.
+#[test]
+fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
+    let setup = || {
+        let mut party = Party::recorded();
+        let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+        for id in ["D", "E"] {
+            assert_eq!(party.add(&mut jo, id), Outcome::Added);
+        }
+        party.kept();
+        let view = shown_to(&mut party, &sam);
+        let e = entry_of(&view, "E");
+        // Sam's Play reaches the host, and the player is slow to be brought to D.
+        let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Play(OnSong { song: None }));
+        let todo = party.host.told(ToHost::Apply(held), party.rig.now);
+        assert!(matches!(&todo[..], [Do::Play(_)]), "the request begun");
+        // Jo takes E out meanwhile, on the same state.
+        party.rig.seen.clear();
+        jo.n += 1;
+        let (run, generation) = (jo.welcome.run, jo.welcome.generation);
+        party.rig.say(jo.conn, FromGuest::Steer(guest::Steer { n: jo.n, run, generation, revision: view.revision, r#do: guest::Act::Remove(OnEntry { entry: e }) }));
+        (party, jo, sam, todo)
+    };
+    let heard = |party: &Party, guest: &Guest| outcomes(&told(&party.rig.seen, guest.conn));
+
+    // Begun in a second: Sam is answered first; Jo's was for the music before, and E stays.
+    let (mut party, mut jo, sam, todo) = setup();
+    party.pass(1_000);
+    assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![], vec![]), "nobody answered yet");
+    assert_eq!(party.deck.order(), "", "nothing done at the player");
+    party.perform(todo);
+    party.pass(1_500);
+    assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![Outcome::Done], vec![Outcome::Changed]));
+    assert_eq!(party.board(&sam), "D(Jo): E(Jo)");
+    let e = party.pick(&sam, "E");
+    assert_eq!(steer_now(&mut party, &mut jo, guest::Act::Remove(OnEntry { entry: e })), Outcome::Removed);
+    assert_eq!(party.board(&sam), "D(Jo): ");
+    assert_eq!(party.kept(), ["Resumed D by 2 for -", "Played D by - for 1", "Removed E by 1 for 1"]);
+
+    // Never begun: the host gives up on it a second before the server would, and Sam is told
+    // so (`busy`: not done in its time), not `unknown`. Nothing plays, and Jo's goes on to the
+    // host then, and is made on the requests as they are.
+    let (mut party, jo, sam, _) = setup();
+    party.pass(3_900);
+    assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![], vec![]), "nobody answered yet");
+    party.pass(200);
+    assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![Outcome::Busy], vec![Outcome::Removed]));
+    assert_eq!(party.board(&sam), "Waiting: D(Jo)");
+    assert_eq!(party.kept(), ["Removed E by 1 for 1"]);
+    party.pass(10_000);
+    assert_eq!(heard(&party, &sam), [], "one answer");
 }
