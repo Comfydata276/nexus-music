@@ -416,13 +416,14 @@ impl Playback {
     }
 
     /// A guest's Clear: takes out every entry ahead numbered at most `upto`, and those in
-    /// `also`, wherever they are; what came after is kept. Says how many went.
+    /// `also`, wherever they are; what came after is kept. A station is the host's alone, and
+    /// stays. Says how many went.
     pub(crate) fn clear_upto(&mut self, upto: u64, also: &[u64]) -> usize {
         let mut gone = 0;
         let mut at = self.cursor + 1;
         while at < self.order.len() {
-            let entry = self.queue.get(self.order[at]).map_or(0, |song| song.entry);
-            if entry != 0 && (entry <= upto || also.contains(&entry)) {
+            let (entry, station) = self.queue.get(self.order[at]).map_or((0, false), |song| (song.entry, !song.radio_url.is_empty()));
+            if entry != 0 && !station && (entry <= upto || also.contains(&entry)) {
                 self.drop_at(at);
                 gone += 1;
             } else {
@@ -2252,10 +2253,12 @@ impl Controller {
                 self.start_current(0.0);
             }
         } else if resume {
-            // Nothing to continue with: stop, parked on the first track.
+            // Nothing to continue with: stop, parked on the first track, in a turn of its own as
+            // at the end of any queue (a Jam's guests know the song by it).
             {
                 let mut pb = self.playback.borrow_mut();
                 pb.cursor = 0;
+                pb.turned();
                 pb.playing = false;
                 pb.current_token = 0;
                 pb.position = 0.0;
@@ -3638,6 +3641,31 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
+    }
+
+    /// J6 round 2, finding 4: when more music was asked for at the end of the queue and none
+    /// came, the player parks on the first song in a new turn, as at the end of any queue: what
+    /// was pressed on the last song is never taken for the first.
+    #[test]
+    fn a_queue_that_ran_out_with_nothing_more_to_play_parks_in_a_new_turn() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-autoplay-none")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.play_songs(vec![named("A"), named("B")], 1, "", false);
+        let turn = {
+            let mut pb = ctl.playback.borrow_mut();
+            (pb.autoplay_seed, pb.autoplay_resume, pb.autoplay_loading) = ("B".into(), true, true);
+            pb.turn
+        };
+        ctl.autoplay_loaded("B", Vec::new());
+        let pb = ctl.playback.borrow();
+        assert_eq!((pb.current().map(|song| song.id.as_str()), pb.playing), (Some("A"), false));
+        assert_eq!(pb.turn, turn + 1, "a turn of its own");
+        drop(pb);
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// C82 part 1, the stream's side: a song opened on a client that core's check then

@@ -266,9 +266,15 @@ impl Controller {
                 more += u64::from(!wanted);
                 wanted
             })
-            .map(|(place, song)| Ahead {
-                mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(),
-                queued: place < queued,
+            // A station ahead is the host's alone, as the one playing is: it goes with no number,
+            // so it is never shown nor steered, and with nothing of its name, site or id.
+            .map(|(place, song)| if song.radio_url.is_empty() {
+                Ahead {
+                    mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(),
+                    queued: place < queued,
+                }
+            } else {
+                Ahead { mark: song.request, entry: 0, id: String::new(), title: String::new(), artist: String::new(), queued: place < queued }
             }).collect();
         Queue {
             now: pb.current().map(|song| Current { turn: pb.turn, song: song.clone() }),
@@ -681,6 +687,8 @@ mod tests {
         record: Option<u64>,
         op: u64,
         link: Link,
+        /// Everything the host sent, as it went on the line.
+        heard: String,
     }
 
     fn run() -> RunId {
@@ -691,6 +699,7 @@ mod tests {
         fn pass(&mut self, ms: u64) -> Vec<FromHost> {
             let said = pass(self.ctl, &self.library, ms);
             for word in &said {
+                self.heard.push_str(&String::from_utf8_lossy(word.encode().expect("in form").bytes()));
                 match word {
                     FromHost::Start(app::Start { view, record, .. }) => (self.view, self.record) = (Some(view.clone()), *record),
                     FromHost::Publish(app::Publish { view, .. }) | FromHost::Applied(app::Applied { view, .. })
@@ -809,7 +818,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         ctl.play_songs(vec![song("A"), song("B")], 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: vec![song("A"), song("B"), song("D")], view: None, record: None, op: 0,
+            ctl: &ctl, library: vec![song("A"), song("B"), song("D")], view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         server.starts();
@@ -857,7 +866,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         server.starts();
@@ -1079,7 +1088,7 @@ mod tests {
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
         ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G"]), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         assert!(jam.get_steer(), "on, until it is switched off");
@@ -1177,7 +1186,7 @@ mod tests {
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
         ctl.play_songs(list(&["A", "B", "C"]), 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E"]), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         server.starts();
@@ -1205,6 +1214,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn station(id: u32, name: &str, site: &str) -> Song {
+        Song {
+            id: format!("radio:{id}"), title: name.into(), artist: site.into(), album: "Internet radio".into(),
+            radio_url: format!("https://stream.example.test/{id}"), suffix: "mp3".into(), ..Song::default()
+        }
+    }
+
+    /// J6 round 2, finding 3: a station ahead in the queue is the host's alone, as the one playing
+    /// is. Not shown to guests, not to be steered, and nothing of it in the history: the paused
+    /// station a request is put before, and the second of the Radio page's stations.
+    #[test]
+    fn a_station_ahead_is_never_shown_nor_steered() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-station-ahead")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        let jam = ctl.ui.global::<ui::Jam>();
+        let mut server = Server {
+            ctl: &ctl, library: vec![song("D"), song("E")], view: None, record: None, op: 0, heard: String::new(),
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        let told_of = |heard: &str, it: &Song| ["radio:", &it.title, &it.artist, "stream.example"].into_iter().filter(|word| heard.contains(*word)).map(str::to_owned).collect::<Vec<_>>();
+        let sounds = || crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
+
+        // A station paused, a silent start, and a request put before it: once the request sounds
+        // the station is next in the queue, and nothing of it is shown.
+        let cloud = station(42, "Cloud Fm Made Up", "cloud.example.test");
+        ctl.jam_seat(Seat::Mine);
+        ctl.play_songs(vec![cloud.clone()], 0, "Radio", false);
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        server.starts_in(Mode::Waiting);
+        let d = server.adds("D").expect("kept");
+        jam.invoke_play_first(d.to_hex().into());
+        assert_eq!(order(&ctl), "D* radio:42");
+        ctl.jam_seat(Seat::Mine);
+        sounds();
+        ctl.jam.changing.set(false);
+        server.board();
+        let view = server.view.clone().expect("a state");
+        assert_eq!((view.state, view.now.as_ref().map(|now| now.title.as_str().to_owned())), (Playing::Playing, Some("Title D".to_owned())));
+        assert!(view.queue.is_empty(), "{:?}", view.queue.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>());
+        // (The guest steers what is shown: a Clear takes nothing of it, a Move or Remove has nothing to name.)
+        assert_eq!(server.steers(Change::Clear(Default::default())), Ok(()));
+        assert_eq!(order(&ctl), "D* radio:42", "the station stays");
+        assert_eq!(server.steers(Change::Skip(server.on())), Ok(()));
+        sounds();
+        ctl.jam.changing.set(false);
+        server.board();
+        assert_eq!(server.view.as_ref().map(|view| view.state), Some(Playing::Radio));
+        assert_eq!(told_of(&server.heard, &cloud), Vec::<String>::new(), "told of the station");
+        crate::jam::happened(Event::Pressed);
+        server.pass(200);
+        ctl.jam.changing.set(false);
+
+        // The Radio page's stations: the second is in the queue after the first.
+        let (first, second) = (station(7, "First Made Up Fm", "first.example.test"), station(8, "Second Made Up Fm", "second.example.test"));
+        server.heard.clear();
+        ctl.play_songs(vec![first.clone(), second.clone()], 0, "Radio", false);
+        server.starts();
+        ctl.jam.changing.set(false);
+        server.board();
+        let view = server.view.clone().expect("a state");
+        assert_eq!(view.state, Playing::Radio);
+        assert!(view.queue.is_empty(), "{:?}", view.queue.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>());
+        assert_eq!(server.steers(Change::Clear(Default::default())), Err(WhyNot::Radio), "a station has no queue to steer");
+        assert_eq!(order(&ctl), "radio:7 radio:8", "the stations stay");
+        assert_eq!((told_of(&server.heard, &first), told_of(&server.heard, &second)), (vec![], vec![]), "told of a station");
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// J6: "Guests can steer" switched off before a Jam is started holds from its first view.
     #[test]
     fn steering_off_at_start() {
@@ -1218,7 +1301,7 @@ mod tests {
         let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
         ctl.play_songs(songs.clone(), 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: songs, view: None, record: None, op: 0, link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            ctl: &ctl, library: songs, view: None, record: None, op: 0, heard: String::new(), link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         ctl.ui.global::<ui::Jam>().invoke_set_steer(false);
         server.starts();
@@ -1243,7 +1326,7 @@ mod tests {
         let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
         ctl.play_songs(songs.clone(), 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: songs, view: None, record: None, op: 0, link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            ctl: &ctl, library: songs, view: None, record: None, op: 0, heard: String::new(), link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let notes = |said: &[FromHost]| said.iter().filter(|word| matches!(word, FromHost::Record(_)) || matches!(word, FromHost::End(end) if end.record.is_some())).count();
         assert!(ctl.keeps_jams(&ctl.settings.borrow()), "kept, unless it is switched off");
@@ -1285,7 +1368,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let (jam, toast) = (ctl.ui.global::<ui::Jam>(), ctl.ui.global::<ui::Toast>());
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let paused = |server: &mut Server<'_>, ids: &[&str], at: usize| {
@@ -1387,7 +1470,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let mut server = Server {
-            ctl: &ctl, library: list(&["A", "B", "D", "E", "F"]), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&["A", "B", "D", "E", "F"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let at = |ctl: &Controller| (ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default(), ctl.playback.borrow().position);
@@ -1457,7 +1540,7 @@ mod tests {
         let all = ["A", "B", "C", "D", "E", "F", "G", "H"];
         ctl.play_songs(list(&all[..6]), 0, "", false);
         let mut server = Server {
-            ctl: &ctl, library: list(&all), view: None, record: None, op: 0,
+            ctl: &ctl, library: list(&all), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         server.starts();

@@ -47,7 +47,8 @@ pub(super) struct Notes {
     clearing: bool,
     /// A jump or a back is being made: leaving the song is in its own note, not a skip.
     leaving: bool,
-    /// A request is being moved out from among those queued by hand: it is said as moved.
+    /// A guest's move is being made: it is said as made, not as the lists compare, and a request
+    /// moved out from among those queued by hand is not taken out.
     moving: bool,
     /// What a guest has done to the song playing that is said once for it.
     once: HashSet<(u64, u64, Noted)>,
@@ -90,7 +91,7 @@ impl Notes {
         for gone in before.iter().filter(|gone| place(&list, gone.pick).is_none() && playing != Some(gone.pick) && !over(gone.pick) && !clearing && !moving) {
             self.push(Note { what: removed, actor, ..gone.clone() });
         }
-        for pick in moved(&before, &list) {
+        for pick in moved(&before, &list).into_iter().filter(|_| !moving) {
             if let (Some(from), Some(to)) = (place(&before, pick), place(&list, pick)) {
                 self.push(Note { what: Noted::Moved, actor, before: Some(from as u64 + 1), after: Some(to as u64 + 1), ..list[to].clone() });
             }
@@ -129,8 +130,8 @@ impl Notes {
         (self.actor, self.clearing, self.leaving, self.moving) = (actor, clearing && actor.is_some(), leaving && actor.is_some(), false);
     }
 
-    /// What is being steered moves a request out from among those queued by hand: its going from
-    /// the list is not a taking out.
+    /// What is being steered is a guest's move, said as made: its going from the list (moved out
+    /// from among those queued by hand) is not a taking out, nor its new place guessed.
     pub(super) fn moves_out(&mut self) {
         self.moving = self.actor.is_some();
     }

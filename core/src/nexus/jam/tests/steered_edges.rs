@@ -439,3 +439,140 @@ fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
     party.pass(10_000);
     assert_eq!(heard(&party, &sam), [], "one answer");
 }
+
+// ----- The second read (16 Dec, evening) ------------------------------------------------------
+
+/// Finding 5: a guest's move is kept as the entry the guest named, from its place to where it
+/// went, and not guessed from the list of requests: two requests that change places, while
+/// music plays and while nothing does.
+#[test]
+fn two_requests_that_change_places_are_kept_as_the_one_moved() {
+    let mut party = Party::recorded();
+    party.play(&["A", "B"]);
+    let (mut jo, mut liv) = (party.join("Jo"), party.join("Liv"));
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    assert_eq!(party.deck.order(), "A D E B");
+    party.kept();
+    let view = shown_to(&mut party, &liv);
+    let (d, e) = (entry_of(&view, "D"), entry_of(&view, "E"));
+    assert_eq!(steer_on(&mut party, &mut liv, view.revision, guest::Act::Move(MoveTo { entry: d, after: Some(e) })), Outcome::Moved);
+    assert_eq!(party.deck.order(), "A E D B");
+    assert_eq!(party.kept(), ["Moved D by 2 for 1 1>2"]);
+
+    let mut party = paused(Vec::new(), true);
+    let (mut jo, mut liv) = (party.join("Jo"), party.join("Liv"));
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    party.kept();
+    let view = shown_to(&mut party, &liv);
+    assert_eq!(view.state, State::Waiting);
+    let (d, e) = (entry_of(&view, "D"), entry_of(&view, "E"));
+    assert_eq!(steer_on(&mut party, &mut liv, view.revision, guest::Act::Move(MoveTo { entry: d, after: Some(e) })), Outcome::Moved);
+    assert_eq!(party.board(&liv), "Waiting: E(Jo) D(Jo)");
+    assert_eq!(party.kept(), ["Moved D by 2 for 1 1>2"]);
+}
+
+/// Finding 5: one request moved above the host's own song queued by hand changes nothing in the
+/// list of requests, and is kept all the same.
+#[test]
+fn a_request_moved_above_the_hosts_own_is_kept_as_moved() {
+    let mut party = Party::recorded();
+    party.play(&["A", "C"]);
+    party.queue("B");
+    let (mut jo, mut liv) = (party.join("Jo"), party.join("Liv"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    assert_eq!(party.deck.order(), "A B D C");
+    party.kept();
+    let view = shown_to(&mut party, &liv);
+    let d = entry_of(&view, "D");
+    assert_eq!(steer_on(&mut party, &mut liv, view.revision, guest::Act::Move(MoveTo { entry: d, after: None })), Outcome::Moved);
+    assert_eq!(party.deck.order(), "A D B C");
+    assert_eq!(party.kept(), ["Moved D by 2 for 1 2>1"]);
+    // The host's own moves are seen in the list, as before.
+    party.drags(1, 2);
+    assert_eq!(party.deck.order(), "A B D C");
+    assert_eq!(party.kept(), Vec::<String>::new(), "D's place among the requests is the same");
+}
+
+/// The first view: a Clear pressed on the state that went with Start, while music plays, is
+/// not refused for want of what that state showed. It showed nothing of the host's, and takes
+/// none of it.
+#[test]
+fn a_clear_on_the_state_that_went_with_start_takes_nothing_of_the_hosts() {
+    let mut party = Party::playing();
+    party.queue("B");
+    let mut sam = party.join("Sam");
+    let before = party.deck.order();
+    assert_eq!(steer_on(&mut party, &mut sam, 1, clear()), Outcome::Cleared);
+    assert_eq!(party.deck.order(), before);
+}
+
+/// A party playing A, B queued by hand, then C, kept on record.
+fn playing_recorded() -> Party {
+    let mut party = Party::idle();
+    party.play(&["A", "C"]);
+    party.queue("B");
+    party.recorded = true;
+    party.start();
+    party
+}
+
+/// The player comes to the request after the song now, paused before a note of it is heard,
+/// and is left: the stopped queue stands on it.
+fn stopped_on_the_next(party: &mut Party) {
+    let to = party.deck.at + 1;
+    party.deck.turn_to(to);
+    let todo = party.host.player(party.deck.facts(), false, false, party.rig.now);
+    party.perform(todo);
+    party.falls_silent();
+}
+
+/// Finding 6: a request the stopped queue stands on, never heard, that a guest takes out (by
+/// Remove or by Clear) was not skipped: the history has the removal or the clear alone.
+#[test]
+fn a_request_never_heard_that_a_guest_takes_out_was_not_skipped() {
+    for clears in [false, true] {
+        let mut party = playing_recorded();
+        let (mut jo, mut liv) = (party.join("Jo"), party.join("Liv"));
+        for id in ["D", "E"] {
+            assert_eq!(party.add(&mut jo, id), Outcome::Added);
+        }
+        party.next();
+        stopped_on_the_next(&mut party);
+        assert_eq!(party.deck.order(), "D E C");
+        party.kept();
+        let view = shown_to(&mut party, &liv);
+        assert_eq!(party.board(&liv), "Waiting: D(Jo) E(Jo)");
+        if clears {
+            assert_eq!(steer_on(&mut party, &mut liv, view.revision, clear()), Outcome::Cleared);
+            assert_eq!(party.deck.order(), "C");
+            assert_eq!(party.kept(), ["Cleared  by 2 for - 2>-"]);
+        } else {
+            let d = entry_of(&view, "D");
+            assert_eq!(steer_on(&mut party, &mut liv, view.revision, guest::Act::Remove(OnEntry { entry: d })), Outcome::Removed);
+            assert_eq!(party.deck.order(), "E C");
+            assert_eq!(party.kept(), ["Removed D by 2 for 1"]);
+        }
+    }
+}
+
+/// Finding 10: a Clear while nothing plays, beside a paused song of the host's that the guests
+/// were never shown, carries no handle of that song to the history: a constant in its place.
+#[test]
+fn a_clear_beside_a_song_never_shown_carries_none_of_its_handle() {
+    let mut party = paused(vec![track("A"), track("B")], true);
+    let (mut jo, mut liv) = (party.join("Jo"), party.join("Liv"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    party.kept();
+    assert_eq!(steer_now(&mut party, &mut liv, clear()), Outcome::Cleared);
+    party.settle();
+    party.settle();
+    let picks: Vec<_> = party.rig.kept.iter().filter_map(|entry| match entry {
+        crate::nexus::jam::history::Entry::Event(event) if event.what == crate::nexus::jam::history::Did::Cleared => Some(event.pick),
+        _ => None,
+    }).collect();
+    assert_eq!(picks, [Some(SongId::from_bytes([0; 16]))], "the clear, and no handle of A");
+}
