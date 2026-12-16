@@ -1567,7 +1567,7 @@ export component TrackRow inherits Rectangle {
 
                 HorizontalLayout {
                     spacing: 6px;
-                    alignment: start;
+                    alignment: root.track.lyric-match ? stretch : start;
 
                     if root.track.downloaded: VerticalLayout {
                         alignment: center;
@@ -1580,7 +1580,6 @@ export component TrackRow inherits Rectangle {
 
                     LinkText {
                         text: root.track.artist;
-                        max-width: root.track.lyric-match ? 110px : 10000px;
                         enabled: root.track.artist-id != "";
                         clicked => {
                             View.card-activated({ kind: CardKind.artist, id: root.track.artist-id, title: root.track.artist });
@@ -1588,12 +1587,16 @@ export component TrackRow inherits Rectangle {
                     }
                     if root.track.lyric-match: Text {
                         text: "Lyrics match";
+                        horizontal-stretch: 0;
                         color: Theme.accent-bright;
                         font-size: 12px;
                         font-weight: 600;
                         vertical-alignment: center;
                     }
                     if root.track.lyric-match && root.track.lyric-line != "": Text {
+                        // Only the space left after the artist and mark belongs to the line.
+                        preferred-width: 0px;
+                        horizontal-stretch: 1;
                         visible: self.width >= 56px;
                         text: root.track.lyric-line;
                         color: Theme.muted;
