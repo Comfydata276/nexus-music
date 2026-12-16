@@ -310,6 +310,7 @@ export global Search {
     in-out property <int> highlight: -1;
     in-out property <bool> preview-wanted;
     callback edited(text: string);
+    callback left-box();
     callback dismissed();
     callback preview(text: string);
     callback activate(index: int);

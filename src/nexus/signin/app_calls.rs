@@ -20,6 +20,8 @@ static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex:
 static LYRICS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn lyrics_enabled() -> bool {
+    #[cfg(test)]
+    if let Some((_, offered)) = app_nexus_calls::TEST_LYRICS.get() { return offered; }
     LYRICS.load(Ordering::Acquire)
 }
 

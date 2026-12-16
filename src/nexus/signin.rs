@@ -881,6 +881,7 @@ pub fn install(ui: &ui::MainWindow) {
                 WindowEvent::Focused(false) => {
                     lyric_search::moved(None);
                     lyric_search::pressed(false);
+                    if let Some(ui) = weak.upgrade() { ui.global::<ui::Search>().invoke_left_box(); }
                 }
                 WindowEvent::MouseInput { state, .. } => lyric_search::pressed(*state == ElementState::Pressed),
                 WindowEvent::Touch(touch) => lyric_search::pressed(matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved)),

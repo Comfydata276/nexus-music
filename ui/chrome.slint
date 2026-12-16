@@ -469,6 +469,10 @@ export component TopBar inherits Rectangle {
     out property <length> search-x: (self.width - self.search-width) / 2;
     // The search box has the keyboard, with a list under it or not.
     out property <bool> typing: search.has-focus;
+    public pure function contains-search(x: length, y: length) -> bool {
+        return search-box.visible && x >= search-box.x && x < search-box.x + search-box.width
+            && y >= search-box.y && y < search-box.y + search-box.height;
+    }
     function report() {
         App.titlebar-layout(self.height, self.nav-right, self.search-x, self.search-x + self.search-width, self.controls-left);
     }
@@ -511,7 +515,7 @@ export component TopBar inherits Rectangle {
         }
     }
 
-    Rectangle {
+    search-box := Rectangle {
         visible: root.in-use;
         x: root.search-x;
         y: (parent.height - self.height) / 2;

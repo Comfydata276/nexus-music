@@ -151,3 +151,89 @@ fn lyric_search_keeps_a_finished_preview_only_for_the_same_copy_and_words() {
     assert!(!state.carry("blue meadow", |_| true));
     assert!(state.page.borrow().is_none() && state.preview.borrow().is_none());
 }
+
+fn in_window(run: impl FnOnce(&Rc<Controller>)) {
+    let _event_loop = test_loop::take();
+    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("lyric-window")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.wire();
+    ctl.ui.window().set_size(slint::LogicalSize::new(820., 560.));
+    ctl.ui.show().unwrap();
+    ctl.ui.global::<ui::App>().set_signed_in(true);
+    crate::search::set_current(Some(crate::search::Index::new(library())));
+    let who = lookup("", 0).ticket.who;
+    app_nexus_calls::TEST_LYRICS.set(Some((who, true)));
+    run(&ctl);
+    ctl.clear_lyrics();
+    app_nexus_calls::TEST_LYRICS.set(None);
+    crate::search::set_current(None);
+    ctl.ui.hide().unwrap();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn lyric_search_cannot_open_a_popup_after_leaving_the_box() {
+    in_window(|ctl| {
+        let app = ctl.ui.global::<ui::App>();
+        let search = ctl.ui.global::<ui::Search>();
+        let settle = || for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            ctl.ui.window().take_snapshot().unwrap();
+        };
+        app.set_search_text("blue lantern".into());
+        app.set_search_focus(1);
+        settle();
+        let begin = || {
+            ctl.edit_lyrics("blue lantern");
+            ctl.show_preview(crate::search::Results::default());
+            ctl.local_preview_ready();
+            ctl.lyric_search.preview.borrow().as_ref().unwrap().ticket.clone()
+        };
+        let ticket = begin();
+        ctl.receive_lyrics(&ticket, found());
+        assert!(search.get_open(), "an answer while typing should open the empty popup");
+        let late = begin();
+        app.set_main_focus(1);
+        settle();
+        ctl.receive_lyrics(&late, found());
+        assert!(!search.get_open(), "an answer after focus left reopened the popup");
+        assert!(late.cancelled.load(Ordering::Acquire));
+        app.set_search_focus(2);
+        settle();
+        let changed = begin();
+        app.set_search_text("other words".into());
+        ctl.receive_lyrics(&changed, found());
+        assert!(!search.get_open(), "old words must not open the popup");
+    });
+}
+
+fn no_lookup(ctl: &Rc<Controller>) {
+    ctl.edit_lyrics("blue lantern");
+    assert!(ctl.lyric_search.preview.borrow().is_none());
+    ctl.lyrics_route(&Route::Search("blue lantern".into()));
+    assert!(ctl.lyric_search.page.borrow().is_none());
+}
+
+#[test]
+fn lyric_search_controller_skips_unsupported_server() {
+    in_window(|ctl| {
+        let who = app_nexus_calls::current().unwrap();
+        app_nexus_calls::TEST_LYRICS.set(Some((who, false)));
+        no_lookup(ctl);
+        app_nexus_calls::TEST_LYRICS.set(Some((who, true)));
+        ctl.edit_lyrics("blue lantern");
+        assert!(ctl.lyric_search.preview.borrow().is_some());
+    });
+}
+
+#[test]
+fn lyric_search_controller_skips_offline_even_before_session_updates() {
+    in_window(|ctl| {
+        ctl.settings.borrow_mut().offline = true;
+        no_lookup(ctl);
+        ctl.settings.borrow_mut().offline = false;
+        ctl.lyrics_route(&Route::Search("blue lantern".into()));
+        assert!(ctl.lyric_search.page.borrow().is_some());
+    });
+}

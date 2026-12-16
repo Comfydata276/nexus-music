@@ -74,7 +74,15 @@ pub(crate) fn attach(driver: Driver) {
     let _ = DRIVER.set(driver);
 }
 
+// A test window can have a verified session without attaching a process-wide driver.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LYRICS: std::cell::Cell<Option<(Context, bool)>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn current() -> Option<Context> {
+    #[cfg(test)]
+    if let Some((who, _)) = TEST_LYRICS.get() { return Some(who); }
     (DRIVER.get()?.context)()
 }
 

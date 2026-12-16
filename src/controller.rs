@@ -5471,6 +5471,9 @@ impl Controller {
         search.on_edited(|text| {
             with(|ctl| ctl.edit_lyrics(&text));
         });
+        search.on_left_box(|| {
+            with(|ctl| ctl.leave_lyric_preview());
+        });
         search.on_dismissed(|| {
             with(|ctl| ctl.cancel_preview());
         });

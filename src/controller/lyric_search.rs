@@ -212,6 +212,12 @@ impl Controller {
         self.lyric_search.preview.replace(Lookup::start(words));
     }
 
+    // Leave the ordinary suggestions alone. An already drawn row may be the
+    // target of this very press. Only a pending lookup could add to the popup.
+    pub(super) fn leave_lyric_preview(&self) {
+        self.lyric_search.preview.borrow_mut().take_if(|lookup| !lookup.visible);
+    }
+
     pub(super) fn cancel_preview(&self) {
         self.ui.global::<ui::Search>().set_preview_wanted(false);
         let next = self.preview_count.get().wrapping_add(1);
@@ -274,6 +280,10 @@ impl Controller {
         if !self.lyric_search.preview_ready.get() { return; }
         let mut preview = self.lyric_search.preview.borrow_mut();
         let Some(lookup) = preview.as_mut().filter(|l| !l.visible && l.ticket.current()) else { return };
+        if !self.ui.get_lyric_focus() || self.ui.global::<ui::App>().get_search_text().trim() != lookup.ticket.words {
+            preview.take();
+            return;
+        }
         let Some(matches) = &lookup.matches else { return };
         let window = self.ui.window();
         let height = window.size().height as f32 / window.scale_factor();
