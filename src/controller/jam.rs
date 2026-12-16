@@ -1372,6 +1372,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// H1 (J5 fault 6): the song paused when requests are put on before it carries on from where
+    /// it was paused when the queue comes to it again, however it is come to; another copy of
+    /// it, and a station, start as ever.
+    #[test]
+    fn a_paused_song_carries_on_where_it_was_after_the_requests() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-left")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let jam = ctl.ui.global::<ui::Jam>();
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "D", "E", "F"]), view: None, record: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        let at = |ctl: &Controller| (ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default(), ctl.playback.borrow().position);
+        let paused_at = |server: &mut Server<'_>, songs: Vec<Song>, on: usize, seconds: f64| {
+            ctl.play_songs(songs, on, "", false);
+            ctl.seek_here(seconds);
+            ctl.set_playing_here(false);
+            ctl.jam_seat(Seat::Nobody);
+            server.starts_in(Mode::Waiting);
+            let a = server.adds("A").expect("kept");
+            server.adds("B").expect("kept");
+            jam.invoke_play_first(a.to_hex().into());
+        };
+        let over = |server: &mut Server<'_>| {
+            crate::jam::happened(Event::Pressed);
+            server.pass(200);
+            ctl.jam.changing.set(false);
+            assert!(!crate::jam::is_on());
+        };
+
+        // Come to by Next: from where it was paused, once; the second copy of it from its start.
+        paused_at(&mut server, list(&["D", "E", "F", "E"]), 1, 42.0);
+        assert_eq!((order(&ctl).as_str(), at(&ctl)), ("A* B* E F E", ("A".to_owned(), 0.0)));
+        ctl.next_track_here();
+        ctl.next_track_here();
+        assert_eq!((order(&ctl).as_str(), at(&ctl)), ("E F E", ("E".to_owned(), 42.0)));
+        ctl.next_track_here();
+        ctl.next_track_here();
+        assert_eq!(at(&ctl), ("E".to_owned(), 0.0), "another copy of it");
+        over(&mut server);
+
+        // Come to as the requests end by themselves: it is not run into from the end of the last
+        // (from its start), it is started where it was.
+        paused_at(&mut server, list(&["D", "E", "F"]), 1, 42.0);
+        ctl.arm_next();
+        assert!(ctl.playback.borrow().armed(), "A runs on into B");
+        ctl.on_engine_event(crate::audio::engine::Event::Finished);
+        assert_eq!(at(&ctl), ("B".to_owned(), 0.0));
+        ctl.arm_next();
+        assert!(!ctl.playback.borrow().armed(), "B does not run on into E from its start");
+        ctl.on_engine_event(crate::audio::engine::Event::Finished);
+        assert_eq!(at(&ctl), ("E".to_owned(), 42.0));
+        over(&mut server);
+
+        // Paused at its very start: from its start, as before.
+        paused_at(&mut server, list(&["D", "E"]), 1, 0.0);
+        ctl.next_track_here();
+        ctl.next_track_here();
+        assert_eq!(at(&ctl), ("E".to_owned(), 0.0));
+        over(&mut server);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// H2: a guest's Shuffle keeps what waits for its turn straight after what plays, in order
+    /// and still waiting, and shuffles only the rest; off again, the list's own order is back.
+    #[test]
+    fn a_guests_shuffle_leaves_the_requests_next_and_waiting() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-shuffle")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let all = ["A", "B", "C", "D", "E", "F", "G", "H"];
+        ctl.play_songs(list(&all[..6]), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: list(&all), view: None, record: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+        server.board();
+        server.adds("G").expect("added");
+        server.adds("H").expect("added");
+        assert_eq!(order(&ctl), "A G* H* B C D E F");
+        for _ in 0..4 {
+            server.board();
+            assert_eq!(server.steers(Change::Shuffle(Switch { on: true })), Ok(()));
+            let shuffled = order(&ctl);
+            assert!(shuffled.starts_with("A G* H* ") && shuffled.len() == "A G* H* B C D E F".len(), "{shuffled}");
+            let (_, waiting) = server.board();
+            assert_eq!(waiting, ["Title G", "Title H"], "still waiting, in the order asked for");
+            assert_eq!(server.steers(Change::Shuffle(Switch { on: false })), Ok(()));
+            assert_eq!(order(&ctl), "A G* H* B C D E F");
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn the_number_that_tells_two_of_one_name_apart_is_a_part_of_its_own() {
         for (name, parts) in [

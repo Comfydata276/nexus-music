@@ -23,7 +23,7 @@ struct Upstream {
     unavailable: bool,
     reject_verification: bool,
     next_failure: Option<(Method, &'static str, StatusCode, &'static str)>,
-    delay: Duration,
+    slow_create: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Remote {
@@ -46,8 +46,13 @@ fn reply(status: StatusCode, body: Value) -> Response { (status, body.to_string(
 
 async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, uri: Uri, bytes: Bytes) -> Response {
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let (slow, delay) = { let server = upstream.lock().unwrap(); (server.slow, server.delay) };
-    if !delay.is_zero() { tokio::time::sleep(delay).await; }
+    let (slow, finish) = { let server = upstream.lock().unwrap(); (server.slow, server.slow_create.clone()) };
+    if let Some(finish) = finish {
+        // Only the six cold-create requests use the paused clock. Hold the last
+        // reply until the page has actually returned with the job still pending.
+        tokio::time::advance(Duration::from_millis(1_250)).await;
+        if uri.path() == "/rest/getUser" { finish.notified().await; }
+    }
     if slow {
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
@@ -142,14 +147,15 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(test: &str, available: bool) -> Self { Self::with_timeout(test, available, Duration::from_millis(250)) }
+    fn new(test: &str, available: bool) -> Self { Self::with_timeout(test, available, Duration::from_millis(250), None) }
 
-    fn with_timeout(test: &str, available: bool, timeout: Duration) -> Self {
+    fn with_timeout(test: &str, available: bool, timeout: Duration, runtime: Option<tokio::runtime::Runtime>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()).within(timeout), address);
-        let (bench, made) = Bench::with_music(test, &[("operator@example.test", true)], music);
+        let (mut bench, made) = Bench::with_music(test, &[("operator@example.test", true)], music);
+        if let Some(runtime) = runtime { bench.runtime = runtime; }
         let nexus_password = password().unwrap().to_string();
         let admin_password = password().unwrap();
         let member_password = password().unwrap();
@@ -757,18 +763,37 @@ fn admin_password_reset_renews_managed_navidrome_and_issues_a_nexus_code() {
 
 #[test]
 fn six_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
-    let mut rig = Rig::with_timeout("nav-slow-cold-add", true, Duration::from_secs(2));
+    // Keep the real two-second request and seven-second page deadlines. As in
+    // the music login deadline test, a blocking task prevents auto-advance
+    // during loopback I/O and disk writes. Only the stand-in moves this clock.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut rig = Rig::with_timeout("nav-slow-cold-add", true, Duration::from_secs(2), Some(runtime));
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let clock = rig.bench.runtime.spawn_blocking(move || hold.recv_timeout(Duration::from_secs(30)));
+    rig.bench.runtime.block_on(async { tokio::time::pause(); });
     rig.save_admin();
     rig.bench.runtime.block_on(async { rig.bench.accounts.music.managed.lock().await.signed_in = None; });
-    rig.server.lock().unwrap().delay = Duration::from_millis(1_250);
+    let finish = Arc::new(tokio::sync::Notify::new());
+    rig.server.lock().unwrap().slow_create = Some(finish.clone());
+    let started = rig.bench.runtime.block_on(async { tokio::time::Instant::now() });
     let reply = rig.add("slow", "slow@example.test");
     assert_eq!(reply.navidrome, Some(NavidromeProblem::StillFinishing));
     assert!(matches!(reply.code, CodeDelivery::Issued(_)));
-    for _ in 0..100 {
-        if !rig.pending(reply.account) { break; }
+    assert_eq!(rig.bench.runtime.block_on(async { started.elapsed() }), Duration::from_millis(6 * 1_250));
+    assert!(rig.pending(reply.account));
+    assert!(!rig.owns(reply.account));
+
+    finish.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.pending(reply.account) {
+        assert_eq!(rig.job(reply.account).problem, None);
+        assert!(Instant::now() < deadline, "cold create did not finish after verification");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!rig.pending(reply.account));
+    assert_eq!(rig.job(reply.account).problem, None);
     assert!(rig.owns(reply.account));
     assert_eq!(rig.server.lock().unwrap().writes, 1);
+    release.send(()).unwrap();
+    rig.bench.runtime.block_on(clock).unwrap().unwrap();
 }

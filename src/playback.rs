@@ -29,6 +29,9 @@ const PRELOAD_SECONDS: f64 = 25.0;
 const QUEUE_ROWS: usize = 400;
 /// How many of those Now Playing shows.
 const UP_NEXT_ROWS: usize = 6;
+
+/// How many paused places a queue keeps for entries put behind requests (`Playback::left`).
+const LEFT_KEPT: usize = 8;
 use crate::sync::HISTORY_LENGTH;
 use crate::ways::{What, Who};
 /// Songs' ids as numbers: enough to see which of a queue is which (`show_queue`).
@@ -98,6 +101,11 @@ pub struct Playback {
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
     resume_at: f64,
+    /// The entries that were paused when requests were put on before them, and the places they
+    /// were paused at: when the queue comes to one again it carries on from there, not from its
+    /// start (J5 fault 6, J6 H1). By number, so another copy of the song starts at its start.
+    /// The newest few only. Not saved: after a restart the queue starts from its saved place.
+    left: Vec<(u64, f64)>,
     listened: f64,
     last_tick: f64,
     scrobbled: bool,
@@ -181,6 +189,7 @@ impl Playback {
             next_token: 0,
             next_cursor: 0,
             resume_at: 0.0,
+            left: Vec::new(),
             listened: 0.0,
             last_tick: 0.0,
             scrobbled: false,
@@ -244,6 +253,36 @@ impl Playback {
         {
             *noted += 1;
         }
+    }
+
+    /// The engine has been told which track to run into next.
+    #[cfg(test)]
+    pub(crate) fn armed(&self) -> bool {
+        self.next_token != 0
+    }
+
+    /// The place the entry the queue is on was left at, if it is the one paused before
+    /// requests: it is taken, and the entry carries on from there once.
+    fn take_left(&mut self) -> Option<f64> {
+        let entry = self.current()?.entry;
+        let at = self.left.iter().position(|&(left, _)| left == entry)?;
+        Some(self.left.remove(at).1)
+    }
+
+    /// The places left in entries of the queue, by where each entry is in it.
+    fn left_in_place(&self) -> Vec<(usize, f64)> {
+        self.left.iter().filter_map(|&(left, at)| self.queue.iter().position(|song| song.entry == left).map(|index| (index, at))).collect()
+    }
+
+    /// The places of `left_in_place` again, for the entries' numbers now.
+    fn left_again(&mut self, left: Vec<(usize, f64)>) {
+        self.left = left.into_iter().filter_map(|(index, at)| self.queue.get(index).map(|song| (song.entry, at))).collect();
+    }
+
+    /// Whether the entry the queue comes to after this one carries on from a place in it: it is
+    /// started when it is come to, not run into from the end of this one.
+    fn follows_left(&self, cursor: usize) -> bool {
+        self.order.get(cursor).and_then(|&index| self.queue.get(index)).is_some_and(|song| self.left.iter().any(|&(left, _)| left == song.entry))
     }
 
     /// The track that follows when the current one ends by itself.
@@ -363,6 +402,7 @@ impl Playback {
     /// A whole queue is in the place of what was: every entry in it is a new one.
     fn numbered_anew(&mut self) {
         self.began.clear();
+        self.left.clear();
         self.queue.iter_mut().for_each(|song| song.entry = 0);
         self.turned();
     }
@@ -478,6 +518,15 @@ impl Playback {
             }
         }
         let place = self.order.get(self.cursor).copied().unwrap_or(self.queue.len());
+        self.stamp();
+        // (A station has no place to carry on from.)
+        if let Some(entry) = self.queue.get(place).filter(|stood_on| stood_on.radio_url.is_empty() && self.position > 0.0).map(|stood_on| stood_on.entry) {
+            self.left.retain(|&(left, _)| left != entry);
+            if self.left.len() == LEFT_KEPT {
+                self.left.remove(0);
+            }
+            self.left.push((entry, self.position));
+        }
         let first = Song { request: carry.first, queued: false, ..song };
         let songs: Vec<Song> = std::iter::once(first).chain(carry.songs.into_iter().map(|song| Song { queued: true, ..song })).collect();
         let many = songs.len();
@@ -688,14 +737,17 @@ impl Controller {
         let _way = self.way_in(Who::Here, What::Playing);
         journal::stop(Stopped::AnotherChoice);
         journal::beginning(self.journal_choice());
-        {
+        let left = {
             let mut pb = self.playback.borrow_mut();
             pb.put_on_before(song);
             pb.playing = true;
             pb.failures = 0;
             pb.autoplay_resume = false;
-        }
+            pb.left_in_place()
+        };
         self.whole_queue();
+        // (Numbered anew as a whole queue: the places left go with their entries.)
+        self.playback.borrow_mut().left_again(left);
         self.start_current(0.0);
         self.sync_transport();
     }
@@ -711,6 +763,7 @@ impl Controller {
 
     /// Loads the track at the cursor into the engine.
     fn start_current(self: &Rc<Self>, at: f64) {
+        let at = if at == 0.0 { self.playback.borrow_mut().take_left().unwrap_or(at) } else { at };
         self.load_current(at, true);
     }
 
@@ -945,11 +998,11 @@ impl Controller {
     }
 
     /// Tells the engine which track to run into next, so the handover is gapless.
-    fn arm_next(self: &Rc<Self>) {
+    pub(crate) fn arm_next(self: &Rc<Self>) {
         let Some(client) = self.client() else { return };
         let request = {
             let mut pb = self.playback.borrow_mut();
-            let Some(cursor) = pb.following() else { return };
+            let Some(cursor) = pb.following().filter(|&cursor| !pb.follows_left(cursor)) else { return };
             let Some(song) = pb.order.get(cursor).and_then(|&i| pb.queue.get(i)).cloned() else {
                 return;
             };

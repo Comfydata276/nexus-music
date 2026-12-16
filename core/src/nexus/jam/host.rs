@@ -35,6 +35,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 /// past this the host reads how things stand.
 pub const ANSWER_WITHIN_MS: Time = CHANGE_WITHIN_MS;
 
+/// How long before the server gives up on a guest's press that is to begin the music the host
+/// gives up on it itself: its own answer then reaches the guest, and not the server's `unknown`
+/// (at most half the time the press has left).
+const BEGIN_EARLY_MS: Time = 1_000;
+
 /// The states whose queue a guest's Clear may still name. Older ones are `changed`.
 const NEWEST_KEPT: usize = 256;
 
@@ -1319,7 +1324,8 @@ impl Host {
         };
         let mark = self.waiting().find(|request| request.pick == pick).ok_or(WhyNot::Gone)?.mark;
         let todo = self.play(pick).ok_or(WhyNot::Gone)?;
-        self.edit(Editing::Begin { op: it.op, until: it.ends(), actor: it.participant, mark, what });
+        let until = it.ends().saturating_sub(BEGIN_EARLY_MS.min(it.within_ms / 2));
+        self.edit(Editing::Begin { op: it.op, until, actor: it.participant, mark, what });
         Ok(Some(todo))
     }
 

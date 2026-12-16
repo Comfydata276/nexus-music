@@ -84,6 +84,8 @@ pub(super) struct Reading {
     one: Cell<Option<JamId>>,
     /// The last person and the last thing done that were read of it.
     read: Cell<(u64, u64)>,
+    /// The names of the people read of it, by number: who steered is named from them.
+    names: RefCell<std::collections::HashMap<u64, Label>>,
     /// A Jam has begun or is over since the list was read.
     old: Cell<bool>,
     /// What was read last: what "Try again" asks for.
@@ -169,7 +171,7 @@ impl Controller {
         } else {
             self.past_level(NONE);
         }
-        (past.jams.set_vec(vec![]), past.lines.set_vec(vec![]));
+        (past.jams.set_vec(vec![]), past.lines.set_vec(vec![]), past.names.borrow_mut().clear());
         (past.next.take(), past.one.set(None), past.old.set(false));
     }
 
@@ -211,7 +213,7 @@ impl Controller {
         if let Some(jam) = jam {
             let Some(row) = past.jams.iter().find(|row| row.jam == jam.to_hex().as_str()) else { return };
             (past.one.set(Some(jam)), past.read.set((0, 0)));
-            past.lines.set_vec(vec![]);
+            (past.lines.set_vec(vec![]), past.names.borrow_mut().clear());
             (window.set_past_title(row.when), window.set_past_about(row.about), window.set_past_on(row.on));
             self.past_level(ONE);
         }
@@ -307,12 +309,14 @@ impl Controller {
                 past.lines.push(heading(if first { "People" } else { "More people" }));
             }
             past.lines.extend(told.people.iter().map(|person| person_line(person, one.on)));
+            past.names.borrow_mut().extend(told.people.iter().map(|person| (person.participant, person.name.clone())));
         }
         if !told.events.is_empty() {
             if !told.people.is_empty() || last != Some(DONE) {
                 past.lines.push(heading("What was done"));
             }
-            past.lines.extend(told.events.iter().map(event_line));
+            let names = past.names.borrow();
+            past.lines.extend(told.events.iter().map(|done| event_line(done, done.actor.and_then(|actor| names.get(&actor)))));
         }
         let row = row(&one, crate::local_time::now().year());
         (jam.set_past_about(row.about), jam.set_past_on(one.on), jam.set_past_more_there(told.more));
@@ -425,39 +429,47 @@ fn person_line(person: &Person, on: bool) -> ui::PastLine {
     ui::PastLine { kind: PERSON, first: person.name.as_str().into(), second: words.into() }
 }
 
-fn event_line(done: &Done) -> ui::PastLine {
+/// `by`: the name of the guest who steered, if they are among the people read.
+fn event_line(done: &Done, by: Option<&Label>) -> ui::PastLine {
     let who = |nobody| done.name.as_ref().map_or(nobody, Label::as_str);
+    let guest = by.map_or("A guest", Label::as_str);
+    // (The host's own are kept as the host's, 0; what the player did by itself is nobody's.)
+    let a_guests = done.actor.is_some_and(|actor| actor > 0);
     let song = done.title.as_ref().map(|title| title.as_str()).filter(|title| !title.is_empty()).map_or("a song".to_owned(), |title| format!("“{title}”"));
     let by = done.artist.as_ref().map(|artist| artist.as_str()).filter(|artist| !artist.is_empty()).map_or(String::new(), |artist| format!(" by {artist}"));
     let asked = if done.participant.is_some() { format!(", asked for by {}", who("a guest")) } else { String::new() };
     let words = match done.what {
         Did::Added => format!("{} asked for {song}{by}", who("A guest")),
         Did::Withdrawn => format!("{} took back {song}", who("A guest")),
-        Did::Moved => match (done.before, done.after) {
-            (Some(before), Some(after)) => format!("You moved {song} from {before} to {after}"),
-            _ => format!("You moved {song}"),
-        },
+        Did::Moved => {
+            let who = if a_guests { guest } else { "You" };
+            match (done.before, done.after) {
+                (Some(before), Some(after)) => format!("{who} moved {song} from {before} to {after}"),
+                _ => format!("{who} moved {song}"),
+            }
+        }
         Did::HostRemoved => format!("You removed {song}{asked}"),
         Did::Played => format!("Played {song}{by}{asked}"),
+        Did::Skipped if a_guests => format!("{guest} skipped {song}{asked}"),
         Did::Skipped => format!("Skipped {song}{asked}"),
         Did::LinkReplaced => "You replaced the link, and everyone was sent out".to_owned(),
-        // J6: a guest's steering. (Who did it is named in J6's PC slice, from the event's actor.)
-        Did::Removed => format!("A guest took {song} out of the queue"),
-        Did::Jumped => format!("A guest played {song} from the queue"),
-        Did::WentBack => format!("A guest went back to {song}"),
+        // J6: a guest's steering, named from the event's actor.
+        Did::Removed => format!("{guest} took {song} out of the queue"),
+        Did::Jumped => format!("{guest} played {song} from the queue"),
+        Did::WentBack => format!("{guest} went back to {song}"),
         Did::Cleared => match done.before {
-            Some(1) => "A guest cleared the queue: 1 song".to_owned(),
-            Some(count) => format!("A guest cleared the queue: {count} songs"),
-            None => "A guest cleared the queue".to_owned(),
+            Some(1) => format!("{guest} cleared the queue: 1 song"),
+            Some(count) => format!("{guest} cleared the queue: {count} songs"),
+            None => format!("{guest} cleared the queue"),
         },
-        Did::Paused => format!("A guest paused {song}"),
-        Did::Resumed => format!("A guest played {song} on"),
-        Did::Seeked => format!("A guest moved through {song}"),
-        Did::Shuffle => if done.after == Some(1) { "A guest turned shuffle on".to_owned() } else { "A guest turned shuffle off".to_owned() },
+        Did::Paused => format!("{guest} paused {song}"),
+        Did::Resumed => format!("{guest} played {song} on"),
+        Did::Seeked => format!("{guest} moved through {song}"),
+        Did::Shuffle => format!("{guest} turned shuffle {}", if done.after == Some(1) { "on" } else { "off" }),
         Did::Repeat => match done.after {
-            Some(1) => "A guest set repeat to the whole queue".to_owned(),
-            Some(2) => "A guest set repeat to one song".to_owned(),
-            _ => "A guest turned repeat off".to_owned(),
+            Some(1) => format!("{guest} set repeat to the whole queue"),
+            Some(2) => format!("{guest} set repeat to one song"),
+            _ => format!("{guest} turned repeat off"),
         },
         Did::Other if done.title.is_some() => format!("Something this version doesn’t know was done with {song}"),
         Did::Other => "Something this version doesn’t know was done".to_owned(),
@@ -550,7 +562,27 @@ mod tests {
             (Done { after: Some(0), ..done(Did::Shuffle, false) }, "A guest turned shuffle off"),
             (Done { after: Some(2), ..done(Did::Repeat, false) }, "A guest set repeat to one song"),
         ] {
-            assert_eq!(event_line(&done).second, words);
+            assert_eq!(event_line(&done, None).second, words);
+        }
+        // Who steered is named, when they are among the people read: not the one who asked for the song.
+        let jo = Label::kept("Jo").unwrap();
+        for (done, words) in [
+            (Done { actor: Some(2), ..done(Did::Removed, true) }, "Jo took “River” out of the queue"),
+            (Done { actor: Some(2), before: Some(3), ..done(Did::Cleared, false) }, "Jo cleared the queue: 3 songs"),
+            (Done { actor: Some(2), after: Some(1), ..done(Did::Shuffle, false) }, "Jo turned shuffle on"),
+            (Done { actor: Some(2), after: Some(1), ..done(Did::Repeat, false) }, "Jo set repeat to the whole queue"),
+            (Done { actor: Some(2), ..done(Did::Paused, false) }, "Jo paused “River”"),
+            (Done { actor: Some(2), ..done(Did::Seeked, false) }, "Jo moved through “River”"),
+            // A guest's move and skip are kept with the host's words, under the guest.
+            (Done { actor: Some(2), before: Some(3), after: Some(1), ..done(Did::Moved, false) }, "Jo moved “River” from 3 to 1"),
+            (Done { actor: Some(2), ..done(Did::Skipped, true) }, "Jo skipped “River”, asked for by Sam"),
+            (Done { actor: Some(0), before: Some(3), after: Some(1), ..done(Did::Moved, false) }, "You moved “River” from 3 to 1"),
+            (Done { actor: None, ..done(Did::Skipped, true) }, "Skipped “River”, asked for by Sam"),
+            // A guest's own request is still theirs, and the host's own lines are not a guest's.
+            (Done { actor: Some(2), ..done(Did::Added, true) }, "Sam asked for “River” by A band"),
+            (Done { actor: Some(2), ..done(Did::Played, true) }, "Played “River” by A band, asked for by Sam"),
+        ] {
+            assert_eq!(event_line(&done, Some(&jo)).second, words);
         }
     }
     // ----- What is asked, and what is shown of the answers -----------------------------------
@@ -739,6 +771,27 @@ mod tests {
         (rig.jam().invoke_past_back(), rig.jam().invoke_open_one(id(1).to_hex().as_str().into()));
         assert_eq!(rig.one_asked().1, Ask::One { jam: id(1), people: 0, events: 0 });
         assert!(rig.lines().is_empty());
+    }
+
+    /// A guest's steering is told under their name, from the people read of that Jam so far.
+    #[test]
+    fn who_steered_is_named_from_the_people_read() {
+        let person = |participant, name: &str| Person { participant, name: Label::kept(name).unwrap(), joined_ms: THEN, gone_ms: Some(THEN + 1), gone: Some(Gone::Left) };
+        let steer = |n, actor, what| Done {
+            n, at_ms: THEN, what, actor: Some(actor), participant: None, name: None, title: Some(Shown::new("River")), artist: None, before: None, after: None,
+        };
+        let rig = Rig::listed("nexus-past-names", &[jam(1)], None);
+        rig.jam().invoke_open_one(id(1).to_hex().as_str().into());
+        let told = |people: Vec<Person>, events: Vec<Done>, more| Ok(Said::One(Told { past: Some(jam(1)), people: upto(people), events: upto(events), more }));
+        rig.answer(rig.one_asked(), told(vec![person(1, "Sam"), person(2, "Jo")], vec![steer(1, 2, Did::Paused), steer(2, 1, Did::Jumped), steer(3, 3, Did::Paused)], true));
+        assert_eq!(rig.lines(), ["# People", "Sam", "Jo", "# What was done", "Jo paused “River”", "Sam played “River” from the queue", "A guest paused “River”"]);
+        rig.jam().invoke_past_more();
+        rig.answer(rig.one_asked(), told(vec![person(3, "Kim")], vec![steer(4, 3, Did::WentBack), steer(5, 2, Did::Seeked)], false));
+        assert_eq!(rig.lines()[7..], ["# More people", "Kim", "# What was done", "Kim went back to “River”", "Jo moved through “River”"]);
+        // Opened again, it is read from its beginning: no name is kept from before.
+        (rig.jam().invoke_past_back(), rig.jam().invoke_open_one(id(1).to_hex().as_str().into()));
+        rig.answer(rig.one_asked(), told(vec![], vec![steer(1, 2, Did::Paused)], false));
+        assert_eq!(rig.lines(), ["# What was done", "A guest paused “River”"]);
     }
 
     #[test]
