@@ -557,7 +557,7 @@ connection.
 | `src/bulk.rs` | Asks Lidarr for many albums at once: the one job, its file, its thread and the three it looks albums up on. The rules are `core/src/bulk.rs`. |
 | `src/musicbrainz.rs` | Finds songs, discographies and track lists for music that isn't in the library. |
 | `src/gate.rs` | Browser sign-in for a Lidarr that sits behind Authentik: the browser's part. The rules are `core/src/gate.rs`. |
-| `src/jam.rs` | Jams and linked devices: being steered through a relay, steering someone else's playback, and handing a queue from one device to another. |
+| `src/jam.rs` | Hosts a Jam on the account connection and passes guest requests to the player. |
 | `relay/` | The jam relay: a separate small program (its own `Cargo.toml`) with the page guests without the app use. |
 | `src/update.rs` | Finds, downloads and verifies new releases. |
 | `src/lyrics.rs` | The server's lyrics, kept so they show at once. |
@@ -593,7 +593,7 @@ window, the files, the connections.
 | `core/src/time.rs` | The times a server sends, and a device's clock set beside the server's. |
 | `core/src/playlists.rs` | A change to a playlist, described so it means the same if the playlist has changed. |
 | `core/src/address.rs` | What a typed server address means, and when plain HTTP matters. |
-| `core/src/jam.rs` | Reading a jam's link; what a jam says of a song; what a device does for whoever asks it something. |
+| `core/src/nexus/jam.rs` | Jam links, guest permissions, queue changes and the messages the host and guests exchange with the server. |
 | `core/src/levelling.rs` | When a song counts as playing with its album. |
 | `core/src/queue.rs` | What becomes of the queue when the list it was started from changes. |
 | `core/src/musicbrainz.rs`, `listenbrainz.rs`, `offer.rs` | The questions put to MusicBrainz and ListenBrainz and what is made of the answers. |
