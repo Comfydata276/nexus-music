@@ -31,6 +31,8 @@ struct Run {
     calls: Receiver<(String, Sender<&'static str>)>,
     stages: Receiver<SearchUpdate>,
     wanted: Arc<AtomicBool>,
+    watch_coordinator: Arc<AtomicBool>,
+    coordinator_checks: Receiver<()>,
     worker: std::thread::JoinHandle<Result<SearchUpdate, Stopped>>,
 }
 
@@ -39,8 +41,12 @@ impl Run {
         let (send, calls) = mpsc::channel();
         let (publish, stages) = mpsc::channel();
         let wanted = Arc::new(AtomicBool::new(true));
+        let watch_coordinator = Arc::new(AtomicBool::new(false));
+        let (checked, coordinator_checks) = mpsc::channel();
         let live = wanted.clone();
+        let watch = watch_coordinator.clone();
         let worker = std::thread::spawn(move || {
+            let coordinator = std::thread::current().id();
             let http = Arc::new(Held(send));
             let lidarr = crate::lidarr::Lidarr::new("http://lidarr.test", "fixture", None, http.clone());
             let listenbrainz = ListenBrainz::new(http.clone());
@@ -48,11 +54,18 @@ impl Run {
             let history = || (http.wait("history") == "ok").then(|| vec![Asked { album: "m".into(), ..Default::default() }]);
             search_progressive(
                 Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz },
-                &tests::current, &Offers::new(), &|| true, &history, Arc::new(move || live.load(Ordering::Acquire)), query,
+                &tests::current, &Offers::new(), &|| true, &history,
+                Arc::new(move || {
+                    if std::thread::current().id() == coordinator && watch.load(Ordering::Acquire) {
+                        let _ = checked.send(());
+                    }
+                    live.load(Ordering::Acquire)
+                }),
+                query,
                 &mut |stage| publish.send(stage).unwrap(),
             )
         });
-        Self { calls, stages, wanted, worker }
+        Self { calls, stages, wanted, watch_coordinator, coordinator_checks, worker }
     }
 
     // None of the calls in a group may wait for another.
@@ -64,14 +77,24 @@ impl Run {
         })
     }
 
+    /// Release one call and wait until the coordinator thread pulls its event from
+    /// the channel (calling `wanted()` on the coordinator loop). Only call while
+    /// every other worker call is still held so no other event can arrive first.
+    fn release_and_wait_coordinator(&self, call: Sender<&'static str>, body: &'static str) {
+        self.watch_coordinator.store(true, Ordering::Release);
+        call.send(body).unwrap();
+        self.coordinator_checks.recv_timeout(WAIT).expect("coordinator did not take the event");
+        self.watch_coordinator.store(false, Ordering::Release);
+    }
+
     fn stage(&self) -> SearchUpdate {
         self.stages.recv_timeout(WAIT).expect("answer was held back")
     }
 
     fn finish(self) -> Result<SearchUpdate, Stopped> {
         let result = self.worker.join().unwrap();
-        assert!(self.calls.try_recv().is_err(), "extra call");
-        assert!(self.stages.try_recv().is_err(), "unexpected snapshot");
+        assert_eq!(self.calls.try_recv().ok().map(|(path, _)| path), None, "extra call");
+        assert_eq!(self.stages.try_recv().ok(), None, "unexpected snapshot");
         result
     }
 }
@@ -132,24 +155,72 @@ fn progressive_artist_first_and_a_stop_during_recording_search() {
 fn progressive_song_is_visible_before_listens_and_a_missing_history_never_enables_requests() {
     let run = Run::new("Low Tide");
     let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    // Force the failed history event into the coordinator before any data reply can race it.
+    run.release_and_wait_coordinator(history, "failed");
     artists.send("[]").unwrap();
     albums.send(ALBUM).unwrap();
-    assert_eq!(run.stage().outside.albums[0].album, "m");
-    history.send("failed").unwrap();
+    let first = run.stage();
+    assert_eq!(first.outside.albums[0].album, "m");
+    assert!(!first.marks_ready && !first.outside.failed);
+    assert_eq!(first.outside.note, "Looking for more matches…");
     let [songs] = run.group(["recording"]);
     songs.send(SONG).unwrap();
     let early = run.stage();
     assert_eq!(early.outside.songs[0].0.title, "Low Tide");
-    assert!(!early.marks_ready);
+    assert!(!early.marks_ready && !early.outside.failed);
+    assert_eq!(early.outside.note, "Looking for more matches…");
     let [plays] = run.group(["popularity/recording"]);
     plays.send("[]").unwrap();
     let listed = run.stage();
     assert_eq!(listed.outside.albums.iter().map(|a| a.album.as_str()).collect::<Vec<_>>(), ["m", "r"]);
     assert_eq!(listed.outside.artists[0].id, "ck");
+    assert!(!listed.marks_ready && listed.outside.failed);
+    assert_eq!(listed.outside.note, "Couldn't check your previous requests. Try again to enable requesting.");
     let [picture] = run.group(["artist/lookup"]);
     picture.send(ARTIST).unwrap();
     let done = run.finish().unwrap();
     assert!(!done.marks_ready && done.outside.failed);
+    assert_eq!(done.outside.note, listed.outside.note);
+    assert_eq!(done.outside.songs, early.outside.songs);
+    assert_eq!(done.outside.albums, listed.outside.albums);
+    assert_eq!(done.outside.artists[0].id, "ck");
+}
+
+#[test]
+fn progressive_history_failing_after_list_updates_the_note_without_enabling_requests() {
+    let run = Run::new("Low Tide");
+    let [artists, albums, history] = run.group(["artist/lookup", "album/lookup", "history"]);
+    artists.send("[]").unwrap();
+    albums.send(ALBUM).unwrap();
+    let first = run.stage();
+    assert_eq!(first.outside.albums[0].album, "m");
+    assert!(!first.marks_ready && !first.outside.failed);
+    assert_eq!(first.outside.note, "Looking for more matches…");
+    let [songs] = run.group(["recording"]);
+    songs.send(SONG).unwrap();
+    let early = run.stage();
+    assert_eq!(early.outside.songs[0].0.title, "Low Tide");
+    assert!(!early.marks_ready && !early.outside.failed);
+    let [plays] = run.group(["popularity/recording"]);
+    plays.send("[]").unwrap();
+    let listed = run.stage();
+    assert_eq!(listed.outside.albums.iter().map(|a| a.album.as_str()).collect::<Vec<_>>(), ["m", "r"]);
+    assert_eq!(listed.outside.artists[0].id, "ck");
+    assert!(!listed.marks_ready && !listed.outside.failed);
+    assert_eq!(listed.outside.note, "Checking previous requests…");
+    // Hold the artist picture so the failed history update lands strictly between listed and done.
+    let [picture] = run.group(["artist/lookup"]);
+    history.send("failed").unwrap();
+    let failed_history = run.stage();
+    assert!(!failed_history.marks_ready && failed_history.outside.failed);
+    assert_eq!(failed_history.outside.note, "Couldn't check your previous requests. Try again to enable requesting.");
+    assert_eq!(failed_history.outside.songs, early.outside.songs);
+    assert_eq!(failed_history.outside.albums, listed.outside.albums);
+    assert_eq!(failed_history.outside.artists[0].id, "ck");
+    picture.send(ARTIST).unwrap();
+    let done = run.finish().unwrap();
+    assert!(!done.marks_ready && done.outside.failed);
+    assert_eq!(done.outside.note, failed_history.outside.note);
     assert_eq!(done.outside.songs, early.outside.songs);
     assert_eq!(done.outside.albums, listed.outside.albums);
     assert_eq!(done.outside.artists[0].id, "ck");
