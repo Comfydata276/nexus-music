@@ -96,11 +96,11 @@ class Copy(Windows):
         wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then)
         return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel())
 
-    def find(self, text, nth=0):
-        """Where these words stand in the panel."""
+    def find(self, text, nth=0, box=None):
+        """Where these words stand in the panel (or in `box`, a part of it from its left edge)."""
         left = self.panel_at()[0]
         places = []
-        for _, _, y, words in self.panel():
+        for _, _, y, words in (self.panel(box) if box else self.panel()):
             said = [w[4].casefold().strip(".,:()[]|") for w in words]
             wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
             for at in range(len(said)):
@@ -112,8 +112,8 @@ class Copy(Windows):
         places = [place for at, place in enumerate(places) if not any(abs(place[0] - old[0]) < 12 and abs(place[1] - old[1]) < 8 for old in places[:at])]
         return places[nth] if nth < len(places) else None
 
-    def press(self, text, seconds=8, nth=0):
-        place = wait_for(lambda: self.find(text, nth), seconds, 0.5)
+    def press(self, text, seconds=8, nth=0, box=None):
+        place = wait_for(lambda: self.find(text, nth, box), seconds, 0.5)
         assert place, f"no {text!r} in the panel: {[row[0] for row in self.panel()]}"
         self.note(f"click {place} {text}")
         self.cmd("xdotool", "mousemove", *place, "click", "1")
@@ -214,7 +214,8 @@ class House:
         shown = lambda: copy.says("Hide code") or copy.says("Show code") or any("code" in row for row in above())
         assert until_true(shown, 8), "no Share panel: " + str([row[0] for row in copy.panel()])
         if hide:
-            copy.press("Hide code")   # (the code's squares spoil the reading of the words about it)
+            # (The code's squares spoil the reading of the words about it: "Hide code" is looked for above them.)
+            copy.press("Hide code", box=(left, top, width, 275))
         return link
 
     def emptied(self, copy):
