@@ -2017,6 +2017,33 @@ test("a waiting Play with the same first entry, or Jump to one that moved, can r
   }
 });
 
+for (const first of ["view", "result"]) {
+  test("Remove behind a starting Play follows the same request once after changed, " + first + " first", () => {
+    const [song, next] = [pick("Dawn"), pick("Cloud", 2)];
+    const b = steering({ state: "waiting", now: null, queue: [song, next] });
+    action(menu(b, 1), "Remove").onclick();
+    b.answered(650);
+    const changing = shared(3, { state: "changing", open: false, now: null, queue: [next] });
+    if (first === "view") b.told(changing);
+    b.told(result(1, "changed"));
+    if (first === "result") b.told(changing);
+    assert.equal(b.at.working.textContent, "Removing…");
+    b.told(shared(4, { now: playing({ song: song.entry }), queue: [next] }));
+    b.answered(3_000);
+    assert.deepEqual(b.all("steer").map(s => [s.n, s.revision, s.do]), [
+      [1, 12, { remove: { entry: next.entry } }],
+      [2, 14, { remove: { entry: next.entry } }]
+    ]);
+    assert.equal(b.at.picks.children.length, 1);
+    b.told(shared(5, { queue: [] }));
+    b.told(result(2, "removed"));
+    b.answered(10_000);
+    assert.equal(b.at.picks.children.length, 0);
+    assert.equal(b.at.working.textContent, "");
+    assert.equal(b.all("steer").length, 2);
+  });
+}
+
 test("a Remove which times out in the server queue stays pending through busy until it succeeds", () => {
   const b = steering({ state: "waiting", now: null, queue: [pick("Dawn")] });
   action(menu(b, 0), "Remove").onclick();
