@@ -192,6 +192,47 @@ async fn an_evening_is_kept_and_its_host_reads_it() {
     assert_eq!(rows(&rig).await, [0, 0, 0]);
 }
 
+/// J6 (the lead's rulings on `jams3`, 16 Dec): what a guest steered is written in the table
+/// release 1 made, under that guest, with its count or setting in the places a move has; the store
+/// stays in the form it was in (10), and its host reads all nine words back.
+#[tokio::test]
+async fn a_guests_steering_is_written_in_the_form_there_was() {
+    let (rig, _) = rig("jam-history-steered", &[1], DATA_BUDGET_DEFAULT).await;
+    let (mut host, started) = recorded(&rig, 0).await;
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    let sam_is = sam.welcome.participant;
+    let did = |what, before, after| Note { actor: Some(sam_is), before, after, ..note(what, 4, None) };
+    // (Eight go in one record at most.)
+    notes(&mut host, 1, vec![
+        did(Noted::Removed, None, None), did(Noted::Jumped, None, None), did(Noted::WentBack, None, None),
+        did(Noted::Cleared, Some(3), None), did(Noted::Paused, None, None), did(Noted::Resumed, None, None),
+        did(Noted::Seeked, None, None), did(Noted::Shuffle, None, Some(1)),
+    ]).await;
+    notes(&mut host, 9, vec![did(Noted::Repeat, None, Some(2))]).await;
+    let told = newest(&rig, 0, |told| told.events.len() == 9).await;
+    // (`actor` is the guest who did it, among the people by that number; `participant` and `name`
+    // stay those of who asked for the song, none here.)
+    let events: Vec<_> = told.events.iter().map(|done| (done.what, done.actor, done.participant, done.before, done.after)).collect();
+    let sam = Some(sam_is);
+    assert_eq!(events, [
+        (Did::Removed, sam, None, None, None), (Did::Jumped, sam, None, None, None), (Did::WentBack, sam, None, None, None),
+        (Did::Cleared, sam, None, Some(3), None), (Did::Paused, sam, None, None, None), (Did::Resumed, sam, None, None, None),
+        (Did::Seeked, sam, None, None, None), (Did::Shuffle, sam, None, None, Some(1)), (Did::Repeat, sam, None, None, Some(2)),
+    ]);
+    assert_eq!(told.people.iter().map(|one| (one.participant, one.name.as_str())).collect::<Vec<_>>(), [(sam_is, "Sam")]);
+    end(&mut host, 9).await;
+    written(&rig).await;
+    // Nothing new is stored for it: the same form, and its words in the column release 1 made.
+    let (form, words): (i64, Vec<String>) = rig.accounts.desk.ask(|keeper| {
+        let db = keeper.data().connection();
+        let form = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let mut query = db.prepare("SELECT what FROM jam_events ORDER BY n").unwrap();
+        (form, query.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect())
+    }).await.unwrap();
+    assert_eq!((form, nexus_music_server::store::data::FORM), (10, 10));
+    assert_eq!(words, ["removed", "jumped", "went_back", "cleared", "paused", "resumed", "seeked", "shuffle", "repeat"]);
+}
+
 #[tokio::test]
 async fn one_that_keeps_none_writes_nothing_and_its_page_does_not_say_so() {
     let (rig, _) = rig("jam-history-none", &[1], DATA_BUDGET_DEFAULT).await;

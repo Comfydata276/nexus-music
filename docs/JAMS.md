@@ -9,10 +9,11 @@ Off unless the server's `NEXUS_JAMS` is `on` (it also needs `NEXUS_LINKING` on a
 `NEXUS_PUBLIC_ORIGIN`). Off, nothing below exists: no word in `hello`, the envelope is a frame
 the server cannot read, `/jam/…` is a path there is not.
 
-On, `hello` has the word **`jams2`** in `has`, and an app offers Jams only beside that very word
+On, `hello` has the word **`jams3`** in `has`, and an app offers Jams only beside that very word
 (`HAS_JAMS` in `core/src/nexus/jam.rs`). It is another word whenever what the two say to each other
 changes: an app or a server of another level then shows nothing of Jams, in place of a Start that is
-never answered. The word before it, `jams`, was that of builds that were never released.
+never answered. The words before it: `jams`, of builds that were never released, and `jams2`, of
+release 1 (to 0.41.31). `jams3` (J6) is guests steering the host's player; it stores nothing new.
 
 ## Who decides what
 
@@ -200,9 +201,15 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   it, and says in `last` what number the newest of all there were had (0: there were none). A number
   that is missing on the way or at the end shows, and the history then says that it is not whole.
   `last` is null where the app can't say: something happened that it never made a note of.
-  `{"what","pick","song","title","artist","by","before","after"}`: `what` is `number` (the
+  `{"what","pick","song","title","artist","by","actor","before","after"}`: `what` is `number` (the
   library's number for a request, `song`), `moved` (with its places in the list, from 1),
-  `host_removed`, `played` or `skipped`; `by` is who asked for it, or null.
+  `host_removed`, `played` or `skipped`; `by` is who asked for it, or null. Since `jams3`, what a
+  guest steered, with `actor` that guest's participant (null: the host's, or the player's own):
+  `removed`, `jumped`, `went_back`, `cleared` (`before`: how many songs went), `paused`,
+  `resumed`, `seeked`, `shuffle` (`after`: 1 on, 0 off) and `repeat` (`after`: 0 off, 1 all,
+  2 one); and `moved` and `skipped` by a guest. None of it is sent for a Jam that is not kept, and
+  nothing the host does at its own player is among it. The store keeps them in `jam_events` as
+  release 1 made it: no table, column or form is new.
 
 ### The host is told
 
