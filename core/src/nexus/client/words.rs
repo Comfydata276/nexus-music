@@ -50,6 +50,10 @@ pub const HELD_DELETED: &str = "Your listening history was deleted again.";
 /// It is answered, and this device does not know how: elsewhere, or its own answer's reply was lost.
 pub const HELD_SETTLED: &str = "That has been answered. Your listening is being added to your history again.";
 pub const HELD_UNREACHED: &str = "Couldn't reach your Nexus server. Try again.";
+/// The answer was written, its reply was lost, and trusted looks still showed the history held up to the limit.
+pub const HELD_STILL_HELD: &str = "That didn't go through. Try again.";
+/// The answer was written, its reply was lost, and no trusted look returned within the limit.
+pub const HELD_UNCONFIRMED: &str = "Your Nexus server didn't answer in time, so your choice may or may not have gone through. Try again in a moment.";
 pub const HELD_NOT_TAKEN: &str = "Your Nexus server didn't take that. Try again.";
 pub const HELD_WRONG_PASSWORD: &str = "That password didn't match. Try again.";
 pub const HELD_NO_PASSWORD: &str = "Enter your current Nexus password.";

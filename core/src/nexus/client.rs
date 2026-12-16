@@ -1345,8 +1345,10 @@ enum Purpose {
     /// A batch of the journal's events, for this account (13.3).
     Events { account: JournalAccount, batch: events::Batch },
     RecapNotice { scope: AppScope, accept: bool },
-    /// H1: what a held history is now (`said`: none), or the person's answer to it.
-    HeldHistory { scope: AppScope, said: Option<held_history::Said> },
+    /// H1: what a held history is now (`said`: none), or the person's answer to it. When
+    /// `within_ms` is set, this look is settling a written answer whose reply was lost, cut to
+    /// what is left of reconciliation's one limit.
+    HeldHistory { scope: AppScope, said: Option<held_history::Said>, within_ms: Option<u64> },
     RecapEvents { scope: AppScope, batch: events::recap::Upload },
     /// The Diagnostics report (14.4).
     Diagnostics,

@@ -223,10 +223,11 @@ impl Client {
                         call.written = true;
                     }
                 }
-                // L3: what a password change or a force out that ends with nothing behind it
-                // says depends on whether it was written.
+                // L3: what a password change, force out or held-history answer that ends with
+                // nothing behind it says depends on whether it was written.
                 Purpose::ChangePassword => live.password_written = true,
                 Purpose::ForceOut { device, .. } if !live.force_written.contains(&device) => live.force_written.push(device),
+                Purpose::HeldHistory { said: Some(_), .. } => live.held.answer_written = true,
                 _ => {}
             }
         }
@@ -289,7 +290,7 @@ impl Client {
         match what {
             Purpose::App { endpoint, scope, .. } => !endpoint.sharing() && now.scope.same_session(*scope)
                 && (!endpoint.life_bound() || now.scope.life == scope.life),
-            Purpose::RecapNotice { scope, accept: true } | Purpose::HeldHistory { scope, said: Some(_) } => now.scope == *scope,
+            Purpose::RecapNotice { scope, accept: true } | Purpose::HeldHistory { scope, said: Some(_), .. } => now.scope == *scope,
             Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
             _ => false,
         }

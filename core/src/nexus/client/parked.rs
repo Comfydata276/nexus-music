@@ -26,11 +26,12 @@ impl Late {
 }
 
 impl Purpose {
-    /// K1: a deed written to the server (a password change, a force out) or an app call that
-    /// is not sharing's: a late answer with no stamp is parked whole for its handler.
+    /// K1: a deed written to the server (a password change, a force out, a held-history answer)
+    /// or an app call that is not sharing's: a late answer with no stamp is parked whole for its
+    /// handler.
     pub(super) fn parks_late(&self) -> bool {
         match self {
-            Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
+            Purpose::ChangePassword | Purpose::ForceOut { .. } | Purpose::HeldHistory { said: Some(_), .. } => true,
             Purpose::App { endpoint, .. } => !endpoint.sharing(),
             _ => false,
         }
@@ -163,6 +164,9 @@ impl Client {
             Purpose::ChangePassword => {
                 let outcome = outcome(account::read_reply::<PasswordChanged>(status, &body));
                 self.answered_change(outcome, from, given, out);
+            }
+            Purpose::HeldHistory { scope, said, .. } => {
+                self.answered_held(scope, said, status, &body, from, given, out);
             }
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, &body, from, given, out);

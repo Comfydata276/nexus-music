@@ -175,6 +175,7 @@ impl Client {
             }
             // K6: its wait is what is left of the reconciliation's one limit.
             Purpose::Reconcile { within_ms, .. } => (Method::Post, *within_ms, events::STATS_REPLY_BYTES),
+            Purpose::HeldHistory { within_ms: Some(within_ms), .. } => (Method::Post, *within_ms, account::SMALL_REPLY_MAX_BYTES),
             _ => (Method::Post, CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
         };
         if (method == Method::Post) != body.is_some() {
@@ -203,7 +204,7 @@ impl Client {
             live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: None, id, what, max_body, held: Some((at.clone(), ask)), unsent: None, reheld: 0 });
             self.ask_check(&at, out);
         } else {
-            let room = if fast_check || matches!(what, Purpose::Reconcile { .. }) { 0 } else { DISPATCH_ROOM_MS };
+            let room = if fast_check || matches!(what, Purpose::Reconcile { .. } | Purpose::HeldHistory { within_ms: Some(_), .. }) { 0 } else { DISPATCH_ROOM_MS };
             let until = now.saturating_add(within_ms).saturating_add(room);
             // C61: a pressed deed keeps a copy until its write is granted, to wait again for a
             // check if the epoch moves before it.
@@ -256,6 +257,7 @@ impl Client {
         // K5: held for another backend than the one named: dropped, each saying so.
         self.drop_held_where(out, |flight| flight.origin == origin && flight.expected != Some(named));
         let reconcile_until = self.reconcile_deadline();
+        let held_reconcile_until = self.held_reconcile_deadline();
         let Some(live) = self.live.as_mut() else { return };
         let mut next = self.next_ask;
         live.flight.retain_mut(|flight| {
@@ -270,6 +272,12 @@ impl Client {
             // K6: a reconciliation's read waits only for what is left of its one limit.
             if let Purpose::Reconcile { within_ms, .. } = &mut flight.what {
                 let Some(deadline) = reconcile_until.filter(|deadline| *deadline > now) else { return false };
+                *within_ms = deadline - now;
+                ask.within_ms = deadline - now;
+                flight.until = Some(deadline);
+            }
+            if let Purpose::HeldHistory { within_ms: Some(within_ms), .. } = &mut flight.what {
+                let Some(deadline) = held_reconcile_until.filter(|deadline| *deadline > now) else { return false };
                 *within_ms = deadline - now;
                 ask.within_ms = deadline - now;
                 flight.until = Some(deadline);
@@ -326,6 +334,7 @@ impl Client {
                 }
                 Purpose::RecapNotice { scope, accept: true } => self.recap_accept_failed(scope),
                 Purpose::Reconcile { request, .. } => self.reconcile_read_failed(request),
+                Purpose::HeldHistory { within_ms: Some(_), .. } => self.held_reconcile_read_failed(),
                 what => self.stale_purpose(what),
             }
         }
@@ -353,6 +362,10 @@ impl Client {
                 if !self.ask_devices(0, None, true, out) && let Some(live) = self.live.as_mut() {
                     live.check_due = true;
                 }
+                true
+            }
+            Purpose::HeldHistory { scope, said: Some(_), .. } => {
+                self.unsure_held(*scope);
                 true
             }
             _ => false,
@@ -957,6 +970,9 @@ impl Client {
         if let Purpose::Reconcile { request, .. } = flight.what {
             self.reconcile_read_failed(request);
         }
+        if matches!(flight.what, Purpose::HeldHistory { within_ms: Some(_), .. }) {
+            self.held_reconcile_read_failed();
+        }
         if flight.granted && self.written_unconfirmed(&flight.what, out) {
             return;
         }
@@ -1258,7 +1274,7 @@ impl Client {
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
             Purpose::RecapNotice { scope, accept } => self.answered_recap_notice(scope, accept, status, bytes, from, given, out),
             Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
-            Purpose::HeldHistory { scope, said } => self.answered_held(scope, said, status, bytes, from, given, out),
+            Purpose::HeldHistory { scope, said, .. } => self.answered_held(scope, said, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, bytes, from, given, out);
@@ -1914,6 +1930,9 @@ impl Client {
         if accepting && !accept_behind {
             return Some("accept");
         }
+        if self.held_working_orphan() {
+            return Some("held history");
+        }
         self.calls.iter().find(|(request, call)| call.result.is_none() && !self.app_call_waiting(**request)).map(|_| "app call")
     }
 
@@ -1931,6 +1950,9 @@ impl Client {
         }
         if let Purpose::Reconcile { request, .. } = flight.what {
             self.reconcile_read_failed(request);
+        }
+        if matches!(flight.what, Purpose::HeldHistory { within_ms: Some(_), .. }) {
+            self.held_reconcile_read_failed();
         }
         // C53: an Accept that did not reach the server says so; the next press asks again.
         if let Purpose::RecapNotice { scope, accept: true } = flight.what {
@@ -2029,7 +2051,11 @@ impl Client {
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
             Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
-            | Purpose::HeldHistory { .. } => self.unreached(given),
+            | Purpose::HeldHistory { within_ms: None, .. } => self.unreached(given),
+            Purpose::HeldHistory { within_ms: Some(_), .. } => {
+                self.unreached(given);
+                self.held_reconcile_read_failed();
+            }
             // K6: the next read after the gap, within the reconciliation's one limit.
             Purpose::Reconcile { request, .. } => {
                 self.unreached(given);
