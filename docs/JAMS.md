@@ -485,7 +485,7 @@ rising sequence of its own.
 `core/src/nexus/jam/host.rs` decides; the app has the threads, the player, the window and the
 line. What happens is handed in with the time, and each call gives back what the app does next,
 in order. An edit of the queue is asked for with `Do::Queue` or `Do::Take` and has a number. It is
-made at once or not at all, after `edits` has said that this number is still to be made, and
+made at once or not at all, after `checks` has said that this number is still to be made, and
 `edited` says what came of it. The player's own news may come between: a new queue that the songs
 went into by themselves settles the edit, its number is then nobody's, and the app's turn at it
 makes nothing. So nothing is edited twice for one `op`, whatever the player or the line did
@@ -535,6 +535,44 @@ meanwhile.
   than fifteen seconds still to come was `skipped`; one of the host's own that never sounded is not
   mentioned, and a request that was taken back or cleared before it sounded is that and nothing more.
   Sixty-four are held while there is no room on the line; past that the oldest goes.
+- **A guest's steer is decided twice** (J6). The line decides it on what it has, and the window
+  does it later, after anything the host pressed meanwhile. The window asks the same rule again
+  (`Host::checks`, one function for both): the run, the time, the switch, the seat and grant, the
+  mode, the guest still there, and the song the steer names still current (or, for Remove, still
+  not). If it no longer holds nothing is done, and the guest is told what the line would have said:
+  `already` for a Skip or Back of a song that has gone, `changed` for the rest, `not_allowed` when
+  steering was switched off meanwhile. A Play or Jump from waiting is checked the same way and also
+  needs its request still waiting.
+- **Begun** means the device has begun loading the chosen request, not that it was heard: a stream
+  that then fails can leave a `jumped` or `resumed` with no `played` after it.
+- **Seek** goes no further than one second before the end. In a song whose length is not known it
+  is refused `changed`: the page offers no bar for one.
+- **Stations.** A station, playing or ahead, is never shown to guests by name, address or number,
+  is never anything a guest can steer, and is never in a history. A guest's Clear leaves stations
+  where they are.
+- **A guest's Move** is kept as the entry the guest named, with its places before and after. The
+  host's own moves are found by looking, as before.
+- **A guest's Play of a request while the queue is stopped** puts it before the paused song, which
+  keeps its place and where it was paused. A guest's Jump passes over what was before it, as the
+  host's does.
+- **Known limits, not cured** (J6, the lead's ruling, 16 Dec):
+  - While nothing plays and the stopped queue stands on a request, a guest's "Play next", or Move
+    to the top, puts their song first only among the others: the one the queue stands on stays
+    first, the guest is told it was done, and Play starts that one.
+  - A request a guest moves out from "Next in queue" waits no more, and its owner gets the place
+    back. If another guest's "Play next" brings it back it waits again without being counted, so
+    one guest can have more than five waiting; with forty waiting the newest drops out of the list,
+    and its owner can no longer take it back although it is still ahead.
+  - While nothing plays, a guest's Clear takes every request that guest was ever shown, also one the
+    host had dragged out of the list and back before the press arrived, which the guest did not
+    see when they pressed.
+  - A guest's Clear of a very long queue is done one song at a time at the window: a queue of
+    thousands can hold the window for a moment.
+  - A guest's Clear while the host's Undo is offered takes those songs out of what Undo would put
+    back too; and if the host adds a song at the same moment, the history's count of what the Clear
+    took can be short by one.
+  - A request heard twice has the same handle both times, so a late Skip or Seek meant for its first
+    turn can act on its second.
 
 ## Limits
 

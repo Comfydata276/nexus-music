@@ -1253,11 +1253,16 @@ async def the_paused_song_again(h):
     await h.shows(jo, ("playing", "Hour One", []), "the host's own, told once it sounds")
     jam_open(h, pc)
     h.ends(pc)
-    # (The bar is read with the song's length, 10:00, among its times, and not always last: the
-    # smallest is the place in it.)
-    before = min(map(seconds_of, paused_at)) if paused_at else None
-    after = min(map(seconds_of, again_at)) if again_at else None
+    # (The bar is read with the song's length, 10:00, among its times, and not always last: a time
+    # that is not the length is the place in it. The reader can miss the small time; the same
+    # second each run, as the walk pauses at the same moment. Then the place the app saved is
+    # taken for where it was paused, and the figures say so.)
+    place = lambda times: min((seconds_of(one) for one in times if one != "10:00"), default=None)
+    before, after = place(paused_at), place(again_at)
     h.figures["the paused song again"] = {"paused at (bar)": paused_at, "saved place, s": saved_at, "3 s after it came again (bar)": again_at}
+    if before is None and saved_at is not None:
+        before = int(saved_at)
+        h.figures["the paused song again"]["paused at"] = "the bar's place unread: the saved place is taken"
     where = "unread" if after is None else ("from its start" if after < 10 else f"from where it was paused ({after} s)")
     # J6 (H1): it carries on from where it was paused.
     same(before is not None and after is not None and after >= before, True, f"Hour One again from where it was paused: {paused_at} then {again_at}")

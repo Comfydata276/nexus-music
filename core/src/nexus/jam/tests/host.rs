@@ -96,6 +96,8 @@ pub(super) struct Party {
     /// Its Jams keep a history.
     pub(super) recorded: bool,
     act: u64,
+    /// Every change the server sent on to the host.
+    pub(super) applies: Vec<Apply>,
 }
 
 fn random() -> impl FnMut(&mut [u8]) -> bool {
@@ -115,7 +117,7 @@ impl Party {
             proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(), kept: Vec::new(), record: None,
         };
         let mut party = Self {
-            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0, recorded: false,
+            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0, recorded: false, applies: Vec::new(),
         };
         party.library = ["A", "B", "C", "D", "E", "F", "G", "H", "X1", "X2"].map(track).into();
         party.host.indexed(Some(7));
@@ -165,6 +167,9 @@ impl Party {
                 }
                 still = false;
                 let said = ToHost::read(said.encode().unwrap().bytes()).expect("one the host reads");
+                if let ToHost::Apply(apply) = &said {
+                    self.applies.push(apply.clone());
+                }
                 let todo = self.host.told(said, self.rig.now);
                 self.perform(todo);
             }
@@ -201,7 +206,9 @@ impl Party {
         for what in todo {
             let now = self.rig.now;
             let more = match what {
-                Do::Queue { edit, .. } | Do::Take { edit, .. } | Do::Steer { edit, .. } if !self.host.edits(edit, now) => self.host.edited(edit, Err(WhyNot::Expired), self.deck.facts(), now),
+                // Asked at the moment it is made, as the window asks it.
+                Do::Queue { edit, .. } | Do::Take { edit, .. } | Do::Steer { edit, .. } | Do::Play(_, Some(edit)) | Do::Jump(_, Some(edit), _)
+                    if let Err(why) = self.host.checks(edit, now) => self.host.edited(edit, Err(why), self.deck.facts(), now),
                 Do::Queue { edit, songs, .. } => {
                     let did = if std::mem::take(&mut self.deck.stuck) { Err(WhyNot::Unavailable) } else { Ok(()) };
                     if did.is_ok() && !std::mem::take(&mut self.deck.lies) {
@@ -283,12 +290,13 @@ impl Party {
                     self.host.pixels(song, Pixels::new(&[7; Pixels::BYTES]));
                     Vec::new()
                 }
-                Do::Play(song) => {
+                Do::Play(song, _) => {
                     self.put(vec![*song]);
                     Vec::new()
                 }
-                Do::Jump(mark) => {
-                    self.jump(mark);
+                Do::Jump(mark, _, before) => {
+                    let silent = self.host.state() == crate::nexus::jam::app::Playing::Waiting;
+                    self.jump_or_put_before(mark, before && silent);
                     Vec::new()
                 }
                 news => {
@@ -348,10 +356,12 @@ impl Party {
         self.sounds();
     }
 
-    pub(super) fn jump(&mut self, mark: u64) {
+    /// As the app does with [`Do::Jump`]: a jump goes to it; a Play while nothing plays puts it
+    /// before the song the player stands on, which then comes after it.
+    fn jump_or_put_before(&mut self, mark: u64, before: bool) {
         let at = self.deck.entries.iter().position(|entry| entry.request == mark).expect("in the queue");
         let entry = self.deck.entries.remove(at);
-        let to = if at == self.deck.at { at } else { self.deck.at + 1 };
+        let to = if at == self.deck.at || before && at > self.deck.at { self.deck.at } else { self.deck.at + 1 };
         self.deck.entries.insert(to, entry);
         self.deck.turn_to(to);
         self.sounds();
@@ -648,7 +658,7 @@ fn a_start_that_makes_no_sound_loses_no_request() {
     party.add(&mut jo, "E");
     // The player would not begin it.
     let d = party.pick(&jo, "D");
-    assert!(matches!(party.host.play(d), Some(Do::Play(song)) if song.id == "id-D"));
+    assert!(matches!(party.host.play(d), Some(Do::Play(song, None)) if song.id == "id-D"));
     party.changed();
     assert_eq!(party.board(&jo), "Waiting: D(Jo) E(Jo)");
 
@@ -663,7 +673,7 @@ fn a_start_that_makes_no_sound_loses_no_request() {
     party.falls_silent();
     assert_eq!(party.board(&jo), "Waiting: D(Jo) E(Jo)");
     // It is the one the player stands on: played on, or left behind for another album.
-    let Some(Do::Jump(mark)) = party.host.play(d) else { panic!("it is in the queue") };
+    let Some(Do::Jump(mark, None, true)) = party.host.play(d) else { panic!("it is in the queue") };
     assert_eq!(mark, first);
     party.play(&["X1"]);
     assert_eq!((party.deck.order().as_str(), party.board(&jo).as_str()), ("X1 D E", "X1: D(Jo) E(Jo)"));
