@@ -1446,8 +1446,9 @@ def said_first(about):
     for words in (*ENDS_SAID.values(), "Incomplete", "On now"):
         if words in about:
             return words
-    # (A 1 is read as l, I or | now and then, and "min" can be lost: "2 1 person: 11 requests".)
-    return "whole" if re.search(r"(^|\s)[\dlI|]\d* (min|h)\b|\d+ (person|people)\b", about) else None
+    # A whole one's line is its length and its people: the people count is what is looked for. ("min" can be lost,
+    # "2 1 person: 11 requests"; a 1 is read as l or I; and a length alone, "4 min", is the cut edge of a longer line.)
+    return "whole" if re.search(r"[\dlI|]\d* (person|people)\b", about) else None
 
 
 def past_rows(panel):
