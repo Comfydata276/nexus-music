@@ -106,9 +106,13 @@ class Host(App):
         return int(time.monotonic() * 1000)
 
     def view(self):
+        """A J6 view: the requests waiting are its whole queue (with nothing of its own queued), each
+        with its guest, as the app sends them; guests do not steer this host."""
         self.revision += 1
+        queue = [{"entry": p["pick"], "title": p["title"], "artist": p["artist"], "by": p["by"]} for p in self.picks]
         return {"revision": self.revision, "clock": self.clock(), "library": 1, "search": True, "state": self.state,
-                "now": self.now, "picks": self.picks}
+                "now": self.now, "picks": self.picks, "queue": queue[:100], "more": max(0, len(queue) - 100),
+                "shuffle": False, "repeat": "off", "steer": False}
 
     async def say(self, word, **said):
         await self.line.send({"jam": {"v": 1, word: said}})
