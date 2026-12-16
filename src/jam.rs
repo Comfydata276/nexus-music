@@ -358,8 +358,10 @@ pub(crate) fn carry(first: &Song) -> Option<Carry> {
     is_on().then(|| desk().as_ref().map(|desk| desk.host.carry(first))).flatten()
 }
 
-pub(crate) fn edits(edit: u64) -> bool {
-    desk().as_ref().is_some_and(|desk| desk.host.edits(edit, now()))
+/// Whether this edit may be made now, by the rules' own check of the player as it is; if not,
+/// what to answer (an edit already answered is told nothing more).
+pub(crate) fn checks(edit: u64) -> Result<(), nexus_core::nexus::jam::app::WhyNot> {
+    desk().as_ref().map_or(Err(nexus_core::nexus::jam::app::WhyNot::Expired), |desk| desk.host.checks(edit, now()))
 }
 
 pub(crate) fn edited(edit: u64, did: Result<(), nexus_core::nexus::jam::app::WhyNot>, queue: Queue) {

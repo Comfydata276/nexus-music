@@ -355,13 +355,28 @@ impl Controller {
                 Ok(())
             }),
             Do::Begun => self.toast("That song has already begun."),
-            Do::Play(song) => self.play_before_what_is_paused(*song),
-            Do::Jump(mark) => {
-                let (at, cursor, on_it) = {
+            // A guest's press is made only if the rules still say it may be, of the player as it is.
+            Do::Play(_, Some(edit)) | Do::Jump(_, Some(edit), _) if !self.jam_may(edit) => {}
+            Do::Play(song, _) => self.play_before_what_is_paused(*song),
+            Do::Jump(mark, _, before) => {
+                let (at, cursor, on_it, playing) = {
                     let pb = self.playback.borrow();
-                    (entry_ahead(&pb, mark), pb.cursor, pb.current().is_some_and(|song| song.request == mark))
+                    (entry_ahead(&pb, mark), pb.cursor, pb.current().is_some_and(|song| song.request == mark), pb.playing)
                 };
                 match at {
+                    // A Play while nothing plays: taken from its place and put before the song the
+                    // player stands on, which then carries on where it was, as for one in no queue.
+                    Some(at) if before && !playing => {
+                        let song = {
+                            let mut pb = self.playback.borrow_mut();
+                            let song = pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).cloned();
+                            pb.drop_at(at);
+                            song
+                        };
+                        if let Some(song) = song {
+                            self.play_before_what_is_paused(song);
+                        }
+                    }
                     Some(at) => self.jump_to_upcoming(at - cursor - 1),
                     // The queue is on it already, and it was not begun.
                     None if on_it => self.set_playing(true),
@@ -434,10 +449,26 @@ impl Controller {
         Ok(())
     }
 
+    /// Whether this edit may still be made, asked of the player as it is this moment: the rules
+    /// are told first what it has done since (the host may have pressed something). If not, the
+    /// rules are told so, and they answer as the line would have.
+    fn jam_may(&self, edit: u64) -> bool {
+        self.jam_player();
+        match crate::jam::checks(edit) {
+            Ok(()) => true,
+            Err(why) => {
+                crate::jam::edited(edit, Err(why), self.jam_queue());
+                false
+            }
+        }
+    }
+
     /// One change to the queue, if it is still to be made now, and what came of it.
     fn jam_edit(self: &Rc<Self>, edit: u64, make: impl FnOnce(&Rc<Self>) -> Result<(), WhyNot>) {
+        // The rules see the player as it is now, before they are asked.
+        self.jam_player();
         self.jam.editing.set(true);
-        let did = if crate::jam::edits(edit) { make(self) } else { Err(WhyNot::Expired) };
+        let did = crate::jam::checks(edit).and_then(|()| make(self));
         self.jam.editing.set(false);
         crate::jam::edited(edit, did, self.jam_queue());
         // A guest's play or pause: the rules know at once that the player now wants it so, or
@@ -774,6 +805,11 @@ mod tests {
         /// A guest's steering, and what the host answered.
         fn steers(&mut self, change: Change) -> Result<(), WhyNot> {
             self.asks(change);
+            self.answered()
+        }
+
+        /// What the host answered the last press, once the window has come to it.
+        fn answered(&mut self) -> Result<(), WhyNot> {
             let op = self.op;
             self.pass(1_500).iter().find_map(|word| match word {
                 FromHost::Applied(it) if it.op == op => Some(Ok(())),
@@ -1214,6 +1250,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// J6 round 2, findings 1 and 2, at the window: the host presses Next after the line has
+    /// taken a guest's Skip of A and before the window comes to it. The window asks again, of the
+    /// player as it is: B is not skipped, and the guest is refused. The same for a guest's Play
+    /// while nothing plays, with steering switched off between the line and the window.
+    #[test]
+    fn a_press_the_host_got_ahead_of_is_not_made_at_the_window() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-ahead")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        ctl.play_songs(list(&["A", "B", "C"]), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D"]), view: None, record: None, op: 0, heard: String::new(),
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+        server.board();
+        server.asks(Change::Skip(server.on()));
+        // The host's own Next, before the window has made the guest's.
+        ctl.next_track_here();
+        assert!(server.answered().is_err(), "refused");
+        assert_eq!(order(&ctl), "B C", "B is not skipped");
+
+        // Nothing plays, and a guest presses Play: switched off before the window begins it.
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        server.adds("D").expect("kept");
+        let (_, waiting) = server.board();
+        assert_eq!((server.view.as_ref().unwrap().state, waiting), (Playing::Waiting, vec!["Title D".to_owned()]));
+        server.asks(Change::Play(OnSong { song: None }));
+        let jam = ctl.ui.global::<ui::Jam>();
+        jam.invoke_set_steer(false);
+        assert_eq!(server.answered(), Err(WhyNot::NotAllowed));
+        assert_eq!(order(&ctl), "B C", "D is not begun");
+        assert!(!ctl.playback.borrow().playing);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// J6 round 2, finding 9: nothing plays, the host's A paused part way with Jo's request D
+    /// after it in the stopped queue. A guest's Play begins D before A, and A carries on where it
+    /// was once D is over. A guest's Jump to D goes to it, as a jump in the queue does.
+    #[test]
+    fn a_play_of_a_request_in_the_stopped_queue_leaves_the_paused_song_its_place() {
+        let _loop = crate::controller::test_loop::take();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let at = |ctl: &Controller| (ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default(), ctl.playback.borrow().position);
+        for jump in [false, true] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new(if jump { "nexus-jam-stopped-jump" } else { "nexus-jam-stopped-play" })));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+            ctl.wire_jam();
+            let _stage = stage::set();
+            let mut server = Server {
+                ctl: &ctl, library: list(&["A", "B", "D"]), view: None, record: None, op: 0, heard: String::new(),
+                link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            };
+            ctl.jam_seat(Seat::Mine);
+            ctl.play_songs(list(&["A", "B"]), 0, "", false);
+            server.starts();
+            let d = server.adds("D").expect("added");
+            assert_eq!(order(&ctl), "A D* B");
+            ctl.seek_here(42.0);
+            ctl.set_playing_here(false);
+            ctl.jam_seat(Seat::Nobody);
+            let (_, waiting) = server.board();
+            assert_eq!((server.view.as_ref().unwrap().state, waiting), (Playing::Waiting, vec!["Title D".to_owned()]));
+            let press = if jump { Change::Jump(OnEntry { entry: d }) } else { Change::Play(OnSong { song: None }) };
+            server.asks(press);
+            server.pass(300);
+            if jump {
+                assert_eq!((order(&ctl).as_str(), at(&ctl).0.as_str()), ("D* B", "D"), "a jump goes to it");
+            } else {
+                assert_eq!((order(&ctl).as_str(), at(&ctl)), ("D* A B", ("D".to_owned(), 0.0)));
+                ctl.next_track_here();
+                assert_eq!(at(&ctl), ("A".to_owned(), 42.0), "A where it was paused");
+            }
+            drop(server);
+            ctl.release_test_window();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     fn station(id: u32, name: &str, site: &str) -> Song {
         Song {
             id: format!("radio:{id}"), title: name.into(), artist: site.into(), album: "Internet radio".into(),
@@ -1308,7 +1431,18 @@ mod tests {
         assert!(!server.view.as_ref().unwrap().steer);
         assert_eq!(server.steers(Change::Skip(server.on())), Err(WhyNot::NotAllowed));
         assert_eq!(order(&ctl), "A B C");
+        drop(server);
+        // The setting is the person's, and outlasts the app: off after a restart, and on again.
+        let folder = ctl.folder.borrow().clone();
         ctl.release_test_window();
+        drop(ctl);
+        for on in [false, true] {
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            assert_eq!(*ctl.folder.borrow(), folder);
+            assert_eq!(ctl.lets_guests_steer(&ctl.settings.borrow()), on, "as it was left");
+            ctl.let_guests_steer(true);
+            ctl.release_test_window();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

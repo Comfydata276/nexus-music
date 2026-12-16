@@ -5,7 +5,7 @@ use super::host::{Party, arrives, entry_of, pressed, shown_to, steer_on, track};
 use super::*;
 use crate::model::Song as Track;
 use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, RepeatTo, SeekTo, Switch};
-use crate::nexus::jam::host::{Do, Measure, Steering};
+use crate::nexus::jam::host::{Do, Measure};
 
 /// A steer said against the state the guest is shown now.
 fn steer_now(party: &mut Party, guest: &mut Guest, act: guest::Act) -> Outcome {
@@ -214,7 +214,7 @@ fn a_press_that_begins_the_music_is_answered_once_it_has() {
     let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Jump(OnEntry { entry: e }));
     let from = party.sent.len();
     let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
-    assert!(matches!(&todo[..], [Do::Jump(_)]), "the request begun");
+    assert!(matches!(&todo[..], [Do::Jump(_, Some(_), false)]), "the request begun");
     party.pass(1_000);
     let said = |party: &Party, op: u64| party.sent[from..].iter().any(|text| matches!(FromHost::read(text.as_bytes()), Ok(FromHost::Applied(it)) if it.op == op));
     assert!(!said(&party, held.op), "not answered before the player has it");
@@ -266,9 +266,11 @@ fn a_request_moved_past_the_queued_is_kept_as_moved() {
     assert_eq!(party.kept(), ["Moved D by 2 for - 2>3"]);
 }
 
-/// Ruling 9: a song whose length is not known is moved through as asked; the player clamps.
+/// Ruling 9, as ruled again after the second read: a song whose length is not known has no
+/// place in it to go to (the player would begin it again). The seek is refused `changed`, and
+/// nothing is done at the player.
 #[test]
-fn a_seek_in_a_song_of_no_known_length_is_passed_on() {
+fn a_seek_in_a_song_of_no_known_length_is_refused() {
     let mut party = Party::idle();
     party.put(vec![Track { duration: 0, ..track("A") }]);
     party.start();
@@ -276,8 +278,9 @@ fn a_seek_in_a_song_of_no_known_length_is_passed_on() {
     let view = shown_to(&mut party, &sam);
     let song = view.now.expect("playing").song;
     let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Seek(SeekTo { song, to_ms: 90_000 }));
-    let todo = party.host.told(ToHost::Apply(held), party.rig.now);
-    assert!(matches!(&todo[..], [Do::Steer { steering: Steering::Seek { to_ms: 90_000 }, .. }]), "the seek as asked");
+    let (did, answer) = arrives(&mut party, held);
+    assert!(did.is_empty(), "nothing at the player");
+    assert_eq!(answer, Some(Err(WhyNot::Changed)));
 }
 
 /// Already so: Play while it plays, and shuffle or repeat as they are, do nothing at the player
@@ -402,7 +405,7 @@ fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
         // Sam's Play reaches the host, and the player is slow to be brought to D.
         let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Play(OnSong { song: None }));
         let todo = party.host.told(ToHost::Apply(held), party.rig.now);
-        assert!(matches!(&todo[..], [Do::Play(_)]), "the request begun");
+        assert!(matches!(&todo[..], [Do::Play(_, Some(_))]), "the request begun");
         // Jo takes E out meanwhile, on the same state.
         party.rig.seen.clear();
         jo.n += 1;
@@ -411,6 +414,8 @@ fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
         (party, jo, sam, todo)
     };
     let heard = |party: &Party, guest: &Guest| outcomes(&told(&party.rig.seen, guest.conn));
+    // (Should-know 2 of the second read: what reached the PC, not only what was answered.)
+    let removes_sent = |party: &Party| party.applies.iter().filter(|apply| matches!(apply.change, Change::Remove(_))).count();
 
     // Begun in a second: Sam is answered first; Jo's was for the music before, and E stays.
     let (mut party, mut jo, sam, todo) = setup();
@@ -420,6 +425,7 @@ fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
     party.perform(todo);
     party.pass(1_500);
     assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![Outcome::Done], vec![Outcome::Changed]));
+    assert_eq!(removes_sent(&party), 0, "Jo's was never sent on to the PC");
     assert_eq!(party.board(&sam), "D(Jo): E(Jo)");
     let e = party.pick(&sam, "E");
     assert_eq!(steer_now(&mut party, &mut jo, guest::Act::Remove(OnEntry { entry: e })), Outcome::Removed);
@@ -434,6 +440,7 @@ fn a_steer_behind_a_play_being_begun_waits_its_turn_at_the_server() {
     assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![], vec![]), "nobody answered yet");
     party.pass(200);
     assert_eq!((heard(&party, &sam), heard(&party, &jo)), (vec![Outcome::Busy], vec![Outcome::Removed]));
+    assert_eq!(removes_sent(&party), 1, "Jo's sent on once, after Sam's");
     assert_eq!(party.board(&sam), "Waiting: D(Jo)");
     assert_eq!(party.kept(), ["Removed E by 1 for 1"]);
     party.pass(10_000);
@@ -575,4 +582,162 @@ fn a_clear_beside_a_song_never_shown_carries_none_of_its_handle() {
         _ => None,
     }).collect();
     assert_eq!(picks, [Some(SongId::from_bytes([0; 16]))], "the clear, and no handle of A");
+}
+
+/// Every answer the host gave to this press since `from`.
+fn answers(party: &Party, from: usize, op: u64) -> Vec<Result<(), WhyNot>> {
+    party.sent[from..].iter().filter_map(|text| match FromHost::read(text.as_bytes()).expect("one the server reads") {
+        FromHost::Applied(it) if it.op == op => Some(Ok(())),
+        FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
+        _ => None,
+    }).collect()
+}
+
+/// The host presses Next at its own player, and the next song sounds: nothing else changes.
+fn host_next(party: &mut Party) {
+    let to = party.deck.at + 1;
+    party.deck.turn_to(to);
+    let todo = party.host.player(party.deck.facts(), true, false, party.rig.now);
+    party.perform(todo);
+    let todo = party.host.measured(Measure { position_ms: 0, sounding: true, at: party.rig.now }, party.rig.now);
+    party.perform(todo);
+}
+
+/// Findings 1 and 2: the host presses Next after the line took a guest's steer of A and before
+/// the window makes it. The window asks again, by the same rule, of the player as it is: B
+/// plays now, so nothing is done, and the guest is told what the line would have said.
+#[test]
+fn a_steer_the_host_got_ahead_of_is_not_made_on_the_next_song() {
+    for (act, why) in [
+        (guest::Act::Skip as fn(OnSong) -> guest::Act, WhyNot::Already),
+        (guest::Act::Pause, WhyNot::Changed),
+    ] {
+        let mut party = Party::playing();
+        let mut sam = party.join("Sam");
+        let view = shown_to(&mut party, &sam);
+        let a = view.now.as_ref().expect("playing").song;
+        let held = pressed(&mut party, &mut sam, view.revision, act(OnSong { song: Some(a) }));
+        let from = party.sent.len();
+        let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+        assert!(matches!(&todo[..], [Do::Steer { .. }]), "the line took it");
+        // The host's own Next, before the window comes to it (B heard by then).
+        host_next(&mut party);
+        assert_eq!(party.deck.order(), "B C");
+        party.perform(todo);
+        party.settle();
+        assert_eq!(party.deck.order(), "B C", "B is not skipped");
+        assert_eq!(answers(&party, from, held.op), [Err(why)]);
+    }
+    // A seek of A that lands after the host's Next: B is not moved through.
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let a = view.now.as_ref().expect("playing").song;
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Seek(SeekTo { song: a, to_ms: 60_000 }));
+    let from = party.sent.len();
+    let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+    host_next(&mut party);
+    party.perform(todo);
+    party.settle();
+    assert_eq!(answers(&party, from, held.op), [Err(WhyNot::Changed)]);
+    // A remove of B that lands after the host's Next has made B the song playing.
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let b = entry_of(&view, "B");
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Remove(OnEntry { entry: b }));
+    let from = party.sent.len();
+    let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+    host_next(&mut party);
+    party.perform(todo);
+    party.settle();
+    assert_eq!(party.deck.order(), "B C", "the song playing is not taken out");
+    assert_eq!(answers(&party, from, held.op), [Err(WhyNot::Playing)]);
+    // The mode: the host's player falls silent between the line and the window.
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let c = entry_of(&view, "C");
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Remove(OnEntry { entry: c }));
+    let from = party.sent.len();
+    let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+    party.falls_silent();
+    party.perform(todo);
+    party.settle();
+    assert_eq!(party.deck.order(), "A B C", "nothing of the host's stopped queue");
+    assert_eq!(answers(&party, from, held.op), [Err(WhyNot::Changed)]);
+}
+
+/// Finding 2: a guest's Play while nothing plays, taken by the line, is begun at the window only
+/// if it still may be. Switched off, the guest removed, or held past its time: nothing begins,
+/// and the guest has one answer, the line's.
+#[test]
+fn a_play_from_waiting_begins_only_if_it_still_may() {
+    let begins = |party: &mut Party, sam: &mut Guest| {
+        let view = shown_to(party, sam);
+        let held = pressed(party, sam, view.revision, guest::Act::Play(OnSong { song: None }));
+        let from = party.sent.len();
+        let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+        assert!(matches!(&todo[..], [Do::Play(_, Some(_))]), "the line took it");
+        (held.op, from, todo)
+    };
+    // Switched off between the line and the window.
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let (op, from, todo) = begins(&mut party, &mut sam);
+    let off = party.host.let_steer(false, party.rig.now);
+    party.perform(off);
+    party.perform(todo);
+    party.settle();
+    assert_eq!((party.deck.order(), answers(&party, from, op)), (String::new(), vec![Err(WhyNot::NotAllowed)]));
+    assert_eq!(party.board(&sam), "Waiting: D(Jo)");
+    // The guest removed between them.
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let (op, from, todo) = begins(&mut party, &mut sam);
+    party.host.remove(2, party.rig.now);
+    party.perform(todo);
+    party.settle();
+    assert_eq!((party.deck.order(), answers(&party, from, op)), (String::new(), vec![Err(WhyNot::Changed)]));
+    // Held past its time at the window: nothing begins, and it is busy.
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let (op, from, todo) = begins(&mut party, &mut sam);
+    party.rig.now += 4_500;
+    party.perform(todo);
+    party.settle();
+    assert_eq!((party.deck.order(), answers(&party, from, op)), (String::new(), vec![Err(WhyNot::Expired)]));
+    // The host began its own music between them: the guest's is not begun over it.
+    let mut party = paused(vec![track("A")], false);
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let (op, from, todo) = begins(&mut party, &mut sam);
+    party.sounds();
+    party.perform(todo);
+    party.settle();
+    assert_eq!(party.deck.entries.first().map(|song| song.id.as_str()), Some("id-A"), "the host's own plays");
+    assert_eq!(answers(&party, from, op), [Err(WhyNot::Changed)]);
+}
+
+/// A guest's steer the line took, still to be made at the window when the host switches steering
+/// off: it is answered `not_allowed` at once, and the window makes nothing of it.
+#[test]
+fn a_steer_on_its_way_when_steering_is_switched_off_is_not_made() {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let a = view.now.as_ref().expect("playing").song;
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Skip(OnSong { song: Some(a) }));
+    let from = party.sent.len();
+    let todo = party.host.told(ToHost::Apply(held.clone()), party.rig.now);
+    assert!(matches!(&todo[..], [Do::Steer { .. }]), "the line took it");
+    let off = party.host.let_steer(false, party.rig.now);
+    party.perform(off);
+    party.perform(todo);
+    party.settle();
+    assert_eq!(party.deck.order(), "A B C", "not skipped");
+    assert_eq!(answers(&party, from, held.op), [Err(WhyNot::NotAllowed)]);
 }

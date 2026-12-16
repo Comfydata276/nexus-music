@@ -518,7 +518,7 @@ fn what_never_began_was_not_skipped() {
         let mut jo = party.join("Jo");
         party.add(&mut jo, "D");
         let d = party.host.requests()[0].pick;
-        let Some(Do::Play(song)) = party.host.play(d) else { panic!("it waits") };
+        let Some(Do::Play(song, None)) = party.host.play(d) else { panic!("it waits") };
         (party.deck.entries, party.deck.at) = (vec![*song, track("C")], 0);
         party.deck.turn_to(0);
         let todo = party.host.carried(party.deck.facts(), false, party.rig.now);
