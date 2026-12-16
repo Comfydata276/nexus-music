@@ -971,7 +971,7 @@ async fn a_guest_that_does_not_read_is_closed_and_holds_up_nobody() {
             view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
         }).await;
         let (revision, sent) = (host.view.revision, Instant::now());
-        ann.view(|view| view.picks.len() == 40).await;
+        ann.view(|view| view.later.len() == 40).await;
         // One write to the slow one may take five seconds: nobody waits for that.
         assert!(sent.elapsed() < Duration::from_secs(3), "revision {revision}");
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1000,7 +1000,7 @@ async fn little_is_held_for_a_guest_that_speaks_and_does_not_read() {
             let pick = |number: u8| app::Pick { pick: SongId::from_bytes([number; 16]), by: 1, title: shown(&long), artist: shown(&long) };
             view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
         }).await;
-        let seen = ann.view(|view| view.picks.len() == 40).await;
+        let seen = ann.view(|view| view.later.len() == 40).await;
         size = ToGuest::View(seen).encode().unwrap().bytes().len();
         sent += 1;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1073,7 +1073,7 @@ async fn no_answer_is_could_not_confirm_and_nothing_is_sent_again() {
     // It had been done after all: the list shows it, whoever looks.
     applied(&mut host, &asked, 5).await;
     host.publish(1, |_| {}).await;
-    sam.view(|view| view.picks.len() == 1).await;
+    sam.view(|view| view.later.len() == 1).await;
 }
 
 #[tokio::test]
@@ -1087,7 +1087,7 @@ async fn one_guest_cannot_take_back_anothers_or_have_more_than_five() {
         view.picks = Upto::new((1..=5).map(pick).collect()).unwrap();
     }).await;
     for guest in [&mut sam, &mut other] {
-        guest.view(|view| view.picks.len() == 5).await;
+        guest.view(|view| view.later.len() == 5).await;
     }
     let n = other.withdraw(SongId::from_bytes([1; 16])).await;
     assert_eq!(other.result(n).await, Outcome::NotYours);

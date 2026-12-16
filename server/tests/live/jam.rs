@@ -225,7 +225,7 @@ pub(super) async fn applied(host: &mut JamHost, apply: &Apply, number: u8) {
     host.view.revision += 1;
     host.view.picks = Upto::new(picks).unwrap();
     let (run, view) = (host.run(), host.view.clone());
-    host.say(&FromHost::Applied(Applied { run, op: apply.op, pick, view })).await;
+    host.say(&FromHost::Applied(Applied { run, op: apply.op, pick: Some(pick), view })).await;
 }
 
 // ----- Off -----------------------------------------------------------------------------------
@@ -364,8 +364,8 @@ async fn a_jam_from_silence_to_the_first_song_and_its_end() {
     let apply = sam.ask_for(&mut host, 1, 5).await;
     assert_eq!((apply.name.as_str(), apply.mode), ("Sam", app::Mode::Waiting));
     applied(&mut host, &apply, 5).await;
-    let view = sam.view(|view| view.picks.len() == 1).await;
-    assert_eq!((view.picks[0].name.as_ref().unwrap().as_str(), view.picks[0].by), ("Sam", sam.welcome.participant));
+    let view = sam.view(|view| view.later.len() == 1).await;
+    assert_eq!((view.later[0].name.as_ref().unwrap().as_str(), view.later[0].by), ("Sam", Some(sam.welcome.participant)));
     assert!(matches!(sam.told().await, ToGuest::Result(result) if result.n == 1 && result.outcome == Outcome::Added));
 
     // The host starts its music: the seat first, then what plays.
