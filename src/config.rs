@@ -144,6 +144,11 @@ pub struct Settings {
     /// everyone who has made none.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub jam_history_off: std::collections::BTreeSet<String>,
+    /// Who has switched off, on this PC, that the guests of a Jam they start here can steer it
+    /// (play, pause, skip, reorder, remove and clear), by their folder's name, as above: on for
+    /// everyone who has made no choice (J6).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub jam_steer_off: std::collections::BTreeSet<String>,
     /// Whether the queue panel is showing. (Named apart from the old `queue_open`, which was
     /// never saved, so the panel starts open for everyone.)
     pub queue_panel: bool,
@@ -260,6 +265,7 @@ impl Default for Settings {
             untagged_db: -6.0,
             scrobble: true,
             jam_history_off: Default::default(),
+            jam_steer_off: Default::default(),
             queue_panel: true,
             crossfade: 0.0,
             gapless: true,

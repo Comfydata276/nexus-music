@@ -3077,6 +3077,16 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
+                        if Jam.offered: SettingRow {
+                            title: "Guests can steer";
+                            detail: "Anyone in your Jam can play, pause, skip, reorder, remove and clear. Off, guests can only add songs and take back their own.";
+                            Toggle {
+                                on: Jam.steer;
+                                label: "Guests can steer";
+                                toggled(on) => { Jam.set-steer(on); }
+                            }
+                        }
+
                         if App.nexus-signed-in && Settings.listening-history-full: Text {
                             text: "Your listening history on this server is full";
                             color: Theme.muted;

@@ -463,9 +463,9 @@ impl Controller {
         let (song, opened_on) = if self.link_steering() {
             (self.link_song(index), None)
         } else {
-            let pb = self.playback.borrow();
+            let mut pb = self.playback.borrow_mut();
             let at = (pb.cursor as i64 + 1 + index as i64) as usize;
-            let opened_on = usize::try_from(index).ok().and_then(|offset| pb.opened_on(offset));
+            let opened_on = usize::try_from(index).ok().and_then(|offset| pb.opened_on(offset, self.queue_number.get()));
             (pb.order.get(at).and_then(|&i| pb.queue.get(i)).cloned(), opened_on)
         };
         if let Some(song) = song {
@@ -916,9 +916,10 @@ impl Controller {
             }
             ("remove-queue", Target::Song { upcoming: Some(offset), opened_on, .. }) => {
                 if !self.link_remove_from_menu(*offset) {
-                    // This PC's own queue: the entry the menu was opened on, wherever it is now.
-                    // If it has come on, or the queue changed under the menu, nothing is taken.
-                    let now = opened_on.as_ref().and_then(|opened| self.playback.borrow().place_now(opened));
+                    // This PC's own queue: the entry the menu was opened on, wherever it is now (J6).
+                    // If it has come on since, or is gone, or the whole queue was replaced,
+                    // nothing is taken.
+                    let now = opened_on.as_ref().and_then(|opened| self.playback.borrow().place_now(opened, self.queue_number.get()));
                     match now {
                         Some(place) if !self.link_steering() => self.remove_upcoming(place),
                         _ => self.toast("The queue changed. Check it and try again."),

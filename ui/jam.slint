@@ -5,7 +5,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Icon, IconButton, TextButton, ScrollThumb } from "widgets.slint";
+import { Icon, IconButton, TextButton, ScrollThumb, Toggle } from "widgets.slint";
 
 // A name is in two parts: what of it may be cut short, and the number at its end that tells
 // two of one name apart, which may not.
@@ -85,6 +85,10 @@ export global Jam {
     // The server keeps a history of each Jam started here (Settings, Account).
     in property <bool> keep-history;
     callback set-keep-history(on: bool);
+    // The guests can steer: play, pause, skip, reorder, remove and clear (Settings, Account; the
+    // People tab; the Start notice: one setting).
+    in property <bool> steer: true;
+    callback set-steer(on: bool);
     // The Jams of before, in the place of all else in the panel: 0 not shown, 1 all, 2 one.
     in property <int> past;
     in property <[PastJam]> past-jams;
@@ -118,6 +122,37 @@ export global Keeps {
 // Who else sees the link: said before Start, and beside the link and its code.
 global WhoSees {
     out property <string> words: "passes through whatever stands in front of your server, such as a proxy or Cloudflare, and they can see it.";
+}
+
+// "Guests can steer", with what it means, and its switch.
+component SteerRow inherits HorizontalLayout {
+    in property <string> detail;
+    spacing: 10px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: "Guests can steer";
+            color: Theme.text;
+            font-size: 13px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.detail;
+            color: Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        Toggle {
+            on: Jam.steer;
+            label: "Guests can steer";
+            toggled(on) => { Jam.set-steer(on); }
+        }
+    }
 }
 
 component JamButton inherits TextButton {
@@ -420,10 +455,13 @@ component StartPane inherits Rectangle {
                         font-weight: 700;
                     }
                     Text {
-                        text: "Everyone with the link can see each song you play until this Jam ends, even if you change albums.";
+                        text: "Everyone with the link sees what plays and everything queued, until this Jam ends.";
                         color: Theme.text;
                         font-size: 13px;
                         wrap: word-wrap;
+                    }
+                    SteerRow {
+                        detail: "They can play, pause, skip, reorder, remove and clear. Off, they can only add songs.";
                     }
                     // (In sight in the lowest window, with nothing scrolled.)
                     Text {
@@ -830,6 +868,9 @@ component PeoplePane inherits Rectangle {
         }
 
         Rectangle { height: 1px; background: Theme.line; }
+        SteerRow {
+            detail: "Anyone in your Jam can play, pause, skip, reorder, remove and clear. Off, they can only add songs and take back their own.";
+        }
         Note {
             text: "Someone you remove can come back with the same link. Replacing it sends everyone out and stops the old one.";
         }

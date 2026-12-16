@@ -8,9 +8,10 @@ mod past;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
+use nexus_core::nexus::jam::app::{Ending, Repeat, Why, WhyNot};
 use nexus_core::nexus::jam::host::ends::Event;
-use nexus_core::nexus::jam::host::{Ahead, Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat};
+use nexus_core::nexus::jam::host::{Ahead, Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
+use nexus_core::nexus::jam::limits::QUEUE_SHOWN;
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
@@ -56,6 +57,7 @@ impl Controller {
         jam.set_people(ModelRc::from(self.jam.people.clone()));
         jam.set_picks(ModelRc::from(self.jam.picks.clone()));
         jam.on_set_keep_history(|on| { super::with(|ctl| ctl.keep_jams(on)); });
+        jam.on_set_steer(|on| { super::with(|ctl| ctl.let_guests_steer(on)); });
         self.wire_past_jams();
         jam.on_opened(|| {
             super::with(|ctl| {
@@ -122,6 +124,29 @@ impl Controller {
 
     pub(super) fn show_keeps_jams(&self, settings: &crate::config::Settings) {
         self.ui.global::<ui::Jam>().set_keep_history(self.keeps_jams(settings));
+        self.ui.global::<ui::Jam>().set_steer(self.lets_guests_steer(settings));
+    }
+
+    /// Whether the guests of a Jam the person signed in starts here can steer it: their own
+    /// choice, on until they make one (J6).
+    fn lets_guests_steer(&self, settings: &crate::config::Settings) -> bool {
+        !settings.jam_steer_off.contains(&*self.folder.borrow())
+    }
+
+    /// From Settings, the People tab or the Start notice: one setting. A Jam that is on follows
+    /// it at once.
+    fn let_guests_steer(&self, on: bool) {
+        let who = self.folder.borrow().clone();
+        if who.is_empty() {
+            return;
+        }
+        self.change_setting(true, |settings| {
+            if on { settings.jam_steer_off.remove(&who) } else { settings.jam_steer_off.insert(who) };
+        });
+        let on = self.lets_guests_steer(&self.settings.borrow());
+        if crate::jam::is_on() {
+            crate::jam::let_steer(on);
+        }
     }
 
     fn keep_jams(&self, on: bool) {
@@ -216,27 +241,42 @@ impl Controller {
         self.ui.global::<ui::Jam>().set_pane(SHARE);
         self.jam.queue.set(self.queue_number.get());
         self.jam.changing.set(false);
-        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get(), self.keeps_jams(&self.settings.borrow()));
+        let (keeps, steer) = {
+            let settings = self.settings.borrow();
+            (self.keeps_jams(&settings), self.lets_guests_steer(&settings))
+        };
+        crate::jam::start(self.jam_queue(), self.playback.borrow().playing, self.jam_measure(), self.jam.seat.get(), keeps, steer);
     }
 
     // ----- What the player did ---------------------------------------------------------------
 
-    /// The queue as the rules know it. Only what plays, what was queued by hand and what a guest
-    /// asked for: none of the rest has any business there.
+    /// The queue as the rules know it: what plays; ahead of it, everything queued by hand and
+    /// at least the stretch the guests are shown, then every request further on; and how many
+    /// more follow. Each entry by its own number (J6).
     fn jam_queue(&self) -> Queue {
+        self.stamp_queue();
         let pb = self.playback.borrow();
         let queued = pb.queued_ahead();
+        let stretch = queued.max(QUEUE_SHOWN);
+        let mut more = 0;
+        let ahead = pb.order.iter().skip(pb.cursor + 1).enumerate()
+            .filter_map(|(place, &entry)| Some((place, pb.queue.get(entry)?)))
+            .filter(|(place, song)| {
+                let wanted = *place < stretch || song.request != 0;
+                more += u64::from(!wanted);
+                wanted
+            })
+            .map(|(place, song)| Ahead {
+                mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(),
+                queued: place < queued,
+            }).collect();
         Queue {
             now: pb.current().map(|song| Current { turn: pb.turn, song: song.clone() }),
-            ahead: pb.order.iter().skip(pb.cursor + 1).enumerate()
-                .filter_map(|(place, &entry)| Some((place < queued, pb.queue.get(entry)?)))
-                .filter(|(queued, song)| *queued || song.request != 0)
-                .map(|(queued, song)| Ahead {
-                    mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(), queued,
-                }).collect(),
-            // (The entries' numbers, the rest of the queue, shuffle and repeat are J6's PC slice:
-            // until then no entry has a number, and the guests are shown the requests alone.)
-            ..Queue::default()
+            ahead,
+            more,
+            newest: pb.newest(),
+            shuffle: pb.shuffle,
+            repeat: match pb.repeat { 1 => Repeat::All, 2 => Repeat::One, _ => Repeat::Off },
         }
     }
 
@@ -295,15 +335,11 @@ impl Controller {
                 if ctl.playback.borrow().current().is_none() {
                     return Err(WhyNot::Unavailable);
                 }
-                // (J6 slice 3 makes "play next" and the guests' steering at the player.)
-                if next {
-                    return Err(WhyNot::NotAllowed);
-                }
                 ctl.came_in(Who::Guest, What::Playing);
-                ctl.guest_changes_next(|pb| pb.queue_up(songs.clone(), false));
+                ctl.guest_changes_next(|pb| pb.queue_up(songs.clone(), next));
                 Ok(())
             }),
-            Do::Steer { edit, .. } => self.jam_edit(edit, |_| Err(WhyNot::NotAllowed)),
+            Do::Steer { edit, steering } => self.jam_edit(edit, |ctl| ctl.jam_steer(steering)),
             Do::Take { edit, mark } => self.jam_edit(edit, |ctl| {
                 if entry_ahead(&ctl.playback.borrow(), mark).is_none() {
                     return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone);
@@ -344,12 +380,56 @@ impl Controller {
         }
     }
 
+    /// A guest's steering, made at the player as the person's own press would be, by the
+    /// functions the presses themselves end in. The rules have checked it was meant for the
+    /// queue as it is; an entry is found by its number, wherever it is now.
+    fn jam_steer(self: &Rc<Self>, steering: Steering) -> Result<(), WhyNot> {
+        let place = |entry: u64| self.playback.borrow().place_of(entry).ok_or(WhyNot::Gone);
+        let _guest = self.begin_player_action(Who::Guest, true);
+        match steering {
+            Steering::Play => self.set_playing_here(true),
+            Steering::Pause => self.set_playing_here(false),
+            Steering::Skip => self.next_track_here(),
+            Steering::Back => self.previous_track_here(),
+            Steering::Seek { to_ms } => self.seek_here(to_ms as f64 / 1_000.0),
+            Steering::Jump { entry } => self.jump_to_upcoming_here(place(entry)?),
+            Steering::Remove { entry } => self.remove_upcoming_here(place(entry)?),
+            Steering::Move { entry, after } => {
+                let from = place(entry)?;
+                // After one queued by hand, or first, it is queued by hand; after one that is
+                // not, it is not. Places are counted as they are with it taken out.
+                let (to, queued) = match after {
+                    None => (0, true),
+                    Some(after) => {
+                        let at = place(after)?;
+                        let queued = at < self.playback.borrow().queued_ahead();
+                        (if at < from { at + 1 } else { at }, queued)
+                    }
+                };
+                self.move_upcoming_here(from, to, queued);
+            }
+            Steering::Clear { upto, also } => {
+                if self.playback.borrow().current().is_none() {
+                    return Err(WhyNot::Gone);
+                }
+                self.came_in(Who::Guest, What::Playing);
+                self.guest_changes_next(|pb| { pb.clear_upto(upto, &also); });
+            }
+            Steering::Shuffle(on) => self.link_shuffle(on),
+            Steering::Repeat(mode) => self.link_repeat(match mode { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 }),
+        }
+        Ok(())
+    }
+
     /// One change to the queue, if it is still to be made now, and what came of it.
     fn jam_edit(self: &Rc<Self>, edit: u64, make: impl FnOnce(&Rc<Self>) -> Result<(), WhyNot>) {
         self.jam.editing.set(true);
         let did = if crate::jam::edits(edit) { make(self) } else { Err(WhyNot::Expired) };
         self.jam.editing.set(false);
         crate::jam::edited(edit, did, self.jam_queue());
+        // A guest's play or pause: the rules know at once that the player now wants it so, or
+        // the next press of either would be taken for one already made.
+        self.jam_player();
     }
 
     /// The small picture of what plays.
@@ -569,7 +649,9 @@ mod tests {
     use crate::jam::stage::{self, LINE, pass};
     use crate::subsonic::Song;
     use nexus_core::nexus::jam::Upto;
-    use nexus_core::nexus::jam::app::{self, AddSong, Apply, Change, FromHost, HostView, Mode, Person, Playing, Prepared, Search, Started, ToHost, Withdraw};
+    use nexus_core::nexus::jam::app::{
+        self, AddSong, Apply, Change, FromHost, HostView, Mode, MoveTo, OnEntry, OnSong, Person, Playing, Prepared, RepeatTo, Search, SeekTo, Started, Switch, ToHost, Withdraw,
+    };
     use nexus_core::nexus::jam::ids::{DraftId, Link, Proof, RunId};
     use nexus_core::nexus::jam::text::{Label, Query};
 
@@ -671,6 +753,29 @@ mod tests {
                 FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
                 _ => None,
             }).expect("an answer")
+        }
+
+        /// A guest's steering, and what the host answered.
+        fn steers(&mut self, change: Change) -> Result<(), WhyNot> {
+            self.asks(change);
+            let op = self.op;
+            self.pass(1_500).iter().find_map(|word| match word {
+                FromHost::Applied(it) if it.op == op => Some(Ok(())),
+                FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
+                _ => None,
+            }).expect("an answer")
+        }
+
+        /// What the guests know the entry ahead with this song by.
+        fn handle(&self, id: &str) -> SongId {
+            let view = self.view.as_ref().expect("a state");
+            view.queue.iter().find(|entry| entry.title.as_str() == format!("Title {id}")).map(|entry| entry.entry)
+                .unwrap_or_else(|| panic!("{id} is not shown: {:?}", view.queue.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>()))
+        }
+
+        /// The song playing, as the guests are shown it.
+        fn on(&self) -> OnSong {
+            OnSong { song: self.view.as_ref().and_then(|view| view.now.as_ref()).map(|now| now.song) }
         }
 
         /// The titles of the requests the guests see, and which plays.
@@ -942,6 +1047,130 @@ mod tests {
         assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("E F", true));
         ctl.play_songs(list(&["E"]), 0, "", false);
         assert_eq!(order(&ctl), "E", "nobody's request any more");
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// J6: each of a guest's eleven steers is made on the player as the person's own press is, an
+    /// entry found by its number wherever it is; "Guests can steer" off refuses them and leaves
+    /// adding; and a song asked for to play next goes first. On e2eeed13 every steer, and an add
+    /// to play next, was refused `not_allowed` at the player.
+    #[test]
+    fn a_guest_steers_the_queue_at_the_player() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-steer")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let jam = ctl.ui.global::<ui::Jam>();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G"]), view: None, record: None, op: 0,
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        assert!(jam.get_steer(), "on, until it is switched off");
+        server.starts();
+        server.board();
+        let pb = |ctl: &Controller| {
+            let pb = ctl.playback.borrow();
+            (pb.playing, pb.position, pb.queued_ahead(), pb.shuffle, pb.repeat)
+        };
+
+        // The transport.
+        assert_eq!(server.steers(Change::Pause(server.on())), Ok(()));
+        assert!(!pb(&ctl).0);
+        assert_eq!(server.steers(Change::Play(server.on())), Ok(()));
+        assert!(pb(&ctl).0);
+        let song = server.on().song.unwrap();
+        assert_eq!(server.steers(Change::Seek(SeekTo { song, to_ms: 30_000 })), Ok(()));
+        assert_eq!(pb(&ctl).1, 30.0);
+        assert_eq!(server.steers(Change::Skip(server.on())), Ok(()));
+        assert_eq!(order(&ctl), "B C D E F");
+        server.board();
+        assert_eq!(server.steers(Change::Back(server.on())), Ok(()));
+        assert_eq!(order(&ctl), "A B C D E F");
+        server.board();
+
+        // The queue, by the entries' handles.
+        assert_eq!(server.steers(Change::Remove(OnEntry { entry: server.handle("C") })), Ok(()));
+        assert_eq!(order(&ctl), "A B D E F");
+        assert_eq!(server.steers(Change::Move(MoveTo { entry: server.handle("F"), after: None })), Ok(()));
+        assert_eq!((order(&ctl).as_str(), pb(&ctl).2), ("A F B D E", 1), "to play next, queued by hand");
+        assert_eq!(server.steers(Change::Move(MoveTo { entry: server.handle("D"), after: Some(server.handle("F")) })), Ok(()));
+        assert_eq!((order(&ctl).as_str(), pb(&ctl).2), ("A F D B E", 2), "after one queued by hand: queued by hand");
+        assert_eq!(server.steers(Change::Move(MoveTo { entry: server.handle("F"), after: Some(server.handle("B")) })), Ok(()));
+        assert_eq!((order(&ctl).as_str(), pb(&ctl).2), ("A D B F E", 1), "after one that is not: not");
+        let b = server.handle("B");
+        assert_eq!(server.steers(Change::Jump(OnEntry { entry: server.handle("E") })), Ok(()));
+        assert_eq!(order(&ctl), "E D", "as the person's own jump: what was queued by hand stays next");
+        server.board();
+        assert_eq!(server.steers(Change::Remove(OnEntry { entry: b })), Err(WhyNot::Gone), "jumped over");
+
+        // Clear: what was there when the guest pressed, the songs past the stretch too; what the
+        // person queued after that stays.
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F", "G"]), 0, "", false);
+        ctl.jam.changing.set(false);
+        server.board();
+        ctl.enqueue_here(list(&["F"]), false);
+        assert_eq!(order(&ctl), "A F B C D E F G");
+        assert_eq!(server.steers(Change::Clear(Default::default())), Ok(()));
+        assert_eq!(order(&ctl), "A F");
+
+        // Shuffle and repeat.
+        server.board();
+        assert_eq!(server.steers(Change::Shuffle(Switch { on: true })), Ok(()));
+        assert_eq!(server.steers(Change::Repeat(RepeatTo { mode: app::Repeat::All })), Ok(()));
+        assert_eq!((pb(&ctl).3, pb(&ctl).4), (true, 1));
+        server.board();
+        assert_eq!(server.view.as_ref().map(|view| (view.shuffle, view.repeat)), Some((true, app::Repeat::All)));
+        assert_eq!(server.steers(Change::Repeat(RepeatTo { mode: app::Repeat::One })), Ok(()));
+        assert_eq!(server.steers(Change::Shuffle(Switch { on: false })), Ok(()));
+        assert_eq!((pb(&ctl).3, pb(&ctl).4), (false, 2));
+
+        // Switched off, here: no steering; adding goes on. Then a song to play next.
+        jam.invoke_set_steer(false);
+        assert!(!jam.get_steer() && ctl.settings.borrow().jam_steer_off.len() == 1);
+        server.board();
+        assert!(!server.view.as_ref().unwrap().steer);
+        assert_eq!(server.steers(Change::Pause(server.on())), Err(WhyNot::NotAllowed));
+        assert!(pb(&ctl).0);
+        server.adds("C").expect("added");
+        assert_eq!(order(&ctl), "A F C*");
+        let next = match server.searches("D") { Change::Add(add) => Change::Add(AddSong { next: true, ..add }), _ => unreachable!() };
+        assert_eq!(server.steers(next.clone()), Err(WhyNot::NotAllowed));
+        jam.invoke_set_steer(true);
+        assert!(jam.get_steer() && ctl.settings.borrow().jam_steer_off.is_empty());
+        server.board();
+        let next = match server.searches("D") { Change::Add(add) => Change::Add(AddSong { next: true, ..add }), _ => unreachable!() };
+        assert_eq!(server.steers(next), Ok(()));
+        assert_eq!(order(&ctl), "A D* F C*");
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// J6: "Guests can steer" switched off before a Jam is started holds from its first view.
+    #[test]
+    fn steering_off_at_start() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-steer-off")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
+        ctl.play_songs(songs.clone(), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: songs, view: None, record: None, op: 0, link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        ctl.ui.global::<ui::Jam>().invoke_set_steer(false);
+        server.starts();
+        assert!(!server.view.as_ref().unwrap().steer);
+        assert_eq!(server.steers(Change::Skip(server.on())), Err(WhyNot::NotAllowed));
+        assert_eq!(order(&ctl), "A B C");
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
     }
