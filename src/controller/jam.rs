@@ -667,7 +667,7 @@ mod tests {
         fn answer(&mut self) -> Result<SongId, WhyNot> {
             let op = self.op;
             self.pass(1_500).iter().find_map(|word| match word {
-                FromHost::Applied(it) if it.op == op => Some(Ok(it.pick)),
+                FromHost::Applied(it) if it.op == op => Some(Ok(it.pick.expect("an add is answered with its pick"))),
                 FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
                 _ => None,
             }).expect("an answer")
