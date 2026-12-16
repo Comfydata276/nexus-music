@@ -261,6 +261,52 @@ fn a_word_of_a_newer_version_in_a_history_is_read() {
     }
 }
 
+/// What ended a past Jam (J5b): a reader as Windows 0.41.30 published it passes the new word
+/// over, and this one reads an answer without it, or with a word it does not know, as not known.
+#[test]
+fn what_ended_a_past_jam_is_read_by_old_and_new() {
+    use crate::nexus::jam::app::Ending;
+    use crate::nexus::jam::history::past::Past;
+    use crate::nexus::jam::ids::JamId;
+    use crate::nexus::wire::{self, Value};
+    use serde::Serialize;
+    // Past as 0.41.30 has it (v0.41.30:core/src/nexus/jam/history/past.rs), and its reader.
+    wire::object!(Before { jam: JamId, started_ms: u64, until_ms: u64, on: bool, whole: bool, people: u64, songs: u64 });
+    let raw = |text: String| serde_json::value::RawValue::from_string(text).unwrap();
+    let past = Past { jam: JamId::from_bytes([7; 16]), started_ms: 5, until_ms: 9, on: false, whole: false, people: 2, songs: 3, ended: Some(Ending::Quiet) };
+    let sent = serde_json::to_string(&past).unwrap();
+    assert!(sent.contains(r#""ended":"quiet""#), "{sent}");
+    let before = Before::read(&raw(sent.clone())).expect("0.41.30 reads it");
+    assert_eq!((before.started_ms, before.until_ms, before.whole, before.people, before.songs), (5, 9, false, 2, 3));
+    assert_eq!(Past::read(&raw(sent.clone())).unwrap(), past);
+    let without = serde_json::to_string(&before).unwrap();
+    assert_eq!(Past::read(&raw(without)).unwrap(), Past { ended: None, ..past }, "from a server before J5b");
+    for other in [r#""swept_away""#, "null", "7", r#""""#] {
+        assert_eq!(Past::read(&raw(sent.replace(r#""quiet""#, other))).unwrap().ended, None, "{other}");
+    }
+}
+
+/// What a past Jam's host reads first of it: the end in plain words when the server ended it, and
+/// "Incomplete" only where the history may truly lack its end.
+#[test]
+fn how_a_past_jam_ended_is_said() {
+    use crate::nexus::jam::app::Ending::{self, *};
+    let said = Ending::past;
+    for ended in [Ended, OtherDevice, HostLost, SignedOut, Restored, Left, Car, Quiet, TwelveHours] {
+        assert_eq!(said(Some(ended), true), None, "{ended:?}: whole, nothing to say");
+    }
+    assert_eq!(said(Some(Quiet), false).as_deref(), Some("Ended after 15 minutes with nothing playing"));
+    assert_eq!(said(Some(TwelveHours), false).as_deref(), Some("Ended after 12 hours"));
+    // The history is the account's and names no device: read on another PC of the account, or on
+    // the one that hosted, all the server knows is that it lost the host.
+    assert_eq!(said(Some(HostLost), false).as_deref(), Some("Ended when the server lost contact with the host"));
+    // The app's own end with something of it unwritten; data put back; a server that stopped; a
+    // word unknown: what it says may be missing its end, or more.
+    for ended in [Some(Ended), Some(OtherDevice), Some(SignedOut), Some(Left), Some(Car), Some(Restored), Some(Erased), None] {
+        assert_eq!(said(ended, false).as_deref(), Some("Incomplete"), "{ended:?}");
+    }
+}
+
 #[test]
 fn an_envelope_is_one_bounded_object() {
     for bad in ["[]", "1", "null", r#"{"a":{"a":1,"a":1}}"#] {

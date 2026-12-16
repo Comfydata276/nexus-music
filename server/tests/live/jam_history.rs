@@ -427,7 +427,8 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
         written(&rig).await;
         assert_eq!(rows(&rig).await, [1, 0, 0], "{name}");
         let past = list(&rig, 0).await[0];
-        assert_eq!((past.on, past.whole, past.until_ms), (false, false, NOW), "{name}");
+        // Its end was never written, as nothing after the refusal is: the app says "Incomplete" (J5b).
+        assert_eq!((past.on, past.whole, past.until_ms, past.ended), (false, false, NOW, None), "{name}");
     }
 }
 
@@ -435,7 +436,7 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
 /// the server's when the host is gone.
 #[tokio::test]
 async fn a_history_is_whole_only_by_its_hosts_own_end() {
-    for (name, noted, whole) in [("all", Some(1), true), ("more", Some(2), false), ("gone", None, false)] {
+    for (name, noted, whole, ended) in [("all", Some(1), true, Ending::Ended), ("more", Some(2), false, Ending::Ended), ("gone", None, false, Ending::HostLost)] {
         let (rig, _) = rig(&format!("jam-history-whole-{name}"), &[2], DATA_BUDGET_DEFAULT).await;
         let (mut host, started) = recorded(&rig, 0).await;
         Guest::join(&rig, &started, "Sam").await;
@@ -453,6 +454,9 @@ async fn a_history_is_whole_only_by_its_hosts_own_end() {
             told.past.as_ref().is_some_and(|past| !past.on)
         }).await;
         assert_eq!((told.past.unwrap().whole, told.events.len()), (whole, 1), "{name}");
+        // What ended it, as written (J5b), in the list as in the one.
+        assert_eq!(told.past.unwrap().ended, Some(ended), "{name}");
+        assert_eq!(list(&rig, 1).await[0].ended, Some(ended), "{name}");
     }
 }
 

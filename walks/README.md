@@ -190,6 +190,11 @@ line's frames. The screen (tesseract on Windows, uiautomator on the phone) is re
 what to press and for pages only the screen shows. A check that cannot first reach its starting
 point says NOT RUN with why, never PASS.
 
+Windows' sound file is written through ALSA's null device, which keeps no clock of its own: a song
+runs about **1.5 times as fast** as the walk's clock (a 240 s song is over in about 160 s; measured
+from the app's own song positions in J5b's pictures, 16 Dec). A walk that needs a song still
+waiting after so many minutes leaves room for that, and records `Sound.pace` with its result.
+
 ## Breaking things on purpose
 
 `--break <name>` puts in one of the faults in `kit/breaks.py`; each names what it breaks, when
@@ -357,7 +362,7 @@ kept for a minute and one Jam must end by itself after fifteen; `--quick` leaves
 | `people.py` | an app's line, a host, a guest |
 | `servers.py` | the containers, the accounts, the server's memory and all it has written |
 | `walk.py` | the cases, the flood, the measuring lines |
-| `page.py` | the guests' page in a real browser against a scripted host: every state it has, at 360x640 light and 412x915 dark, on its side and with the text at twice its size, with pictures (`--shots`). Needs Playwright for Python and `--chromium` |
+| `page.py` | the guests' page in a real browser against a scripted host: every state it has, at 360x640 light and 412x915 dark (`--crossed`: the other way round), on its side and with the text at twice its size, with pictures (`--shots`). Needs Playwright for Python and `--chromium` |
 
 The last case looks for every name, title, search, link and proof of the run in everything the
 two servers wrote: their output, the data folder, the store kept apart, and the admin's
@@ -377,7 +382,18 @@ beside a paused queue, a change of album here and from the other PC, a song the 
 refuses, the volume keys held beside five guests, the music moved away, people and links, the line
 away, the app quit, guests answered while the window asks, is dragged and is unseen, Offline mode,
 two guests with the page itself through a whole Jam, five pages searching beside a held key, and the
-history of one Jam: seen on both PCs, deleted, and not kept once that is switched off. It says PASS or
+history of one Jam: seen on both PCs, deleted, and not kept once that is switched off. Thirteen more from the
+acceptance walks of release 1 (J5): the paused song after the requests, whole-library search with stale and forged
+handles, "Here now" after half a minute out of sight, the PC asleep through expiry, the
+offer switched off and the server restarted mid-Jam, the fifteen quiet minutes, the twelve hours (only with a
+walk-built server whose twelve hours are four minutes, never committed: `LASTS_MS` set to `4 * MINUTE` in
+`core/src/nexus/jam/limits.rs` and `docker build -f server/Dockerfile -t nexus-music-server:j5-lasts-4min .`;
+without it the scene says NOT RUN), how long a change takes
+to be seen, Clear beside requests, Sign out mid-Jam (and the question, which names the Jam only while one is on), and
+the panel by keys. Two from J5b: phones in pockets (two pages locked for 3 and for 20 minutes and back as themselves,
+one removed and one sent away by a new link while away and neither back by itself, a full Jam letting the one away the
+longest go for a newcomer and refusing one when nobody is away, and what People and the history say), and, last, Past
+Jams at both sizes saying how each Jam before it ended. It says PASS or
 FAIL for each, then how long a request took to be shown and the busiest second on an app's line. The panel is read off the screen, so a word the reading misses
 fails a scene that was right: its picture is in the folder. `--keep` leaves all of it up, and the
 next call finds it; `--down` takes it away.

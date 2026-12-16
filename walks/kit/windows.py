@@ -138,6 +138,24 @@ class Sound(threading.Thread):
             return None
         return titles.pop()
 
+    def played(self, since):
+        """Seconds of music the copy has written while sounding since `since` (the walk's monotonic clock):
+        what a song's place in the queue depends on, where the walk's own clock does not (see `pace`)."""
+        return round(sum(s[1] for s in self.samples if s[0] > since and s[2] > 1e-3) / self.RATE)
+
+    def pace(self, seconds=30):
+        """How fast the copy plays against the walk's clock: the frames written while it sounded over the
+        last `seconds`, against 48,000 a second (1.0 is real time), or None with too little to go on. The
+        file is written through ALSA's null device, which keeps no clock of its own: in J5b's pictures
+        (16 Dec) the app's own song positions ran about 1.5 times as fast as the walk's clock, in the
+        pocket scene's passing run at 1ef14584 and its failing run at 9cf660d5 alike. A walk that counts
+        on a song lasting so long in the walk's time says so with this figure, or leaves room for it."""
+        recent = [s for s in self.recent(seconds) if s[2] > 1e-3]
+        if len(recent) < 10:
+            return None
+        span = recent[-1][0] - recent[0][0]
+        return round(sum(s[1] for s in recent[1:]) / (self.RATE * span), 2) if span > 0 else None
+
 
 def until_true(test, seconds, step=0.3):
     end = time.monotonic() + seconds
@@ -570,7 +588,17 @@ class Windows:
         field (Escape) before saying so: a Space pressed by a later check must reach the
         player, not be typed into the search."""
         try:
-            self._open_album(album)
+            try:
+                self._open_album(album)
+            except WindowsError as error:
+                # Typed just after a start, while the copy signs in, its first letters can be lost: on 16 Dec
+                # "Long Hours" reached the field as "ours" (the results said "No albums found for “ours”").
+                # A person sees that and types it again; so does the walk, once, and says so.
+                if "among the search results" not in str(error):
+                    raise
+                self.note(f"(search for {album!r} found nothing: typed again)")
+                time.sleep(2)
+                self._open_album(album)
         except WindowsError:
             self.key("Escape", "leave the search")
             raise
@@ -678,7 +706,10 @@ def wait_for(test, seconds, step=0.3):
     return None
 
 
-# Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf).
+# Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf). The null slave
+# keeps no clock (ten seconds of sound go into it in 3 ms: aplay in this image, 16 Dec), so only Wine's own
+# timer paces the copy, and songs run about 1.5 times as fast as the walk's clock (`Sound.pace` says how
+# fast). A walk that counts on what is still to play measures music played (`Sound.played`), not its clock.
 ALSA = """pcm.walk_file {
     type file
     slave.pcm "null"

@@ -5,7 +5,8 @@ use crate::controller::{count, storage_size};
 pub(crate) enum Message<'a> {
     ClearCache { art: &'a str, songs: &'a str },
     CacheLimit { kept: u64, limit: u64 },
-    SignOut { pending: usize },
+    /// `jam`: a Jam is on, hosted here.
+    SignOut { pending: usize, jam: bool },
     ForceOut,
     /// `jams`: the server offers Jams, and keeps what was hosted.
     DeleteHistory { jams: bool },
@@ -35,13 +36,14 @@ impl Message<'_> {
                 "This reduces the kept songs cache from {} to {}, removing streaming copies. Downloaded songs stay on this PC.",
                 storage_size(kept), storage_size(limit),
             ),
-            Self::SignOut { pending } => {
+            Self::SignOut { pending, jam } => {
                 let stopped = match pending {
                     0 => ", and playback stops".into(),
                     1 => ", playback stops, and 1 pending download is cancelled".into(),
                     n => format!(", playback stops, and {n} pending downloads are cancelled"),
                 };
-                format!("Your saved queue and local recent history are cleared{stopped}. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in.")
+                let jam = if jam { " The Jam you’re hosting ends too." } else { "" };
+                format!("Your saved queue and local recent history are cleared{stopped}. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in.{jam}")
             }
             Self::ForceOut => "This ends that device’s session immediately. This PC stays signed in, and the other device can sign in again.".into(),
             Self::DeleteHistory { jams } => format!(
@@ -155,10 +157,13 @@ mod tests {
             (1, ", playback stops, and 1 pending download is cancelled"),
             (3, ", playback stops, and 3 pending downloads are cancelled"),
         ] {
-            assert_eq!(Message::SignOut { pending }.text(), format!(
+            assert_eq!(Message::SignOut { pending, jam: false }.text(), format!(
                 "Your saved queue and local recent history are cleared{outcome}. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in."
             ));
         }
+        // While a Jam is on, and only then, it is said that it ends too (J5b).
+        assert_eq!(Message::SignOut { pending: 0, jam: true }.text(),
+            "Your saved queue and local recent history are cleared, and playback stops. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in. The Jam you’re hosting ends too.");
     }
 
     #[test]

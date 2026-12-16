@@ -16,6 +16,7 @@ use axum::routing::post;
 use axum::Router;
 use nexus_core::nexus::account::{self, AccountId, Refusal, Reply, RequestHead};
 use nexus_core::nexus::jam::Upto;
+use nexus_core::nexus::jam::app::Ending;
 use nexus_core::nexus::jam::history::past::{self, After, Deleted, Done, EVENTS_PAGE, JAMS_PAGE, PEOPLE_PAGE, Past, Pasts, Person, Told};
 use nexus_core::nexus::jam::history::{Did, Entry, Event, Gone};
 use nexus_core::nexus::jam::ids::JamId;
@@ -337,7 +338,8 @@ const PAST: &str = "SELECT jam, started_ms, ended_ms, complete,
         (SELECT count(*) FROM jam_people WHERE account = jams.account AND jam = jams.jam),
         (SELECT count(*) FROM jam_events WHERE account = jams.account AND jam = jams.jam AND what = 'added'),
         (SELECT max(at_ms) FROM jam_events WHERE account = jams.account AND jam = jams.jam),
-        (SELECT max(max(joined_ms, coalesce(gone_ms, 0))) FROM jam_people WHERE account = jams.account AND jam = jams.jam)
+        (SELECT max(max(joined_ms, coalesce(gone_ms, 0))) FROM jam_people WHERE account = jams.account AND jam = jams.jam),
+        ended
     FROM jams WHERE account = ?1";
 
 fn unsigned(row: &Row<'_>, at: usize) -> rusqlite::Result<u64> {
@@ -368,6 +370,8 @@ fn past(row: &Row<'_>) -> rusqlite::Result<Past> {
         whole: row.get(3)?,
         people: unsigned(row, 4)?,
         songs: unsigned(row, 5)?,
+        // (A word a later server wrote is as none: the app says what it may.)
+        ended: row.get::<_, Option<String>>(8)?.as_deref().and_then(Ending::of),
     })
 }
 

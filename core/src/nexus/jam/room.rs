@@ -23,8 +23,11 @@ pub(super) struct Member {
     /// carries that may be lost with its connection.
     before: Option<Digest>,
     pub conn: Option<ConnId>,
-    /// When its place and its way back go, while it has no connection.
-    pub until: Option<Time>,
+    /// Since when it has had no connection. Its place and its way back are held while the Jam
+    /// lasts (a phone in a pocket is the most ordinary of guests): they go when it leaves, is
+    /// removed, the link is replaced, the Jam ends, or a full room needs the place of the one
+    /// away the longest ([`Room::away_longest`]).
+    pub away: Option<Time>,
     numbers: Numbers,
     last_search: u64,
     changes: Bucket,
@@ -39,7 +42,7 @@ impl Member {
             proof,
             before: None,
             conn: Some(conn),
-            until: None,
+            away: None,
             numbers: Numbers::default(),
             last_search: 0,
             changes: Bucket::new(MEMBER_CHANGES_PER_MINUTE, MEMBER_CHANGES_AT_ONCE, now),
@@ -262,9 +265,8 @@ impl Room {
     }
 
     pub fn due(&self, now: Time) -> Time {
-        let back = self.members.values().filter_map(|member| member.until);
         let next = self.asked.opens().filter(|_| self.changes.ready());
-        [Some(self.life.due(now)), self.changes.due(), self.searches.due(), next].into_iter().flatten().chain(back).min().unwrap_or(Time::MAX)
+        [Some(self.life.due(now)), self.changes.due(), self.searches.due(), next].into_iter().flatten().min().unwrap_or(Time::MAX)
     }
 
     pub fn mine(&self, now: Time) -> app::Mine {
@@ -477,7 +479,7 @@ impl Room {
         let (participant, member) = self.members.iter_mut().find(|(_, member)| member.holds(shown))?;
         let participant = *participant;
         (member.proof, member.before) = (proof.digest(), Some(shown));
-        member.until = None;
+        member.away = None;
         let old = member.conn.replace(conn);
         if let Some(old) = old {
             turn.close(old, Closing::Replaced);
@@ -514,9 +516,14 @@ impl Room {
     pub fn gone(&mut self, participant: u64, now: Time) {
         if let Some(member) = self.members.get_mut(&participant) {
             member.conn = None;
-            member.until = Some(now + WAY_BACK_MS);
+            member.away = Some(now);
             (self.show, self.tell_people) = (true, true);
         }
+    }
+
+    /// The member away the longest, whose place goes first when the room is full.
+    pub fn away_longest(&self) -> Option<u64> {
+        self.members.iter().filter(|(_, member)| member.conn.is_none()).filter_map(|(participant, member)| Some((member.away?, *participant))).min().map(|(_, participant)| participant)
     }
 
     /// No longer a member, by any connection or proof. What it asked for and is not yet sent
@@ -812,10 +819,6 @@ impl Room {
             if let Some(conn) = self.members.get(&search.participant).and_then(|member| member.conn) {
                 turn.guest(conn, ToGuest::No(guest::No { why: guest::Why::SearchSlow, n: Some(search.n) }));
             }
-        }
-        let gone: Vec<u64> = self.members.iter().filter(|(_, member)| member.until.is_some_and(|until| now >= until)).map(|(participant, _)| *participant).collect();
-        for participant in gone {
-            self.remove(turn, participant, Gone::NotBack);
         }
     }
 }

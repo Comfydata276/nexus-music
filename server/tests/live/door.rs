@@ -299,9 +299,13 @@ async fn the_page_is_the_same_for_every_jam_and_takes_no_place() {
         let hash = STANDARD.encode(Sha256::digest(inside(&text, tag)));
         assert!(policy.contains(&format!("{rule} 'sha256-{hash}';")), "{rule}: the page has {hash}");
     }
-    for not in ["http:", "src=", "href=", "url(", "innerHTML", "localStorage", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
+    for not in ["http:", "src=", "href=", "url(", "innerHTML", "indexedDB", "document.cookie", "serviceWorker", "eval("] {
         assert!(!text.contains(not), "{not}");
     }
+    // What it keeps, it keeps for the browser under the link alone (J5b fix round 1: the link opened
+    // again in a new tab is the same guest), and for this tab only if the browser will not.
+    assert_eq!(text.matches("localStorage").count(), 1);
+    assert!(text.contains("const SHELF = \"jam \" + location.pathname;"));
     // A preview that fetches it is nobody: no place, and the host hears nothing.
     assert_eq!(rig.jams().totals(), (2, 0));
     assert!(matches!(one.ask(FromHost::Read(app::Ask { ask: 7 })).await, ToHost::Mine(mine) if mine.jam.as_ref().unwrap().people.is_empty()));
@@ -704,18 +708,21 @@ async fn coming_back_takes_the_place_of_the_old_connection() {
     // Another by the same name is another, with nothing of the first's.
     let other = Browser::join(&rig, &started, "Sam").await;
     assert_ne!((other.me().participant, other.me().name.as_str()), (first.participant, "Sam"));
-    // Two minutes, held in memory, and then a stranger like any other.
+    // Held in memory with no clock on it, as a phone in a pocket is: back after longer than the
+    // two minutes there once were, twice over (J5b).
     let proof = again.me().proof;
     drop(again);
     connected(&rig, 1).await;
-    pass(&mut host, limits::WAY_BACK_MS - 5_000).await;
+    pass(&mut host, 115_000).await;
     let back = Browser::resume(&rig, &started, proof).await.unwrap();
     let proof = back.me().proof;
     drop(back);
     // (The other has been silent for a minute by now, and is held too.)
     connected(&rig, 0).await;
-    pass(&mut host, limits::WAY_BACK_MS + 1_000).await;
-    assert_eq!(Browser::resume(&rig, &started, proof).await.err(), Some(guest::Why::PlaceGone));
+    pass(&mut host, 125_000).await;
+    let back = Browser::resume(&rig, &started, proof).await.expect("held still");
+    assert_eq!(back.me().name.as_str(), "Sam");
+    drop(back);
     // Leaving is at once, and for good.
     let mut ann = Browser::join(&rig, &started, "Ann").await;
     let proof = ann.me().proof;
@@ -742,10 +749,11 @@ async fn the_places_are_counted_and_the_host_manages_a_full_jam() {
     assert!(late.told().await.is_none());
     // (It has five seconds to join, and would else be closed by those.)
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
-    // A held place is a place.
+    // A held place gives way to somebody new: the one away the longest (J5b).
     drop(guests.pop());
     host_hears(&mut host, |people| people.iter().filter(|person| person.here).count() == limits::PLACES - 1).await;
-    assert_eq!(Browser::open(&rig, started.link.invitation()).await.enter("Ann").await, Err(guest::Why::Full));
+    guests.push(Browser::join(&rig, &started, "Ann").await);
+    assert_eq!(Browser::open(&rig, started.link.invitation()).await.enter("Bea").await, Err(guest::Why::Full));
     // Every attempt a minute has is spent, by someone who has the link.
     flood(&rig, started.link.invitation()).await;
     let mut wire = Wire::connect(rig.at, None).await;

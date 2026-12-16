@@ -95,11 +95,23 @@ fn an_evening_is_kept_as_it_was() {
     assert_eq!(party.kept(), ["2 Left", "1 Removed"]);
     let sam = party.join("Sam");
     party.rig.hall.gone(sam.conn, party.rig.now, &mut party.rig.world);
-    party.pass(WAY_BACK_MS);
-    assert_eq!(party.kept(), ["3 Sam joined", "3 NotBack"]);
+    party.pass(10 * MINUTE);
+    assert_eq!(party.kept(), ["3 Sam joined"], "away for a while is not gone");
+    // A full room takes the place of the one away the longest.
+    for number in 1..PLACES {
+        party.join(&format!("Guest {number}"));
+    }
+    party.kept();
     party.join("Ann");
+    assert_eq!(party.kept(), ["3 NotBack", "23 Ann joined"]);
     party.host.replace_link(party.rig.now);
-    assert_eq!(party.kept(), ["4 Ann joined", "LinkReplaced  by 0 for -", "4 LinkReplaced"]);
+    // Every place there is let go with the link, each by its own number and why: the nineteen
+    // guests who came after Sam (4 to 22) and Ann (23). Sam (3) and those before had gone already.
+    let replaced: Vec<String> = std::iter::once("LinkReplaced  by 0 for -".to_owned())
+        .chain((4..=23).map(|participant| format!("{participant} LinkReplaced")))
+        .collect();
+    assert_eq!(replaced.len(), 1 + PLACES);
+    assert_eq!(party.kept(), replaced);
     let todo = party.host.happened(Event::Pressed, party.rig.now);
     party.perform(todo);
     assert_eq!(party.kept(), ["over Ended"]);

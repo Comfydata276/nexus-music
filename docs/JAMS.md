@@ -229,7 +229,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   everyone in the Jam away. A Jam whose `started` was lost is ended, as nobody has its link; so is
   one that a new Start finds there, as after the app was closed and came back: the `proof` it would
   attach by is nowhere but in the app's memory.
-- `people`: `[{participant, name, here}]`; `here` false while a two-minute way back is held.
+- `people`: `[{participant, name, here}]`; `here` false while the place of one away is held.
 - `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
 - `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached`,
   `mine` or `show`. Under an older one a `publish` is not shown: it may say what was so before.
@@ -346,9 +346,16 @@ rising sequence of its own.
 - Before `welcome`, `no` with `unavailable`, `place_gone`, `full` or `busy` is the last
   word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
-  connection, for as long as the two minutes last. After `name` or `terms` the guest may say `join`
+  connection, for as long as the Jam may last. After `name` or `terms` the guest may say `join`
   again, within the same five seconds. (The page does not: it closes, and joins anew when Join is
   pressed again.)
+- **A place is held while the Jam lasts.** One who loses their line, locks their phone or puts it
+  in a pocket keeps their place, name, picks and the right to take them back, however long they are
+  away: it goes only when they leave, when the host removes them, when the link is replaced, when
+  the Jam ends, or when the Jam has all its places taken (or the server all its guests) and somebody
+  new comes in: then the one away the longest gives up theirs, which is written `not_back`. Nobody
+  who is connected is ever let go for a newcomer, who is refused `full` (or `busy`) if nobody is
+  away. The roster says who is `here`; the guests' own count is of those connected.
 - A way back (`resume`) whose proof is not one held is `place_gone`: the link is good, as
   the page's own answer by it shows anybody, and joining again will do. By a link that is nobody's it
   is `unavailable`, as joining is. It counts against the whole server's attempts for Jams' links, not the Jam's joins: with the opening it came by, that is two.
@@ -390,24 +397,56 @@ rising sequence of its own.
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
   no box to tick. The line "Names and picks are kept in a history" stands in the
   page, hidden; `door.rs` (`page`) serves it seen for a Jam that keeps one.
-- **What it keeps**: the link's path, the proof and the name that was typed, in the tab's session
-  storage, so that a page the phone has thrown away and loads again is the same guest. No song or
-  search is kept. All of it is taken out at the press of Leave, when the guest is removed, when
-  the Jam ends or its link is replaced, and it is gone with the tab.
-- **Away for longer than its place is held** (two minutes), and the Jam goes on: the proof is taken
-  out, and the name stands in its field, so that coming back is one press of Join. It is a new
-  guest: the songs asked for before stay in the list under the name they were asked for by, and
-  only the host can take those away.
+- **What it keeps**: the proof, the name that was typed and when it was put there, in the browser's
+  local storage under `jam <the link's path>`, so that a page the phone has thrown away and loads
+  again, or the link tapped again in a message (which opens a new tab), is the same guest with
+  nothing asked (J5b fix round 1). No song or search is kept. It is taken out at the press of Leave,
+  when the guest is removed, when the Jam ends or its link is replaced, and on load once it is older
+  than the longest Jam can be (12 hours 5 minutes), for any link.
+  - **One tab is the guest.** A newer tab of the same browser takes the place: the server lets the
+    older tab's line go (`over.why` `replaced`), and that tab says "This Jam is open in another tab.
+    Tap to use this one." with one button, "Use this tab", and asks for nothing by itself until it is
+    tapped; a tab whose line was down meanwhile sees that another has put its proof there, and stands
+    aside the same way before it tries again. Two tabs never pass the place between them by
+    themselves, and a tab that has stood aside changes nothing that is kept. Loading a tab that
+    stood aside again, or coming back to one the browser had thrown away, is choosing that tab: it
+    takes the place without the tap, as a new tab would (the lead's ruling, 16 Dec).
+  - **Known limits, not cured** (ruled not ordinary use, 16 Dec; there is no lock across tabs):
+    Join pressed in two tabs of one browser before either is answered makes two guests; and two
+    tabs coming back at the same moment with the same proof (the link opened again while the first
+    tab's way back is on its way) can, in one order of answers, leave both standing aside with a
+    proof the server no longer knows, and that guest joins again as somebody new and cannot take
+    back their waiting song (the host can). Nobody else is touched by either.
+  - **Whoever uses the browser is that guest.** Anybody who opens the link in the same browser
+    profile while the Jam lasts comes in as that guest, with no name asked: they can add songs as
+    them and take back their waiting ones. A tab kept the same before; now any tab of that browser
+    does, and closing the tab no longer ends it.
+  - **A browser that will not keep it for all its tabs** (some private windows, storage switched
+    off) keeps it for the tab, as before, or for the page alone; and says beside Join "Already
+    joined? Go back to the tab you joined in to keep your name and songs."
+- **Its place let go while it was away** (`place_gone`: the host removed it, or a full Jam gave its
+  place to somebody new), and the Jam goes on: it says "Your place in this Jam was let go while you
+  were away. Join again.", the proof is taken out, and the name stands in its field, so that coming
+  back is one press of Join. It is a new guest: the songs asked for before stay in the list under
+  the name they were asked for by, and only the host can take those away.
 - **Is the line there?** In sight it says `beat` every 2 s. After 2 s without an answer, so some four
   seconds after the last word, it says "Reconnecting…", draws nothing on, and calls the song "Was
   playing"; after 10 s without one it opens another line.
-- **Out of sight** for 30 s, once it is in, it lets go of its socket, so its place is held for the
-  two minutes. In sight again it comes back within a second, each page at a moment of its own.
+- **Out of sight** for 30 s, once it is in, it lets go of its socket, and its place is held. In
+  sight again it comes back within a second, each page at a moment of its own. The half minute is
+  counted from when it was hidden, whatever the network does meanwhile (`online`, `offline`).
+  Nothing is opened, and no first word (`join` or `resume`) is said, while the page is hidden: a
+  way back, or a Join tried again after `too_slow`, that comes due while it is hidden waits until
+  it is seen, and a line that finishes opening while it is hidden is closed with nothing said. A
+  `welcome` that comes while it is hidden (its first word went out in sight) keeps its proof, and
+  the line is let go at once, with no `beat` and no change said again; seen, it comes back once,
+  as the same guest (J5b fix round 2).
 - **Leave** is leaving at the press, whatever the line is doing: the goodbye is said if the line
   takes it, and nothing of that line is heard any more. If it did not, the server holds the place
-  for its two minutes and nobody comes for it.
+  as for one away, and nobody comes for it.
 - **Trying again.** Every wait is a quarter more or less, by chance.
-  - A lost line: 1, 2, 4, 8 and then 15 s apart, for as long as the place may be held. It begins
+  - A lost line: 1, 2, 4, 8 and then 15 s apart, for as long as a Jam may last (12 hours and five
+    minutes from the loss), and only while the page is in sight. It begins
     at 1 s again only once a line has stood for 20 s, so a server that lets it in and cuts it off,
     or says `out_of_order`, is not asked any faster.
   - A search: after `busy`, `too_fast` or `search_slow`, or 5 s without an answer, 2, 4, 8, 8 and 8 s.
@@ -492,9 +531,9 @@ meanwhile.
 | Scope | Limit |
 |---|---|
 | Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
-| Jam | 20 places, held ones counted; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
+| Jam | 20 places, held ones counted, the one away the longest giving way to a newcomer; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
-| Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; way back 2 minutes; draft 30 s |
+| Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; a place held while the Jam lasts; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
@@ -540,9 +579,10 @@ a number of its own here, which leads to neither its run nor its link.
 - **There is an end to it**: 1,000 people, past which only those already there are followed, and
   4,000 things done, past which nothing more of that Jam is written. `NEXUS_DATA_BUDGET` counts it.
 - **Whole** means that the host's app ended the Jam itself, with `end`, and that every note up to the
-  `last` it named was written. Any other end leaves one that says it is incomplete, as the server can't
-  know what the app had still to say: the host lost, another device with the music, quiet, twelve
-  hours, signed out, a server that stopped. Once one line of a Jam has been refused for want of
+  `last` it named was written. The app says `end` for the host's own End, and also when it signs
+  out, is closed, goes offline, moves the music to another device or to the car. Any other end leaves
+  one that says it is incomplete, as the server can't know what the app had still to say: the host's
+  line lost (or an `end` that never arrived), quiet, twelve hours, a server that stopped. Once one line of a Jam has been refused for want of
   room, none after it is taken.
 - **A word there that a version does not know** (how somebody went, what was done) is shown as
   such, and the rest of the page with it.
@@ -567,6 +607,16 @@ data" takes them then too.
 | `/nexus/api/jams/list` | `after` or null | 20 Jams, the newest first, and the `next` to go on `after` |
 | `/nexus/api/jams/one` | `jam`, `people`, `events` | that Jam, the 50 people after that number and the 50 things done after that one; `more` |
 | `/nexus/api/jams/delete` | `jam` | done, whether it was there or not |
+
+Each Jam is told as `{jam, started_ms, until_ms, on, whole, people, songs, ended}`. `ended` (J5b) is
+the word of what ended it, as written, or null while it is on or if none was written (the server
+stopped); a reader before J5b passes it over, and the app reads one that is missing or that it does
+not know as null. The words a host reads are decided in one place, `Ending::past` in
+`core/src/nexus/jam/app.rs`: a whole one says nothing but how long it lasted; `quiet`, `twelve_hours`
+and `host_lost`, which the server decides and which are never whole, say "Ended after 15 minutes
+with nothing playing", "Ended after 12 hours" and "Ended when the server lost contact with the
+host" (the history is the account's and names no device, so it is never "this PC"); any other that
+is not whole says "Incomplete", as it may truly lack its end or more.
 
 The app offers to delete one only once it has ended. The call itself takes one that is on as well: it
 stays deleted, and nothing more of it is written.
@@ -596,8 +646,9 @@ Jam ends or the link is replaced.
 - A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
   may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
 - **The page shares its origin with the Nexus admin page**, so in one tab the two share their session
-  storage: a fault in either script could read what the other keeps there, the admin's session or
-  a guest's way back. Today neither can be made to: each names its one script by its digest, loads
+  storage, and in the whole browser their local storage: a fault in either script could read what
+  the other keeps there, the admin's session (session storage) or a guest's way back (local
+  storage, in any tab). Today neither can be made to: each names its one script by its digest, loads
   nothing else, and writes what people typed as text alone. Nothing else is ever to be served from
   the public origin, by the server or by the proxy, without reading this first; and an admin opens
   a Jam's link best in another tab than the admin page's.

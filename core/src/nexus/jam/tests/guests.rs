@@ -338,16 +338,16 @@ fn twenty_places_and_sixty_four_over_all() {
     let mut rig = Rig::new();
     let mut guests: Vec<Guest> = (0..PLACES).map(|number| rig.join(&format!("Guest {number}"))).collect();
     assert_eq!(rig.try_join("Late").err(), Some(guest::Why::Full));
-    // A held place is still somebody's.
+    // A held place gives way to somebody new (`a_full_room_lets_go_of_the_one_away_longest`).
     let held = guests.pop().unwrap();
     rig.hall.gone(held.conn, rig.now, &mut rig.world);
-    assert_eq!(rig.try_join("Late").err(), Some(guest::Why::Full));
+    assert!(rig.try_join("Late").is_ok());
+    assert_eq!(resume(&mut rig, held.welcome.proof).err(), Some(guest::Why::PlaceGone));
     // One who leaves gives theirs up at once.
     let left = guests.pop().unwrap();
     rig.say(left.conn, FromGuest::Leave(super::super::form::Nothing {}));
-    assert!(rig.try_join("Late").is_ok());
+    assert!(rig.try_join("Later").is_ok());
     assert!(resume(&mut rig, left.welcome.proof).is_err());
-    assert!(resume(&mut rig, held.welcome.proof).is_ok());
 
     let first = rig.link.clone();
     for account in 2..=4 {
@@ -366,7 +366,7 @@ fn twenty_places_and_sixty_four_over_all() {
 }
 
 #[test]
-fn a_way_back_is_two_minutes_and_one_use() {
+fn a_way_back_is_one_use_and_has_no_clock() {
     let mut rig = Rig::new();
     let guest = rig.join("Sam");
     // Back while the old connection is still thought open: that one closes.
@@ -387,15 +387,12 @@ fn a_way_back_is_two_minutes_and_one_use() {
     assert!(!rig.say(second, FromGuest::Read(guest::Read { n: None })).is_empty());
 
     rig.hall.gone(second, rig.now, &mut rig.world);
-    rig.pass(WAY_BACK_MS - 1, true);
+    rig.pass(5 * MINUTE, true);
     let (third, welcome) = resume(&mut rig, welcome.proof).unwrap();
     rig.hall.gone(third, rig.now, &mut rig.world);
-    rig.pass(WAY_BACK_MS - 1, true);
-    rig.pulse();
-    rig.now += 1;
-    assert_eq!(resume(&mut rig, welcome.proof).err(), Some(guest::Why::PlaceGone), "its time is up, its tick or no");
-    rig.pass(0, false);
-    assert_eq!(rig.hall.totals(), (1, 0));
+    rig.pass(5 * MINUTE, true);
+    assert!(resume(&mut rig, welcome.proof).is_ok(), "held still, with no clock on it");
+    assert_eq!(rig.hall.totals(), (1, 1));
 }
 
 #[test]
@@ -490,4 +487,57 @@ fn a_station_is_shown_as_one_and_names_no_song() {
     let guest = rig.join("Sam");
     let view = rig.views(guest.conn).pop().unwrap();
     assert_eq!((view.state, view.now), (State::Radio, None));
+}
+
+/// A phone in a pocket, however long, keeps its place while the Jam lasts: the same person,
+/// under its name, with its picks and the right to take them back (J5b). There is no clock on it.
+#[test]
+fn a_place_is_held_for_as_long_as_the_jam_lasts() {
+    let mut rig = Rig::starting(Who { seat: Some(seat(1, 1, true)), ..who(1) }, waiting_view());
+    let mut sam = rig.join("Sam");
+    let pick = rig.pick(&mut sam, 1);
+    rig.hall.gone(sam.conn, rig.now, &mut rig.world);
+    rig.pass(3 * MINUTE, true);
+    let (conn, welcome) = resume(&mut rig, sam.welcome.proof).expect("its place, three minutes on");
+    rig.say(conn, FromGuest::Beat(Default::default()));
+    rig.hall.gone(conn, rig.now, &mut rig.world);
+    rig.pass(4 * 60 * MINUTE, true);
+    assert!(rig.live());
+    let (conn, welcome) = resume(&mut rig, welcome.proof).expect("its place, four hours on");
+    assert_eq!((welcome.participant, welcome.name.as_str()), (sam.welcome.participant, "Sam"));
+    let mut back = Guest { conn, n: welcome.next - 1, welcome, search: 0 };
+    assert!(matches!(rig.withdraw(&mut back, pick)[0], ToGuest::Pending(_)), "its pick is still its own to take back");
+}
+
+/// When every place is taken and somebody new comes, the one away the longest gives theirs up.
+/// One the host removed, or whose link was replaced, never comes back by itself.
+#[test]
+fn a_full_room_lets_go_of_the_one_away_longest() {
+    let mut rig = Rig::starting(Who { seat: Some(seat(1, 1, true)), ..who(1) }, waiting_view());
+    let mut guests: Vec<Guest> = (0..PLACES).map(|number| rig.join(&format!("Guest {number}"))).collect();
+    assert_eq!(rig.try_join("Late").err(), Some(guest::Why::Full), "everyone here: full");
+    let longest = guests.remove(0);
+    rig.hall.gone(longest.conn, rig.now, &mut rig.world);
+    rig.pass(10_000, true);
+    let shorter = guests.remove(0);
+    rig.hall.gone(shorter.conn, rig.now, &mut rig.world);
+    rig.pass(10_000, true);
+    rig.join("Late");
+    assert_eq!(resume(&mut rig, longest.welcome.proof).err(), Some(guest::Why::PlaceGone), "its place went to the newcomer");
+    assert!(resume(&mut rig, shorter.welcome.proof).is_ok(), "the other away keeps theirs");
+    assert_eq!(rig.try_join("Later").err(), Some(guest::Why::Full), "everyone here again: full");
+
+    // Removed by the host while away: gone for good.
+    let removed = guests.pop().unwrap();
+    rig.hall.gone(removed.conn, rig.now, &mut rig.world);
+    let remove = FromHost::Remove(app::Remove { ask: 5, run: rig.run, participant: removed.welcome.participant });
+    rig.ask(rig.who, remove);
+    rig.pass(5 * MINUTE, true);
+    assert_eq!(resume(&mut rig, removed.welcome.proof).err(), Some(guest::Why::PlaceGone));
+    // The link replaced while away: nobody comes back by the old one.
+    let away = guests.pop().unwrap();
+    rig.hall.gone(away.conn, rig.now, &mut rig.world);
+    let replace = FromHost::Replace(app::Replace { ask: 6, run: rig.run, generation: 1 });
+    assert!(matches!(rig.ask(rig.who, replace), ToHost::Replaced(_)));
+    assert_eq!(resume(&mut rig, away.welcome.proof).err(), Some(guest::Why::Unavailable));
 }
