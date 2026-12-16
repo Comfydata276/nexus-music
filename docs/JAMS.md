@@ -408,7 +408,15 @@ rising sequence of its own.
     Tap to use this one." with one button, "Use this tab", and asks for nothing by itself until it is
     tapped; a tab whose line was down meanwhile sees that another has put its proof there, and stands
     aside the same way before it tries again. Two tabs never pass the place between them by
-    themselves, and a tab that has stood aside changes nothing that is kept.
+    themselves, and a tab that has stood aside changes nothing that is kept. Loading a tab that
+    stood aside again, or coming back to one the browser had thrown away, is choosing that tab: it
+    takes the place without the tap, as a new tab would (the lead's ruling, 16 Dec).
+  - **Known limits, not cured** (ruled not ordinary use, 16 Dec; there is no lock across tabs):
+    Join pressed in two tabs of one browser before either is answered makes two guests; and two
+    tabs coming back at the same moment with the same proof (the link opened again while the first
+    tab's way back is on its way) can, in one order of answers, leave both standing aside with a
+    proof the server no longer knows, and that guest joins again as somebody new and cannot take
+    back their waiting song (the host can). Nobody else is touched by either.
   - **Whoever uses the browser is that guest.** Anybody who opens the link in the same browser
     profile while the Jam lasts comes in as that guest, with no name asked: they can add songs as
     them and take back their waiting ones. A tab kept the same before; now any tab of that browser
@@ -426,9 +434,13 @@ rising sequence of its own.
   playing"; after 10 s without one it opens another line.
 - **Out of sight** for 30 s, once it is in, it lets go of its socket, and its place is held. In
   sight again it comes back within a second, each page at a moment of its own. The half minute is
-  counted from when it was hidden, whatever the network does meanwhile (`online`, `offline`); a way
-  back that comes due while it is hidden is not taken until it is seen again; and a welcome that
-  comes on a line opened just before it was hidden is let go at the same half minute.
+  counted from when it was hidden, whatever the network does meanwhile (`online`, `offline`).
+  Nothing is opened, and no first word (`join` or `resume`) is said, while the page is hidden: a
+  way back, or a Join tried again after `too_slow`, that comes due while it is hidden waits until
+  it is seen, and a line that finishes opening while it is hidden is closed with nothing said. A
+  `welcome` that comes while it is hidden (its first word went out in sight) keeps its proof, and
+  the line is let go at once, with no `beat` and no change said again; seen, it comes back once,
+  as the same guest (J5b fix round 2).
 - **Leave** is leaving at the press, whatever the line is doing: the goodbye is said if the line
   takes it, and nothing of that line is heard any more. If it did not, the server holds the place
   as for one away, and nobody comes for it.

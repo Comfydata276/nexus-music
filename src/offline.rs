@@ -344,6 +344,7 @@ impl Controller {
         }
         let observed = crate::journal::ActionTime::now();
         self.settings.borrow_mut().offline = on;
+        if on { self.discard_stale_lyrics(); }
         self.save_settings();
         if let Some(observed) = observed {
             observed.offline_switched(on);
@@ -385,6 +386,7 @@ impl Controller {
         }
         self.sync_offline();
         if unreachable {
+            self.discard_stale_lyrics();
             // Keep trying quietly until it's back.
             self.reconnect_timer.start(slint::TimerMode::Repeated, Duration::from_secs(15), || {
                 with(|ctl| {

@@ -5,6 +5,8 @@ export enum Page { home, search, tracklist, artist, grid, settings, lyrics, now-
 export enum CardKind { album, artist, playlist, genre, mix, request, outside-artist }
 
 export struct Track {
+    lyric-match: bool,
+    lyric-line: string,
     id: string,
     title: string,
     artist: string,
@@ -286,6 +288,14 @@ export global App {
     // The arrow keys act on the queue panel instead of the page: after a press in it, or the key
     // that flips (src/keyboard.rs).
     in-out property <bool> keys-in-queue;
+    // A key that moves through a list is about to act (src/keyboard.rs, C102). `queue-held`:
+    // the queue is there but can't be used just now (fix round 1).
+    callback move-comes(queue-has-rows: bool, queue-held: bool, page-has-list: bool);
+    // Whether a key pressed while a menu is open goes past it (src/keyboard.rs, C102).
+    pure callback key-past-menu(text: string, control: bool, alt: bool) -> bool;
+    // Where a notice's words stand after a key: how far down they are scrolled (src/keyboard.rs,
+    // C102).
+    pure callback notice-scrolled(text: string, top: length, shown: length, whole: length) -> length;
     // Bumped to move keyboard focus into the search box.
     in-out property <int> search-focus;
     // Bumped to move keyboard focus out of the search box, back to the window's shortcuts.
@@ -298,6 +308,10 @@ export global Search {
     in-out property <bool> open;
     // The row picked out with the arrow keys; -1 for none.
     in-out property <int> highlight: -1;
+    in-out property <bool> preview-wanted;
+    callback edited(text: string);
+    callback left-box();
+    callback dismissed();
     callback preview(text: string);
     callback activate(index: int);
     // Right-clicked: the same menu the item has anywhere else.
@@ -432,6 +446,9 @@ export global View {
     // Rows can be dragged into a new order: a playlist shown in its own order, unfiltered.
     in property <bool> can-reorder;
 
+    // Local search. The first item below the song rows, in scroll coordinates.
+    in-out property <length> after-songs;
+    in-out property <length> search-top;
     in-out property <length> scroll-y;
     // Where a song list's first row starts on its page, below the cover, title and column
     // header: the page keeps it up to date, so the app can tell which row is at the top of

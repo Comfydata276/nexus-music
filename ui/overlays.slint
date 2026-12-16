@@ -308,6 +308,12 @@ export component NoticeOverlay inherits Rectangle {
             if event.text == Key.Escape && root.deferrable {
                 root.later();
             }
+            // The arrows, Page Up and Down, Home and End scroll the words, from its buttons too
+            // (C102; the rule is core's `queue_keys::notice_scrolled`).
+            if !event.modifiers.control && !event.modifiers.alt {
+                notice-scroll.content-y = -App.notice-scrolled(event.text, -notice-scroll.content-y,
+                    notice-scroll.visible-height, notice-scroll.content-height);
+            }
             return event.text == Key.Tab || event.text == Key.Backtab ? reject : accept;
         }
 
@@ -342,12 +348,16 @@ export component NoticeOverlay inherits Rectangle {
                 vertical-scrollbar-policy: as-needed;
                 horizontal-scrollbar-policy: always-off;
 
-                words := Text {
+                // In a layout, so that the view knows how tall the words are: without it a long
+                // notice spilled past both ends with nothing to scroll (C102).
+                VerticalLayout {
                     width: notice-scroll.visible-width - 12px;
-                    text: root.message;
-                    color: Theme.muted;
-                    font-size: 14px;
-                    wrap: word-wrap;
+                    words := Text {
+                        text: root.message;
+                        color: Theme.muted;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
                 }
             }
 

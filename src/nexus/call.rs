@@ -109,7 +109,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
     let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
-        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS].contains(&path)
+        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS, nexus_core::nexus::lyrics::PATH].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
             line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path)
@@ -555,6 +555,16 @@ mod grant {
     }
 }
 
+fn http_budget(url: &str, within: Duration) -> Duration {
+    // The optional lyric lookup expires at its caller. An earlier HTTP timeout would
+    // report an outage to the account and suppress unrelated work on a healthy link.
+    if url.ends_with(nexus_core::nexus::lyrics::PATH) {
+        return within;
+    }
+    // A little short of the parent's own kill, so that a time-out is said as one.
+    within.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(100))
+}
+
 /// One request, with no redirect followed and the body read whole within its limit, all
 /// within `within` (the connection within at most eight seconds of it).
 fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_body: usize, within: Duration) -> Result<Reply, i32> {
@@ -562,8 +572,7 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
     use ureq::unversioned::transport::{Connector, DefaultConnector};
     let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
     let whole = test_var("NEXUS_TEST_PROBE_WHOLE_MS").and_then(|ms| ms.parse().ok()).map(Duration::from_millis).unwrap_or(within);
-    // A little short of the parent's own kill, so that a time-out is said as one.
-    let whole = whole.saturating_sub(Duration::from_millis(250)).max(Duration::from_millis(100));
+    let whole = http_budget(url, whole);
     let config = ureq::Agent::config_builder()
         .tls_config(tls)
         .https_only(true)
@@ -651,6 +660,26 @@ mod tests {
         assert!(!allowed(false, &format!("{}?x=1", at(account::SIGN_IN)), None));
         assert!(!allowed(false, &at("/nexus/api/signin/"), None));
         assert!(!allowed(false, "https://user:pw@nexus.example.org/nexus/api/signin", None));
+    }
+
+    #[test]
+    fn lyric_search_expires_at_its_caller_before_the_http_child_reports_an_outage() {
+        use nexus_core::nexus::lyrics;
+        let url = format!("https://nexus.example.org{}", lyrics::PATH);
+        let budget = Duration::from_millis(lyrics::WITHIN_MS);
+        assert_eq!(http_budget(&url, budget), budget);
+        assert_eq!(http_budget(proto::HELLO, budget), budget - Duration::from_millis(250));
+    }
+
+    #[test]
+    fn lyric_search_requires_an_authenticated_https_post() {
+        let url = format!("https://nexus.example.org{}", nexus_core::nexus::lyrics::PATH);
+        let session = account::Session::from_bytes([7; account::SECRET_BYTES]).authorization();
+        assert!(allowed(false, &url, Some(&session)));
+        assert!(!allowed(false, &url, None));
+        assert!(!allowed(true, &url, Some(&session)));
+        assert!(!allowed(false, &format!("{url}?q=a"), Some(&session)));
+        assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)));
     }
 
     /// A session only in its own form, and never with `hello` or a sign-in.

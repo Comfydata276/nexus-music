@@ -32,33 +32,83 @@ pub struct Lineup {
     pub cursor: usize,
 }
 
+/// Where the song that plays stood on its list, once it has left the list while playing: kept
+/// by the app for that one play, nothing stored (C102 fix round 1). Places are in the list as
+/// it is after the change that made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostPlace {
+    /// Just after the list's entry at this place (in the list's own order); `None`: first. With
+    /// how many copies of the same song stood between that entry and it, in what was taken off
+    /// with it (Ctrl+A, Delete on a list that has it twice, say: C102 fix round 2).
+    After(Option<usize>, usize),
+    /// Not known any more (the entry it followed has left the list too). A copy of the song
+    /// the list gains while it plays is not taken into the queue: the queue stays as it was.
+    Unknown,
+}
+
 /// Works out the queue after the list it came from has changed.
 ///
-/// Songs that left the list leave the queue, except the one playing. Songs that joined it
+/// Songs that left the list leave the queue, except the one playing (which takes its place
+/// again if the list has it back where it stood and that is where it plays: an Undo, say; see
+/// [`LostPlace`] for the rest). Songs that joined it
 /// are added: in their place if the queue plays in the list's order, somewhere among what's
 /// still to come if it's shuffled. Songs the list was reordered around take up the new
 /// order. Songs that were never part of the list (added to the queue by hand) keep their
 /// place after whatever they followed.
 ///
-/// `moved` and `arrivals` are from `compare_lists`; `view` is the new list in the order its
-/// page shows it; `song_at` gives the song at a position in the new list; `pick(n)` chooses
-/// a number below `n`.
+/// `was` is the list as it was; `moved` and `arrivals` are from `compare_lists`; `view` is the new list in the order its
+/// page shows it; `lost` is what the last change gave back for this same play (else `None`);
+/// `song_at` gives the song at a position in the new list; `pick(n)` chooses a number below
+/// `n`. Gives back the queue, and where the song that plays stood if it has no place now.
 pub fn follow_list(
     lineup: Lineup,
     shuffled: bool,
+    was: &[String],
     moved: &[Option<usize>],
     arrivals: &[usize],
     view: &[usize],
+    lost: Option<LostPlace>,
     song_at: &dyn Fn(usize) -> Option<Song>,
     pick: &mut dyn FnMut(usize) -> usize,
-) -> Lineup {
+) -> (Lineup, Option<LostPlace>) {
     let Lineup { songs, origins, order, cursor } = lineup;
     let Some(&current) = order.get(cursor) else {
-        return Lineup { songs, origins, order, cursor };
+        return (Lineup { songs, origins, order, cursor }, None);
     };
     // Where each entry now sits in the list, and which entries go.
-    let now: Vec<Option<usize>> =
+    let mut now: Vec<Option<usize>> =
         origins.iter().map(|origin| origin.and_then(|at| moved.get(at).copied().flatten())).collect();
+    // Where the song that plays stood on the list, carried to the list as it is now (only while
+    // it has no place in it). If it leaves the list in this change: just after the nearest entry
+    // before it that stays (C102 fix round 1).
+    let mut lost = lost.filter(|_| origins[current].is_none()).map(|lost| match lost {
+        LostPlace::After(Some(place), nth) => moved.get(place).copied().flatten().map_or(LostPlace::Unknown, |at| LostPlace::After(Some(at), nth)),
+        other => other,
+    });
+    if let Some(place) = origins[current]
+        && now[current].is_none()
+    {
+        let kept = (0..place.min(moved.len())).rev().find(|&at| moved[at].is_some());
+        // Copies of the same song taken off with it, before it (C102 fix round 2).
+        let id = &songs[current].id;
+        let nth = was.get(kept.map_or(0, |at| at + 1)..place.min(was.len())).map_or(0, |taken| taken.iter().filter(|other| *other == id).count());
+        lost = Some(LostPlace::After(kept.and_then(|at| moved[at]), nth));
+    }
+    // The list's copy of the song that plays that stands where it stood: its own place, back.
+    let its_own = |place: usize| song_at(place).is_some_and(|song| song.id == songs[current].id);
+    let before = |place: usize| (0..place).rev().find(|at| arrivals.binary_search(at).is_err());
+    // Of the copies that come back there, the one that stood where it stood among them. Where
+    // fewer come back than that, which is its own can't be told: none of them joins the queue.
+    let (own, untold) = match lost {
+        Some(LostPlace::After(after, nth)) => {
+            let copies: Vec<usize> = arrivals.iter().copied().filter(|&place| its_own(place) && before(place) == after).collect();
+            match copies.get(nth) {
+                Some(&own) => (Some(own), Vec::new()),
+                None => (None, copies),
+            }
+        }
+        _ => (None, Vec::new()),
+    };
     let gone = |entry: usize| origins[entry].is_some() && now[entry].is_none() && entry != current;
     // The arrangement to keep for entries that aren't in the list: the playing order, or
     // when shuffled the order underneath the shuffle.
@@ -66,25 +116,93 @@ pub fn follow_list(
     let mut followers: std::collections::HashMap<Option<usize>, Vec<usize>> = Default::default();
     let mut holder: std::collections::HashMap<usize, usize> = Default::default();
     let mut last = None;
+    // The entry the playing one follows, when the playing one has no place in the list.
+    let mut playing_after = None;
     for &entry in base.iter().filter(|&&entry| !gone(entry)) {
         match now[entry] {
             Some(place) => {
                 holder.insert(place, entry);
                 last = Some(entry);
             }
-            None => followers.entry(last).or_default().push(entry),
+            None => {
+                if entry == current {
+                    playing_after = Some(last);
+                }
+                followers.entry(last).or_default().push(entry)
+            }
         }
+    }
+    // The song that plays had left the list, and the list has it again where it stood (put back
+    // by an Undo, say). Where that is just where it plays now (only new songs between it and the
+    // place it follows), it takes that place again, with what was queued by hand after it (C102).
+    // Where it isn't (it was moved in the queue, say), the queue stays as it was: the list's copy
+    // doesn't join it, so the song that plays is never listed twice. Nor does any copy of it the
+    // list gains while where it stood isn't known. A song that plays with no place on the list
+    // ever (queued by hand) has no copy of its own there: the list's are songs of the list.
+    let back = own.and_then(|own| playing_after.and_then(|after| {
+        let from = match after {
+            None => 0,
+            Some(entry) => view.iter().position(|place| holder.get(place) == Some(&entry))? + 1,
+        };
+        view[from..].iter().take_while(|place| !holder.contains_key(place)).any(|&place| place == own).then_some((after, own))
+    }));
+    let left_out: Vec<usize> = match lost {
+        Some(LostPlace::Unknown) => arrivals.iter().copied().filter(|&place| its_own(place)).collect(),
+        _ => own.filter(|_| back.is_none()).into_iter().chain(untold).collect(),
+    };
+    // Where the song that plays can't take its place back, the queue keeps its order and its
+    // cursor, a person's moves in it included; what else the change brings back goes in just
+    // after the song before it on the list (C102 fix round 2). Only where the change added
+    // and took off songs; a list reordered is played in its new order, as ever.
+    let keep_order = !shuffled && own.is_some() && back.is_none() && moved.iter().flatten().is_sorted();
+    let mut returning = Vec::new();
+    if let Some((after, place)) = back {
+        let group = followers.entry(after).or_default();
+        let at = group.iter().position(|&entry| entry == current).unwrap_or(group.len());
+        returning = group.split_off(at);
+        now[current] = Some(place);
     }
     enum Item {
         Kept(usize),
         Arrival(usize),
     }
-    let mut items: Vec<Item> = followers.remove(&None).unwrap_or_default().into_iter().map(Item::Kept).collect();
-    for &place in view {
+    let mut items: Vec<Item> = Vec::new();
+    if keep_order {
+        // Each song the list gains, by the nearest place before it (in the page's order) that
+        // a song of the queue holds.
+        let mut gained: std::collections::HashMap<Option<usize>, Vec<usize>> = Default::default();
+        let mut held = None;
+        for &place in view {
+            if holder.contains_key(&place) {
+                held = Some(place);
+            } else if arrivals.binary_search(&place).is_ok() && !left_out.contains(&place) && song_at(place).is_some() {
+                gained.entry(held).or_default().push(place);
+            }
+        }
+        items.extend(gained.remove(&None).unwrap_or_default().into_iter().map(Item::Arrival));
+        // After that song and what was queued by hand after it.
+        let mut waiting = Vec::new();
+        for &entry in &base {
+            if origins[entry].is_some() && now[entry].is_none() && entry != current {
+                continue;
+            }
+            if let Some(place) = now[entry] {
+                items.extend(std::mem::take(&mut waiting).into_iter().map(Item::Arrival));
+                waiting = gained.remove(&Some(place)).unwrap_or_default();
+            }
+            items.push(Item::Kept(entry));
+        }
+        items.extend(waiting.into_iter().map(Item::Arrival));
+    } else {
+        items.extend(followers.remove(&None).unwrap_or_default().into_iter().map(Item::Kept));
+    }
+    for &place in view.iter().filter(|_| !keep_order) {
         if let Some(&entry) = holder.get(&place) {
             items.push(Item::Kept(entry));
             items.extend(followers.remove(&Some(entry)).unwrap_or_default().into_iter().map(Item::Kept));
-        } else if arrivals.binary_search(&place).is_ok() && song_at(place).is_some() {
+        } else if back.is_some_and(|(_, at)| at == place) {
+            items.extend(std::mem::take(&mut returning).into_iter().map(Item::Kept));
+        } else if arrivals.binary_search(&place).is_ok() && !left_out.contains(&place) && song_at(place).is_some() {
             items.push(Item::Arrival(place));
         }
     }
@@ -111,16 +229,18 @@ pub fn follow_list(
     let (new_order, new_cursor) = if shuffled {
         let mut new_order: Vec<usize> = order.iter().filter_map(|&entry| went[entry]).collect();
         let at = new_order.iter().position(|&entry| entry == playing).unwrap_or(0);
+        // What was queued by hand to play next ("Next in queue") stays next (C102 fix round 1).
+        let ahead = new_order[at + 1..].iter().take_while(|&&entry| new_songs[entry].queued).count();
         for entry in added {
-            // Somewhere after the song that's playing.
-            let slot = at + 1 + pick(new_order.len() - at);
+            // Somewhere after the song that's playing and what was queued by hand after it.
+            let slot = at + 1 + ahead + pick(new_order.len() - at - ahead);
             new_order.insert(slot.min(new_order.len()), entry);
         }
         (new_order, at)
     } else {
         ((0..new_songs.len()).collect(), playing)
     };
-    Lineup { songs: new_songs, origins: new_origins, order: new_order, cursor: new_cursor }
+    (Lineup { songs: new_songs, origins: new_origins, order: new_order, cursor: new_cursor }, lost.filter(|_| back.is_none()))
 }
 
 /// How far into a song a queue says it is, **made safe where it comes in**: from another
@@ -196,11 +316,16 @@ mod tests {
     }
 
     fn follow(lineup: Lineup, shuffled: bool, old: &[&str], new: &[&str], view: Option<&[usize]>) -> Lineup {
+        follow_lost(lineup, None, shuffled, old, new, view).0
+    }
+
+    /// [`follow`], with where the song that plays stood on its list carried from one change to the next.
+    fn follow_lost(lineup: Lineup, lost: Option<LostPlace>, shuffled: bool, old: &[&str], new: &[&str], view: Option<&[usize]>) -> (Lineup, Option<LostPlace>) {
         let (moved, arrivals) = compare_lists(&ids(old), &ids(new));
         let in_order: Vec<usize> = (0..new.len()).collect();
         let song_at = |place: usize| new.get(place).map(|id| named(id));
         // "Random" here means as late as possible, to keep the tests the same every run.
-        follow_list(lineup, shuffled, &moved, &arrivals, view.unwrap_or(&in_order), &song_at, &mut |n| n - 1)
+        follow_list(lineup, shuffled, &ids(old), &moved, &arrivals, view.unwrap_or(&in_order), lost, &song_at, &mut |n| n - 1)
     }
 
     #[test]
@@ -257,5 +382,189 @@ mod tests {
         // Underneath the shuffle the songs are in the list's order, for when shuffle is turned off.
         let titles: Vec<&str> = after.songs.iter().map(|song| song.id.as_str()).collect();
         assert_eq!(titles, ["a", "x", "c", "d"]);
+    }
+
+    /// C102 item 3: the song that plays is taken off its list and then put back (an Undo, say):
+    /// it takes its place in the list again, and what was to come is to come again. On 1e4c3e53
+    /// the put-back copy joined the queue as another song, so the one playing was listed twice.
+    #[test]
+    fn the_song_that_plays_put_back_on_its_list_takes_its_place_again() {
+        let list = ["a", "b", "c", "d"];
+        // Playing "b": taken off, then put back.
+        let (off, lost) = follow_lost(lineup(&list, 1), None, false, &list, &["a", "c", "d"], None);
+        assert_eq!(playing_order(&off), "a [b] c d");
+        let (back, _) = follow_lost(off, lost, false, &["a", "c", "d"], &list, None);
+        assert_eq!(playing_order(&back), "a [b] c d");
+        assert_eq!(back.origins, [Some(0), Some(1), Some(2), Some(3)]);
+        // As the page shows it (newest first), with a song queued by hand to play after it.
+        let mut queue = lineup(&["d", "q", "c", "b", "a"], 0);
+        queue.origins = vec![Some(3), None, Some(2), Some(1), Some(0)];
+        let (off, lost) = follow_lost(queue, None, false, &list, &["a", "b", "c"], Some(&[2, 1, 0]));
+        assert_eq!(playing_order(&off), "[d] q c b a");
+        let (back, _) = follow_lost(off, lost, false, &["a", "b", "c"], &list, Some(&[3, 2, 1, 0]));
+        assert_eq!(playing_order(&back), "[d] q c b a");
+        assert_eq!(back.origins, [Some(3), None, Some(2), Some(1), Some(0)]);
+        // Taken off with the songs around it, and put back: those before it are behind it again.
+        let (off, lost) = follow_lost(lineup(&list, 1), None, false, &list, &["d"], None);
+        assert_eq!(playing_order(&off), "[b] d");
+        let (back, _) = follow_lost(off, lost, false, &["d"], &list, None);
+        assert_eq!(playing_order(&back), "a [b] c d");
+        // Everything taken off but the one that plays, and put back.
+        let (off, lost) = follow_lost(lineup(&list, 3), None, false, &list, &[], None);
+        assert_eq!(playing_order(&off), "[d]");
+        let (back, _) = follow_lost(off, lost, false, &[], &list, None);
+        assert_eq!(playing_order(&back), "a b c [d]");
+        // Shuffled: the same order as before it was taken off.
+        let mut queue = lineup(&list, 1);
+        queue.order = vec![2, 0, 3, 1];
+        let (off, lost) = follow_lost(queue, None, true, &list, &["b", "c", "d"], None);
+        assert_eq!(playing_order(&off), "c [a] d b");
+        let (back, _) = follow_lost(off, lost, true, &["b", "c", "d"], &list, None);
+        assert_eq!(playing_order(&back), "c [a] d b");
+        // A song queued by hand that the list gains somewhere else is not moved there: the list
+        // has it a second time, later on, as before.
+        let mut queue = lineup(&["a", "q", "b", "c", "d"], 1);
+        queue.origins = vec![Some(0), None, Some(1), Some(2), Some(3)];
+        let after = follow(queue, false, &list, &["a", "b", "c", "d", "q"], None);
+        assert_eq!(playing_order(&after), "a [q] b c d q");
+    }
+
+    /// C102 fix round 1, the reader's first sequence: "c" was moved above "b" in the queue and
+    /// played from there, then taken off its list and put back. It can't take its place again
+    /// without moving what is to come, so the queue stays exactly as it was: never a second copy
+    /// of the song that plays. (On 292d41a6: "a [c] b c d".)
+    #[test]
+    fn the_song_that_plays_out_of_its_list_s_order_put_back_leaves_the_queue_as_it_was() {
+        let list = ["a", "b", "c", "d"];
+        let mut queue = lineup(&list, 1);
+        queue.order = vec![0, 2, 1, 3];
+        let (off, lost) = follow_lost(queue, None, false, &list, &["a", "b", "d"], None);
+        assert_eq!(playing_order(&off), "a [c] b d");
+        let (back, lost) = follow_lost(off, lost, false, &["a", "b", "d"], &list, None);
+        assert_eq!(playing_order(&back), "a [c] b d");
+        // Taken off and put back again: the same.
+        let (off, lost) = follow_lost(back, lost, false, &list, &["a", "b", "d"], None);
+        let (back, _) = follow_lost(off, lost, false, &["a", "b", "d"], &list, None);
+        assert_eq!(playing_order(&back), "a [c] b d");
+    }
+
+    /// C102 fix round 1, the reader's second sequence: "b" queued by hand with Play next and
+    /// playing, the list's own "b" still to come. The list's "b" taken off and put back comes
+    /// back as itself, after the one playing: the second play is not swallowed. (On 292d41a6:
+    /// "a [b] c".)
+    #[test]
+    fn a_play_queued_by_hand_is_not_taken_for_the_list_s_copy_of_the_song() {
+        let list = ["a", "b", "c"];
+        let mut queue = lineup(&["a", "b", "b", "c"], 1);
+        queue.origins = vec![Some(0), None, Some(1), Some(2)];
+        let (off, lost) = follow_lost(queue, None, false, &list, &["a", "c"], None);
+        assert_eq!(playing_order(&off), "a [b] c");
+        let (back, _) = follow_lost(off, lost, false, &["a", "c"], &list, None);
+        assert_eq!(playing_order(&back), "a [b] b c");
+        assert_eq!(back.origins, [Some(0), None, Some(1), Some(2)]);
+    }
+
+    /// C102 fix round 1, the reader's third: shuffled, with a song queued by hand under "Next in
+    /// queue", songs the list gains (an Undo of Ctrl+A, Delete, say) go among what is to come
+    /// after it, never ahead of it: here the picker takes the first slot it is offered.
+    #[test]
+    fn a_shuffled_queue_takes_arrivals_after_what_was_queued_by_hand() {
+        let mut queue = lineup(&["a", "q"], 0);
+        queue.origins = vec![Some(0), None];
+        queue.songs[1].queued = true;
+        let (moved, arrivals) = compare_lists(&ids(&["a"]), &ids(&["a", "b", "c", "d"]));
+        let new = ["a", "b", "c", "d"];
+        let song_at = |place: usize| new.get(place).map(|id| named(id));
+        let (after, _) = follow_list(queue, true, &ids(&["a"]), &moved, &arrivals, &[0, 1, 2, 3], None, &song_at, &mut |_| 0);
+        assert_eq!(playing_order(&after), "[a] q d c b");
+    }
+
+    /// C102 fix round 1: where the song that plays stood is no longer known (the song before it
+    /// left the list too): a copy of it the list gains while it plays leaves the queue as it was.
+    #[test]
+    fn a_place_no_longer_known_leaves_the_queue_as_it_was() {
+        let list = ["a", "b", "c", "d"];
+        let (off, lost) = follow_lost(lineup(&list, 2), None, false, &list, &["a", "b", "d"], None);
+        let (off, lost) = follow_lost(off, lost, false, &["a", "b", "d"], &["a", "d"], None);
+        assert_eq!((playing_order(&off), lost), ("a [c] d".to_string(), Some(LostPlace::Unknown)));
+        let (back, _) = follow_lost(off, lost, false, &["a", "d"], &["a", "c", "d"], None);
+        assert_eq!(playing_order(&back), "a [c] d");
+    }
+
+    /// C102 fix round 2, must-fix 2: the same song twice on the list, the second copy playing,
+    /// every song taken off (Ctrl+A, Delete) and put back. The copy that plays takes its own
+    /// place again, not the first copy's. (On 35f67522: "a [b] c b d".)
+    #[test]
+    fn the_same_song_twice_put_back_takes_the_place_of_the_copy_that_plays() {
+        let list = ["a", "b", "c", "b", "d"];
+        for (playing, expected) in [(1, "a [b] c b d"), (3, "a b c [b] d")] {
+            // Everything taken off, and put back.
+            let (off, lost) = follow_lost(lineup(&list, playing), None, false, &list, &[], None);
+            assert_eq!(playing_order(&off), "[b]");
+            let (back, lost) = follow_lost(off, lost, false, &[], &list, None);
+            assert_eq!((playing_order(&back), lost), (expected.to_string(), None), "copy {playing}");
+            assert_eq!(back.origins, [Some(0), Some(1), Some(2), Some(3), Some(4)], "copy {playing}");
+            // Taken off again after the Undo, and put back again.
+            let (off, lost) = follow_lost(back, None, false, &list, &[], None);
+            let (back, _) = follow_lost(off, lost, false, &[], &list, None);
+            assert_eq!(playing_order(&back), expected, "copy {playing}, a second time");
+            // Only the song that plays taken off after the Undo, and put back.
+            let (off, lost) = follow_lost(back, None, false, &list, &list.iter().enumerate().filter(|&(at, _)| at != playing).map(|(_, id)| *id).collect::<Vec<_>>(), None);
+            let (back, _) = follow_lost(off, lost, false, &list.iter().enumerate().filter(|&(at, _)| at != playing).map(|(_, id)| *id).collect::<Vec<_>>(), &list, None);
+            assert_eq!(playing_order(&back), expected, "copy {playing}, alone");
+            // Taken off with the songs around it (both copies), and put back.
+            let (off, lost) = follow_lost(back, None, false, &list, &["a", "d"], None);
+            let (back, _) = follow_lost(off, lost, false, &["a", "d"], &list, None);
+            assert_eq!(playing_order(&back), expected, "copy {playing}, with both copies");
+        }
+        // Where it can't be told which copy plays (fewer copies come back than stood before it),
+        // the queue stays as it was: no copy of the song that plays joins it.
+        let (off, lost) = follow_lost(lineup(&list, 3), None, false, &list, &[], None);
+        let (back, _) = follow_lost(off, lost, false, &[], &["a", "b", "c", "d"], None);
+        assert_eq!(playing_order(&back), "[b] a c d");
+    }
+
+    /// C102 fix round 2, must-fix 3: "c" moved above "b" in the queue and played, taken off its
+    /// list, then "d" moved above "b" in the queue, then the list put back (Ctrl+Z). The song
+    /// that plays can't take its place back, so the queue keeps its order and its cursor (the
+    /// person's move stands), and the song that plays is not listed again. (On 35f67522:
+    /// "a [c] b d", the move undone.) Then a next change to the list acts on the right songs.
+    #[test]
+    fn a_queue_moved_by_hand_keeps_its_order_when_the_playing_song_cannot_take_its_place_back() {
+        let list = ["a", "b", "c", "d"];
+        let mut queue = lineup(&list, 1);
+        queue.order = vec![0, 2, 1, 3];
+        let (mut off, lost) = follow_lost(queue, None, false, &list, &["a", "b", "d"], None);
+        assert_eq!(playing_order(&off), "a [c] b d");
+        // "d" moved above "b" in the queue.
+        off.order = vec![0, 1, 3, 2];
+        assert_eq!(playing_order(&off), "a [c] d b");
+        let (back, lost) = follow_lost(off.clone(), lost, false, &["a", "b", "d"], &list, None);
+        assert_eq!(playing_order(&back), "a [c] d b");
+        // Each song's place on the list is where it is on the list now.
+        let places: Vec<(String, Option<usize>)> = back.order.iter().map(|&entry| (back.songs[entry].id.clone(), back.origins[entry])).collect();
+        assert_eq!(places, [("a".into(), Some(0)), ("c".into(), None), ("d".into(), Some(3)), ("b".into(), Some(1))]);
+        // The next change: "b" taken off the list leaves the queue; nothing else does.
+        let (after, lost) = follow_lost(back.clone(), lost, false, &list, &["a", "c", "d"], None);
+        assert_eq!(playing_order(&after), "a [c] d");
+        // Or "d" taken off.
+        let (after, _) = follow_lost(back, lost, false, &list, &["a", "b", "c"], None);
+        assert_eq!(playing_order(&after), "a [c] b");
+        // Other songs the same Undo brings back are to come again, just after the song before
+        // them on the list. "c" moved above "b" and playing; "c" and "e" taken off; "d" moved
+        // above "b"; both put back.
+        let list = ["a", "b", "c", "d", "e"];
+        let mut queue = lineup(&list, 1);
+        queue.order = vec![0, 2, 1, 3, 4];
+        let (mut off, lost) = follow_lost(queue, None, false, &list, &["a", "b", "d"], None);
+        assert_eq!(playing_order(&off), "a [c] b d");
+        off.order = vec![0, 1, 3, 2];
+        let (back, lost) = follow_lost(off, lost, false, &["a", "b", "d"], &list, None);
+        assert_eq!(playing_order(&back), "a [c] d e b");
+        // The next change: "e" taken off leaves the queue, and only "e".
+        let (after, _) = follow_lost(back, lost, false, &list, &["a", "b", "c", "d"], None);
+        assert_eq!(after.songs.len(), 4);
+        assert!(!after.songs.iter().any(|song| song.id == "e"));
+        assert_eq!(after.songs[after.order[after.cursor]].id, "c");
     }
 }

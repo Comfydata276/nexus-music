@@ -15,6 +15,9 @@
 //! (`https://localhost:<port>`), with a certificate made for the run and given to the backend
 //! by `SSL_CERT_FILE`. A "device" plays through the TLS front with what it was handed.
 
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -236,20 +239,20 @@ impl Folders {
         Folders { root }
     }
 
-    fn settings(&self, port: u16, between: &Between) -> Vec<(&'static str, String)> {
-        let mut settings = self.settings_at(port, &between.internal());
+    fn settings(&self, at: SocketAddr, between: &Between) -> Vec<(&'static str, String)> {
+        let mut settings = self.settings_at(at, &between.internal());
         settings.push(("SSL_CERT_FILE", between.cert_file.display().to_string()));
         settings
     }
 
     /// With `internal` as the container's address of the music server.
-    fn settings_at(&self, port: u16, internal: &str) -> Vec<(&'static str, String)> {
+    fn settings_at(&self, at: SocketAddr, internal: &str) -> Vec<(&'static str, String)> {
         vec![
             ("NEXUS_MUSIC_SERVER", internal.to_string()),
             ("NEXUS_PROXY", "127.0.0.1".into()),
             ("NEXUS_DATA", self.root.join("data").display().to_string()),
             ("NEXUS_STATE", self.root.join("state").display().to_string()),
-            ("NEXUS_LISTEN", format!("127.0.0.1:{port}")),
+            ("NEXUS_LISTEN", at.to_string()),
             ("NEXUS_PUBLIC_ORIGIN", PAGE_ORIGIN.into()),
         ]
     }
@@ -263,10 +266,6 @@ impl Drop for Folders {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn program(settings: &[(&'static str, String)], arguments: &[&str]) -> Command {
@@ -294,9 +293,8 @@ struct Serving {
 }
 
 impl Serving {
-    fn start(settings: &[(&'static str, String)], port: u16) -> Serving {
+    fn start(settings: &[(&'static str, String)], at: SocketAddr) -> Serving {
         let child = program(settings, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let at: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let start = Instant::now();
         while TcpStream::connect(at).is_err() {
             assert!(start.elapsed() < Duration::from_secs(20), "it never listened");
@@ -480,11 +478,11 @@ fn refused<T: std::fmt::Debug>(reply: admin::Reply<T>) -> admin::Refusal {
 fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() {
     let folders = Folders::new("milestone");
     let between = Between::start(&folders.root);
-    let port = free_port();
-    let settings = folders.settings(port, &between);
+    let (_lease, at) = loopback::child();
+    let settings = folders.settings(at, &between);
     let admin_code = code_from(&settings, &["set-up", ADMIN, "Admin"]);
     let person_code = code_from(&settings, &["recover", PERSON]);
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, at);
     let signed = sign_in(&backend, with_code(&admin_code, PASSWORD), 1);
     assert_eq!(signed.music, MusicLoginResult::NoneSetYet);
     let mut admin = Admin::at_the_page(&backend, 0);
@@ -579,11 +577,11 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_out() {
     let folders = Folders::new("sealed");
     let between = Between::start(&folders.root);
-    let port = free_port();
-    let settings = folders.settings(port, &between);
+    let (_lease, at) = loopback::child();
+    let settings = folders.settings(at, &between);
     let admin_code = code_from(&settings, &["set-up", ADMIN, "Admin"]);
     let person_code = code_from(&settings, &["recover", PERSON]);
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, at);
     let signed = sign_in(&backend, with_code(&admin_code, PASSWORD), 1);
     let person = sign_in(&backend, with_code(&person_code, PERSONS_PASSWORD), 2);
     let _ = signed;
@@ -604,7 +602,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
         let db = rusqlite::Connection::open(&data).unwrap();
         db.execute("UPDATE music_logins SET sealed = (SELECT sealed FROM music_logins WHERE account = ?1) WHERE account = ?2", [person.person.id.get() as i64, admin_id.get() as i64]).unwrap();
     }
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, at);
     let admin_again = sign_in(&backend, with_password(ADMIN, PASSWORD), 1);
     assert_eq!(admin_again.music, MusicLoginResult::UnusableNow, "a login moved to another account opened");
     plays(&between, &login(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music));
@@ -618,7 +616,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
         sealed[last] ^= 1;
         db.execute("UPDATE music_logins SET sealed = ?1 WHERE account = ?2", rusqlite::params![sealed, person.person.id.get() as i64]).unwrap();
     }
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, at);
     assert_eq!(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music, MusicLoginResult::UnusableNow, "a changed seal opened");
     // The admin types both again: good again, under the next counts.
     let mut admin = Admin::at_the_page(&backend, 100);
@@ -632,7 +630,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     // An older copy of the data, then the login set again (count 3), then the copy put back:
     // the data's login is the older one (count 2), the store's count is 3: not handed out.
     let copy = nexus_music_server::store::copies::nightly(&folders.data(), now_ms()).unwrap();
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, at);
     let mut admin = Admin::at_the_page(&backend, 200);
     assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
     assert_eq!(login(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music).count, 3);
@@ -640,7 +638,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     drop(backend);
     let output = program(&settings, &["put-back", &copy.path.display().to_string()]).output().unwrap();
     assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, at);
     let after = sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3);
     assert_eq!(after.music, MusicLoginResult::UnusableNow, "the older copy's login was handed out");
     // Typed again: handed out again, at a count past every earlier one.
@@ -779,11 +777,11 @@ fn the_address_people_use_is_never_connected_to_and_another_container_address_ne
     let (second, second_taken) = stand_in(&runtime);
     let (trap_port, trapped) = trap(&runtime);
     let public = format!("https://127.0.0.1:{trap_port}");
-    let port = free_port();
-    let settings = folders.settings_at(port, &first);
+    let (_lease, at) = loopback::child();
+    let settings = folders.settings_at(at, &first);
     let admin_code = code_from(&settings, &["set-up", ADMIN, "Admin"]);
     let person_code = code_from(&settings, &["recover", PERSON]);
-    let mut backend = Serving::start(&settings, port);
+    let mut backend = Serving::start(&settings, at);
     let signed = sign_in(&backend, with_code(&admin_code, PASSWORD), 1);
     let person = sign_in(&backend, with_code(&person_code, PERSONS_PASSWORD), 2);
     let _ = signed;
@@ -808,8 +806,8 @@ fn the_address_people_use_is_never_connected_to_and_another_container_address_ne
     backend.stop();
 
     // Started again with another container's address: the login is not handed out.
-    let settings = folders.settings_at(port, &second);
-    let backend = Serving::start(&settings, port);
+    let settings = folders.settings_at(at, &second);
+    let backend = Serving::start(&settings, at);
     let phone = sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3);
     assert_eq!(phone.music, MusicLoginResult::UnusableNow, "a login checked at another NEXUS_MUSIC_SERVER was handed out");
     assert_eq!(music_login(&backend, &phone), MusicLoginResult::UnusableNow);
@@ -835,10 +833,10 @@ fn an_admin_with_a_music_login_is_not_handed_it_at_the_page() {
     let folders = Folders::new("page-login");
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let (internal, _) = stand_in(&runtime);
-    let port = free_port();
-    let settings = folders.settings_at(port, &internal);
+    let (_lease, at) = loopback::child();
+    let settings = folders.settings_at(at, &internal);
     let admin_code = code_from(&settings, &["set-up", ADMIN, "Admin"]);
-    let backend = Serving::start(&settings, port);
+    let backend = Serving::start(&settings, at);
     let app = sign_in(&backend, with_code(&admin_code, PASSWORD), 1);
     let admin_id = app.person.id;
     let mut admin = Admin::at_the_page(&backend, 0);

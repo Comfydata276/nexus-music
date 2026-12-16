@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# gate-observe RUN RECEIPT. The detached gate has already published its decision.
+set -Cuo pipefail
+umask 077
+here="$(cd "$(dirname "$0")" && pwd)" || exit 1
+run=$1
+receipt=$2
+# No receipt on refusal or a missed turn. Don't annotate a previous run's receipt.
+[[ -f "$receipt" && ! -L "$receipt" ]] && grep -Fqx -- "run=$run" "$receipt" || exit 0
+digest=$(sha256sum < "$receipt") || exit 1
+digest=${digest%% *}
+scratch=
+side=
+cleanup() {
+  if [[ -n "$scratch" ]]; then rm -rf -- "$scratch"; fi
+  if [[ -n "$side" ]]; then rm -rf -- "$side"; fi
+}
+trap cleanup EXIT
+
+coverage="  Rust panics: libtest hides captured output of passing tests, including lost workers."
+coverage+=" Visible banners include caught panics and cannot prove a worker was joined."
+header() {
+  printf 'uncaught.receipt_sha256=%s\nuncaught.policy=warn\nuncaught.coverage=visible-banners-only\n' "$digest"
+}
+
+# Reserve both fallbacks before a child can exhaust its budget. Each rename stays
+# on one filesystem. No new output path is opened for writing more than once.
+scratch=$(mktemp -d -- "$run/.observe.XXXXXXXX")
+side=$(mktemp -d -- "$(dirname "$receipt")/.observe.XXXXXXXX")
+run_note=false
+side_note=false
+if [[ -n "$scratch" ]]; then
+  printf '%s\n  WARNING incomplete panic evidence  observation\n' "$coverage" > "$scratch/incomplete" && run_note=true
+fi
+if [[ -n "$side" ]]; then
+  { header && printf 'uncaught.incomplete=observation\n'; } > "$side/incomplete" && side_note=true
+fi
+
+observe() {
+  # Constrain only this child. Keep tighter inherited limits.
+  local memory size
+  memory=$(ulimit -Sv)
+  size=$(ulimit -Sf)
+  if [[ "$memory" = unlimited ]] || (( memory > 131072 )); then ulimit -Sv 131072 || exit 1; fi
+  if [[ "$size" = unlimited ]] || (( size > 8192 )); then ulimit -Sf 8192 || exit 1; fi
+  [[ -f "$here/gate_uncaught.py" && ! -L "$here/gate_uncaught.py" ]] || exit 1
+  exec timeout --kill-after=5s 60s python3 -IB "$here/gate_uncaught.py" "$run" "$scratch" \
+    </dev/null > "$scratch/noise" 2>&1
+}
+
+publish() {
+  local file n
+  [[ ! -s "$scratch/noise" ]] || return 1
+  for file in index warnings fields ready; do
+    [[ -f "$scratch/$file" && ! -L "$scratch/$file" ]] || return 1
+    n=$(stat -c %s -- "$scratch/$file") || return 1
+    case "$file" in
+      index) (( n <= 8388608 )) || return 1 ;;
+      ready) (( n <= 512 )) || return 1 ;;
+      *) (( n <= 65536 )) || return 1 ;;
+    esac
+  done
+  # Use a fixed list, never paths supplied by a manifest. Verify even the last write.
+  (cd "$scratch" && sha256sum index warnings fields | cmp -s - ready) || return 1
+  { header && cat "$scratch/fields"; } > "$side/fields" || return 1
+  { printf '%s\n' "$coverage" && cat "$scratch/warnings"; } > "$scratch/display" || return 1
+  mv -fT -- "$scratch/index" "$run/uncaught.tsv" || return 1
+  mv -fT -- "$scratch/display" "$run/uncaught.txt" || return 1
+  mv -fT -- "$side/fields" "$receipt.uncaught" || return 1
+}
+
+incomplete() {
+  trap '' TERM
+  if "$run_note"; then mv -fT -- "$scratch/incomplete" "$run/uncaught.txt"; fi
+  if "$side_note"; then
+    # Keep the prewritten note intact even if there is no space for the status.
+    local note="$side/incomplete"
+    if { cat "$note" && printf 'uncaught.observer_exit=%d\n' "$1"; } > "$side/status"; then
+      note="$side/status"
+    fi
+    mv -fT -- "$note" "$receipt.uncaught"
+  fi
+}
+
+observer=
+terminate() {
+  trap '' TERM
+  if [[ -n "$observer" ]]; then kill -TERM "$observer" 2>/dev/null || true; fi
+  incomplete 143
+  if [[ -n "$observer" ]]; then wait "$observer" || true; fi
+  exit 143
+}
+trap terminate TERM
+
+# A foreground child would defer bash's TERM trap until the child completed.
+if "$run_note" && "$side_note"; then
+  observe &
+  observer=$!
+  wait "$observer"
+  status=$?
+  observer=
+  if (( status != 0 )) || ! publish; then incomplete "$status"; fi
+else
+  incomplete 1
+fi

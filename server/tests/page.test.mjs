@@ -366,9 +366,10 @@ bothModes("busy on the way back is tried again with the same proof and the same 
   const tries = refuse => {
     const browser = new Browser().joined();
     browser.closed();
-    const at = [];
-    for (let seen = 1, until = browser.now + HELD + 60_000; browser.inside && at.length < 10_000;) {
-      assert.ok(browser.now < until, "reconnect loop did not settle");
+    const at = [], until = browser.now + 13 * 3_600_000;
+    for (let seen = 1; browser.inside && at.length < 10_000;) {
+      // A way back that never comes fails here, not by running for ever.
+      assert.ok(browser.now < until, `still inside after 13 hours, with ${at.length} tries`);
       browser.pass(250);
       if (browser.sockets.length === seen) continue;
       seen += 1;
@@ -704,27 +705,129 @@ bothModes("the network coming and going while it is hidden does not keep it here
   }
 });
 
-bothModes("a welcome that comes while it is hidden is let go as any hidden page is", Browser => {
-  const browser = new Browser().joined();
+// Hidden while its line opens: nothing is said on it. A welcome that comes while hidden is to
+// a frame sent in sight: its proof is kept and the line let go at once, with no beat and no change
+// said again; seen, it comes back once, as the same guest, with that proof.
+bothModes("a line that opens while it is hidden says nothing, and a welcome heard hidden is let go at once", Browser => {
+  // Unlocked, the line starts to open, and it is locked again before it has.
+  const opening = new Browser().joined();
+  opening.closed();
+  const line = opening.nextLine(2_000);
+  opening.hide();
+  opening.opened(line);
+  assert.deepEqual(line.said, [], "no resume from a hidden page");
+  assert.equal(line.closes, 1);
+  opening.pass(10 * 60_000);
+  assert.equal(opening.sockets.length, 2, "and nothing opened while hidden");
+  assert.ok(!opening.atDoor && !opening.aside, "its place is still its own");
+  opening.hide(false);
+  opening.nextLine(2_000);
+  opening.welcomed("p2");
+  assert.deepEqual(opening.all("resume"), [{ proof: "p1" }], "one return, as the same guest");
+  assert.ok(opening.inside);
+  assert.equal(opening.said, "Connected again.");
+
+  // The resume went out in sight, and the answer comes after the phone was put away: with a song
+  // being added that the welcome would have asked after.
+  const browser = new Browser().joined().searched("One");
+  browser.tap("found", 0);
+  browser.pass(GAP);
+  assert.equal(browser.all("add").length, 1);
   browser.closed();
   browser.nextLine(2_000);
+  browser.opened();
+  assert.deepEqual(browser.line.said, [{ resume: { proof: "p1" } }]);
   browser.hide();
-  browser.welcomed("p2");
-  browser.answered(29_000);
-  assert.equal(browser.line.closes, 0);
-  browser.answered(2_000);
-  assert.equal(browser.line.closes, 1, "half a minute after it was hidden");
+  browser.welcomed("p2", "Sam", { next: 1 });
+  assert.equal(browser.line.closes, 1, "let go at once, not after the half minute");
+  assert.deepEqual(browser.line.said, [{ resume: { proof: "p1" } }], "no beat, no change said again");
+  assert.equal(browser.shelf.proof, "p2", "its new proof is kept");
   browser.pass(10 * 60_000);
-  assert.equal(browser.sockets.length, 2);
-  // Hidden for long before the welcome came: it is let go within the half minute all the same.
-  const late = new Browser().joined();
-  late.closed();
-  late.nextLine(2_000);
-  late.hide();
-  late.pass(9_000);
-  late.welcomed("p2");
-  late.answered(22_000);
-  assert.equal(late.line.closes, 1);
+  assert.equal(browser.sockets.length, 2, "and nothing opened while hidden");
+  browser.hide(false);
+  browser.nextLine(2_000);
+  browser.welcomed("p3", "Sam", { next: 1 });
+  assert.deepEqual(browser.all("resume"), [{ proof: "p1" }, { proof: "p2" }], "back once, with the proof it was given");
+  browser.pass(2 * GAP);
+  assert.equal(browser.line.said.filter(said => said.add).length, 1, "and the song is asked for once more, now");
+  assert.ok(browser.inside);
+  assert.equal(browser.shelf.proof, "p3");
+});
+
+// The first Join on a slow line: the server gave its opening to another, and the phone was put
+// away while it waited to try again. Nothing is opened until it is looked at.
+bothModes("a first Join that never went out waits to be seen, and joins once when it is", Browser => {
+  const slow = () => {
+    const browser = new Browser();
+    browser.press("Ann");
+    browser.opened();
+    browser.told({ over: { why: "too_slow" } });
+    browser.closed();
+    return browser;
+  };
+  // Put away while it waits to try again.
+  const waits = slow();
+  waits.hide();
+  waits.pass(10 * 60_000);
+  assert.equal(waits.sockets.length, 1, "no line opened while hidden");
+  assert.equal(waits.said, "Joining…");
+  waits.hide(false);
+  assert.equal(waits.sockets.length, 2, "at once when it is seen");
+  waits.opened();
+  assert.deepEqual(waits.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  waits.welcomed("p1", "Ann");
+  assert.ok(waits.inside);
+  // Seen again before its wait is over: it waits for the rest of it, as before.
+  const glance = slow();
+  glance.hide();
+  glance.pass(500);
+  glance.hide(false);
+  assert.equal(glance.sockets.length, 1);
+  glance.pass(1_500);
+  assert.equal(glance.sockets.length, 2);
+  // Its line was opening when it was put away: the Join is not sent from the pocket.
+  const opening = slow();
+  opening.pass(2_000);
+  opening.hide();
+  opening.opened();
+  assert.deepEqual(opening.line.said, []);
+  assert.equal(opening.line.closes, 1);
+  opening.pass(10 * 60_000);
+  assert.equal(opening.sockets.length, 2);
+  opening.hide(false);
+  opening.opened();
+  assert.deepEqual(opening.line.said, [{ join: { name: "Ann", terms: 1 } }]);
+  assert.equal(opening.all("join").length, 2, "one Join a try, and none from the pocket");
+  // The Join went out in sight, and its welcome comes hidden: kept, let go, and back once as Ann.
+  const answered = new Browser();
+  answered.press("Ann");
+  answered.opened();
+  answered.hide();
+  answered.welcomed("p1", "Ann");
+  assert.equal(answered.line.closes, 1);
+  assert.deepEqual(answered.line.said, [{ join: { name: "Ann", terms: 1 } }], "no beat");
+  assert.equal(answered.shelf.proof, "p1");
+  answered.pass(10 * 60_000);
+  assert.equal(answered.sockets.length, 1);
+  answered.hide(false);
+  answered.nextLine(2_000);
+  answered.welcomed("p2", "Ann");
+  assert.deepEqual(answered.line.said[0], { resume: { proof: "p1" } }, "the same guest, not a second one");
+  assert.equal(answered.all("join").length, 1);
+  assert.equal(answered.said, "You're in as Ann.");
+  // Another tab of this browser joined while it was put away: it stands aside, and opens nothing.
+  const kept = {};
+  const aside = new Browser({ kept });
+  aside.press("Ann");
+  aside.opened();
+  aside.told({ over: { why: "too_slow" } });
+  aside.closed();
+  aside.hide();
+  new Browser({ kept }).joined();
+  aside.pass(60_000);
+  aside.hide(false);
+  assert.equal(aside.sockets.length, 1);
+  assert.ok(aside.aside);
 });
 
 // ----- One browser, many tabs ----------------------------------------------------------------
@@ -770,6 +873,27 @@ bothModes("the link opened again in another tab is the same guest, and the tab i
   second.pass(3_600_000);
   assert.equal(second.sockets.length, 1, "and the place is not passed back");
   assert.equal(first.sockets.length, 2);
+});
+
+// Loading a tab again, or coming back to one the browser had thrown away, is choosing that tab
+// (lead, 16 Dec): it takes the place with what is kept, without the tap, as a new tab would.
+bothModes("a tab that stood aside and is loaded again takes the place without the tap", Browser => {
+  const kept = {};
+  const first = new Browser({ kept }).joined();
+  const second = new Browser({ kept });
+  second.nextLine(2_000);
+  second.welcomed("p2");
+  first.told({ over: { why: "replaced" } });
+  assert.ok(first.aside);
+  // The first tab is loaded again: a new document, with the browser's storage and nothing else.
+  const reloaded = new Browser({ kept });
+  assert.ok(!reloaded.aside && !reloaded.atDoor);
+  reloaded.nextLine(2_000);
+  reloaded.welcomed("p3");
+  assert.deepEqual(reloaded.line.said[0], { resume: { proof: "p2" } }, "the same guest, with the newest proof");
+  assert.ok(reloaded.inside);
+  second.told({ over: { why: "replaced" } });
+  assert.ok(second.aside);
 });
 
 bothModes("a tab whose line was down while another took the place does not take it back", Browser => {

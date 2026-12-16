@@ -14,6 +14,7 @@ have is a verdict of PASSED, or a PASS receipt, when a step failed: the tests na
 test_a_failed_* look for exactly that.
 """
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -143,7 +144,7 @@ class Gate(unittest.TestCase):
         self.bin = os.path.join(self.tmp, "bin")
         for d in (self.home, self.bin, os.path.join(self.tree, "scripts")):
             os.makedirs(d)
-        for name in ("gate", "gate_results.py"):
+        for name in ("gate", "gate_results.py", "gate-observe", "gate_uncaught.py"):
             shutil.copy2(os.path.join(HERE, name), os.path.join(self.tree, "scripts", name))
         self.write(os.path.join(self.tree, "scripts", "dx"), FAKE_DX)
         self.write(os.path.join(self.tree, "scripts", "check"), FAKE_CHECK)
@@ -212,12 +213,33 @@ class Gate(unittest.TestCase):
         self.assertEqual(r["verdict"], "FAIL", r)
 
 
+class HarnessFailure(unittest.TestCase):
+    def test_the_final_seed_wins_over_an_earlier_panic_hook(self):
+        judge = runpy.run_path(os.path.join(HERE, "gate_results.py"))["judge"]
+        for diagnostic in ("(violation)", "(panic): first panic"):
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as run:
+                with open(os.path.join(run, "harness.runs"), "w") as f:
+                    f.write("20000\n")
+                with open(os.path.join(run, "harness.log"), "w") as f:
+                    f.write("thread 'worker' panicked at harness.rs:1:\nlater: 2 devices, seed 100100\n")
+                    f.write(f"long search failure: 2 devices, seed 100099 {diagnostic}\n")
+                result, _, notes, named = judge("harness", 101, 1, run, {})
+                self.assertEqual(result, "FAILED")
+                self.assertEqual(named, ["harness 2 devices, seed 100099"])
+                self.assertIn("first panic" if "panic" in diagnostic else "shortest failing sequence", notes[0])
+                self.assertNotIn("100100", notes[0])
+
+
 class FullGate(Gate):
     def test_full_gate_passes_and_leaves_a_pass_receipt(self):
         rc, out, err = self.gate()
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(out.startswith("GATE PASSED  full gate, windows, " + self.commit[:12]), out)
         self.assertLessEqual(len(out.splitlines()), 12, out)
+        self.assertIn("libtest hides captured output of passing tests", out)
+        self.assertNotIn("WARNING", out)
+        with open(os.path.join(self.gates, "receipts", self.commit + ".windows.full.uncaught")) as f:
+            self.assertIn("uncaught.count=0\n", f.readlines())
         for step in ("locked", "workspace", "msvc", "harness", "release"):
             self.assertRegex(out, rf"\n  {step} +passed ")
         self.assertIn("1873 passed, 0 failed, 2 ignored", out)

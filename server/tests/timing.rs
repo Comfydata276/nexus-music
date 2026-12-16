@@ -10,6 +10,9 @@
 //! Run by hand, in the release profile (Argon2 as it runs in the container):
 //! `cargo test --release --manifest-path server/Cargo.toml --test timing -- --ignored --nocapture`
 
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -126,13 +129,13 @@ fn three_kinds_of_wrong_login_take_the_same_time_serial_and_loaded() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("data")).unwrap();
     std::fs::create_dir_all(root.join("state")).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (_lease, at) = loopback::child();
     let settings: Vec<(&str, String)> = vec![
         ("NEXUS_MUSIC_SERVER", "http://127.0.0.1:9".into()),
         ("NEXUS_PROXY", "127.0.0.1".into()),
         ("NEXUS_DATA", root.join("data").display().to_string()),
         ("NEXUS_STATE", root.join("state").display().to_string()),
-        ("NEXUS_LISTEN", format!("127.0.0.1:{port}")),
+        ("NEXUS_LISTEN", at.to_string()),
     ];
 
     // The accounts, each with a password of its own (and so a salt of its own): for each of the
@@ -184,7 +187,6 @@ fn three_kinds_of_wrong_login_take_the_same_time_serial_and_loaded() {
         }
         command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
     };
-    let at: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let started = Instant::now();
     while TcpStream::connect(at).is_err() {
         assert!(started.elapsed() < Duration::from_secs(20));

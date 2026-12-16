@@ -55,6 +55,8 @@ impl Pool {
     }
 
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        #[cfg(test)]
+        let job = crate::controller::test_loop::bind(job);
         self.inner.busy.fetch_add(1, Ordering::AcqRel);
         self.inner.queue.lock().unwrap().push_back(Box::new(job));
         self.inner.ready.notify_one();

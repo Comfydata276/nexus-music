@@ -58,6 +58,7 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
+pub(crate) use app_calls::{lyrics_enabled, lookup_lyrics};
 pub(super) mod held;
 mod boundaries;
 
@@ -873,6 +874,20 @@ pub fn install(ui: &ui::MainWindow) {
         let pointer = std::cell::Cell::new((0.0_f32, 0.0_f32));
         ui.window().on_winit_window_event(move |window, event| {
             let place = |x: f64, y: f64| (x as f32 / window.scale_factor(), y as f32 / window.scale_factor());
+            use crate::controller::lyric_search;
+            match event {
+                WindowEvent::CursorMoved { position, .. } => lyric_search::moved(Some(place(position.x, position.y))),
+                WindowEvent::CursorLeft { .. } => lyric_search::moved(None),
+                WindowEvent::Focused(false) => {
+                    lyric_search::moved(None);
+                    lyric_search::pressed(false);
+                    if let Some(ui) = weak.upgrade() { ui.global::<ui::Search>().invoke_left_box(); }
+                }
+                WindowEvent::MouseInput { state, .. } => lyric_search::pressed(*state == ElementState::Pressed),
+                WindowEvent::Touch(touch) => lyric_search::pressed(matches!(touch.phase, TouchPhase::Started | TouchPhase::Moved)),
+                WindowEvent::MouseWheel { .. } => lyric_search::scrolled(),
+                _ => {}
+            }
             match event {
                 WindowEvent::Focused(true)
                     if weak.upgrade().is_some_and(|ui| {
@@ -1999,8 +2014,12 @@ fn dispatch(ask: Ask) {
         note(format_args!("dispatch ask{id}"));
         let sent = super::clock::Point::now();
         let grant = |write: &mut dyn FnMut()| grant_then(id, app_request, &url, write);
-        let active = || ask_active(id);
-        let identified = |backend| tell(Happened::ResponseHead { ask: id, backend });
+        let active = || ask_active(id, app_request, &url);
+        let identified = |backend| {
+            if !url.ends_with(nexus_core::nexus::lyrics::PATH) || active() {
+                tell(Happened::ResponseHead { ask: id, backend });
+            }
+        };
         let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
         drop(ask);
@@ -2024,7 +2043,12 @@ fn registered(id: u64, app_request: Option<u64>) -> bool {
         && machine.client.knows_ask(id)
 }
 
-fn ask_active(id: u64) -> bool {
+fn ask_active(id: u64, app_request: Option<u64>, url: &str) -> bool {
+    // A header or refusal can also arrive between the caller revoking its
+    // lyric read and the machine receiving AppCancelled. Discard it too.
+    if url.ends_with(nexus_core::nexus::lyrics::PATH) {
+        return registered(id, app_request);
+    }
     !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id)
 }
 
@@ -2056,7 +2080,7 @@ fn grant_then(id: u64, app_request: Option<u64>, url: &str, write: &mut dyn FnMu
 fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answer, sent: super::clock::Point, received: super::clock::Point) {
     match answer {
         Ok(call::Reply { status, body, server_ms, backend }) => {
-            if !ask_active(id) {
+            if !ask_active(id, app_request, &url) {
                 note(format_args!("ask {id} answer dropped"));
                 tell(Happened::AskCancelled { ask: id });
                 return;

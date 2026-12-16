@@ -96,11 +96,11 @@ class Copy(Windows):
         wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then)
         return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel())
 
-    def find(self, text, nth=0):
-        """Where these words stand in the panel."""
+    def find(self, text, nth=0, box=None):
+        """Where these words stand in the panel (or in `box`, a part of it from its left edge)."""
         left = self.panel_at()[0]
         places = []
-        for _, _, y, words in self.panel():
+        for _, _, y, words in (self.panel(box) if box else self.panel()):
             said = [w[4].casefold().strip(".,:()[]|") for w in words]
             wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
             for at in range(len(said)):
@@ -112,8 +112,8 @@ class Copy(Windows):
         places = [place for at, place in enumerate(places) if not any(abs(place[0] - old[0]) < 12 and abs(place[1] - old[1]) < 8 for old in places[:at])]
         return places[nth] if nth < len(places) else None
 
-    def press(self, text, seconds=8, nth=0):
-        place = wait_for(lambda: self.find(text, nth), seconds, 0.5)
+    def press(self, text, seconds=8, nth=0, box=None):
+        place = wait_for(lambda: self.find(text, nth, box), seconds, 0.5)
         assert place, f"no {text!r} in the panel: {[row[0] for row in self.panel()]}"
         self.note(f"click {place} {text}")
         self.cmd("xdotool", "mousemove", *place, "click", "1")
@@ -214,7 +214,8 @@ class House:
         shown = lambda: copy.says("Hide code") or copy.says("Show code") or any("code" in row for row in above())
         assert until_true(shown, 8), "no Share panel: " + str([row[0] for row in copy.panel()])
         if hide:
-            copy.press("Hide code")   # (the code's squares spoil the reading of the words about it)
+            # (The code's squares spoil the reading of the words about it: "Hide code" is looked for above them.)
+            copy.press("Hide code", box=(left, top, width, 275))
         return link
 
     def emptied(self, copy):
@@ -842,7 +843,16 @@ async def the_history_of_one(h):
         """The first of the list, opened."""
         place = copy.panel_at()
         copy.click((place[0] + 120, place[1] + 78), "the newest")
-        assert until_true(lambda: copy.says("What was done"), 10), str([row[0] for row in copy.panel()])
+        if not until_true(lambda: copy.says("What was done"), 5):
+            # (16 Dec: once in a full pass, under two gates' load, it still said "Reading…" after 10 s with
+            # the server's answer given in 1 ms. Its picture and crash log are kept at 5 s; then slow, or stuck?
+            # Looked at for half a minute more: "Try again" at about 15 s is the call given up, the rig's Wine TLS.)
+            h.picture(copy, f"reading-after-5s-{copy.label}")
+            h.figures.setdefault("past Jam still reading after 5 s", []).append({"copy": copy.label, "at": time.strftime("%H:%M:%S"), "crash log": copy.crash()[-2000:]})
+        if not until_true(lambda: copy.says("What was done"), 5):
+            rows = [row[0] for row in copy.panel()]
+            late = until_true(lambda: copy.says("What was done"), 30)
+            raise AssertionError(f"not read in 10 s: {rows}; " + ("came within 30 s more" if late else f"still not in 30 s more: {[row[0] for row in copy.panel()]}"))
     # The other PC looks at it while it is on: it is not offered to be deleted, and once it has ended
     # the list there says so.
     h.opens(h.pc2)
@@ -1135,7 +1145,9 @@ def jam_open(h, copy):
     closes the panel it meant to open: its side bar entry is a toggle)."""
     def shown():
         rows = " ".join(row[0] for row in copy.panel()).casefold().replace(" ", "")
-        return any(word in rows for word in ("beforeyoustart", "copylink", "replacelink", "requestsinorder", "people", "pastjams"))
+        return any(word in rows for word in ("beforeyoustart", "copylink", "replacelink", "requestsinorder", "people", "pastjams",
+                                             # ("Copy link" was once read "copy tink" beside the code)
+                                             "hidecode", "showcode", "requests"))
     for _ in range(3):
         if until_true(shown, 3):
             return
@@ -1429,11 +1441,14 @@ def first_words(ended, complete):
 
 
 def said_first(about):
-    """How a row read on the screen begins, in the same words."""
+    """How a row read on the screen begins, in the same words; None for a scrap that says nothing of it. (The
+    reader catches the cut edge of a row half in sight as "nec", "ch" or "tps", sometimes before a whole line.)"""
     for words in (*ENDS_SAID.values(), "Incomplete", "On now"):
-        if about.startswith(words):
+        if words in about:
             return words
-    return "whole" if re.match(r"^\d", about) else about
+    # A whole one's line is its length and its people: the people count is what is looked for. ("min" can be lost,
+    # "2 1 person: 11 requests"; a 1 is read as l or I; and a length alone, "4 min", is the cut edge of a longer line.)
+    return "whole" if re.search(r"[\dlI|]\d* (person|people)\b", about) else None
 
 
 def past_rows(panel):
@@ -1443,6 +1458,9 @@ def past_rows(panel):
     for text, y in lines:
         if WHEN.match(text):
             under = [other for other, below in lines if 6 < below - y < 34 and not WHEN.match(other)]
+            # (Of the lines under it, the first that says something: at 820 the panel lies over the page behind it,
+            # and the cut ends of that page's lines, "connec" or "https", are read in the panel's edge.)
+            under = [other for other in under if said_first(other) is not None] or under
             if under:
                 pairs.add((text, under[0]))
     return pairs
@@ -1521,6 +1539,7 @@ async def phones_in_pockets(h):
         def numbers(name):
             """The participant numbers another guest sees for `name`."""
             return [who["participant"] for who in jo.view["people"] if who["name"] == name]
+        bram_added = time.monotonic()
         await until("both phones among the people", lambda: numbers("Ottoline") and numbers("Bram"), 10)
         member = {"Ottoline": numbers("Ottoline"), "Bram": numbers("Bram")}
         assert all(len(each) == 1 for each in member.values()), member
@@ -1571,7 +1590,11 @@ async def phones_in_pockets(h):
         seen["one membership each across the returns"] = member
         kept_now = people_kept(h.run)
         assert [row[0] for row in kept_now].count("Bram") == 1, ("one Bram in the history", kept_now)
-        # Its song is still waiting (Jo's sixteen minutes are ahead of it), and it is its own to take back.
+        # Its song is still waiting, and it is its own to take back. Jo's forty minutes of music are ahead of it:
+        # what counts is the music played since it was asked for, not the walk's twenty minutes (the rig plays
+        # faster than its clock). Past forty minutes of music it has had its turn and the walk proves nothing.
+        music = seen["music played since Bram's song was asked for, s"] = pc.sound.played(bram_added)
+        assert music < 40 * 60, f"KIT, not the app: {music} s of music played since Bram's song was asked for, more than Jo's 2400 s ahead of it"
         assert await two.page.locator("#picks li").filter(has_text="Glass Harbour").count() == 1, "its song is not waiting after 20 min"
         assert await two.page.get_by_role("button", name="Take back Glass Harbour").count() == 1, "its song is no longer its own"
         await two.press("Take back Glass Harbour")
@@ -1635,8 +1658,11 @@ async def phones_in_pockets(h):
     seen["the history of the phones' songs"] = [row[:4] for row in events if row[3] in ("Glass Meadow", "Glass Harbour")]
     played = [row for row in events if row[0] == "played"]
     seen["played while the phones were away"] = [row[3] for row in played]
-    # (A ten-minute song in about 400 s of the walk's clock is the rig's pace, not the product's.)
-    seen["seconds between songs played"] = [round((b[4] - a[4]) / 1000) for a, b in zip(played, played[1:])]
+    # Each song played, with the walk's seconds to the next one played and its own length: at the rig's pace
+    # a ten-minute song takes about 400 s (README, "Windows' sound file"), and every one must have taken its
+    # full length, whichever end of it the history notes.
+    seen["played, s to the next, its length"] = [[a[3], round((b[4] - a[4]) / 1000), {song["title"]: song["seconds"] for song in library.songs()}.get(a[3])]
+                                                  for a, b in zip(played, played[1:])]
     same(seen["the history of the phones' songs"], [["added", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
                                                      ["added", member["Bram"][0], member["Bram"][0], "Glass Harbour"],
                                                      ["withdrawn", member["Ottoline"][0], member["Ottoline"][0], "Glass Meadow"],
@@ -1869,10 +1895,13 @@ async def signed_out_mid_jam(h):
     if not pc.words("Settings", box=(260, 40, 600, 130)):
         pc.click((974, 32), "Settings")
     assert wait_for(lambda: pc.words("Settings", box=(260, 40, 600, 130)), 8, 0.5), "no Settings"
-    place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-    assert place, "no Account in Settings"
-    pc.click(place, "Account")
-    time.sleep(1)
+    # (Settings opens on the tab it was left on. The chosen tab's chip, dark on light, is not read: on the Account
+    # tab already, its "Nexus server" row is there instead.)
+    if not pc.words("Nexus server", box=(260, 180, 830, 300)):
+        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+        assert place, "no Account in Settings"
+        pc.click(place, "Account")
+        time.sleep(1)
     out = None
     for _ in range(12):
         out = pc.words("Sign out", box=(260, 130, 1143, 700))
@@ -2058,7 +2087,8 @@ async def past_jams_say_how_each_ended(h):
         pc.resize(*size)
         await asyncio.sleep(1)
         left, top, width, height = pc.panel_at()
-        pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2))
+        # (On the list's scroll bar, not on a row: the row under the mouse is lit, and its words are read worse.)
+        pc.cmd("xdotool", "mousemove", str(left + width - 20), str(top + height // 2))
         pairs, last = set(), None
         # Down the list a little at a time, the newest first, to its end.
         for step in range(60):
@@ -2068,7 +2098,13 @@ async def past_jams_say_how_each_ended(h):
                 h.picture(pc, f"95-past-jams-{size[0]}-{step}")
             texts = [row[0] for row in now]
             if texts == last:
-                break
+                # At the end of what is loaded: twenty to a page (JAMS_PAGE), and "Show more" for the rest, which a
+                # person presses (16 Dec: a full pass leaves about thirty).
+                if not pc.says("Show more"):
+                    break
+                pc.press("Show more")
+                assert until_true(lambda: not pc.says("Reading"), 10), "more Jams not read in 10 s"
+                pc.cmd("xdotool", "mousemove", str(left + width - 20), str(top + height // 2))
             last = texts
             pc.cmd("xdotool", "click", "--repeat", "2", "5")
             await asyncio.sleep(0.6)
@@ -2079,11 +2115,12 @@ async def past_jams_say_how_each_ended(h):
             by_minute.setdefault(when, set()).add(first_words(ended, complete))
         seen = {}
         for when, about in pairs:
-            seen.setdefault(when, set()).add(said_first(about))
+            if said_first(about) is not None:
+                seen.setdefault(when, set()).add(said_first(about))
         missing = {when: words for when, words in by_minute.items() if seen.get(when) != words}
         rows[f"{size[0]}x{size[1]}"] = sorted(pairs)[:80]
         matched[f"{size[0]}x{size[1]}"] = {when: sorted(words) for when, words in by_minute.items() if when not in missing}
-        assert not missing, f"{size}: each Jam's end, by when it began: wanted {missing}, read {[(w, sorted(seen.get(w, ()))) for w in missing]}"
+        assert not missing, f"{size}: each Jam's end, by when it began: wanted {missing}, read {[(w, sorted(seen.get(w, ())), sorted(about for when, about in pairs if when == w)) for w in missing]}"
         pc.cmd("xdotool", "click", "--repeat", "60", "4")
         await asyncio.sleep(0.6)
     pc.key("Escape")
@@ -2161,7 +2198,9 @@ async def main():
             began = time.monotonic()
             for copy in (house.pc, house.pc2):
                 copy.resize(1143, 746)
-            if house.pc.says("Requests"):   # (left on by a scene that failed)
+            # (Left on by a scene that failed: its Requests tab and its End button together. Past Jams' rows say
+            # "requests", and End alone was once found where no Jam was on.)
+            if house.pc.says("Requests") and house.pc.find("End"):
                 house.pc.key("Escape") if house.pc.asks("Cancel") else None
                 house.ends(house.pc)
             try:

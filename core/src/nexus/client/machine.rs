@@ -944,6 +944,12 @@ impl Client {
         if let Purpose::App { request, endpoint, scope, .. } = flight.what {
             let result = if flight.granted && endpoint.written_deed() { AppResult::Unsure } else { AppResult::Unreachable };
             self.give_app_result(request, endpoint, scope, result, out);
+            // An abandoned lyric read can reach us through either cancellation first.
+            // Settle the caller once, without treating a local stop as a connection failure.
+            // A transport failure before cancellation still arrives through Failed.
+            if matches!(endpoint, app_calls::Endpoint::Lyrics) {
+                return;
+            }
         }
         if let Purpose::RecapNotice { scope, accept: true } = flight.what {
             self.recap_accept_failed(scope);
@@ -1409,7 +1415,7 @@ impl Client {
         let was_confirmed = self.confirmed(&origin) == Some(hello.id);
         self.observed_hello(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
-        self.heard_overview_hello(&origin, &hello);
+        self.heard_search_and_overview_hello(&origin, &hello);
         if active {
             self.heard_recap_hello(&origin, &hello);
             self.heard_held_hello(&origin, &hello);
@@ -1543,7 +1549,7 @@ impl Client {
             return;
         }
         self.heard_line_hello(&at, &hello);
-        self.heard_overview_hello(&at, &hello);
+        self.heard_search_and_overview_hello(&at, &hello);
         self.heard_recap_hello(&at, &hello);
         self.heard_held_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());

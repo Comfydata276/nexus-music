@@ -442,8 +442,11 @@ async def walk(phone, rig, account, beside):
     await phone.look("04-waiting")
     # All it keeps is the way back, for the browser, under the link: the proof, the name and when.
     kept = await page.evaluate("[Object.keys(localStorage), localStorage.getItem('jam ' + location.pathname), sessionStorage.length]")
-    assert len(kept[0]) == 1 and kept[0][0].startswith("jam /jam/") and kept[2] == 0, kept
-    assert sorted(json.loads(kept[1])) == ["at", "name", "proof"] and json.loads(kept[1])["name"] == "Ottoline", sorted(json.loads(kept[1]))
+    # (A failure says how many and which fields, never what is in them: the proof is a way in.)
+    shape = (len(kept[0]), all(key.startswith("jam /jam/") for key in kept[0]), kept[2])
+    assert shape == (1, True, 0), f"kept: {shape[0]} entries, all under a link: {shape[1]}, {shape[2]} for the tab alone"
+    fields = sorted(json.loads(kept[1])) if kept[1] else []
+    assert fields == ["at", "name", "proof"] and json.loads(kept[1])["name"] == "Ottoline", f"kept fields: {fields}"
     assert await phone.context.cookies() == []
 
     # ----- Finding, adding, taking back.

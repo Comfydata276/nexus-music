@@ -1032,6 +1032,9 @@ export component StackPage inherits Rectangle {
     scroll := ScrollView {
         y: root.bar;
         height: parent.height - root.bar;
+        property <length> viewport-top: self.absolute-position.y;
+        init => { View.search-top = self.viewport-top; }
+        changed viewport-top => { View.search-top = self.viewport-top; }
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
         content-y <=> View.scroll-y;
@@ -1308,12 +1311,18 @@ export component StackPage inherits Rectangle {
                 }
             }
 
-            for shelf in View.shelves: ShelfView {
+            for shelf[index] in View.shelves: ShelfView {
                 shelf: shelf;
+                init => { if index == 0 { View.after-songs = self.y; } }
+                changed y => { if index == 0 { View.after-songs = self.y; } }
             }
 
             if !View.offers-first: OffersBlock {
                 ruled: true;
+                property <bool> first: View.shelves.length == 0;
+                init => { if self.first { View.after-songs = self.y; } }
+                changed first => { if self.first { View.after-songs = self.y; } }
+                changed y => { if self.first { View.after-songs = self.y; } }
             }
 
             if View.tail.length > 0 && (!View.outside-search || View.kind != 0): VerticalLayout {

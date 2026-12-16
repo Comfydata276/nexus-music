@@ -469,6 +469,10 @@ export component TopBar inherits Rectangle {
     out property <length> search-x: (self.width - self.search-width) / 2;
     // The search box has the keyboard, with a list under it or not.
     out property <bool> typing: search.has-focus;
+    public pure function contains-search(x: length, y: length) -> bool {
+        return search-box.visible && x >= search-box.x && x < search-box.x + search-box.width
+            && y >= search-box.y && y < search-box.y + search-box.height;
+    }
     function report() {
         App.titlebar-layout(self.height, self.nav-right, self.search-x, self.search-x + self.search-width, self.controls-left);
     }
@@ -511,7 +515,7 @@ export component TopBar inherits Rectangle {
         }
     }
 
-    Rectangle {
+    search-box := Rectangle {
         visible: root.in-use;
         x: root.search-x;
         y: (parent.height - self.height) / 2;
@@ -561,6 +565,8 @@ export component TopBar inherits Rectangle {
                     selection-foreground-color: white;
                     accessible-label: "Search";
                     edited => {
+                        Search.edited(self.text);
+                        Search.preview-wanted = true;
                         // Wait for a pause in typing before looking.
                         debounce.stop();
                         debounce.start();
@@ -584,7 +590,10 @@ export component TopBar inherits Rectangle {
                             Search.highlight = max(Search.highlight - 1, -1);
                             return accept;
                         }
-                        if Search.open && event.text == Key.Escape {
+                        if event.text == Key.Escape {
+                            debounce.stop();
+                            Search.dismissed();
+                            if !Search.open { return reject; }
                             Search.open = false;
                             return accept;
                         }
@@ -612,6 +621,7 @@ export component TopBar inherits Rectangle {
                     enabled: search.text != "";
                     label: "Clear search";
                     clicked => {
+                        debounce.stop();
                         App.search-text = "";
                         Search.preview("");
                         App.search("");
@@ -721,7 +731,7 @@ export component TopBar inherits Rectangle {
         running: false;
         triggered => {
             self.stop();
-            Search.preview(search.text);
+            if Search.preview-wanted { Search.preview(search.text); }
         }
     }
 }
@@ -811,7 +821,7 @@ export component SearchOverlay inherits Rectangle {
     TouchArea {
         y: 60px;
         height: parent.height - 60px;
-        clicked => { Search.open = false; }
+        clicked => { Search.dismissed(); Search.open = false; }
     }
 
     Rectangle {
@@ -833,6 +843,18 @@ export component SearchOverlay inherits Rectangle {
 
         rows := VerticalLayout {
             padding: 6px;
+
+            // Only a previously visible lyric popup waits open with no actions.
+            if Search.items.length == 0: HorizontalLayout {
+                padding-left: 10px;
+                height: 56px;
+                Text {
+                    text: "Looking for lyrics…";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
 
             for item[index] in Search.items: SuggestionRow {
                 item: item;

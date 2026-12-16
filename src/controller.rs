@@ -22,6 +22,7 @@ use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
 mod asked_for;
+pub(crate) mod lyric_search;
 pub(crate) mod jam;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
@@ -97,14 +98,60 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
 /// test process, so every such test shares this one, and they run one at a time.
 #[cfg(test)]
 pub(crate) mod test_loop {
+    use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
     use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
 
     pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
-    /// Where what is posted goes now: the test holding the loop.
+    // The shared proxy is called on the posting thread. A worker must keep the sender
+    // of the test that queued its job, even if the next test already has the proxy.
+    // Direct calls from Slint and threads outside Pool still use the shared proxy.
+    enum Target {
+        Direct,
+        Bound(Sender<Job>),
+        NoWindow,
+    }
+
+    thread_local! {
+        static TARGET: RefCell<Target> = const { RefCell::new(Target::Direct) };
+    }
+
+    fn within(target: Target, run: impl FnOnce()) {
+        struct Restore(Target);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TARGET.set(std::mem::replace(&mut self.0, Target::Direct));
+            }
+        }
+        let _restore = Restore(TARGET.replace(target));
+        run();
+    }
+
+    pub(crate) fn bind(job: impl FnOnce() + Send) -> impl FnOnce() + Send {
+        let target = TARGET.with_borrow(|target| match target {
+            Target::Bound(sender) => Target::Bound(sender.clone()),
+            _ => Target::NoWindow,
+        });
+        move || within(target, job)
+    }
+
+    // Only workers launched by this call can answer here. Disconnection means the
+    // last such worker has returned, even if it posted nothing.
+    pub(super) fn single_reply(ask: impl FnOnce()) -> Job {
+        let (sender, replies) = channel();
+        let until = Instant::now() + Duration::from_secs(10);
+        within(Target::Bound(sender), ask);
+        let reply = replies.recv_timeout(until.saturating_duration_since(Instant::now())).expect("the artist's answer");
+        assert!(matches!(replies.recv_timeout(until.saturating_duration_since(Instant::now())),
+            Err(RecvTimeoutError::Disconnected)), "expected just the artist's answer and its worker to finish");
+        reply
+    }
+
+    /// Where direct posts go now: the test holding the loop.
     static CURRENT: Mutex<Option<Sender<Job>>> = Mutex::new(None);
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     static PROXY_GIVEN: AtomicBool = AtomicBool::new(false);
@@ -129,8 +176,12 @@ pub(crate) mod test_loop {
         fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> { Ok(()) }
 
         fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
-            let current = CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            match current.as_ref() {
+            let sender = TARGET.with_borrow(|target| match target {
+                Target::Bound(sender) => Some(sender.clone()),
+                Target::NoWindow => None,
+                Target::Direct => CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+            });
+            match sender {
                 Some(sender) => sender.send(job).map_err(|_| slint::EventLoopError::EventLoopTerminated),
                 None => Err(slint::EventLoopError::EventLoopTerminated),
             }
@@ -144,18 +195,53 @@ pub(crate) mod test_loop {
         _turn: MutexGuard<'static, ()>,
     }
 
-    impl Drop for Loop {
-        fn drop(&mut self) {
+    impl Loop {
+        // Keep the first receiver as a witness to what arrived after its window left.
+        pub(super) fn next_window(&mut self) -> Receiver<Job> {
+            std::mem::replace(&mut self.jobs, install())
+        }
+
+        fn close(&self) {
+            TARGET.set(Target::Direct);
             *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
+
+        /// After the last assertion, keep the window and its fixtures alive until all
+        /// queued workers have finished posting. Leave the UI frozen as the test did.
+        pub(super) fn finish(&self) {
+            self.close();
+            Self::wait_for_workers(&self.jobs);
+        }
+
+        pub(super) fn wait_for_workers(jobs: &Receiver<Job>) {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "window workers still posting");
+                match jobs.recv_timeout(left) {
+                    Ok(_) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => panic!("window workers did not finish"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Loop {
+        fn drop(&mut self) { self.close(); }
     }
 
     pub(crate) fn take() -> Loop {
         let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         slint::platform::set_platform(Box::new(Platform)).unwrap();
+        Loop { jobs: install(), _turn: turn }
+    }
+
+    fn install() -> Receiver<Job> {
         let (sender, jobs) = channel();
+        TARGET.set(Target::Bound(sender.clone()));
         *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
-        Loop { jobs, _turn: turn }
+        jobs
     }
 
     /// For a test whose code posts to the window without holding the loop (the sign-in
@@ -520,8 +606,9 @@ pub struct Controller {
     /// The queue as `show_queue` last had it, from the song that plays: each song's id as a
     /// number, to see where the keyboard's song has gone (C101).
     pub queue_shown: RefCell<Vec<u64>>,
-    /// Delete was pressed on a row of it, and what it is without that song is not shown yet.
-    pub queue_deleted: Cell<bool>,
+    /// Delete was pressed on a row of it, and what it is without that song is not shown yet:
+    /// that song's number, as in `queue_shown` (C102: for that song only).
+    pub queue_deleted: Cell<Option<u64>>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
     /// Which rows of the song list on screen show each song, so one song's rows can be
@@ -634,6 +721,7 @@ pub struct Controller {
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
+    lyric_search: lyric_search::State,
     search_filter: Cell<usize>,
     search_filter_query: RefCell<String>,
     /// Songs kept on this PC as they're played, what fetches the next few ahead of time,
@@ -643,6 +731,8 @@ pub struct Controller {
     pub keep_ticks: Cell<u32>,
     pub keep_rounds: Cell<u32>,
     suggestions: RefCell<Vec<Suggestion>>,
+    // The existing journal counts only what ordinary search returned.
+    ordinary_suggestions: Cell<usize>,
     preview_count: Cell<u64>,
     /// The same count, where the search thread can see it: a search that is no longer the
     /// newest when its turn comes isn't run.
@@ -803,7 +893,7 @@ impl Controller {
             drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
             queue_shown: RefCell::default(),
-            queue_deleted: Cell::new(false),
+            queue_deleted: Cell::new(None),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
@@ -865,6 +955,7 @@ impl Controller {
             requests_check_ticks: Cell::new(0),
             batch_shown: RefCell::default(),
             search_whole: RefCell::new(None),
+            lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
             song_cache: crate::songcache::SongCache::new({
@@ -884,6 +975,7 @@ impl Controller {
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
             suggestions: RefCell::default(),
+            ordinary_suggestions: Cell::new(0),
             preview_count: Cell::new(0),
             preview_latest: Default::default(),
             library_timer: slint::Timer::default(),
@@ -3119,6 +3211,7 @@ impl Controller {
         self.preview_count.set(count);
         self.preview_latest.store(count, std::sync::atomic::Ordering::Relaxed);
         if query.is_empty() {
+            self.cancel_preview();
             return self.close_preview();
         }
         // A search beyond the library is likely to follow: have the connection ready for it.
@@ -3130,6 +3223,7 @@ impl Controller {
             post(move |ctl| {
                 if let (Some(found), true) = (found, ctl.preview_count.get() == count) {
                     ctl.show_preview(found);
+                    ctl.local_preview_ready();
                 }
             });
         };
@@ -3161,11 +3255,33 @@ impl Controller {
         let albums = found.albums.into_iter().map(Suggestion::Card);
         let songs = found.songs.into_iter().map(Suggestion::Song);
         // An artist who matches what was typed leads; otherwise the songs do.
-        let list: Vec<Suggestion> = if found.artist_first {
+        let mut list: Vec<Suggestion> = if found.artist_first {
             artists.chain(songs).chain(albums).collect()
         } else {
             songs.chain(artists.take(1)).chain(albums).collect()
         };
+        let search = self.ui.global::<ui::Search>();
+        let continuing = self.continuing_preview() && search.get_open();
+        let mut highlight = -1;
+        let mut same_slots = false;
+        if continuing {
+            // Keep surviving suggestions in their slots. A disappearing row
+            // must never hand its highlight to another result at that index.
+            let old = self.suggestions.borrow();
+            let same = |a: &Suggestion, b: &Suggestion| match (a, b) {
+                (Suggestion::Song(a), Suggestion::Song(b)) => a.id == b.id,
+                (Suggestion::Card(a), Suggestion::Card(b)) => a.kind == b.kind && a.id == b.id,
+                _ => false,
+            };
+            for (i, item) in old.iter().take(list.len()).enumerate() {
+                if let Some(j) = list.iter().position(|next| same(item, next)) { list.swap(i, j); }
+            }
+            if let Some(item) = old.get(search.get_highlight() as usize)
+                && let Some(i) = list.iter().position(|next| same(item, next)) {
+                highlight = i as i32;
+            }
+            same_slots = list.len() >= old.len() && old.iter().zip(&list).all(|(a, b)| same(a, b));
+        }
         let rows: Vec<ui::Suggestion> = list
             .iter()
             .map(|suggestion| match suggestion {
@@ -3189,10 +3305,12 @@ impl Controller {
                 },
             })
             .collect();
-        let search = self.ui.global::<ui::Search>();
-        search.set_highlight(-1);
-        search.set_open(!rows.is_empty());
-        search.set_items(ModelRc::new(VecModel::from(rows)));
+        search.set_highlight(highlight);
+        search.set_open(!rows.is_empty() || (continuing && self.has_lyric_preview()));
+        if !same_slots || !update_slots(&search.get_items(), &rows) {
+            search.set_items(ModelRc::new(VecModel::from(rows)));
+        }
+        self.ordinary_suggestions.set(list.len());
         *self.suggestions.borrow_mut() = list;
     }
 
@@ -3205,6 +3323,7 @@ impl Controller {
     /// A row of the preview was chosen: go to the artist or album, or play the song.
     fn open_suggestion(self: &Rc<Self>, index: usize) {
         let Some(suggestion) = self.suggestions.borrow().get(index).cloned() else { return };
+        self.cancel_preview();
         self.close_preview();
         // The keyboard goes back to the player's shortcuts.
         let app = self.ui.global::<ui::App>();
@@ -3213,7 +3332,7 @@ impl Controller {
         if !query.trim().is_empty() {
             crate::journal::begin_search(&query, false);
             crate::journal::search_results(
-                crate::journal::search_ticket(&query), self.suggestions.borrow().len(), None,
+                crate::journal::search_ticket(&query), self.ordinary_suggestions.get(), None,
             );
         }
         match suggestion {
@@ -3224,6 +3343,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.clear_lyrics();
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);
         self.link_let_go();
@@ -3651,6 +3771,7 @@ impl Controller {
         };
         app.set_can_go_back(index > 0);
         app.set_can_go_forward(index + 1 < len);
+        self.lyrics_route(&route);
         app.set_route(route.key().into());
         self.show_submissions(Some(&route));
         app.set_page(route.page());
@@ -4037,7 +4158,8 @@ impl Controller {
                     self.search_filter.set(0);
                     self.search_filter_query.replace(query);
                 }
-                let shown = pages::search_view(&data, self.search_filter.get());
+                let mut shown = pages::search_view(&data, self.search_filter.get());
+                self.project_lyrics(&data, &mut shown);
                 self.search_whole.replace(Some(data));
                 show_chips(&view, &pages::SEARCH_FILTERS);
                 view.set_kind(self.search_filter.get() as i32);
@@ -4229,6 +4351,7 @@ impl Controller {
         }
         self.grid_loading.set(false);
         let old_map = std::mem::take(&mut self.track_view.borrow_mut().map);
+        let marks_changed = self.page.borrow().lyric_matches != data.lyric_matches;
         let old = std::mem::replace(&mut *self.page.borrow_mut(), data);
         if !same_tracks {
             // A change to the list on screen draws only the rows it changes, where they are
@@ -4243,6 +4366,9 @@ impl Controller {
             self.sync_track_view();
         }
 
+        if marks_changed {
+            self.sync_lyric_marks();
+        }
         view.set_error("".into());
         view.set_loading(false);
         if !anchored {
@@ -4912,6 +5038,10 @@ impl Controller {
         ROWS_MADE.with(|made| made.set(made.get() + 1));
         let song = &data.songs[i];
         let mut row = self.track_row(song);
+        if let Some(line) = data.lyric_matches.get(&song.id) {
+            row.lyric_match = true;
+            row.lyric_line = line.as_str().into();
+        }
         row.added = match data.song_notes.get(i) {
             Some(note) => note.as_str().into(),
             None => crate::added::date_label(self.page_added.borrow().get(i).copied().unwrap_or(0)).into(),
@@ -4924,6 +5054,8 @@ impl Controller {
 
     pub fn track_row(&self, song: &Song) -> ui::Track {
         ui::Track {
+            lyric_match: false,
+            lyric_line: SharedString::default(),
             id: song.id.as_str().into(),
             title: song.title.as_str().into(),
             artist: song.artist_label().into(),
@@ -5045,13 +5177,13 @@ impl Controller {
     /// If the playlist the queue is playing from has gained or lost songs (added from another
     /// page, or on another device), fetches it so the queue can follow.
     fn follow_playing_playlist(self: &Rc<Self>) {
-        let (key, known) = {
+        let (key, known, knows) = {
             let pb = self.playback.borrow();
-            (pb.source.clone(), pb.source_list.len())
+            (pb.source.clone(), pb.source_list.len(), pb.knows_its_list())
         };
         let Some(id) = key.strip_prefix("playlist:").map(str::to_string) else { return };
         // The page on screen looks after itself (see `reload_changed_playlist`).
-        if known == 0 || self.current_route() == Some(Route::Playlist(id.clone())) {
+        if !knows || self.current_route() == Some(Route::Playlist(id.clone())) {
             return;
         }
         let listed = self.playlists.borrow().iter().find(|p| p.id == id).map(|p| p.song_count as usize);
@@ -5359,6 +5491,15 @@ impl Controller {
             with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else { ctl.undo_last() });
         });
         let search = self.ui.global::<ui::Search>();
+        search.on_edited(|text| {
+            with(|ctl| ctl.edit_lyrics(&text));
+        });
+        search.on_left_box(|| {
+            with(|ctl| ctl.leave_lyric_preview());
+        });
+        search.on_dismissed(|| {
+            with(|ctl| ctl.cancel_preview());
+        });
         search.on_preview(|text| {
             with(|ctl| ctl.search_preview(&text));
         });
@@ -5385,11 +5526,14 @@ impl Controller {
                         crate::journal::begin_search(&query, crate::requests::current().is_some());
                     }
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
+                        // Navigation to the current route is a no-op.
+                        ctl.resubmit_lyrics(&query);
                         if let Some(data) = ctl.search_whole.borrow().as_ref() {
                             note_search_results(crate::journal::search_ticket(&query), data);
                         }
                     }
                 }
+                if query.is_empty() { ctl.cancel_preview(); }
                 if !query.is_empty() || on_search {
                     ctl.navigate(Route::Search(query));
                 }
@@ -6732,6 +6876,45 @@ mod artist_revisit {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    #[test]
+    fn an_album_answer_posted_during_the_next_window_goes_only_to_its_own_loop() {
+        use std::sync::{Mutex, mpsc::{channel, TryRecvError}};
+
+        let mut events = test_loop::take();
+        let (asked, started) = channel();
+        let (answer, wait) = channel();
+        let wait = Mutex::new(wait);
+        let server = fake::server(move |target, _, stream| {
+            if target.starts_with("/rest/getAlbum?") {
+                asked.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+                fake::ok(stream, r#""album":{"id":"other","name":"Late record"}"#);
+            } else {
+                fake::ok(stream, "");
+            }
+        });
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("late-album")));
+        let first = Controller::test_window(Paths::in_dir(&folder));
+        first.set_test_client(Client::new(&server, "fixture", "fixture"));
+        first.navigate(Route::Album("other".into()));
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        first.release_test_window();
+        let old = events.next_window();
+        let next = Controller::test_window(Paths::in_dir(&folder.join("next")));
+        answer.send(()).unwrap();
+        let paint = old.recv_timeout(Duration::from_secs(10)).expect("the first window's Album paint");
+        test_loop::Loop::wait_for_workers(&old);
+        assert!(matches!(events.jobs.try_recv(), Err(TryRecvError::Empty)), "a post crossed windows");
+        next.release_test_window();
+        first.install_test_window();
+        paint();
+        assert_eq!(first.page.borrow().title, "Late record");
+        events.finish();
+        first.release_test_window();
+        drop((next, first));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// C98, round 1: the person left the artist's page while the artist was asked of the music
     /// server. The answer draws nothing where they are now, and keeps nothing.
     fn the_artists_answer_comes_after_going_to(to: Route) {
@@ -6757,8 +6940,7 @@ mod artist_revisit {
             ..Default::default()
         }, 0.);
         let before = ctl.page.borrow().clone();
-        ctl.look_for_arrived_albums();
-        let late = event_loop.jobs.recv_timeout(Duration::from_secs(10)).expect("the artist's answer");
+        let late = test_loop::single_reply(|| ctl.look_for_arrived_albums());
         ctl.navigate(to.clone());
         let view = ctl.ui.global::<ui::View>();
         let (loading, list) = (view.get_loading(), ctl.track_view.borrow().key.clone());
@@ -6769,6 +6951,7 @@ mod artist_revisit {
         assert!(ctl.search_whole.borrow().is_none(), "{to:?}: an artist is nothing a search found");
         assert_eq!(ctl.track_view.borrow().key, list, "{to:?}");
         assert!(!ctl.cache.borrow().contains_key(&artist.cache_key()), "{to:?}");
+        event_loop.finish();
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
@@ -6864,6 +7047,7 @@ mod artist_revisit {
             let job = event_loop.jobs.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("new artist page");
             job();
         }
+        event_loop.finish();
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
