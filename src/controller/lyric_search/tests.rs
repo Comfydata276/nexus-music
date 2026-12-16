@@ -263,3 +263,32 @@ fn lyric_search_navigation_retires_the_highlighted_popup_after_a_press() {
         assert_eq!(search.get_highlight(), -1);
     });
 }
+
+#[test]
+fn lyric_search_refresh_keeps_only_surviving_song_targets() {
+    in_window(|ctl| {
+        let query = "blue lantern";
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search(query.into()), scroll: 0.0 });
+        for removed_cursor in [false, true] {
+            let mut page = lookup(query, crate::search::numbered().unwrap().0);
+            page.matches = Some(found());
+            page.visible = true;
+            ctl.lyric_search.page.replace(Some(page));
+            ctl.apply_page(PageData { songs: ["a", "b", "c", "d"].map(song).to_vec(), ..Default::default() }, 0.0);
+            assert_eq!(ctl.tracks_model.row_count(), 6);
+            ctl.track_clicked(4, false, false);
+            ctl.track_clicked(1, true, false);
+            ctl.track_clicked(2, true, true);
+            if removed_cursor { ctl.track_clicked(5, true, false); }
+            crate::search::set_current(Some(crate::search::Index::new(library())));
+            ctl.discard_stale_lyrics();
+            assert_eq!(ctl.tracks_model.row_count(), 4);
+            assert_eq!(*ctl.selection.borrow(), [1, 2].into());
+            assert_eq!(ctl.selection_anchor.get(), (!removed_cursor).then_some(1));
+            assert_eq!(ctl.selection_cursor.get(), (!removed_cursor).then_some(2));
+            assert!(ctl.tracks_model.row_data(2).unwrap().selected);
+            ctl.move_selection(1, false);
+            assert_eq!(ctl.selection_cursor.get(), Some(if removed_cursor { 0 } else { 3 }));
+        }
+    });
+}

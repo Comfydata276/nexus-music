@@ -333,7 +333,18 @@ impl Controller {
             let Some(old) = state.page.take() else { return };
             if old.visible && old.ticket.words == *self.search_filter_query.borrow()
                 && self.current_route() == Some(Route::Search(old.ticket.words.clone())) {
+                // A shorter track list resets the keyboard and selection. Follow
+                // only the chosen songs that are still in the ordinary results.
+                let ids: Vec<_> = self.tracks_model.iter().map(|row| row.id).collect();
+                let selected = self.selection.borrow().clone();
+                let anchor = self.selection_anchor.get();
+                let cursor = self.selection_cursor.get();
                 self.redraw_lyrics();
+                let places: HashMap<_, _> = self.tracks_model.iter().enumerate().map(|(i, row)| (row.id, i)).collect();
+                let place = |i: usize| places.get(ids.get(i)?).copied();
+                self.set_selection(selected.into_iter().filter_map(place).collect());
+                self.selection_anchor.set(anchor.and_then(place));
+                self.set_cursor_row(cursor.and_then(place), false);
             }
         }
     }
