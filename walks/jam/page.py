@@ -5,6 +5,7 @@ complains of nothing (the policy, the digests).
 
     PYTHONPATH=<playwright> python3 walks/jam/page.py --chromium <binary> [--port 8313] [--image …] [--shots <folder>] [--crossed]
     Add --scripted to check the PC's replies offline and exercise all four size/colour pairs with a local guest socket fixture.
+    Use --review forgotten for a real forgotten picker (allow eight minutes), or --review rules for waiting and Clear.
     Add --before <commit> to measure the same stall on that page before walking the current one."""
 import argparse
 import asyncio
@@ -176,7 +177,7 @@ async def stall(phone, before, with_add=False):
         assert await page.locator("#skip").is_enabled()
 
 
-async def scripted(phone, before=None):
+async def scripted(phone, before=None, busy=False):
     root = Path(__file__).resolve().parents[2]
 
     def source(file):
@@ -200,6 +201,8 @@ async def scripted(phone, before=None):
     async def prepare(page):
         await page.route("**/*", intercept)
         await page.add_init_script(script=SOCKET)
+        if busy:
+            await page.clock.install()
 
     await phone.open(link, prepare)
     page = phone.page
@@ -251,6 +254,57 @@ async def scripted(phone, before=None):
     assert await receive("join") == dict(name="Ottoline", terms=1)
     await tell(welcome=dict(participant=1, name="Ottoline", proof=fresh(32), run=run, generation=1, next=number,
                             next_search=1, picks_max=5, terms=1))
+    if busy:
+        # The proposed relay rule, separately from the real server walk. The PC
+        # expires an unstarted request. The guest receives busy with no new word.
+        host = PageHost(None, None)
+        host.run, host.steer, host.revision = run, True, view["revision"]
+        requests = queue[1:3]
+        host.replace([{k: v for k, v in row.items() if k != "name"} for row in requests])
+        host.view()
+        await publish(state="waiting", now=None, queue=requests)
+
+        async def expired(kind):
+            nonlocal number
+            got = await receive("steer")
+            fields = dict(song=None) if kind == "play" else dict(entry=requests[1]["entry"])
+            assert got == dict(n=number, run=run, generation=1, revision=host.revision, do={kind: fields})
+            word, reply = host.answer(dict(op=number, change=got["do"], revision=got["revision"],
+                                           clock=host.clock() - 5001, since_ms=0, within_ms=5000))
+            assert word == "refused" and reply["why"] == "expired" and reply["view"]["now"] is None
+            await publish()
+            await tell(result=dict(n=number, outcome="busy"))
+            number += 1
+
+        for kind in ("play", "jump"):
+            if kind == "play":
+                await page.locator("#play").click()
+            else:
+                await menu(page.locator("#picks li").nth(1))
+                await phone.press("Play now")
+            for attempt in range(6):
+                await phone.shown("Playing…")
+                await expired(kind)
+                if attempt < 5:
+                    await page.clock.run_for(11_000)
+            await phone.says("That didn't go through. Try again.")
+            assert not await page.locator("#working").text_content()
+            await phone.shown("Waiting for the first song")
+            await phone.look("56-busy-" + kind, whole=True)
+            await page.clock.run_for(11_000)
+            assert await page.evaluate("standIn.sent.length") == sent
+        await page.locator("#play").click()
+        await expired("play")
+        await publish(queue=list(reversed(requests)))
+        await phone.says("The queue changed. Have another look.")
+        await page.clock.run_for(4_000)
+        assert await page.evaluate("standIn.sent.length") == sent
+        assert not await page.locator("#working").text_content()
+        await phone.look("57-new-first", whole=True)
+        assert phone.calls == [link] and not phone.said
+        await phone.context.close()
+        print(f"PASS  {phone.size} scripted expired to busy, Play and Jump six attempts each, new first stops Play")
+        return
     await publish()
     await tell(cover=dict(song=song, pixels=colours()))
     if before:
@@ -411,6 +465,9 @@ class PageHost(Host):
         super().__init__(front, who)
         self.steer, self.shuffle, self.repeat = False, False, "off"
         self.stopped = set()  # Visible requests held in the host's stopped queue.
+        self.history = {}
+        self.hold_starts = False
+        self.starts = []
         self.replace([])
 
     def replace(self, entries):
@@ -425,11 +482,15 @@ class PageHost(Host):
                  for row in self.queue if row["by"] is not None]
         if self.state == "waiting":
             assert len(self.queue) == len(picks) <= 40
+        self.history[self.revision] = {p["pick"] for p in picks} if self.state == "waiting" else None
+        if len(self.history) > 256:
+            del self.history[next(iter(self.history))]
         return dict(view, picks=picks, queue=self.queue[:100], more=max(0, len(self.queue) - 100),
                     steer=self.steer, shuffle=self.shuffle, repeat=self.repeat)
 
     def begin(self, row):
         self.queue.remove(row)
+        self.stopped.discard(row["entry"])
         self.state = "playing"
         self.now = dict(song=row["entry"], by=row["by"], title=row["title"], artist=row["artist"],
                         sounding=True, position_ms=0, duration_ms=200000, age_ms=0)
@@ -443,6 +504,8 @@ class PageHost(Host):
         def refuse(why):
             return "refused", dict(reply, why=why, view=self.view())
 
+        if "within_ms" in said and self.clock() >= self.deadline(said):
+            return refuse("expired")
         if not self.steer and (steer or fields.get("next")):
             return refuse("not_allowed")
         if steer and not self.replaced <= revision <= self.revision:
@@ -486,9 +549,15 @@ class PageHost(Host):
                     assert row["by"] == said["participant"]
                     pick = entry
                 self.queue.remove(row)
+                self.stopped.discard(entry)
         elif kind == "clear":
             assert fields == {}
-            self.queue = [row for row in self.queue if self.first[row["entry"]] > revision]
+            if revision not in self.history:
+                return refuse("changed")
+            waiting = self.history[revision]
+            self.queue = [row for row in self.queue if (row["entry"] not in waiting if waiting is not None
+                                                         else self.first[row["entry"]] > revision)]
+            self.stopped.intersection_update(row["entry"] for row in self.queue)
         elif kind in ("play", "pause"):
             if self.now:
                 self.now["sounding"] = kind == "play"
@@ -511,7 +580,16 @@ class PageHost(Host):
             raise AssertionError("unexpected apply kind")
         return "applied", dict(reply, pick=pick, view=self.view())
 
+    @staticmethod
+    def deadline(said):
+        return said["clock"] + said["since_ms"] + said["within_ms"]
+
     async def apply(self, said):
+        # Keep reading the host line while the player is starting. The walk calls
+        # answer only when the player begins or its own deadline has passed.
+        if self.hold_starts and self.state == "waiting" and self.queue and ("play" in said["change"] or "jump" in said["change"]):
+            self.starts.append(said)
+            return
         word, reply = self.answer(said)
         await self.say(word, **reply)
 
@@ -594,6 +672,23 @@ def check_host():
     chosen = waiting["queue"][0]["entry"]
     host.stopped.add(chosen)
     assert change("jump", dict(entry=chosen))["now"]["song"] == chosen
+    old = host.revision
+    for _ in range(256):
+        host.view()
+    change("clear", {}, revision=old, why="changed")
+    hidden = dict(entry=fresh(), by=None, title=TITLES[3], artist=ARTIST)
+    host.queue.append(hidden)
+    host.view()
+    host.state, host.now, host.queue = "waiting", None, []
+    shown = change("add", add)
+    host.stopped.add(shown["queue"][0]["entry"])
+    host.queue.append(hidden)
+    host.state = "playing"
+    host.now = now
+    host.view()
+    assert change("clear", {}, revision=shown["revision"])["queue"] == [hidden]
+    assert not host.stopped
+    assert change("clear", {})["queue"] == []
     host.state, host.now = "radio", None
     change("add", add, why="radio")
     change("play", dict(song=None))
@@ -609,6 +704,8 @@ async def scripted_walk(play, asked):
     check_host()
     browser = await play.chromium.launch(executable_path=asked.chromium, args=["--no-sandbox"])
     try:
+        for scheme in SIZES:
+            await asyncio.wait_for(scripted(Phone(browser, scheme, asked.shots, [], []), busy=True), timeout=45)
         for size in SIZES.values():
             for scheme in SIZES:
                 if asked.before:
@@ -886,12 +983,388 @@ async def walk(phone, rig, account, beside):
     await phone.context.close()
 
 
+class ReviewPhone(Phone):
+    """Observe only action numbers, outcome words and revisions. Never log the way back."""
+
+    def listen(self, line):
+        super().listen(line)
+
+        def record(raw):
+            frame = json.loads(raw)
+            if "steer" in frame:
+                sent = frame["steer"]
+                self.trace(f"steer n={sent['n']} revision={sent['revision']} {next(iter(sent['do']))}")
+            elif "result" in frame:
+                reply = frame["result"]
+                self.trace(f"result n={reply['n']} {reply['outcome']}")
+            elif "read" in frame:
+                self.trace("read " + json.dumps(frame["read"]))
+
+        line.on("framesent", record)
+        line.on("framereceived", record)
+
+    async def press_for(self, kind, index=0):
+        start = len(self.sent)
+        if kind in ("move", "jump", "remove"):
+            row = self.page.locator("#picks li").nth(index)
+            await row.locator(".options").click()
+            label = {"move": "Move up", "jump": "Play now", "remove": "Remove"}[kind]
+            await row.get_by_role("button", name=label, exact=True).click()
+        elif kind == "clear":
+            await self.press("Clear queue")
+            await self.page.get_by_role("button", name="Clear", exact=True).click()
+        else:
+            await self.page.locator("#" + kind).click()
+        steer = await self.next_steer(start)
+        assert kind in steer["do"]
+        return steer["n"]
+
+    async def next_steer(self, start):
+        return await until("press sent", lambda: next((m["steer"] for m in self.sent[start:] if "steer" in m), None))
+
+    async def outcome(self, n, *words):
+        def seen():
+            return [m["result"]["outcome"] for m in self.told if m.get("result", {}).get("n") == n]
+        await until(f"result {n} {words}", lambda: len(seen()) >= len(words))
+        assert seen() == list(words), (n, seen(), words)
+
+    async def waiting(self, progress):
+        await self.so("progress line", f"document.getElementById('working').textContent === {json.dumps(progress)}")
+        assert not await self.page.locator("#song").is_visible()
+        assert await self.page.locator("#state").inner_text() == "Waiting for the first song"
+        self.trace(f"screen {progress!r} / Waiting for the first song")
+
+    async def hold_views(self):
+        # Leave the live socket, beat and results alone. Delay rendering only the
+        # incoming views, as on a stale phone. Deliver the newest on release.
+        return await self.page.evaluate("""() => {
+            const line = socket, receive = line.onmessage;
+            let latest;
+            line.onmessage = e => { if (JSON.parse(e.data).view) latest = e; else receive(e); };
+            window.releaseViews = () => { line.onmessage = receive; if (latest) receive(latest); };
+            return view.revision;
+        }""")
+
+    async def received(self, revision):
+        await until("view on socket", lambda: any(m.get("view", {}).get("revision") == revision for m in self.told))
+
+
+async def review(phone, rig, account):
+    host = PageHost(rig.front, account)
+    host.hold_starts = host.steer = host.mute = True
+    other = ReviewPhone(phone.browser, phone.scheme, phone.shots, phone.said, phone.calls)
+    started = time.monotonic()
+
+    def trace(text):
+        print(f"{phone.size[0]} +{time.monotonic() - started:.3f}s {text}")
+
+    phone.trace = lambda t: trace("Nell " + t)
+    other.trace = lambda t: trace("Bram " + t)
+    await host.open()
+    await host.start()
+    for person, name in ((phone, "Nell"), (other, "Bram")):
+        await person.open(host.link)
+        await person.join(name)
+        await person.says("You're in as")
+    by = next(m["welcome"]["participant"] for m in phone.told if "welcome" in m)
+
+    def request(i):
+        return dict(entry=fresh(), by=by, title=TITLES[i], artist=ARTIST)
+
+    async def publish_waiting(delay):
+        # A delayed publish makes the actual PC deadline earlier than the server's.
+        view = host.view()
+        await asyncio.sleep(delay)
+        await host.say("publish", run=host.run, grant=host.grant, view=view)
+        for person in (phone, other):
+            await person.so("waiting view", f"view.revision === {host.revision} && view.state === 'waiting'")
+
+    async def reset(delay=0, count=2):
+        host.state, host.now = "waiting", None
+        host.replace([request(i) for i in range(1, count + 1)])
+        host.stopped = {row["entry"] for row in host.queue}
+        await publish_waiting(delay)
+
+    async def start(person, kind):
+        n = await person.press_for(kind, 1)
+        await person.waiting("Playing…")
+        return n
+
+    async def pending(kind):
+        await until("PC asked to begin", lambda: host.starts)
+        said = host.starts.pop(0)
+        assert kind in said["change"] and said["mode"] == "waiting"
+        trace(f"apply op={said['op']} {kind} revision={said['revision']} within_ms={said['within_ms']}")
+        return said
+
+    async def finish(said, expire=False, late=None):
+        if expire:
+            await asyncio.sleep(max(0, (host.deadline(said) - host.clock()) / 1000))
+        word, reply = host.answer(said)
+        if expire:
+            assert word == "refused" and reply["why"] == "expired" and host.now is None
+        else:
+            assert word == "applied" and host.now and host.now["sounding"]
+        if late:
+            person, n = late
+            await person.outcome(n, "unknown")
+            await person.says("didn't say whether that was done")
+            await person.waiting("")
+            await person.look(f"44-unknown-{said['op']}", whole=True)
+            await asyncio.sleep(.4)
+        trace(f"PC {word} op={said['op']} {reply.get('why', '')} view={reply['view']['state']}")
+        await host.say(word, **reply)
+
+    async def playing(person, n, index, *prior):
+        await person.outcome(n, *prior, "done")
+        await person.page.locator("#told").filter(has_text=TITLES[index]).wait_for()
+        await person.so("no progress left", "!document.getElementById('working').textContent")
+        assert "didn't say" not in await person.page.locator("#said").inner_text()
+
+    try:
+        trace("quick Play of the first stopped request")
+        await reset()
+        n = await start(phone, "play")
+        first = await pending("play")
+        await asyncio.sleep(.35)
+        await finish(first)
+        await playing(phone, n, 1)
+
+        trace("slow Jump and another guest's Remove")
+        await reset()
+        n = await start(phone, "jump")
+        first = await pending("jump")
+        before = host.applies
+        second = await other.press_for("remove")
+        await other.waiting("Removing…")
+        await phone.look("41-starting", whole=True)
+        await other.look("42-behind", whole=True)
+        await asyncio.sleep(3.4)
+        assert host.applies == before and len(host.queue) == 2
+        await finish(first)
+        await playing(phone, n, 2)
+        await other.outcome(second, "removed")
+        sent = next(value for word, value in reversed(host.told) if word == "apply")
+        assert "remove" in sent["change"] and sent["mode"] == "playing" and not host.queue
+        trace(f"queued Remove reached PC op={sent['op']} mode=playing within_ms={sent['within_ms']}")
+        await other.page.locator("#picks li").first.wait_for(state="detached")
+        await other.look("43-after-start", whole=True)
+
+        trace("both starts time out, PC answers delayed until after unknown")
+        await reset()
+        n = await start(phone, "play")
+        first = await pending("play")
+        await asyncio.sleep(1.4)
+        second = await start(other, "jump")
+        await finish(first, expire=True, late=(phone, n))
+        await phone.outcome(n, "unknown", "changed")
+        await phone.says("The queue changed. Have another look.")
+        await phone.look("45-late-refusal", whole=True)
+        behind = await pending("jump")
+        assert behind["within_ms"] < first["within_ms"]
+        await finish(behind, expire=True, late=(other, second))
+        await other.outcome(second, "unknown", "changed")
+        await other.says("The queue changed. Have another look.")
+        await other.look("46-behind-expired", whole=True)
+        await asyncio.sleep(2.6)
+        for person, number in ((phone, n), (other, second)):
+            assert [s["steer"]["n"] for s in person.sent if "steer" in s][-1] == number
+
+        trace("expiry before unknown, automatic retry")
+        await reset(.8)
+        n = await start(phone, "play")
+        first = await pending("play")
+        sent_count = len(phone.sent)
+        await finish(first, expire=True)
+        await phone.outcome(n, "changed")
+        await phone.waiting("Playing…")
+        await phone.look("47-retrying", whole=True)
+        retry = await phone.next_steer(sent_count)
+        assert retry["n"] == n + 1 and retry["revision"] == host.revision
+        await finish(await pending("play"))
+        await playing(phone, retry["n"], 1)
+
+        trace("late success after unknown")
+        await reset()
+        n = await start(other, "jump")
+        first = await pending("jump")
+        await asyncio.sleep(3.8)
+        await finish(first, late=(other, n))
+        await playing(other, n, 2, "unknown")
+        await other.look("48-late-success", whole=True)
+
+        trace("second browser's Remove expires in the server queue")
+        await reset(count=5)
+        # Three other guests ahead of Bram exhaust the three applies per second
+        # just before his own five seconds end. Nothing is sent to the PC for him.
+        guests = [await Guest(rig.front, host.link).join(name) for name in ("Pip", "Ivy", "Kit")]
+        try:
+            n = await start(phone, "play")
+            first = await pending("play")
+            before = host.applies
+            for person, row in zip(guests, host.queue[2:]):
+                await person.change("steer", revision=host.revision, do={"remove": {"entry": row["entry"]}})
+            await asyncio.sleep(.06)
+            second = await other.press_for("remove", 1)
+            sent_count = len(other.sent)
+            await other.waiting("Removing…")
+            await asyncio.sleep(max(0, (host.deadline(first) - host.clock() - 300) / 1000))
+            await finish(first)
+            await playing(phone, n, 1)
+            for person in guests:
+                assert await person.outcome(1) == "removed"
+            await other.outcome(second, "busy")
+            assert host.applies == before + 3 and len(host.queue) == 1
+            await other.look("54-behind-busy", whole=True)
+            retry = await other.next_steer(sent_count)
+            assert retry["n"] == second + 1 and "remove" in retry["do"]
+            await other.outcome(retry["n"], "removed")
+            assert not host.queue
+        finally:
+            for person in guests:
+                person.close()
+
+        trace("a Play that never begins, all six refusals before unknown")
+        await reset(.8)
+        n = await start(phone, "play")
+        for attempt in range(6):
+            await finish(await pending("play"), expire=True)
+            await phone.outcome(n + attempt, "changed")
+            if attempt < 5:
+                await phone.waiting("Playing…")
+                await publish_waiting(.8)
+        await phone.says("That didn't go through. Try again.")
+        await phone.waiting("")
+        await phone.look("55-play-failed", whole=True)
+        await review_queue(phone, other, host, reset, request, trace)
+    finally:
+        for person in (phone, other):
+            await person.context.close()
+        host.close()
+
+
+async def review_queue(phone, other, host, reset, request, trace):
+    changed = "The queue changed. Have another look."
+    trace("stale mode buttons while waiting")
+    for person, kind in ((phone, "shuffle"), (other, "repeat")):
+        await host.play()
+        await person.so("enabled mode", f"!document.getElementById('{kind}').disabled")
+        pressed = await person.hold_views()
+        host.state, host.now = "waiting", None
+        await host.publish()
+        await person.received(host.revision)
+        applies = host.applies
+        n = await person.press_for(kind)
+        await person.outcome(n, "changed")
+        assert host.applies == applies and pressed < host.revision
+        control = person.page.locator("#" + kind)
+        assert await control.get_attribute("aria-pressed") == "false"
+        await person.page.evaluate("releaseViews()")
+        await person.says(changed)
+        assert await control.is_disabled() and await control.inner_text() == kind.capitalize() + " off"
+        await person.look("49-" + kind, whole=True)
+
+    trace("stopped Move, Remove")
+    await reset()
+    moved = host.queue[1]
+    n = await phone.press_for("move", 1)
+    await phone.outcome(n, "changed")
+    await phone.waiting("Moving…")
+    assert host.queue[1] is moved
+    await phone.look("50-stopped-move", whole=True)
+    second = await other.press_for("remove", 1)
+    await other.outcome(second, "removed")
+    await phone.says(changed)
+    assert moved["entry"] not in host.stopped and moved not in host.queue
+    await phone.look("51-removed", whole=True)
+
+    trace("Clear confirmed on a waiting view after playback resumes")
+    private = dict(entry=fresh(), by=None, title="Fern Hill", artist=ARTIST)
+    host.queue.append(private)
+    await host.play()
+    host.queue.remove(private)
+    host.state, host.now = "waiting", None
+    await host.publish()
+    await phone.so("one waiting request", f"view.revision === {host.revision} && view.queue.length === 1")
+    pressed = await phone.hold_views()
+    newer = request(4)
+    host.queue.extend([private, newer])
+    await host.play()
+    await phone.received(host.revision)
+    n = await phone.press_for("clear")
+    await phone.outcome(n, "cleared")
+    assert host.queue == [private, newer] and not host.stopped
+    clear = next(value for word, value in reversed(host.told) if word == "apply")
+    assert clear["revision"] == pressed and clear["change"] == {"clear": {}}
+    await phone.page.evaluate("releaseViews()")
+    await phone.says("Queue cleared.")
+    await phone.so("host song and later request", "view.queue.length === 2 && view.queue[0].by === null")
+    await phone.look("52-waiting-clear", whole=True)
+
+    trace("aging the confirming phone's view with 256 real host publishes")
+    pressed = await other.hold_views()
+    assert pressed == host.revision
+    for _ in range(256):
+        await asyncio.sleep(.52)
+        await host.publish()
+    await other.received(host.revision)
+    assert host.revision - pressed == 256
+    n = await other.press_for("clear")
+    await other.outcome(n, "changed")
+    await other.page.evaluate("releaseViews()")
+    await other.says(changed)
+    clear = next(value for word, value in reversed(host.told) if word == "apply")
+    assert clear["revision"] == pressed and clear["change"] == {"clear": {}}
+    assert host.queue == [private, newer]
+    await other.look("53-stale-clear", whole=True)
+    await host.ask("end", "done", run=host.run, record=None, last=None)
+    trace("PASS  starts, both expiry orders, stale modes, stopped requests, both Clear limits")
+
+
+async def forgotten(phones, rig, account):
+    """Let the real server forget an old credit, then bring back the request beyond row 100."""
+    host = PageHost(rig.front, account)
+    host.steer = True
+    await host.open()
+    await host.start()
+    await host.play()
+    for i in range(257):
+        if i and i % 38 == 0:
+            print(f"  {i} places given back, waiting for the next minute of joins")
+            await asyncio.sleep(61)
+        guest = await Guest(rig.front, host.link).join(f"Wren {i + 1}")
+        if not i:
+            first = guest.me
+        await guest.line.send({"leave": {}})
+        await until("guest left", lambda: guest.closed)
+        guest.close()
+    host.queue = [dict(entry=fresh(), by=None, title=f"Fern {i + 1}", artist=ARTIST) for i in range(100)]
+    host.queue.append(dict(entry=fresh(), by=first, title="Coast Road", artist=ARTIST))
+    await host.publish()
+    for phone in phones:
+        await phone.open(host.link)
+        await phone.join("Nell")
+        await phone.says("You're in as")
+        row = phone.page.locator("#later li")
+        await row.scroll_into_view_if_needed()
+        credit, = next(m["view"]["later"] for m in reversed(phone.told) if "view" in m)
+        assert credit["by"] == first and credit["name"] is None
+        assert await row.locator(".gone").inner_text() == "Someone who left"
+        assert "null" not in await row.inner_text() and not await row.get_by_text("Take back").is_visible()
+        await phone.look("40-forgotten")
+        print(f"PASS  {phone.size} view.later[0] by={first}, name=null, Someone who left, no Take back")
+        await phone.context.close()
+    await host.ask("end", "done", run=host.run, record=None, last=None)
+    host.close()
+
+
 async def main():
     from playwright.async_api import async_playwright
     words = argparse.ArgumentParser(description=__doc__)
     words.add_argument("--chromium", required=True)
     words.add_argument("--port", type=int, default=8313)
     words.add_argument("--image", default="")
+    words.add_argument("--review", choices=("forgotten", "rules"))
     words.add_argument("--shots", default="")
     words.add_argument("--crossed", action="store_true", help="the other pairing: 412x915 light and 360x640 dark")
     words.add_argument("--scripted", action="store_true", help="offline PC checks and stand-in guest socket, all sizes and schemes, no servers")
@@ -914,13 +1387,24 @@ async def main():
         async with async_playwright() as play:
             browser = await play.chromium.launch(executable_path=asked.chromium, args=[
                 f"--host-resolver-rules=MAP {rig.front.host} 127.0.0.1, EXCLUDE localhost", "--no-sandbox"])
-            for number, scheme in enumerate(SIZES):
-                await walk(Phone(browser, scheme, asked.shots, said, calls), rig, accounts[number], number == 0)
+            device = ReviewPhone if asked.review == "rules" else Phone
+            phones = [device(browser, scheme, asked.shots, said, calls) for scheme in SIZES]
+            if asked.review == "forgotten":
+                await asyncio.wait_for(forgotten(phones, rig, accounts[0]), timeout=540)
+            elif asked.review == "rules":
+                await asyncio.wait_for(asyncio.gather(*(review(phone, rig, account)
+                                                        for phone, account in zip(phones, accounts))), timeout=310)
+            else:
+                for number, phone in enumerate(phones):
+                    await walk(phone, rig, accounts[number], number == 0)
             await browser.close()
         here = {rig.front.origin, rig.front.origin.replace("https", "wss")}
         assert {url.split("/jam/")[0] for url in calls} == here, f"unexpected origins among {len(calls)} requests"
         strange = [line for line in said if "WebSocket connection" not in line and "ERR_" not in line and "404" not in line]
         assert not strange, f"{len(strange)} unexpected browser complaints"
+        if asked.review:
+            print(f"PASS  {asked.review} at both sizes, only the walk's server contacted, no browser complaints")
+            return 0
         print("PASS  the page in a browser, at both sizes: joined, found, added, took back, met its limits, was lost and found again as the same "
               "guest, removed, sent away and ended; no markup from names or titles, nothing kept but the way back, nothing asked of anyone else, "
               "no complaint of the browser's")

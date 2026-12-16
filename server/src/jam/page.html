@@ -973,6 +973,12 @@ function steer(change, pressed = target()) {
   }
   if (jobs.some(job => job.key === key)) return;
   const job = { change, key };
+  // Play names no song at a silent start or on a station. Remember which
+  // one the person meant, including an empty waiting list, on this phone.
+  if (change.play?.song === null) {
+    job.state = view.state;
+    if (job.state === "waiting") job.first = view.queue[0]?.entry;
+  }
   if (change.clear) job.confirmedAt = Date.now();
   enqueue(job, pressed);
 }
@@ -983,6 +989,10 @@ function blocked(job) {
   if (!job.change && !job.next) return "";
   if (!view.steer) return "not_allowed";
   const action = job.change && Object.values(job.change)[0];
+  if (job.change?.play?.song === null) {
+    if (view.state !== job.state) return radio() ? "radio" : view.now ? "ended" : "changed";
+    if (view.state === "waiting" && job.first !== view.queue[0]?.entry) return "changed";
+  }
   if (radio() && !(job.change?.play || job.change?.pause)) return "radio";
   // Waiting requests can still be edited, but the host's stopped playback modes cannot.
   if (view.state === "waiting" && (job.change?.shuffle || job.change?.repeat)) return "changed";

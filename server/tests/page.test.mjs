@@ -1889,6 +1889,150 @@ test("a silent start shows just the waiting requests and starts the first or the
   }
 });
 
+for (const kind of ["play", "jump"]) {
+  const queue = [pick("Dawn"), pick("Cloud", 2)];
+  const waiting = { state: "waiting", now: null, queue };
+  function begin() {
+    const b = steering(waiting);
+    if (kind === "play") press(b, "play");
+    else action(menu(b, 1), "Play now").onclick();
+    b.answered(4_900);
+    assert.equal(b.at.working.textContent, "Playing…");
+    assert.ok(b.at.song.hidden);
+    assert.equal(b.at.picks.children.length, 2);
+    return b;
+  }
+
+  test(kind + " refused changed before unknown retries the same waiting request", () => {
+    const b = begin();
+    b.told(shared(3, waiting));
+    b.told(result(1, "changed"));
+    assert.equal(b.at.working.textContent, "Playing…");
+    b.answered(3_000);
+    const [first, second] = b.all("steer");
+    assert.deepEqual(second, { ...first, n: 2, revision: 13 });
+    assert.ok(b.at.song.hidden);
+  });
+
+  for (const why of ["changed", "busy"]) test(kind + " that never begins and gets only " + why + " stops after six attempts", () => {
+    const b = begin();
+    for (let n = 1; n <= 6; n++) {
+      assert.equal(b.all("steer").length, n);
+      b.told(shared(2 + n, waiting));
+      b.told(result(n, why));
+      if (n < 6) {
+        assert.equal(b.at.working.textContent, "Playing…");
+        b.answered(11_000);
+      }
+    }
+    assert.equal(b.at.working.textContent, "");
+    assert.equal(b.said, "That didn't go through. Try again.");
+    assert.ok(b.at.song.hidden);
+    b.answered(12_000);
+    assert.equal(b.all("steer").length, 6);
+  });
+
+  for (const outcome of ["changed", "busy", "done"]) {
+    test(kind + " unknown, then " + outcome + " without another press, settles without a retry", () => {
+      const b = begin();
+      b.told(result(1, "unknown"));
+      assert.equal(b.at.working.textContent, "");
+      assert.match(b.said, /didn't say whether that was done/);
+      b.answered(1_000);
+      assert.deepEqual(b.all("read"), [{ n: null }]);
+      const row = queue[kind === "play" ? 0 : 1];
+      b.told(shared(3, outcome !== "done" ? waiting : {
+        now: playing({ song: row.entry, title: row.title }), queue: queue.filter(it => it !== row)
+      }));
+      b.told(result(1, outcome));
+      assert.equal(b.said, {
+        changed: "The queue changed. Have another look.",
+        busy: "The host's player is busy, and nothing was changed. Try again in a moment.",
+        done: ""
+      }[outcome]);
+      assert.equal(b.at.song.hidden, outcome !== "done");
+      if (outcome === "done") assert.ok(b.at.told.textContent.includes(row.title));
+      b.answered(12_000);
+      assert.equal(b.all("steer").length, 1);
+    });
+  }
+}
+
+for (const why of ["busy", "changed", "too_fast"]) {
+  for (const order of ["before", "after"]) {
+    test("waiting Play cannot retry when the first request changes " + order + " " + why, () => {
+      const queue = [pick("Dawn"), pick("Cloud", 2)];
+      const b = steering({ state: "waiting", now: null, queue });
+      press(b, "play");
+      b.pass(GAP);
+      if (order === "after") b.told(result(1, why));
+      b.told(shared(3, { state: "waiting", now: null, queue: [queue[1], queue[0]] }));
+      if (order === "before") b.told(result(1, why));
+      b.answered(7_000);
+      assert.equal(b.all("steer").length, 1);
+      assert.equal(b.at.working.textContent, "");
+      assert.equal(b.said, "The queue changed. Have another look.");
+      press(b, "play");
+      b.pass(GAP);
+      assert.deepEqual(b.all("steer")[1], { ...b.all("steer")[0], n: 2, revision: 13 });
+    });
+  }
+}
+
+test("waiting Play with no request or a station must not retry onto a new request", () => {
+  for (const state of ["waiting", "radio"]) {
+    const b = steering({ state, now: null, queue: [] });
+    press(b, "play");
+    b.pass(GAP);
+    b.told(result(1, "busy"));
+    b.told(shared(3, { state: "waiting", now: null, queue: [pick("Cloud")] }));
+    b.answered(7_000);
+    assert.equal(b.all("steer").length, 1);
+    assert.equal(b.at.working.textContent, "");
+  }
+});
+
+test("an unsent waiting Play cannot switch to a station or follow a new first request", () => {
+  for (const state of ["waiting", "radio"]) {
+    const b = steering({ state: "waiting", now: null, queue: [pick("Dawn")] });
+    press(b, "play");
+    b.told(shared(3, { state, now: null, queue: [pick("Cloud")] }));
+    b.answered(3_000);
+    assert.equal(b.all("steer").length, 0);
+    assert.equal(b.at.working.textContent, "");
+  }
+});
+
+test("a waiting Play with the same first entry, or Jump to one that moved, can retry", () => {
+  const queue = [pick("Dawn"), pick("Cloud", 2)];
+  for (const jump of [false, true]) {
+    const b = steering({ state: "waiting", now: null, queue });
+    if (jump) action(menu(b, 1), "Play now").onclick();
+    else press(b, "play");
+    b.pass(GAP);
+    b.told(result(1, "busy"));
+    b.told(shared(3, { state: "waiting", now: null, queue: jump ? [queue[1], queue[0]] : queue.slice(0, 1) }));
+    b.answered(3_000);
+    assert.deepEqual(b.all("steer")[1], { ...b.all("steer")[0], n: 2, revision: 13 });
+  }
+});
+
+test("a Remove which times out in the server queue stays pending through busy until it succeeds", () => {
+  const b = steering({ state: "waiting", now: null, queue: [pick("Dawn")] });
+  action(menu(b, 0), "Remove").onclick();
+  b.answered(5_000);
+  b.told(shared(3, { queue: [pick("Dawn")] }));
+  b.told(result(1, "busy"));
+  assert.equal(b.at.working.textContent, "Removing…");
+  assert.equal(b.at.picks.children.length, 1);
+  b.answered(3_000);
+  assert.deepEqual(b.all("steer")[1], { ...b.all("steer")[0], n: 2, revision: 13 });
+  b.told(shared(4, { queue: [] }));
+  b.told(result(2, "removed"));
+  assert.equal(b.at.working.textContent, "");
+  assert.equal(b.at.picks.children.length, 0);
+});
+
 for (const id of ["shuffle", "repeat"]) {
   test(id + " is disabled while waiting, without disabling Play or the queue", () => {
     const b = steering({ state: "waiting", now: null, queue: [pick("Dawn")] });
