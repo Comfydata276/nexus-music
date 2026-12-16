@@ -153,7 +153,11 @@ fn lyric_search_keeps_a_finished_preview_only_for_the_same_copy_and_words() {
 }
 
 fn in_window(run: impl FnOnce(&Rc<Controller>)) {
-    let _event_loop = test_loop::take();
+    with_loop(|ctl, _| run(ctl));
+}
+
+fn with_loop(run: impl FnOnce(&Rc<Controller>, &test_loop::Loop)) {
+    let event_loop = test_loop::take();
     let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("lyric-window")));
     let ctl = Controller::test_window(Paths::in_dir(&folder));
     ctl.wire();
@@ -163,7 +167,7 @@ fn in_window(run: impl FnOnce(&Rc<Controller>)) {
     crate::search::set_current(Some(crate::search::Index::new(library())));
     let who = lookup("", 0).ticket.who;
     app_nexus_calls::TEST_LYRICS.set(Some((who, true)));
-    run(&ctl);
+    run(&ctl, &event_loop);
     ctl.clear_lyrics();
     app_nexus_calls::TEST_LYRICS.set(None);
     crate::search::set_current(None);
@@ -374,12 +378,28 @@ fn lyric_search_line_edit_keeps_the_popup_but_never_an_old_action() {
     });
 }
 
+fn waiting(ctl: &Rc<Controller>) -> Arc<Ticket> {
+    shown(ctl, &[]);
+    let ticket = edit(ctl, "blue lant");
+    local_rows(ctl, &[]);
+    let search = ctl.ui.global::<ui::Search>();
+    assert!(search.get_open() && search.get_items().row_count() == 0);
+    ticket
+}
+
+#[test]
+fn lyric_search_ending_the_current_wait_closes_the_empty_popup() {
+    in_window(|ctl| {
+        let ticket = waiting(ctl);
+        ctl.end_lyric_wait(&ticket);
+        assert!(!ctl.ui.global::<ui::Search>().get_open(), "the current wait ended without an answer");
+    });
+}
+
 #[test]
 fn lyric_search_waiting_overlay_absorbs_the_press_that_dismisses_it() {
-    in_window(|ctl| {
-        shown(ctl, &[]);
-        let ticket = edit(ctl, "blue lant");
-        local_rows(ctl, &[]);
+    with_loop(|ctl, event_loop| {
+        let ticket = waiting(ctl);
         ctl.ui.window().take_snapshot().unwrap();
         let covered = || ctl.ui.invoke_pressed_in(367., 96.) == ui::PressedIn::Elsewhere;
         assert!(covered());
@@ -388,6 +408,8 @@ fn lyric_search_waiting_overlay_absorbs_the_press_that_dismisses_it() {
         pressed(false);
         assert!(ticket.cancelled.load(Ordering::Acquire));
         assert!(covered(), "the press reached the page behind the waiting row");
+        for job in event_loop.jobs.try_iter() { job(); }
+        assert!(!ctl.ui.global::<ui::Search>().get_open(), "the press never dismissed the waiting row");
     });
 }
 
