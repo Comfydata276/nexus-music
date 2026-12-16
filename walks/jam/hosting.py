@@ -842,9 +842,13 @@ async def the_history_of_one(h):
         """The first of the list, opened."""
         place = copy.panel_at()
         copy.click((place[0] + 120, place[1] + 78), "the newest")
-        if not until_true(lambda: copy.says("What was done"), 10):
+        if not until_true(lambda: copy.says("What was done"), 5):
             # (16 Dec: once in a full pass, under two gates' load, it still said "Reading…" after 10 s with
-            # the server's answer given in 1 ms. Slow, or stuck? Looked at for half a minute more.)
+            # the server's answer given in 1 ms. Its picture and crash log are kept at 5 s; then slow, or stuck?
+            # Looked at for half a minute more: "Try again" at about 15 s is the call given up, the rig's Wine TLS.)
+            h.picture(copy, f"reading-after-5s-{copy.label}")
+            h.figures.setdefault("past Jam still reading after 5 s", []).append({"copy": copy.label, "at": time.strftime("%H:%M:%S"), "crash log": copy.crash()[-2000:]})
+        if not until_true(lambda: copy.says("What was done"), 5):
             rows = [row[0] for row in copy.panel()]
             late = until_true(lambda: copy.says("What was done"), 30)
             raise AssertionError(f"not read in 10 s: {rows}; " + ("came within 30 s more" if late else f"still not in 30 s more: {[row[0] for row in copy.panel()]}"))
