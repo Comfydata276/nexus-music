@@ -120,7 +120,14 @@ class Copy(Windows):
         time.sleep(0.6)
 
     def side(self, text):
-        place = wait_for(lambda: self.words(text, box=(0, 30, 260, 780)), 8, 0.5)
+        place = wait_for(lambda: self.words(text, box=(0, 30, 260, 780)), 4, 0.5)
+        for _ in range(3 if not place else 0):
+            # (At 820x560 the side bar's last entries are below its fold, Jam among them: scrolled to, as a person does.)
+            self.cmd("xdotool", "mousemove", "130", "400", "click", "5", "click", "5", "click", "5")
+            time.sleep(0.5)
+            place = self.words(text, box=(0, 30, 260, 780))
+            if place:
+                break
         assert place, f"no {text!r} in the side bar"
         self.click(place, text)
         time.sleep(0.6)
@@ -782,9 +789,10 @@ def keeps(h, pc, on):
         return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
     if not row():   # (else Settings is as it was left)
         place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-        assert place, "no Account in Settings"
-        pc.click(place, "Account")
-        time.sleep(1)
+        # (Not read when it is the tab chosen already, light on dark: Settings opens on the tab it was left on.)
+        if place:
+            pc.click(place, "Account")
+            time.sleep(1)
     for _ in range(12):
         if row():
             break
@@ -1232,8 +1240,10 @@ async def the_paused_song_again(h):
     await h.shows(jo, ("playing", "Hour One", []), "the host's own, told once it sounds")
     jam_open(h, pc)
     h.ends(pc)
-    before = seconds_of(paused_at[0]) if paused_at else None
-    after = seconds_of(again_at[0]) if again_at else None
+    # (The bar is read with the song's length, 10:00, among its times, and not always last: the
+    # smallest is the place in it.)
+    before = min(map(seconds_of, paused_at)) if paused_at else None
+    after = min(map(seconds_of, again_at)) if again_at else None
     h.figures["the paused song again"] = {"paused at (bar)": paused_at, "saved place, s": saved_at, "3 s after it came again (bar)": again_at}
     where = "unread" if after is None else ("from its start" if after < 10 else f"from where it was paused ({after} s)")
     # J6 (H1): it carries on from where it was paused.
@@ -2224,6 +2234,7 @@ async def guests_steer_the_pc(h):
     await asyncio.to_thread(pc.play_album, "Long Hours")
     await h.sounds(pc, "Hour One")
     link = await h.starts(pc)
+    h.home(pc)   # (the album played and the Jam started at 1143x746, as the kit finds them; the steering at the scene's size)
     jo = await h.guest(link, "Jo")
     await until("the queue shown", lambda: coming(jo) == ["Hour Two", "Hour Three", "Hour Four"], 10)
     same(jo.view["steer"], True, "steering on, as it is unless switched off")
@@ -2317,8 +2328,10 @@ async def guests_steer_the_pc(h):
     h.figures["steer"] = told
     same((told["pause"], told["sounds after pause"], told["sounds after pause again"]), ("result: done", False, False), "pause")
     same((told["play"], told["seek"], told["skip"], told["back"], told["late back"]), ("result: done", "result: done", "result: skipped", "result: done", "result: done"), "transport")
-    same(seconds_of(told["times after seek"][0]) >= 300, True, f"sought to 5:00: {told['times after seek']}")
-    same(seconds_of(told["times after a late back"][0]) < seconds_of(told["times before a late back"][0]), True, "a late back begins the song again")
+    # (The bar is read with the song's length, 10:00, among its times, and not always last: the smallest is the place.)
+    place = lambda times: min(map(seconds_of, times))
+    same(place(told["times after seek"]) >= 300, True, f"sought to 5:00: {told['times after seek']}")
+    same(place(told["times after a late back"]) < place(told["times before a late back"]), True, "a late back begins the song again")
     same((told["remove"], told["move"], told["jump"], told["add next"]), ("result: removed", "result: moved", "result: done", "result: added"), "queue")
     same((told["shuffle"], told["repeat"], told["clear"]), ("result: done", "result: done", "result: cleared"), "settings and clear")
     same(told["settings after shuffle, repeat"], (True, 1), "the PC's own shuffle and repeat")
@@ -2386,11 +2399,23 @@ async def the_menu_follows_its_song(h):
     await asyncio.to_thread(pc.play_album, "Copper Rooms")
     await h.sounds(pc, "Copper One")
     link = await h.starts(pc)
+    h.home(pc)   # (the album played and the Jam started at 1143x746, as the kit finds them; the rest at the scene's size)
     jo = await h.guest(link, "Jo")
     await until("the queue shown", lambda: coming(jo) == ["Copper Two", "Copper Three", "Copper Four", "Copper Five"], 10)
     pc.key("Escape")   # (the queue in the Jam panel's place)
-    queue_box = (842, 60, 1143, 690)
+    left, top, width, height = pc.panel_at()
+    queue_box = (left, 60, left + width, top + height)
     row = wait_for(lambda: pc.words("Copper Four", box=queue_box), 8, 0.5)
+    if not row and pc.size == (820, 560):
+        # (At 820x560 the Jam panel lies over the page and Escape leaves it: put away with its X,
+        # and the queue opened from the player bar, as a person there would.)
+        if pc.words("End", box=(540, 60, 820, 120)):
+            pc.click((788, 90), "close the Jam panel")
+            time.sleep(0.6)
+        pc.click((666, 526), "the queue")
+        row = wait_for(lambda: pc.words("Copper Four", box=queue_box), 8, 0.5)
+    if not row:
+        h.picture(pc, "88-no-copper-four-in-the-queue")
     assert row, "no Copper Four in the queue"
     pc.cmd("xdotool", "mousemove", *row, "click", "3")
     item = wait_for(lambda: pc.words("Remove from queue"), 6, 0.5)
@@ -2468,6 +2493,11 @@ async def steering_while_nothing_plays(h):
     h.both_sizes(pc, "93-cleared-while-nothing-plays")
     h.home(pc)
 
+    # Nothing of a song before it has been heard: the paused album, steered around, never reached a guest.
+    album_words = ("Hour One", "Hour Two", "Hour Three", "Hour Four", "Long Hours")
+    told["album told to the guests"] = [word for word in album_words if word in json.dumps([jo.said, jo.view, sam.said, sam.view])]
+    same(told["album told to the guests"], [], "told of the paused album before it was heard")
+
     # A guest's Play begins the next request: how long the PC takes to begin it, from its line.
     same(await h.wants(jo, "Copper Three"), "added", "asked for again")
     since, began = time.time(), time.monotonic()
@@ -2515,7 +2545,7 @@ async def steering_while_nothing_plays(h):
     same((told["shuffle"], told["repeat"], told["settings after"]), ("result: changed", "result: changed", settings_before), "shuffle and repeat while nothing plays")
     same((told["clear"], told["album after clear"], told["sounds after clear"]), ("result: cleared", told["album"], False), "a clear while nothing plays")
     same(told["play"], "result: done", "a guest's play")
-    same(seconds_of(told["the paused song again at"][0]) >= seconds_of(told["paused at"][0]), True,
+    same(min(map(seconds_of, told["the paused song again at"])) >= min(map(seconds_of, told["paused at"])), True,
          f"from where it was paused: {told['paused at']} then {told['the paused song again at']}")
     same(off, {action: "result: not_allowed" for action in off}, "switched off")
     same((told["sounds while off"], told["queue while off"][:2], told["add while off"], told["take back while off"]),
@@ -2528,7 +2558,6 @@ async def steers_kept_by_name(h):
     """What guests did at the PC is kept under their names: Past Jams says who paused, skipped, moved, took out and
     shuffled, at both sizes; with "Keep a history of my Jams" off, none of it is kept."""
     pc = h.pc
-    before = kept(h.run)
     await asyncio.to_thread(pc.play_album, "Copper Rooms")
     await h.sounds(pc, "Copper One")
     link = await h.starts(pc)
@@ -2565,9 +2594,11 @@ async def steers_kept_by_name(h):
             left, top, width, height = pc.panel_at()
             pc.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height // 2), *(["click", "5"] * 4))
             time.sleep(0.6)
-        pc.key("Escape", "back to the list")
-        pc.click((place[0] + 120, place[1] + 78), "the newest")
-        assert until_true(lambda: pc.says("What was done"), 15)
+        if size[0] == 1143:
+            # (From its top again for the smaller size: opened again from the list.)
+            pc.key("Escape", "back to the list")
+            pc.click((place[0] + 120, place[1] + 78), "the newest")
+            assert until_true(lambda: pc.says("What was done"), 15)
     pc.resize(1143, 746)
     said = " | ".join(sorted(lines))
     named = {wanted: wanted.casefold().replace(" ", "") in said.casefold().replace(" ", "")
@@ -2575,10 +2606,20 @@ async def steers_kept_by_name(h):
     pc.key("Escape", "back to the list")
     pc.key("Escape", "back to the panel")
     pc.key("Escape", "closed")
-    after = kept(h.run)
+    h.figures["kept by name"] = {"done": done, "kept words with an actor": words, "read in Past Jams": named}
+    same(set(done.values()) <= {"result: done", "result: moved", "result: removed", "result: skipped"}, True, f"steered: {done}")
+    same(sorted({what for what, _ in words}), sorted({"paused", "resumed", "moved", "removed", "shuffle", "skipped"}), "kept with an actor")
+    same(named, {wanted: True for wanted in named}, f"named in Past Jams: {said}")
+    return json.dumps(named)
 
-    # Switched off: the same steers, and nothing more is kept.
+
+@scene
+async def steers_not_kept_with_history_off(h):
+    """With "Keep a history of my Jams" off, a guest's steering at the PC writes nothing."""
+    pc = h.pc
+    after = kept(h.run)
     await asyncio.to_thread(keeps, h, pc, False)
+    pc.key("Escape")
     await asyncio.to_thread(pc.play_album, "Copper Rooms")
     await h.sounds(pc, "Copper One")
     link = await h.starts(pc)
@@ -2597,23 +2638,60 @@ async def steers_kept_by_name(h):
     unkept = kept(h.run)
     pc.key("Escape")
     await asyncio.to_thread(keeps, h, pc, True)
-    h.figures["kept by name"] = {"done": done, "kept words with an actor": words, "read in Past Jams": named, "with history off": off,
-                                 "rows before, after, after the one off": [before, after, unkept]}
-    same(set(done.values()) <= {"result: done", "result: moved", "result: removed", "result: skipped"}, True, f"steered: {done}")
-    same(sorted({what for what, _ in words}), sorted({"paused", "resumed", "moved", "removed", "shuffle", "skipped"}), "kept with an actor")
-    same(named, {wanted: True for wanted in named}, f"named in Past Jams: {said}")
+    h.figures["history off"] = {"steered": off, "rows before, after": [after, unkept]}
     same(set(off.values()) <= {"result: done", "result: removed", "result: skipped"}, True, f"steered with history off: {off}")
     same(unkept, after, "nothing kept with history off")
-    return json.dumps({"named": named, "off": off})
+    return json.dumps({"off": off, "rows": unkept})
 
+
+
+@scene
+async def a_guests_play_while_nothing_plays_timed(h):
+    """How long the PC takes to begin a guest's Play while nothing plays, from its own line (the apply down to its
+    answer up), five times, each in a Jam of its own beside the host's paused album: the figure the host's early
+    giving up is set against."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    times = []
+    for title in ("Copper Two", "Copper Three", "Copper Four", "Copper Five", "Glass Harbour"):
+        if pc.sounding(1):
+            pc.key("Escape")
+            pc.key("space", "pause")
+            assert until_true(lambda: not pc.sounding(1), 8), "not paused"
+        link = await h.starts(pc)
+        jo = await h.guest(link, "Jo")
+        await until("waiting", lambda: jo.view["state"] == "waiting", 10)
+        same(await h.wants(jo, title), "added", "asked for")
+        since = time.time()
+        said = await steered(jo, "play", song=None)
+        await h.sounds(pc, title)
+        times += [(title, said, *answer) for answer in line_times(h, since).values()]
+        jam_open(h, pc)
+        h.ends(pc)
+        h.let_go()
+    h.figures["a guest's play while nothing plays, at the PC"] = times
+    same([said for _, said, *_ in times], ["result: done"] * 5, f"each begun: {times}")
+    return json.dumps(times)
 
 @scene
 async def guests_steer_the_pc_at_820(h):
     """guests_steer_the_pc at 820x560, the size the owner runs (the switch on again in Settings is pressed at 1143x746)."""
     h.size = (820, 560)
-    h.home(h.pc)
     try:
         return await guests_steer_the_pc(h)
+    finally:
+        h.size = (1143, 746)
+        h.home(h.pc)
+
+
+
+@scene
+async def the_menu_follows_its_song_at_820(h):
+    """the_menu_follows_its_song at 820x560, the size the owner runs."""
+    h.size = (820, 560)
+    try:
+        return await the_menu_follows_its_song(h)
     finally:
         h.size = (1143, 746)
         h.home(h.pc)
