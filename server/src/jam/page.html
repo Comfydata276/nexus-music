@@ -174,7 +174,7 @@ const CHANGE = {
 let socket = null, me = null, proof = null, view = null, art = null;
 let stage = "door";                       // door, joining, in, elsewhere, over
 let inside = false;                       // this very line has said welcome
-let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, hidAt = 0, clock = 0, quiet = 0;
+let stale = false, tries = 0, lost = 0, later = 0, hiding = 0, clock = 0, quiet = 0;
 let heard = 0, beaten = 0, seen = 0, since = 0, cameAt = 0;
 let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
@@ -518,8 +518,8 @@ function comeBack(soon) {
   later = setTimeout(retry, soon ? 100 + Math.random() * 800 : spread(Math.min(1000 * 2 ** tries++, 15000)));
 }
 
-// A way back that comes due while nobody looks waits until somebody does; and one that another tab
-// of this browser has taken meanwhile is left to it.
+// A way back, or a Join tried again, that comes due while nobody looks waits until somebody does;
+// and one that another tab of this browser has taken meanwhile is left to it.
 function retry() {
   later = 0;
   if (document.hidden) return;
@@ -529,12 +529,17 @@ function retry() {
 
 function open() {
   forget();
+  // Nobody looks: nothing is opened, and being seen again opens it.
+  if (document.hidden) return;
   // From here on it is this line or none. Whatever another says is of the past.
   const line = socket = new WebSocket("wss://" + location.host + location.pathname + "/live");
   let slow = false;
   heard = Date.now();
   beaten = 0;
   line.onopen = () => {
+    if (line !== socket) return;
+    // Hidden while it opened: nothing is said on it, and being seen again asks.
+    if (document.hidden) return forget();
     line.send(JSON.stringify(proof ? { resume: { proof } } : { join: { name: at("name").value.trim(), terms: TERMS } }));
     pump = setTimeout(flush, GAP);
   };
@@ -558,7 +563,7 @@ function open() {
     // other loss may have been a joining whose answer was lost, and is left to the person.
     if (!slow) return out(OUT.lost);
     if (++tries > 3) return out(OUT.busy);
-    later = setTimeout(open, spread(1000 * 2 ** tries));
+    later = setTimeout(retry, spread(1000 * 2 ** tries));
   };
   clock = setInterval(tick, 500);
 }
@@ -601,9 +606,16 @@ function refused(why) {
 }
 
 function welcome(told) {
+  keep(told.proof);
+  // An answer that comes while nobody looks: the new proof is kept, the line let go at once, and
+  // nothing else is done with it. Seen again, the page asks for its place, once, with that proof.
+  if (document.hidden) {
+    if (me) me = told;
+    [lost, tries] = [0, 0];
+    return forget();
+  }
   const first = !me;
   me = told;
-  keep(told.proof);
   [stage, inside, stale, lost, seen, cameAt, readTries] = ["in", true, false, 0, 0, Date.now(), 0];
   nextChange = told.next;
   nextSearch = Math.max(told.next_search, SEARCH_FROM);
@@ -613,8 +625,6 @@ function welcome(told) {
   drawStage();
   if (first) at("top").focus();
   say(first ? ["You're in as ", own(told.name), "."] : "Connected again.");
-  // In by a line that was opened just before the page was hidden: let go as any hidden page is.
-  if (document.hidden && !hiding) hiding = setTimeout(outOfSight, Math.max(0, (hidAt || Date.now()) + HIDDEN - Date.now()));
   // A change whose answer was lost: one the server never had is said again, with the number it
   // waits for, and of one it had it is asked what became of it.
   if (late && late.n >= told.next) late = null;
@@ -880,9 +890,11 @@ function seenAgain() {
   if (document.hidden) return;
   clearTimeout(hiding);
   hiding = 0;
-  if (!proof || (stage !== "in" && stage !== "joining")) return;
+  if (stage !== "in" && stage !== "joining") return;
   // (One it still has is asked within the second, by the clock.)
   if (socket && socket.readyState < 2) return;
+  // A Join that never went out goes now, or when its wait is over.
+  if (!proof) return void (later || retry());
   tries = 0;
   comeBack(true);
 }
@@ -892,7 +904,6 @@ function outOfSight() {
 }
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return seenAgain();
-  hidAt = Date.now();
   clearTimeout(hiding);
   hiding = setTimeout(outOfSight, HIDDEN);
 });
