@@ -2198,12 +2198,12 @@ async def plays(h, guest, title):
 
 
 def steer_switch(pc):
-    """The switch at the end of the Jam panel's "Guests can steer" row: where it is (beside the row's
-    first line and the one under it)."""
+    """The switch at the end of the People tab's "Guests can steer" row: where it is (level with
+    its words, the row's only line)."""
     place = wait_for(lambda: pc.find("Guests can steer"), 8, 0.5)
     assert place, f"no Guests can steer in the panel: {[row[0] for row in pc.panel()]}"
     left, _, width, _ = pc.panel_at()
-    return left + width - 40, place[1] + 25
+    return left + width - 40, place[1] + 2
 
 
 @scene
