@@ -1449,6 +1449,9 @@ def past_rows(panel):
     for text, y in lines:
         if WHEN.match(text):
             under = [other for other, below in lines if 6 < below - y < 34 and not WHEN.match(other)]
+            # (Of the lines under it, the first that says something: at 820 the panel lies over the page behind it,
+            # and the cut ends of that page's lines, "connec" or "https", are read in the panel's edge.)
+            under = [other for other in under if said_first(other) is not None] or under
             if under:
                 pairs.add((text, under[0]))
     return pairs
@@ -2108,7 +2111,7 @@ async def past_jams_say_how_each_ended(h):
         missing = {when: words for when, words in by_minute.items() if seen.get(when) != words}
         rows[f"{size[0]}x{size[1]}"] = sorted(pairs)[:80]
         matched[f"{size[0]}x{size[1]}"] = {when: sorted(words) for when, words in by_minute.items() if when not in missing}
-        assert not missing, f"{size}: each Jam's end, by when it began: wanted {missing}, read {[(w, sorted(seen.get(w, ()))) for w in missing]}"
+        assert not missing, f"{size}: each Jam's end, by when it began: wanted {missing}, read {[(w, sorted(seen.get(w, ())), sorted(about for when, about in pairs if when == w)) for w in missing]}"
         pc.cmd("xdotool", "click", "--repeat", "60", "4")
         await asyncio.sleep(0.6)
     pc.key("Escape")
