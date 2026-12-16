@@ -2193,8 +2193,9 @@ async def main():
             began = time.monotonic()
             for copy in (house.pc, house.pc2):
                 copy.resize(1143, 746)
-            # (Left on by a scene that failed. Its End button, not "requests": Past Jams' rows say that too.)
-            if house.pc.find("End"):
+            # (Left on by a scene that failed: its Requests tab and its End button together. Past Jams' rows say
+            # "requests", and End alone was once found where no Jam was on.)
+            if house.pc.says("Requests") and house.pc.find("End"):
                 house.pc.key("Escape") if house.pc.asks("Cancel") else None
                 house.ends(house.pc)
             try:
