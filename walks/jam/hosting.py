@@ -2152,6 +2152,224 @@ async def past_jams_say_how_each_ended(h):
     return json.dumps({"matched": matched, "the other PC": "row and detail: the server lost contact with the host"})
 
 
+# ---- J6: guests steer -----------------------------------------------------------------------------
+
+def coming(guest):
+    return [entry["title"] for entry in guest.view["queue"]]
+
+
+def entry_of(guest, title, nth=0):
+    return [entry["entry"] for entry in guest.view["queue"] if entry["title"] == title][nth]
+
+
+def on_song(guest):
+    return (guest.view["now"] or {}).get("song")
+
+
+async def steered(guest, action, **what):
+    """A guest's steer, on the view it was last sent: what it was answered."""
+    n = await guest.change("steer", revision=guest.view["revision"], do={action: what})
+    return await answer(guest, n)
+
+
+async def plays(h, guest, title):
+    await until(f"{title} shown playing", lambda: (guest.view["now"] or {}).get("title") == title, 10)
+
+
+def steer_switch(h, pc, row_box):
+    """The switch at the end of the "Guests can steer" row found in `row_box`: where it is."""
+    place = wait_for(lambda: pc.words("Guests can steer", box=row_box), 8, 0.5)
+    assert place, f"no Guests can steer in {row_box}"
+    return place
+
+
+@scene
+async def guests_steer_the_pc(h):
+    """J6: a guest steers this PC's player and queue, each of the eleven and a song to play next, and the PC does each as
+    the person's own press would; the host switches it off in the People tab (the guest is refused, adding goes on) and
+    on again in Settings; the Start notice says what guests can do, with the same switch."""
+    pc = h.pc
+    told = {}
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+    await until("the queue shown", lambda: coming(jo) == ["Hour Two", "Hour Three", "Hour Four"], 10)
+    same(jo.view["steer"], True, "steering on, as it is unless switched off")
+
+    # The player.
+    told["pause"] = await steered(jo, "pause", song=on_song(jo))
+    await asyncio.sleep(2)
+    told["sounds after pause"] = pc.sounding(1.5)
+    h.picture(pc, "80-paused-by-a-guest")
+    told["play"] = await steered(jo, "play", song=on_song(jo))
+    await h.sounds(pc, "Hour One")
+    told["seek"] = await steered(jo, "seek", song=on_song(jo), to_ms=300_000)
+    await asyncio.sleep(3)
+    told["times after seek"] = player_times(pc)
+    told["skip"] = await steered(jo, "skip", song=on_song(jo))
+    await h.sounds(pc, "Hour Two")
+    await plays(h, jo, "Hour Two")
+    told["back"] = await steered(jo, "back", song=on_song(jo))
+    await h.sounds(pc, "Hour One")
+    await plays(h, jo, "Hour One")
+
+    # The queue, by the entries' handles.
+    await until("the queue shown", lambda: coming(jo) == ["Hour Two", "Hour Three", "Hour Four"], 10)
+    told["remove"] = await steered(jo, "remove", entry=entry_of(jo, "Hour Three"))
+    await h.queued(pc, ["Hour One", "Hour Two", "Hour Four"], "after remove")
+    await until("shown", lambda: coming(jo) == ["Hour Two", "Hour Four"], 10)
+    told["move"] = await steered(jo, "move", entry=entry_of(jo, "Hour Four"), after=None)
+    await h.queued(pc, ["Hour One", "Hour Four", "Hour Two"], "after move to play next")
+    h.picture(pc, "81-moved-by-a-guest")
+    await until("shown", lambda: coming(jo) == ["Hour Four", "Hour Two"], 10)
+    told["jump"] = await steered(jo, "jump", entry=entry_of(jo, "Hour Two"))
+    await h.sounds(pc, "Hour Two")
+    await h.queued(pc, ["Hour Two", "Hour Four"], "after jump: what was queued by hand stays next")
+
+    # A song to play next, then shuffle, repeat and clear.
+    await plays(h, jo, "Hour Two")
+    found = await jo.search("Copper Two")
+    handle = next(song["handle"] for song in found if song["title"] == "Copper Two")
+    told["add next"] = await answer(jo, await jo.change("add", handle=handle, next=True))
+    await h.queued(pc, ["Hour Two", "Copper Two", "Hour Four"], "a song to play next goes first")
+    told["shuffle"] = await steered(jo, "shuffle", on=True)
+    told["repeat"] = await steered(jo, "repeat", mode="all")
+    await asyncio.sleep(2)
+    told["settings after shuffle, repeat"] = (pc.settings().get("shuffle"), pc.settings().get("repeat"))
+    await until("shown", lambda: jo.view["shuffle"] and jo.view["repeat"] == "all", 10)
+    h.picture(pc, "82-shuffle-repeat-by-a-guest")
+    told["shuffle off"] = await steered(jo, "shuffle", on=False)
+    told["repeat off"] = await steered(jo, "repeat", mode="off")
+    await until("shown", lambda: not jo.view["shuffle"] and jo.view["repeat"] == "off", 10)
+    told["clear"] = await steered(jo, "clear")
+    await h.queued(pc, ["Hour Two"], "after clear")
+    h.picture(pc, "83-cleared-by-a-guest")
+    await h.sounds(pc, "Hour Two")
+
+    # Switched off in the People tab: refused, and adding goes on.
+    pc.press("People")
+    left, top, width, height = pc.panel_at()
+    place = steer_switch(h, pc, (left, top, width, height))
+    h.both_sizes(pc, "84-people-steer-on")
+    pc.resize(1143, 746)
+    place = steer_switch(h, pc, (left, top, width, height))
+    pc.click((left + width - 34, place[1] + 14), "the Guests can steer switch")
+    await until("steering off shown", lambda: jo.view["steer"] is False, 10)
+    told["file after off"] = bool(pc.settings().get("jam_steer_off"))
+    h.both_sizes(pc, "85-people-steer-off")
+    pc.resize(1143, 746)
+    told["pause while off"] = await steered(jo, "pause", song=on_song(jo))
+    told["sounds after refused pause"] = pc.sounding(1.5)
+    found = await jo.search("Glass Harbour")
+    handle = next(song["handle"] for song in found if song["title"] == "Glass Harbour")
+    told["add while off"] = await answer(jo, await jo.change("add", handle=handle))
+    found = await jo.search("Copper Three")
+    handle = next(song["handle"] for song in found if song["title"] == "Copper Three")
+    told["add next while off"] = await answer(jo, await jo.change("add", handle=handle, next=True))
+
+    # On again, in Settings > Account.
+    steer_setting(h, pc, True)
+    await until("steering on shown", lambda: jo.view["steer"] is True, 10)
+    told["file after on"] = pc.settings().get("jam_steer_off")
+    told["pause after on"] = await steered(jo, "pause", song=on_song(jo))
+    await asyncio.sleep(2)
+    told["sounds after pause again"] = pc.sounding(1.5)
+    told["play after on"] = await steered(jo, "play", song=on_song(jo))
+    jam_open(h, pc)
+    h.ends(pc)
+    # The Start notice, with the same switch.
+    h.both_sizes(pc, "86-start-notice")
+    pc.resize(1143, 746)
+    h.figures["steer"] = told
+    same((told["pause"], told["sounds after pause"], told["sounds after pause again"]), ("result: done", False, False), "pause")
+    same((told["play"], told["seek"], told["skip"], told["back"]), ("result: done", "result: done", "result: skipped", "result: done"), "transport")
+    same((told["remove"], told["move"], told["jump"], told["add next"]), ("result: removed", "result: moved", "result: done", "result: added"), "queue")
+    same((told["shuffle"], told["repeat"], told["clear"]), ("result: done", "result: done", "result: cleared"), "settings and clear")
+    same(told["settings after shuffle, repeat"], (True, 1), "the PC's own shuffle and repeat")
+    same((told["pause while off"], told["sounds after refused pause"], told["add while off"], told["add next while off"]),
+         ("result: not_allowed", True, "result: added", "result: not_allowed"), "switched off")
+    same((told["file after off"], told["file after on"], told["pause after on"]), (True, None, "result: done"), "on again")
+    return json.dumps(told)
+
+
+def steer_setting(h, pc, on):
+    """Settings > Account's "Guests can steer", found and pressed if it is not so already."""
+    def there():
+        return pc.words("Settings", box=(260, 40, 600, 130))
+    if not there():
+        pc.click((974, 32), "Settings")
+    assert wait_for(there, 8, 0.5), "no Settings"
+
+    def row():
+        return pc.words("Guests can steer", box=(260, 130, 840, 700))
+    if not row():
+        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
+        assert place, "no Account in Settings"
+        pc.click(place, "Account")
+        time.sleep(1)
+    for _ in range(14):
+        if row():
+            break
+        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+        time.sleep(0.4)
+    assert row(), "no such setting"
+    pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
+    time.sleep(0.6)
+
+    def is_on():
+        return not pc.settings().get("jam_steer_off")
+    h.picture(pc, f"87-setting-steer-{'on' if is_on() else 'off'}")
+    if is_on() is not on:
+        beside = pc.words("Queue", box=(842, 70, 930, 115))
+        pc.click((790 if beside else 1095, row()[1] + 36), "Guests can steer")
+        assert until_true(lambda: is_on() is on, 10), "it did not switch"
+        time.sleep(0.5)
+        h.both_sizes(pc, f"87-setting-steer-{'on' if on else 'off'}")
+        pc.resize(1143, 746)
+
+
+@scene
+async def the_menu_follows_its_song(h):
+    """J6 (the lead's 09:36 input): the host opens a queue song's menu, a guest moves that song to play next while it is
+    open, and "Remove from queue" takes that song from where it is now, not the one now in its old place. Then the
+    keyboard: a row clicked, a guest takes another, and Delete takes the row's song."""
+    pc = h.pc
+    await asyncio.to_thread(pc.play_album, "Copper Rooms")
+    await h.sounds(pc, "Copper One")
+    link = await h.starts(pc)
+    jo = await h.guest(link, "Jo")
+    await until("the queue shown", lambda: coming(jo) == ["Copper Two", "Copper Three", "Copper Four", "Copper Five"], 10)
+    pc.key("Escape")   # (the queue in the Jam panel's place)
+    queue_box = (842, 60, 1143, 690)
+    row = wait_for(lambda: pc.words("Copper Four", box=queue_box), 8, 0.5)
+    assert row, "no Copper Four in the queue"
+    pc.cmd("xdotool", "mousemove", *row, "click", "3")
+    item = wait_for(lambda: pc.words("Remove from queue"), 6, 0.5)
+    assert item, "no Remove from queue in its menu"
+    h.picture(pc, "88-menu-open-on-copper-four")
+    moved = await steered(jo, "move", entry=entry_of(jo, "Copper Four"), after=None)
+    await h.queued(pc, ["Copper One", "Copper Four", "Copper Two", "Copper Three", "Copper Five"], "moved under the open menu")
+    h.picture(pc, "89-moved-under-the-menu")
+    pc.click(item, "Remove from queue")
+    await h.queued(pc, ["Copper One", "Copper Two", "Copper Three", "Copper Five"], "the menu's own song taken")
+    h.picture(pc, "90-the-menus-song-taken")
+
+    # The keyboard, by entry: Copper Three clicked; a guest takes Copper Two; Delete takes Copper Three.
+    await until("shown", lambda: coming(jo) == ["Copper Two", "Copper Three", "Copper Five"], 10)
+    row = wait_for(lambda: pc.words("Copper Three", box=queue_box), 8, 0.5)
+    pc.click(row, "Copper Three")
+    removed = await steered(jo, "remove", entry=entry_of(jo, "Copper Two"))
+    await h.queued(pc, ["Copper One", "Copper Three", "Copper Five"], "a guest took Copper Two")
+    pc.key("Delete")
+    await h.queued(pc, ["Copper One", "Copper Five"], "Delete took the row's song")
+    h.picture(pc, "91-deleted-by-key")
+    jam_open(h, pc)
+    h.ends(pc)
+    same((moved, removed), ("result: moved", "result: removed"), "the guest's")
+    return "the menu followed its song to play next; Delete took the clicked song after a guest took the one above it"
+
+
 async def main():
     words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     words.add_argument("--windows", type=Path)

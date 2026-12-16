@@ -1007,10 +1007,14 @@ mod tests {
         jam.invoke_play_first(a.to_hex().into());
         assert_eq!(order(&ctl), "A* B* E G F");
         assert_eq!((server.board().0, jam.get_state().as_str()), (None, "Changing music…"), "until it is heard");
+        assert!(!format!("{:?}", server.view).contains("Title E"), "{:?}", server.view);
         crate::jam::measured(Measure { position_ms: 0, sounding: true, at: crate::jam::now() });
         ctl.jam.changing.set(false);
         assert_eq!(server.board(), (Some("Title A".into()), vec!["Title B".into()]));
-        assert!(!format!("{:?}", server.view).contains("Title E"), "{:?}", server.view);
+        // Once something is heard, the whole queue is shown (J6), what was paused included.
+        server.board();
+        let shown: Vec<_> = server.view.as_ref().unwrap().queue.iter().map(|entry| entry.title.as_str().to_owned()).collect();
+        assert_eq!(shown, ["Title B", "Title E", "Title G", "Title F"]);
         // One more goes behind the others, still before what was paused.
         server.adds("C").expect("added");
         assert_eq!(order(&ctl), "A* B* C* E G F");
