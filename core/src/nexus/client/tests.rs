@@ -4464,3 +4464,34 @@ fn lyrics_search_requires_the_current_hello_and_checks_the_unstamped_answer() {
     assert!(!rig.client.lyrics_search_supported());
     assert!(asks(&send(&mut rig, 8)).is_empty());
 }
+
+#[test]
+fn lyrics_search_cancellation_is_not_a_report_about_the_server() {
+    use crate::nexus::lyrics;
+    for transport_first in [false, true] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let opening = rig.start(kept_signed_in(1));
+        rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, lyrics::CAPABILITY]));
+        let scope = rig.client.app_session().unwrap().scope;
+        let body = account::encode(&lyrics::Request { head: scope.head(), words: "blue lantern".into() }).unwrap();
+        let send = |rig: &mut Rig, number| only_ask(&feature_post(rig, number, scope, lyrics::PATH, &body)).id;
+        let ask = send(&mut rig, 1);
+        let before = rig.client.live.as_ref().unwrap().reach;
+        assert!(!matches!(before, Reach::Down { .. }));
+        let mut order = [Happened::AppCancelled { request: 1 }, Happened::AskCancelled { ask }];
+        if transport_first { order.reverse(); }
+        let mut results = 0;
+        for event in order {
+            let out = rig.happen(event);
+            results += usize::from(app_result(&out, 1).is_some());
+            assert!(rig.client.live.as_ref().unwrap().reach == before, "reach changed, transport first = {transport_first}");
+            assert!(rig.client.lyrics_search_supported());
+            assert!(asks(&out).is_empty());
+            assert!(!rig.client.waits_for(ask));
+        }
+        assert_eq!(results, 1);
+        let next = send(&mut rig, 2);
+        rig.fail(next, How::Connect);
+        assert!(matches!(rig.client.live.as_ref().unwrap().reach, Reach::Down { .. }));
+    }
+}

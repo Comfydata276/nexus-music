@@ -385,6 +385,16 @@ export component MainWindow inherits Window {
         }
         return PressedIn.page;
     }
+    out property <bool> lyric-focus: top.typing && !Menu.open;
+    changed lyric-focus => { if !self.lyric-focus { Search.left-box(); } }
+    public pure function in-search-box(x: length, y: length) -> bool {
+        return top.contains-search(x, y);
+    }
+    public pure function lyric-hover(x: length, y: length) -> bool {
+        return x >= root.side-width + 2 * Theme.gap && root.pressed-in(x, y) == PressedIn.page
+            && (View.shelves.length > 0 || (!View.offers-first && (View.offers-title != "" || View.tail.length > 0)))
+            && y >= View.search-top + max(0px, View.after-songs + View.scroll-y);
+    }
     // The top bar's height (panels start below it), the player bar's, and what is under that:
     // one-host mode's accent strip (design D2 3.2), or a Jam's; none otherwise.
     property <length> panels-top: 60px;

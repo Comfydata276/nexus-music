@@ -43,6 +43,10 @@ pub fn key_comes(ui: &ui::MainWindow) {
 
 /// The mouse is about to be pressed in the window, there.
 pub fn press_comes(ui: &ui::MainWindow, x: f32, y: f32) {
+    // A press on a chip, Play or empty space need not take Slint text focus.
+    if ui.get_lyric_focus() && !ui.invoke_in_search_box(x, y) {
+        ui.global::<ui::Search>().invoke_left_box();
+    }
     let pressed = match ui.invoke_pressed_in(x, y) {
         ui::PressedIn::Queue => Pressed::Queue,
         ui::PressedIn::Page => Pressed::Page,

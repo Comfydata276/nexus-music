@@ -5,6 +5,8 @@ export enum Page { home, search, tracklist, artist, grid, settings, lyrics, now-
 export enum CardKind { album, artist, playlist, genre, mix, request, outside-artist }
 
 export struct Track {
+    lyric-match: bool,
+    lyric-line: string,
     id: string,
     title: string,
     artist: string,
@@ -306,6 +308,10 @@ export global Search {
     in-out property <bool> open;
     // The row picked out with the arrow keys; -1 for none.
     in-out property <int> highlight: -1;
+    in-out property <bool> preview-wanted;
+    callback edited(text: string);
+    callback left-box();
+    callback dismissed();
     callback preview(text: string);
     callback activate(index: int);
     // Right-clicked: the same menu the item has anywhere else.
@@ -440,6 +446,9 @@ export global View {
     // Rows can be dragged into a new order: a playlist shown in its own order, unfiltered.
     in property <bool> can-reorder;
 
+    // Local search. The first item below the song rows, in scroll coordinates.
+    in-out property <length> after-songs;
+    in-out property <length> search-top;
     in-out property <length> scroll-y;
     // Where a song list's first row starts on its page, below the cover, title and column
     // header: the page keeps it up to date, so the app can tell which row is at the top of
