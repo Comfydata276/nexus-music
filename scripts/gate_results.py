@@ -17,7 +17,7 @@ import re
 import sys
 import time
 
-FULL = ["locked", "workspace", "msvc", "harness"]
+FULL = ["locked", "workspace", "msvc", "harness", "release"]
 ROUND = ["named", "workspace", "harness"]
 
 
@@ -114,7 +114,17 @@ def judge(name, rc, secs, run, meta):
         if rc != 0 and not timed_out:
             fail = re.search(r"panicked at .*\n(.+)", log)
             seed = re.search(r"(\d+ devices, seed \d+)", log)
-            if seed:
+            # Panic hooks run even for caught panics in later batches. Only
+            # the caller, after joining every worker, prints the winning seed.
+            winners = re.findall(r"^long search failure: (\d+ devices, seed \d+) \((panic|violation)\)(?:: (.*))?$", log, re.M)
+            if winners:
+                winner, kind, message = winners[-1]
+                if kind == "panic":
+                    notes.append(f"a run panicked: {winner}: {message[:160]}")
+                else:
+                    notes.append(f"a run failed: {winner} (the shortest failing sequence is in the log)")
+                named.append(f"harness {winner}")
+            elif seed:
                 notes.append(f"a run failed: {seed.group(1)} (the shortest failing sequence is in the log)")
                 named.append(f"harness {seed.group(1)}")
             elif fail:
@@ -138,6 +148,27 @@ def judge(name, rc, secs, run, meta):
             result = "FAILED"
             notes.append("exit 0 but the log does not show a finished check")
         if rc != 0 and not timed_out and rc != 137:
+            notes.append(first_error(log) or f"exit {rc}: see the log")
+    elif name == "release":
+        # unittest's own report (-v): a line per test, "Ran N tests", then OK, OK (skipped=K) or FAILED.
+        ran = re.search(r"^Ran (\d+) tests? in", log, re.M)
+        ends = re.findall(r"^(OK|FAILED)(?: \(([^)]*)\))?\s*$", log, re.M)
+        count = int(ran.group(1)) if ran else 0
+        skipped = sum(int(n) for n in re.findall(r"skipped=(\d+)", ends[-1][1])) if ends else 0
+        for test, where, how in re.findall(r"^(\w+) \(([\w.]+)\) \.\.\. (FAIL|ERROR)\s*$", log, re.M):
+            named.append(where if where.endswith("." + test) else f"{where}.{test}")
+        detail = f"{count} tests of the release scripts" + (f", {skipped} SKIPPED" if skipped else "")
+        if not count:
+            result = "FAILED"
+            notes.append("no test ran")
+        elif result == "passed" and not (ends and ends[-1][0] == "OK" and not named):
+            result = "FAILED"
+            notes.append("exit 0 but unittest did not report OK")
+        if skipped:
+            # (unittest writes the reason as Python would: in double quotes when it holds a ').
+            why = re.search(r"""\.\.\. skipped (['"])(.*)\1\s*$""", log, re.M)
+            notes.append((why.group(2) if why else "some tests were skipped: see release.log")[:200])
+        if rc != 0 and not timed_out and rc != 137 and not named and count:
             notes.append(first_error(log) or f"exit {rc}: see the log")
     else:
         result = "FAILED"

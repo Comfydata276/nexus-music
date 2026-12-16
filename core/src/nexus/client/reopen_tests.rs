@@ -794,24 +794,24 @@ fn the_damping_is_cleared_by_a_line_that_held_a_minute_however_it_ended_and_by_q
 /// The rule over random sequences of name, retire, opens that fail, are refused (readable or
 /// not, busy, session ended) or succeed, the hello's answer, lost and malformed lines, stale
 /// callbacks, Offline, the network, wanting the line or not, Reconnect and time passing, with
-/// the back-off's random spread drawn. The search stops at `NEXUS_REOPEN_SEQUENCES` sequences
-/// (default 20,000) of 40 steps, or 60 seconds, and must reach its count.
+/// the back-off's random spread drawn. Run all `NEXUS_REOPEN_SEQUENCES` sequences (default
+/// 20,000) of 40 steps. Only the enclosing gate step has a timeout, as for recheck.
 #[test]
 fn a_signed_in_account_that_wants_the_line_always_has_one_open_or_a_reopen_scheduled() {
+    use std::io::Write;
     let sequences: u64 = std::env::var("NEXUS_REOPEN_SEQUENCES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let started = std::time::Instant::now();
     let mut ran = 0;
     for seed in 0..sequences {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
         if let Err((steps, why)) = run(seed, 40) {
             panic!("seed {seed}: {why}\n  steps: {steps:?}");
         }
         ran += 1;
     }
-    eprintln!("the reopen rule: {ran} sequences of 40 steps, no failure");
     assert_eq!(ran, sequences, "the search was cut short by its time limit");
+    // Write this measurement to the gate log even when libtest captures passing tests.
+    let elapsed = started.elapsed().as_secs_f64();
+    writeln!(std::io::stdout().lock(), "the reopen rule: {ran} sequences of 40 steps, no failure in {elapsed:.3}s").unwrap();
 }
 
 /// C27, the flap: a server (or proxy) that accepts and cuts ten seconds after Ready, again and

@@ -1,6 +1,7 @@
 //! App-session features use the same checked origin, ask fence and receipt handling as sign-in.
 
 use super::*;
+use crate::nexus::lyrics;
 use crate::nexus::{account::ReplyResult, jam::history::past, line::{Kind, SharingPost}, queue, record, requests, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +88,7 @@ pub fn app_room_wait_ms(waited_ms: u64) -> Option<u64> {
 pub(super) enum Endpoint {
     Stats,
     StatsOverview,
+    Lyrics,
     Grant,
     Delete,
     Requests,
@@ -101,6 +103,7 @@ impl Endpoint {
         Some(match path {
             events::STATS_PATH => Self::Stats,
             events::stats::PATH => Self::StatsOverview,
+            lyrics::PATH => Self::Lyrics,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
@@ -119,6 +122,7 @@ impl Endpoint {
         match self {
             Self::Stats => events::STATS_PATH,
             Self::StatsOverview => events::stats::PATH,
+            Self::Lyrics => lyrics::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
@@ -133,6 +137,7 @@ impl Endpoint {
         match self {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
             Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
+            Self::Lyrics => (lyrics::WITHIN_MS, lyrics::ANSWER_BYTES),
             Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
             Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
@@ -147,6 +152,7 @@ impl Endpoint {
         let head = match self {
             Self::Stats => account::read::<events::StatsRequest>(bytes)?.head,
             Self::StatsOverview => account::read::<events::stats::Request>(bytes)?.head,
+            Self::Lyrics => account::read::<lyrics::Request>(bytes)?.head,
             Self::Grant => {
                 let ask = account::read::<account::GrantRequest>(bytes)?;
                 let account::GrantChange::DeleteListeningData { account, .. } = ask.change;
@@ -190,7 +196,9 @@ impl Endpoint {
             Self::Stats => app_answer(events::read_stats_reply(status, body), scope, |_| None),
             Self::StatsOverview => app_answer(events::stats::read_reply(status, body), scope, |_| None),
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
-            Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
+            // Lyrics successes have no receipt and are checked in answer_for_app.
+            // Refusals use the same account envelope as other calls.
+            Self::Lyrics | Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
             Self::PastJams => app_answer(account::read_reply::<past::Pasts>(status, body), scope, |_| None),
             Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
             Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
@@ -288,7 +296,24 @@ impl Client {
         )
     }
 
-    pub(super) fn heard_overview_hello(&mut self, origin: &str, hello: &super::proto::Hello) {
+    /// The current online session has a confirmed origin offering lyric search.
+    /// Never ask for a hello just to service an optional typeahead lookup.
+    pub fn lyrics_search_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|s| s.verified && !s.offline) else { return false };
+        self.active_confirmed() && self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.lyrics_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
+        )
+    }
+
+    pub(super) fn lyrics_current(&self, scope: AppScope) -> bool {
+        self.lyrics_search_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope))
+    }
+
+    pub(super) fn heard_search_and_overview_hello(&mut self, origin: &str, hello: &super::proto::Hello) {
+        self.lyrics_hello.retain(|(at, _)| at != origin);
+        if hello.does(lyrics::CAPABILITY) {
+            self.lyrics_hello.push((origin.to_owned(), hello.id));
+        }
         self.overview_hello.retain(|(at, _)| at != origin);
         if hello.does(events::stats::CAPABILITY) {
             self.overview_hello.push((origin.to_owned(), hello.id));
@@ -302,6 +327,9 @@ impl Client {
             return AppResult::Stopped;
         }
         let Some(saved) = self.live.as_ref().and_then(|live| live.saved.as_ref()) else { return AppResult::Stopped };
+        if matches!(endpoint, Endpoint::Lyrics) && !self.lyrics_search_supported() {
+            return AppResult::NotAvailable;
+        }
         if endpoint.sharing() {
             if !now.verified {
                 return if self.seen(&saved.nexus).is_none() { AppResult::HelloPending } else { AppResult::Stopped };
@@ -331,6 +359,12 @@ impl Client {
             self.app_session().is_none_or(|now| now.scope != scope)
         } {
             return AppResult::Stopped;
+        }
+        if matches!(endpoint, Endpoint::Lyrics) && status == 200 {
+            if !from.current || !self.lyrics_current(scope) || from.stamp.is_some_and(|id| id != scope.backend) {
+                return AppResult::Stopped;
+            }
+            return if account::read::<lyrics::Answer>(body).is_ok() { AppResult::Checked } else { AppResult::Invalid };
         }
         let (answer, scoped) = endpoint.answer(status, body, scope);
         if scoped && matches!(&answer, Outcome::Done(identity, _) if *identity != write) {

@@ -12,9 +12,15 @@
 # The full gate runs, in order:
 #   locked     scripts/check --locked: the borrow audit, then the app's locked build
 #   workspace  scripts/dx cargo test --locked --workspace --no-fail-fast
+#              Recheck uses up to four workers, or one with NEXUS_RECHECK_SERIAL=1
 #   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
 #   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
-#              and three devices), built with [profile.harness]; it must report every run
+#              and three devices), built with [profile.harness]; it must report every run.
+#              Up to four workers, or one with NEXUS_HARNESS_SERIAL=1
+#   release    the release scripts' own tests (I1b: scripts/test_release*.py, scripts/release and
+#              scripts/release-beta run against stand-ins, never GitHub); release-beta's checks
+#              need the phone repo's stand-in for GitHub, and when it is missing they are
+#              skipped, and the verdict says so on a line of its own
 # A failed locked build stops the gate there (nothing else could build). A round gate runs
 # "named" (cargo test --locked --workspace --no-fail-fast -- A B; at least one test must run),
 # then workspace, then the harness at 4,000 runs.
@@ -150,6 +156,16 @@ if [ -n "$wait" ]; then
   attach "$run"; exit $?
 fi
 
+case "${NEXUS_HARNESS_SERIAL-0}" in
+  0|1) ;;
+  *) refuse "NEXUS_HARNESS_SERIAL must be 0 or 1" ;;
+esac
+
+case "${NEXUS_RECHECK_SERIAL-0}" in
+  0|1) ;;
+  *) refuse "NEXUS_RECHECK_SERIAL must be 0 or 1" ;;
+esac
+
 # --- the run itself, inside the build turn ----------------------------------------------
 if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   run="$NEXUS_GATE_RUN"
@@ -185,6 +201,9 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
   step() {
     local name="$1"; shift
     local envs=()
+    if [ "$name" = workspace ] || [ "$name" = named ]; then
+      local GATE_DX_EXTRA="-e NEXUS_RECHECK_SERIAL=${NEXUS_RECHECK_SERIAL-0}"
+    fi
     while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
     local t0=$SECONDS rc=0 peak="target/gate-peaks/${tag##*-}-$name.peak"
     rm -f "$peak"
@@ -200,7 +219,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     return $rc
   }
   harness() { # <step name> <runs for each of two and three devices>
-    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit" \
+    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit -e NEXUS_HARNESS_SERIAL=${NEXUS_HARNESS_SERIAL-0}" \
       step "$1" -- "$dx" cargo test --profile harness --locked -p nexus-core \
         the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture
     echo "$2" > "$run/$1.runs"
@@ -210,6 +229,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
       step workspace -- "$dx" cargo test --locked --workspace --no-fail-fast
       step msvc -- "$dx" cargo xwin check --release --locked --target x86_64-pc-windows-msvc
       harness harness 20000
+      step release -- python3 -I -B -m unittest discover -s scripts -p 'test_release*.py' -v
     fi
   else
     IFS=, read -ra named <<<"$filters"
@@ -308,7 +328,7 @@ elif { [ -e "$one_gate" ] && ! flock -n "$one_gate" true 2>/dev/null; } || { [ -
 fi
 env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
   "GATE_MODE=$mode" "GATE_FILTERS=$filters" "GATE_CALLER_WRAPPED=$wrapped")
-for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
+for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT NEXUS_HARNESS_SERIAL NEXUS_RECHECK_SERIAL DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR NEXUS_GATE_BOARD; do
   [ -n "${!v:-}" ] && env_for+=("$v=${!v}")
 done
 unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)-$$"

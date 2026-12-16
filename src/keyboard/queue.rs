@@ -231,8 +231,9 @@ fn a_press_beside_the_rows_leaves_delete_nothing_to_take() {
             assert_eq!((both.coming().as_str(), both.page_did()), ("AB|CD", vec![]), "{size:?}: {what}");
             both.shown.key(Key::DownArrow);
             both.shown.key(Key::Delete);
-            let left = if tab == 0 { "B|CD" } else { "AB|CD" };
-            assert_eq!((both.coming().as_str(), both.page_did()), (left, vec![]), "{size:?}: {what}, Down");
+            // (With "Recently played" shown, Down is the page's, and the keys with it: C102 item 4.)
+            let (left, page): (_, &[&str]) = if tab == 0 { ("B|CD", &[]) } else { ("AB|CD", &["move 1", "remove"]) };
+            assert_eq!((both.coming().as_str(), both.page_did()), (left, page.iter().map(|one| one.to_string()).collect()), "{size:?}: {what}, Down");
         }
     }
 }
@@ -314,6 +315,71 @@ fn a_row_s_menu_leaves_the_keyboard_on_the_row() {
     }
 }
 
+/// C102 item 5: with a menu open the keys are its until it closes; none acts on what is behind
+/// it. The player's own keys still reach the player, as C100 left them: Space before an entry
+/// is chosen, Left and Right, and the arrows with Ctrl. On 1e4c3e53 F6 flipped the lists behind
+/// the menu, Ctrl+A lit the page's songs, Page Down and End moved the page's row, and Alt+Left
+/// went to the page before with the menu still open.
+#[test]
+fn with_a_menu_open_no_key_acts_on_what_is_behind_it() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let both = Both::new("nexus-queue-menu-keys", size, "ABC", 0);
+        let (menu, window) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.as_weak());
+        both.player().on_queue_menu(move |_, _, _| window.unwrap().global::<ui::Menu>().set_open(true));
+        let window = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || window.unwrap().global::<ui::Menu>().set_open(false));
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let app = both.app();
+        let said = asked.clone();
+        app.on_go_back(move || said.borrow_mut().push("back".into()));
+        let said = asked.clone();
+        app.on_go_forward(move || said.borrow_mut().push("forward".into()));
+        let said = asked.clone();
+        app.on_refresh(move || said.borrow_mut().push("refresh".into()));
+        let said = asked.clone();
+        app.on_undo(move || said.borrow_mut().push("undo".into()));
+        let said = asked.clone();
+        app.on_navigate(move |to| said.borrow_mut().push(format!("to {to}")));
+        let toggled = Rc::new(std::cell::Cell::new(0));
+        let count = toggled.clone();
+        both.player().on_toggle(move || count.set(count.get() + 1));
+        let y = FIRST + ROW;
+        both.press(both.x, y, PointerEventButton::Right);
+        both.let_go(both.x, y, PointerEventButton::Right);
+        assert!(menu.get_open(), "{size:?}");
+        let (muted, search) = (both.player().get_muted(), app.get_search_focus());
+        let window = both.shown.ctl.ui.window();
+        let with = |held: Key, key: slint::SharedString| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: held.into() });
+            both.shown.key(key);
+            window.dispatch_event(WindowEvent::KeyReleased { text: held.into() });
+            both.shown.settle();
+        };
+        // The player's own: Space, before an entry is chosen.
+        both.shown.key(" ");
+        assert_eq!(toggled.get(), 1, "{size:?}: Space");
+        for key in [Key::F6, Key::PageDown, Key::End, Key::Home, Key::PageUp, Key::F5, Key::Delete, Key::Backspace] {
+            both.shown.key(key);
+        }
+        both.shown.key("m");
+        for key in ["a", "f", "z", "r", ","] { with(Key::Control, key.into()); }
+        // (Alt+Down is the menu's: it moves to its first entry.)
+        for key in [Key::LeftArrow, Key::RightArrow, Key::DownArrow] { with(Key::Alt, key.into()); }
+        assert!(menu.get_open(), "{size:?}: the menu went");
+        assert_eq!(
+            (both.coming().as_str(), both.ring().as_deref(), both.page_did(), asked.take(), app.get_search_focus(), both.player().get_muted()),
+            ("ABC", Some("B"), vec![], vec![], search, muted),
+            "{size:?}: a key went past the menu"
+        );
+        // Escape puts it away; then the keys are for what they were for.
+        both.shown.key(Key::Escape);
+        assert!(!menu.get_open(), "{size:?}");
+        both.shown.key(Key::Delete);
+        assert_eq!((both.coming().as_str(), both.page_did()), ("AC", vec![]), "{size:?}");
+    }
+}
+
 /// The next song comes on while a row is chosen: the ring goes with its song, and from the one
 /// that came on to none.
 #[test]
@@ -375,6 +441,113 @@ fn the_keyboard_is_not_left_in_a_queue_that_is_gone() {
         both.shown.key(Key::Tab);
         both.shown.key(Key::DownArrow);
         assert_eq!(both.page_did(), ["move 1"], "{size:?}");
+    }
+}
+
+/// C102 item 4: with nothing in the queue to move through (its last song plays, or "Recently
+/// played" is shown), a key that moves is the page's, and the keys go with it. On 1e4c3e53 the
+/// arrows did nothing there until a press on the page, or Tab / F6.
+#[test]
+fn with_nothing_in_the_queue_to_move_through_the_arrows_are_the_page_s() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        let left = size.0 - 270.0;
+        // The last song of the queue double-clicked: it plays, nothing comes after it.
+        let both = Both::new("nexus-queue-last", size, "AB", 0);
+        both.click_row(1);
+        both.plays_on();
+        both.plays_on();
+        assert_eq!((both.coming().as_str(), both.app().get_keys_in_queue()), ("", true), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        assert_eq!((both.page_did(), both.app().get_keys_in_queue()), (vec!["move 1".to_string()], false), "{size:?}: Down");
+        both.shown.key(Key::Return);
+        assert_eq!(both.page_did(), ["play"], "{size:?}: then Return");
+        // "Recently played" pressed: every key that moves.
+        let both = Both::new("nexus-queue-recent", size, "AB", 0);
+        both.click_row(0);
+        both.click(left + 120.0, 92.0);
+        assert_eq!((both.app().get_queue_tab(), both.app().get_keys_in_queue()), (1, true), "{size:?}");
+        both.shown.key(Key::PageDown);
+        assert!(!both.app().get_keys_in_queue(), "{size:?}: the keys went with it");
+        for key in [Key::UpArrow, Key::End, Key::Home, Key::PageUp] { both.shown.key(key); }
+        assert_eq!(both.page_did(), ["move 10", "move -1", "move 1000000", "move -1000000", "move -10"], "{size:?}");
+        // Where the queue has songs to move through, as before: those keys stay the queue's.
+        let both = Both::new("nexus-queue-has", size, "AB", 0);
+        both.click_row(0);
+        for key in [Key::PageDown, Key::End, Key::Home, Key::PageUp] { both.shown.key(key); }
+        assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("A")), "{size:?}");
+        both.shown.key(Key::DownArrow);
+        assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("B")), "{size:?}");
+    }
+}
+
+/// C102 fix round 1: another device's queue painted dimmed (that device asleep or its link
+/// lost, or its rows awaited) is there but can't be used just now. With the keys in it (pressed
+/// before, or on a dimmed row), Down, Delete and Return take nothing from the playlist behind it,
+/// as on C101; once the device is back, Down moves in its queue again.
+#[test]
+fn a_queue_held_just_now_keeps_the_keys_and_the_playlist_behind_it_its_songs() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        for (held, clicked_after) in [("dimmed", false), ("dimmed", true), ("rows awaited", false), ("stale", false)] {
+            // (Rows awaited: the other device's rows haven't come; none are painted.)
+            let coming = if held == "rows awaited" { "" } else { "ABC" };
+            let both = Both::new("nexus-queue-held", size, coming, 0);
+            let linked = both.shown.ctl.ui.global::<ui::Linked>();
+            let hold = |on: bool| match held {
+                "dimmed" => { linked.set_one_host(on); linked.set_dimmed(on); }
+                "rows awaited" => linked.set_awaiting_full(on),
+                _ => linked.set_stale(on),
+            };
+            if !clicked_after { both.click_row(0); }
+            hold(true);
+            if clicked_after { both.click_row(0); }
+            assert!(both.app().get_keys_in_queue(), "{size:?} {held}: the keys are the queue's");
+            for key in [Key::DownArrow, Key::Delete, Key::Return, Key::End, Key::Delete] { both.shown.key(key); }
+            assert_eq!((both.page_did(), both.app().get_keys_in_queue(), both.coming()), (vec![], true, coming.to_string()),
+                "{size:?} {held} (clicked after: {clicked_after}): nothing left the playlist or the queue");
+            hold(false);
+            both.shown.key(Key::DownArrow);
+            if coming.is_empty() {
+                // Its view came with nothing to come: a move is the page's (item 4).
+                assert_eq!((both.page_did(), both.app().get_keys_in_queue()), (vec!["move 1".to_string()], false), "{size:?} {held}: back");
+            } else {
+                assert_eq!((both.page_did(), both.ring().as_deref()), (vec![], Some("B")), "{size:?} {held}: back, Down is the queue's");
+            }
+        }
+    }
+}
+
+/// C102 item 6: at 820x560 the search's list lies over the open queue. A press while it is up
+/// picks a suggestion or puts the list away, and reaches neither list beneath it, so it leaves
+/// the keys where they were. On 1e4c3e53 a press on a suggestion's right-hand part counted as
+/// "the queue, on no row", and on its left-hand part as the page. (Fix round 1, should-know 4:
+/// x = 600, which at 820 is over both the list and the queue, and the row each press chose.)
+#[test]
+fn a_press_on_the_search_s_list_leaves_the_keys_where_they_were() {
+    let _loop = crate::controller::test_loop::take();
+    for size in SIZES {
+        for (keys_in_queue, x) in [(false, size.0 - 120.0), (true, size.0 * 0.4), (false, size.0 * 0.4), (true, 600.0), (false, 600.0)] {
+            let both = Both::new("nexus-queue-search", size, "ABC", 0);
+            if keys_in_queue { both.click_row(1); }
+            let search = both.shown.ctl.ui.global::<ui::Search>();
+            let picked = Rc::new(RefCell::new(Vec::new()));
+            let said = picked.clone();
+            search.on_activate(move |at| said.borrow_mut().push(at));
+            let one = |title: &str| ui::Suggestion { kind: 2, title: title.into(), subtitle: "Song".into(), ..Default::default() };
+            search.set_items(ModelRc::new(VecModel::from(vec![one("Hour Three"), one("Hour Four"), one("Hour One")])));
+            search.set_open(true);
+            both.shown.settle();
+            both.shown.picture(&format!("search-over-queue-{}", size.0));
+            let before = (both.app().get_keys_in_queue(), both.ring());
+            both.click(x, 146.0);
+            assert_eq!((both.app().get_keys_in_queue(), both.ring()), before, "{size:?} at {x}: {keys_in_queue}");
+            // Beside the list (x = width - 120) the press puts it away and picks nothing; on it,
+            // the press picks the row under it, the second ("Hour Four"), at 820 over the queue.
+            let beside = x == size.0 - 120.0;
+            let chose = if beside { vec![] } else { vec![1] };
+            assert_eq!((picked.take(), search.get_open()), (chose, !beside), "{size:?} at {x}: what the press chose");
+        }
     }
 }
 
@@ -470,4 +643,141 @@ fn every_real_press_is_asked_about_first() {
     let source = include_str!("../nexus/signin.rs");
     let hook = source.split("on_winit_window_event").nth(1).unwrap();
     assert!(hook[..hook.find("EventResult::Propagate").unwrap()].contains("keyboard::press_comes("));
+}
+
+/// C102 fix round 1, MUST 5: a queue song's menu left open while the song that plays ends (or
+/// Ctrl+Right) acts on the song it was opened on. "Remove from queue" takes that song from
+/// where it is now; if it has come on, or the queue was changed under the menu, nothing is
+/// taken and the person is told. "Play next" and "Add to queue" were always the song's own.
+/// On 1f96b373 the menu removed the song now in the old place: the neighbour.
+#[test]
+fn a_queue_song_s_menu_acts_on_that_song_after_the_queue_plays_on() {
+    let _loop = crate::controller::test_loop::take();
+    let changed = "The queue changed. Check it and try again.";
+    let toast = |both: &Both| {
+        let toast = both.shown.ctl.ui.global::<ui::Toast>();
+        let said = toast.get_visible().then(|| toast.get_text().to_string());
+        toast.set_visible(false);
+        said
+    };
+    for size in SIZES {
+        // Opened on B, then A ends: B is taken, not C now in its old place.
+        let both = Both::new("nexus-queue-menu-on", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(1, 0., 0.);
+        both.plays_on();
+        assert_eq!(both.coming(), "BCD", "{size:?}");
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both)), ("CD", None), "{size:?}: B opened on");
+
+        // Opened on A, which then comes on: nothing is taken.
+        let both = Both::new("nexus-queue-menu-came", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(0, 0., 0.);
+        both.plays_on();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("BCD", Some(changed)), "{size:?}: A came on");
+
+        // The queue changed under the menu (C taken by a key): nothing is taken.
+        let both = Both::new("nexus-queue-menu-edit", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        ctl.remove_upcoming_here(1);
+        both.shown.settle();
+        ctl.act_on_menu("remove-queue");
+        assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("ACD", Some(changed)), "{size:?}: changed under it");
+
+        // "Play next" from a menu opened on C, after A ends: C comes next, as a second copy.
+        let both = Both::new("nexus-queue-menu-next", size, "ABCD", 0);
+        let ctl = &both.shown.ctl;
+        ctl.open_queue_menu(2, 0., 0.);
+        both.plays_on();
+        ctl.act_on_menu("play-next");
+        both.shown.settle();
+        assert_eq!(both.coming(), "C|BCD", "{size:?}: play next");
+    }
+}
+
+/// C102 fix round 1, item 4: a menu opened over a field or a panel that has the keyboard has
+/// the keys before them. Ctrl+F, "Hour", right-click a suggestion: no letter, Backspace or
+/// Delete edits the search behind the menu; Space and Left go to the player, as they do with
+/// the keys at the window; Escape puts the menu away and leaves the suggestions, and only the
+/// next Escape closes those. With Connect open and a row's menu beside it, Escape puts the menu
+/// away first and the next one closes Connect. On a9ee69f2 Escape closed the suggestions and
+/// Connect under the menu, and the letters, Backspace and Space edited the search.
+#[test]
+fn a_menu_over_a_field_or_a_panel_has_the_keys_before_them() {
+    let _loop = crate::controller::test_loop::take();
+    // Each miss is written down, so one run shows them all.
+    let mut missed = Vec::new();
+    let mut check = |what: String, ok: bool| if !ok { missed.push(what) };
+    for size in SIZES {
+        let both = Both::new("nexus-menu-over-field", size, "ABC", 0);
+        let window = both.shown.ctl.ui.window();
+        let (menu, search, app) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.global::<ui::Search>(), both.app());
+        let weak = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || weak.unwrap().global::<ui::Menu>().set_open(false));
+        let weak = both.shown.ctl.ui.as_weak();
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let said = asked.clone();
+        search.on_menu(move |at, _, _| {
+            said.borrow_mut().push(format!("menu {at}"));
+            weak.unwrap().global::<ui::Menu>().set_open(true);
+        });
+        let said = asked.clone();
+        both.player().on_toggle(move || said.borrow_mut().push("toggle".into()));
+        let said = asked.clone();
+        both.player().on_seek_by(move |by| said.borrow_mut().push(format!("seek {by}")));
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        both.shown.key("f");
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        for letter in ["H", "o", "u", "r"] { both.shown.key(letter); }
+        assert_eq!(app.get_search_text().as_str(), "Hour", "{size:?}: the search has the keys");
+        let one = |title: &str| ui::Suggestion { kind: 2, title: title.into(), subtitle: "Song".into(), ..Default::default() };
+        search.set_items(ModelRc::new(VecModel::from(vec![one("Hour Three"), one("Hour Four"), one("Hour One")])));
+        search.set_open(true);
+        both.shown.settle();
+        let x = size.0 * 0.4;
+        both.press(x, 146.0, PointerEventButton::Right);
+        both.let_go(x, 146.0, PointerEventButton::Right);
+        assert!(menu.get_open(), "{size:?}: no menu");
+        let opened = asked.take();
+        assert!(opened.len() == 1 && opened[0].starts_with("menu "), "{size:?}: {opened:?}");
+        for key in [slint::SharedString::from("m"), Key::Backspace.into(), Key::Delete.into(), " ".into(), Key::LeftArrow.into()] {
+            both.shown.key(key);
+        }
+        let seen = (app.get_search_text().to_string(), asked.take(), menu.get_open(), search.get_open());
+        check(format!("{size:?}: a key went to the search behind the menu: {seen:?}"),
+            seen == ("Hour".into(), vec!["toggle".to_string(), "seek -5".to_string()], true, true));
+        // (Put back as it was, to see Escape on its own.)
+        app.set_search_text("Hour".into());
+        menu.set_open(true);
+        search.set_open(true);
+        both.shown.settle();
+        both.shown.key(Key::Escape);
+        let seen = (menu.get_open(), search.get_open());
+        check(format!("{size:?}: Escape put away the wrong one: {seen:?}"), seen == (false, true));
+        menu.set_open(false);
+        both.shown.key(Key::Escape);
+        let seen = (search.get_open(), app.get_search_text().to_string());
+        check(format!("{size:?}: the next Escape: {seen:?}"), seen == (false, "Hour".into()));
+
+        // Connect open, a row's menu beside it.
+        let both = Both::new("nexus-menu-over-connect", size, "ABC", 0);
+        let (menu, linked) = (both.shown.ctl.ui.global::<ui::Menu>(), both.shown.ctl.ui.global::<ui::Linked>());
+        let weak = both.shown.ctl.ui.as_weak();
+        menu.on_dismissed(move || weak.unwrap().global::<ui::Menu>().set_open(false));
+        linked.set_open(true);
+        both.shown.settle();
+        menu.set_open(true);
+        both.shown.settle();
+        both.shown.key(Key::Escape);
+        let seen = (menu.get_open(), linked.get_open());
+        check(format!("{size:?}: Escape closed Connect under the menu: {seen:?}"), seen == (false, true));
+        menu.set_open(false);
+        linked.set_open(true);
+        both.shown.key(Key::Escape);
+        check(format!("{size:?}: the next Escape left Connect"), !linked.get_open());
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
 }

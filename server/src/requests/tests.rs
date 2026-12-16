@@ -2280,6 +2280,117 @@ fn a_batch_waiting_for_its_device_releases_the_account_and_expires() {
     assert!(!lidarr.take_calls().iter().any(|call| call.starts_with("PUT ") || call.starts_with("POST ")));
 }
 
+/// S19k: a server on a clock the test moves, a list of `lines` songs none of which the server
+/// can place (so each waits for the app), and the moment they all wait. The clock starts past
+/// the keeper's one-minute allowance after opening the store.
+fn s19k_waiting_list(name: &str, lines: usize) -> (MockLidarr, TestServer, Person, JobId, Arc<AtomicU64>) {
+    let lidarr = MockLidarr::start();
+    let offset = Arc::new(AtomicU64::new(61_000));
+    let clock = {
+        let offset = offset.clone();
+        Arc::new(move || now() + offset.load(Ordering::Relaxed))
+    };
+    let (server, [admin, _, _]) = TestServer::start_with_clock(name, Some(endpoint(lidarr.address)), clock);
+    let page = server.redeem(admin, 1, TEST_PAGE);
+    server.configure(&page);
+    let admin = server.admin_app(&page);
+    let songs = (0..lines)
+        .map(|k| BatchLine { artist: "Quillon Vane".into(), album: String::new(), song: format!("Lantern Song {k}") })
+        .collect();
+    let job = begun(server.call(&admin, begin(1, Change::Batch { singles: false, lines: songs })));
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let saved = s19k_saved(&server, job);
+        if saved.len() == lines && saved.iter().all(|line| line.progress == Some(BatchLineProgress::NeedsResolution)) {
+            // All reached by the server at about the same time, as today: the clock has not moved.
+            let times: Vec<u64> = saved.iter().map(|line| line.awaiting_ms.unwrap()).collect();
+            assert!(times.iter().max().unwrap() - times.iter().min().unwrap() < 20_000);
+            break;
+        }
+        assert!(Instant::now() < until, "the list did not wait for the app");
+        thread::sleep(Duration::from_millis(30));
+    }
+    (lidarr, server, admin, job, offset)
+}
+
+fn s19k_saved(server: &TestServer, job: JobId) -> Vec<SavedLine> {
+    let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
+    let mut read = db.prepare("SELECT progress FROM requests_lines WHERE job = ?1 ORDER BY line").unwrap();
+    read.query_map([row_id(job).unwrap()], |row| row.get::<_, String>(0)).unwrap()
+        .map(|text| decode::<SavedLine>(text.unwrap().as_bytes()).unwrap())
+        .collect()
+}
+
+/// Answers line `index` with the album at `at_ms` on the test's clock: whether it was taken.
+fn s19k_answer(server: &TestServer, admin: &Person, offset: &AtomicU64, job: JobId, index: u16, at_ms: u64) -> bool {
+    offset.store(at_ms, Ordering::Relaxed);
+    match server.call(admin, Call::ResolveBatchLine { job, index, release: MusicBrainzId::new(ALBUM) }) {
+        Answer::BatchResolutionAccepted => true,
+        Answer::Refused { reason: Refusal::NotAllowed } => false,
+        _ => panic!("unexpected answer to a resolution"),
+    }
+}
+
+/// The app looks the lines up one after another, `step_ms` apart: none is "too late" for
+/// having waited its turn, and the list then finishes with every song placed.
+fn s19k_answered_in_turn(name: &str, lines: u16, step_ms: u64) {
+    let (lidarr, server, admin, job, offset) = s19k_waiting_list(name, usize::from(lines));
+    let refused: Vec<u16> = (0..lines)
+        .filter(|&index| !s19k_answer(&server, &admin, &offset, job, index, 61_000 + (u64::from(index) + 1) * step_ms))
+        .collect();
+    assert_eq!(refused, Vec::<u16>::new(), "lines refused as too late");
+    assert_eq!(done_in_time(&server, &admin, job), Completed::Batch);
+    let saved = s19k_saved(&server, job);
+    assert_eq!(saved.len(), usize::from(lines));
+    assert!(saved.iter().all(|line| matches!(&line.progress, Some(BatchLineProgress::Done { album }) if album.offer.0.as_str() == ALBUM)),
+        "not every line was placed: {:?}", saved.iter().map(|line| &line.progress).collect::<Vec<_>>());
+    assert!(lidarr.take_calls().iter().any(|call| call == "POST command"));
+}
+
+#[test]
+fn s19k_eighteen_songs_at_twenty_two_and_a_half_seconds_are_all_taken() {
+    // Today line 14 on (315 s and later) is "Looked up too late" (15 Dec, L1).
+    s19k_answered_in_turn("s19k-eighteen", 18, 22_500);
+}
+
+#[test]
+fn s19k_three_hundred_songs_at_one_a_second_are_all_taken() {
+    s19k_answered_in_turn("s19k-three-hundred", 300, 1_000);
+}
+
+#[test]
+fn s19k_with_the_app_silent_from_line_five_the_rest_close_five_minutes_after_its_last_answer() {
+    let wait = wire::RESOLUTION_WAIT_SECONDS * 1000;
+    let (lidarr, server, admin, job, offset) = s19k_waiting_list("s19k-silent", 12);
+    let reached = s19k_saved(&server, job)[11].awaiting_ms.unwrap();
+    let mut last = 0;
+    for index in 0..5u16 {
+        last = 61_000 + (u64::from(index) + 1) * 10_000;
+        assert!(s19k_answer(&server, &admin, &offset, job, index, last));
+    }
+    // Every line still waiting was moved on to the last answer, in that answer's write (the
+    // test's real time adds a little); an older server reads that as five minutes from it.
+    let saved = s19k_saved(&server, job);
+    let moved = saved[5].awaiting_ms.unwrap();
+    assert!(moved >= reached + (last - 61_000), "the clock of the waiting lines did not move on");
+    assert!(saved[5..].iter().all(|line| line.awaiting_ms == Some(moved) && line.resolution.is_none()));
+    assert!(saved[..5].iter().all(|line| line.resolution.is_some()));
+
+    // Ten seconds before five minutes after the last answer: still waiting, nothing sent.
+    offset.store(last + wait - 10_000, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(300));
+    let saved = s19k_saved(&server, job);
+    assert!(saved[5..].iter().all(|line| line.progress == Some(BatchLineProgress::NeedsResolution)));
+    assert!(!lidarr.take_calls().iter().any(|call| call.starts_with("POST ")));
+    // Five minutes after it: closed with today's words (not found), the rest placed.
+    offset.store(last + wait + 1_000, Ordering::Relaxed);
+    assert!(!s19k_answer(&server, &admin, &offset, job, 7, last + wait + 1_000), "a line past its limit was taken");
+    assert_eq!(server.done(&admin, job), Completed::Batch);
+    let saved = s19k_saved(&server, job);
+    assert!(saved[..5].iter().all(|line| matches!(&line.progress, Some(BatchLineProgress::Done { .. }))));
+    assert!(saved[5..].iter().all(|line| line.progress == Some(BatchLineProgress::NotFound) && line.resolution.is_none()));
+}
+
 #[test]
 fn sign_out_closes_an_awaiting_line_and_finishes_the_rest_of_the_batch() {
     let lidarr = MockLidarr::start();

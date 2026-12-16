@@ -14,6 +14,7 @@ have is a verdict of PASSED, or a PASS receipt, when a step failed: the tests na
 test_a_failed_* look for exactly that.
 """
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -101,6 +102,26 @@ cd "$(dirname "$0")/.."
 exec scripts/dx check-locked "$@"
 '''
 
+FAKE_RELEASE_TESTS = '''"""Stand-in for scripts/test_release*.py, as the scenario file tells it (release=...)."""
+import os
+import unittest
+
+home = os.environ["HOME"]
+with open(os.path.join(home, "scenario")) as f:
+    how = dict(line.strip().split("=", 1) for line in f if "=" in line).get("release", "pass")
+with open(os.path.join(home, "calls.log"), "a") as f:
+    f.write("release tests\\n")
+
+if how != "zero":
+    class ReleaseChecks(unittest.TestCase):
+        def test_a_release_check(self):
+            self.assertNotEqual(how, "fail", "a release check failed")
+
+        @unittest.skipIf(how == "skip", "SKIPPED: scripts/release-beta's checks did not run: no stand-in for GitHub")
+        def test_a_check_against_the_stand_in(self):
+            pass
+'''
+
 FAKE_TURN = '''#!/usr/bin/env bash
 echo "turn $BUILD_LANE" >> "$HOME/turns.log"
 [ -e "$HOME/no-turn" ] && exit 75
@@ -127,6 +148,7 @@ class Gate(unittest.TestCase):
             shutil.copy2(os.path.join(HERE, name), os.path.join(self.tree, "scripts", name))
         self.write(os.path.join(self.tree, "scripts", "dx"), FAKE_DX)
         self.write(os.path.join(self.tree, "scripts", "check"), FAKE_CHECK)
+        self.write(os.path.join(self.tree, "scripts", "test_release_standin.py"), FAKE_RELEASE_TESTS)
         self.write(os.path.join(self.tree, ".gitignore"), "/target\n")
         self.turn = os.path.join(self.bin, "build-turn")
         self.write(self.turn, FAKE_TURN)
@@ -191,15 +213,34 @@ class Gate(unittest.TestCase):
         self.assertEqual(r["verdict"], "FAIL", r)
 
 
+class HarnessFailure(unittest.TestCase):
+    def test_the_final_seed_wins_over_an_earlier_panic_hook(self):
+        judge = runpy.run_path(os.path.join(HERE, "gate_results.py"))["judge"]
+        for diagnostic in ("(violation)", "(panic): first panic"):
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as run:
+                with open(os.path.join(run, "harness.runs"), "w") as f:
+                    f.write("20000\n")
+                with open(os.path.join(run, "harness.log"), "w") as f:
+                    f.write("thread 'worker' panicked at harness.rs:1:\nlater: 2 devices, seed 100100\n")
+                    f.write(f"long search failure: 2 devices, seed 100099 {diagnostic}\n")
+                result, _, notes, named = judge("harness", 101, 1, run, {})
+                self.assertEqual(result, "FAILED")
+                self.assertEqual(named, ["harness 2 devices, seed 100099"])
+                self.assertIn("first panic" if "panic" in diagnostic else "shortest failing sequence", notes[0])
+                self.assertNotIn("100100", notes[0])
+
+
 class FullGate(Gate):
     def test_full_gate_passes_and_leaves_a_pass_receipt(self):
         rc, out, err = self.gate()
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(out.startswith("GATE PASSED  full gate, windows, " + self.commit[:12]), out)
         self.assertLessEqual(len(out.splitlines()), 12, out)
-        for step in ("locked", "workspace", "msvc", "harness"):
+        for step in ("locked", "workspace", "msvc", "harness", "release"):
             self.assertRegex(out, rf"\n  {step} +passed ")
         self.assertIn("1873 passed, 0 failed, 2 ignored", out)
+        self.assertIn("2 tests of the release scripts", out)
+        self.assertNotIn("SKIPPED", out)
         self.assertIn("40000 of 40000 runs, compile 1m05s, runs 2m31s", out)
         r = self.receipt()
         self.assertEqual((r["repo"], r["commit"], r["mode"], r["verdict"]), ("windows", self.commit, "full", "PASS"))
@@ -210,8 +251,30 @@ class FullGate(Gate):
         self.assertEqual(calls[2], "cargo xwin check --release --locked --target x86_64-pc-windows-msvc")
         self.assertEqual(calls[3], "cargo test --profile harness --locked -p nexus-core "
                          "the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture")
+        self.assertEqual(calls[4], "release tests", "the release scripts' tests run last (I1b)")
         with open(os.path.join(self.home, "turns.log")) as f:
             self.assertEqual(f.read(), "turn rust\n", "one build turn, on the rust lane, for the whole gate")
+
+    def test_a_failed_release_check_is_never_passed(self):
+        self.scenario(release="fail")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertRegex(out, r"\n  release +FAILED ")
+        self.assertIn("test_release_standin.ReleaseChecks.test_a_release_check", out)
+
+    def test_release_checks_skipped_are_said_in_the_verdict(self):
+        self.scenario(release="skip")
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"\n  release +passed .*2 tests of the release scripts, 1 SKIPPED")
+        self.assertIn("SKIPPED: scripts/release-beta's checks did not run: no stand-in for GitHub", out)
+        self.assertIn("1 SKIPPED", self.receipt()["step.release"])
+
+    def test_no_release_test_run_is_failed(self):
+        self.scenario(release="zero")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertIn("no test ran", out)
 
     def test_harness_report_inside_the_libtest_result(self):
         self.scenario(harness="interleaved")
@@ -255,7 +318,7 @@ class FullGate(Gate):
         rc, out, _ = self.gate()
         self.assertFailedNotPassed(rc, out)
         self.assertIn("error[E0425]", out)
-        self.assertEqual(out.count("not run (the locked build failed)"), 3, out)
+        self.assertEqual(out.count("not run (the locked build failed)"), 4, out)
         self.assertEqual(len(self.calls()), 1)
 
     def test_a_hung_step_is_stopped_at_its_time_limit(self):
@@ -326,7 +389,7 @@ class FullGate(Gate):
         self.write(self.turn, "#!/usr/bin/env bash\nexit 1\n")
         rc, out, _ = self.gate()
         self.assertFailedNotPassed(rc, out)
-        self.assertEqual(out.count("NOT RUN (the gate stopped early"), 4, out)
+        self.assertEqual(out.count("NOT RUN (the gate stopped early"), 5, out)
 
 
 class Rounds(Gate):
