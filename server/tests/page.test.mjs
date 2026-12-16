@@ -347,8 +347,10 @@ test("busy on the way back is tried again with the same proof and the same waits
   const tries = refuse => {
     const browser = new Browser().joined();
     browser.closed();
-    const at = [];
+    const at = [], until = browser.now + 13 * 3_600_000;
     for (let seen = 1; browser.inside && at.length < 10_000;) {
+      // A way back that never comes fails here, not by running for ever.
+      assert.ok(browser.now < until, `still inside after 13 hours, with ${at.length} tries`);
       browser.pass(250);
       if (browser.sockets.length === seen) continue;
       seen += 1;
