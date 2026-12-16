@@ -375,7 +375,7 @@ export component MainWindow inherits Window {
     // or puts it away, and reaches nothing beneath, C102), another panel, the title bar and the
     // player bar.
     public pure function pressed-in(x: length, y: length) -> PressedIn {
-        if !App.signed-in || root.asked || Menu.open || (Search.open && Search.items.length > 0)
+        if !App.signed-in || root.asked || Menu.open || Search.open
             || y < root.panels-top || y >= root.height - root.bar-height - root.foot-height
             || (Toast.visible && x >= toast.x && x < toast.x + toast.width && y >= toast.y && y < toast.y + toast.height) {
             return PressedIn.elsewhere;
@@ -937,7 +937,7 @@ export component MainWindow inherits Window {
             width: root.width;
         }
 
-        if App.signed-in && Search.open && Search.items.length > 0: SearchOverlay {
+        if App.signed-in && Search.open: SearchOverlay {
             anchor-x: top.search-x;
             anchor-width: top.search-width;
         }
@@ -1057,7 +1057,7 @@ export component MainWindow inherits Window {
     // keyboard. Opened by the person it comes up over those, and they are there after it. Once
     // up, only the above take its place.
     property <bool> held-may: Held.ask && self.held-first && (Held.opened || (!Menu.open && !Linked.open && !self.jam-open
-        && !self.offer-there && !(Search.open && Search.items.length > 0) && !Drag.active
+        && !self.offer-there && !Search.open && !Drag.active
         && !top.typing && Held.fields-with-keys == 0));
     property <bool> held-up;
     changed held-may => {

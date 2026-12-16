@@ -292,3 +292,115 @@ fn lyric_search_refresh_keeps_only_surviving_song_targets() {
         }
     });
 }
+
+fn shown(ctl: &Rc<Controller>, ordinary: &[&str]) {
+    let app = ctl.ui.global::<ui::App>();
+    app.set_search_text("blue lan".into());
+    app.set_search_focus(1);
+    for _ in 0..3 {
+        slint::platform::update_timers_and_animations();
+        ctl.ui.window().take_snapshot().unwrap();
+    }
+    ctl.edit_lyrics("blue lan");
+    local_rows(ctl, ordinary);
+    let ticket = ctl.lyric_search.preview.borrow().as_ref().unwrap().ticket.clone();
+    ctl.receive_lyrics(&ticket, found());
+    assert!(ctl.ui.global::<ui::Search>().get_open());
+}
+
+fn local_rows(ctl: &Controller, ordinary: &[&str]) {
+    ctl.show_preview(crate::search::Results {
+        songs: ordinary.iter().map(|id| song(id)).collect(), ..Default::default()
+    });
+    ctl.local_preview_ready();
+}
+
+fn edit(ctl: &Controller, words: &str) -> Arc<Ticket> {
+    ctl.ui.global::<ui::App>().set_search_text(words.into());
+    ctl.edit_lyrics(words);
+    ctl.lyric_search.preview.borrow().as_ref().unwrap().ticket.clone()
+}
+
+#[test]
+fn lyric_search_edit_keeps_the_ordinary_rows_and_highlight() {
+    in_window(|ctl| {
+        shown(ctl, &["a", "b"]);
+        let search = ctl.ui.global::<ui::Search>();
+        let rows = search.get_items();
+        search.set_highlight(1);
+        let ticket = edit(ctl, "blue lant");
+        assert!(search.get_open(), "edit closed the mixed popup");
+        assert_eq!(rows.row_count(), 2);
+        assert_eq!(ctl.suggestions.borrow().len(), 2);
+        assert_eq!(rows.row_data(1).unwrap().subtitle, "Song • Copper Vale");
+        assert_eq!(search.get_highlight(), 1);
+        local_rows(ctl, &["b", "a"]);
+        assert_eq!(search.get_items().row_data(1).unwrap().title, "Harbour b");
+        assert_eq!(search.get_highlight(), 1);
+        ctl.receive_lyrics(&ticket, found());
+        assert_eq!(search.get_items().row_count(), 4);
+        assert_eq!(search.get_highlight(), 1);
+        let latest = edit(ctl, "blue lante");
+        local_rows(ctl, &["a", "c"]);
+        assert_eq!(search.get_highlight(), -1, "a different song inherited the old target");
+        ctl.end_lyric_wait(&latest);
+        assert!(search.get_open(), "no lyric hits must leave the ordinary suggestions alone");
+    });
+}
+
+#[test]
+fn lyric_search_line_edit_keeps_the_popup_but_never_an_old_action() {
+    in_window(|ctl| {
+        shown(ctl, &[]);
+        let search = ctl.ui.global::<ui::Search>();
+        search.set_highlight(0);
+        let old = edit(ctl, "blue lant");
+        assert!(search.get_open(), "edit closed the lyric-only popup");
+        assert_eq!(search.get_highlight(), -1);
+        assert!(ctl.suggestions.borrow().is_empty());
+        assert_eq!(search.get_items().row_count(), 0);
+        let next = edit(ctl, "blue lante");
+        local_rows(ctl, &[]);
+        ctl.receive_lyrics(&old, found());
+        ctl.end_lyric_wait(&old);
+        assert!(search.get_open() && search.get_items().row_count() == 0);
+        ctl.receive_lyrics(&next, found());
+        ctl.end_lyric_wait(&next);
+        assert!(search.get_open() && search.get_items().row_count() > 0);
+        let pending = edit(ctl, "blue lanter");
+        ctl.leave_lyric_preview();
+        ctl.receive_lyrics(&pending, found());
+        assert!(!search.get_open());
+    });
+}
+
+#[test]
+fn lyric_search_waiting_overlay_absorbs_the_press_that_dismisses_it() {
+    in_window(|ctl| {
+        shown(ctl, &[]);
+        let ticket = edit(ctl, "blue lant");
+        local_rows(ctl, &[]);
+        ctl.ui.window().take_snapshot().unwrap();
+        let covered = || ctl.ui.invoke_pressed_in(367., 96.) == ui::PressedIn::Elsewhere;
+        assert!(covered());
+        pressed(true);
+        crate::keyboard::press_comes(&ctl.ui, 367., 96.);
+        pressed(false);
+        assert!(ticket.cancelled.load(Ordering::Acquire));
+        assert!(covered(), "the press reached the page behind the waiting row");
+    });
+}
+
+#[test]
+fn lyric_search_backspacing_to_one_word_keeps_an_ordinary_target_without_a_lookup() {
+    in_window(|ctl| {
+        shown(ctl, &["a", "b"]);
+        let search = ctl.ui.global::<ui::Search>();
+        search.set_highlight(1);
+        ctl.edit_lyrics("blue");
+        assert!(ctl.lyric_search.preview.borrow().is_none());
+        local_rows(ctl, &["a", "b"]);
+        assert!(search.get_open());
+        assert_eq!(search.get_highlight(), 1);
+    });
+}

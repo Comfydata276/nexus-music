@@ -3255,11 +3255,33 @@ impl Controller {
         let albums = found.albums.into_iter().map(Suggestion::Card);
         let songs = found.songs.into_iter().map(Suggestion::Song);
         // An artist who matches what was typed leads; otherwise the songs do.
-        let list: Vec<Suggestion> = if found.artist_first {
+        let mut list: Vec<Suggestion> = if found.artist_first {
             artists.chain(songs).chain(albums).collect()
         } else {
             songs.chain(artists.take(1)).chain(albums).collect()
         };
+        let search = self.ui.global::<ui::Search>();
+        let continuing = self.continuing_preview() && search.get_open();
+        let mut highlight = -1;
+        let mut same_slots = false;
+        if continuing {
+            // Keep surviving suggestions in their slots. A disappearing row
+            // must never hand its highlight to another result at that index.
+            let old = self.suggestions.borrow();
+            let same = |a: &Suggestion, b: &Suggestion| match (a, b) {
+                (Suggestion::Song(a), Suggestion::Song(b)) => a.id == b.id,
+                (Suggestion::Card(a), Suggestion::Card(b)) => a.kind == b.kind && a.id == b.id,
+                _ => false,
+            };
+            for (i, item) in old.iter().take(list.len()).enumerate() {
+                if let Some(j) = list.iter().position(|next| same(item, next)) { list.swap(i, j); }
+            }
+            if let Some(item) = old.get(search.get_highlight() as usize)
+                && let Some(i) = list.iter().position(|next| same(item, next)) {
+                highlight = i as i32;
+            }
+            same_slots = list.len() >= old.len() && old.iter().zip(&list).all(|(a, b)| same(a, b));
+        }
         let rows: Vec<ui::Suggestion> = list
             .iter()
             .map(|suggestion| match suggestion {
@@ -3283,10 +3305,11 @@ impl Controller {
                 },
             })
             .collect();
-        let search = self.ui.global::<ui::Search>();
-        search.set_highlight(-1);
-        search.set_open(!rows.is_empty());
-        search.set_items(ModelRc::new(VecModel::from(rows)));
+        search.set_highlight(highlight);
+        search.set_open(!rows.is_empty() || (continuing && self.has_lyric_preview()));
+        if !same_slots || !update_slots(&search.get_items(), &rows) {
+            search.set_items(ModelRc::new(VecModel::from(rows)));
+        }
         self.ordinary_suggestions.set(list.len());
         *self.suggestions.borrow_mut() = list;
     }

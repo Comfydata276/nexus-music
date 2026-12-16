@@ -104,6 +104,9 @@ pub(super) struct State {
     page: RefCell<Option<Lookup>>,
     // The normal preview may finish after the lyric answer.
     preview_ready: Cell<bool>,
+    // Keep the ordinary targets through their next refresh, even when this
+    // edit shortened the query to one word and has no new lyric lookup.
+    continuing: Cell<bool>,
 }
 
 struct Lookup {
@@ -166,7 +169,7 @@ impl Ticket {
 }
 
 impl Lookup {
-    fn start(words: &str) -> Option<Self> {
+    fn start(words: &str, continuing: bool) -> Option<Self> {
         if !crate::nexus::lyrics_enabled() { return None; }
         let who = app_nexus_calls::current().filter(|c| c.verified && !c.offline)?;
         let (number, index) = crate::search::numbered()?;
@@ -175,20 +178,33 @@ impl Lookup {
         // Avoid retaining a large copy during debounce. A replaced copy cancels us.
         let work = ticket.clone();
         slint::Timer::single_shot(QUIET, move || {
-            if !work.current() { return; }
+            if !work.current() {
+                if continuing { with(|ctl| ctl.end_lyric_wait(&work)); }
+                return;
+            }
             let until = Instant::now() + LIMIT;
+            if continuing {
+                // The queue, transport and UI share one deadline. A lost answer
+                // must not strand the waiting row or cause a second lookup.
+                let expiry = work.clone();
+                slint::Timer::single_shot(LIMIT, move || { with(|ctl| ctl.end_lyric_wait(&expiry)); });
+            }
             WORKER.spawn(move || {
                 let stop = || Instant::now() >= until || !work.current();
                 if stop() { return; }
-                let Some(answer) = crate::nexus::lookup_lyrics(work.who, work.words.clone(), work.cancelled.clone(), until) else { return };
-                if answer.hits.is_empty() || stop() { return; }
-                let Some((n, index)) = crate::search::numbered() else { return };
-                if n != work.number { return; }
-                let found = Matches::resolve(&index.library, answer);
-                if found.songs.is_empty() || stop() { return; }
+                let found = crate::nexus::lookup_lyrics(work.who, work.words.clone(), work.cancelled.clone(), until)
+                    .filter(|a| !a.hits.is_empty() && !stop())
+                    .and_then(|answer| {
+                        let (n, index) = crate::search::numbered()?;
+                        (n == work.number).then(|| Matches::resolve(&index.library, answer))
+                    })
+                    .filter(|m| !m.songs.is_empty() && !stop());
+                if found.is_none() && !continuing { return; }
                 post(move |ctl| {
-                    if Instant::now() < until && work.current() {
+                    if let Some(found) = found && Instant::now() < until && work.current() {
                         ctl.receive_lyrics(&work, found);
+                    } else if continuing {
+                        ctl.end_lyric_wait(&work);
                     }
                 });
             });
@@ -199,23 +215,54 @@ impl Lookup {
 
 impl Controller {
     pub(super) fn edit_lyrics(&self, words: &str) {
-        if !crate::nexus::lyrics_enabled() && self.lyric_search.preview.borrow().is_none() { return; }
-        if self.lyric_search.preview.borrow().as_ref().is_some_and(|lookup| lookup.visible) {
-            self.close_preview();
-        }
-        self.cancel_preview();
-        if self.is_offline() { return; }
+        let state = &self.lyric_search;
+        if !crate::nexus::lyrics_enabled() && state.preview.borrow().is_none() { return; }
+        let projected = state.preview.take().is_some_and(|l| l.visible);
+        if projected { self.remove_lyric_suggestions(); }
         let words = words.trim();
-        if self.lyric_search.page.borrow().as_ref().is_some_and(|l| !l.visible && l.ticket.words != words) {
-            self.lyric_search.page.take();
+        let continuing = (projected || state.continuing.get()) && !words.is_empty()
+            && self.ui.global::<ui::Search>().get_open();
+        self.cancel_preview();
+        state.continuing.set(continuing);
+        if !self.is_offline() {
+            if self.lyric_search.page.borrow().as_ref().is_some_and(|l| !l.visible && l.ticket.words != words) {
+                self.lyric_search.page.take();
+            }
+            state.preview.replace(Lookup::start(words, continuing));
         }
-        self.lyric_search.preview.replace(Lookup::start(words));
+        if state.preview.borrow().is_none() { self.close_empty_preview(); }
     }
 
-    // Leave the ordinary suggestions alone. An already drawn row may be the
-    // target of this very press. Only a pending lookup could add to the popup.
+    fn close_empty_preview(&self) {
+        if self.suggestions.borrow().is_empty() { self.close_preview(); }
+    }
+
+    fn end_lyric_wait(&self, ticket: &Arc<Ticket>) {
+        let state = &self.lyric_search;
+        if state.preview.borrow().as_ref().is_some_and(|l| Arc::ptr_eq(ticket, &l.ticket) && !l.visible) {
+            state.continuing.set(false);
+            self.close_empty_preview();
+        }
+    }
+
+    pub(super) fn continuing_preview(&self) -> bool { self.lyric_search.continuing.get() }
+
+    pub(super) fn has_lyric_preview(&self) -> bool { self.lyric_search.preview.borrow().is_some() }
+
+    // Leave ordinary suggestions and drawn rows available for a click. A
+    // waiting row has no action, but the press must not hit the page below.
     pub(super) fn leave_lyric_preview(&self) {
-        self.lyric_search.preview.borrow_mut().take_if(|lookup| !lookup.visible);
+        let pending = self.lyric_search.preview.borrow_mut().take_if(|lookup| !lookup.visible);
+        if pending.is_some() && self.continuing_preview() && self.suggestions.borrow().is_empty() {
+            self.cancel_preview();
+            if DOWN.get() {
+                post(|ctl| {
+                    if !ctl.has_lyric_preview() { ctl.close_empty_preview(); }
+                });
+            } else {
+                self.close_preview();
+            }
+        }
     }
 
     pub(super) fn cancel_preview(&self) {
@@ -224,10 +271,12 @@ impl Controller {
         self.preview_count.set(next);
         self.preview_latest.store(next, Ordering::Relaxed);
         self.lyric_search.preview_ready.set(false);
+        self.lyric_search.continuing.set(false);
         self.lyric_search.preview.take();
     }
 
     pub(crate) fn clear_lyrics(&self) {
+        if self.continuing_preview() { self.close_empty_preview(); }
         self.cancel_preview();
         self.lyric_search.page.take();
     }
@@ -260,7 +309,7 @@ impl Controller {
         }
         if let Route::Search(query) = route {
             if !state.carry(query, Ticket::current) {
-                state.page.replace(Lookup::start(query));
+                state.page.replace(Lookup::start(query, false));
             }
             self.cancel_preview();
         } else {
@@ -277,7 +326,10 @@ impl Controller {
     }
 
     pub(super) fn local_preview_ready(&self) {
-        if self.lyric_search.preview.borrow().is_none() { return; }
+        if !self.has_lyric_preview() {
+            self.lyric_search.continuing.set(false);
+            return;
+        }
         self.lyric_search.preview_ready.set(true);
         self.preview_lyrics();
     }
@@ -288,6 +340,7 @@ impl Controller {
         let Some(lookup) = preview.as_mut().filter(|l| !l.visible && l.ticket.current()) else { return };
         if !self.ui.get_lyric_focus() || self.ui.global::<ui::App>().get_search_text().trim() != lookup.ticket.words {
             preview.take();
+            self.close_empty_preview();
             return;
         }
         let Some(matches) = &lookup.matches else { return };
@@ -305,29 +358,34 @@ impl Controller {
         }
     }
 
+    // An edit and a new library both retire just the lyric projection. Keep
+    // ordinary slots, their actions and their keyboard target in place.
+    fn remove_lyric_suggestions(&self) {
+        let search = self.ui.global::<ui::Search>();
+        let keep = self.ordinary_suggestions.get();
+        let mut list = self.suggestions.borrow_mut();
+        list.truncate(keep);
+        let items = search.get_items();
+        if let Some(rows) = items.as_any().downcast_ref::<VecModel<ui::Suggestion>>() {
+            while rows.row_count() > keep { rows.remove(rows.row_count() - 1); }
+            for (i, suggestion) in list.iter().enumerate() {
+                if let (Suggestion::Song(song), Some(mut row)) = (suggestion, rows.row_data(i)) {
+                    row.subtitle = format!("Song • {}", song.artist_label()).into();
+                    rows.set_row_data(i, row);
+                }
+            }
+        }
+        if search.get_highlight() >= keep as i32 { search.set_highlight(-1); }
+    }
+
     pub(crate) fn discard_stale_lyrics(self: &Rc<Self>) {
         let state = &self.lyric_search;
         if state.preview.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
-            // A refresh retires only the lyric projection. Keep ordinary rows,
-            // their highlighted index and any still-pending local search.
+            state.continuing.set(false);
             if state.preview.take().is_some_and(|lookup| lookup.visible) {
-                let search = self.ui.global::<ui::Search>();
-                let keep = self.ordinary_suggestions.get();
-                let mut list = self.suggestions.borrow_mut();
-                list.truncate(keep);
-                let items = search.get_items();
-                if let Some(rows) = items.as_any().downcast_ref::<VecModel<ui::Suggestion>>() {
-                    while rows.row_count() > keep { rows.remove(rows.row_count() - 1); }
-                    for (i, suggestion) in list.iter().enumerate() {
-                        if let (Suggestion::Song(song), Some(mut row)) = (suggestion, rows.row_data(i)) {
-                            row.subtitle = format!("Song • {}", song.artist_label()).into();
-                            rows.set_row_data(i, row);
-                        }
-                    }
-                }
-                if search.get_highlight() >= keep as i32 { search.set_highlight(-1); }
-                if keep == 0 { self.close_preview(); }
+                self.remove_lyric_suggestions();
             }
+            self.close_empty_preview();
         }
         if state.page.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
             let Some(old) = state.page.take() else { return };

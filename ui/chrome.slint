@@ -844,6 +844,18 @@ export component SearchOverlay inherits Rectangle {
         rows := VerticalLayout {
             padding: 6px;
 
+            // Only a previously visible lyric popup waits open with no actions.
+            if Search.items.length == 0: HorizontalLayout {
+                padding-left: 10px;
+                height: 56px;
+                Text {
+                    text: "Looking for lyrics…";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+
             for item[index] in Search.items: SuggestionRow {
                 item: item;
                 highlighted: index == Search.highlight;
