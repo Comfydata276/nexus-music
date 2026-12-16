@@ -248,6 +248,12 @@ impl Controller {
         if !crate::nexus::lyrics_enabled() && state.preview.borrow().is_none() && state.page.borrow().is_none() {
             return;
         }
+        // A press can still choose a drawn suggestion. Once navigation replaces
+        // the words, neither that row nor its keyboard highlight belongs here.
+        let words = match route { Route::Search(query) => query.as_str(), _ => "" };
+        if self.ui.global::<ui::App>().get_search_text() != words {
+            self.close_preview();
+        }
         if self.is_offline() {
             self.clear_lyrics();
             return;

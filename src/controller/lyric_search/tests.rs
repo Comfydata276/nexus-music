@@ -237,3 +237,29 @@ fn lyric_search_controller_skips_offline_even_before_session_updates() {
         assert!(ctl.lyric_search.page.borrow().is_some());
     });
 }
+
+#[test]
+fn lyric_search_navigation_retires_the_highlighted_popup_after_a_press() {
+    in_window(|ctl| {
+        let app = ctl.ui.global::<ui::App>();
+        let search = ctl.ui.global::<ui::Search>();
+        app.set_search_text("blue lantern".into());
+        app.set_search_focus(1);
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            ctl.ui.window().take_snapshot().unwrap();
+        }
+        ctl.edit_lyrics("blue lantern");
+        ctl.show_preview(crate::search::Results::default());
+        ctl.local_preview_ready();
+        let ticket = ctl.lyric_search.preview.borrow().as_ref().unwrap().ticket.clone();
+        ctl.receive_lyrics(&ticket, found());
+        search.set_highlight(0);
+        ctl.leave_lyric_preview();
+        assert!(search.get_open() && search.get_highlight() == 0, "press must still allow a row click");
+        ctl.navigate(Route::Settings);
+        assert!(app.get_search_text().is_empty());
+        assert!(!search.get_open(), "the old suggestion is still live over Settings");
+        assert_eq!(search.get_highlight(), -1);
+    });
+}
