@@ -187,3 +187,104 @@ fn the_player_has_its_own_share() {
     let clears: Vec<Outcome> = guests.iter_mut().take(3).map(|guest| press(&mut rig, guest, Steer::Clear(Nothing {}))).collect();
     assert_eq!(clears, [Outcome::Cleared, Outcome::Cleared, Outcome::TooFast]);
 }
+
+/// Every one of the eleven, said against a state the host never sent, is refused before the
+/// host is asked: each names the state it was pressed on, and that one is not yet.
+#[test]
+fn a_steer_on_a_state_never_sent_is_changed() {
+    let every = [
+        Steer::Play(on(9)), Steer::Pause(on(9)), Steer::Skip(on(9)), Steer::Back(on(9)), Steer::Seek(SeekTo { song: song(9), to_ms: 1_000 }),
+        Steer::Jump(OnEntry { entry: song(2) }), Steer::Remove(OnEntry { entry: song(2) }), Steer::Move(MoveTo { entry: song(3), after: None }),
+        Steer::Clear(Nothing {}), Steer::Shuffle(Switch { on: true }), Steer::Repeat(crate::nexus::jam::app::RepeatTo { mode: crate::nexus::jam::app::Repeat::All }),
+    ];
+    for act in every {
+        let (mut rig, mut sam) = steering();
+        sam.n += 1;
+        let (run, generation, revision) = (sam.welcome.run, sam.welcome.generation, rig.view.revision + 1);
+        let said = rig.say(sam.conn, FromGuest::Steer(guest::Steer { n: sam.n, run, generation, revision, r#do: act.clone() }));
+        assert_eq!(outcomes(&said), [Outcome::Changed], "{act:?}");
+        assert_eq!(rig.applies(), [], "{act:?}");
+        // On the state it was shown, the same goes to the host with that state's number.
+        let shown = rig.view.revision;
+        rig.now += 6_000;
+        rig.pulse();
+        rig.publish(|view| view.clock += 1);
+        rig.seen.clear();
+        sam.n += 1;
+        rig.say(sam.conn, FromGuest::Steer(guest::Steer { n: sam.n, run, generation, revision: shown, r#do: act.clone() }));
+        let applies = rig.applies();
+        assert!(matches!(&applies[..], [apply] if apply.revision == shown && shown < rig.view.revision), "{act:?}: {applies:?}");
+    }
+}
+
+/// A steer for another Jam, or for this one before its line was given again, is refused and
+/// never sent on.
+#[test]
+fn a_steer_for_another_run_or_generation_is_changed() {
+    let (mut rig, mut sam) = steering();
+    let revision = rig.view.revision;
+    for (run, generation) in [(RunId::from_bytes([9; 16]), sam.welcome.generation), (sam.welcome.run, sam.welcome.generation + 1), (sam.welcome.run, 0)] {
+        rig.seen.clear();
+        sam.n += 1;
+        let said = rig.say(sam.conn, FromGuest::Steer(guest::Steer { n: sam.n, run, generation, revision, r#do: Steer::Pause(on(9)) }));
+        assert_eq!(outcomes(&said), [Outcome::Changed]);
+        assert_eq!(rig.applies(), []);
+    }
+}
+
+/// A station has no queue to put a song first in: an add to play next is `radio`, and one to
+/// the end goes on as ever.
+#[test]
+fn a_station_has_nothing_to_play_next() {
+    let (mut rig, mut sam) = steering();
+    rig.publish(|view| (view.state, view.now) = (Playing::Radio, None));
+    rig.found(&mut sam, &[4]);
+    rig.seen.clear();
+    sam.n += 1;
+    let (run, generation) = (sam.welcome.run, sam.welcome.generation);
+    let said = rig.say(sam.conn, FromGuest::Add(guest::Add { n: sam.n, run, generation, handle: handle(4), next: true }));
+    assert_eq!(outcomes(&said), [Outcome::Radio]);
+    assert_eq!(rig.applies(), []);
+    rig.now += 6_000;
+    rig.seen.clear();
+    assert!(matches!(rig.add(&mut sam, 4)[..], [ToGuest::Pending(_)]));
+    assert!(matches!(&rig.applies()[..], [apply] if matches!(&apply.change, Change::Add(add) if !add.next)));
+}
+
+/// A steer said again with its own number, as a page does after a lost line, is done once and
+/// answered with what it did: a clear or a skip is not made twice, and says nothing of what the
+/// queue is now. Said again it spends no share.
+#[test]
+fn a_steer_said_again_is_done_once() {
+    for (act, outcome) in [(Steer::Clear(Nothing {}), Outcome::Cleared), (Steer::Skip(on(9)), Outcome::Skipped)] {
+        let (mut rig, mut sam) = steering();
+        let revision = rig.view.revision;
+        let (run, generation) = (sam.welcome.run, sam.welcome.generation);
+        let again = |rig: &mut Rig, sam: &Guest| rig.say(sam.conn, FromGuest::Steer(guest::Steer { n: sam.n, run, generation, revision, r#do: act.clone() }));
+        assert!(matches!(&steer(&mut rig, &mut sam, act.clone())[..], [ToGuest::Pending(pending)] if pending.n == sam.n));
+        let applies = rig.applies();
+        let [apply] = &applies[..] else { panic!("{act:?}: {applies:?}") };
+        // Before the answer: still on its way, and not sent again.
+        assert!(matches!(&again(&mut rig, &sam)[..], [ToGuest::Pending(pending)] if pending.n == sam.n), "{act:?}");
+        assert_eq!(rig.applies(), [], "{act:?}");
+        rig.do_it(apply);
+        assert_eq!(outcomes(&told(&rig.seen, sam.conn)), [outcome], "{act:?}");
+        // The queue is another now; said again, it is the same answer, and nothing is sent.
+        rig.publish(|view| view.queue = Upto::new(vec![entry(5)]).unwrap());
+        for _ in 0..5 {
+            rig.now += 1_000;
+            rig.seen.clear();
+            assert_eq!(outcomes(&again(&mut rig, &sam)), [outcome], "{act:?}");
+            assert_eq!(rig.applies(), [], "{act:?}");
+        }
+        // And read on a line of its own by its number.
+        let told = rig.say(sam.conn, FromGuest::Read(guest::Read { n: Some(sam.n) }));
+        assert_eq!(outcomes(&told), [outcome], "{act:?}");
+        // Its shares were spent once: the next is let through.
+        rig.now += 6_000;
+        rig.pulse();
+        rig.seen.clear();
+        steer(&mut rig, &mut sam, Steer::Pause(on(9)));
+        assert_eq!(rig.applies().len(), 1, "{act:?}");
+    }
+}

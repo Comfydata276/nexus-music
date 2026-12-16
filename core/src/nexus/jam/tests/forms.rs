@@ -69,6 +69,109 @@ fn every_form_is_exact() {
     assert!(FromGuest::read(&[0xff, 0xfe]).is_err());
 }
 
+/// J6: a guest's steer, every one of the eleven as the words say it, and the same change as the
+/// server hands it on to the host.
+#[test]
+fn every_steer_is_read_as_its_words_say() {
+    let one = "01010101010101010101010101010101";
+    let two = "02020202020202020202020202020202";
+    let steer = |act: &str| format!(r#"{{"steer":{{"n":3,"run":"{one}","generation":1,"revision":7,"do":{{{act}}}}}}}"#);
+    use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, RepeatTo, SeekTo, Switch};
+    use crate::nexus::jam::form::Nothing;
+    use crate::nexus::jam::guest::Act;
+    let (on, none) = (|| OnSong { song: Some(song(1)) }, || OnSong { song: None });
+    let every = [
+        (format!(r#""play":{{"song":"{one}"}}"#), Act::Play(on())),
+        (r#""play":{"song":null}"#.to_owned(), Act::Play(none())),
+        (format!(r#""pause":{{"song":"{one}"}}"#), Act::Pause(on())),
+        (r#""pause":{"song":null}"#.to_owned(), Act::Pause(none())),
+        (format!(r#""skip":{{"song":"{one}"}}"#), Act::Skip(on())),
+        (r#""skip":{"song":null}"#.to_owned(), Act::Skip(none())),
+        (format!(r#""back":{{"song":"{one}"}}"#), Act::Back(on())),
+        (format!(r#""seek":{{"song":"{one}","to_ms":93000}}"#), Act::Seek(SeekTo { song: song(1), to_ms: 93_000 })),
+        (format!(r#""jump":{{"entry":"{two}"}}"#), Act::Jump(OnEntry { entry: song(2) })),
+        (format!(r#""remove":{{"entry":"{two}"}}"#), Act::Remove(OnEntry { entry: song(2) })),
+        (format!(r#""move":{{"entry":"{two}","after":"{one}"}}"#), Act::Move(MoveTo { entry: song(2), after: Some(song(1)) })),
+        (format!(r#""move":{{"entry":"{two}","after":null}}"#), Act::Move(MoveTo { entry: song(2), after: None })),
+        (r#""clear":{}"#.to_owned(), Act::Clear(Nothing {})),
+        (r#""shuffle":{"on":true}"#.to_owned(), Act::Shuffle(Switch { on: true })),
+        (r#""repeat":{"mode":"one"}"#.to_owned(), Act::Repeat(RepeatTo { mode: app::Repeat::One })),
+    ];
+    let mut kinds = std::collections::BTreeSet::new();
+    for (text, act) in every {
+        let said = FromGuest::Steer(guest::Steer { n: 3, run: RunId::from_bytes([1; 16]), generation: 1, revision: 7, r#do: act.clone() });
+        assert_eq!(std::str::from_utf8(said.encode().unwrap().bytes()).unwrap(), steer(&text), "{text}");
+        assert_eq!(FromGuest::read(steer(&text).as_bytes()), Ok(said), "{text}");
+        kinds.insert(text.split('"').nth(1).unwrap().to_owned());
+        // The same change, as the server says it to the host.
+        let crate::nexus::jam::room::Asked::Steer(change, 7) = crate::nexus::jam::room::Asked::of(act, 7) else { panic!("a steer") };
+        let apply = ToHost::Apply(Apply {
+            run: RunId::from_bytes([1; 16]), op: 1, grant: 1, generation: 1, participant: 2, name: Label::typed("Sam").unwrap(), mode: Mode::Playing,
+            change, revision: 7, clock: 1_000, since_ms: 0, within_ms: 6_000,
+        });
+        let body = apply.encode().unwrap();
+        assert!(std::str::from_utf8(body.bytes()).unwrap().contains(&format!(r#""change":{{{text}}}"#)), "{text}");
+        assert_eq!(ToHost::read(body.bytes()), Ok(apply), "{text}");
+    }
+    assert_eq!(kinds.len(), 11, "all eleven: {kinds:?}");
+    // Four deep is the most a guest's message may be, and a seek is that deep; five is not read.
+    assert_eq!(wire_depth(&steer(&format!(r#""seek":{{"song":"{one}","to_ms":0}}"#))), 4);
+    let five = steer(&format!(r#""seek":{{"song":"{one}","to_ms":0,"x":{{}}}}"#));
+    assert_eq!(wire_depth(&five), 5);
+    assert!(FromGuest::read(five.as_bytes()).is_err());
+    // (No form a guest may send is five deep, so the gate is asked itself: it lets four through
+    // and stops five before a member is read.)
+    let gate = |text: &str| crate::nexus::wire::read_raw_at_depth(text.as_bytes(), FROM_GUEST_MAX, FROM_GUEST_DEPTH).is_ok();
+    assert!(gate(&steer(&format!(r#""seek":{{"song":"{one}","to_ms":0}}"#))));
+    assert!(!gate(&five));
+    let five = format!(r#"{{"steer":{{"n":3,"run":"{one}","generation":1,"revision":7,"do":{{"clear":{{"x":[]}}}}}}}}"#);
+    assert!(FromGuest::read(five.as_bytes()).is_err());
+    for bad in [
+        // A move after itself is no move.
+        format!(r#""move":{{"entry":"{two}","after":"{two}"}}"#),
+        format!(r#""move":{{"entry":"{two}"}}"#),
+        format!(r#""seek":{{"song":"{one}","to_ms":-1}}"#),
+        format!(r#""seek":{{"song":"{one}","to_ms":1.5}}"#),
+        format!(r#""seek":{{"song":"{one}","to_ms":"1"}}"#),
+        format!(r#""seek":{{"song":"{one}","to_ms":{}}}"#, WHOLE_MAX + 1),
+        format!(r#""seek":{{"song":null,"to_ms":0}}"#),
+        format!(r#""jump":{{"entry":null}}"#),
+        r#""clear":{"revision":7}"#.to_owned(),
+        r#""clear":null"#.to_owned(),
+        r#""shuffle":{"on":1}"#.to_owned(),
+        r#""repeat":{"mode":"two"}"#.to_owned(),
+        r#""play":{}"#.to_owned(),
+        r#""add":{}"#.to_owned(),
+        format!(r#""skip":{{"song":"{one}"}},"back":{{"song":"{one}"}}"#),
+    ] {
+        assert!(FromGuest::read(steer(&bad).as_bytes()).is_err(), "{bad}");
+    }
+    assert!(FromGuest::read(steer(&format!(r#""seek":{{"song":"{one}","to_ms":{WHOLE_MAX}}}"#)).as_bytes()).is_ok());
+    let unwhole = format!(r#"{{"steer":{{"n":3,"run":"{one}","generation":1,"revision":{},"do":{{"clear":{{}}}}}}}}"#, WHOLE_MAX + 1);
+    assert!(FromGuest::read(unwhole.as_bytes()).is_err());
+    let without = format!(r#"{{"steer":{{"n":3,"run":"{one}","generation":1,"do":{{"clear":{{}}}}}}}}"#);
+    assert!(FromGuest::read(without.as_bytes()).is_err(), "a steer names the state it was pressed on");
+}
+
+/// How deep the objects and lists of a text go.
+fn wire_depth(text: &str) -> usize {
+    let (mut inside, mut most, mut quoted, mut escaped) = (0usize, 0usize, false, false);
+    for c in text.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '{' | '[' if !quoted => {
+                inside += 1;
+                most = most.max(inside);
+            }
+            '}' | ']' if !quoted => inside -= 1,
+            _ => {}
+        }
+    }
+    most
+}
+
 #[test]
 fn a_host_state_that_contradicts_itself_is_refused() {
     let good = HostView { state: Playing::Playing, now: playing(1), ..waiting_view() };

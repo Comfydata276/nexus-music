@@ -26,7 +26,7 @@ fn read_out(kept: &[Entry]) -> Vec<String> {
 }
 
 impl Party {
-    fn recorded() -> Self {
+    pub(super) fn recorded() -> Self {
         let mut party = Self::idle();
         party.recorded = true;
         party.start();
@@ -34,14 +34,14 @@ impl Party {
     }
 
     /// What there is to write since the last time.
-    fn kept(&mut self) -> Vec<String> {
+    pub(super) fn kept(&mut self) -> Vec<String> {
         self.settle();
         self.settle();
         read_out(&std::mem::take(&mut self.rig.kept))
     }
 
     /// The host drags an entry of the queue to another place in it.
-    fn drags(&mut self, from: usize, to: usize) {
+    pub(super) fn drags(&mut self, from: usize, to: usize) {
         let entry = self.deck.entries.remove(self.deck.at + from);
         self.deck.entries.insert(self.deck.at + to, entry);
         self.changed();
@@ -615,4 +615,93 @@ fn a_guests_steering_is_kept_as_theirs() {
     rig.kept.clear();
     rig.notes(14, vec![did(Noted::Paused, 2, None, None)]);
     assert_eq!((rig.kept.len(), rig.told_incomplete()), (0, 1));
+}
+
+/// J6 (the lead's rulings of 16 Dec): a guest's steering kept as it was, at the PC.
+mod steered {
+    use super::super::host::{Party, arrives, entry_of, pressed, shown_to, steer_on, track};
+    use super::*;
+    use crate::nexus::jam::app::{OnEntry, OnSong};
+
+    /// A Jam kept on record, playing A with B queued by hand and C next on the album, and a guest.
+    fn playing() -> (Party, Guest) {
+        let mut party = Party::recorded();
+        party.play(&["A", "C"]);
+        party.queue("B");
+        let sam = party.join("Sam");
+        party.kept();
+        (party, sam)
+    }
+
+    /// What the host does by hand while a guest's steer is on its way is the host's, and the
+    /// steer alone is the guest's.
+    #[test]
+    fn the_hosts_own_doing_meanwhile_is_the_hosts() {
+        let (mut party, mut sam) = playing();
+        let mut lee = party.join("Lee");
+        for id in ["D", "E"] {
+            assert_eq!(party.add(&mut lee, id), Outcome::Added);
+        }
+        assert_eq!(party.deck.order(), "A B D E C");
+        party.kept();
+        let view = shown_to(&mut party, &sam);
+        let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Pause(OnSong { song: view.now.map(|now| now.song) }));
+        // The app has it to do, and has not done it yet.
+        let todo = party.host.told(ToHost::Apply(held), party.rig.now);
+        assert!(matches!(&todo[..], [Do::Steer { .. }]));
+        party.drags(3, 1);
+        party.perform(todo);
+        assert_eq!(party.deck.order(), "A E B D C");
+        assert_eq!(party.kept(), ["Moved E by 0 for 2 2>1", "Paused A by 1 for -"]);
+    }
+
+    /// A song of the host's that a guest takes out is kept by its own title, not the playing one's.
+    #[test]
+    fn a_host_song_taken_out_is_kept_by_its_own_title() {
+        let (mut party, mut sam) = playing();
+        let view = shown_to(&mut party, &sam);
+        let c = entry_of(&view, "C");
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Remove(OnEntry { entry: c })), Outcome::Removed);
+        assert_eq!(party.kept(), ["Removed C by 1 for -"]);
+    }
+
+    /// Nothing of a station is kept: what a guest does to it leaves no title and no address.
+    #[test]
+    fn nothing_of_a_station_is_kept() {
+        let (mut party, mut sam) = playing();
+        party.put(vec![Track { radio_url: "https://radio.example.org/live".into(), ..track("Station") }]);
+        party.kept();
+        for act in [guest::Act::Pause(OnSong { song: None }), guest::Act::Play(OnSong { song: None })] {
+            let view = shown_to(&mut party, &sam);
+            assert_eq!(steer_on(&mut party, &mut sam, view.revision, act), Outcome::Done);
+        }
+        let kept = party.kept();
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(!format!("{:?}", party.rig.kept).contains("radio.example.org"));
+    }
+
+    /// A jump or a back is one note, the guest's, and the song left is not also said to be skipped.
+    #[test]
+    fn a_jump_or_a_back_is_one_note() {
+        let (mut party, mut sam) = playing();
+        let view = shown_to(&mut party, &sam);
+        let c = entry_of(&view, "C");
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Jump(OnEntry { entry: c })), Outcome::Done);
+        assert_eq!(party.kept(), ["Jumped C by 1 for -"]);
+        party.sounds();
+        assert_eq!(party.kept(), ["Played C by - for -"]);
+        let view = shown_to(&mut party, &sam);
+        let back = guest::Act::Back(OnSong { song: view.now.map(|now| now.song) });
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, back), Outcome::Done);
+        assert_eq!(party.kept(), ["WentBack A by 1 for -"]);
+        party.sounds();
+        party.kept();
+        // A skip is said as the song is left, and once.
+        let view = shown_to(&mut party, &sam);
+        let skip = guest::Act::Skip(OnSong { song: view.now.map(|now| now.song) });
+        let held = pressed(&mut party, &mut sam, view.revision, skip);
+        let (_, answer) = arrives(&mut party, held);
+        assert_eq!(answer, Some(Ok(())));
+        assert_eq!(party.kept(), ["Skipped A by 1 for -"]);
+    }
 }

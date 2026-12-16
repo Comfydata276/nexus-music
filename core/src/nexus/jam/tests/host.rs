@@ -74,7 +74,7 @@ impl Deck {
         }
     }
 
-    fn order(&self) -> String {
+    pub(super) fn order(&self) -> String {
         self.entries.iter().skip(self.at).map(|song| song.id.trim_start_matches("id-")).collect::<Vec<_>>().join(" ")
     }
 }
@@ -231,6 +231,10 @@ impl Party {
                         }
                         Steering::Skip => {
                             self.deck.turn_to(self.deck.at + 1);
+                            Ok(())
+                        }
+                        Steering::Back if self.deck.at > 0 => {
+                            self.deck.turn_to(self.deck.at - 1);
                             Ok(())
                         }
                         Steering::Remove { entry } => at(&self.deck, entry).map(|at| { self.deck.entries.remove(at); }).ok_or(WhyNot::Gone),
@@ -2107,14 +2111,14 @@ fn no_number_is_too_large_for_the_host() {
 
 // ----- J6: a guest's Clear ------------------------------------------------------------------
 
-fn clear_at(revision: u64) -> impl FnOnce(u64, &Welcome) -> FromGuest {
+pub(super) fn clear_at(revision: u64) -> impl FnOnce(u64, &Welcome) -> FromGuest {
     move |n, welcome| FromGuest::Steer(guest::Steer {
         n, run: welcome.run, generation: welcome.generation, revision, r#do: guest::Act::Clear(crate::nexus::jam::form::Nothing {}),
     })
 }
 
 /// What the guest saw last: the revision a Clear is said against.
-fn seen_revision(party: &mut Party, guest: &Guest) -> u64 {
+pub(super) fn seen_revision(party: &mut Party, guest: &Guest) -> u64 {
     party.rig.views(guest.conn).pop().expect("a view").revision
 }
 
@@ -2151,28 +2155,68 @@ fn a_clear_meant_for_a_replaced_queue_is_changed_and_clears_nothing() {
 
 // ----- J6: the host's own rules for steering -------------------------------------------------
 
-fn steer(party: &mut Party, guest: &mut Guest, act: guest::Act) -> Outcome {
+pub(super) fn steer(party: &mut Party, guest: &mut Guest, act: guest::Act) -> Outcome {
     let revision = party.rig.views(guest.conn).pop().map_or(0, |view| view.revision);
     party.ask(guest, move |n, welcome| FromGuest::Steer(guest::Steer { n, run: welcome.run, generation: welcome.generation, revision, r#do: act }))
 }
 
 /// The newest view a guest has: what it would press on. (Read afresh, as the page reads it.)
-fn shown_to(party: &mut Party, guest: &Guest) -> View {
+pub(super) fn shown_to(party: &mut Party, guest: &Guest) -> View {
     party.pass(1_100);
     let told = party.rig.say(guest.conn, FromGuest::Read(guest::Read { n: None }));
     told.into_iter().filter_map(|told| match told { ToGuest::View(view) => Some(view), _ => None }).next_back().expect("a view")
 }
 
-/// Two guests press Skip on the same song: it is skipped once, and the second is told so.
+/// A guest's press as the server hands it to the host, held back from the host.
+pub(super) fn pressed(party: &mut Party, guest: &mut Guest, revision: u64, act: guest::Act) -> Apply {
+    party.rig.seen.clear();
+    guest.n += 1;
+    let (run, generation) = (guest.welcome.run, guest.welcome.generation);
+    party.rig.say(guest.conn, FromGuest::Steer(guest::Steer { n: guest.n, run, generation, revision, r#do: act }));
+    let mut applies = party.rig.applies();
+    assert_eq!(applies.len(), 1, "the server let it through to the host");
+    applies.remove(0)
+}
+
+/// A held press reaches the host now: what the host did with it at its player, and what it
+/// answered the server for it (`Ok` once made, or why not).
+pub(super) fn arrives(party: &mut Party, apply: Apply) -> (Vec<Do>, Option<Result<(), WhyNot>>) {
+    let (op, from) = (apply.op, party.sent.len());
+    let todo = party.host.told(ToHost::Apply(apply), party.rig.now);
+    let did = todo.clone();
+    party.perform(todo);
+    party.settle();
+    let answer = party.sent[from..].iter().find_map(|text| match FromHost::read(text.as_bytes()).expect("one the server reads") {
+        FromHost::Applied(it) if it.op == op => Some(Ok(())),
+        FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
+        _ => None,
+    });
+    (did, answer)
+}
+
+/// Two guests press Skip on the same song at once, both let through on the state they saw:
+/// it is the host that skips it once and tells the second so.
 #[test]
 fn two_skips_of_one_song_skip_it_once() {
     let mut party = Party::playing();
-    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
-    let playing = shown_to(&mut party, &jo).now.expect("playing").song;
+    let (mut jo, sam) = (party.join("Jo"), party.join("Sam"));
+    let view = shown_to(&mut party, &jo);
+    let playing = view.now.expect("playing").song;
     let on = || guest::Act::Skip(crate::nexus::jam::app::OnSong { song: Some(playing) });
-    assert_eq!(steer(&mut party, &mut jo, on()), Outcome::Skipped);
-    party.sounds();
-    assert_eq!(steer(&mut party, &mut sam, on()), Outcome::Already);
+    let first = pressed(&mut party, &mut jo, view.revision, on());
+    // Sam's, as the server sends it once it may: the same press on the same state. (The server
+    // holds a second steer back while the first is out; this one is at the host already.)
+    let name = Label::typed("Sam").expect("a name");
+    let second = Apply { op: first.op + 1, participant: sam.welcome.participant, name, ..first.clone() };
+    let (did, answer) = arrives(&mut party, first);
+    assert!(matches!(&did[..], [Do::Steer { steering: Steering::Skip, .. }]), "a skip at the player");
+    assert_eq!(answer, Some(Ok(())));
+    // (The same player goes on: no new seat, so the grant both were let through under holds.)
+    party.changed();
+    assert_eq!(party.deck.order(), "B C");
+    let (did, answer) = arrives(&mut party, second);
+    assert!(did.is_empty(), "the song it named is gone: nothing more at the player");
+    assert_eq!(answer, Some(Err(WhyNot::Already)));
     assert_eq!(party.deck.order(), "B C");
 }
 
@@ -2200,16 +2244,343 @@ fn songs_are_steered_by_their_handles() {
     assert_eq!(steer(&mut party, &mut sam, guest::Act::Remove(OnEntry { entry: d })), Outcome::Gone);
 }
 
-/// "Guests can steer" switched off: what is sent after is refused, and adding goes on.
+/// "Guests can steer" switched off while a press is on its way: the host, which has the
+/// setting as it is now, refuses it; and what is sent after is refused, while adding goes on.
 #[test]
 fn steering_switched_off_is_refused_at_the_player() {
     let mut party = Party::playing();
     let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let playing = view.now.expect("playing").song;
+    let pause = || guest::Act::Pause(crate::nexus::jam::app::OnSong { song: Some(playing) });
+    let held = pressed(&mut party, &mut sam, view.revision, pause());
     let todo = party.host.let_steer(false, party.rig.now);
     party.perform(todo);
+    party.rig.seen.clear();
+    let (did, answer) = arrives(&mut party, held);
+    assert!(did.is_empty(), "nothing is done at the player");
+    assert_eq!(answer, Some(Err(WhyNot::NotAllowed)));
+    assert_eq!(outcomes(&told(&party.rig.seen, sam.conn)).last(), Some(&Outcome::NotAllowed), "and the guest is told");
     party.settle();
-    let playing = shown_to(&mut party, &sam).now.expect("playing").song;
-    let pause = guest::Act::Pause(crate::nexus::jam::app::OnSong { song: Some(playing) });
-    assert_eq!(steer(&mut party, &mut sam, pause), Outcome::NotAllowed);
+    assert_eq!(steer(&mut party, &mut sam, pause()), Outcome::NotAllowed);
     assert_eq!(party.add(&mut sam, "D"), Outcome::Added);
+}
+
+// ----- J6: the lead's rulings of 16 Dec, at the PC ---------------------------------------------
+
+/// A steer said against this state of what the guest was shown.
+pub(super) fn steer_on(party: &mut Party, guest: &mut Guest, revision: u64, act: guest::Act) -> Outcome {
+    party.ask(guest, move |n, welcome| FromGuest::Steer(guest::Steer { n, run: welcome.run, generation: welcome.generation, revision, r#do: act }))
+}
+
+/// The handle a guest knows an entry by, in the stretch shown or after it.
+pub(super) fn entry_of(view: &View, title: &str) -> SongId {
+    view.queue.iter().chain(view.later.iter()).find(|entry| entry.title == shown(&format!("Title {title}"))).expect("shown").entry
+}
+
+fn titles(entries: &[guest::Entry]) -> Vec<(String, Option<u64>)> {
+    entries.iter().map(|entry| (entry.title.as_str().trim_start_matches("Title ").to_owned(), entry.by)).collect()
+}
+
+use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, SeekTo, Switch};
+
+/// While nothing plays the requests are the queue the guests see, in order and each by its
+/// pick, and the host's paused queue has no part in it. Jump on one begins that one, as the
+/// host's own "Play first request" would, with the others after it.
+#[test]
+fn while_nothing_plays_the_requests_are_the_queue_and_jump_begins_one() {
+    let mut party = Party::idle();
+    party.deck.entries = vec![track("Paused"), track("Paused Two")];
+    let todo = party.host.player(party.deck.facts(), false, false, party.rig.now);
+    party.perform(todo);
+    party.start();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    for id in ["D", "E", "F"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    let view = shown_to(&mut party, &sam);
+    let by = Some(jo.welcome.participant);
+    assert_eq!((view.state, view.now.is_none(), view.more, view.later.len()), (State::Waiting, true, 0, 0));
+    assert_eq!(titles(&view.queue), [("D".into(), by), ("E".into(), by), ("F".into(), by)]);
+    let e = entry_of(&view, "E");
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Jump(OnEntry { entry: e })), Outcome::Done);
+    assert_eq!(party.deck.order(), "E D F");
+    assert_eq!(party.board(&sam), "E(Jo): D(Jo) F(Jo)");
+    assert_eq!(shown_to(&mut party, &sam).now.expect("playing").song, e, "a request plays by its pick");
+}
+
+/// While nothing plays, Play begins what waits from the first; with nothing waiting it is done
+/// and nothing begins, and so is Pause.
+#[test]
+fn while_nothing_plays_play_begins_what_waits() {
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    let view = shown_to(&mut party, &sam);
+    for act in [guest::Act::Play(OnSong { song: None }), guest::Act::Pause(OnSong { song: None })] {
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, act), Outcome::Done);
+        assert_eq!(party.deck.order(), "", "nothing to begin");
+    }
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    let view = shown_to(&mut party, &sam);
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Pause(OnSong { song: None })), Outcome::Done);
+    assert_eq!(party.deck.order(), "");
+    let view = shown_to(&mut party, &sam);
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Play(OnSong { song: None })), Outcome::Done);
+    assert_eq!(party.deck.order(), "D E");
+    assert_eq!(party.board(&sam), "D(Jo): E(Jo)");
+}
+
+/// While nothing plays, what waits is moved, taken out and cleared by the guests; a clear takes
+/// what was shown when it was pressed and keeps what came after; Skip and Back are `already`,
+/// at the server and at the PC.
+#[test]
+fn while_nothing_plays_what_waits_is_steered() {
+    let mut party = Party::new();
+    let (mut jo, mut sam, mut lee) = (party.join("Jo"), party.join("Sam"), party.join("Lee"));
+    for id in ["D", "E", "F"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    let view = shown_to(&mut party, &sam);
+    let (d, e, f) = (entry_of(&view, "D"), entry_of(&view, "E"), entry_of(&view, "F"));
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Move(MoveTo { entry: f, after: None })), Outcome::Moved);
+    assert_eq!(party.board(&sam), "Waiting: F(Jo) D(Jo) E(Jo)");
+    let view = shown_to(&mut party, &sam);
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Move(MoveTo { entry: d, after: Some(e) })), Outcome::Moved);
+    assert_eq!(party.board(&sam), "Waiting: F(Jo) E(Jo) D(Jo)");
+    let view = shown_to(&mut party, &sam);
+    assert_eq!(steer_on(&mut party, &mut sam, view.revision, guest::Act::Remove(OnEntry { entry: e })), Outcome::Removed);
+    assert_eq!(party.board(&sam), "Waiting: F(Jo) D(Jo)");
+    assert_eq!(party.take_back(&mut jo, e), Outcome::Gone, "Jo's is gone from the five");
+    // Skip and Back name no song while nothing plays: the server says so, and so would the PC.
+    let view = shown_to(&mut party, &sam);
+    for act in [guest::Act::Skip(OnSong { song: None }), guest::Act::Back(OnSong { song: None })] {
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, act), Outcome::Already);
+    }
+    for change in [Change::Skip(OnSong { song: None }), Change::Back(OnSong { song: None })] {
+        // (A pause the server lets through, said to the PC as this.)
+        let view = shown_to(&mut party, &sam);
+        let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Pause(OnSong { song: None }));
+        let (did, answer) = arrives(&mut party, Apply { change, ..held });
+        assert!(did.is_empty());
+        assert_eq!(answer, Some(Err(WhyNot::Already)));
+    }
+    // A clear takes what Sam saw, and keeps what Lee asked for after.
+    let seen = shown_to(&mut party, &sam).revision;
+    assert_eq!(party.add(&mut lee, "G"), Outcome::Added);
+    assert_eq!(party.ask(&mut sam, clear_at(seen)), Outcome::Cleared);
+    assert_eq!(party.board(&sam), "Waiting: G(Lee)");
+    assert_eq!(party.deck.order(), "", "and nothing began");
+}
+
+/// A request the host's stopped queue holds is in the host's player: while nothing plays it is
+/// shown, as it waits, but it is the host's to begin or take out (`changed`).
+#[test]
+fn a_request_the_stopped_queue_holds_is_the_hosts() {
+    let mut party = Party::playing();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    party.falls_silent();
+    let view = shown_to(&mut party, &sam);
+    assert_eq!(view.state, State::Waiting);
+    assert_eq!(titles(&view.queue), [("D".into(), Some(jo.welcome.participant))]);
+    let d = entry_of(&view, "D");
+    for act in [guest::Act::Remove(OnEntry { entry: d }), guest::Act::Move(MoveTo { entry: d, after: None }), guest::Act::Jump(OnEntry { entry: d })] {
+        let view = shown_to(&mut party, &sam);
+        assert_eq!(steer_on(&mut party, &mut sam, view.revision, act.clone()), Outcome::Changed, "{act:?}");
+        assert_eq!(party.deck.order(), "A B D C", "{act:?}");
+    }
+}
+
+/// A steer is for the state it was pressed on: none newer than the host has sent, and none
+/// from before the queue was replaced, is made at the PC, whatever the server let through.
+#[test]
+fn a_steer_is_made_only_on_the_queue_it_was_pressed_on() {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let shuffle = || guest::Act::Shuffle(Switch { on: true });
+    let view = shown_to(&mut party, &sam);
+    let held = pressed(&mut party, &mut sam, view.revision, shuffle());
+    let (did, answer) = arrives(&mut party, Apply { revision: held.revision + 1_000, ..held.clone() });
+    assert!(did.is_empty());
+    assert_eq!(answer, Some(Err(WhyNot::Changed)));
+    // Pressed on the queue before the host chose another.
+    let seen = shown_to(&mut party, &sam).revision;
+    party.play(&["D", "E", "F"]);
+    assert_eq!(steer_on(&mut party, &mut sam, seen, shuffle()), Outcome::Changed);
+    assert_eq!(steer_on(&mut party, &mut sam, seen, guest::Act::Repeat(crate::nexus::jam::app::RepeatTo { mode: app::Repeat::All })), Outcome::Changed);
+    let now = shown_to(&mut party, &sam).revision;
+    assert_eq!(steer_on(&mut party, &mut sam, now, shuffle()), Outcome::Done);
+}
+
+/// `by` names whose request an entry is exactly while it waits: once the host has moved it out
+/// of what is queued, or once it has played and comes round again, it is the host's.
+#[test]
+fn a_request_is_named_only_while_it_waits() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    assert_eq!(party.deck.order(), "A B D C");
+    let d = party.pick(&jo, "D");
+    // The host drags it past the album's next song, out of what was queued.
+    let at = party.deck.entries.iter().position(|song| song.id == "id-D").unwrap();
+    let song = party.deck.entries.remove(at);
+    party.deck.entries.push(Track { queued: false, ..song });
+    party.changed();
+    assert_eq!(party.deck.order(), "A B C D");
+    let view = shown_to(&mut party, &jo);
+    assert_eq!(titles(&view.queue), [("B".into(), None), ("C".into(), None), ("D".into(), None)]);
+    assert_eq!(party.board(&jo), "A: ");
+    assert_eq!(party.take_back(&mut jo, d), Outcome::Gone);
+
+    // Played, and then put ahead again by the host: the host's.
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    party.next();
+    party.next();
+    assert_eq!(party.board(&jo), "D(Jo): ");
+    party.next();
+    let at = party.deck.entries.iter().position(|song| song.id == "id-D").unwrap();
+    let song = party.deck.entries.remove(at);
+    party.deck.at -= 1;
+    party.deck.entries.insert(party.deck.at + 1, Track { queued: true, ..song });
+    party.changed();
+    assert_eq!(party.deck.order(), "C D");
+    let view = shown_to(&mut party, &jo);
+    assert_eq!(titles(&view.queue), [("D".into(), None)]);
+    assert_eq!(party.board(&jo), "C: ");
+}
+
+/// A station has no queue to put a song first in, at the PC as at the server.
+#[test]
+fn a_station_has_nothing_to_play_next_at_the_pc_either() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.put(vec![Track { radio_url: "https://radio.example.org/live".into(), ..track("Station") }]);
+    let handle = party.handle(&mut jo, "D");
+    assert_eq!(party.ask(&mut jo, |n, it| FromGuest::Add(guest::Add { n, run: it.run, generation: it.generation, handle, next: true })), Outcome::Radio);
+    // One the server let through to the end, said at the PC to play next.
+    let handle = party.handle(&mut jo, "D");
+    party.rig.seen.clear();
+    jo.n += 1;
+    party.rig.say(jo.conn, FromGuest::Add(guest::Add { n: jo.n, run: jo.welcome.run, generation: jo.welcome.generation, handle, next: false }));
+    let mut held = party.rig.applies().remove(0);
+    if let Change::Add(add) = &mut held.change {
+        add.next = true;
+    }
+    let (did, answer) = arrives(&mut party, held);
+    assert!(did.is_empty());
+    assert_eq!(answer, Some(Err(WhyNot::Radio)));
+    assert_eq!(party.board(&jo), "Radio: ");
+}
+
+/// A song of the host's keeps its handle as it begins: a Remove that lost the race to it is
+/// answered `playing`, not `gone`.
+#[test]
+fn a_host_song_keeps_its_handle_as_it_begins() {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let b = entry_of(&view, "B");
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Remove(OnEntry { entry: b }));
+    // B begins before the press is at the PC (the same player: the grant holds).
+    party.deck.turn_to(party.deck.at + 1);
+    party.changed();
+    let (did, answer) = arrives(&mut party, held);
+    assert!(did.is_empty());
+    assert_eq!(answer, Some(Err(WhyNot::Playing)));
+    assert_eq!(party.deck.order(), "B C");
+    assert_eq!(shown_to(&mut party, &sam).now.expect("playing").song, b);
+}
+
+/// A seek past the end goes through the server, which cannot know the song's length for sure;
+/// the PC ends it at the end, and it is done.
+#[test]
+fn a_seek_past_the_end_is_ended_at_the_end_by_the_pc() {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let playing = view.now.expect("playing").song;
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Seek(SeekTo { song: playing, to_ms: 10_000_000 }));
+    assert!(matches!(&held.change, Change::Seek(seek) if seek.to_ms == 10_000_000), "sent on as it was said");
+    let (did, answer) = arrives(&mut party, held);
+    assert!(matches!(&did[..], [Do::Steer { steering: Steering::Seek { to_ms: 200_000 }, .. }]), "at the end of a song of 200 s");
+    assert_eq!(answer, Some(Ok(())));
+}
+
+/// "Guests can steer" switched off before the app has begun an add to play next: it is not
+/// made, and the guest is told `not_allowed`. An add to the end goes on.
+#[test]
+fn steering_switched_off_takes_back_an_unbegun_add_to_play_next() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let handle = party.handle(&mut jo, "D");
+    party.rig.seen.clear();
+    jo.n += 1;
+    party.rig.say(jo.conn, FromGuest::Add(guest::Add { n: jo.n, run: jo.welcome.run, generation: jo.welcome.generation, handle, next: true }));
+    let held = party.rig.applies().remove(0);
+    let (op, from) = (held.op, party.sent.len());
+    let todo = party.host.told(ToHost::Apply(held), party.rig.now);
+    assert!(matches!(&todo[..], [Do::Queue { next: true, .. }]));
+    let off = party.host.let_steer(false, party.rig.now);
+    party.perform(off);
+    // The app comes to it now.
+    party.perform(todo);
+    party.settle();
+    assert_eq!(party.deck.order(), "A B C");
+    let answers: Vec<_> = party.sent[from..].iter().filter_map(|text| match FromHost::read(text.as_bytes()).unwrap() {
+        FromHost::Refused(it) if it.op == op => Some(Err(it.why)),
+        FromHost::Applied(it) if it.op == op => Some(Ok(())),
+        _ => None,
+    }).collect();
+    assert_eq!(answers, [Err(WhyNot::NotAllowed)]);
+    assert_eq!(outcomes(&told(&party.rig.seen, jo.conn)).last(), Some(&Outcome::NotAllowed));
+    assert!(party.host.requests().is_empty());
+    assert_eq!(party.add(&mut jo, "E"), Outcome::Added);
+}
+
+/// Five of a guest's wait at most, counted in the stretch shown and after it together; the
+/// host's own songs in the stretch are nobody's five.
+#[test]
+fn five_waiting_are_counted_in_the_stretch_and_after_it() {
+    let mut party = Party::idle();
+    party.play(&["A"]);
+    party.start();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(jo.welcome.picks_max, MEMBER_PICKS as u64);
+    for id in ["D", "E"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    // The host queues more than the stretch holds after them.
+    party.deck.queue_up((0..QUEUE_SHOWN).map(|number| track(&format!("Host {number}"))).collect());
+    party.changed();
+    for id in ["F", "G", "H"] {
+        assert_eq!(party.add(&mut jo, id), Outcome::Added);
+    }
+    let view = shown_to(&mut party, &jo);
+    let by = Some(jo.welcome.participant);
+    let (shown, later): (Vec<_>, Vec<_>) = (titles(&view.queue), titles(&view.later));
+    assert_eq!(shown.iter().filter(|(_, who)| *who == by).count(), 2);
+    assert_eq!(shown.iter().filter(|(_, who)| who.is_none()).count(), QUEUE_SHOWN - 2);
+    assert_eq!(later, [("F".into(), by), ("G".into(), by), ("H".into(), by)]);
+    assert_eq!(party.add(&mut jo, "X1"), Outcome::FiveWaiting);
+    assert_eq!(party.add(&mut sam, "X1"), Outcome::Added);
+}
+
+/// Clear takes the whole queue as it stood at the state pressed on, shown or past the stretch;
+/// a song the host queued after, past the stretch too, stays.
+#[test]
+fn a_clear_takes_what_stood_past_the_stretch_and_keeps_what_came_after() {
+    let mut party = Party::playing();
+    party.deck.queue_up((0..QUEUE_SHOWN + 5).map(|number| track(&format!("Host {number}"))).collect());
+    party.changed();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    assert_eq!((view.queue.len(), view.more), (QUEUE_SHOWN, 7));
+    party.queue("D");
+    assert!(party.deck.order().ends_with("Host 104 D C"));
+    assert_eq!(party.ask(&mut sam, clear_at(view.revision)), Outcome::Cleared);
+    assert_eq!(party.deck.order(), "A D");
 }
