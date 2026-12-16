@@ -573,6 +573,23 @@ meanwhile.
     took can be short by one.
   - A request heard twice has the same handle both times, so a late Skip or Seek meant for its first
     turn can act on its second.
+  - A host song that an insert pushes from the hundredth place to the hundred-and-first loses its
+    handle: a guest's press on it says the song is not in the queue any more, and if it comes back
+    into the first hundred the page shows it under a new handle (17 Dec).
+  - In the rare case the server refuses a state because it names a guest the server does not know,
+    the app names only the guests the server has told it of (after a second refusal, nobody) until
+    the server names them again: meanwhile their waiting songs show with no name, those past the
+    first hundred are not listed, and Take back of one says it is gone (17 Dec).
+  - A steer with revision 0 gets past the lower bound until the host's queue is first replaced
+    (while nothing plays, a Clear too). It is let through because that bound only stops a press
+    meant for a queue that was replaced since, and before any replacement there is no older queue
+    to mean; at worst a guest's page that sends 0 can do what a press on the oldest state could
+    (each steer is still checked against the song or the entry it names, by a handle it must have
+    been sent; a Clear on 0 is `changed` while a song plays and takes nothing while none does), never
+    anything a right revision could not (17 Dec).
+  - While nothing plays, a guest's Move of a request that waits in no queue, to go after a request
+    in the host's stopped queue, is refused `changed`, and the page asks the guest to look again
+    (17 Dec).
 
 ## Limits
 
