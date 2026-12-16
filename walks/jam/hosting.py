@@ -1446,7 +1446,8 @@ def said_first(about):
     for words in (*ENDS_SAID.values(), "Incomplete", "On now"):
         if words in about:
             return words
-    return "whole" if re.search(r"(^|\s)[\dlI|]\d* (min|h)\b", about) else None   # (a 1 is read as l, I or | now and then)
+    # (A 1 is read as l, I or | now and then, and "min" can be lost: "2 1 person: 11 requests".)
+    return "whole" if re.search(r"(^|\s)[\dlI|]\d* (min|h)\b|\d+ (person|people)\b", about) else None
 
 
 def past_rows(panel):
