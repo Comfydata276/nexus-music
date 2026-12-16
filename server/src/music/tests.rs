@@ -15,6 +15,14 @@ use super::*;
 
 const OK: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
 
+// Reserve the refusal for the whole request without ever accepting connections.
+fn closed_port() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let address = socket.local_addr().unwrap();
+    (socket, address)
+}
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
@@ -116,7 +124,7 @@ fn an_answer_too_large_one_that_never_comes_and_a_closed_port_are_no_answer() {
         let asked = std::time::Instant::now();
         assert_eq!(client().ask_at(&silent, "/rest/ping", "f=json").await, None);
         assert!(asked.elapsed() < Duration::from_secs(3));
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (_guard, closed) = closed_port();
         assert_eq!(client().ask_at(&format!("http://{closed}"), "/rest/ping", "f=json").await, None);
     });
 }
@@ -318,7 +326,7 @@ mod look {
             assert_eq!(look(&slow, Duration::from_millis(300)).await, MusicReach::Unreachable);
             assert!(started.elapsed() < Duration::from_secs(2), "the deadline was not kept");
 
-            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let (_guard, closed) = closed_port();
             assert_eq!(look(&format!("http://{closed}"), Duration::from_secs(2)).await, MusicReach::Unreachable);
 
             let (tls, roots) = tls_stand_in().await;

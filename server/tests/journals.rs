@@ -1,8 +1,11 @@
 //! S12 and S7 over the program's real HTTP listener. SQLite reads inspect committed
 //! contents when a wire acknowledgement alone cannot prove the state.
 
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
 use std::io::{BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Barrier, atomic::{AtomicU64, Ordering}};
@@ -53,7 +56,9 @@ fn before_reopen() {
 
 struct Fixture {
     root: PathBuf,
-    port: u16,
+    address: SocketAddr,
+    _lease: Option<socket2::Socket>,
+    child_listen: SocketAddr,
     child: Option<Child>,
     clock_server: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>,
     budget: Option<u64>,
@@ -66,8 +71,11 @@ impl Fixture {
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join("data")).unwrap();
         std::fs::create_dir(root.join("state")).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        Self { root, port, child: None, clock_server: None, budget: None, recap_allowance: None }
+        let (lease, address) = loopback::child();
+        Self {
+            root, address, _lease: Some(lease), child_listen: address,
+            child: None, clock_server: None, budget: None, recap_allowance: None,
+        }
     }
 
     fn program(&self) -> Command {
@@ -75,7 +83,7 @@ impl Fixture {
         cmd.env_clear()
             .env("NEXUS_MUSIC_SERVER", "http://navidrome:4533")
             .env("NEXUS_PROXY", "127.0.0.1")
-            .env("NEXUS_LISTEN", format!("127.0.0.1:{}", self.port))
+            .env("NEXUS_LISTEN", self.child_listen.to_string())
             .env("NEXUS_DATA", self.root.join("data"))
             .env("NEXUS_STATE", self.root.join("state"))
             .env("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
@@ -108,6 +116,7 @@ impl Fixture {
 
     fn start(&mut self) {
         before_reopen();
+        self.address = self.child_listen;
         self.child = Some(launch(|| self.program().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()).unwrap());
         self.wait_until_ready();
     }
@@ -115,6 +124,12 @@ impl Fixture {
     // The production router and loopback listener with a clock the test can
     // advance. Report acceptance is exercised over HTTP through the real Desk.
     fn start_with_clock(&mut self) -> Arc<AtomicU64> {
+        // Let the real listener choose. Only the already launched S22 child
+        // below has to listen on an address known in advance by its parent.
+        self.start_clock_on(([127, 0, 0, 1], 0).into())
+    }
+
+    fn start_clock_on(&mut self, on: SocketAddr) -> Arc<AtomicU64> {
         before_reopen();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         // Start past the store's restart allowance so exact gap assertions
@@ -123,7 +138,7 @@ impl Fixture {
         let clock = Arc::new(AtomicU64::new(now));
         let clock_for_server = clock.clone();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let addr = ([127, 0, 0, 1], self.port).into();
+        let (ready, bound) = std::sync::mpsc::channel();
         let root = self.root.clone();
         let thread = std::thread::spawn(move || {
             let (mut keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), now)
@@ -142,26 +157,28 @@ impl Fixture {
                 lidarr: None,
             });
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
-                let listener = serve::listen(addr).unwrap();
+                let listener = serve::listen(on).unwrap();
+                let address = listener.local_addr().unwrap();
                 let shell = Shell::backend(
-                    addr.ip(), &nexus_music_server::hello(backend), accounts,
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &nexus_music_server::hello(backend), accounts,
                     Some("https://nexus.example.org"), DATA_BUDGET_DEFAULT,
                 );
                 let serving = tokio::spawn(serve::serve(listener, shell, false));
+                let _ = ready.send(address);
                 let _ = stopped.await;
                 serving.abort();
                 let _ = serving.await;
             });
         });
         self.clock_server = Some((stop, thread));
-        self.wait_until_ready();
+        self.address = bound.recv_timeout(Duration::from_secs(10)).expect("the clock server did not bind");
         clock
     }
 
     fn wait_until_ready(&self) {
         let start = Instant::now();
         loop {
-            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+            if TcpStream::connect(self.address).is_ok() {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "the server never listened");
@@ -170,13 +187,19 @@ impl Fixture {
     }
 
     fn stop(&mut self) -> String {
+        // Always join or reap. A second panic in Drop would abort the binary
+        // and hide the original assertion and every test still to run.
         if let Some((stop, thread)) = self.clock_server.take() {
             let _ = stop.send(());
-            thread.join().unwrap();
+            if let Err(failure) = thread.join() && !std::thread::panicking() {
+                std::panic::resume_unwind(failure);
+            }
         }
         let Some(mut child) = self.child.take() else { return String::new() };
         let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
+        let output = child.wait_with_output();
+        if std::thread::panicking() { return String::new(); }
+        let output = output.unwrap();
         [output.stdout, output.stderr].into_iter().map(|bytes| String::from_utf8(bytes).unwrap()).collect()
     }
 
@@ -185,7 +208,7 @@ impl Fixture {
     }
 
     fn request(&self, path: &str, session: Option<&Session>, headers: &str, length: usize) -> TcpStream {
-        let mut socket = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         write!(socket, "POST {path} HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n").unwrap();
         if let Some(session) = session {
@@ -1056,7 +1079,7 @@ fn the_diagnostics_default_needs_a_matching_grant_and_reaches_hello() {
     assert_eq!(post().0, 200);
     assert_eq!(post().0, 403);
 
-    let mut socket = TcpStream::connect(("127.0.0.1", fixture.port)).unwrap();
+    let mut socket = TcpStream::connect(fixture.address).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     socket.write_all(b"GET /nexus/api/hello HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n").unwrap();
     let (status, hello) = response(socket);
@@ -1665,8 +1688,8 @@ mod listening {
         let (page, page_stamp) = fixture.sign_in_with(with_password(), 2, BROWSER);
         // A local port with no server needs neither a DNS response nor a
         // connection outside the fixture.
-        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
-        let address = |suffix| account::MusicAddress::new(&format!("https://127.0.0.1:{port}/{suffix}")).unwrap();
+        let (_guard, closed) = loopback::closed();
+        let address = |suffix| account::MusicAddress::new(&format!("https://{closed}/{suffix}")).unwrap();
         let set = |suffix| {
             let public = address(suffix);
             let (request_id, grant) = admin_grant(&fixture, &page, &page_stamp, admin::Action::SetMusicServer(public.clone()));
@@ -1976,10 +1999,15 @@ mod no_temp {
 /// every temporary file. It serves until the test that started it stops it.
 #[test]
 fn no_temp_server_child() {
-    let (Ok(root), Ok(port)) = (std::env::var("S22_ROOT"), std::env::var("S22_PORT")) else { return };
+    let (Ok(root), Ok(at)) = (std::env::var("S22_ROOT"), std::env::var("S22_LISTEN")) else { return };
     no_temp::install();
-    let mut fixture = Fixture { root: PathBuf::from(root), port: port.parse().unwrap(), child: None, clock_server: None, budget: None, recap_allowance: None };
-    fixture.start_with_clock();
+    let address: SocketAddr = at.parse().unwrap();
+    assert!(address.ip().is_loopback());
+    let mut fixture = Fixture {
+        root: PathBuf::from(root), address, _lease: None, child_listen: address,
+        child: None, clock_server: None, budget: None, recap_allowance: None,
+    };
+    fixture.start_clock_on(address);
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -1996,7 +2024,7 @@ fn one_account_records_past_10000_plays_with_no_temporary_storage() {
     fixture.child = Some(launch(|| Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "no_temp_server_child", "--nocapture", "--test-threads=1"])
         .env("S22_ROOT", &fixture.root)
-        .env("S22_PORT", fixture.port.to_string())
+        .env("S22_LISTEN", fixture.address.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()).unwrap());
