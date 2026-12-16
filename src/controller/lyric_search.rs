@@ -302,6 +302,9 @@ impl Controller {
         let words = match route { Route::Search(query) => query.as_str(), _ => "" };
         if self.ui.global::<ui::App>().get_search_text() != words {
             self.close_preview();
+        } else {
+            // Even a same-query refresh takes the lookup away from the popup.
+            self.close_empty_preview();
         }
         if self.is_offline() {
             self.clear_lyrics();

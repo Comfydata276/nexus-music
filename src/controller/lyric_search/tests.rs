@@ -388,6 +388,32 @@ fn waiting(ctl: &Rc<Controller>) -> Arc<Ticket> {
 }
 
 #[test]
+fn lyric_search_refresh_carries_the_wait_to_the_page() {
+    in_window(|ctl| {
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search("blue lant".into()), scroll: 0.0 });
+        let ticket = waiting(ctl);
+        ctl.refresh_page();
+        let search = ctl.ui.global::<ui::Search>();
+        assert!(!search.get_open(), "refresh left the waiting row over its page");
+        ctl.receive_lyrics(&ticket, found());
+        ctl.apply_page(PageData::default(), 0.0);
+        assert_eq!(ctl.tracks_model.row_data(0).unwrap().id, "e");
+        assert!(!search.get_open());
+    });
+}
+
+#[test]
+fn lyric_search_background_refresh_retires_the_waiting_row() {
+    in_window(|ctl| {
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search("blue lant".into()), scroll: 0.0 });
+        let ticket = waiting(ctl);
+        ctl.refresh_outside();
+        assert!(!ctl.ui.global::<ui::Search>().get_open(), "background refresh left the waiting row open");
+        assert!(ctl.lyric_search.page.borrow().as_ref().is_some_and(|l| Arc::ptr_eq(&ticket, &l.ticket)));
+    });
+}
+
+#[test]
 fn lyric_search_ending_the_current_wait_closes_the_empty_popup() {
     in_window(|ctl| {
         let ticket = waiting(ctl);
