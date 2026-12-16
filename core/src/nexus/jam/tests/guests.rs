@@ -12,7 +12,7 @@ fn noes(told: &[ToGuest]) -> Vec<(guest::Why, Option<u64>)> {
 
 fn again(rig: &mut Rig, guest: &Guest, n: u64, number: u8) -> Vec<ToGuest> {
     let (run, generation) = (guest.welcome.run, guest.welcome.generation);
-    rig.say(guest.conn, FromGuest::Add(guest::Add { n, run, generation, handle: handle(number) }))
+    rig.say(guest.conn, FromGuest::Add(guest::Add { n, run, generation, handle: handle(number), next: false }))
 }
 
 fn resume(rig: &mut Rig, proof: Proof) -> Result<(ConnId, Welcome), guest::Why> {
@@ -44,7 +44,7 @@ fn an_add_is_done_once_however_often_it_is_said() {
     rig.do_it(apply);
     // The list first, and then the word that it is in it.
     let told = told(&rig.seen, guest.conn);
-    assert!(matches!(&told[..], [ToGuest::View(view), ToGuest::Result(result)] if view.picks.len() == 1 && result.outcome == Outcome::Added), "{told:?}");
+    assert!(matches!(&told[..], [ToGuest::View(view), ToGuest::Result(result)] if view.later.len() == 1 && result.outcome == Outcome::Added), "{told:?}");
     for _ in 0..3 {
         assert_eq!(outcomes(&again(&mut rig, &guest, 1, 1)), [Outcome::Added]);
     }
@@ -71,7 +71,7 @@ fn an_answer_lost_with_the_connection_is_found_on_the_way_back() {
     let (conn, welcome) = resume(&mut rig, guest.welcome.proof).unwrap();
     assert_eq!((welcome.participant, welcome.next, welcome.next_search), (1, 2, 2));
     let told = rig.say(conn, FromGuest::Read(guest::Read { n: Some(1) }));
-    assert!(matches!(&told[..], [ToGuest::View(view), ToGuest::Result(result)] if view.picks.len() == 1 && result.outcome == Outcome::Added));
+    assert!(matches!(&told[..], [ToGuest::View(view), ToGuest::Result(result)] if view.later.len() == 1 && result.outcome == Outcome::Added));
 }
 
 #[test]
@@ -112,7 +112,7 @@ fn a_change_the_host_contradicts_is_not_called_done() {
     rig.add(&mut guest, 1);
     let apply = rig.applies().remove(0);
     let view = HostView { revision: 2, ..rig.view.clone() };
-    rig.host(FromHost::Applied(app::Applied { run: rig.run, op: apply.op, pick: song(1), view: view.clone() }));
+    rig.host(FromHost::Applied(app::Applied { run: rig.run, op: apply.op, pick: Some(song(1)), view: view.clone() }));
     assert_eq!(outcomes(&told(&rig.seen, guest.conn)), [Outcome::Unknown]);
     rig.seen.clear();
     rig.add(&mut guest, 2);

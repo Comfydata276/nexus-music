@@ -1,7 +1,7 @@
 //! The guest wire: what a browser says ([`FromGuest`]) and is told ([`ToGuest`]). Everything
 //! read here comes from a stranger.
 
-use super::app::{Ending, Playing, Song, WhyNot, fit};
+use super::app::{Ending, MoveTo, OnEntry, OnSong, Playing, Repeat, RepeatTo, SeekTo, Song, Switch, WhyNot, fit};
 use super::form::{Nothing, Upto, whole};
 use super::ids::{Handle, Pixels, Proof, RunId, SongId};
 use super::limits::*;
@@ -14,9 +14,69 @@ pub const TERMS: u64 = 1;
 object!(Join { name: Typed, terms: u64 });
 object!(Resume { proof: Proof });
 object!(Read { n: Option<u64> });
-object!(Add { n: u64, run: RunId, generation: u64, handle: Handle });
+/// `next`: before everything ahead, which only one who steers may ask. Not said is no: so a
+/// page of release 1 is read as it was.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Add {
+    pub n: u64,
+    pub run: RunId,
+    pub generation: u64,
+    pub handle: Handle,
+    pub next: bool,
+}
+
+impl wire::Value for Add {
+    fn read(raw: &serde_json::value::RawValue) -> Result<Self, BadMessage> {
+        let fields = wire::Fields::read(raw)?;
+        let said = fields.0.contains_key("next");
+        if fields.0.len() != 4 + usize::from(said) {
+            return Err(BadMessage::Form);
+        }
+        let it = Self {
+            n: fields.get("n")?,
+            run: fields.get("run")?,
+            generation: fields.get("generation")?,
+            handle: fields.get("handle")?,
+            next: if said { fields.get("next")? } else { false },
+        };
+        wire::Value::check(&it)?;
+        Ok(it)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        wire::Value::check(&self.n)?;
+        wire::Value::check(&self.run)?;
+        wire::Value::check(&self.generation)?;
+        wire::Value::check(&self.handle)?;
+        wire::Value::check(&self.next)
+    }
+}
 object!(TakeBack { n: u64, run: RunId, generation: u64, pick: SongId });
 object!(Ask { n: u64, text: Typed });
+
+says!(
+    /// What a guest steers. Each names what it is meant for, as the guest was shown it: the song
+    /// playing (`View.now.song`), or an entry ahead (`View.queue[].entry`).
+    Act {
+        Play(OnSong) => "play",
+        Pause(OnSong) => "pause",
+        Skip(OnSong) => "skip",
+        Back(OnSong) => "back",
+        Seek(SeekTo) => "seek",
+        Jump(OnEntry) => "jump",
+        Remove(OnEntry) => "remove",
+        Move(MoveTo) => "move",
+        Clear(Nothing) => "clear",
+        Shuffle(Switch) => "shuffle",
+        Repeat(RepeatTo) => "repeat",
+    }
+);
+object!(
+    /// Numbered with the adds and take-backs, from the same count. `revision` is that of the
+    /// view the guest acted on.
+    Steer { n: u64, run: RunId, generation: u64, revision: u64, r#do: Act }
+    check(it) { whole(&[it.revision]) }
+);
 
 says!(
     /// What a guest says.
@@ -26,6 +86,7 @@ says!(
         Read(Read) => "read",
         Add(Add) => "add",
         Withdraw(TakeBack) => "withdraw",
+        Steer(Steer) => "steer",
         Search(Ask) => "search",
         Leave(Nothing) => "leave",
         Beat(Nothing) => "beat",
@@ -85,30 +146,44 @@ object!(
     /// One who is in the Jam now. The host is not among them, and has no number.
     Person { participant: u64, name: Label }
 );
-object!(Pick { pick: SongId, by: u64, name: Option<Label>, title: Shown, artist: Shown });
 object!(
-    /// The whole state, the same for every guest. A guest may take back the picks whose `by`
-    /// is its own number.
+    /// One entry of the queue ahead. `by` and `name`: the guest whose request it is while it
+    /// waits, which that guest may take back; nothing for the host's own.
+    Entry { entry: SongId, title: Shown, artist: Shown, by: Option<u64>, name: Option<Label> }
+);
+object!(
+    /// The whole state, the same for every guest. `queue` is the first stretch of what plays
+    /// after `now`, in order, and `more` how many follow it; `later` the guests' requests that wait
+    /// among those, in order, so that each guest always sees its own and may take them back.
+    /// `steer`: the host lets the guests steer. `revision`: the host's, which a clear is said
+    /// against.
     View {
         run: RunId,
         generation: u64,
         n: u64,
+        revision: u64,
         state: State,
         open: bool,
         search: bool,
+        steer: bool,
         here: u64,
         people: Upto<Person, PLACES>,
         now: Option<Now>,
-        picks: Upto<Pick, PICKS>,
+        queue: Upto<Entry, QUEUE_SHOWN>,
+        more: u64,
+        later: Upto<Entry, PICKS>,
+        shuffle: bool,
+        repeat: Repeat,
     }
+    check(it) { whole(&[it.n, it.revision, it.here, it.more]) }
 );
 
 impl View {
     pub(super) fn fitted(mut self) -> Self {
         fit(GUEST_VIEW_MAX - 64, &mut self, |view, bytes| {
-            for pick in view.picks.each() {
-                pick.title.cut(bytes);
-                pick.artist.cut(bytes);
+            for entry in view.queue.each().chain(view.later.each()) {
+                entry.title.cut(bytes);
+                entry.artist.cut(bytes);
             }
             if let Some(now) = &mut view.now {
                 now.title.cut(bytes);
@@ -156,6 +231,18 @@ words!(
         Busy => "busy",
         /// It was sent and no answer came: it may have been done.
         Unknown => "unknown",
+        Moved => "moved",
+        Removed => "removed",
+        Cleared => "cleared",
+        Skipped => "skipped",
+        /// Played, paused, went back, moved through, played from the queue, shuffle or repeat set.
+        Done => "done",
+        /// It was meant for a song that is no longer the one playing: somebody was first.
+        Already => "already",
+        /// The host does not let the guests steer.
+        NotAllowed => "not_allowed",
+        /// A station plays, which has no queue.
+        Radio => "radio",
     }
 );
 
@@ -169,6 +256,9 @@ impl From<WhyNot> for Outcome {
             WhyNot::Gone => Self::Gone,
             WhyNot::SearchAgain => Self::SearchAgain,
             WhyNot::Changed | WhyNot::Expired => Self::Changed,
+            WhyNot::NotAllowed => Self::NotAllowed,
+            WhyNot::Already => Self::Already,
+            WhyNot::Radio => Self::Radio,
         }
     }
 }

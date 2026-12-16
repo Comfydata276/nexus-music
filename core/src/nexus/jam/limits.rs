@@ -29,7 +29,8 @@ pub const HOST_ASKED_PER_SECOND: usize = 3;
 
 // The guest socket.
 pub const FROM_GUEST_MAX: usize = 2 * 1024;
-pub const FROM_GUEST_DEPTH: usize = 3;
+/// `{"steer":{"do":{"seek":{…}}}}` is the deepest a guest says.
+pub const FROM_GUEST_DEPTH: usize = 4;
 pub const GUEST_FRAMES_PER_SECOND: usize = 4;
 pub const GUEST_VIEW_MAX: usize = 40 * 1024;
 /// Everything waiting for one guest, the frame being written included.
@@ -43,6 +44,10 @@ pub const MEMBER_PICKS: usize = 5;
 pub const MEMBER_CHANGES_PER_MINUTE: u32 = 10;
 pub const MEMBER_CHANGES_AT_ONCE: u32 = 2;
 pub const MEMBER_SEARCHES_PER_MINUTE: usize = 12;
+/// Play, pause, skip, back, jump and seek: a share of their own, so that a person can pause and
+/// skip freely beside what they add and move.
+pub const MEMBER_STEERS_PER_MINUTE: u32 = 12;
+pub const MEMBER_STEERS_AT_ONCE: u32 = 3;
 /// The whole state is asked for again no more often than this.
 pub const READ_EVERY_MS: Time = 1_000;
 pub const OUTCOMES_KEPT: usize = 32;
@@ -53,6 +58,11 @@ pub const NUMBERS_END: u64 = 1 << 40;
 // A Jam.
 pub const PLACES: usize = 20;
 pub const PICKS: usize = 40;
+/// The first stretch of the queue ahead that the guests are shown; the rest is counted.
+pub const QUEUE_SHOWN: usize = 100;
+/// Skip, back and jump, over all the guests of a Jam: ten presses a second become this.
+pub const SKIPS_PER_MINUTE: usize = 20;
+pub const CLEARS_PER_MINUTE: usize = 2;
 pub const JOINS_PER_MINUTE: usize = 40;
 /// Names of people who have left are kept for their picks; past this many, only for those.
 pub const NAMES_KEPT: usize = 256;

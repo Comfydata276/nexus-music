@@ -10,7 +10,7 @@ use crate::nexus::jam::form::Upto;
 use crate::nexus::jam::ids::{RunId, SongId};
 use crate::nexus::jam::limits::{NOTES_HELD, NOTES_IN_ONE};
 use crate::nexus::jam::text::{Shown, Track};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 /// A song left with more than this still to come was skipped. Less is how songs end: one may
 /// fade into the next for twelve seconds, and the player is looked at four times in one.
@@ -41,10 +41,18 @@ pub(super) struct Notes {
     unsent: VecDeque<Note>,
     list: Vec<Note>,
     on: Option<Was>,
+    /// The guest whose steering is being made: what changes meanwhile is theirs.
+    actor: Option<u64>,
+    /// A clear is being made: the requests that go with it are in its one note.
+    clearing: bool,
+    /// A jump or a back is being made: leaving the song is in its own note, not a skip.
+    leaving: bool,
+    /// What a guest has done to the song playing that is said once for it.
+    once: HashSet<(u64, u64, Noted)>,
 }
 
 fn note(what: Noted, pick: SongId, by: Option<u64>, song: &Song) -> Note {
-    Note { what, pick, song: Track::new(&song.id), title: Shown::new(&song.title), artist: Shown::new(song.artist_label()), by, before: None, after: None }
+    Note { what, pick, song: Track::new(&song.id), title: Shown::new(&song.title), artist: Shown::new(song.artist_label()), by, actor: None, before: None, after: None }
 }
 
 impl Notes {
@@ -73,12 +81,15 @@ impl Notes {
         for new in list.iter().filter(|new| place(&before, new.pick).is_none()) {
             self.push(new.clone());
         }
-        for gone in before.iter().filter(|gone| place(&list, gone.pick).is_none() && playing != Some(gone.pick) && !over(gone.pick)) {
-            self.push(Note { what: Noted::HostRemoved, ..gone.clone() });
+        let (actor, clearing) = (self.actor, self.clearing);
+        // What a guest took out is theirs, said as such; what went with a clear is in its note.
+        let removed = if actor.is_some() { Noted::Removed } else { Noted::HostRemoved };
+        for gone in before.iter().filter(|gone| place(&list, gone.pick).is_none() && playing != Some(gone.pick) && !over(gone.pick) && !clearing) {
+            self.push(Note { what: removed, actor, ..gone.clone() });
         }
         for pick in moved(&before, &list) {
             if let (Some(from), Some(to)) = (place(&before, pick), place(&list, pick)) {
-                self.push(Note { what: Noted::Moved, before: Some(from as u64 + 1), after: Some(to as u64 + 1), ..list[to].clone() });
+                self.push(Note { what: Noted::Moved, actor, before: Some(from as u64 + 1), after: Some(to as u64 + 1), ..list[to].clone() });
             }
         }
         self.turn_to(on);
@@ -88,9 +99,16 @@ impl Notes {
         if self.on.as_ref().map(|was| was.turn) != on.as_ref().map(|on| on.turn)
             && let Some(was) = self.on.take()
             // What the host passes over of its own was never part of the Jam.
-            && if was.heard { was.left_ms > SKIPPED_MS } else { was.note.by.is_some() }
+            && if was.heard { was.left_ms > SKIPPED_MS || self.actor.is_some() } else { was.note.by.is_some() }
+            // A guest's jump or back is said once, as itself.
+            && !(self.leaving && self.actor.is_some())
         {
-            self.push(Note { what: Noted::Skipped, ..was.note });
+            let actor = self.actor;
+            self.push(Note { what: Noted::Skipped, actor, ..was.note });
+        }
+        // (Each is of one song's turn, so those of songs gone by are only kept from growing.)
+        if self.once.len() > 256 {
+            self.once.clear();
         }
         let Some(on) = on else { return };
         let was = self.on.get_or_insert_with(|| Was { turn: on.turn, note: note(Noted::Played, on.pick, on.by, on.song), heard: false, left_ms: 0 });
@@ -99,6 +117,24 @@ impl Notes {
             let played = was.note.clone();
             self.push(played);
         }
+    }
+
+    /// What changes from now is this guest's doing, until it is said that it is nobody's: the
+    /// steering is made. `clearing`: the requests that go are said in the clear's own note.
+    /// `leaving`: a jump or a back, whose own note says that the song was left.
+    pub(super) fn steering(&mut self, actor: Option<u64>, clearing: bool, leaving: bool) {
+        (self.actor, self.clearing, self.leaving) = (actor, clearing && actor.is_some(), leaving && actor.is_some());
+    }
+
+    /// What a guest did that is not seen by comparing: a pause, a song played from the queue, a
+    /// clear and its count. A pause, a play and a move through the song are said once for each
+    /// song and guest.
+    pub(super) fn steered(&mut self, note: Note, turn: u64) {
+        let Some(actor) = note.actor else { return };
+        if matches!(note.what, Noted::Paused | Noted::Resumed | Noted::Seeked) && !self.once.insert((turn, actor, note.what)) {
+            return;
+        }
+        self.push(note);
     }
 
     /// A guest took this back: the server knows.
@@ -179,6 +215,6 @@ mod tests {
     }
 
     fn note_of(title: &str) -> Note {
-        Note { what: Noted::Played, pick: SongId::from_bytes([2; 16]), song: None, title: Shown::new(title), artist: Shown::new("A band"), by: None, before: None, after: None }
+        Note { what: Noted::Played, pick: SongId::from_bytes([2; 16]), song: None, title: Shown::new(title), artist: Shown::new("A band"), by: None, actor: None, before: None, after: None }
     }
 }

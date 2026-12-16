@@ -488,7 +488,8 @@ impl Hall {
                     match said {
                         FromGuest::Join(_) | FromGuest::Resume(_) => turn.guest(conn, ToGuest::No(guest::No { why: guest::Why::OutOfOrder, n: None })),
                         FromGuest::Read(read) => room.read(turn, conn, participant, read.n),
-                        FromGuest::Add(add) => room.change(turn, counters, conn, participant, add.n, add.run, add.generation, Asked::Add(add.handle)),
+                        FromGuest::Add(add) => room.change(turn, counters, conn, participant, add.n, add.run, add.generation, Asked::Add(add.handle, add.next)),
+                        FromGuest::Steer(steer) => room.change(turn, counters, conn, participant, steer.n, steer.run, steer.generation, Asked::of(steer.r#do, steer.revision)),
                         FromGuest::Withdraw(back) => room.change(turn, counters, conn, participant, back.n, back.run, back.generation, Asked::Withdraw(back.pick)),
                         FromGuest::Search(ask) => room.search(turn, counters, conn, participant, ask.n, ask.text.as_str()),
                         FromGuest::Leave(_) => {

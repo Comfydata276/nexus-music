@@ -441,6 +441,24 @@ fn event_line(done: &Done) -> ui::PastLine {
         Did::Played => format!("Played {song}{by}{asked}"),
         Did::Skipped => format!("Skipped {song}{asked}"),
         Did::LinkReplaced => "You replaced the link, and everyone was sent out".to_owned(),
+        // J6: a guest's steering. (Who did it is named in J6's PC slice, from the event's actor.)
+        Did::Removed => format!("A guest took {song} out of the queue"),
+        Did::Jumped => format!("A guest played {song} from the queue"),
+        Did::WentBack => format!("A guest went back to {song}"),
+        Did::Cleared => match done.before {
+            Some(1) => "A guest cleared the queue: 1 song".to_owned(),
+            Some(count) => format!("A guest cleared the queue: {count} songs"),
+            None => "A guest cleared the queue".to_owned(),
+        },
+        Did::Paused => format!("A guest paused {song}"),
+        Did::Resumed => format!("A guest played {song} on"),
+        Did::Seeked => format!("A guest moved through {song}"),
+        Did::Shuffle => if done.after == Some(1) { "A guest turned shuffle on".to_owned() } else { "A guest turned shuffle off".to_owned() },
+        Did::Repeat => match done.after {
+            Some(1) => "A guest set repeat to the whole queue".to_owned(),
+            Some(2) => "A guest set repeat to one song".to_owned(),
+            _ => "A guest turned repeat off".to_owned(),
+        },
         Did::Other if done.title.is_some() => format!("Something this version doesn’t know was done with {song}"),
         Did::Other => "Something this version doesn’t know was done".to_owned(),
     };
@@ -519,6 +537,18 @@ mod tests {
             (done(Did::LinkReplaced, false), "You replaced the link, and everyone was sent out"),
             (done(Did::Other, true), "Something this version doesn’t know was done with “River”"),
             (Done { title: None, ..done(Did::Other, false) }, "Something this version doesn’t know was done"),
+            // J6: a guest's steering.
+            (done(Did::Removed, false), "A guest took “River” out of the queue"),
+            (done(Did::Jumped, false), "A guest played “River” from the queue"),
+            (done(Did::WentBack, false), "A guest went back to “River”"),
+            (Done { before: Some(12), ..done(Did::Cleared, false) }, "A guest cleared the queue: 12 songs"),
+            (Done { before: Some(1), ..done(Did::Cleared, false) }, "A guest cleared the queue: 1 song"),
+            (done(Did::Paused, false), "A guest paused “River”"),
+            (done(Did::Resumed, false), "A guest played “River” on"),
+            (done(Did::Seeked, false), "A guest moved through “River”"),
+            (Done { after: Some(1), ..done(Did::Shuffle, false) }, "A guest turned shuffle on"),
+            (Done { after: Some(0), ..done(Did::Shuffle, false) }, "A guest turned shuffle off"),
+            (Done { after: Some(2), ..done(Did::Repeat, false) }, "A guest set repeat to one song"),
         ] {
             assert_eq!(event_line(&done).second, words);
         }

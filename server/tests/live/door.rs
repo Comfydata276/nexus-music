@@ -235,7 +235,7 @@ impl Browser {
     async fn add(&mut self, handle: Handle) -> u64 {
         self.n += 1;
         let (n, run, generation) = (self.n, self.me().run, self.me().generation);
-        self.say(&FromGuest::Add(Add { n, run, generation, handle })).await;
+        self.say(&FromGuest::Add(Add { n, run, generation, handle, next: false })).await;
         n
     }
 
@@ -654,7 +654,7 @@ async fn five_seconds_to_join_and_nothing_before_it() {
     let (run, handle) = (started.run, Handle::from_bytes([1; 16]));
     // (A sign of life from one that has not come in has no answer: the next is the next one's.)
     early.say(&FromGuest::Beat(Default::default())).await;
-    for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle })] {
+    for said in [FromGuest::Read(Read { n: None }), FromGuest::Search(guest::Ask { n: 1, text: Typed::new("a") }), FromGuest::Add(Add { n: 1, run, generation: 1, handle, next: false })] {
         early.say(&said).await;
         assert!(matches!(early.told().await, Some(ToGuest::No(no)) if no.why == guest::Why::OutOfOrder), "and no state is told");
     }
@@ -971,7 +971,7 @@ async fn a_guest_that_does_not_read_is_closed_and_holds_up_nobody() {
             view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
         }).await;
         let (revision, sent) = (host.view.revision, Instant::now());
-        ann.view(|view| view.picks.len() == 40).await;
+        ann.view(|view| view.later.len() == 40).await;
         // One write to the slow one may take five seconds: nobody waits for that.
         assert!(sent.elapsed() < Duration::from_secs(3), "revision {revision}");
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1000,7 +1000,7 @@ async fn little_is_held_for_a_guest_that_speaks_and_does_not_read() {
             let pick = |number: u8| app::Pick { pick: SongId::from_bytes([number; 16]), by: 1, title: shown(&long), artist: shown(&long) };
             view.picks = Upto::new((1..=40).map(pick).collect()).unwrap();
         }).await;
-        let seen = ann.view(|view| view.picks.len() == 40).await;
+        let seen = ann.view(|view| view.later.len() == 40).await;
         size = ToGuest::View(seen).encode().unwrap().bytes().len();
         sent += 1;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1054,7 +1054,7 @@ async fn a_change_is_asked_of_the_host_once_however_often_it_is_said() {
     host.view.revision += 1;
     host.view.picks = Upto::none();
     let (run, view) = (host.run(), host.view.clone());
-    host.say(&FromHost::Applied(app::Applied { run, op: asked.op, pick: SongId::from_bytes([5; 16]), view })).await;
+    host.say(&FromHost::Applied(app::Applied { run, op: asked.op, pick: Some(SongId::from_bytes([5; 16])), view })).await;
     assert_eq!(back.result(gone).await, Outcome::Withdrawn);
 }
 
@@ -1073,7 +1073,7 @@ async fn no_answer_is_could_not_confirm_and_nothing_is_sent_again() {
     // It had been done after all: the list shows it, whoever looks.
     applied(&mut host, &asked, 5).await;
     host.publish(1, |_| {}).await;
-    sam.view(|view| view.picks.len() == 1).await;
+    sam.view(|view| view.later.len() == 1).await;
 }
 
 #[tokio::test]
@@ -1087,7 +1087,7 @@ async fn one_guest_cannot_take_back_anothers_or_have_more_than_five() {
         view.picks = Upto::new((1..=5).map(pick).collect()).unwrap();
     }).await;
     for guest in [&mut sam, &mut other] {
-        guest.view(|view| view.picks.len() == 5).await;
+        guest.view(|view| view.later.len() == 5).await;
     }
     let n = other.withdraw(SongId::from_bytes([1; 16])).await;
     assert_eq!(other.result(n).await, Outcome::NotYours);

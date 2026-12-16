@@ -2,7 +2,7 @@
 //! ([`ToHost`]). The line carries each as one bounded object it does not read
 //! ([`crate::nexus::line::Envelope`]), so that nothing wrong inside one costs a line its place.
 
-use super::form::{Says, Upto, exact, sure, whole};
+use super::form::{Nothing, Says, Upto, exact, sure, whole};
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
 use super::text::Track;
 use super::limits::*;
@@ -54,7 +54,21 @@ object!(
     Pick { pick: SongId, by: u64, title: Shown, artist: Shown }
 );
 
-/// The whole of what the host publishes.
+words!(
+    /// What the player does at the end of its queue, or of a song.
+    Repeat { Off => "off", All => "all", One => "one" }
+);
+
+object!(
+    /// One entry of the queue ahead, by its handle: a number of the host's own for that place in
+    /// the queue, which moves with it, and never a library's. A guest's request is its pick.
+    /// `by` is the guest whose request it is while it waits.
+    Entry { entry: SongId, title: Shown, artist: Shown, by: Option<u64> }
+);
+
+/// The whole of what the host publishes. `queue` is the first stretch of what plays after `now`,
+/// in order, and `more` how many follow it; `picks` are the requests waiting, wherever they are,
+/// by which the server counts them. `steer`: the host lets the guests steer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostView {
     pub revision: u64,
@@ -64,6 +78,11 @@ pub struct HostView {
     pub state: Playing,
     pub now: Option<Now>,
     pub picks: Upto<Pick, PICKS>,
+    pub queue: Upto<Entry, QUEUE_SHOWN>,
+    pub more: u64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub steer: bool,
 }
 
 impl Value for HostView {
@@ -71,7 +90,7 @@ impl Value for HostView {
         if raw.get().len() > HOST_VIEW_MAX {
             return Err(BadMessage::TooLarge);
         }
-        let fields = exact(raw, 7)?;
+        let fields = exact(raw, 12)?;
         let view = Self {
             revision: fields.get("revision")?,
             clock: fields.get("clock")?,
@@ -80,18 +99,29 @@ impl Value for HostView {
             state: fields.get("state")?,
             now: fields.get("now")?,
             picks: fields.get("picks")?,
+            queue: fields.get("queue")?,
+            more: fields.get("more")?,
+            shuffle: fields.get("shuffle")?,
+            repeat: fields.get("repeat")?,
+            steer: fields.get("steer")?,
         };
         view.check()?;
         Ok(view)
     }
 
     fn check(&self) -> Result<(), BadMessage> {
-        whole(&[self.revision, self.clock, self.library])?;
+        whole(&[self.revision, self.clock, self.library, self.more])?;
         self.now.as_ref().map_or(Ok(()), Value::check)?;
         self.picks.check()?;
-        let mut songs = HashSet::new();
-        let once = self.now.iter().map(|now| now.song).chain(self.picks.iter().map(|pick| pick.pick)).all(|song| songs.insert(song));
-        sure(self.revision != 0 && once && self.now.is_some() == (self.state == Playing::Playing))
+        self.queue.check()?;
+        let once = |others: &mut dyn Iterator<Item = SongId>| {
+            let mut songs = HashSet::new();
+            self.now.iter().map(|now| now.song).chain(others).all(|song| songs.insert(song))
+        };
+        let picks = once(&mut self.picks.iter().map(|pick| pick.pick));
+        let queue = once(&mut self.queue.iter().map(|entry| entry.entry));
+        let by = self.queue.iter().filter_map(|entry| entry.by).all(|by| by != 0);
+        sure(self.revision != 0 && picks && queue && by && self.now.is_some() == (self.state == Playing::Playing))
     }
 }
 
@@ -107,6 +137,10 @@ impl HostView {
             for pick in view.picks.each() {
                 pick.title.cut(bytes);
                 pick.artist.cut(bytes);
+            }
+            for entry in view.queue.each() {
+                entry.title.cut(bytes);
+                entry.artist.cut(bytes);
             }
             if let Some(now) = &mut view.now {
                 now.title.cut(bytes);
@@ -138,7 +172,8 @@ object!(Attach { ask: u64, run: RunId, proof: Proof, view: HostView } check(it) 
 object!(Publish { run: RunId, grant: u64, view: HostView });
 object!(Pulse { run: RunId, grant: u64, revision: u64, clock: u64 } check(it) { whole(&[it.revision, it.clock]) });
 object!(Cover { run: RunId, song: SongId, pixels: Pixels });
-object!(Applied { run: RunId, op: u64, pick: SongId, view: HostView });
+// `pick`: the request added or taken back. A guest's steering has none.
+object!(Applied { run: RunId, op: u64, pick: Option<SongId>, view: HostView });
 object!(Refused { run: RunId, op: u64, why: WhyNot, view: Option<HostView> });
 object!(
     /// One song a search found.
@@ -163,18 +198,73 @@ words!(
         HostRemoved => "host_removed",
         /// It sounded.
         Played => "played",
-        /// It was left long before its end, or never sounded.
+        /// It was left long before its end, or never sounded; or a guest skipped it.
         Skipped => "skipped",
+        /// A guest took it out of the queue, whoever's it was.
+        Removed => "removed",
+        /// A guest played it from the queue.
+        Jumped => "jumped",
+        /// A guest went back to it.
+        WentBack => "went_back",
+        /// A guest cleared the queue ahead: `before` is how many songs went.
+        Cleared => "cleared",
+        Paused => "paused",
+        Resumed => "resumed",
+        /// A guest moved through it, once however often or far.
+        Seeked => "seeked",
+        /// `after`: 1 on, 0 off.
+        Shuffle => "shuffle",
+        /// `after`: 0 off, 1 all, 2 one.
+        Repeat => "repeat",
     }
 );
+
+impl Default for Repeat {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+impl Repeat {
+    /// As a history keeps it.
+    pub fn number(self) -> u64 {
+        match self {
+            Self::Off => 0,
+            Self::All => 1,
+            Self::One => 2,
+        }
+    }
+}
 object!(
-    /// `by` is the guest who asked for it, if one did. The places are in the list of requests,
-    /// from 1, and only a move has them.
-    Note { what: Noted, pick: SongId, song: Option<Track>, title: Shown, artist: Shown, by: Option<u64>, before: Option<u64>, after: Option<u64> }
+    /// `by` is the guest who asked for it, if one did; `actor` the guest who did this, if one did,
+    /// and otherwise the host, or for what plays and is skipped the player. `pick` is the song it
+    /// was done to, or that played when it was done. A move has its places, in the list of
+    /// requests from 1 for the host's and in the queue for a guest's; a clear has how many went
+    /// before; a shuffle or a repeat what it was set to after.
+    Note {
+        what: Noted,
+        pick: SongId,
+        song: Option<Track>,
+        title: Shown,
+        artist: Shown,
+        by: Option<u64>,
+        actor: Option<u64>,
+        before: Option<u64>,
+        after: Option<u64>,
+    }
     check(it) {
-        whole(&[it.by.unwrap_or(1), it.before.unwrap_or(1), it.after.unwrap_or(1)])?;
-        let places = it.before.is_some() && it.after.is_some();
-        sure(it.by != Some(0) && places == (it.what == Noted::Moved) && (places || it.before.is_none() && it.after.is_none()))
+        whole(&[it.by.unwrap_or(1), it.actor.unwrap_or(1), it.before.unwrap_or(1), it.after.unwrap_or(1)])?;
+        let (before, after) = (it.before.is_some(), it.after.is_some());
+        let places = match it.what {
+            Noted::Moved => before && after,
+            Noted::Cleared => before && !after,
+            Noted::Shuffle => !before && it.after.is_some_and(|after| after <= 1),
+            Noted::Repeat => !before && it.after.is_some_and(|after| after <= 2),
+            _ => !before && !after,
+        };
+        // Only a guest steers; what the host does by itself it says without one.
+        let steered = matches!(it.what, Noted::Removed | Noted::Jumped | Noted::WentBack | Noted::Cleared | Noted::Paused | Noted::Resumed | Noted::Seeked | Noted::Shuffle | Noted::Repeat);
+        sure(it.by != Some(0) && it.actor != Some(0) && places && (!steered || it.actor.is_some()))
     }
 );
 object!(
@@ -204,6 +294,12 @@ words!(
         SearchAgain => "search_again",
         Changed => "changed",
         Expired => "expired",
+        /// The host does not let the guests steer.
+        NotAllowed => "not_allowed",
+        /// What it was meant for has been done already: the song is no longer the one playing.
+        Already => "already",
+        /// A station plays, which has no queue.
+        Radio => "radio",
     }
 );
 
@@ -258,11 +354,56 @@ object!(Show { run: RunId, grant: u64 });
 object!(People { run: RunId, n: u64, people: Upto<Person, PLACES> });
 object!(
     /// The one search result to queue. The host checks that it made `handle` for this query of
-    /// this participant, under this link and this state of its library.
-    AddSong { handle: Handle, query: u64, library: u64 }
+    /// this participant, under this link and this state of its library. `next`: before everything
+    /// ahead, which only one who steers may ask.
+    AddSong { handle: Handle, query: u64, library: u64, next: bool }
 );
 object!(Withdraw { pick: SongId });
-says!(Change { Add(AddSong) => "add", Withdraw(Withdraw) => "withdraw" });
+
+// What a guest steers by, said alike by the guest and by the server to the host. Each names the
+// entry it is meant for, never a place: the song playing, or one ahead.
+object!(
+    /// The song playing, as the guest was shown it: done only while it still is. Null is for
+    /// play and pause while no song is shown: a station, or a silent start.
+    OnSong { song: Option<SongId> }
+);
+object!(SeekTo { song: SongId, to_ms: u64 } check(it) { whole(&[it.to_ms]) });
+object!(OnEntry { entry: SongId });
+object!(
+    /// To go after `after`, or before everything ahead (to play next) when that is null.
+    MoveTo { entry: SongId, after: Option<SongId> }
+    check(it) { sure(it.after != Some(it.entry)) }
+);
+object!(Switch { on: bool });
+object!(RepeatTo { mode: Repeat });
+says!(Change {
+    Add(AddSong) => "add",
+    Withdraw(Withdraw) => "withdraw",
+    Play(OnSong) => "play",
+    Pause(OnSong) => "pause",
+    Skip(OnSong) => "skip",
+    Back(OnSong) => "back",
+    Seek(SeekTo) => "seek",
+    Jump(OnEntry) => "jump",
+    Remove(OnEntry) => "remove",
+    Move(MoveTo) => "move",
+    /// Everything ahead as it stood at the `revision` of the apply: what came after that stays.
+    Clear(Nothing) => "clear",
+    Shuffle(Switch) => "shuffle",
+    Repeat(RepeatTo) => "repeat",
+});
+
+impl Change {
+    /// Whether only one who steers may ask it.
+    pub fn steers(&self) -> bool {
+        !matches!(self, Self::Add(AddSong { next: false, .. }) | Self::Withdraw(_))
+    }
+
+    /// Whether it is said of the player rather than the queue: a share of its own.
+    pub fn transport(&self) -> bool {
+        matches!(self, Self::Play(_) | Self::Pause(_) | Self::Skip(_) | Self::Back(_) | Self::Seek(_) | Self::Jump(_))
+    }
+}
 object!(
     /// One change, sent once. Every member is a condition the host checks at its player.
     Apply {

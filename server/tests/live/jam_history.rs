@@ -99,7 +99,7 @@ async fn written(rig: &Rig) {
 }
 
 fn note(what: Noted, number: u8, by: Option<u64>) -> Note {
-    Note { what, pick: SongId::from_bytes([number; 16]), song: None, title: shown("River"), artist: shown("A band"), by, before: None, after: None }
+    Note { what, pick: SongId::from_bytes([number; 16]), song: None, title: shown("River"), artist: shown("A band"), by, actor: None, before: None, after: None }
 }
 
 async fn notes(host: &mut JamHost, n: u64, notes: Vec<Note>) {
@@ -135,7 +135,7 @@ async fn an_evening_is_kept_and_its_host_reads_it() {
     minute(2);
     let apply = sam.ask_for(&mut host, 1, 5).await;
     applied(&mut host, &apply, 5).await;
-    sam.view(|view| view.picks.len() == 1).await;
+    sam.view(|view| view.later.len() == 1).await;
     minute(3);
     notes(&mut host, 1, vec![Note { song: None, ..note(Noted::Played, 5, Some(1)) }]).await;
     newest(&rig, 0, |told| told.events.len() == 2).await;
@@ -202,7 +202,7 @@ async fn one_that_keeps_none_writes_nothing_and_its_page_does_not_say_so() {
     let sam = Guest::join(&rig, &started, "Sam").await;
     let apply = sam.ask_for(&mut host, 1, 5).await;
     applied(&mut host, &apply, 5).await;
-    sam.view(|view| view.picks.len() == 1).await;
+    sam.view(|view| view.later.len() == 1).await;
     notes(&mut host, 1, vec![note(Noted::Played, 5, Some(1))]).await;
     end(&mut host, 0).await;
     assert_eq!(sam.closed().await, Closing::Ended);
@@ -414,7 +414,7 @@ async fn what_there_is_no_room_for_is_not_kept_and_the_jam_goes_on() {
         let ann = Guest::join(&rig, &started, "Ann").await;
         let apply = ann.ask_for(&mut host, 1, 5).await;
         applied(&mut host, &apply, 5).await;
-        sam.view(|view| view.picks.len() == 1).await;
+        sam.view(|view| view.later.len() == 1).await;
         let run = host.run();
         host.say(&FromHost::End(EndRun { ask: 70, run, record: None, last: Some(0) })).await;
         loop {

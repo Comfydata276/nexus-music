@@ -19,6 +19,14 @@ pub(super) fn whole(numbers: &[u64]) -> Result<(), BadMessage> {
     sure(numbers.iter().all(|number| *number <= WHOLE_MAX))
 }
 
+/// A member's name on the wire: a word Rust keeps for itself (`r#do`) is said without its mark.
+pub(super) fn member(field: &'static str) -> &'static str {
+    match field.as_bytes() {
+        [b'r', b'#', ..] => &field[2..],
+        _ => field,
+    }
+}
+
 pub(super) fn sure(holds: bool) -> Result<(), BadMessage> {
     if holds { Ok(()) } else { Err(BadMessage::Form) }
 }
@@ -34,7 +42,7 @@ macro_rules! object {
             fn read(raw: &serde_json::value::RawValue) -> Result<Self, $crate::nexus::wire::BadMessage> {
                 const MEMBERS: &[&str] = &[$(stringify!($field)),*];
                 let _fields = $crate::nexus::jam::form::exact(raw, MEMBERS.len())?;
-                let it = Self { $($field: _fields.get(stringify!($field))?),* };
+                let it = Self { $($field: _fields.get($crate::nexus::jam::form::member(stringify!($field)))?),* };
                 it.check()?;
                 Ok(it)
             }
