@@ -411,12 +411,14 @@ impl Party {
             format!("{}{}", title.as_str().trim_start_matches("Title "), name.as_ref().map_or(String::new(), |name| format!("({})", name.as_str())))
         };
         let now = view.now.as_ref().map_or_else(|| format!("{:?}", view.state), |now| short(&now.title, &now.name));
-        format!("{now}: {}", view.picks.iter().map(|pick| short(&pick.title, &pick.name)).collect::<Vec<_>>().join(" "))
+        // The requests are the entries that name who asked, in the stretch shown or after it.
+        let picks = view.queue.iter().chain(view.later.iter()).filter(|entry| entry.by.is_some());
+        format!("{now}: {}", picks.map(|entry| short(&entry.title, &entry.name)).collect::<Vec<_>>().join(" "))
     }
 
     pub(super) fn pick(&mut self, guest: &Guest, title: &str) -> SongId {
         let view = self.view(guest);
-        view.picks.iter().find(|pick| pick.title == shown(&format!("Title {title}"))).expect("waiting").pick
+        view.queue.iter().chain(view.later.iter()).find(|entry| entry.by.is_some() && entry.title == shown(&format!("Title {title}"))).expect("waiting").entry
     }
 }
 
@@ -1752,7 +1754,7 @@ impl Party {
             revision: 1 << 30, clock: 0, since_ms: 1 << 40, within_ms: CHANGE_WITHIN_MS,
         };
         match self.tell(ToHost::Apply(apply), 0) {
-            Some(FromHost::Applied(did)) if did.op == op => Ok(did.pick),
+            Some(FromHost::Applied(did)) if did.op == op => Ok(did.pick.expect("a request's answer names it")),
             Some(FromHost::Refused(no)) if no.op == op => Err(no.why),
             other => panic!("an answer to {op}, not {other:?}"),
         }
@@ -1958,7 +1960,7 @@ fn every_song_has_a_number_of_its_own() {
     });
     host.connected(0);
     host.seated(Place::Mine, 0);
-    let on = |turn: u64, id: &str| Queue { now: Some(Current { turn, song: track(id) }), ahead: Vec::new() };
+    let on = |turn: u64, id: &str| Queue { now: Some(Current { turn, song: track(id) }), ..Queue::default() };
     host.player(on(0, "A"), true, false, 0);
     host.measured(Measure { position_ms: 0, sounding: true, at: 0 }, 0);
     host.start(false, 0);
@@ -2050,7 +2052,7 @@ fn what_the_host_keeps_is_bounded() {
         party.host.told(ToHost::Apply(apply), now);
         // And a player that marks whatever it likes, twice.
         let mut queue = party.deck.facts();
-        queue.ahead.extend([Ahead { mark: number << 20, id: "x".into(), queued: true }, Ahead { mark: number << 20, id: "y".into(), queued: true }]);
+        queue.ahead.extend([Ahead { mark: number << 20, id: "x".into(), queued: true, ..Ahead::default() }, Ahead { mark: number << 20, id: "y".into(), queued: true, ..Ahead::default() }]);
         party.host.player(queue, true, false, now);
     }
     let kept = party.host.kept();

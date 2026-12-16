@@ -1408,7 +1408,7 @@ impl Host {
         if !self.is_up() {
             self.notes.lose();
         }
-        self.answer(Say::Applied(op, pick));
+        self.answer(Say::Applied(op, Some(pick)));
     }
 
     /// What became of a change goes before what a search found. While the Jam is on no line

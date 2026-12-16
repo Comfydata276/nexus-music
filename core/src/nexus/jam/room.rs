@@ -204,6 +204,7 @@ impl Room {
             by: Some(pick.by),
             name: name(pick.by),
         }).collect();
+        guest::View {
             run: self.run,
             generation: self.generation,
             n: self.shown,

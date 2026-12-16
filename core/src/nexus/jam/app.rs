@@ -172,7 +172,7 @@ object!(Attach { ask: u64, run: RunId, proof: Proof, view: HostView } check(it) 
 object!(Publish { run: RunId, grant: u64, view: HostView });
 object!(Pulse { run: RunId, grant: u64, revision: u64, clock: u64 } check(it) { whole(&[it.revision, it.clock]) });
 object!(Cover { run: RunId, song: SongId, pixels: Pixels });
-/// `pick`: the request added or taken back. A guest's steering has none.
+// `pick`: the request added or taken back. A guest's steering has none.
 object!(Applied { run: RunId, op: u64, pick: Option<SongId>, view: HostView });
 object!(Refused { run: RunId, op: u64, why: WhyNot, view: Option<HostView> });
 object!(

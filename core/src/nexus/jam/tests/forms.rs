@@ -123,7 +123,7 @@ fn a_full_stretch_and_every_request_past_it_fit_for_the_guests() {
     let quotes = "\"".repeat(NAME_CHARS);
     let guests: Vec<Guest> = (0..PLACES).map(|_| rig.join(&quotes)).collect();
     let handle = |number: usize| SongId::from_bytes([[1, 2][number / 200], (number % 200) as u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]);
-    let by = |number: usize| Some(guests[number % PLACES].me);
+    let by = |number: usize| Some(guests[number % PLACES].welcome.participant);
     rig.publish(|view| {
         view.queue = Upto::new((0..QUEUE_SHOWN).map(|number| app::Entry { entry: handle(number), title: shown(&long), artist: shown(&wide), by: by(number) }).collect()).unwrap();
         view.more = 500;
