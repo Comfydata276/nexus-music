@@ -470,6 +470,25 @@ cover both, and `scripts/dx cargo test -p nexus-core` runs the library's tests a
 jam relay in `relay/` is not part of the workspace: it has its own lock file and is built
 into its own image.
 
+### Reading Windows gate warnings
+
+The first line of the output from `scripts/gate` or `scripts/gate --wait` is
+still the verdict. Later `WARNING UNCAUGHT` lines do not change it, the exit
+status or the release receipt. The run folder holds the warnings in
+`uncaught.txt` and the step and log line of each visible Rust panic in
+`uncaught.tsv`. Libtest normally hides captured output of passing tests,
+including a dropped worker's panic. A visible panic can also have been caught.
+The logs cannot establish whether a worker was joined.
+
+The counts are in `<receipt>.uncaught` beside the Windows receipt. Use that
+sibling only if `uncaught.receipt_sha256` equals the SHA-256 of the exact receipt
+bytes (`sha256sum < "$receipt"`). A repeat run can replace the receipt.
+**Missing evidence means unknown, never clean.** Treat a stale digest the same
+way. If `uncaught.incomplete` is present, the counts may be partial, for example
+after an overlong line or interleaved panic banners. If observation failed,
+`uncaught.observer_exit` gives its numeric status when available. A zero exit
+can still mean the supervisor rejected the output.
+
 ### Running it on Linux for development
 
 The Linux build is for development and testing only. Slint's embedded
