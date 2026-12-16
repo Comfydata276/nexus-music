@@ -363,6 +363,14 @@ pub fn artist_albums(songs: &[Song], artist_id: &str) -> Vec<Album> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_song_prefers_its_display_credit_and_falls_back_to_the_artist() {
+        let mut song = Song { artist: "Cedar".into(), display_artist: "Cedar and Reed".into(), ..Song::default() };
+        assert_eq!(song.artist_label(), "Cedar and Reed");
+        song.display_artist.clear();
+        assert_eq!(song.artist_label(), "Cedar");
+    }
+
     fn credit(id: &str, name: &str) -> Credit {
         Credit { id: id.into(), name: name.into(), music_brainz_id: String::new() }
     }

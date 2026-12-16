@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "steer_tests.rs"]
+mod steer_tests;
+
 #[path = "player_facts_tests.rs"]
 mod player_facts_tests;
 
@@ -72,6 +75,11 @@ struct Player {
     current: &'static str,
     can_load: bool,
     can_pause: bool,
+    moved_still_playing: bool,
+    rolled: bool,
+    ahead_reads: std::cell::Cell<usize>,
+    last_prepared: Option<Ready>,
+    repeat: u8,
     radio: bool,
     position: f64,
     volume: f64,
@@ -94,6 +102,11 @@ impl Player {
             current: "hill",
             can_load: true,
             can_pause: true,
+            moved_still_playing: false,
+            rolled: false,
+            ahead_reads: std::cell::Cell::new(0),
+            last_prepared: None,
+            repeat: 0,
             radio: false,
             position: 12.0,
             volume: 0.75,
@@ -113,7 +126,12 @@ impl Player {
 }
 
 impl LivePlayer for Player {
-    fn catch_up(&mut self) -> bool { false }
+    fn catch_up(&mut self) -> bool {
+        if !std::mem::take(&mut self.rolled) { return false; }
+        self.current = "new-track";
+        self.position = 0.0;
+        true
+    }
     fn facts(&self) -> LiveFacts { self.facts }
     fn brief(&self) -> Brief {
         let entry = self.has_song.then(|| song(self.current)).unwrap_or_default();
@@ -127,7 +145,7 @@ impl LivePlayer for Player {
         Full::fitted(
             self.position, self.has_song.then(|| song(self.current)),
             self.queued.iter().map(|id| song(id)), self.queued.len(), "Evening",
-            false, 0, self.applied_volume().unwrap(),
+            false, self.repeat, self.applied_volume().unwrap(),
         )
     }
     fn applied_song(&self) -> Option<String> { self.has_song.then(|| self.current.into()) }
@@ -150,16 +168,22 @@ impl LivePlayer for Player {
     }
     fn has_song(&self) -> bool { self.has_song }
     fn entry_at(&self, at: usize) -> Option<String> { self.queued.get(at).cloned() }
-    fn ahead(&self) -> Vec<String> { self.queued.clone() }
+    fn ahead(&self) -> Vec<String> {
+        self.ahead_reads.set(self.ahead_reads.get() + 1);
+        self.queued.clone()
+    }
     fn to_come(&self) -> usize { self.queued.len() }
     fn carry_out(&mut self, command: &Command, prepared: &Ready, who: Who) -> Carried {
         self.applies.push((command.clone(), who));
+        self.last_prepared = Some(prepared.clone());
         match command {
             Command::Play if self.facts.playing => Carried::AlreadySo,
             Command::Play => {
                 self.facts.playing = true;
                 Carried::Changed
             }
+            // A change was reported, but the same queue can still be heard.
+            Command::Moved if self.moved_still_playing => Carried::Changed,
             Command::Moved | Command::Pause if !self.can_pause => Carried::Refused,
             Command::Pause | Command::Moved if !self.facts.playing => Carried::AlreadySo,
             Command::Pause | Command::Moved => {
@@ -175,6 +199,26 @@ impl LivePlayer for Player {
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
                 self.has_song = true;
+                Carried::Changed
+            }
+            Command::Move { to, .. } => {
+                let Ready::Entry(from) = prepared else { panic!("move without an entry") };
+                let song = self.queued.remove(*from);
+                self.queued.insert((*to as usize).min(self.queued.len()), song);
+                Carried::Changed
+            }
+            Command::Remove { .. } => {
+                let Ready::Entry(at) = prepared else { panic!("remove without an entry") };
+                self.queued.remove(*at);
+                Carried::Changed
+            }
+            // In this fixture all upcoming entries are queued by hand.
+            Command::Clear { queued: true } => {
+                self.queued.clear();
+                Carried::Changed
+            }
+            Command::Repeat { mode } => {
+                self.repeat = *mode;
                 Carried::Changed
             }
             Command::Seek { to } => {
