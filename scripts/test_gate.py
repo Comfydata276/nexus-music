@@ -43,6 +43,14 @@ runs=$(sed -n 's/.*NEXUS_HARNESS_RUNS=\([0-9]*\).*/\1/p' <<<"${DX_DOCKER_ARGS:-}
 [ "$(scenario touch)" = "$step" ] && echo changed > "$(dirname "$0")/../stray-file"
 case "$how" in
   slow) sleep "$(scenario sleep)"; how=pass ;;
+  no-verdict)
+    # At the first step the old PASS must already be out of circulation.
+    key="$(cat "$NEXUS_GATE_RUN/commit").windows.full"
+    if [ ! -e "$NEXUS_GATE_DIR/receipts/$key" ]; then
+      cp "$NEXUS_GATE_RUN/previous.receipt" "$HOME/retired"
+    fi
+    echo 'raise SystemExit(3)' > "$NEXUS_GATE_RUN/bin/gate_finalize.py"
+    how=pass ;;
   hang) exec sleep 300 ;;
   oom) echo "   Compiling nexus-core"; exit 137 ;;
   crash) echo "error[E0425]: cannot find value \`x\` in this scope"; echo "error: could not compile \`nexus-core\`"; exit 101 ;;
@@ -343,6 +351,19 @@ class FullGate(Gate):
         self.scenario(msvc="fail")
         rc, out, _ = self.gate()
         self.assertFailedNotPassed(rc, out)
+
+    def test_no_verdict_after_admission_does_not_restore_a_previous_pass(self):
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        prior = self.receipt()
+        self.assertEqual(prior["verdict"], "PASS")
+        self.scenario(locked="no-verdict")
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 3, out + err)
+        self.assertTrue(out.startswith("GATE NO VERDICT"), out)
+        with open(os.path.join(self.home, "retired")) as f:
+            self.assertEqual(dict(line.rstrip("\n").split("=", 1) for line in f), prior)
+        self.assertIsNone(self.receipt())
 
     def test_a_change_during_the_run_voids_it(self):
         self.scenario(touch="workspace")
