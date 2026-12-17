@@ -979,12 +979,36 @@ impl Client {
         if flight.epoch == self.epoch(&flight.origin) {
             self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
         } else {
-            self.stale_purpose(flight.what);
+            self.stale_transport(flight, out);
+        }
+    }
+
+    // An upload refused at the grant never left. After a grant the reply may be
+    // lost instead. Neither acknowledges any row: re-read the journal with the
+    // original ids (the server deduplicates them), never replay the old request.
+    fn stale_transport(&mut self, flight: Flight, out: &mut Vec<Do>) {
+        let upload = matches!(flight.what, Purpose::Events { .. } | Purpose::RecapEvents { .. });
+        self.stale_purpose(flight.what);
+        if upload {
+            // Hello may already have settled while the flight still blocked the
+            // next read. Otherwise even quiet expiry owes the rows a fresh check.
+            if self.active_confirmed() {
+                self.events_due(out);
+            } else {
+                self.rows_owe_check(&flight.origin);
+            }
         }
     }
 
     fn stale_purpose(&mut self, what: Purpose) {
         match what {
+            Purpose::Events { account, batch } => {
+                if let Some(live) = self.live.as_mut()
+                    && live.journal() == Some((account, batch.life()))
+                {
+                    live.sending.abandon_round();
+                }
+            }
             Purpose::Hello(_) | Purpose::SignIn { .. } => self.set_form(SignInState::CantReach, 0),
             Purpose::Devices { opened, .. } => {
                 if let Some(live) = self.live.as_mut() {
@@ -1967,7 +1991,7 @@ impl Client {
         }
         if flight.epoch != self.epoch(&flight.origin) {
             if !(flight.granted && self.written_unconfirmed(&flight.what, out)) {
-                self.stale_purpose(flight.what);
+                self.stale_transport(flight, out);
             }
             return;
         }

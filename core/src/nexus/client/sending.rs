@@ -30,7 +30,9 @@ pub(super) struct Sending {
     /// A summary came while a read was out: an empty read then reads once more, so that a
     /// flush after the read's snapshot is not lost.
     fresh: bool,
-    /// A round under way: the sequence the next read starts from.
+    /// Invariant: a round always has a journal read out or an Events flight
+    /// (bounded by its deadline or waiting on a scheduled server check).
+    /// Retiring the flight without a reply must retire the cursor too.
     round: Option<u64>,
     /// The read waited for, by its number.
     reading: Option<u64>,
@@ -100,14 +102,23 @@ impl Sending {
     /// Everything but the journal's summary goes at an ending, an account change or
     /// Offline: what was being read or sent is no longer waited for.
     pub(super) fn reset(&mut self) {
-        self.round = None;
+        self.abandon_round();
         self.reading = None;
         self.held = None;
         self.held_now = false;
         self.fresh = false;
         self.drained = false;
+    }
+
+    pub(super) fn abandon_round(&mut self) {
+        self.round = None;
         self.deferred = None;
         self.rewound = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn round_state(&self) -> (Option<u64>, Option<u64>) {
+        (self.round, self.reading)
     }
 
     pub(super) fn legacy_drained(&self, account: JournalAccount, life: u64) -> bool {
@@ -242,9 +253,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         let pending = live.sending.waiting.filter(|waiting| (waiting.account, waiting.life) == scope).map_or(u64::MAX, |waiting| waiting.pending);
         let until_ms = seconds.map(|seconds| given.now_ms.saturating_add(seconds.saturating_mul(1000)));
-        live.sending.round = None;
-        live.sending.deferred = None;
-        live.sending.rewound = false;
+        live.sending.abandon_round();
         live.sending.held = Some(Held { pending, until_ms });
         live.sending.held_now = true;
     }
@@ -278,7 +287,7 @@ impl Client {
         let fresh = std::mem::take(&mut live.sending.fresh);
         let cursor = live.sending.round;
         let ours = live.journal() == Some((account, life));
-        if !ours || found.is_empty() || !self.may_send() {
+        if !ours || found.is_empty() || !self.may_send() || self.history_held() {
             let retry = {
                 let sending = &mut self.live.as_mut().unwrap().sending;
                 sending.round = None;
@@ -296,7 +305,7 @@ impl Client {
             };
             // A stale snapshot gets one reread. A deferred row gets one rewind
             // after the forward pass, without starving the recap lane.
-            if ours && found.is_empty() && self.may_send() && let Some(from) = retry {
+            if ours && found.is_empty() && self.may_send() && !self.history_held() && let Some(from) = retry {
                 self.read_events(account, life, from, out);
             }
             return;

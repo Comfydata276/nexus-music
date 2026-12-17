@@ -1393,6 +1393,15 @@ fn pin_stale_unwritten_upload_after_unrelated_error() {
     assert!(!rig.client.grant_ask(send, rig.now));
     out.extend(after(&mut rig, 20, Happened::AskCancelled { ask: send }));
     out.extend(after(&mut rig, 20, answered(first, now_is(History::Open))));
+    // Settling the late look can already start a local read. Deliver it just as
+    // the phone does. The write must still wait for the new confirmation.
+    if let Some((read, from, life)) = read_asked(&out) {
+        assert_eq!((from, life), (1, 1));
+        out.extend(rig.events_read(read, life, vec![placed(1)]));
+    }
+    assert!(!rig.client.active_confirmed());
+    assert_eq!(asks_to(&out, ev::SEND_PATH), 0);
+    assert!(journal(&out).iter().all(|j| matches!(j, JournalDo::ReadEvents { .. })));
     let mut progress = hello_next(&mut rig, out);
     let fresh = look(&progress);
     assert!(rig.client.grant_ask(fresh, rig.now));
@@ -1401,4 +1410,205 @@ fn pin_stale_unwritten_upload_after_unrelated_error() {
     for pending in 2..=101 { progress.extend(rig.waiting(1, pending, 1)); }
     assert!(read_asked(&progress).is_some() || asks_to(&progress, ev::SEND_PATH) > 0,
         "confirmed and open, but no read or send even after 100 more journal summaries");
+    assert_eq!(asks_to(&progress, ev::SEND_PATH), 1);
+    let retry = ask_to(&progress, ev::SEND_PATH);
+    assert_ne!(retry.id, send);
+    assert!(rig.client.grant_ask(retry.id, rig.now));
+}
+
+/// A proxy error on another request moves the epoch between connecting and writing.
+/// Return the old upload and the good hello's effects, with that upload still outstanding.
+fn stale_upload(written: bool) -> (Rig, u64, Vec<Do>) {
+    let (mut rig, out) = looked(&HAS, false);
+    let first = look(&out);
+    assert!(rig.client.grant_ask(first, rig.now));
+    let devices = ask_to(&rig.press(Press::OpenDevices), account::LIST_DEVICES).id;
+    assert!(rig.client.grant_ask(devices, rig.now));
+    let send = rig.send(vec![placed(1)]);
+    if written { assert!(rig.client.grant_ask(send, rig.now)); }
+    let mut out = after(&mut rig, 50, answered(devices, (502, vec![])));
+    if !written { assert!(!rig.client.grant_ask(send, rig.now)); }
+    out.extend(after(&mut rig, 20, answered(first, now_is(History::Open))));
+    let out = hello_next(&mut rig, out);
+    assert!(rig.client.active_confirmed());
+    assert!(rig.client.live.as_ref().unwrap().flight.iter().any(|f| f.id == send && f.granted == written));
+    assert!(journal(&out).is_empty());
+    (rig, send, out)
+}
+
+fn fresh_history(rig: &mut Rig, out: &[Do], history: History) -> Vec<Do> {
+    let fresh = look(out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    after(rig, 20, answered(fresh, now_is(history)))
+}
+
+#[test]
+fn stale_upload_cancelled_after_hello_resumes_without_a_new_play() {
+    let (mut rig, send, out) = stale_upload(false);
+    assert!(journal(&fresh_history(&mut rig, &out, History::Open)).is_empty());
+    let out = after(&mut rig, 20, Happened::AskCancelled { ask: send });
+    assert_eq!(journal(&out).len(), 1, "only re-read, never acknowledge");
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn stale_upload_with_a_lost_written_reply_retries_the_same_id_until_taken() {
+    let (mut rig, send, out) = stale_upload(true);
+    assert!(journal(&fresh_history(&mut rig, &out, History::Open)).is_empty());
+    let out = after(&mut rig, 20, Happened::Failed {
+        ask: send, failure: Failure { how: How::Timeout, inside: None, permission: None },
+    });
+    assert_eq!(journal(&out).len(), 1);
+    let (read, from, life) = read_asked(&out).unwrap();
+    assert_eq!((from, life), (1, 1));
+    let out = rig.events_read(read, life, vec![placed(1)]);
+    let retry = ask_to(&out, ev::SEND_PATH);
+    assert_ne!(send, retry.id);
+    assert!(retry.body.as_ref().unwrap().expose().contains(&event_id(1).to_hex()));
+    assert!(rig.client.grant_ask(retry.id, rig.now));
+    let taken = || batch_done(&[(1, ev::Outcome::Taken)], 1);
+    assert!(journal(&after(&mut rig, 10, answered(send, taken()))).is_empty());
+    let out = after(&mut rig, 10, answered(retry.id, taken()));
+    assert!(matches!(journal(&out)[0], JournalDo::Taken { ids, .. } if ids == &vec![event_id(1)]));
+}
+
+#[test]
+fn stale_upload_denied_after_life_change_cannot_retire_the_new_batch() {
+    let (mut rig, out) = looked(&HAS, false);
+    fresh_history(&mut rig, &out, History::Open);
+    let old = rig.send(vec![placed(1)]);
+    let devices = only_ask(&rig.press(Press::OpenDevices)).id;
+    rig.reply(devices, life_stamped_devices(2));
+    let (read, _, _) = read_asked(&rig.waiting(2, 1, 5)).unwrap();
+    let out = rig.events_read(read, 2, vec![placed(5)]);
+    let new = ask_to(&out, ev::SEND_PATH).id;
+    assert!(!rig.client.grant_ask(old, rig.now));
+    assert!(journal(&rig.happen(Happened::AskCancelled { ask: old })).is_empty());
+    assert!(rig.client.grant_ask(new, rig.now));
+    assert!(journal(&rig.waiting(2, 2, 5)).is_empty());
+    let out = rig.reply(new, batch_done(&[(5, ev::Outcome::Taken)], 2));
+    assert!(matches!(journal(&out)[0], JournalDo::Taken { ids, .. } if ids == &vec![event_id(5)]));
+}
+
+#[test]
+fn stale_upload_retired_while_held_waits_for_the_answer() {
+    let (mut rig, send, out) = stale_upload(false);
+    assert!(journal(&fresh_history(&mut rig, &out, History::Held)).is_empty());
+    assert!(status(&rig).ask);
+    let out = after(&mut rig, 20, Happened::AskCancelled { ask: send });
+    assert!(journal(&out).is_empty() && asks_to(&out, ev::SEND_PATH) == 0);
+    assert!(journal(&rig.waiting(1, 2, 1)).is_empty());
+    let keep = answer(&rig.happen(held_input(HeldInput::Keep))).0;
+    assert!(rig.client.grant_ask(keep, rig.now));
+    let out = after(&mut rig, 20, answered(keep, now_is(History::Open)));
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn stale_upload_of_recap_rows_rechecks_after_sleep_and_reads_again() {
+    for sleep in [false, true] {
+        let (mut rig, out) = looked(&HAS, true);
+        fresh_history(&mut rig, &out, History::Open);
+        rig.waiting(1, 0, 1);
+        rig.happen(recap_waiting());
+        let send = send_recap_row(&mut rig);
+        let mut out = Vec::new();
+        if sleep {
+            rig.now += 60 * 60_000;
+        } else {
+            let devices = only_ask(&rig.press(Press::OpenDevices)).id;
+            out = after(&mut rig, 20, answered(devices, (502, vec![])));
+        }
+        assert!(!rig.client.grant_ask(send, rig.now));
+        out.extend(rig.happen_lined(Happened::AskCancelled { ask: send }));
+        assert!(rig.client.take_recap_journal().is_empty());
+        assert!(rig.client.check_scheduled(NEXUS), "the waiting rows owe a server check");
+        let out = hello_next(&mut rig, out);
+        let notice = ask_to(&out, ev::recap::NOTICE_PATH).id;
+        rig.reply(notice, recap_notice(4, 1));
+        let retry = send_recap_row(&mut rig);
+        assert_ne!(send, retry);
+        assert!(rig.client.grant_ask(retry, rig.now));
+    }
+}
+
+#[test]
+fn stale_upload_retry_read_cannot_overtake_a_newly_held_history() {
+    let (mut rig, send, out) = stale_upload(false);
+    let retry = after(&mut rig, 10, Happened::AskCancelled { ask: send });
+    let (read, _, life) = read_asked(&retry).unwrap();
+    fresh_history(&mut rig, &out, History::Held);
+    let out = rig.events_read(read, life, vec![placed(1)]);
+    assert!(journal(&out).is_empty() && asks_to(&out, ev::SEND_PATH) == 0);
+    let keep = answer(&rig.happen(held_input(HeldInput::Keep))).0;
+    assert!(rig.client.grant_ask(keep, rig.now));
+    let out = after(&mut rig, 20, answered(keep, now_is(History::Open)));
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn stale_upload_round_is_always_backed_by_a_read_or_bounded_flight() {
+    fn check(rig: &Rig) {
+        let client = &rig.client;
+        let live = client.live.as_ref().unwrap();
+        let (cursor, read) = live.sending.round_state();
+        if cursor.is_none() {
+            assert!(read.is_none());
+            return;
+        }
+        let sends: Vec<_> = live.flight.iter().filter(|f| matches!(f.what, Purpose::Events { .. })).collect();
+        assert_eq!(sends.len() + usize::from(read.is_some()), 1, "orphan or overlapping round");
+        if let Some(f) = sends.first() {
+            if f.held.is_some() {
+                assert!(client.check_scheduled(&f.origin));
+            } else {
+                let deadline = f.until.unwrap();
+                assert!(deadline > client.line_clock() && client.next_line_ms().is_some_and(|wake| wake <= deadline));
+            }
+        }
+    }
+
+    // A local read can finish before the check. Until hello a held batch
+    // has no transport deadline of its own. The check must bound the wait.
+    let (mut rig, out) = looked(&HAS, false);
+    fresh_history(&mut rig, &out, History::Open);
+    let devices = only_ask(&rig.press(Press::OpenDevices)).id;
+    let mut out = after(&mut rig, 20, answered(devices, (502, vec![])));
+    let (read, _, life) = read_asked(&rig.waiting(1, 1, 1)).unwrap();
+    check(&rig);
+    out.extend(rig.events_read(read, life, vec![placed(1)]));
+    assert_eq!(asks_to(&out, ev::SEND_PATH), 0);
+    assert!(rig.client.live.as_ref().unwrap().flight.iter()
+        .any(|f| matches!(f.what, Purpose::Events { .. }) && f.held.is_some()));
+    check(&rig);
+    let out = hello_next(&mut rig, out);
+    assert_eq!(asks_to(&out, ev::SEND_PATH), 1);
+    check(&rig);
+
+    for written in [false, true] {
+        for event in [Happened::Tick, Happened::Offline(true), Happened::Network { up: false },
+            Happened::TransportChanged, Happened::Pressed(Press::SignOut), Happened::Wake]
+        {
+            let (mut rig, out) = looked(&HAS, false);
+            fresh_history(&mut rig, &out, History::Open);
+            let devices = only_ask(&rig.press(Press::OpenDevices)).id;
+            let (read, _, life) = read_asked(&rig.waiting(1, 1, 1)).unwrap();
+            check(&rig);
+            let out = rig.events_read(read, life, vec![placed(1)]);
+            let send = ask_to(&out, ev::SEND_PATH).id;
+            if written { assert!(rig.client.grant_ask(send, rig.now)); }
+            check(&rig);
+            after(&mut rig, 20, answered(devices, (502, vec![])));
+            check(&rig);
+            after(&mut rig, 20, event);
+            check(&rig);
+            // Lose even the cancellation. Deliver only the line's scheduled wakes.
+            for _ in 0..8 {
+                if !rig.client.live.as_ref().unwrap().flight.iter().any(|f| f.id == send) { break; }
+                wake_next(&mut rig);
+                check(&rig);
+            }
+            assert!(!rig.client.live.as_ref().unwrap().flight.iter().any(|f| f.id == send));
+        }
+    }
 }
