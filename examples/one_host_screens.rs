@@ -107,7 +107,6 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     linked.set_open(false);
     linked.set_can_set_volume(true);
     linked.set_steering("".into());
-    linked.set_note("".into());
     let settings = window.global::<Settings>();
     settings.set_tab(4);
     settings.set_device_name("STUDY-DESKTOP".into());

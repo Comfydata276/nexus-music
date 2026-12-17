@@ -4418,8 +4418,13 @@ impl LiveDevice {
         {
             peer.remember_display(id, &state, since_ms, speaks, false);
         }
+        // Steering follows the installation across a restart. Keep the new
+        // place's update row, but don't replay waiting controls on either player.
+        let release = steer && selecting && state.speaks != speaks;
         peer.state = Some(Heard { state, since_ms, view });
-        if selecting && let Some(selection) = self.selection.as_mut() {
+        if release {
+            self.let_go();
+        } else if selecting && let Some(selection) = self.selection.as_mut() {
             if new_view.is_some() || selection.last_view.as_ref().is_some_and(|old| old.against.queue_number != queue) {
                 selection.last_view = new_view;
             }

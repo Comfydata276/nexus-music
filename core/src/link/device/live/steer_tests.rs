@@ -779,7 +779,6 @@ fn a_one_host_row_is_listed_with_update_words_and_cannot_be_chosen() {
 }
 
 #[test]
-#[ignore = "W3: true fault, steer mode only, mixed pair; ruled 17 Dec later list; cure before a fallback pair is published"]
 fn a_selected_pc_returning_in_one_host_mode_releases_steering() {
     let (mut pc, mut phone) = pair();
     phone.hear(&mut pc, Want::Full);
@@ -801,6 +800,101 @@ fn a_selected_pc_returning_in_one_host_mode_releases_steering() {
     assert_eq!(phone.device.steering(), None, "an incompatible player must not keep the local controls");
     assert!(phone.view(NOW + 3).is_none());
     assert!(phone.turn(NOW + 3, |d, t| d.add(&["hill".into()], false, nonce(6), t)).is_none());
+}
+
+fn returning_pc(mode: Mode) -> (Node, Node) {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let old = peer(phone.line, &pc.own);
+    assert!(phone.turn(NOW, |d, t| d.steer(old, t)));
+    assert!(replace_peer(&mut phone, None, NOW + 1).is_empty());
+    pc.own.place = PlaceId::from_bytes([73; 16]);
+    pc.line.line_generation += 1;
+    match mode {
+        Mode::OneHost => one_host_pc(&mut pc, &phone, NOW + 2),
+        Mode::Steer => {
+            pc.device.ready(pc.line, ready(&pc.own, vec![phone.own.clone()]), NOW + 2);
+        }
+    }
+    assert!(replace_peer(&mut phone, Some(&pc.own), NOW + 2).is_empty());
+    assert_eq!(phone.device.selected_peer(), Some(peer(phone.line, &pc.own)));
+    (pc, phone)
+}
+
+#[test]
+fn returning_pc_discovery_alone_releases_the_incompatible_selection() {
+    let (mut pc, mut phone) = returning_pc(Mode::OneHost);
+    let now = NOW + 3;
+    let due = phone.device.looks_due(now);
+    assert_eq!(due, vec![(peer(phone.line, &pc.own), Want::Full)]);
+    phone.hear_at(&mut pc, due[0].1, now);
+    assert_eq!(phone.device.steering(), None);
+    assert!(phone.view(now).is_none());
+    let rows = phone.rows(now);
+    assert!(!rows[0].ready);
+    assert_eq!(rows[0].update, "Update Nexus Music on this phone to control it from here");
+}
+
+#[test]
+fn returning_pc_release_leaves_both_players_sounding_on_their_own_queues() {
+    let (mut pc, mut phone) = returning_pc(Mode::OneHost);
+    phone.player.sound();
+    let playback = |node: &Node| {
+        let p = &node.player;
+        (p.facts, p.queued.clone(), p.current, p.position)
+    };
+    let before = (playback(&pc), playback(&phone));
+    phone.hear_at(&mut pc, Want::Brief, NOW + 3);
+    assert_eq!(phone.device.steering(), None);
+    assert!(phone.poll(NOW + LOST_MS + 1).is_empty());
+    assert!(pc.poll(NOW + LOST_MS + 1).is_empty());
+    assert!(pc.player.applies.is_empty() && phone.player.applies.is_empty());
+    assert_eq!((playback(&pc), playback(&phone)), before);
+}
+
+#[test]
+fn returning_pc_release_refuses_a_waiting_press_without_rerouting_it() {
+    let (mut pc, mut phone) = returning_pc(Mode::OneHost);
+    let target = peer(phone.line, &pc.own);
+    let look = phone.turn(NOW + 3, |d, t| d.ask(target, LiveAsk::Look(Want::Full), nonce(51), t)).unwrap();
+    assert!(phone.turn(NOW + 4, |d, t| d.press_on_player(None, Press::Next, nonce(52), t)).is_empty());
+    let answer = take_send(&mut pc.receive(&phone.own, look, NOW + 5));
+    assert!(matches!(&phone.receive(&pc.own, answer, NOW + 6)[..], [LiveEffect::Answered { .. }]));
+    assert!(matches!(&phone.device.take_press_outcomes()[..], [
+        LiveEffect::PressRefused { peer: Some(id), nonce: n, reason: PressRefusalReason::LetGo, .. }
+    ] if *id == target && *n == nonce(52)));
+    assert!(phone.player.applies.is_empty() && pc.player.applies.is_empty());
+}
+
+#[test]
+fn returning_pc_with_compatible_state_keeps_steering_at_the_new_place() {
+    let (mut pc, mut phone) = returning_pc(Mode::Steer);
+    let target = peer(phone.line, &pc.own);
+    let now = NOW + LOST_MS;
+    phone.hear_at(&mut pc, Want::Full, now);
+    assert!(phone.poll(now + 1).is_empty());
+    assert_eq!(phone.device.selected_peer(), Some(target));
+    let view = phone.view(now + 1).unwrap();
+    assert_eq!(view.peer, target);
+    assert!(!view.stale);
+    assert!(phone.rows(now + 1)[0].ready);
+}
+
+#[test]
+fn an_incompatible_bystander_cannot_release_a_selected_player() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let selected = peer(phone.line, &pc.own);
+    assert!(phone.turn(NOW, |d, t| d.steer(selected, t)));
+    let mut other = place(3, "Study");
+    other.kind = DeviceKind::Pc;
+    let mut study = Node::new(&other, vec![phone.own.clone()]);
+    one_host_pc(&mut study, &phone, NOW + 1);
+    let places = ready(&phone.own, vec![pc.own.clone(), other]).places;
+    phone.device.places(phone.line, places, NOW + 1);
+    phone.hear_at(&mut study, Want::Brief, NOW + 2);
+    assert_eq!(phone.device.selected_peer(), Some(selected));
+    assert_eq!(phone.view(NOW + 2).unwrap().peer, selected);
 }
 
 #[test]
