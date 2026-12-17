@@ -2740,8 +2740,14 @@ fn the_live_device_in_one_host_mode_at_random_long() {
     };
     let (total, paused_gives) = long_search(n, workers, Some(deadline), generate)
         .unwrap_or_else(|failure| failure.report());
-    eprintln!("the live device at random: {total} runs of 300 steps, no failure");
-    eprintln!("H2 source Pause after a timed-out Give: {paused_gives} runs");
+    // Share libtest's stdout lock. When two streams are merged, its result can
+    // otherwise split the run count from the rest of the gate's evidence.
+    use std::io::Write as _;
+    let report = format!(
+        "the live device at random: {total} runs of 300 steps, no failure\n\
+         H2 source Pause after a timed-out Give: {paused_gives} runs\n"
+    );
+    std::io::stdout().lock().write_all(report.as_bytes()).expect("write the long search report");
 }
 
 /// By hand: every distinct failure (by its first words) over `NEXUS_HARNESS_RUNS` seeds for
