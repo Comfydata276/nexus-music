@@ -1072,7 +1072,7 @@ pub fn project_queue(items: &[QueuedItem]) -> QueueProjection {
             QueueState::BatchWorking { added, total } => (&mut out.in_progress, format!("{added} of {total} added")),
             QueueState::BatchQueued { total } => (&mut out.in_progress, format!("Queued · {total} to add")),
             QueueState::WaitingForYou { pending, can_resolve: true, .. } => (&mut out.in_progress, format!("Looking up releases · {pending} left")),
-            QueueState::WaitingForYou { can_resolve: false, .. } => (&mut out.in_progress, "The device that sent this list looks up albums while Nexus Music is open there.".into()),
+            QueueState::WaitingForYou { can_resolve: false, .. } => (&mut out.in_progress, "The device that sent this list looks up albums. Keep Requests open there.".into()),
             QueueState::Failed { reason } => {
                 let why = if reason == Refusal::LidarrUnavailable {
                     "Requests couldn't be reached in time. Request it again.".to_owned()
@@ -4389,7 +4389,7 @@ mod app_policy_tests {
         assert_eq!(proj.sidebar, "Requests (7)");
         assert_eq!(proj.in_progress.len(), 7, "duplicate rows for alb1 stay unfolded (C2)");
         assert_eq!(proj.in_progress[0], QueueRow { job: job(1), title: "List of albums".into(), detail: "Looking up releases · 2 left".into() });
-        assert_eq!(proj.in_progress[1], QueueRow { job: job(2), title: "List of albums".into(), detail: "The device that sent this list looks up albums while Nexus Music is open there.".into() });
+        assert_eq!(proj.in_progress[1], QueueRow { job: job(2), title: "List of albums".into(), detail: "The device that sent this list looks up albums. Keep Requests open there.".into() });
         assert_eq!(proj.in_progress[2], QueueRow { job: job(3), title: "List of albums".into(), detail: "7 of 20 added".into() });
         assert_eq!(proj.in_progress[3], QueueRow { job: job(4), title: "Glass Orchard".into(), detail: "Quillon Vane · Adding now".into() });
         assert_eq!(proj.in_progress[4], QueueRow { job: job(5), title: "Glass Orchard".into(), detail: "Quillon Vane · Queued".into() });
