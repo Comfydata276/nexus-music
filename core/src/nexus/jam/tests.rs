@@ -8,6 +8,7 @@ mod limits;
 mod runs;
 mod steered_edges;
 mod steering;
+mod steering_off;
 
 use super::app::{self, Apply, Change, FromHost, HostView, Mode, Pick, Playing, Song, ToHost, Unsent, WhyNot};
 use super::form::Upto;

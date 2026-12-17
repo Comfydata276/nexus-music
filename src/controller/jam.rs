@@ -1207,6 +1207,116 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// O1: "Guests can steer" off, at the player. Every verb a guest steers by, and a song to
+    /// play next, is refused `not_allowed` and changes nothing in the queue or at the player:
+    /// pressed while it is off (as a server that has not heard yet sends it on) while a song
+    /// plays, while it is paused and while nothing plays; and switched off after the host took the
+    /// press and before the window came to it. The test before this one pressed three of them.
+    #[test]
+    fn with_steering_off_no_guest_verb_is_made_at_the_player() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-steer-every")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        ctl.jam_seat(Seat::Mine);
+        let jam = ctl.ui.global::<ui::Jam>();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", false);
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G", "H", "I"]), view: None, record: None, op: 0, heard: String::new(),
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        server.starts();
+        server.board();
+        let at = |ctl: &Controller| {
+            let pb = ctl.playback.borrow();
+            (order(ctl), pb.playing, pb.position, pb.queued_ahead(), pb.shuffle, pb.repeat)
+        };
+        // Steering or not, decided verb by verb with no wildcard arm: a change added to the wire
+        // does not compile here until it is decided (and the library's steering_off tests fail
+        // until it is pressed there).
+        let steering = |change: &Change| match change {
+            Change::Add(add) => add.next,
+            Change::Withdraw(_) => false,
+            Change::Play(_) | Change::Pause(_) | Change::Skip(_) | Change::Back(_) | Change::Seek(_) | Change::Jump(_) | Change::Remove(_)
+                | Change::Move(_) | Change::Clear(_) | Change::Shuffle(_) | Change::Repeat(_) => true,
+        };
+        // One of each, against what is shown: `one` and `two` are entries shown ahead.
+        let presses = |server: &mut Server, one: &str, two: &str| {
+            let on = server.on();
+            let (one, two) = (server.handle(one), server.handle(two));
+            let next = match server.searches("I") { Change::Add(add) => Change::Add(AddSong { next: true, ..add }), _ => unreachable!() };
+            let presses = vec![
+                Change::Play(on.clone()),
+                Change::Pause(on.clone()),
+                Change::Skip(on.clone()),
+                Change::Back(on.clone()),
+                Change::Seek(SeekTo { song: on.song.unwrap_or(one), to_ms: 30_000 }),
+                Change::Jump(OnEntry { entry: one }),
+                Change::Remove(OnEntry { entry: one }),
+                Change::Move(MoveTo { entry: two, after: None }),
+                Change::Clear(Default::default()),
+                Change::Shuffle(Switch { on: true }),
+                Change::Repeat(RepeatTo { mode: app::Repeat::All }),
+                next,
+            ];
+            assert!(presses.iter().all(|change| steering(change) && change.steers()));
+            presses
+        };
+        let refused = |server: &mut Server, change: Change, when: &str| {
+            let (before, said) = (at(server.ctl), format!("{change:?}"));
+            assert_eq!(server.steers(change), Err(WhyNot::NotAllowed), "{when}: {said}");
+            assert_eq!(at(server.ctl), before, "{when}: {said} changes nothing");
+        };
+
+        // Off, while a song plays and while it is paused.
+        jam.invoke_set_steer(false);
+        server.board();
+        assert!(!server.view.as_ref().unwrap().steer);
+        assert!(at(&ctl).1);
+        for change in presses(&mut server, "E", "F") {
+            refused(&mut server, change, "playing");
+        }
+        ctl.set_playing_here(false);
+        server.board();
+        assert!(server.on().song.is_some() && !at(&ctl).1, "paused, and still shown");
+        for change in presses(&mut server, "E", "F") {
+            refused(&mut server, change, "paused");
+        }
+
+        // Switched off after the host took the press, before the window comes to it. (A Play
+        // while a song plays, and a Pause while it is paused, have nothing to make.)
+        for (paused, skip) in [(false, 0), (true, 1)] {
+            ctl.set_playing_here(!paused);
+            server.board();
+            for (place, change) in presses(&mut server, "E", "F").into_iter().enumerate().filter(|(place, _)| *place != skip) {
+                jam.invoke_set_steer(true);
+                server.board();
+                let (before, said) = (at(&ctl), format!("{change:?}"));
+                server.asks(change);
+                jam.invoke_set_steer(false);
+                assert_eq!(server.answered(), Err(WhyNot::NotAllowed), "on its way, paused {paused}: {place} {said}");
+                assert_eq!(at(&ctl), before, "on its way, paused {paused}: {said} changes nothing");
+            }
+        }
+
+        // Off while nothing plays, with G and H waiting; adding goes on.
+        server.board();
+        server.adds("G").expect("added");
+        server.adds("H").expect("added");
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        let (_, waiting) = server.board();
+        assert_eq!((server.view.as_ref().unwrap().state, waiting), (Playing::Waiting, vec!["Title G".to_owned(), "Title H".to_owned()]));
+        for change in presses(&mut server, "G", "H") {
+            refused(&mut server, change, "waiting");
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// J6, the lead's ruling 4 (16 Dec): while nothing plays, a request in the stopped queue is
     /// the Jam's: a guest takes it out, and a clear takes the one the queue stands on too, and
     /// nothing of the person's own goes with them.
