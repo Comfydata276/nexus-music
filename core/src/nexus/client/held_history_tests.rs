@@ -1379,3 +1379,26 @@ fn after_send_503_every_yield_has_a_wake_or_a_bounded_flight() {
         }
     }
 }
+
+#[test]
+fn pin_stale_unwritten_upload_after_unrelated_error() {
+    let (mut rig, out) = looked(&HAS, false);
+    let first = look(&out);
+    assert!(rig.client.grant_ask(first, rig.now));
+    let devices = ask_to(&rig.press(Press::OpenDevices), account::LIST_DEVICES).id;
+    assert!(rig.client.grant_ask(devices, rig.now));
+    let send = rig.send(vec![placed(1)]);
+    assert!(rig.client.waits_for(send));
+    let mut out = after(&mut rig, 50, answered(devices, (502, vec![])));
+    assert!(!rig.client.grant_ask(send, rig.now));
+    out.extend(after(&mut rig, 20, Happened::AskCancelled { ask: send }));
+    out.extend(after(&mut rig, 20, answered(first, now_is(History::Open))));
+    let mut progress = hello_next(&mut rig, out);
+    let fresh = look(&progress);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    progress.extend(after(&mut rig, 50, answered(fresh, now_is(History::Open))));
+    assert!(rig.client.active_confirmed());
+    for pending in 2..=101 { progress.extend(rig.waiting(1, pending, 1)); }
+    assert!(read_asked(&progress).is_some() || asks_to(&progress, ev::SEND_PATH) > 0,
+        "confirmed and open, but no read or send even after 100 more journal summaries");
+}
