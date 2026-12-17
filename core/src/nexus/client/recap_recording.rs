@@ -751,9 +751,9 @@ impl Client {
     /// minute of the server being reachable again, with nothing pressed. Nothing while Offline,
     /// with no network, at a stranger, too old, or while confirmed.
     ///
-    /// Only after an unreadable answer or a cut call (`rows_owe_check`), until the server is
-    /// confirmed again: a confirmation that lapsed by quiet time alone is asked again by what
-    /// needs it, as before, so rows the server deferred are not sent again every five minutes.
+    /// An unreadable answer or cut owes a check until confirmed. A play waiting for
+    /// an interrupted history look still needs confirmation if it lapses again.
+    /// Quiet alone never retries rows the server deferred.
     pub(super) fn rows_wait_for_server(&mut self, out: &mut Vec<Do>) {
         if self.active_confirmed() {
             if let Some(live) = self.live.as_mut() {
@@ -761,7 +761,9 @@ impl Client {
             }
             return;
         }
-        if self.line_network_down || !self.may_send() || !self.live.as_ref().is_some_and(|live| live.rows_check_owed)
+        let interrupted = self.interrupted_look().is_some() && self.legacy_rows_waiting();
+        if self.line_network_down || !self.may_send()
+            || !(interrupted || self.live.as_ref().is_some_and(|live| live.rows_check_owed))
             || !(self.recap_rows_waiting() || self.legacy_rows_waiting())
         {
             return;
@@ -782,7 +784,7 @@ impl Client {
 
     /// A `hello` at the session's address is out or due: the server's yes may be asked when it
     /// answers.
-    fn server_check_coming(&self) -> bool {
+    pub(super) fn server_check_coming(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false; };
         // A check due while Offline, with no network, or of a server nothing is sent to, is
         // not coming until that changes.

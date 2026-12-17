@@ -196,6 +196,7 @@ impl Client {
     fn read_events(&mut self, account: JournalAccount, life: u64, from_sequence: u64, out: &mut Vec<Do>) {
         let read = self.next_read();
         let Some(live) = self.live.as_mut() else { return };
+        live.held.interrupted = None;
         live.sending.round = Some(from_sequence);
         live.sending.reading = Some(read);
         live.sending.fresh = false;

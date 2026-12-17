@@ -1237,3 +1237,145 @@ fn a_send_503_still_yields_when_hello_beats_the_old_look() {
     after(&mut rig, 100, answered(fresh, now_is(History::Held)));
     assert!(status(&rig).ask);
 }
+
+fn confirm_before_sleep(rig: &mut Rig) {
+    let out = after(rig, HELLO_FLOOR_MS, Happened::Look { origin: NEXUS.into() });
+    let out = hello_next(rig, out);
+    assert!(rig.client.active_confirmed());
+    assert!(read_asked(&out).is_none() && calls(&out).is_empty());
+}
+
+fn replacement_after_503(rig: &mut Rig, first: u64, mut out: Vec<Do>) -> u64 {
+    out.extend(after(rig, 150, answered(first, now_is(History::Open))));
+    let out = hello_next(rig, out);
+    assert!(read_asked(&out).is_none());
+    let fresh = look(&out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    fresh
+}
+
+fn send_waiting_play(rig: &mut Rig, out: &[Do]) {
+    let (read, from, life) = read_asked(out).expect("the interrupted play must go up");
+    assert_eq!((from, life), (1, 1));
+    let out = rig.events_read(read, life, vec![placed(1)]);
+    let send = ask_to(&out, ev::SEND_PATH).id;
+    assert!(rig.client.grant_ask(send, rig.now));
+    let out = after(rig, 50, answered(send, batch_done(&[(1, ev::Outcome::Taken)], 1)));
+    assert!(matches!(journal(&out)[0], JournalDo::Taken { ids, .. } if ids == &vec![event_id(1)]));
+}
+
+#[test]
+fn sleep_after_send_503_while_the_first_look_is_out_does_not_block_later_plays() {
+    let (mut rig, _, _) = upload_answers_first((503, vec![]));
+    confirm_before_sleep(&mut rig);
+    let mut out = after(&mut rig, 60 * 60_000, Happened::Wake);
+    out.extend(rig.waiting(1, 2, 1));
+    assert!(rig.client.check_scheduled(NEXUS));
+    assert!(read_asked(&out).is_none());
+    let out = hello_next(&mut rig, out);
+    assert!(read_asked(&out).is_none(), "the replacement still gets its turn");
+    let fresh = look(&out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    let out = after(&mut rig, 100, answered(fresh, now_is(History::Open)));
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn sleep_after_send_503_while_the_replacement_is_out_needs_no_new_play() {
+    for hello_first in [false, true] {
+        let (mut rig, first, out) = upload_answers_first((503, vec![]));
+        if hello_first {
+            confirm_before_sleep(&mut rig);
+            let out = after(&mut rig, 50, answered(first, now_is(History::Open)));
+            assert!(rig.client.grant_ask(look(&out), rig.now));
+        } else {
+            replacement_after_503(&mut rig, first, out);
+        }
+        let out = after(&mut rig, 60 * 60_000, Happened::Wake);
+        assert!(rig.client.check_scheduled(NEXUS));
+        let out = hello_next(&mut rig, out);
+        send_waiting_play(&mut rig, &out);
+    }
+}
+
+#[test]
+fn after_send_503_a_timed_out_replacement_yields_to_plays() {
+    let (mut rig, first, out) = upload_answers_first((503, vec![]));
+    let fresh = replacement_after_503(&mut rig, first, out);
+    let out = after(&mut rig, 100, Happened::Failed {
+        ask: fresh, failure: Failure { how: How::Timeout, inside: None, permission: None },
+    });
+    assert!(!rig.client.active_confirmed());
+    let out = hello_next(&mut rig, out);
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn after_send_503_a_server_that_no_longer_offers_the_question_gets_the_play() {
+    let (mut rig, _, _) = upload_answers_first((503, vec![]));
+    let out = after(&mut rig, HELLO_FLOOR_MS, Happened::Look { origin: NEXUS.into() });
+    let verify = ask_to(&out, proto::HELLO).id;
+    let out = after(&mut rig, 100, answered(verify, hello_from(backend(), &HAS[..3])));
+    assert!(calls(&out).is_empty());
+    assert!(rig.client.interrupted_look().is_none());
+    send_waiting_play(&mut rig, &out);
+}
+
+#[test]
+fn after_send_503_an_interrupted_look_cannot_hold_the_new_lifes_plays() {
+    let (mut rig, _, _) = upload_answers_first((503, vec![]));
+    confirm_before_sleep(&mut rig);
+    assert!(rig.client.look_before_upload());
+    let devices = only_ask(&rig.press(Press::OpenDevices)).id;
+    rig.reply(devices, life_stamped_devices(2));
+    assert!(!rig.client.look_before_upload());
+    let (read, from, life) = read_asked(&rig.waiting(2, 1, 5)).expect("the new life's events go");
+    assert_eq!((from, life), (5, 2));
+    let out = rig.events_read(read, life, vec![placed(5)]);
+    assert!(rig.client.grant_ask(ask_to(&out, ev::SEND_PATH).id, rig.now));
+}
+
+#[test]
+fn after_send_503_every_yield_has_a_wake_or_a_bounded_flight() {
+    fn check(rig: &Rig) {
+        let client = &rig.client;
+        if !client.look_before_upload() { return; }
+        let wake = client.next_line_ms().expect("yielded the upload without a wake");
+        let bounded = client.live.as_ref().unwrap().flight.iter().any(|f| {
+            matches!(f.what, Purpose::HeldHistory { said: None, .. })
+                && f.until.is_some_and(|deadline| deadline >= wake && deadline > client.line_clock())
+        });
+        assert!(bounded || client.check_scheduled(NEXUS)
+            || client.held_look_due().is_some_and(|due| wake <= due),
+            "an unrelated wake cannot release the upload");
+    }
+
+    // Interrupt the first or replacement request, then leave the transport silent.
+    // Follow up to eight of the client's own wakes. A silent server can require
+    // further checks, but the original flight must expire even without replies.
+    for replacement in [false, true] {
+        for event in [Happened::Tick, Happened::TransportChanged, Happened::Network { up: false },
+            Happened::Offline(true), Happened::Look { origin: NEXUS.into() },
+            Happened::EventsWaiting { account: ours(), life: 1, pending: 2, from_sequence: 1 }]
+        {
+            let (mut rig, first, out) = upload_answers_first((503, vec![]));
+            check(&rig);
+            let outstanding = if replacement {
+                replacement_after_503(&mut rig, first, out)
+            } else {
+                confirm_before_sleep(&mut rig);
+                first
+            };
+            assert!(rig.client.look_before_upload());
+            check(&rig);
+            after(&mut rig, HELLO_FLOOR_MS, event);
+            check(&rig);
+            for _ in 0..8 {
+                if !rig.client.look_before_upload() { break; }
+                wake_next(&mut rig);
+                check(&rig);
+            }
+            assert!(!rig.client.live.as_ref().unwrap().flight.iter().any(|f| f.id == outstanding));
+        }
+    }
+}

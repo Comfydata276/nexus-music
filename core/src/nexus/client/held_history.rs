@@ -101,7 +101,7 @@ pub(super) struct HeldHistory {
     /// Asked for this session in this epoch.
     checked: Option<(AppScope, u64)>,
     /// The look interrupted by a play upload's 503. Give its replacement one turn.
-    interrupted: Option<(AppScope, u64)>,
+    pub(super) interrupted: Option<(AppScope, u64)>,
     asked_at: Option<u64>,
     /// Something happened that may have changed it: looked at again, at the pace.
     look_again: bool,
@@ -201,18 +201,19 @@ impl Client {
         }
     }
 
-    pub(super) fn look_before_upload(&mut self) -> bool {
-        let Some(old) = self.live.as_ref().and_then(|live| live.held.interrupted) else { return false };
-        let same_scope = self.app_session().is_some_and(|session| session.scope == old.0);
-        let Some(live) = self.live.as_mut() else { return false };
-        if same_scope && live.held.now.is_none_or(|(scope, _)| scope != old.0)
-            && (live.held.checked == Some(old)
-                || live.waiting(|what| matches!(what, Purpose::HeldHistory { said: None, .. })))
-        {
-            return true;
-        }
-        live.held.interrupted = None;
-        false
+    pub(super) fn interrupted_look(&self) -> Option<(AppScope, u64)> {
+        let held = &self.live.as_ref()?.held;
+        let old = held.interrupted?;
+        (self.app_session()?.scope == old.0 && held.now.is_none_or(|(scope, _)| scope != old.0)).then_some(old)
+    }
+
+    /// Yield only to work with a deadline or a scheduled wake. The old epoch
+    /// alone promises neither: confirmation can lapse while the device sleeps.
+    pub(super) fn look_before_upload(&self) -> bool {
+        let Some(old) = self.interrupted_look() else { return false };
+        let Some(live) = &self.live else { return false };
+        live.waiting(|what| matches!(what, Purpose::HeldHistory { said: None, .. }))
+            || (live.held.checked == Some(old) && (self.held_look_due().is_some() || self.server_check_coming()))
     }
 
     /// Something may have changed it elsewhere.
@@ -526,6 +527,7 @@ impl Client {
                 if live.held.now == Some((scope, History::Open)) { return; }
                 let was_held = live.held.held(scope);
                 live.held.now = Some((scope, now.history));
+                live.held.interrupted = None;
                 if now.history == History::Held {
                     live.held.needs_look = false;
                     let retry = live.held.reconcile.as_mut()
