@@ -1138,3 +1138,102 @@ fn the_json_bridge_carries_it() {
     let status = serde_json::to_value(status).unwrap();
     assert_eq!((&status["ask"], &status["working"], &status["words"]), (&true.into(), &false.into(), &serde_json::Value::Null));
 }
+
+/// The play upload is refused before the first held look returns. Both were written.
+fn upload_answers_first(reply: (u16, Vec<u8>)) -> (Rig, u64, Vec<Do>) {
+    let (mut rig, out) = looked(&HAS, false);
+    let first = look(&out);
+    let send = rig.send(vec![placed(1)]);
+    assert!(rig.client.grant_ask(first, rig.now));
+    assert!(rig.client.grant_ask(send, rig.now));
+    let out = after(&mut rig, 50, answered(send, reply));
+    (rig, first, out)
+}
+
+#[test]
+fn a_send_503_gives_the_fresh_held_look_a_turn_before_retrying() {
+    for reply in [(503, vec![]), refused(Refusal::NotDealtWith)] {
+        let (mut rig, first, mut out) = upload_answers_first(reply);
+        assert!(!rig.client.active_confirmed());
+        out.extend(after(&mut rig, 150, answered(first, now_is(History::Held))));
+        assert!(rig.client.held_status().is_none(), "the unstamped late look is still stale");
+        let out = hello_next(&mut rig, out);
+        let fresh = look(&out);
+        assert!(read_asked(&out).is_none(), "a faster failing send would invalidate this look too");
+        assert!(rig.client.grant_ask(fresh, rig.now));
+        assert!(read_asked(&rig.waiting(1, 2, 1)).is_none(), "more plays cannot jump the look");
+        let out = after(&mut rig, 200, answered(fresh, now_is(History::Held)));
+        assert!(status(&rig).ask);
+        assert!(read_asked(&out).is_none());
+    }
+}
+
+#[test]
+fn open_after_a_send_503_releases_the_same_waiting_play() {
+    let (mut rig, first, mut out) = upload_answers_first((503, vec![]));
+    out.extend(after(&mut rig, 150, answered(first, now_is(History::Open))));
+    let out = hello_next(&mut rig, out);
+    let fresh = look(&out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    let out = after(&mut rig, 200, answered(fresh, now_is(History::Open)));
+    let (read, from, life) = read_asked(&out).expect("open must release waiting plays");
+    assert_eq!((from, life), (1, 1));
+    let out = rig.events_read(read, life, vec![placed(1)]);
+    let send = ask_to(&out, ev::SEND_PATH).id;
+    assert!(rig.client.grant_ask(send, rig.now));
+    let out = after(&mut rig, 50, answered(send, batch_done(&[(1, ev::Outcome::Taken)], 1)));
+    assert!(matches!(journal(&out)[0], JournalDo::Taken { ids, .. } if ids == &vec![event_id(1)]));
+}
+
+#[test]
+fn a_failed_priority_look_does_not_hold_plays_forever() {
+    let (mut rig, first, mut out) = upload_answers_first((503, vec![]));
+    out.extend(after(&mut rig, 150, answered(first, now_is(History::Held))));
+    let out = hello_next(&mut rig, out);
+    let fresh = look(&out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    let out = after(&mut rig, 200, answered(fresh, (502, vec![])));
+    let (read, _, life) = read_asked(&out).expect("only one look gets priority per failed send");
+    let mut pending = rig.events_read(read, life, vec![placed(1)]);
+    pending.extend(out);
+    assert!(!asks(&pending).iter().any(|a| a.url.ends_with(ev::SEND_PATH)), "the origin needs a check");
+    let out = hello_next(&mut rig, pending);
+    assert!(rig.client.grant_ask(ask_to(&out, ev::SEND_PATH).id, rig.now));
+}
+
+#[test]
+fn an_upload_slot_refusal_keeps_the_original_held_look_current() {
+    let busy = refused(Refusal::Busy { retry_after_seconds: None });
+    assert_eq!(busy.0, 429);
+    let (mut rig, first, out) = upload_answers_first(busy);
+    assert!(rig.client.active_confirmed());
+    assert!(asks(&out).is_empty());
+    let out = after(&mut rig, 150, answered(first, now_is(History::Held)));
+    assert!(status(&rig).ask);
+    assert!(asks(&out).is_empty() && read_asked(&out).is_none());
+}
+
+#[test]
+fn a_matching_backend_header_still_proves_the_held_look_after_a_send_503() {
+    let (mut rig, first, _) = upload_answers_first((503, vec![]));
+    let (status_code, body) = now_is(History::Held);
+    let out = after(&mut rig, 150, Happened::Answered {
+        ask: first, status: status_code, body: AnswerBody::new(body).with_backend(Some(backend())),
+    });
+    assert!(status(&rig).ask);
+    assert!(read_asked(&out).is_none());
+}
+
+#[test]
+fn a_send_503_still_yields_when_hello_beats_the_old_look() {
+    let (mut rig, first, _) = upload_answers_first((503, vec![]));
+    let out = after(&mut rig, HELLO_FLOOR_MS, Happened::Look { origin: NEXUS.into() });
+    let out = hello_next(&mut rig, out);
+    assert!(read_asked(&out).is_none() && calls(&out).is_empty());
+    let out = after(&mut rig, 50, answered(first, now_is(History::Open)));
+    assert!(read_asked(&out).is_none());
+    let fresh = look(&out);
+    assert!(rig.client.grant_ask(fresh, rig.now));
+    after(&mut rig, 100, answered(fresh, now_is(History::Held)));
+    assert!(status(&rig).ask);
+}

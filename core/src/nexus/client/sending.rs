@@ -180,7 +180,7 @@ impl Client {
     /// account's, in its life, with events waiting; nothing is being read or sent; nothing
     /// holds it.
     pub(super) fn events_due(&mut self, out: &mut Vec<Do>) {
-        if !self.may_send() || self.history_held() {
+        if !self.may_send() || self.history_held() || self.look_before_upload() {
             return;
         }
         let Some(live) = self.live.as_ref() else { return };
@@ -331,6 +331,9 @@ impl Client {
         // applied and it makes no hold.
         if self.live.as_ref().and_then(Live::journal) != Some(scope) {
             return;
+        }
+        if status == 503 {
+            self.upload_unavailable();
         }
         match shared {
             Outcome::Done(..) => {}

@@ -100,6 +100,8 @@ pub(super) struct HeldHistory {
     now: Option<(AppScope, History)>,
     /// Asked for this session in this epoch.
     checked: Option<(AppScope, u64)>,
+    /// The look interrupted by a play upload's 503. Give its replacement one turn.
+    interrupted: Option<(AppScope, u64)>,
     asked_at: Option<u64>,
     /// Something happened that may have changed it: looked at again, at the pace.
     look_again: bool,
@@ -186,6 +188,31 @@ impl Client {
             && self.active_origin() == Some(origin) && self.confirmed(origin) == Some(*backend) && self.epoch(origin) == *epoch;
         let scope = self.app_session()?.scope;
         (ours && scope.backend == *backend).then_some((scope, *epoch))
+    }
+
+    /// A retry must not keep invalidating the first look before it can answer.
+    /// Keep the origin fence. Wait for a new look, then only while it is out:
+    /// even if that look fails, plays get their turn again.
+    pub(super) fn upload_unavailable(&mut self) {
+        if let Some(live) = self.live.as_mut()
+            && live.waiting(|what| matches!(what, Purpose::HeldHistory { said: None, .. }))
+        {
+            live.held.interrupted = live.held.checked;
+        }
+    }
+
+    pub(super) fn look_before_upload(&mut self) -> bool {
+        let Some(old) = self.live.as_ref().and_then(|live| live.held.interrupted) else { return false };
+        let same_scope = self.app_session().is_some_and(|session| session.scope == old.0);
+        let Some(live) = self.live.as_mut() else { return false };
+        if same_scope && live.held.now.is_none_or(|(scope, _)| scope != old.0)
+            && (live.held.checked == Some(old)
+                || live.waiting(|what| matches!(what, Purpose::HeldHistory { said: None, .. })))
+        {
+            return true;
+        }
+        live.held.interrupted = None;
+        false
     }
 
     /// Something may have changed it elsewhere.
