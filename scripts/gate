@@ -47,13 +47,17 @@
 #                     step. The ".windows." keeps them apart from the phone's receipts
 #                     (<commit>.off+on.full and the like). scripts/release-beta reads
 #                     <commit>.windows.full. Written only for a run that finished.
-#   Advisory only: uncaught.txt and uncaught.tsv in the run, plus <receipt>.uncaught
-#   bound to the original receipt by SHA-256. Only visible Rust banners can be reported.
+#   Every uncaught event fails the gate. See uncaught.txt and uncaught.tsv in the run.
+#   Emergency switch: commit warn_uncaught=1 in scripts/gate to warn instead (default 0).
+#   The pinned choice is in <receipt>.uncaught as uncaught.policy=warn or fail.
+#   Incomplete evidence always blocks a pass.
+#   Only visible Rust panic banners can be detected.
 # The gate removes its own run folders (*.windows.*) older than 7 days.
 #
 # Exit status: 0 passed; 1 failed (or INVALID); 2 refused (usage, a dirty tree, short of disk);
 # 3 the gate ended without a verdict (see its gate.log); 75 the build turn was not had in 40 min.
 set -uo pipefail
+warn_uncaught=0
 # (The detached gate runs from a copy of these scripts in its run folder, so that a checkout
 # made during the run cannot change them under it; NEXUS_GATE_ROOT is then the tree.)
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -186,6 +190,11 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     echo "$(( free / 1000000000 )) GB free on /, under the 20 GB floor" > "$run/refused"
     exit 2
   fi
+  # Once admitted, retire a previous PASS before any step can fail or be stopped.
+  receipt="$gates/receipts/$commit.windows.$mode"
+  if [[ -f "$receipt" ]] && grep -qx 'verdict=PASS' "$receipt"; then
+    mv -T -- "$receipt" "$run/previous.receipt" || exit 1
+  fi
   # The memory cap, from what the machine has as the turn begins (the machine rule: under
   # 8 GiB available, a 6 GiB cap and fewer jobs).
   avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
@@ -275,12 +284,16 @@ if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
   # (The locks are not handed down: they are held by this shell alone, so they are free the
   # moment the gate is over. BUILD_LANE: this is the rust lane wherever it runs from.)
   BUILD_LANE=rust NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 6>&- 7>&- 8>&- || rc=$?
-  python3 -I "$here/gate_results.py" verdict "$run" "$rc" "$(( $(date +%s) - started ))" "$gates/receipts" > "$run/verdict.txt.new"
+  python3 -I "$here/gate_finalize.py" "$run" "$rc" "$(( $(date +%s) - started ))" \
+    "$gates/receipts/$commit.windows.$mode" "$warn_uncaught" 6>&- 7>&- 8>&- > "$run/verdict.txt.new"
   status=$?
+  if ! grep -q '^GATE ' "$run/verdict.txt.new"; then
+    echo "GATE NO VERDICT  publication failed, see $run/gate.log" > "$run/verdict.txt.new"
+    status=3
+  fi
   mv "$run/verdict.txt.new" "$run/verdict.txt"
   echo "$status" > "$run/exit"
   board_line "$(head -1 "$run/verdict.txt")"
-  timeout -k 5 90 bash "$here/gate-observe" "$run" "$gates/receipts/$commit.windows.$mode" 6>&- 7>&- 8>&- || true
   exit "$status"
 fi
 
@@ -320,7 +333,7 @@ date +%s > "$run/asked"
 } > "$run/meta"
 : > "$run/lock"
 mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$run/bin/"
-cp -p "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
+cp -p "$here/gate_finalize.py" "$here/gate-observe" "$here/gate_uncaught.py" "$run/bin/"
 wrapped=0
 if caller_holds_one_gate; then
   wrapped=1

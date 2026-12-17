@@ -144,7 +144,7 @@ class Gate(unittest.TestCase):
         self.bin = os.path.join(self.tmp, "bin")
         for d in (self.home, self.bin, os.path.join(self.tree, "scripts")):
             os.makedirs(d)
-        for name in ("gate", "gate_results.py", "gate-observe", "gate_uncaught.py"):
+        for name in ("gate", "gate_results.py", "gate_finalize.py", "gate-observe", "gate_uncaught.py"):
             shutil.copy2(os.path.join(HERE, name), os.path.join(self.tree, "scripts", name))
         self.write(os.path.join(self.tree, "scripts", "dx"), FAKE_DX)
         self.write(os.path.join(self.tree, "scripts", "check"), FAKE_CHECK)

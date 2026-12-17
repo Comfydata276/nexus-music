@@ -102,6 +102,50 @@ class Reader(unittest.TestCase):
             if "uncaught.omitted" not in self.fields:
                 self.assertEqual(int(self.fields["uncaught." + key]), sum(int(s.rsplit(" x", 1)[1]) for s in subset))
 
+    def final(self, warn="0", status=1, script=None):
+        self.receipts.mkdir(exist_ok=True)
+        result = subprocess.run([sys.executable, "-IB", script or SCRIPT.with_name("gate_finalize.py"),
+                                 self.run_dir, "0", "3", self.receipt, warn],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.split()[1], "FAILED" if status else "PASSED")
+        self.assertIn(f"  receipt {self.receipt}\n", result.stdout)
+        self.assertIn("verdict=" + ("FAIL" if status else "PASS"), self.receipt.read_text().splitlines())
+        sibling = Path(str(self.receipt) + ".uncaught").read_text().splitlines()
+        self.assertIn("uncaught.receipt_sha256=" + hashlib.sha256(self.receipt.read_bytes()).hexdigest(), sibling)
+        self.assertIn("uncaught.policy=" + ("fail" if warn == "0" else "warn"), sibling)
+        return sibling
+
+    def test_policy_decides_every_event_and_binds_the_final_bytes(self):
+        self.assertIn("uncaught.count=0", self.final(status=0))
+        self.workspace(WORKER + "\n" + PASS)
+        self.assertIn("uncaught.count=1", self.final())
+        self.assertIn("FAILED UNCAUGHT", (self.run_dir / "uncaught.txt").read_text())
+        self.assertIn("workspace", (self.run_dir / "failed.txt").read_text())
+        self.assertIn("uncaught.count=1", self.final(warn="1", status=0))
+        self.assertIn("WARNING UNCAUGHT", (self.run_dir / "uncaught.txt").read_text())
+        self.assertIn("uncaught.count=1", self.final())
+        self.assertEqual(len(list(self.receipts.iterdir())), 2)
+
+    def test_incomplete_cannot_pass_under_either_policy(self):
+        (self.run_dir / "gate.log").unlink()
+        for warn in ("0", "1"):
+            self.assertIn("uncaught.incomplete=missing", self.final(warn))
+
+    def test_broken_observer_or_wrong_evidence_cannot_reuse_a_pass(self):
+        self.final(status=0)
+        for name in ("gate_finalize.py", "gate_results.py"):
+            shutil.copyfile(SCRIPT.with_name(name), self.home / name)
+        for code in ("exit 91", "exit 0", 'echo uncaught.count=0 > "$2.uncaught"'):
+            self.supervisor.write_text(code + "\n")
+            notes = self.final(script=self.home / "gate_finalize.py")
+            self.assertIn("uncaught.incomplete=observation", notes)
+
+
+    def test_warn_does_not_overrule_a_failed_test(self):
+        self.workspace(WORKER + "\n" + FAIL)
+        self.assertIn("uncaught.count=1", self.final(warn="1"))
+
     def test_supervisor_term_publishes_both_notes_and_reaps_the_observer(self):
         self.verdict()
         for path in (self.sibling, self.run_dir / "uncaught.txt", self.run_dir / "uncaught.tsv"):

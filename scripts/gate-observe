@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# gate-observe RUN RECEIPT. The detached gate has already published its decision.
+# gate-observe RUN RECEIPT. Record observations against a private reader result.
+# gate_finalize.py applies the pinned policy before publishing either file.
 set -Cuo pipefail
 umask 077
 here="$(cd "$(dirname "$0")" && pwd)" || exit 1

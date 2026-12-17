@@ -323,6 +323,10 @@ class ReleaseBetaChecks(unittest.TestCase):
         self.rig.tag("v0.41.31")
         self.refuses("Version 0.41.31 already has a tag on GitHub (a beta, perhaps). Give a higher version.", "0.41.31")
 
+    def test_explicit_gate_failure_also_blocks_an_unversioned_beta(self):
+        self.rig.receipt(verdict="FAIL")
+        self.refuses("says FAIL")
+
     def test_without_a_passed_gate_on_exactly_this_commit_nothing_is_built(self):
         self.rig.no_receipt()
         self.refuses(f"No passed full gate on exactly {self.rig.commit}: there is no", "0.41.31")

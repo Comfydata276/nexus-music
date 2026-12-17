@@ -470,13 +470,23 @@ cover both, and `scripts/dx cargo test -p nexus-core` runs the library's tests a
 jam relay in `relay/` is not part of the workspace: it has its own lock file and is built
 into its own image.
 
-### Reading Windows gate warnings
+### Reading the gate verdict
 
-The first line of the output from `scripts/gate` or `scripts/gate --wait` is
-still the verdict. Later `WARNING UNCAUGHT` lines do not change it, the exit
-status or the release receipt. The run folder holds the warnings in
-`uncaught.txt` and the step and log line of each visible Rust panic in
-`uncaught.tsv`. Libtest normally hides captured output of passing tests,
+The first line of `scripts/gate` or `scripts/gate --wait` is the final verdict.
+A positive `uncaught.count` fails the gate even if the test runner reports success.
+Missing or incomplete observations also block a pass. The ordinary result stays
+private until the supervisor has checked the evidence. A full receipt with
+`verdict=FAIL` blocks release, including paths that otherwise run their own checks.
+
+For emergency warning-only operation, commit `warn_uncaught=1` in `scripts/gate`
+and gate that commit. Restore `0` and gate again to resume enforcement. A queued
+gate retains the script copied at request time. With a matching digest, a PASS
+with a positive count and `uncaught.policy=warn` identifies the exception on
+these gates. Older advisory gates also recorded `warn`. Check the receipt's
+`gate` script hash for provenance. The normal policy is `fail`.
+
+See `uncaught.txt` for the first 64 groups and `uncaught.tsv` for every event.
+Libtest normally hides captured output of passing tests,
 including a dropped worker's panic. A visible panic can also have been caught.
 The logs cannot establish whether a worker was joined.
 

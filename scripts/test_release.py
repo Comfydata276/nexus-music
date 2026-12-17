@@ -262,6 +262,13 @@ class Release(unittest.TestCase):
         said, calls = self.passes(str(self.rig.notes))
         self.assertEqual(self.acting(calls), self.steps("0.41.33", notes=True), said)
 
+    def test_explicit_gate_failure_blocks_stable(self):
+        path = self.rig.home / ".cache/nexus-music-android/gates/receipts" / f"{self.rig.commit}.windows.full"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"repo=windows\ncommit={self.rig.commit}\nmode=full\nverdict=FAIL\n")
+        self.addCleanup(path.unlink)
+        self.refuses_first("says FAIL")
+
     def test_without_notes_github_writes_them_as_before(self):
         said, calls = self.passes()
         self.assertEqual(self.acting(calls), self.steps("0.41.33", notes=False), said)

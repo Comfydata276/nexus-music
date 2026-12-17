@@ -23,8 +23,9 @@
 # scripts/check and the workspace tests are not run again when scripts/gate's full gate passed
 # on exactly this commit: its receipt, ~/.cache/nexus-music-android/gates/receipts/
 # <full commit>.windows.full, says so (repo=windows, commit=<this commit>, mode=full,
-# verdict=PASS, each once). Without a version given, any other receipt, or none, and they run as
-# before; with a version given, nothing is built or published without that receipt. The release
+# verdict=PASS, each once). FAIL always blocks release. Without a version given,
+# a missing or otherwise invalid receipt runs the tests as before. With a version given,
+# nothing is built or published without a passing receipt. The release
 # build itself, the installer and every check on what was built run either way.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -112,6 +113,8 @@ gate_passed=""
 once() { [ "$(grep -c "^$1=" "$receipt")" = 1 ] && grep -qx "$1=$2" "$receipt"; }
 if [ ! -f "$receipt" ]; then
   gate_said="No receipt of a full gate on $commit ($receipt): scripts/check and the workspace tests run."
+elif grep -qx 'verdict=FAIL' "$receipt"; then
+  fail "No passed full gate on exactly $commit: $receipt says FAIL. Nothing was built or published."
 elif once repo windows && once commit "$commit" && once mode full && once verdict PASS; then
   gate_passed=1
   gate_said="The full gate passed on exactly $commit ($receipt): scripts/check and the workspace tests are not run again."
