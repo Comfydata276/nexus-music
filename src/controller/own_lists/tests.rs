@@ -3765,31 +3765,87 @@ fn c72_hint_while_own_edit_waits_asks_nothing_and_settlement_reads_once() {
     assert_eq!(rig.asked("/rest/getPlaylists"), sb_before + 1, "exactly one fresh sidebar read at settlement");
 }
 
-/// C72: a playlist hint arriving while a read is already in flight triggers one trailing read
-/// as soon as the in-flight read completes.
-#[test]
-fn c72_hint_during_inflight_read_triggers_one_trailing_read() {
+/// C72: the periodic reads of the page and side bar both have the old two-song snapshot.
+/// Hold both and their trailing reads so the two responses can be delivered in either order.
+fn hint_during_playlist_read() -> (Rig, usize, usize) {
     use nexus_core::link::message::PlaylistHint;
     let rig = Rig::new(&[], &["alder", "birch"]);
     let ctl = &rig.ctl;
     rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
-
-    // Hold a periodic read (carrying old 2-song snapshot), then mutate server and deliver hint.
-    rig.hold("/rest/getPlaylist", 1);
+    rig.hold("/rest/getPlaylist", 2);
+    rig.hold("/rest/getPlaylists", 2);
     rig.later(31_000);
     ctl.own_list_tick();
     let inflight = rig.held("/rest/getPlaylist");
+    let sidebar = rig.held("/rest/getPlaylists");
     rig.lib().playlist = ids(&["alder", "birch", "cedar"]);
     let gets_during = rig.asked("/rest/getPlaylist");
+    assert_eq!(gets_during, 2);
     ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
     ctl.playlist_hint_received(PlaylistHint::Ids(vec!["p".into()]));
     assert_eq!(rig.asked("/rest/getPlaylist"), gets_during, "no second concurrent read while one is out");
 
-    // Releasing the old read triggers exactly one trailing read that brings in cedar.
     rig.release(inflight, Release::Answer);
-    rig.until("trailing read picked up cedar", |_| rig.shown() == ids(&["alder", "birch", "cedar"]));
-    rig.settle();
+    let trailing = rig.held("/rest/getPlaylist");
     assert_eq!(rig.asked("/rest/getPlaylist"), gets_during + 1, "exactly one trailing read");
+    (rig, trailing, sidebar)
+}
+
+fn playlist_reads_finished(rig: &Rig, reads: usize) {
+    rig.until("both reads settled", |ctl| {
+        assert!(rig.asked("/rest/getPlaylist") <= reads, "unexpected further read");
+        let lists = ctl.own_lists.lists.borrow();
+        [SIDEBAR, "playlist:p"].iter().all(|key| !lists.reading(key, ctl.list_now_ms()))
+    });
+    let lists = rig.ctl.own_lists.lists.borrow();
+    assert!(!lists.owed_now("playlist:p") && !lists.owed_now(SIDEBAR));
+    assert_eq!(rig.asked("/rest/getPlaylist"), reads);
+    assert_eq!(rig.asked("/rest/getPlaylists"), 2);
+}
+
+/// C72: two hints arriving during a read trigger just one trailing read. Let the old side
+/// bar finish before the page paints, and the changed count arrive after it paints.
+#[test]
+fn c72_hint_during_inflight_read_triggers_one_trailing_read() {
+    let (rig, trailing, sidebar) = hint_during_playlist_read();
+    rig.release(sidebar, Release::Answer);
+    let changed = rig.held("/rest/getPlaylists");
+    rig.release(trailing, Release::Answer);
+    rig.until("trailing read picked up cedar", |_| rig.shown() == ids(&["alder", "birch", "cedar"]));
+    rig.release(changed, Release::Answer);
+    playlist_reads_finished(&rig, 3);
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+}
+
+fn sidebar_count_during_trailing_read(last: &str) {
+    let (rig, trailing, sidebar) = hint_during_playlist_read();
+    // The trailing page has already read cedar. The side bar samples the server later.
+    rig.lib().playlist = ids(&["alder", "birch", last]);
+    rig.release(sidebar, Release::Answer);
+    let changed = rig.held("/rest/getPlaylists");
+    rig.release(changed, Release::Answer);
+    rig.until("changed count arrived before the page", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.song_count == 3)
+    });
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+    assert_eq!(rig.asked("/rest/getPlaylist"), 3, "still only one read in flight");
+    rig.hold("/rest/getPlaylist", 1);
+    rig.release(trailing, Release::Answer);
+    let check = rig.held("/rest/getPlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+    rig.release(check, Release::Answer);
+    playlist_reads_finished(&rig, 4);
+    assert_eq!(rig.shown(), ids(&["alder", "birch", last]));
+}
+
+#[test]
+fn c72_changed_sidebar_count_during_the_trailing_read_asks_once_more_and_stops() {
+    sidebar_count_during_trailing_read("cedar");
+}
+
+#[test]
+fn c72_the_later_count_can_hide_a_second_edit_of_the_same_size() {
+    sidebar_count_during_trailing_read("dogwood");
 }
 
 /// C72: a playlist hint for a playlist deleted elsewhere retires the open page and drops it
