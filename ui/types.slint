@@ -973,6 +973,10 @@ export global Settings {
     // What this PC is called in the person's list of devices at the Nexus server.
     in property <string> device-name;
     callback set-device-name(name: string);
+    // What is in the box as it is typed, not yet kept: kept if the app closes first (W-SMALL).
+    callback device-name-typed(name: string);
+    // Its box went with Account: what was typed in it and not kept is kept (W-SMALL).
+    callback device-name-gone();
     callback check-updates-now();
     in property <bool> send-diagnostics: true;
     in property <string> diagnostics-detail;

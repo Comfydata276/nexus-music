@@ -715,6 +715,8 @@ pub struct Controller {
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
+    /// Settings, Account, Device name: what is in the box and not yet kept (W-SMALL).
+    device_name_typed: RefCell<Option<String>>,
     requests_check_ticks: Cell<u32>,
     /// C83: the batch block last put on the Requests page, to say when it has been on screen.
     batch_shown: RefCell<crate::requests::batch::View>,
@@ -952,6 +954,7 @@ impl Controller {
             asked_read: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
+            device_name_typed: RefCell::new(None),
             requests_check_ticks: Cell::new(0),
             batch_shown: RefCell::default(),
             search_whole: RefCell::new(None),
@@ -1580,6 +1583,8 @@ impl Controller {
         }
         self.ui.window().on_close_requested(|| {
             with(|ctl| {
+                // A device name still in its box is kept, as Enter keeps it (W-SMALL).
+                ctl.keep_typed_device_name();
                 // The window goes (to the tray, or the app ends): a sign-in form on it is
                 // closed, and what was typed into it with it (SHOULD 17).
                 let app = ctl.ui.global::<ui::App>();
@@ -1897,6 +1902,7 @@ impl Controller {
         self.likes_exit();
         self.write_lists_now();
         self.save_queue();
+        self.keep_typed_device_name();
         self.save_settings();
         self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
@@ -1927,6 +1933,7 @@ impl Controller {
         self.likes_exit();
         self.write_lists_now();
         self.save_queue();
+        self.keep_typed_device_name();
         self.save_settings();
         self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
@@ -5356,6 +5363,35 @@ impl Controller {
         }
     }
 
+    /// Settings, Account, Device name: kept by Enter, and by the box losing the keyboard
+    /// (`left`, the page's). What is typed and not yet kept is held here, for a close.
+    pub(crate) fn wire_device_name(self: &Rc<Self>) {
+        let settings = self.ui.global::<ui::Settings>();
+        settings.on_set_device_name(|name| {
+            with(|ctl| ctl.set_device_name(&name));
+        });
+        settings.on_device_name_typed(|name| {
+            with(|ctl| *ctl.device_name_typed.borrow_mut() = Some(name.into()));
+        });
+        settings.on_device_name_gone(|| {
+            with(|ctl| ctl.keep_typed_device_name());
+        });
+    }
+
+    fn set_device_name(&self, name: &str) {
+        self.device_name_typed.take();
+        self.change_setting(true, |settings| settings.device_name = name.trim().to_string());
+    }
+
+    /// A name still in the box as the window closes, or the box goes with its page, is kept
+    /// as Enter keeps it; nothing, if nothing was typed or it is the name shown.
+    pub(crate) fn keep_typed_device_name(&self) {
+        let Some(name) = self.device_name_typed.take() else { return };
+        if name != self.ui.global::<ui::Settings>().get_device_name().as_str() {
+            self.set_device_name(&name);
+        }
+    }
+
     fn change_setting(&self, save: bool, change: impl FnOnce(&mut Settings)) {
         change(&mut self.settings.borrow_mut());
         self.push_settings();
@@ -5443,9 +5479,7 @@ impl Controller {
             #[cfg(not(windows))]
             let _ = (height, nav_right, search_left, search_right, controls_left);
         });
-        self.ui.global::<ui::Settings>().on_set_device_name(|name| {
-            with(|ctl| ctl.change_setting(true, |settings| settings.device_name = name.trim().to_string()));
-        });
+        self.wire_device_name();
         app.on_navigate(|route| {
             with(|ctl| {
                 // "Show all" on a search's list chooses that kind's chip.

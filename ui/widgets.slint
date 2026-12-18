@@ -703,7 +703,10 @@ export component Field inherits Rectangle {
     property <int> wipe: App.form-wipe;
     changed input-focus => {
         Held.fields-with-keys = self.input-focus ? Held.fields-with-keys + 1 : max(0, Held.fields-with-keys - 1);
-        if !self.input-focus { self.revealed = false; }
+        if !self.input-focus {
+            self.revealed = false;
+            self.left();
+        }
     }
     property <bool> input-focus: input.has-focus;
     changed text => {
@@ -717,6 +720,8 @@ export component Field inherits Rectangle {
     }
     callback accepted;
     callback edited;
+    // The box lost the keyboard: Tab, a click on something that takes it, Escape.
+    callback left;
 
     height: 44px;
     border-radius: 8px;

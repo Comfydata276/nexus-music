@@ -2091,9 +2091,17 @@ component NexusAccount inherits VerticalLayout {
             width: 220px;
             text: Settings.device-name;
             label: "Device name";
+            edited => { Settings.device-name-typed(self.text); }
             accepted => {
                 Settings.set-device-name(self.text);
                 self.text = Settings.device-name;
+            }
+            // Left any other way, a name typed is kept as Enter keeps it (W-SMALL).
+            left => {
+                if self.text != Settings.device-name {
+                    Settings.set-device-name(self.text);
+                    self.text = Settings.device-name;
+                }
             }
         }
     }

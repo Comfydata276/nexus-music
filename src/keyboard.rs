@@ -172,6 +172,9 @@ mod notices;
 mod queue;
 
 #[cfg(test)]
+mod device_name;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
