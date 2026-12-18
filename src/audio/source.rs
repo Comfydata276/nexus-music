@@ -34,6 +34,13 @@ const STALL_RESTARTS: u32 = 3;
 /// How long a stream that can't be picked up part-way (a conversion, a radio station, a small
 /// out-of-order fetch) may bring nothing before it's given up on.
 const STALL_GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// How long a connection may bring nothing before it is let go of by itself (PD1e): bytes
+/// arriving, however few, start it again, so it never limits a whole song or station. It is
+/// well above the two limits above, so those still decide what a listener hears; this one only
+/// ends a try that has already been given up on, whose connection died without closing, so its
+/// thread and connection are not held until the far side closes them.
+const IDLE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 60 });
+const _: () = assert!(STALL_RESTART.as_secs() < STALL_GIVE_UP.as_secs() && STALL_GIVE_UP.as_secs() < IDLE.as_secs());
 /// How often something waiting for bytes looks up to see whether it should stop waiting.
 const WAIT_STEP: Duration = Duration::from_millis(50);
 /// How much of a live stream is held ahead of the decoder before the download waits, and how
@@ -318,7 +325,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
             return finish(shared, attempt, Some(format!("Couldn't buffer the track: {e}")));
         }
         let range = (offset > 0).then_some((offset, None));
-        let (mut body, length, ranges) = match shared.client.open_stream_ranges(&shared.url, range) {
+        let (mut body, length, ranges) = match shared.client.open_stream_ranges(&shared.url, range, IDLE) {
             Ok(v) => v,
             Err(e) => {
                 failures += 1;
@@ -389,7 +396,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
 
 /// Feeds a live stream into memory, pausing whenever the decoder falls far enough behind.
 fn live_loop(shared: &Shared) {
-    let (mut body, _) = match shared.client.open_live(&shared.url, &shared.title) {
+    let (mut body, _) = match shared.client.open_live(&shared.url, &shared.title, IDLE) {
         Ok(v) => v,
         Err(e) => return finish(shared, 0, Some(e.to_string())),
     };
@@ -471,7 +478,7 @@ struct SideData {
 fn fetch_side(shared: &Shared, side: &Side) {
     let end = side.start + side.len - 1;
     let result = (|| -> Result<(), String> {
-        let (mut body, _) = shared.client.open_stream(&shared.url, Some((side.start, Some(end)))).map_err(|e| e.to_string())?;
+        let (mut body, _) = shared.client.open_stream_idle(&shared.url, Some((side.start, Some(end))), IDLE).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             if side.dropped.load(Ordering::Relaxed) || shared.cancel.load(Ordering::Relaxed) {
@@ -740,6 +747,16 @@ mod tests {
         std::thread::sleep(Duration::from_secs(30));
     }
 
+    /// Keeps a connection open and silent until the app lets go of it, then says which
+    /// connection it was (and the range it asked for) over `let_go`.
+    fn hold(stream: &mut TcpStream, index: usize, range: Range, let_go: &Mutex<std::sync::mpsc::Sender<(usize, Range, Instant)>>) {
+        let _ = stream.flush();
+        let since = Instant::now();
+        let mut nothing = [0u8; 64];
+        while matches!(stream.read(&mut nothing), Ok(1..)) {}
+        let _ = let_go.lock().unwrap().send((index, range, since));
+    }
+
     fn song(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 31 % 251) as u8).collect()
     }
@@ -813,6 +830,96 @@ mod tests {
         assert!(got == content, "the file arrived whole and in order");
         assert!(began.elapsed() < Duration::from_secs(8), "took {:?}", began.elapsed());
         assert!(!download.troubled());
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a try given up on because its connection went silent (asked for again from where
+    /// it stopped) lets go of that connection by itself, after IDLE, while the song still
+    /// arrives whole from the next try as before.
+    #[test]
+    fn a_try_given_up_on_lets_go_of_its_silent_connection() {
+        let content = song(300_000);
+        let served = content.clone();
+        let (tx, let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| match (index, range) {
+            (0, None) => {
+                head(stream, "200 OK", Some(served.len()));
+                let _ = stream.write_all(&served[..100_000]);
+                hold(stream, index, range, &tx);
+            }
+            (_, Some((from, None))) => {
+                head(stream, "206 Partial Content", Some(served.len() - from));
+                let _ = stream.write_all(&served[from..]);
+            }
+            _ => hold(stream, index, range, &tx),
+        });
+        let (download, dir) = start(url, true, None, Arc::default());
+        let mut got = Vec::new();
+        download.reader().unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == content, "the file arrived whole and in order");
+        assert!(!download.troubled());
+        let (index, _, since) = let_go.recv_timeout(IDLE + Duration::from_secs(5)).expect("the silent first try never let go of its connection");
+        assert_eq!(index, 0);
+        assert!(since.elapsed() >= IDLE / 2, "let go after {:?}: sooner than the idle limit", since.elapsed());
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a part fetched out of order whose connection goes silent is given up on as before
+    /// ("went quiet", after STALL_GIVE_UP), and its connection is then let go of by itself.
+    #[test]
+    fn a_far_off_part_given_up_on_lets_go_of_its_silent_connection() {
+        let content = song(2_000_000);
+        let (tx, let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let length = content.len();
+        let url = server(move |index, range, stream| {
+            head(stream, if range.is_some() { "206 Partial Content" } else { "200 OK" }, Some(length));
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start(url, true, None, Arc::default());
+        let mut reader = download.reader().unwrap();
+        reader.seek(SeekFrom::Start(1_500_000)).unwrap();
+        let mut got = vec![0u8; 1000];
+        let error = reader.read(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        let side = loop {
+            let (_, range, since) = let_go.recv_timeout(IDLE + Duration::from_secs(5)).expect("the far-off part never let go of its connection");
+            if matches!(range, Some((_, Some(_)))) {
+                break since;
+            }
+        };
+        assert!(side.elapsed() >= IDLE / 2, "let go after {:?}: sooner than the idle limit", side.elapsed());
+        drop(reader);
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a station that goes silent is given up on as before ("went quiet", after
+    /// STALL_GIVE_UP), and its connection is then let go of by itself.
+    #[test]
+    fn a_station_given_up_on_lets_go_of_its_silent_connection() {
+        let (tx, let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| {
+            let _ = write!(stream, "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n");
+            let _ = stream.write_all(&song(20_000));
+            hold(stream, index, range, &tx);
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::new("http://127.0.0.1:9", "someone", "secret");
+        let download = Download::start(client, url, false, 0, true, &dir, None, Arc::default());
+        let mut reader = download.reader().unwrap();
+        let mut got = vec![0u8; 20_000];
+        reader.read_exact(&mut got).unwrap();
+        let error = reader.read(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        let (_, _, since) = let_go.recv_timeout(IDLE + Duration::from_secs(5)).expect("the station's silent connection was never let go of");
+        assert!(since.elapsed() >= IDLE / 2, "let go after {:?}: sooner than the idle limit", since.elapsed());
+        drop(reader);
         drop(download);
         let _ = fs::remove_dir_all(dir);
     }

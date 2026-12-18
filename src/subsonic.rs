@@ -1356,23 +1356,23 @@ impl Client {
         url: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_ranges(url, range).map(|(body, length, _)| (body, length))
+        self.open_stream_following(url, range, 3, None, None).map(|(body, length, _)| (body, length))
     }
 
-    /// The same, and whether the server says it takes byte ranges at this address
+    /// `open_stream_idle`, and whether the server says it takes byte ranges at this address
     /// ("Accept-Ranges: bytes").
     pub fn open_stream_ranges(
         &self,
         url: &str,
         range: Option<(u64, Option<u64>)>,
+        idle: Duration,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
-        self.open_stream_following(url, range, 3, None, None)
+        self.open_stream_following(url, range, 3, None, Some(idle))
     }
 
     /// The same as `open_stream`, given up by itself when the connection brings nothing for
     /// `idle` (each read: bytes arriving, however few, start it again; never a limit on the
-    /// whole stream). For fetches nobody is listening to, whose connection may have died without
-    /// closing (PD1b); what is being listened to is opened with `open_stream`, without it.
+    /// whole stream): a connection that died without closing is let go of (PD1b, PD1e).
     pub fn open_stream_idle(
         &self,
         url: &str,
@@ -1384,12 +1384,14 @@ impl Client {
 
     /// Opens an internet radio stream. Stations that announce what they're playing have
     /// those announcements taken out of the audio and the latest written to `title`.
+    /// Given up by itself when the connection brings nothing for `idle`, as `open_stream_idle`.
     pub fn open_live(
         &self,
         url: &str,
         title: &std::sync::Arc<std::sync::Mutex<String>>,
+        idle: Duration,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, None, 3, Some(title), None).map(|(body, length, _)| (body, length))
+        self.open_stream_following(url, None, 3, Some(title), Some(idle)).map(|(body, length, _)| (body, length))
     }
 
     /// `hops` is how many playlist files may be followed before giving up: radio stations
