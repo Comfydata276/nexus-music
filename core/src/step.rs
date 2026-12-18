@@ -401,8 +401,7 @@ pub fn find(listed: &[Stated], username: &str) -> Found {
     find_named(listed, username, PLAYLIST_NAME)
 }
 
-/// The same rule for a playlist of another name the app keeps for itself (the secret the
-/// account's devices share is found this way: see `link::secret`).
+/// The same rule for a playlist of another name the app keeps for itself.
 pub fn find_named(listed: &[Stated], username: &str, name: &str) -> Found {
     let named = || listed.iter().filter(|playlist| !playlist.id.is_empty() && playlist.name == name);
     match named().filter(|playlist| playlist.ours(username)).map(|playlist| &playlist.id).min() {

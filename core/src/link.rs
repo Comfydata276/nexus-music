@@ -18,9 +18,7 @@
 pub mod bind;
 pub mod command;
 pub mod device;
-pub mod find;
 pub mod host;
-pub mod look;
 pub mod message;
 pub mod moving;
 pub mod news;
