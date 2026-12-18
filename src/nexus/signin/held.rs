@@ -251,7 +251,8 @@ mod tests {
         settings.set_device_name("Porch".into());
         shown.settle();
         let before = shown.picture("held-settings");
-        shown.click(1000.0, 433.0);
+        shown.click(1000.0, 293.0);
+        assert!(crate::keyboard::a_text_field_has_it_at(ui.window(), 1000.0, 293.0), "the click missed the Device name field (has it moved?)");
         shown.key("w");
         assert!(shown.picture("held-settings-typed") != before, "no field was found there");
         for way_out in ["left", "its tab gone", "its page gone"] {
@@ -267,17 +268,22 @@ mod tests {
             assert!(!shown.up());
             settings.set_tab(4);
             shown.settle();
-            shown.click(1000.0, 433.0);
+            shown.click(1000.0, 293.0);
+            // (After "its page gone" the page is Home, and this click finds no field.)
+            assert!(way_out == "its page gone" || crate::keyboard::a_text_field_has_it_at(ui.window(), 1000.0, 293.0), "after {way_out}, the click missed the Device name field (has it moved?)");
             shown.key("w");
         }
 
         // From one field to another is not left: the form that changes the password.
         app.set_route("settings".into());
         leave();
-        shown.click(1036.0, 361.0);
+        shown.click(1036.0, 434.0);
         shown.picture("held-settings-fields");
-        for y in [455.0, 530.0, 455.0] {
+        // Current, new, and current again: Tab into "Confirm new password" scrolls the form up
+        // 28 px, so the current password field is at 500 by then.
+        for y in [528.0, 601.0, 500.0] {
             shown.click(500.0, y);
+            assert!(crate::keyboard::a_text_field_has_it_at(ui.window(), 500.0, y), "the click at {y} missed the password fields (have they moved?)");
             held.set_ask(true);
             assert!(!shown.up(), "over the field at {y}");
             shown.key(Key::Tab);
@@ -287,7 +293,8 @@ mod tests {
         }
         shown.picture("held-settings-fields-after");
         held.set_ask(true);
-        shown.click(1036.0, 361.0);
+        // "Cancel", 28 px up with the form.
+        shown.click(1036.0, 406.0);
         assert!(shown.up(), "not after the form was put away");
     }
 

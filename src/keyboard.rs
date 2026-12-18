@@ -112,6 +112,21 @@ fn nothing_has_it(window: &slint::Window) -> bool {
     WindowInner::from_pub(window).focus_item.borrow().upgrade().is_none()
 }
 
+/// For the tests that click a field by its place: the keyboard is in a text field, not a
+/// button, and it is the one at that place (its line within a field's height of the click).
+#[cfg(test)]
+pub(crate) fn a_text_field_has_it_at(window: &slint::Window, x: f32, y: f32) -> bool {
+    use slint::private_unstable_api::re_exports::TextInput;
+    let Some(item) = WindowInner::from_pub(window).focus_item.borrow().upgrade() else { return false };
+    if item.downcast::<TextInput>().is_none() {
+        return false;
+    }
+    let rect = item.geometry();
+    let at = item.map_to_window(rect.origin);
+    let middle = at.y + rect.size.height / 2.0;
+    (at.x..=at.x + rect.size.width).contains(&x) && (middle - y).abs() <= 21.0
+}
+
 thread_local! {
     /// What had the keyboard when the sign-in form came over the window.
     static BEFORE_FORM: RefCell<ItemWeak> = RefCell::default();
@@ -309,7 +324,8 @@ mod tests {
         settings.set_tab(4);
         settings.set_device_name("Porch".into());
         shown.settle();
-        shown.click(1000.0, 433.0);
+        shown.click(1000.0, 293.0);
+        assert!(a_text_field_has_it_at(ui.window(), 1000.0, 293.0), "the click missed the Device name field (has it moved?)");
         shown.key("w");
         assert!(!shown.lost(), "no field was found there");
         settings.set_tab(0);
@@ -318,8 +334,9 @@ mod tests {
         // The form that changes the password, sent.
         settings.set_tab(4);
         shown.settle();
-        shown.click(1036.0, 361.0);
-        shown.click(500.0, 455.0);
+        shown.click(1036.0, 434.0);
+        shown.click(500.0, 528.0);
+        assert!(a_text_field_has_it_at(ui.window(), 500.0, 528.0), "the click missed the current password field (has it moved?)");
         shown.key("w");
         assert!(!shown.lost(), "no field was found there");
         settings.set_password_changed(true);
