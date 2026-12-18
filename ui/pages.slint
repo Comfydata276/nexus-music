@@ -2062,6 +2062,9 @@ component SettingNest inherits Rectangle {
 // signing out, the devices signed in to it, and changing the password. On the Account tab,
 // and on the screen of an account whose music sign-in is not set yet.
 component NexusAccount inherits VerticalLayout {
+    // This device's name, under the Nexus server row: shown by the Account page, not by the
+    // screen of an account whose music sign-in is not set yet.
+    in property <bool> device-name;
     // The Nexus server: who is signed in, and how it stands (src/nexus/).
     SettingRow {
         title: "Nexus server";
@@ -2078,6 +2081,20 @@ component NexusAccount inherits VerticalLayout {
             primary: true;
             text: "Sign in";
             clicked => { App.open-sign-in(); }
+        }
+    }
+
+    if root.device-name: SettingRow {
+        title: "Device name";
+        detail: "What it is called in your list of devices. It is sent the next time you sign in.";
+        Field {
+            width: 220px;
+            text: Settings.device-name;
+            label: "Device name";
+            accepted => {
+                Settings.set-device-name(self.text);
+                self.text = Settings.device-name;
+            }
         }
     }
 
@@ -2812,6 +2829,19 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
+                            title: "Download quality";
+                            detail: "What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies."
+                                + (Settings.download-quality < Settings.download-sizes.length ? "\n" + Settings.download-sizes[Settings.download-quality] : "");
+                            Segmented {
+                                keyboard: true;
+                                label: "Download quality";
+                                options: Settings.quality-names;
+                                selected: Settings.download-quality;
+                                chosen(index) => { Settings.set-download-quality(index); }
+                            }
+                        }
+
+                        SettingRow {
                             title: "Play through";
                             detail: Settings.output-status;
                             device := Select {
@@ -2940,19 +2970,6 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
-                            title: "Download quality";
-                            detail: "What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies."
-                                + (Settings.download-quality < Settings.download-sizes.length ? "\n" + Settings.download-sizes[Settings.download-quality] : "");
-                            Segmented {
-                                keyboard: true;
-                                label: "Download quality";
-                                options: Settings.quality-names;
-                                selected: Settings.download-quality;
-                                chosen(index) => { Settings.set-download-quality(index); }
-                            }
-                        }
-
-                        SettingRow {
                             title: "Downloaded songs";
                             detail: Settings.downloads-summary + ". They play without the server, and from disk even when it's reachable.";
                             TextButton {
@@ -3047,7 +3064,9 @@ export component SettingsPage inherits Rectangle {
 
                     // ---- Account ----
                     if Settings.tab == 4: VerticalLayout {
-                        NexusAccount { }
+                        NexusAccount {
+                            device-name: true;
+                        }
 
                         // One-host mode: no linking rows; one muted line under the account when
                         // the server has linking off or cannot judge (design D2 3.1, 3.2).
@@ -3117,20 +3136,6 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        SettingRow {
-                            title: "Device name";
-                            detail: "What it is called in your list of devices. It is sent the next time you sign in.";
-                            Field {
-                                width: 220px;
-                                text: Settings.device-name;
-                                label: "Device name";
-                                accepted => {
-                                    Settings.set-device-name(self.text);
-                                    self.text = Settings.device-name;
-                                }
-                            }
-                        }
-
                         if Settings.sync-note != "" || (!Linked.one-host && Linked.available && Settings.nexus-live != ""): Text {
                             text: Settings.sync-note != "" ? Settings.sync-note : Settings.nexus-live;
                             color: Theme.muted;
@@ -3171,6 +3176,16 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
+                            title: "Check for updates automatically";
+                            detail: "Looks for a new version when the app opens and tells you when there is one. Nothing is installed until you choose to.";
+                            Toggle {
+                                on: Settings.check-updates;
+                                label: "Check for updates automatically";
+                                toggled(on) => { Settings.set-check-updates(on); }
+                            }
+                        }
+
+                        SettingRow {
                             title: "Update channel";
                             detail: Settings.update-channel-detail;
                             Segmented {
@@ -3179,16 +3194,6 @@ export component SettingsPage inherits Rectangle {
                                 options: ["Stable", "Beta"];
                                 selected: Settings.update-channel;
                                 chosen(index) => { Settings.set-update-channel(index); }
-                            }
-                        }
-
-                        SettingRow {
-                            title: "Check for updates automatically";
-                            detail: "Looks for a new version when the app opens and tells you when there is one. Nothing is installed until you choose to.";
-                            Toggle {
-                                on: Settings.check-updates;
-                                label: "Check for updates automatically";
-                                toggled(on) => { Settings.set-check-updates(on); }
                             }
                         }
 
