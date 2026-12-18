@@ -2954,6 +2954,7 @@ export component SettingsPage inherits Rectangle {
                             detail: Settings.downloads-summary + ". They play without the server, and from disk even when it's reachable.";
                             TextButton {
                                 keyboard: true;
+                                danger: true;
                                 text: "Remove all";
                                 clicked => { Settings.remove-downloads(); }
                             }
@@ -3034,6 +3035,7 @@ export component SettingsPage inherits Rectangle {
                             detail: Settings.cache-size + " saved on this PC, so things you've seen before open instantly. Clearing it clears the kept songs too.";
                             TextButton {
                                 keyboard: true;
+                                danger: true;
                                 text: "Clear cache";
                                 clicked => { Settings.clear-cache(); }
                             }
@@ -3061,6 +3063,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Listening history";
                             TextButton {
                                 keyboard: true;
+                                danger: true;
                                 text: Listening.delete-label;
                                 enabled: Listening.can-delete;
                                 clicked => { Listening.show-delete(); }
