@@ -2,8 +2,8 @@
 //!
 //! The design is `docs/linking-design.md` (version 3). In short: the devices of an account
 //! share one random secret, kept in a hidden playlist on the music server ([`secret`]);
-//! everything they say to each other through the relay is sealed with a key made from it
-//! ([`frame`]); they say two kinds of thing, an ask and a tell ([`message`]); and a device
+//! everything they say to each other through the relay is sealed with a key made from it;
+//! they say two kinds of thing, an ask and a tell ([`message`]); and a device
 //! carries out what another asks only if nothing has been chosen on it since the state the
 //! ask was made against ([`rule`]). [`steer`] is the asking side: what makes a state fresh
 //! enough to act on, and what to conclude when no answer comes. What may be asked is in
@@ -19,21 +19,17 @@ pub mod bind;
 pub mod command;
 pub mod device;
 pub mod find;
-pub mod frame;
 pub mod host;
 pub mod look;
 pub mod message;
 pub mod moving;
 pub mod news;
 pub mod notice;
-pub mod relay;
 pub mod rule;
 pub mod secret;
-pub mod seen;
 pub mod sound;
 pub mod steer;
 pub mod text;
-pub mod turn;
 pub mod view;
 pub mod words;
 
@@ -128,9 +124,15 @@ mod tests {
     fn a_place_s_token_is_not_shown_by_whatever_holds_it() {
         let token = Token::from("the-token-of-a-place");
         assert_eq!((token.as_str(), format!("{token:?}")), ("the-token-of-a-place", "Token(not shown)".to_string()));
-        // What the relay said, written out whole, alone and inside a list.
-        let entered = relay::FromRelay::Entered { place: [1; 16], token: token.clone() };
-        for shown in [format!("{entered:?}"), format!("{:?}", vec![entered.clone()])] {
+        // Whatever holds one, written out whole: alone, and inside a list.
+        #[derive(Debug, Clone)]
+        struct Holds {
+            place: Place,
+            token: Token,
+        }
+        let held = Holds { place: [1; 16], token: token.clone() };
+        assert_eq!((held.place, held.token.as_str()), ([1; 16], "the-token-of-a-place"));
+        for shown in [format!("{held:?}"), format!("{:?}", vec![held.clone()])] {
             assert!(!shown.contains("the-token") && shown.contains("Token(not shown)"), "{shown}");
         }
         // It still crosses as itself where it has to (to whatever makes the request).

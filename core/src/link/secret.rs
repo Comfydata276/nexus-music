@@ -75,10 +75,6 @@ impl Secret {
     pub fn comment(&self) -> String {
         format!(r#"{{"{MARK}":{LAYOUT},"secret":"{}"}}"#, text::base64(self.0.as_slice()))
     }
-
-    pub(super) fn bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
 }
 
 /// What the playlist's comment turned out to be.
