@@ -4557,6 +4557,27 @@ mod tests {
         });
     }
 
+    /// Letting the device go ("This computer" picked, or Stop steering) takes the note about
+    /// the last press with it: no "Playing on …" stays up once nothing is steered. (The old
+    /// device's tests held this rule in core alone; this is where a person sees it.)
+    #[test]
+    fn the_note_that_says_where_the_music_is_goes_when_the_device_is_let_go_of() {
+        with_player_window(|ctl| {
+            let rig = C50Window::named(ctl, false, "Pocket");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.read(Want::Full, 3, 150);
+            rig.paint(150);
+            assert!(ctl.link_steering(), "following Pocket");
+            let toast = ctl.ui.global::<ui::Toast>();
+            ctl.link_press_notice(&Said::plain("Playing on Pocket."));
+            assert!(toast.get_visible() && toast.get_link_outcome() && toast.get_text().as_str() == "Playing on Pocket.", "the note shows");
+            ctl.link_let_go();
+            assert!(!ctl.link_steering(), "Pocket let go of");
+            assert!(!toast.get_visible() && !toast.get_link_outcome() && toast.get_text().is_empty(), "the note stayed: {}", toast.get_text());
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
     /// C58c N18, steer mode: anything else pressed here ends a seek's place on the clock: Play
     /// song, Add to queue, Play here and Play there.
     #[test]
