@@ -979,3 +979,114 @@ fn an_incompatible_stop_receipt_does_not_prove_the_source_is_paused() {
     assert!(out.iter().any(|e| matches!(e, LiveEffect::Say(_))), "report the unresolved stop");
     assert!(taker.player.facts.playing);
 }
+
+// ---- Proposed witnesses for removal slice 2: five rules the old device's tests held alone ----
+
+/// A library that has none of the songs it is asked about.
+struct NoneHere;
+
+impl Library for NoneHere {
+    fn albums(&self) -> Box<dyn Iterator<Item = AlbumRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn songs(&self) -> Box<dyn Iterator<Item = SongRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn artists(&self) -> Box<dyn Iterator<Item = &str> + '_> { Box::new(std::iter::empty()) }
+    fn has_songs(&self, ids: &[String]) -> Vec<bool> { vec![false; ids.len()] }
+}
+
+/// Old 1029: an Add whose songs this library lacks and the server did not find is refused
+/// as `cannot`, changes nothing, and leaves the device free for the next command.
+#[test]
+fn an_add_of_songs_nobody_has_is_refused_and_leaves_the_device_free() {
+    let (mut node, from) = talk();
+    let command = Command::Add { ids: vec!["outside".into()], next: false };
+    let id = work(&node.do_from(&from, 1, 3, command, node.against()));
+    let mut out = node.turn(NOW, |d, t| d.finish(id, &LibraryHere, &[], t));
+    assert_eq!(received_answer(&mut out), LiveAnswer::Refused(Why::Cannot));
+    assert!(node.player.applies.is_empty() && node.player.last_prepared.is_none());
+    assert!(!node.device.rule().busy(NOW));
+    let next = work(&node.do_from(&from, 2, 4, Command::Next, node.against()));
+    assert_eq!(received_answer(&mut node.finish(next, NOW)), LiveAnswer::Changed);
+}
+
+/// Old 947 and 1579: a queue given to a device whose library has none of its songs is
+/// refused there before the player is touched; the giver is told and plays on, unmarked.
+#[test]
+fn a_given_queue_the_taker_has_none_of_is_refused_and_the_giver_plays_on() {
+    let (mut giver, mut taker) = pair();
+    let id = start_give(&mut giver, &mut taker);
+    let queued = taker.player.queued.clone();
+    let mut out = taker.turn(NOW, |d, t| d.finish(id, &NoneHere, &[], t));
+    let reply = take_send(&mut out);
+    assert!(taker.player.applies.is_empty() && taker.player.queued == queued);
+    assert!(!taker.device.rule().busy(NOW));
+    let effects = giver.receive(&taker.own, reply, NOW + 1);
+    assert!(effects.iter().any(|e| matches!(e, LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Cannot)), .. })), "{effects:?}");
+    assert!(effects.iter().any(|e| matches!(e, LiveEffect::Say(note) if note == "Pocket couldn't play that. Still playing here.")), "{effects:?}");
+    assert!(!effects.iter().any(|e| matches!(e, LiveEffect::WriteMark(_))));
+    assert!(giver.player.facts.playing && giver.player.applies.is_empty() && giver.device.mark.is_none());
+}
+
+/// Old 1762: "Play here" on a device whose library has none of the songs loads nothing,
+/// says so, and never asks the other device to stop.
+#[test]
+fn play_here_with_none_of_the_songs_loads_nothing_and_stops_nobody() {
+    let (mut giver, mut taker) = pair();
+    let load = start_pull(&mut giver, &mut taker);
+    let out = taker.turn(NOW + 2, |d, t| d.finish_pull(load, &NoneHere, t));
+    notice(&mut taker, &out, &giver.own, "This phone's library has none of those songs. Den is still playing.", Reason::here("not-in-library"));
+    assert!(taker.player.applies.is_empty() && !taker.device.rule().busy(NOW + 2));
+    assert!(taker.poll(NOW + MOVE_MS).is_empty());
+    assert!(giver.player.applies.is_empty() && giver.player.facts.playing);
+}
+
+/// Old 930, second half: a look that lands after the sound rolled into the next song is
+/// answered with the song that is sounding, in the row and in the full view.
+#[test]
+fn a_look_after_the_sound_rolled_is_answered_with_the_song_that_is_sounding() {
+    let (mut den, mut pocket) = pair();
+    den.player.rolled = true;
+    pocket.hear(&mut den, Want::Brief);
+    assert_eq!(pocket.rows(NOW)[0].about, "Playing Harbour Road");
+    den.player.rolled = true;
+    den.player.current = "hill";
+    pocket.hear(&mut den, Want::Full);
+    let target = peer(pocket.line, &den.own);
+    pocket.turn(NOW, |d, t| assert!(d.steer(target, t)));
+    assert_eq!(pocket.view(NOW).unwrap().player.full.now.as_ref().unwrap().id, "new-track");
+}
+
+/// Old 1174, last case: a queue taken and not yet sounding when the line ends. The device
+/// keeps what it took in its player, is not left busy, and nobody is answered.
+#[test]
+fn an_adoption_still_starting_when_the_line_ends_frees_the_device_and_answers_nobody() {
+    let (mut giver, mut taker) = pair();
+    let id = start_give(&mut giver, &mut taker);
+    assert!(taker.finish(id, NOW).is_empty());
+    assert!(taker.device.rule().busy(NOW + 1));
+    let closed = taker.device.close(taker.line, NOW + 1);
+    assert!(!closed.iter().any(|e| matches!(e, LiveEffect::Send { .. })), "{closed:?}");
+    assert!(!taker.device.rule().busy(NOW + 1));
+    assert!(!taker.poll(NOW + START_MS).iter().any(|e| matches!(e, LiveEffect::Send { .. })));
+    assert!(matches!(&taker.player.applies[..], [(Command::Adopt(_), Who::Elsewhere)]), "{:?}", taker.player.applies);
+}
+
+/// Old 1655, last case: the source has gone quiet without a choice of its own (its version
+/// unchanged) when the final stop of "Play here" arrives. It is stopped with nothing to do,
+/// its queue is handed on all the same, and the taker is told it is paused.
+#[test]
+fn a_source_already_quiet_when_the_final_stop_arrives_is_handed_on_and_said_paused() {
+    let (mut giver, mut taker) = pair();
+    let load = start_pull(&mut giver, &mut taker);
+    assert!(taker.turn(NOW + 2, |d, t| d.finish_pull(load, &LibraryHere, t)).is_empty());
+    taker.player.sound();
+    let stop = take_send(&mut taker.poll(NOW + 4));
+    giver.player.facts.playing = false;
+    giver.player.facts.sounding_queue = None;
+    let stop_work = work(&giver.receive(&taker.own, stop, NOW + 5));
+    let request = mark_request(&mut giver.finish(stop_work, NOW + 6));
+    let key = request.key();
+    assert!(matches!(&giver.turn(NOW + 7, |d, t| d.mark_finished(request, MarkResult::Written, t))[..], [LiveEffect::PauseMarked(got)] if *got == key));
+    let answered = take_send(&mut giver.turn(NOW + 8, |d, t| d.pause_marked(key, t)));
+    assert_eq!(giver.player.applies, [(Command::Moved, Who::Nobody)]);
+    let reported = taker.receive(&giver.own, answered, NOW + 9);
+    assert!(reported.iter().any(|e| matches!(e, LiveEffect::Say(note) if note == "Playing here. Den is paused.")), "{reported:?}");
+}

@@ -374,6 +374,34 @@ mod tests {
         assert_eq!(not_sent(Wait::Unanswered, "Den", Here::Pc), "Still waiting for Den to answer.");
     }
 
+    /// The words a person reads after a command, a move or "Play here", pinned word for word.
+    /// These fifteen were pinned only by the old device's tests (removal slice 2): a change
+    /// to any of them must be seen by a test.
+    #[test]
+    fn the_sentences_said_after_a_command_or_a_move_are_pinned_word_for_word() {
+        let (name, pc) = ("Den", Here::Pc);
+        let pinned: [(String, &str); 15] = [
+            (outcome(Outcome::Refused(Why::Changed), name), "Den changed before that reached it. Nothing was done."),
+            (outcome(Outcome::Refused(Why::Late), name), "That took too long to reach Den. Nothing was done."),
+            (outcome(Outcome::NotReached, name), "That hadn't reached Den when checked."),
+            (not_sent(Wait::Busy, name, pc), "Den is in the middle of something. Press again in a moment."),
+            (gave(Gave::StartedAndThisChanged, name, 0, 1, pc), "Den has started. This PC was given something else to do meanwhile, so it was left as it is: both may be playing."),
+            (gave(Gave::Stayed(Why::Changed), name, 0, 1, pc), "Den was given something else to do before it started. Still playing here."),
+            (gave(Gave::NotReached, name, 0, 1, pc), "That hadn't reached Den when checked. Still playing here; Den may yet start."),
+            (gave(Gave::Unknown, name, 0, 1, pc), "Den didn't answer. Still playing here; check whether Den started too."),
+            (took(Outcome::Refused(Why::Cannot), name), "Playing here. Den couldn't be stopped, so it is still playing too."),
+            (took(Outcome::Refused(Why::Changed), name), "Playing here. Den was given something else to do before it could be paused, so it may still be playing."),
+            (took(Outcome::Unknown, name), "Playing here. Den didn't answer, so it may still be playing."),
+            (took_and_linking_ended(name), "Playing here. Linking stopped before Den could be told, so it may still be playing."),
+            (took_and_it_has_left(name), "Playing here. Den is no longer there to be told, so it may still be playing."),
+            (queue_never_came(name), "Den didn't answer, so nothing was moved. It may still be playing."),
+            (did_not_start_here(name, pc), "This PC didn't start in time, so Den was left playing."),
+        ];
+        for (said, pinned) in pinned {
+            assert_eq!(said, pinned);
+        }
+    }
+
     /// 5.10: the device to update is the one that is behind, and each sentence names it.
     #[test]
     fn a_device_of_another_generation_is_said_as_which_one_to_update() {
