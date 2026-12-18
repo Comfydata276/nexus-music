@@ -192,6 +192,8 @@ pub(crate) struct Link {
     host_view_timer: slint::Timer,
     host_view_wake: Cell<Option<u64>>,
     host_presses: RefCell<HostPresses>,
+    /// PH1, the double press: when Connect's rows last traded places.
+    connect_settle: RefCell<ConnectSettle>,
     /// The signed-in account's last refusals, as lines for Diagnostics' linking part (C36),
     /// newest last; read from and written to that account's own file (`refusals_path`).
     refusals: RefCell<VecDeque<String>>,
@@ -297,6 +299,7 @@ impl Link {
             host_view_timer: slint::Timer::default(),
             host_view_wake: Cell::new(None),
             host_presses: RefCell::default(),
+            connect_settle: RefCell::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
             line_refusal_seen: Cell::new(None),
@@ -1357,8 +1360,8 @@ impl Controller {
         if one_host() {
             // A row under "Play on": the music moves there (or starts there, with nobody the
             // host); "This computer": the music is taken here; the offer: a start here.
-            linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
-            linked.on_pick_here(|| { crate::controller::with(Controller::link_host_pick_here); });
+            linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_connect_pick(place.as_str())); });
+            linked.on_pick_here(|| { crate::controller::with(Controller::link_connect_pick_here); });
             linked.on_pick_away(|name| { crate::controller::with(|ctl| ctl.link_pick_away(name.as_str())); });
             linked.on_take_offer(|| { crate::controller::with(Controller::link_host_take_offer); });
         }
@@ -1650,6 +1653,7 @@ impl Controller {
             global.set_trouble("".into());
             global.set_offer("".into());
             global.set_settings_line("".into());
+            self.link.connect_settle.borrow_mut().painted(Vec::new(), crate::nexus::link_now_ms());
             return keys;
         };
         let mut playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_else(|| ui::HostDevice {
@@ -1693,6 +1697,17 @@ impl Controller {
         global.set_plays_here(lines.plays_here.into());
         global.set_here_tappable(lines.here_tappable);
         global.set_here_moving(lines.here_moving);
+        // PH1, the double press: the rows in their order (None: this computer), the top row
+        // first, then "This computer" under "Play on" when it is not the host, then the others.
+        let mut order = Vec::new();
+        if lines.host_here {
+            order.push(None);
+        } else {
+            order.extend(view.playing_on.as_ref().map(|row| Some(row.peer.device.get())));
+            order.push(None);
+        }
+        order.extend(view.play_on.iter().filter(|row| !at_top(row.peer.device.get())).map(|row| Some(row.peer.device.get())));
+        self.link.connect_settle.borrow_mut().painted(order, crate::nexus::link_now_ms());
         if !global.get_rows_held() && let Some(model) = rows_in_place(&global.get_play_on(), play_on) {
             global.set_play_on(model);
         }
@@ -3302,6 +3317,116 @@ mod tests {
             assert!(ctl.link.rows.borrow().iter().any(|(key, peer)| *key == place && *peer == rig.peer), "the top row is clickable");
             TEST_LINE_PEER.set(None);
         });
+    }
+
+    /// PH1, the double press: the takes asked for by "This computer" (Play here).
+    fn ph1_takes(ctl: &Rc<Controller>) -> usize {
+        ctl.link.host_presses.borrow().pending.values().filter(|(name, _)| *name == PLAY_HERE).count()
+    }
+
+    /// PH1, the double press: the take is done, the word names this PC, and Connect's rows
+    /// trade places: "This computer" at the top, the phone under "Play on" where the pointer is.
+    fn ph1_taken_here(rig: &C50Window<'_>, n: u64) {
+        use nexus_core::nexus::line;
+        let now = crate::nexus::link_now_ms();
+        rig.device.borrow_mut().host_heard(Heard::Word { line: rig.peer.line, word: line::Word {
+            n, device: Some(rig.own.device), act: Act::new(7), away: false, car: false, seen: 0,
+        } }, now);
+        rig.paint(now);
+        let linked = rig.ctl.ui.global::<ui::Linked>();
+        assert!(linked.get_host_here(), "this computer is the host");
+        assert!(!rig.device.borrow().take_under_way(), "the take is over: only the moment holds the next press");
+        let place = rig.peer.place.to_hex();
+        assert!(rig.ctl.link.rows.borrow().iter().any(|(key, _)| *key == place), "the phone's row can be pressed");
+    }
+
+    /// PH1, the double press: as if the rows had moved two seconds ago.
+    fn ph1_two_seconds_on(ctl: &Rc<Controller>) {
+        let mut settle = ctl.link.connect_settle.borrow_mut();
+        settle.moved_at = settle.moved_at.map(|at| at.saturating_sub(2_000));
+    }
+
+    /// PH1, the double press: a press on the phone's row reached core (and was answered: with
+    /// no queue here to give, in words), or did nothing at all.
+    fn ph1_row_pressed(ctl: &Rc<Controller>, place: &str) -> bool {
+        ctl.link.press_read.set(false);
+        ctl.link_connect_pick(place);
+        ctl.link.press_read.get()
+    }
+
+    /// PH1 (the lead's ruling, 01:02 Sat): case (d), the phone the host and paused. "This
+    /// computer" pressed twice quickly takes once; the second press, while the take is under
+    /// way, does nothing. Then the rows trade places: a press on the phone's row in that moment
+    /// does nothing (the music stays here); two seconds on, a deliberate press works as today.
+    #[test]
+    fn ph1_this_computer_pressed_twice_takes_once_from_a_paused_host() {
+        with_player_window(|ctl| {
+            use nexus_core::nexus::line;
+            let rig = C50Window::named(ctl, true, "Pocket");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            let now = crate::nexus::link_now_ms();
+            rig.deliver(line::ToPeer { to: rig.own.place, nonce: Nonce::from_bytes([3; 16]), kind: line::PeerKind::State,
+                number: None, payload: line::Payload::read(rig.state(5, false).to_string().as_bytes()).unwrap(),
+            }, now);
+            rig.paint(now);
+            let device = ctl.link.device.as_ref().unwrap();
+            ctl.link_connect_pick_here();
+            assert!(device.borrow().take_under_way(), "the first press takes");
+            assert_eq!(ph1_takes(ctl), 1);
+            ctl.link.press_read.set(false);
+            ctl.link_connect_pick_here();
+            assert_eq!(ph1_takes(ctl), 1, "the second press asks for nothing");
+            assert!(!ctl.link.press_read.get(), "the second press does nothing at all");
+            ph1_taken_here(&rig, 3);
+            let place = rig.peer.place.to_hex();
+            assert!(!ph1_row_pressed(ctl, &place), "a press on the row that moved under the pointer does nothing");
+            ph1_two_seconds_on(ctl);
+            assert!(ph1_row_pressed(ctl, &place), "a deliberate press later works as today");
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    /// PH1 (the lead's ruling, 01:02 Sat): music left here (the mirror of (c)), the same.
+    #[test]
+    fn ph1_a_double_press_on_music_left_here_takes_once_and_keeps_it() {
+        with_player_window(|ctl| {
+            let rig = ph1_left_rig(ctl);
+            let device = ctl.link.device.as_ref().unwrap();
+            ctl.link_connect_pick_here();
+            assert!(device.borrow().take_under_way(), "the first press takes");
+            assert_eq!(ph1_takes(ctl), 1);
+            ctl.link.press_read.set(false);
+            ctl.link_connect_pick_here();
+            assert_eq!(ph1_takes(ctl), 1, "the second press asks for nothing");
+            assert!(!ctl.link.press_read.get(), "the second press does nothing at all");
+            ph1_taken_here(&rig, 3);
+            let place = rig.peer.place.to_hex();
+            assert!(!ph1_row_pressed(ctl, &place), "a press on the row that moved under the pointer does nothing");
+            ph1_two_seconds_on(ctl);
+            assert!(ph1_row_pressed(ctl, &place), "a deliberate press later works as today");
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    /// PH1, the double press: the rows moved and nothing is under way: only the moment counts.
+    #[test]
+    fn ph1_connect_presses_wait_only_a_moment_after_the_rows_move() {
+        let mut settle = ConnectSettle::default();
+        // The first paint is not a move.
+        settle.painted(vec![Some(2), Some(0)], 1_000);
+        assert!(!settle.waits(1_000, false));
+        // The same rows again: no move.
+        settle.painted(vec![Some(2), Some(0)], 2_000);
+        assert!(!settle.waits(2_000, false));
+        // The rows trade places: presses wait for the moment, and no longer.
+        settle.painted(vec![Some(0), Some(2)], 3_000);
+        assert!(settle.waits(3_000, false) && settle.waits(3_000 + CONNECT_SETTLE_MS - 1, false));
+        assert!(!settle.waits(3_000 + CONNECT_SETTLE_MS, false));
+        assert!(!settle.waits(5_000, false), "two seconds on, a press works");
+        // A take or a hand-over under way: presses wait, whenever the rows last moved.
+        assert!(settle.waits(5_000, true));
+        // A clock gone back never holds presses.
+        assert!(!settle.waits(2_500, false));
     }
 
     #[test]
@@ -5252,6 +5377,39 @@ fn host_view_deadline(device: &LiveDevice, now_ms: u64) -> Option<u64> {
         .chain(device.press_waiting_deadline_ms(now_ms)).min()
 }
 
+/// PH1, the double press: how long after Connect's rows trade places a press on them does
+/// nothing. A take or a hand-over swaps "This computer" and the other device's row, so the
+/// second press of a double-click lands on the other row and undoes the first. Windows counts
+/// two presses as a double-click when they come within its double-click time, 500 ms unless
+/// changed; the rows move after the first press, so 500 ms from the move covers the second
+/// press of any double-click at the default. A deliberate press comes after the person has
+/// seen the rows move, well after that.
+const CONNECT_SETTLE_MS: u64 = 500;
+
+/// PH1, the double press: Connect's rows as last painted, and when they last traded places.
+#[derive(Default)]
+struct ConnectSettle {
+    order: Option<Vec<Option<u64>>>,
+    moved_at: Option<u64>,
+}
+
+impl ConnectSettle {
+    /// The rows as painted now, in their order (None: this computer). The first paint is not
+    /// a move.
+    fn painted(&mut self, order: Vec<Option<u64>>, now_ms: u64) {
+        if self.order.as_ref().is_some_and(|before| *before != order) {
+            self.moved_at = Some(now_ms);
+        }
+        self.order = Some(order);
+    }
+
+    /// Whether a press on Connect's rows now does nothing: a take or a hand-over is under way,
+    /// or the rows traded places less than a moment ago. A clock gone back holds nothing.
+    fn waits(&self, now_ms: u64, under_way: bool) -> bool {
+        under_way || self.moved_at.is_some_and(|at| now_ms >= at && now_ms - at < CONNECT_SETTLE_MS)
+    }
+}
+
 #[derive(Default)]
 struct HostPresses {
     pending: HashMap<Nonce, (&'static str, Option<String>)>,
@@ -5621,6 +5779,36 @@ impl Controller {
             self.link.host_presses.borrow_mut().pending.insert(nonce, (name, device.steering().map(str::to_owned)));
             action(device, turn, nonce)
         });
+    }
+
+    /// A press on a Connect row (`Linked.pick`), unless the rows are settling.
+    fn link_connect_pick(self: &Rc<Self>, place: &str) {
+        if !self.link_connect_waits() {
+            self.link_choose(place, false);
+        }
+    }
+
+    /// A press on "This computer" in Connect (`Linked.pick-here`), unless the rows are settling.
+    fn link_connect_pick_here(self: &Rc<Self>) {
+        if !self.link_connect_waits() {
+            self.link_host_pick_here();
+        }
+    }
+
+    /// PH1, the double press: a press on Connect's rows does nothing while a take or a
+    /// hand-over is under way (core's: the take, or a row's move until the word names it, it is
+    /// refused or lost, or its time runs out), or for a moment after the rows traded places.
+    fn link_connect_waits(&self) -> bool {
+        let now_ms = crate::nexus::link_now_ms();
+        let under_way = self.link.device.as_ref().and_then(|device| device.try_borrow().ok()).is_some_and(|device| {
+            device.take_under_way() || device.host_view(now_ms, &authorized).is_some_and(|view|
+                view.playing_on.iter().chain(&view.play_on).chain(&view.not_here).any(|row| row.moving))
+        });
+        let waits = self.link.connect_settle.borrow().waits(now_ms, under_way);
+        if waits {
+            crate::nexus::trace(format_args!("one-host: a Connect press while a move is under way or the rows settle: nothing done"));
+        }
+        waits
     }
 
     fn link_host_pick_here(self: &Rc<Self>) {
