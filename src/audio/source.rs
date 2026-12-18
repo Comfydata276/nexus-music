@@ -103,6 +103,9 @@ struct State {
     /// again without any arriving.
     progressed: Instant,
     restarts: u32,
+    /// Whether the connection now open has brought any bytes since it answered. One that
+    /// brings none at all for `STALL_RESTART` ends the try, as a dropped one does (PD1e).
+    brought: bool,
     /// For a live stream: the stretch of it currently held in memory, and where in the
     /// stream that stretch begins. (A live stream never ends, so it can't go in a file.)
     held: VecDeque<u8>,
@@ -146,6 +149,14 @@ impl Shared {
     fn watch(self: &Arc<Self>, state: &mut State) {
         let quiet = state.progressed.elapsed();
         if !state.opened || state.done || state.error.is_some() || self.live || quiet < STALL_RESTART {
+            return;
+        }
+        // A connection that has brought nothing at all since it answered is as good as dropped:
+        // the try ends now, as a dropped one does, rather than asking again and again (PD1e).
+        if !state.brought {
+            state.error = Some("The connection to the server went quiet.".into());
+            self.trouble.store(true, Ordering::Relaxed);
+            self.progress.notify_all();
             return;
         }
         if self.ranged() && state.restarts < STALL_RESTARTS {
@@ -202,6 +213,7 @@ impl Download {
                 attempt: 0,
                 progressed: Instant::now(),
                 restarts: 0,
+                brought: false,
                 held: VecDeque::new(),
                 held_from: 0,
             }),
@@ -354,6 +366,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
                 state.total = if shared.ranged() { length } else { None };
             }
             state.progressed = Instant::now();
+            state.brought = false;
             shared.progress.notify_all();
         }
         loop {
@@ -377,6 +390,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
                     }
                     state.downloaded += n as u64;
                     state.progressed = Instant::now();
+                    state.brought = true;
                     state.restarts = 0;
                     failures = 0;
                     shared.progress.notify_all();
@@ -422,6 +436,7 @@ fn live_loop(shared: &Shared) {
                 }
                 state.held.extend(&buf[..n]);
                 state.downloaded += n as u64;
+                state.brought = true;
                 shared.progress.notify_all();
             }
             Err(e) => return finish(shared, 0, Some(format!("The station's stream dropped: {e}"))),
@@ -431,7 +446,9 @@ fn live_loop(shared: &Shared) {
 
 fn finish(shared: &Shared, attempt: u64, error: Option<String>) {
     let mut state = shared.state.lock().unwrap();
-    if state.attempt != attempt {
+    // A try already ended (gone quiet) stays ended: its connection closing late is no end of
+    // the song, and is not to be kept.
+    if state.attempt != attempt || state.error.is_some() {
         return;
     }
     state.opened = true;
@@ -648,7 +665,8 @@ impl Read for SourceReader {
                 waited_since = None;
             } else if self.shared.live {
                 let since = *waited_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > STALL_GIVE_UP {
+                // A station that has sent nothing since it answered: as good as dropped (PD1e).
+                if since.elapsed() > if state.brought { STALL_GIVE_UP } else { STALL_RESTART } {
                     self.shared.trouble.store(true, Ordering::Relaxed);
                     return Err(io::Error::other("The station's stream went quiet."));
                 }
@@ -921,6 +939,128 @@ mod tests {
         assert!(since.elapsed() >= IDLE / 2, "let go after {:?}: sooner than the idle limit", since.elapsed());
         drop(reader);
         drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a connection that answers and then brings nothing at all ends its try after
+    /// STALL_RESTART, as a dropped one ends it, instead of being asked for again and again.
+    #[test]
+    fn a_connection_that_brings_nothing_ends_its_try() {
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let url = server(move |index, range, stream| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            head(stream, if range.is_some() { "206 Partial Content" } else { "200 OK" }, Some(50_000));
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start(url, true, None, Arc::default());
+        let began = Instant::now();
+        let mut got = Vec::new();
+        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        assert!(download.troubled());
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "asked again for a connection that brought nothing");
+        assert!(began.elapsed() < STALL_RESTART * 5 / 2, "took {:?}", began.elapsed());
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a connection that has brought bytes and goes quiet is asked for again from where
+    /// it stopped, as before; if that fresh connection brings nothing at all, the try ends.
+    #[test]
+    fn a_quiet_connection_is_asked_again_once_and_the_try_ends_if_that_brings_nothing() {
+        let content = song(50_000);
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let url = server(move |index, range, stream| {
+            seen.lock().unwrap().push(range);
+            if index == 0 {
+                head(stream, "200 OK", Some(content.len()));
+                let _ = stream.write_all(&content[..10_000]);
+            } else {
+                head(stream, "206 Partial Content", Some(content.len() - 10_000));
+            }
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start(url, true, None, Arc::default());
+        let mut got = Vec::new();
+        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        assert_eq!(got.len(), 10_000);
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        assert_eq!(*asked.lock().unwrap(), vec![None, Some((10_000, None))], "asked again once, from where it stopped");
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a download still bringing bytes, however thinly, is never ended: here its first
+    /// bytes and every piece after come just inside STALL_RESTART, for longer than
+    /// STALL_GIVE_UP in all, on one connection.
+    #[test]
+    fn a_slow_download_still_bringing_bytes_is_never_ended() {
+        let content = song(8_000);
+        let served = content.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let url = server(move |_, _, stream| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            head(stream, "200 OK", Some(served.len()));
+            for piece in served.chunks(1_000) {
+                let _ = stream.flush();
+                std::thread::sleep(STALL_RESTART * 7 / 10);
+                let _ = stream.write_all(piece);
+            }
+        });
+        let (download, dir) = start(url, true, None, Arc::default());
+        let began = Instant::now();
+        let mut got = Vec::new();
+        download.reader().unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == content, "the file arrived whole and in order");
+        assert!(began.elapsed() > STALL_GIVE_UP, "it came too fast to prove anything: {:?}", began.elapsed());
+        assert!(!download.troubled());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e: a station that answers and sends nothing at all is given up on after
+    /// STALL_RESTART; one that has been playing and goes quiet keeps STALL_GIVE_UP.
+    #[test]
+    fn a_station_that_sends_nothing_is_given_up_on_sooner() {
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| {
+            let _ = write!(stream, "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n");
+            if index == 1 {
+                let _ = stream.write_all(&song(20_000));
+            }
+            hold(stream, index, range, &tx);
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::new("http://127.0.0.1:9", "someone", "secret");
+        // The first connection: nothing at all.
+        let silent = Download::start(client.clone(), url.clone(), false, 0, true, &dir, None, Arc::default());
+        let mut reader = silent.reader().unwrap();
+        let began = Instant::now();
+        let mut got = vec![0u8; 1000];
+        let error = reader.read(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        assert!(began.elapsed() < (STALL_RESTART + STALL_GIVE_UP) / 2, "took {:?}", began.elapsed());
+        // The second: it has played, then goes quiet.
+        let playing = Download::start(client, url, false, 0, true, &dir, None, Arc::default());
+        let mut reader = playing.reader().unwrap();
+        let mut got = vec![0u8; 20_000];
+        reader.read_exact(&mut got).unwrap();
+        let began = Instant::now();
+        let error = reader.read(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        assert!(began.elapsed() >= STALL_GIVE_UP, "took {:?}", began.elapsed());
+        drop(reader);
+        drop((silent, playing));
         let _ = fs::remove_dir_all(dir);
     }
 
