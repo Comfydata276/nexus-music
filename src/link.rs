@@ -3315,6 +3315,11 @@ mod tests {
             let place = rig.peer.place.to_hex();
             assert_eq!(ctl.ui.global::<ui::Linked>().get_playing_on().place.as_str(), place);
             assert!(ctl.link.rows.borrow().iter().any(|(key, peer)| *key == place && *peer == rig.peer), "the top row is clickable");
+            // Pressed: core asks the phone to start there, and the row shows the move under way.
+            assert!(ph1_row_pressed(ctl, &place), "the press reaches core");
+            let view = rig.device.borrow().host_view(crate::nexus::link_now_ms(), &authorized).unwrap();
+            assert!(view.playing_on.as_ref().is_some_and(|row| row.peer == rig.peer && row.moving)
+                || view.play_on.iter().any(|row| row.peer == rig.peer && row.moving), "the start there is under way");
             TEST_LINE_PEER.set(None);
         });
     }
