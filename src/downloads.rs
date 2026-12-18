@@ -914,6 +914,25 @@ impl FetchFailure {
     }
 }
 
+/// How long a download's connection may bring nothing before the download ends as one whose
+/// connection was dropped (PD1c): failed, with the words and Retry a dropped one has. Bytes
+/// arriving, however slowly, start it again: never a limit on the whole song. (The tests' is
+/// short: a minute is too long to wait for there.)
+#[cfg(not(test))]
+const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The reason a connection dropped part-way through a song gives (the HTTP library's own
+/// words), so a silent one ends with the same words and Retry.
+const DROPPED: &str = "Peer disconnected";
+
+/// Whether a read failed because nothing came for IDLE.
+fn went_silent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+        || error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()).is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+}
+
 fn whole(bytes: u64, known: u64) -> bool {
     bytes > 0 && (known == 0 || bytes == known)
 }
@@ -965,7 +984,7 @@ fn fetch(
     let temp = dir.join(format!("{stem}.{extension}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
     // Check the destination before asking for audio. An unplugged drive can affect a whole album.
     let mut out = fs::File::create(&temp).map_err(FetchFailure::write)?;
-    let (mut body, length) = match client.open_stream(&url, None) {
+    let (mut body, length) = match client.open_stream_idle(&url, None, IDLE) {
         Ok(stream) => stream,
         Err(e) => {
             drop(out);
@@ -990,6 +1009,8 @@ fn fetch(
                 // Held just short of full until the file is in place.
                 progress.store((bytes * 1000 / expected).min(990) as u32, Ordering::Relaxed);
             }
+            // Silent for IDLE: ended as a dropped connection is, never taken as the end.
+            Err(e) if went_silent(&e) => break Err(FetchFailure::failed(FaultShape::Read, DROPPED)),
             Err(e) => break Err(FetchFailure::failed(FaultShape::Read, e)),
         }
     };
@@ -3553,6 +3574,85 @@ mod tests {
         downloads.failed.push((song("y"), "The disk is full.".into()));
         downloads.failed.push((song("z"), "The disk is full.".into()));
         assert_eq!(downloads.trouble(), "“Z” and 2 other songs couldn't be downloaded. The disk is full.");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1c: a download whose connection goes silent and is never closed, after the answer's
+    /// head or part-way through the song, ends by itself within IDLE, exactly as one whose
+    /// connection is dropped at the same point ends: failed, for the same reason (so the same
+    /// words and Retry), its connection let go, and nothing left in the folder.
+    #[test]
+    fn a_download_on_a_silent_connection_ends_as_a_dropped_one_does() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+        let dir = folder("silent");
+        let size = 300_000usize;
+        let (let_go_tx, let_go) = std::sync::mpsc::channel();
+        let let_go_tx = Arc::new(Mutex::new(let_go_tx));
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {size}\r\n\r\n");
+            let sent = if target.contains("mid") { 100_000 } else { 0 };
+            let _ = stream.write_all(&vec![9u8; sent]);
+            let _ = stream.flush();
+            if target.contains("silent") {
+                // Says nothing more and never closes: only the app's letting go ends this.
+                let mut nothing = [0u8; 64];
+                while matches!(stream.read(&mut nothing), Ok(1..)) {}
+                let _ = let_go_tx.lock().unwrap().send(());
+            }
+        });
+        let client = Client::new(&address, "walker", "p");
+        let song = |id: &str| {
+            let mut song = entry(id, "", size as u64).song;
+            song.size = size as u64;
+            song
+        };
+        for (dropped, silent) in [("dropped-head", "silent-head"), ("dropped-mid", "silent-mid")] {
+            let reason = |result: Result<Fetched, FetchFailure>| match result {
+                Err(FetchFailure::Failed { shape, reason }) => (shape, reason),
+                other => panic!("not failed: {:?}", other.map(|fetched| fetched.entry.file)),
+            };
+            let was = reason(fetch(&client, &dir, &song(dropped), 0, &AtomicU32::default(), &AtomicBool::default()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let began = std::time::Instant::now();
+            let (theirs, folder_, quiet) = (client.clone(), dir.clone(), song(silent));
+            std::thread::spawn(move || {
+                let _ = tx.send(fetch(&theirs, &folder_, &quiet, 0, &AtomicU32::default(), &AtomicBool::default()));
+            });
+            let ended = rx.recv_timeout(IDLE + Duration::from_secs(10)).unwrap_or_else(|_| panic!("{silent}: the download never ended (a dropped one: {was:?})"));
+            assert!(began.elapsed() >= IDLE / 2, "{silent} ended before it was silent for long: {:?}", began.elapsed());
+            assert_eq!(reason(ended), was, "{silent} ends as {dropped} does");
+            let_go.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{silent}: its connection was never let go"));
+            assert!(names(&dir).is_empty(), "{silent}: left {:?}", names(&dir));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1c: a slow download still bringing bytes is never cut, however long the whole song
+    /// takes: here about twice IDLE, a little at a time, and it is kept whole.
+    #[test]
+    fn a_slow_download_still_bringing_bytes_is_kept_whole() {
+        let dir = folder("slow");
+        let body: Arc<Vec<u8>> = Arc::new((0..96_000u32).map(|i| (i % 229) as u8).collect());
+        let pieces = 16u32;
+        let gap = IDLE * 2 / pieces;
+        let theirs = body.clone();
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", theirs.len());
+            for piece in theirs.chunks(theirs.len() / pieces as usize) {
+                let _ = stream.write_all(piece);
+                let _ = stream.flush();
+                std::thread::sleep(gap);
+            }
+        });
+        let client = Client::new(&address, "walker", "p");
+        let mut song = entry("slow", "", body.len() as u64).song;
+        song.size = body.len() as u64;
+        let began = std::time::Instant::now();
+        let fetched = fetch(&client, &dir, &song, 0, &AtomicU32::default(), &AtomicBool::default()).ok().expect("the slow download was cut");
+        assert!(began.elapsed() > IDLE, "it came faster than IDLE: this proves nothing");
+        assert_eq!(fs::read(dir.join(&fetched.entry.file)).unwrap(), *body);
         let _ = fs::remove_dir_all(dir);
     }
 
