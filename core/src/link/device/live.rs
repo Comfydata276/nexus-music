@@ -3078,7 +3078,9 @@ impl LiveDevice {
                     return None;
                 }
                 let peer = LivePeer { line: session.line, place: *place, device: target.device };
-                let want = if Some(peer) == selected { Want::Full } else { Want::Brief };
+                // PH1: a take of music left here waits on a full look at a device not followed.
+                let taking = !steer && target.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere { .. }));
+                let want = if Some(peer) == selected || taking { Want::Full } else { Want::Brief };
                 let ask_at = target.ask_floor(now_ms, ask_at);
                 if !steer {
                     return one_host_look_at(target, want, now_ms).into_iter()
@@ -3584,7 +3586,9 @@ impl LiveDevice {
         if !self.one_host_mode() {
             return self.play_here(nonce, turn);
         }
-        let Some(target) = self.selected_peer() else {
+        // PH1: with nobody the host, the music left here is taken as a host's is.
+        let left = self.selected_peer().is_none().then(|| self.left_music(turn.now_ms, turn.authorized)).flatten();
+        let Some(target) = self.selected_peer().or(left) else {
             self.refuse_missing_selection(None, nonce, true);
             // F16: a host shown but not reachable (held) is named, with the reason kept.
             let Some((device, name)) = self.selection.as_ref().map(|selection| (selection.device, selection.name.clone())) else {
@@ -3604,6 +3608,9 @@ impl LiveDevice {
             return Vec::new();
         }
         self.catch_up(turn);
+        if let Some(side) = self.host.as_mut() {
+            side.left_take = left.map(|_| nonce);
+        }
         let player = self.player_version(turn.player.facts().queue_number);
         let wait_until = Some(turn.now_ms.saturating_add(crate::link::host::HELD_MS));
         self.enqueue(target, PressAction::PlayHere { player, wait_until }, None, nonce, turn)
@@ -4483,6 +4490,25 @@ impl LiveDevice {
         let mut out = Vec::new();
         let Some(pull) = self.pull.take_if(|pull| pull.id == id) else { return out };
         self.catch_up(turn);
+        // PH1: a take of left music loads only while that music is still left here (another
+        // device started meanwhile keeps the turn).
+        if let Some(end) = self.left_take_lost(id.nonce, id.peer.device) {
+            if let Some(side) = self.host.as_mut() {
+                side.left_take = None;
+            }
+            let said = match end {
+                TakeEnd::Elsewhere => Some((words::MOVED_ELSEWHERE.to_owned(), crate::link::notice::Reason::here("moved-elsewhere"))),
+                TakeEnd::HostHere => None,
+                _ => Some((words::cannot_get_playing_queue(&pull.name), crate::link::notice::Reason::here("no-host"))),
+            };
+            if let Some((words, why)) = said {
+                self.say_take_end(pull.take(), None, words, id.peer.device, &pull.name, why, &mut out);
+            }
+            return out;
+        }
+        if let Some(side) = self.host.as_mut().filter(|side| side.left_take == Some(id.nonce)) {
+            side.left_take = None;
+        }
         let before = turn.player.facts().queue_number;
         if !self.authorized(id.peer, turn) || turn.now_ms >= pull.until_ms() {
             let gone = !self.authorized(id.peer, turn);
@@ -5568,7 +5594,7 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
 }
 
 mod one_host;
-pub use one_host::{HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim};
+pub use one_host::{HostRow, HostView, LeftMusic, OfferPlay, OfferTaken, nexus_latest_claim};
 
 #[cfg(test)]
 mod tests;

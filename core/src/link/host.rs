@@ -408,6 +408,11 @@ pub struct Rule {
     /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
     /// claim's hold is measured by.
     clock: u64,
+    /// PH1: the device the newest word that named a host named, on any line of this run: kept
+    /// while later words name nobody, forgotten by a new sign-in. Only this run's words: a
+    /// device started again has heard none (so a restored queue never makes its device the
+    /// one whose music was left).
+    left: Option<DeviceId>,
 }
 
 fn newer(line: LineId, than: LineId) -> bool {
@@ -422,7 +427,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0, left: None }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -435,6 +440,7 @@ impl Rule {
         if self.me.is_some_and(|known| known != me) {
             self.line = None;
             self.dropped = None;
+            self.left = None;
         }
         self.me = Some(me);
     }
@@ -475,6 +481,9 @@ impl Rule {
                     } else {
                         play.naming_ended(now_ms);
                     }
+                }
+                if let (Some(host), Some(_)) = (word.device, word.act) {
+                    self.left = Some(host);
                 }
                 current.newest = Some(word);
                 self.dropped = None;
@@ -952,6 +961,18 @@ impl Rule {
     /// Whether this device may give its music to another (4.7): it is the host.
     pub fn may_give(&self) -> bool {
         matches!(self.authority(), Authority::Host { device, .. } if Some(device) == self.me)
+    }
+
+    /// PH1: whose music was left here (a restart, a quit or a sign-out of the host): the
+    /// device the newest naming word named, while the newest word names nobody. Never this
+    /// device, and none in the car or while this device starts or holds music of its own
+    /// (that is shown, not someone's left music). It changes nothing in who holds the turn
+    /// or where a press goes: it is what the device list offers to take ("This phone").
+    pub fn left_by(&self) -> Option<DeviceId> {
+        if self.car.in_car || self.own_start() || self.authority() != Authority::Nobody {
+            return None;
+        }
+        self.left.filter(|left| Some(*left) != self.me)
     }
 
     /// Stage A's list of devices (3.1): rows other than this device are tappable only when

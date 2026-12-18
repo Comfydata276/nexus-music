@@ -1358,11 +1358,12 @@ impl World {
                 actions.push(FPlayThis(i));
             }
             if let Some(rule) = self.rule(i) {
-                if rule.may_take_from().is_some() {
-                    actions.push(Take(i));
-                }
                 // Only rows the device lists, as the list shows them (3.1).
                 let authorized = self.authorized(i);
+                // PH1: a host to take from, or music left here (nobody the host).
+                if dev.device.may_take_here(self.now, &authorized).is_some() {
+                    actions.push(Take(i));
+                }
                 let rows = dev.device.host_view(self.now, &authorized).map(|view| view.play_on).unwrap_or_default();
                 for j in (0..count).filter(|j| *j != i) {
                     let listed = self.peer_of(i, j).is_some_and(|peer| rows.iter().any(|row| row.peer == peer && row.tappable));
@@ -1707,8 +1708,10 @@ impl World {
                     self.cancel();
                 }
                 self.c52_take(i);
-                // The PC takes as the Windows app does, with one bounded wait (F16).
-                if self.devs[i].place.kind == DeviceKind::Pc {
+                // The PC takes as the Windows app does, with one bounded wait (F16); music left
+                // here is taken so by either app (PH1).
+                let left = host.is_none();
+                if self.devs[i].place.kind == DeviceKind::Pc || left {
                     self.bounded_takes.insert(nonce);
                     self.call(i, |device, turn| device.play_here_with_bounded_wait(nonce, turn));
                 } else {

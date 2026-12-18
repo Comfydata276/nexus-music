@@ -852,3 +852,92 @@ fn c62_a_naming_repeated_counts_from_its_first_word() {
     hear(&mut rule, line(1), word(5, Some((TABLET, 5)), 2), 3_100);
     assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
 }
+
+/// PH1: whose music was left when the server names nobody. A table: the words heard (and
+/// what this device did), then the device `left_by` names. The device the newest naming word
+/// named is remembered while later words name nobody; this device, a device in the car, a
+/// device starting its own music and a rule made after a restart remember nobody.
+#[test]
+fn ph1_left_by_names_the_host_the_words_left() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// The server's next word on line 1: its host (device, activation) or nobody.
+        Word(Option<(u64, u64)>),
+        /// Line 1 closes; line 2 opens with the given first word.
+        NewLine(Option<(u64, u64)>),
+        /// Line 1 closes and no new line has spoken yet.
+        Closed,
+        /// The car connects.
+        Car,
+        /// A start pressed here (sounding).
+        StartHere,
+        /// The line says this is another device now (a new sign-in).
+        Renamed,
+    }
+    use Step::*;
+    let table: &[(&str, &[Step], Option<u64>)] = &[
+        ("nobody from the start", &[], None),
+        ("the PC is the host", &[Word(Some((PC, 5)))], None),
+        ("the PC was the host, then nobody", &[Word(Some((PC, 5))), Word(None)], Some(PC)),
+        ("nobody repeated keeps it", &[Word(Some((PC, 5))), Word(None), Word(None)], Some(PC)),
+        ("the newest naming word wins", &[Word(Some((PC, 5))), Word(Some((TABLET, 6))), Word(None)], Some(TABLET)),
+        ("this device was the host", &[Word(Some((PC, 5))), Word(Some((ME, 7))), Word(None)], None),
+        ("named again: no offer while it is", &[Word(Some((PC, 5))), Word(None), Word(Some((TABLET, 6)))], None),
+        ("own line down: not judged yet", &[Word(Some((PC, 5))), Word(None), Closed], None),
+        ("kept across a new line", &[Word(Some((PC, 5))), Word(None), NewLine(None)], Some(PC)),
+        ("kept when the line drops while the PC hosts", &[Word(Some((PC, 5))), NewLine(None)], Some(PC)),
+        ("in the car", &[Word(Some((PC, 5))), Word(None), Car], None),
+        ("starting its own music", &[Word(Some((PC, 5))), Word(None), StartHere], None),
+        ("a new sign-in forgets", &[Word(Some((PC, 5))), Word(None), Renamed], None),
+    ];
+    for (name, steps, expected) in table {
+        let mut rule = judged();
+        let mut n = 1;
+        let mut on = line(1);
+        let mut now = 1_000;
+        for step in *steps {
+            n += 1;
+            now += 1_000;
+            match *step {
+                Word(host) => hear(&mut rule, on, word(n, host, 0), now),
+                NewLine(host) => {
+                    rule.heard(Heard::Closed(on), now);
+                    on = line(on.line_generation + 1);
+                    rule.heard(Heard::Ready(on), now);
+                    hear(&mut rule, on, word(1, host, 0), now);
+                }
+                Closed => rule.heard(Heard::Closed(on), now),
+                Car => rule.car(true, now),
+                StartHere => {
+                    rule.activate(act(9), now, true, false);
+                    rule.sounding(true);
+                }
+                Renamed => {
+                    rule.named(dev(7));
+                    on = line(on.line_generation + 1);
+                    rule.heard(Heard::Ready(on), now);
+                    hear(&mut rule, on, word(1, None, 0), now);
+                }
+            }
+        }
+        assert_eq!(rule.left_by(), expected.map(dev), "{name}");
+    }
+}
+
+/// PH1: a device started again (a new rule) has heard no naming word, so it offers nobody's
+/// music, whatever the line says now; the other device, which heard the words, does.
+#[test]
+fn ph1_a_restarted_device_remembers_nobody() {
+    let mut phone = judged();
+    hear(&mut phone, line(1), word(2, Some((PC, 5)), 0), 1_000);
+    hear(&mut phone, line(1), word(3, None, 0), 2_000);
+    let restarted = judged();
+    assert_eq!(phone.left_by(), Some(dev(PC)));
+    assert_eq!(restarted.left_by(), None);
+    // Left music changes nothing else: nobody is the host, a press here plays here.
+    assert_eq!(phone.authority(), Authority::Nobody);
+    assert_eq!(phone.shown(), Shown::Nobody);
+    assert_eq!(phone.may_take_from(), None);
+    assert!(phone.may_pick());
+    assert_eq!(phone.route(Pressed::Transport), Route::Here);
+}

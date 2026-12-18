@@ -1814,7 +1814,8 @@ export component HostConnectPanel inherits Rectangle {
 
                     top := VerticalLayout {
                         padding: 4px;
-                        if Linked.host-name != "": HostRowView {
+                        // PH1: or music left here (nobody the host), which core gives as the top row.
+                        if Linked.host-name != "" || (!Linked.host-here && Linked.playing-on.name != ""): HostRowView {
                             device: Linked.playing-on;
                             top: true;
                         }
@@ -1828,7 +1829,7 @@ export component HostConnectPanel inherits Rectangle {
                             };
                             top: true;
                         }
-                        if Linked.host-name == "" && !Linked.host-here: VerticalLayout {
+                        if Linked.host-name == "" && !Linked.host-here && Linked.playing-on.name == "": VerticalLayout {
                             padding: 8px;
                             spacing: 2px;
                             Text {

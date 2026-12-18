@@ -1660,7 +1660,9 @@ impl Controller {
                 .map(|full| (
                     full.confirmed_playing,
                     full.player.full.now.as_ref().map_or(("", ""), |song| (song.title.as_str(), song.artist.as_str())),
-                )));
+                )))
+            // PH1: music left here (nobody the host) shows its paused song as a host's does.
+            .or_else(|| view.left.as_ref().map(|left| (false, (left.title.as_str(), left.artist.as_str()))));
         let (playing, song) = reported.map_or((false, None), |(playing, song)| (playing, Some(song)));
         playing_on.about = host_row_about(true, view.dim, view.press_waiting.show_words, playing, song).into();
         let at_top = |id| matches!(view.shown, Shown::There { device, .. } | Shown::Held { device } if device.get() == id);
@@ -1999,7 +2001,8 @@ fn host_lines(view: &HostView, taking: bool) -> HostLines {
         dimmed: view.dim,
         nothing_playing: view.nothing_playing.clone(),
         plays_here: view.plays_here.clone(),
-        here_tappable: view.host_name.is_some(),
+        // A host to take from, or music left here to take (PH1).
+        here_tappable: view.host_name.is_some() || view.left.is_some(),
         here_moving: taking,
         trouble: view.trouble.clone(),
         offer: view.offer.clone(),
@@ -2836,7 +2839,26 @@ mod tests {
             playing_on: Some(core_row("Study PC", 2, false)), nothing_playing: String::new(), plays_here: String::new(),
             play_on: vec![core_row("Tablet", 3, true)], not_here: Vec::new(), trouble: "Study PC isn't answering.".into(),
             offer: "Play on this computer".into(), offer_play: None, settings: String::new(), host_player: None, press_waiting: Default::default(),
+            left: None,
         }
+    }
+
+    /// PH1: nobody is the host and core offers the phone's restored queue: "This computer" can
+    /// be clicked to take it; nothing else on the screen changes (no host, no device line).
+    #[test]
+    fn this_computer_takes_music_left_here() {
+        let phone = core_row("Pixel", 2, false);
+        let mut left = view(Shown::Nobody, "", false);
+        left.host_name = None;
+        left.trouble = String::new();
+        left.offer = String::new();
+        left.left = Some(nexus_core::link::device::LeftMusic { peer: phone.peer, title: "Glass Harbour".into(), artist: "Wren".into() });
+        let lines = host_lines(&left, false);
+        assert!(lines.here_tappable);
+        assert_eq!((lines.host_name.as_str(), lines.host_here, lines.device_line.as_str()), ("", false, ""));
+        // Nobody the host and nothing left: as today, "This computer" has nothing to take.
+        left.left = None;
+        assert!(!host_lines(&left, false).here_tappable);
     }
 
     #[test]
@@ -4861,6 +4883,7 @@ mod tests {
                 settings: String::new(),
                 host_player: None,
                 press_waiting: Default::default(),
+                left: None,
             };
 
             // 1. PC host playing and paused: "This computer" is top (Slint formats Player.track),
@@ -4919,6 +4942,21 @@ mod tests {
             assert!(!linked.get_host_here() && linked.get_host_name().is_empty());
             assert_eq!(linked.get_nothing_playing().as_str(), words::NOTHING_PLAYING);
             assert_eq!(play_on_abouts(&linked), vec![("Pocket".into(), String::new()), ("Study PC".into(), String::new())]);
+
+            // 4b. PH1: nobody is the host and core offers the phone's restored queue: its row is at
+            //     the top with its paused song, "This computer" can take it, and no host is named.
+            let mut v = base_view(Shown::Nobody, None, false);
+            v.nothing_playing = String::new();
+            v.plays_here = String::new();
+            v.playing_on = Some(phone.clone());
+            v.play_on = vec![other_pc.clone()];
+            v.left = Some(nexus_core::link::device::LeftMusic { peer: phone.peer, title: "Harbour Lights".into(), artist: "Wren".into() });
+            ctl.show_host(Some(&v), None, false, &roster, &kinds, &no_detail);
+            assert!(!linked.get_host_here() && linked.get_host_name().is_empty() && linked.get_device_line().is_empty());
+            assert_eq!(linked.get_playing_on().name.as_str(), "Pocket");
+            assert_eq!(linked.get_playing_on().about.as_str(), "Paused · Harbour Lights — Wren");
+            assert!(linked.get_here_tappable());
+            assert_eq!(play_on_abouts(&linked), vec![("Study PC".into(), String::new())]);
 
             // 5. Host known, song not yet known (no summary/full, or empty title): bare, never "No song reported".
             let mut v = base_view(Shown::There { device: phone.peer.device, car: false }, Some("Pocket"), false);
@@ -5004,6 +5042,7 @@ mod tests {
                 settings: String::new(),
                 host_player: None,
                 press_waiting: Default::default(),
+                left: None,
             };
 
             for (width, height) in [(1143u32, 746u32), (820u32, 560u32)] {
@@ -5541,8 +5580,18 @@ impl Controller {
             Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce|
                 device.play_here_with_bounded_wait(nonce, turn)),
             Goes::Nowhere => self.link_host_blocked(PLAY_HERE),
+            // PH1: nobody is the host, and core offers music left here: taken as a host's is.
+            Goes::Here if self.link_left_music() => self.link_user_host_press(PLAY_HERE, |device, turn, nonce|
+                device.play_here_with_bounded_wait(nonce, turn)),
             Goes::Here => self.say_host_press(format!("{PLAY_HERE} wasn’t sent. No other host was available here.")),
         }
+    }
+
+    /// PH1: core offers music left here to take (nobody is the host).
+    fn link_left_music(&self) -> bool {
+        self.link.device.as_ref().and_then(|device| device.try_borrow().ok()
+            .and_then(|device| device.host_view(crate::nexus::link_now_ms(), &authorized)))
+            .is_some_and(|view| view.left.is_some())
     }
 
     fn link_host_blocked(self: &Rc<Self>, name: &str) {

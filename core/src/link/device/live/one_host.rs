@@ -62,6 +62,9 @@ pub(super) struct HostSide {
     /// after `TROUBLE_MS` though the press is still out (C36, review MUST 2). A late answer still
     /// replaces them. The last few; nonces are never reused.
     pub(super) no_answer_said: std::cell::RefCell<VecDeque<Nonce>>,
+    /// PH1: the press of a take of left music (nobody the host) under way: it loads only while
+    /// that music is still left here.
+    pub(super) left_take: Option<Nonce>,
 }
 
 /// How many presses told "isn't answering" are remembered (C36): far more than can be out.
@@ -161,6 +164,19 @@ pub struct HostView {
     /// while the view is held, after the host's place has left the roster (W20 walk 2).
     pub host_player: Option<RemoteView>,
     pub press_waiting: PressWaiting,
+    /// PH1: nobody is the host and this is the device whose music was left here (its host
+    /// closed and started again, quit or signed out): its row is `playing_on`, and "This
+    /// phone" / "This computer" takes its queue as a take from a paused host does. None
+    /// otherwise.
+    pub left: Option<LeftMusic>,
+}
+
+/// PH1: music left here, as the apps draw it at the top of the list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LeftMusic {
+    pub peer: LivePeer,
+    pub title: String,
+    pub artist: String,
 }
 
 /// A fixed mixing function: a new number from the run's random seed for each activation.
@@ -177,7 +193,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, no_answer_said: Default::default() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, no_answer_said: Default::default(), left_take: None });
         device
     }
 
@@ -562,6 +578,20 @@ impl LiveDevice {
             // kept for the held time (Part 3), as a view to show, not a peer to press.
             None if wanted.is_some_and(|device| self.selection.as_ref().is_some_and(|selection| selection.device == device)) => {}
             None => self.selection = None,
+        }
+        // PH1: a take of left music waits only while that music is still left here; ended as
+        // a take waiting for a host is when the music goes elsewhere.
+        let left = self.host_rule().and_then(HostRule::left_by);
+        let left_end = self.host_rule().map(Self::left_take_end);
+        let selected = self.selected_peer();
+        if let (Some(end), Some(session)) = (left_end, self.session.as_mut()) {
+            let line = session.line;
+            for (place, peer) in &mut session.peers {
+                let target = LivePeer { line, place: *place, device: peer.device };
+                if Some(target) != selected && Some(peer.device) != left {
+                    peer.end_takes(target, end, &mut self.press_outcomes);
+                }
+            }
         }
         self.release_unselected();
     }
@@ -989,7 +1019,10 @@ impl LiveDevice {
         };
         let host_name = shown_host.and_then(name_of);
         let may_pick = rule.may_pick();
-        let nobody = matches!(rule.authority(), Authority::Nobody | Authority::Unknown) && shown != Shown::Here;
+        // PH1: music left here is offered as the host's is, at the top of the list.
+        let left = self.left_heard(now_ms, authorized)
+            .map(|(peer, state)| LeftMusic { peer, title: state.title.clone(), artist: state.artist.clone() });
+        let nobody = matches!(rule.authority(), Authority::Nobody | Authority::Unknown) && shown != Shown::Here && left.is_none();
         let mut playing_on = None;
         let mut play_on = Vec::new();
         let mut not_here = Vec::new();
@@ -1014,6 +1047,8 @@ impl LiveDevice {
                 let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, moving, update };
                 if host == Some(peer.device) {
                     playing_on = Some(row);
+                } else if left.as_ref().is_some_and(|left| left.peer == id) {
+                    playing_on = Some(HostRow { tappable: may_pick && same, ..row });
                 } else if live {
                     play_on.push(HostRow { tappable: may_pick && same, ..row });
                 } else {
@@ -1075,7 +1110,57 @@ impl LiveDevice {
             },
             host_player,
             press_waiting,
+            left,
         })
+    }
+
+    /// PH1: the music a take here would take while nobody is the host: the device whose music
+    /// was left here (`Rule::left_by`), live, heard lately with a queue it is not playing,
+    /// speaking as this device does. A restored device that is empty, playing, busy or gone
+    /// offers nothing.
+    pub(super) fn left_music(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<LivePeer> {
+        self.left_heard(now_ms, authorized).map(|(peer, _)| peer)
+    }
+
+    fn left_heard(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(LivePeer, &LiveState)> {
+        let rule = self.host_rule().filter(|rule| rule.judging() != Judging::No)?;
+        let device = rule.left_by()?;
+        let session = self.session.as_ref()?;
+        let (place, peer) = session.peers.iter().find(|(_, peer)| peer.device == device)?;
+        let id = LivePeer { line: session.line, place: *place, device };
+        let heard = peer.state.as_ref().filter(|heard| authorized(id, now_ms) && heard.fresh(now_ms))?;
+        let state = &heard.state;
+        (state.speaks == self.speaks() && !state.busy && !state.playing && state.intends != Some(true)
+            && state.steering.is_empty() && !state.title.trim().is_empty())
+            .then_some((id, state))
+    }
+
+    /// The device "This phone" / "This computer" would take the music from now: the host
+    /// another device is (cases a, b, d), or the device whose music was left here (PH1).
+    pub fn may_take_here(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<DeviceId> {
+        self.host_rule()?.may_take_from().or_else(|| self.left_music(now_ms, authorized).map(|peer| peer.device))
+    }
+
+    /// PH1: whether a take of left music may still load: the music it was pressed for is still
+    /// left here, or its device has become the host (a take from a host, as case a). Else the
+    /// end to say, as a take waiting for a host that changed says it.
+    pub(super) fn left_take_lost(&self, nonce: Nonce, from: DeviceId) -> Option<TakeEnd> {
+        let side = self.host.as_ref()?;
+        let rule = side.rule.as_ref()?;
+        if side.left_take != Some(nonce) || rule.left_by() == Some(from) || rule.may_take_from() == Some(from) {
+            return None;
+        }
+        Some(Self::left_take_end(rule))
+    }
+
+    fn left_take_end(rule: &HostRule) -> TakeEnd {
+        match rule.shown() {
+            Shown::There { .. } | Shown::Held { .. } => TakeEnd::Elsewhere,
+            Shown::Here => TakeEnd::HostHere,
+            // Started here meanwhile (not yet named): the take is replaced by that.
+            Shown::Nobody if rule.state().claims() || rule.state().sounding => TakeEnd::HostHere,
+            Shown::Nobody => TakeEnd::NoHost,
+        }
     }
 
     fn host_display(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(&Peer, &DisplayState)> {

@@ -84,4 +84,4 @@ pub fn known(library: &dyn Library, ids: &[String], start: usize, queued: usize)
 mod tests;
 
 mod live;
-pub use live::{AskId, HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressFailure, PressRefusalReason, PressResult, PressWaiting, SummaryAim, RemotePlayerFacts, ScopedRefusal, SteeringFullDelay, SteeringSummary, SummaryOverFull, nexus_peer_authority, ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};
+pub use live::{AskId, HostRow, HostView, LeftMusic, OfferPlay, OfferTaken, nexus_latest_claim, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressFailure, PressRefusalReason, PressResult, PressWaiting, SummaryAim, RemotePlayerFacts, ScopedRefusal, SteeringFullDelay, SteeringSummary, SummaryOverFull, nexus_peer_authority, ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};

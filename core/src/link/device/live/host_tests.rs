@@ -12,6 +12,9 @@ mod ask_rate_tests;
 
 #[path = "chain_start_tests.rs"]
 mod chain_start_tests;
+
+#[path = "left_music_tests.rs"]
+mod left_music_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
@@ -62,6 +65,8 @@ struct Player {
     next_starts: bool,
     /// Nothing in the player.
     empty: bool,
+    /// The title its brief state says (PH1: an empty queue says none).
+    title: &'static str,
     /// The player finishes a stop later (`Moved` hands it over and returns).
     async_stop: bool,
     /// A remote Play could start it now (the phone in the background: no).
@@ -84,6 +89,7 @@ impl Player {
             refuse_stop: false,
             next_starts: false,
             empty: false,
+            title: "North Arcade",
             async_stop: false,
             can_start: true,
             current_id: "hill",
@@ -107,7 +113,7 @@ impl LivePlayer for Player {
     fn catch_up(&mut self) -> bool { false }
     fn facts(&self) -> LiveFacts { self.facts }
     fn brief(&self) -> Brief {
-        Brief { playing: self.facts.playing, title: "North Arcade".into(), artist: "Pine Atlas".into() }
+        Brief { playing: self.facts.playing, title: self.title.into(), artist: "Pine Atlas".into() }
     }
     fn full(&self) -> Full {
         if let Some(at) = self.transport_cursor {
