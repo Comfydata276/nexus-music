@@ -934,7 +934,10 @@ export component Segmented inherits Rectangle {
 
         for name[index] in root.options: Rectangle {
             property <bool> on: index == root.selected;
-            width: caption.preferred-width + 26px;
+            // As wide as the caption at its chosen (heavier) weight, chosen or not, so the
+            // control keeps its size whichever option is chosen ("High" is a pixel wider
+            // chosen: O2).
+            width: max(caption.preferred-width, chosen-width.preferred-width) + 26px;
             border-radius: 15px;
             background: self.on ? Theme.text : touch.has-hover ? Theme.press : transparent;
             animate background { duration: 120ms; }
@@ -948,6 +951,15 @@ export component Segmented inherits Rectangle {
             touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.chosen(index); }
+            }
+
+            // (Measures only: never drawn.)
+            chosen-width := Text {
+                visible: false;
+                text: name;
+                font-size: 13px;
+                font-weight: 600;
+                accessible-role: none;
             }
 
             caption := Text {
