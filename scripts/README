@@ -1,0 +1,34 @@
+scripts/  ·  what each script is for (the full story is at the top of each script)
+
+gate              every check a Windows commit passes before it is merged, in one build turn,
+                  with a verdict and a receipt (NEXUS_SLICE=<slice> scripts/gate; --help).
+gate_results.py   reads a gate run's logs: the verdict and the receipt.
+gate_finalize.py, gate-observe, gate_uncaught.py
+                  the uncaught-panic check bound to the receipt.
+test_gate.py, test_gate_panics.py
+                  the gate's own tests, against stand-in steps (python3 -I scripts/test_gate.py).
+check, dx         the borrow audit and locked build; the build container.
+release, release-beta, package-windows, test_release*.py
+                  releases and their tests.
+borrow-audit.py   the borrow audit scripts/check runs.
+
+The server step of the gate (G1, 18 Dec 2026)
+  The full gate runs the server's tests (cargo test --locked --manifest-path server/Cargo.toml)
+  after the workspace tests, in the same build turn and under the same lock, when the commit
+  changes production code under server/ or core/ since the line. "The line" is
+  origin/t3/nexus-step4 as last fetched; the commit is compared from where it left the line
+  (merge-base) to the commit itself. Test files (a crate's tests/ and benches/ folders, and
+  modules declared under #[cfg(test)]) do not count; anything unsure does.
+
+  The rule is not in this repository: the gate asks the lead's tools
+  (~/.cache/nexus-music-android/tools/bin/nexus-prodpaths), the same code lead-merge uses, so
+  the two cannot drift. If that script is missing or fails, if the line ref is missing, or if it
+  is stale (the local t3/nexus-step4 has commits it does not), the server tests run.
+
+  Otherwise the step is "not needed" and the verdict says why, in a line of its own (deciding
+  takes well under a second). A failed server test fails the gate; it is never retried.
+
+  The receipt then says server.suite=ran or server.suite=not-needed, and when it ran also
+  server.passed, server.failed, server.ignored, server.seconds and server.base (the line commit
+  compared against, or none). lead-merge takes a passed run in place of running the suite again
+  when that base is the line's HEAD, or behind it with no production change on the line since.

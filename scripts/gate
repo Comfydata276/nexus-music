@@ -13,6 +13,14 @@
 #   locked     scripts/check --locked: the borrow audit, then the app's locked build
 #   workspace  scripts/dx cargo test --locked --workspace --no-fail-fast
 #              Recheck uses up to four workers, or one with NEXUS_RECHECK_SERIAL=1
+#   server     scripts/dx cargo test --locked --manifest-path server/Cargo.toml, only when this
+#              commit changes production code under server/ or core/ since the line
+#              (merge-base with origin/t3/nexus-step4 as last fetched), by lead-merge's own rule
+#              (~/.cache/nexus-music-android/tools/bin/nexus-prodpaths). Otherwise "not needed",
+#              with the reason. It runs when the line ref is missing or stale, or the rule cannot
+#              answer. The receipt says server.suite=ran|not-needed and, when it ran,
+#              server.passed/failed/ignored/seconds and server.base (the line commit compared
+#              against, or none); lead-merge takes that run instead of running the suite again
 #   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
 #   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
 #              and three devices), built with [profile.harness]; it must report every run.
@@ -64,6 +72,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="${NEXUS_GATE_ROOT:-$(cd "$here/.." && pwd)}"
 cd "$root" || exit 2
 cache="$HOME/.cache/nexus-music-android"
+tools="$cache/tools"
 gates="${NEXUS_GATE_DIR:-$cache/gates}"
 one_gate="$gates/one-gate.lock"
 unit_lock="$gates/one-gate.unit.lock"
@@ -236,9 +245,24 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
         the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture
     echo "$2" > "$run/$1.runs"
   }
+  server() { # the server suite, when the commit differs from the line in production code under
+    # server/ or core/ (the one rule, shared with lead-merge: $tools/bin/nexus-prodpaths). When
+    # the answer is unsure (the script missing or failing), it runs.
+    local t0 out
+    t0=$(date +%s%N)
+    if out="$(env -u NEXUS_TOOLS_CONFIG python3 -I "$tools/bin/nexus-prodpaths" gate "$root" "$commit" 2>"$run/server.decide.err")" \
+        && grep -qxE 'suite=(run|not-needed)' <<<"$out" && grep -qxE 'base=(none|[0-9a-f]{40})' <<<"$out"; then :
+    else
+      out="suite=run"$'\n'"base=none"$'\n'"why=could not decide ($tools/bin/nexus-prodpaths: $(head -c 160 "$run/server.decide.err" | tr '\n' ' ')): the suite runs"
+    fi
+    printf '%s\ndecided_ms=%s\n' "$out" "$(( ($(date +%s%N) - t0) / 1000000 ))" > "$run/server.decision"
+    grep -qx 'suite=run' <<<"$out" || return 0
+    step server -- "$dx" cargo test --locked --manifest-path server/Cargo.toml
+  }
   if [ "$mode" = full ]; then
     if step locked LINES_MAX=1000000 -- scripts/check --locked; then
       step workspace -- "$dx" cargo test --locked --workspace --no-fail-fast
+      server
       step msvc -- "$dx" cargo xwin check --release --locked --target x86_64-pc-windows-msvc
       harness harness 20000
       step release -- python3 -I -B -m unittest discover -s scripts -p 'test_release*.py' -v

@@ -24,6 +24,10 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The one rule for "production code under server/ or core/" lives in the lead's tools (G1). The
+# tests use the real one, so the gate and lead-merge are tested against the same table of cases.
+TOOLS = os.path.join(os.path.expanduser("~"), ".cache", "nexus-music-android", "tools")
+LINE_REF = "refs/remotes/origin/t3/nexus-step4"
 
 FAKE_DX = r'''#!/usr/bin/env bash
 # Stand-in for scripts/dx: says what cargo would, as the scenario file tells it.
@@ -33,6 +37,7 @@ args=" $* "
 case "$args" in
   *" check-locked "*) step=locked ;;
   *" xwin check "*) step=msvc ;;
+  *" cargo test --locked --manifest-path server/Cargo.toml ") step=server ;;
   *" --profile harness "*) step=harness ;;
   *" cargo test "*" -- "*) step=named ;;
   *" cargo test "*) step=workspace ;;
@@ -66,6 +71,18 @@ case "$step:$how" in
   workspace:pass|named:pass)
     echo "test result: ok. 1471 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 9.1s"
     echo "test result: ok. 402 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.2s" ;;
+  server:pass)
+    echo "test result: ok. 671 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 380.2s"
+    echo "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.0s" ;;
+  server:fail)
+    echo "test requests::way_back_tests::s19f_looks_once ... FAILED"
+    echo "test result: FAILED. 682 passed; 1 failed; 16 ignored; 0 measured; 0 filtered out; finished in 380.2s"
+    echo "error: test failed, to rerun pass \`--lib\`"; exit 101 ;;
+  server:lie)
+    echo "test requests::way_back_tests::s19f_looks_once ... FAILED"
+    echo "test result: FAILED. 682 passed; 1 failed; 16 ignored; 0 measured; 0 filtered out; finished in 380.2s" ;;
+  server:zero)
+    echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.0s" ;;
   workspace:fail|named:fail)
     echo "test link::device::live::press_tests::a_press_is_kept ... FAILED"
     echo "test link::host::tests::the_judge_waits ... FAILED"
@@ -158,6 +175,18 @@ class Gate(unittest.TestCase):
         self.write(os.path.join(self.tree, "scripts", "check"), FAKE_CHECK)
         self.write(os.path.join(self.tree, "scripts", "test_release_standin.py"), FAKE_RELEASE_TESTS)
         self.write(os.path.join(self.tree, ".gitignore"), "/target\n")
+        # A little of the real layout for the server step: a core module with tests beside it,
+        # and the server.
+        for rel, text in (("core/src/lib.rs", "pub fn a() {}\n#[cfg(test)]\nmod tests;\n"),
+                          ("core/src/tests.rs", "#[test]\nfn t() {}\n"),
+                          ("server/src/main.rs", "fn main() {}\n"),
+                          ("server/tests/journal.rs", "#[test]\nfn j() {}\n")):
+            os.makedirs(os.path.dirname(os.path.join(self.tree, rel)), exist_ok=True)
+            self.write(os.path.join(self.tree, rel), text)
+        if not os.path.isfile(os.path.join(TOOLS, "bin", "nexus-prodpaths")):
+            raise AssertionError(f"these tests need the lead's tools at {TOOLS} (bin/nexus-prodpaths)")
+        os.makedirs(os.path.join(self.home, ".cache", "nexus-music-android"))
+        os.symlink(TOOLS, os.path.join(self.home, ".cache", "nexus-music-android", "tools"))
         self.turn = os.path.join(self.bin, "build-turn")
         self.write(self.turn, FAKE_TURN)
         self.write(os.path.join(self.bin, "docker"), FAKE_DOCKER)
@@ -167,6 +196,9 @@ class Gate(unittest.TestCase):
         subprocess.run(git + ["commit", "-qm", "stand-in tree"], check=True)
         self.commit = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], check=True,
                                      capture_output=True, text=True).stdout.strip()
+        # The line, as last fetched: this first commit.
+        subprocess.run(["git", "-C", self.tree, "update-ref", LINE_REF, self.commit], check=True)
+        self.line = self.commit
         self.scenario()
 
     def tearDown(self):
@@ -250,12 +282,15 @@ class FullGate(Gate):
             self.assertIn("uncaught.count=0\n", f.readlines())
         for step in ("locked", "workspace", "msvc", "harness", "release"):
             self.assertRegex(out, rf"\n  {step} +passed ")
+        self.assertRegex(out, r"\n  server +not needed +no production change under server/ or core/ since "
+                         + self.line[:12] + r" \(decided in \d+ ms\)\n")
         self.assertIn("1873 passed, 0 failed, 2 ignored", out)
         self.assertIn("2 tests of the release scripts", out)
         self.assertNotIn("SKIPPED", out)
         self.assertIn("40000 of 40000 runs, compile 1m05s, runs 2m31s", out)
         r = self.receipt()
         self.assertEqual((r["repo"], r["commit"], r["mode"], r["verdict"]), ("windows", self.commit, "full", "PASS"))
+        self.assertEqual({k: v for k, v in r.items() if "server" in k}, {"server.suite": "not-needed"})
         self.assertIsNone(self.receipt("round"))
         calls = self.calls()
         self.assertEqual(calls[0], "check-locked --locked")
@@ -330,7 +365,8 @@ class FullGate(Gate):
         rc, out, _ = self.gate()
         self.assertFailedNotPassed(rc, out)
         self.assertIn("error[E0425]", out)
-        self.assertEqual(out.count("not run (the locked build failed)"), 4, out)
+        self.assertEqual(out.count("not run (the locked build failed)"), 5, out)
+        self.assertNotIn("server.", "".join(self.receipt()), "no server line for a gate that never decided")
         self.assertEqual(len(self.calls()), 1)
 
     def test_a_hung_step_is_stopped_at_its_time_limit(self):
@@ -397,7 +433,7 @@ class FullGate(Gate):
         # build-turn names its own process in the holder file; here that is this test runner,
         # an ancestor of the gate, as build-turn would be.
         holder = os.path.join(self.home, ".cache", "nexus-music-android", "build-turn.holder")
-        os.makedirs(os.path.dirname(holder))
+        os.makedirs(os.path.dirname(holder), exist_ok=True)  # (the tools link made it)
         with open(holder, "w") as f:
             f.write(f"2026-12-06T12:00:00+10:00 pid {os.getpid()}: scripts/gate\n")
         rc, _, err = self.gate()
@@ -414,7 +450,122 @@ class FullGate(Gate):
         self.write(self.turn, "#!/usr/bin/env bash\nexit 1\n")
         rc, out, _ = self.gate()
         self.assertFailedNotPassed(rc, out)
-        self.assertEqual(out.count("NOT RUN (the gate stopped early"), 5, out)
+        self.assertEqual(out.count("NOT RUN (the gate stopped early"), 6, out)
+
+
+class ServerStep(Gate):
+    """G1: the server suite runs inside the gate when the commit changes production code under
+    server/ or core/ since the line, by lead-merge's own rule; otherwise it is not needed."""
+
+    def change(self, files, msg="change"):
+        for rel, text in files.items():
+            path = os.path.join(self.tree, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        git = ["git", "-C", self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(git + ["add", "-A"], check=True)
+        subprocess.run(git + ["commit", "-qm", msg], check=True)
+        self.commit = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], check=True,
+                                     capture_output=True, text=True).stdout.strip()
+
+    def server_lines(self):
+        return {k: v for k, v in self.receipt().items() if k.startswith("server.")}
+
+    def server_calls(self):
+        return [c for c in self.calls() if "--manifest-path server/Cargo.toml" in c]
+
+    def assertRan(self, out, base):
+        self.assertEqual(self.server_calls(), ["cargo test --locked --manifest-path server/Cargo.toml"])
+        lines = self.server_lines()
+        self.assertEqual(set(lines), {"server.suite", "server.passed", "server.failed", "server.ignored",
+                                      "server.seconds", "server.base"}, lines)
+        self.assertEqual(lines["server.suite"], "ran")
+        self.assertRegex(lines["server.seconds"], r"^\d+$")
+        self.assertEqual(lines["server.base"], base)
+        self.assertRegex(out, r"\n  server +(passed|FAILED) ")
+        self.assertNotIn("step.server", "".join(self.receipt()))
+        return lines
+
+    def assertNotNeeded(self, out):
+        self.assertEqual(self.server_calls(), [])
+        self.assertEqual(self.server_lines(), {"server.suite": "not-needed"})
+        self.assertRegex(out, r"\n  server +not needed +no production change")
+
+    def test_ran(self):
+        self.change({"core/src/lib.rs": "pub fn a() { 1; }\n#[cfg(test)]\nmod tests;\n"})
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        lines = self.assertRan(out, self.line)
+        self.assertEqual((lines["server.passed"], lines["server.failed"], lines["server.ignored"]), ("683", "0", "16"))
+        self.assertIn("server suite: 683 passed, 0 failed, 16 ignored", out)
+        self.assertIn("1 production path(s) under server/ or core/ since", out)
+        self.assertEqual(self.receipt()["verdict"], "PASS")
+        calls = self.calls()
+        self.assertEqual(calls.index("cargo test --locked --manifest-path server/Cargo.toml"), 2,
+                         "the server suite runs after the workspace tests, in the same turn")
+        with open(os.path.join(self.home, "turns.log")) as f:
+            self.assertEqual(f.read(), "turn rust\n", "no second build turn for the server suite")
+
+    def test_not_needed(self):
+        self.change({"scripts/notes.txt": "only scripts\n", "src/app.rs": "fn app() {}\n"})
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotNeeded(out)
+
+    def test_failed(self):
+        self.change({"server/src/main.rs": "fn main() { 2; }\n"})
+        for how in ("fail", "lie", "zero"):
+            with self.subTest(how=how):
+                self.scenario(server=how)
+                rc, out, _ = self.gate()
+                self.assertFailedNotPassed(rc, out)
+                self.assertRegex(out, r"\n  server +FAILED ")
+                lines = self.server_lines()
+                self.assertEqual(lines["server.suite"], "ran")
+                if how != "zero":
+                    self.assertEqual(lines["server.failed"], "1")
+                    self.assertIn("requests::way_back_tests::s19f_looks_once", out)
+                time.sleep(1.1)  # run folders are named to the second
+        self.assertEqual(len(self.server_calls()), 3, "one run a gate: never a retry")
+
+    def test_a_tests_only_diff(self):
+        self.change({"core/src/tests.rs": "#[test]\nfn t2() {}\n", "server/tests/journal.rs": "#[test]\nfn j2() {}\n"})
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotNeeded(out)
+        self.assertIn("; 2 test file(s)", out)
+
+    def test_a_diff_that_touches_both(self):
+        self.change({"core/src/tests.rs": "#[test]\nfn t3() {}\n", "server/src/main.rs": "fn main() { 3; }\n"})
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRan(out, self.line)
+        self.assertIn("first server/src/main.rs", out)
+
+    def test_a_missing_or_stale_line_ref_runs(self):
+        self.change({"scripts/notes.txt": "a change the rule would let pass\n"})
+        subprocess.run(["git", "-C", self.tree, "update-ref", "-d", LINE_REF], check=True)
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRan(out, "none")
+        self.assertIn("is missing: the suite runs", out)
+        # Stale: the local line branch (lead-merge moves it before it pushes) is ahead of the ref.
+        time.sleep(1.1)
+        os.remove(os.path.join(self.home, "calls.log"))
+        subprocess.run(["git", "-C", self.tree, "update-ref", LINE_REF, self.line], check=True)
+        subprocess.run(["git", "-C", self.tree, "update-ref", "refs/heads/t3/nexus-step4", self.commit], check=True)
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRan(out, "none")
+        self.assertIn("is stale", out)
+
+    def test_no_answer_from_the_rule_runs(self):
+        os.remove(os.path.join(self.home, ".cache", "nexus-music-android", "tools"))
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRan(out, "none")
+        self.assertIn("could not decide", out)
 
 
 class Rounds(Gate):

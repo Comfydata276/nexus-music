@@ -17,7 +17,7 @@ import re
 import sys
 import time
 
-FULL = ["locked", "workspace", "msvc", "harness", "release"]
+FULL = ["locked", "workspace", "server", "msvc", "harness", "release"]
 ROUND = ["named", "workspace", "harness"]
 
 
@@ -80,7 +80,7 @@ def judge(name, rc, secs, run, meta):
         notes.append("killed (exit 137): out of memory under the cap?")
     result = "passed" if rc == 0 and not timed_out else "FAILED"
     detail = ""
-    if name in ("workspace", "named"):
+    if name in ("workspace", "named", "server"):
         passed, failed, ignored, names, bad = test_counts(log)
         detail = f"{passed} passed, {failed} failed, {ignored} ignored"
         named = names
@@ -93,6 +93,8 @@ def judge(name, rc, secs, run, meta):
         if result == "passed" and passed == 0:
             result = "FAILED"
             notes.append("no test matched the filters" if name == "named" else "no test ran")
+        if name == "server":
+            detail = "server suite: " + detail
     elif name == "harness":
         want = 2 * int(read(os.path.join(run, "harness.runs")).strip() or 0)
         report = r"the live device at random: (\d+) runs of (\d+) steps, no failure"
@@ -201,12 +203,20 @@ def verdict(run, turn_rc, seconds, receipts):
     expected = FULL if mode == "full" else ROUND if mode == "round" else []
     ok = bool(expected) and mode in ("full", "round")
     lines, receipt, failures, named = [], [], [], []
+    decision = dict(l.split("=", 1) for l in read(os.path.join(run, "server.decision")).splitlines() if "=" in l)
     for name in expected:
+        if name == "server" and name not in by_name and decision.get("suite") == "not-needed":
+            # Decided, and not run: the receipt says so, and nothing else about the server.
+            lines.append(f"  {'server':<10} {'not needed':<16} {decision.get('why', '')} "
+                         f"(decided in {decision.get('decided_ms', '?')} ms)")
+            receipt.append("server.suite=not-needed")
+            continue
         if name not in by_name:
             why = "not run (the locked build failed)" if mode == "full" and name != "locked" \
                 and "locked" in by_name and by_name["locked"][1] != 0 else "NOT RUN (the gate stopped early: see gate.log)"
             lines.append(f"  {name:<10} {why}")
-            receipt.append(f"step.{name}=not-run")
+            if name != "server":  # the receipt's server lines are only ran or not-needed
+                receipt.append(f"step.{name}=not-run")
             ok = False
             continue
         _, rc, secs = by_name[name]
@@ -219,6 +229,13 @@ def verdict(run, turn_rc, seconds, receipts):
         lines.append(f"  {name:<10} {result:<6} {minutes(secs):>6}   {detail:<44} {peak}".rstrip())
         for n in notes:
             lines.append(f"  {'':<10} {n}")
+        if name == "server":
+            passed, failed, ignored = test_counts(read(os.path.join(run, "server.log")))[:3]
+            receipt += ["server.suite=ran", f"server.passed={passed}", f"server.failed={failed}",
+                        f"server.ignored={ignored}", f"server.seconds={secs}",
+                        f"server.base={decision.get('base') or 'none'}"]
+            lines.append(f"  {'':<10} {decision.get('why', 'no decision recorded')}")
+            continue
         receipt.append(f"step.{name}={result} {secs}s {detail}{' (' + '; '.join(notes) + ')' if notes else ''}")
     if turn_rc not in (0,) and ok:
         ok = False
