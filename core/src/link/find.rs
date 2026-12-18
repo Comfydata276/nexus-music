@@ -1,5 +1,5 @@
 //! Asking the music server for songs a command brought that this device's own copy of the
-//! library lacks ([`super::device::Do::Find`]).
+//! library lacks (the old device's `Do::Find`).
 //!
 //! One request for each song (the server has no call for several), by form POST with the
 //! sign-in in the form, as every request of a look is.
@@ -11,7 +11,7 @@
 //! ends when the command does, not when the app's own patience with the server runs out,
 //! and no worker is held past it. When no time is left, no further request is made. How
 //! long is left is asked of the app before each request ([`find`]'s `left`): the app
-//! counts it from the moment the command ends ([`super::device::Do::Find`]'s `until_ms`),
+//! counts it from the moment the command ends (the old device's `Do::Find` and its `until_ms`),
 //! so the time a look-up spends waiting to begin is part of it.
 
 use std::time::Duration;

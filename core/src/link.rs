@@ -128,10 +128,9 @@ mod tests {
     fn a_place_s_token_is_not_shown_by_whatever_holds_it() {
         let token = Token::from("the-token-of-a-place");
         assert_eq!((token.as_str(), format!("{token:?}")), ("the-token-of-a-place", "Token(not shown)".to_string()));
-        // What an app is asked to send, and what the relay said, written out whole.
-        let send = device::Do::Send { session: 3, token: token.clone(), to: [1; 16], frame: "a-sealed-frame".into() };
+        // What the relay said, written out whole, alone and inside a list.
         let entered = relay::FromRelay::Entered { place: [1; 16], token: token.clone() };
-        for shown in [format!("{send:?}"), format!("{entered:?}"), format!("{:?}", vec![send.clone()])] {
+        for shown in [format!("{entered:?}"), format!("{:?}", vec![entered.clone()])] {
             assert!(!shown.contains("the-token") && shown.contains("Token(not shown)"), "{shown}");
         }
         // It still crosses as itself where it has to (to whatever makes the request).

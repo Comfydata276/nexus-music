@@ -1,5 +1,4 @@
-//! The Nexus account line's player-side state machine. The relay adapter above
-//! remains available to its existing callers until the clients switch.
+//! The Nexus account line's player-side state machine.
 
 use std::collections::{BTreeMap, VecDeque};
 
