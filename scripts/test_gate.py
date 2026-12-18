@@ -25,9 +25,16 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The one rule for "production code under server/ or core/" lives in the lead's tools (G1). The
-# tests use the real one, so the gate and lead-merge are tested against the same table of cases.
+# ServerStep tests use the real one, so the gate and lead-merge are tested against the same table of
+# cases; without those tools (any machine but devbox) they are skipped. Every other test gets a
+# stand-in that always answers "not needed".
 TOOLS = os.path.join(os.path.expanduser("~"), ".cache", "nexus-music-android", "tools")
 LINE_REF = "refs/remotes/origin/t3/nexus-step4"
+STAND_IN_RULE = '''import subprocess, sys
+line = subprocess.run(["git", "-C", sys.argv[2], "rev-parse", "-q", "--verify", "refs/remotes/origin/t3/nexus-step4"],
+                      capture_output=True, text=True).stdout.strip() or "none"
+print(f"suite=not-needed\\nbase={line}\\nline={line}\\nwhy=stand-in for the shared rule: not needed")
+'''
 
 FAKE_DX = r'''#!/usr/bin/env bash
 # Stand-in for scripts/dx: says what cargo would, as the scenario file tells it.
@@ -183,10 +190,9 @@ class Gate(unittest.TestCase):
                           ("server/tests/journal.rs", "#[test]\nfn j() {}\n")):
             os.makedirs(os.path.dirname(os.path.join(self.tree, rel)), exist_ok=True)
             self.write(os.path.join(self.tree, rel), text)
-        if not os.path.isfile(os.path.join(TOOLS, "bin", "nexus-prodpaths")):
-            raise AssertionError(f"these tests need the lead's tools at {TOOLS} (bin/nexus-prodpaths)")
-        os.makedirs(os.path.join(self.home, ".cache", "nexus-music-android"))
-        os.symlink(TOOLS, os.path.join(self.home, ".cache", "nexus-music-android", "tools"))
+        self.tools = os.path.join(self.home, ".cache", "nexus-music-android", "tools")
+        os.makedirs(os.path.join(self.tools, "bin"))
+        self.write(os.path.join(self.tools, "bin", "nexus-prodpaths"), STAND_IN_RULE)
         self.turn = os.path.join(self.bin, "build-turn")
         self.write(self.turn, FAKE_TURN)
         self.write(os.path.join(self.bin, "docker"), FAKE_DOCKER)
@@ -282,8 +288,7 @@ class FullGate(Gate):
             self.assertIn("uncaught.count=0\n", f.readlines())
         for step in ("locked", "workspace", "msvc", "harness", "release"):
             self.assertRegex(out, rf"\n  {step} +passed ")
-        self.assertRegex(out, r"\n  server +not needed +no production change under server/ or core/ since "
-                         + self.line[:12] + r" \(decided in \d+ ms\)\n")
+        self.assertRegex(out, r"\n  server +not needed +stand-in for the shared rule: not needed \(decided in \d+ ms\)\n")
         self.assertIn("1873 passed, 0 failed, 2 ignored", out)
         self.assertIn("2 tests of the release scripts", out)
         self.assertNotIn("SKIPPED", out)
@@ -433,7 +438,7 @@ class FullGate(Gate):
         # build-turn names its own process in the holder file; here that is this test runner,
         # an ancestor of the gate, as build-turn would be.
         holder = os.path.join(self.home, ".cache", "nexus-music-android", "build-turn.holder")
-        os.makedirs(os.path.dirname(holder), exist_ok=True)  # (the tools link made it)
+        os.makedirs(os.path.dirname(holder), exist_ok=True)  # (the stand-in tools made it)
         with open(holder, "w") as f:
             f.write(f"2026-12-06T12:00:00+10:00 pid {os.getpid()}: scripts/gate\n")
         rc, _, err = self.gate()
@@ -453,9 +458,8 @@ class FullGate(Gate):
         self.assertEqual(out.count("NOT RUN (the gate stopped early"), 6, out)
 
 
-class ServerStep(Gate):
-    """G1: the server suite runs inside the gate when the commit changes production code under
-    server/ or core/ since the line, by lead-merge's own rule; otherwise it is not needed."""
+class ServerHelpers(Gate):
+    """What the server-step tests share."""
 
     def change(self, files, msg="change"):
         for rel, text in files.items():
@@ -491,6 +495,20 @@ class ServerStep(Gate):
         self.assertEqual(self.server_calls(), [])
         self.assertEqual(self.server_lines(), {"server.suite": "not-needed"})
         self.assertRegex(out, r"\n  server +not needed +no production change")
+
+
+class ServerStep(ServerHelpers):
+    """G1: the server suite runs inside the gate when the commit changes production code under
+    server/ or core/ since the line, by lead-merge's own rule; otherwise it is not needed.
+    These use the lead's real tools; they are skipped where those are absent."""
+
+    def setUp(self):
+        if not os.path.isfile(os.path.join(TOOLS, "bin", "nexus-prodpaths")):
+            self.skipTest(f"needs the lead's tools at {TOOLS} (bin/nexus-prodpaths): the real rule is "
+                          "not on this machine")
+        super().setUp()
+        shutil.rmtree(self.tools)
+        os.symlink(TOOLS, self.tools)
 
     def test_ran(self):
         self.change({"core/src/lib.rs": "pub fn a() { 1; }\n#[cfg(test)]\nmod tests;\n"})
@@ -530,11 +548,20 @@ class ServerStep(Gate):
         self.assertEqual(len(self.server_calls()), 3, "one run a gate: never a retry")
 
     def test_a_tests_only_diff(self):
-        self.change({"core/src/tests.rs": "#[test]\nfn t2() {}\n", "server/tests/journal.rs": "#[test]\nfn j2() {}\n"})
+        # core/ tests run in the workspace step: a change to them alone does not need the suite.
+        self.change({"core/src/tests.rs": "#[test]\nfn t2() {}\n", "core/tests/more.rs": "#[test]\nfn m() {}\n"})
         rc, out, err = self.gate()
         self.assertEqual(rc, 0, out + err)
         self.assertNotNeeded(out)
         self.assertIn("; 2 test file(s)", out)
+
+    def test_a_server_tests_only_diff_runs(self):
+        # Ruling of 18 Dec: server tests run nowhere else (the workspace excludes server/).
+        self.change({"server/tests/journal.rs": "#[test]\nfn j2() {}\n"})
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertRan(out, self.line)
+        self.assertIn("first server/tests/journal.rs", out)
 
     def test_a_diff_that_touches_both(self):
         self.change({"core/src/tests.rs": "#[test]\nfn t3() {}\n", "server/src/main.rs": "fn main() { 3; }\n"})
@@ -560,12 +587,24 @@ class ServerStep(Gate):
         self.assertRan(out, "none")
         self.assertIn("is stale", out)
 
+class ServerStepWithoutTheRule(ServerHelpers):
+    """When the shared rule cannot answer (missing, a half answer, an error), the suite runs. No
+    real tools needed."""
     def test_no_answer_from_the_rule_runs(self):
-        os.remove(os.path.join(self.home, ".cache", "nexus-music-android", "tools"))
-        rc, out, err = self.gate()
-        self.assertEqual(rc, 0, out + err)
-        self.assertRan(out, "none")
-        self.assertIn("could not decide", out)
+        for how in ("missing", "garbage", "fails"):
+            with self.subTest(how=how):
+                if how == "missing":
+                    shutil.rmtree(self.tools)
+                else:
+                    os.makedirs(os.path.join(self.tools, "bin"), exist_ok=True)
+                    self.write(os.path.join(self.tools, "bin", "nexus-prodpaths"),
+                               "print('suite=not-needed')\n" if how == "garbage" else "raise SystemExit(2)\n")
+                rc, out, err = self.gate()
+                self.assertEqual(rc, 0, out + err)
+                self.assertRan(out, "none")
+                self.assertIn("could not decide", out)
+                os.remove(os.path.join(self.home, "calls.log"))
+                time.sleep(1.1)  # run folders are named to the second
 
 
 class Rounds(Gate):

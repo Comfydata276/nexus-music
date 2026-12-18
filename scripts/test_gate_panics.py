@@ -323,6 +323,25 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2075 filtered ou
         self.workspace("\ufffd\n" + PASS)
         self.verdict(f"warning gate unattributed RustPanic {label} x1")
 
+    def test_a_banner_in_the_server_log_counts(self):
+        # G1: the server step's log is read like every other step's.
+        (self.run_dir / "steps.tsv").write_text("named\t0\t1\nworkspace\t0\t1\nserver\t0\t1\nharness\t0\t1\n")
+        (self.run_dir / "server.log").write_text(f"{WORKER}\n{PASS}\n")
+        self.verdict(f"warning server unattributed RustPanic {worker('<unnamed>')} x1")
+        self.assertEqual(self.fields["uncaught.count"], "1")
+
+    def test_a_recorded_step_missing_from_the_list_is_still_read(self):
+        (self.run_dir / "steps.tsv").write_text("named\t0\t1\nworkspace\t0\t1\nharness\t0\t1\nnewstep\t0\t1\n")
+        (self.run_dir / "newstep.log").write_text(f"{WORKER}\n{PASS}\n")
+        self.verdict(f"warning newstep unattributed RustPanic {worker('<unnamed>')} x1")
+
+    def test_every_step_of_the_gate_has_its_log_on_the_list(self):
+        import runpy
+        steps = runpy.run_path(str(SCRIPT))
+        names = runpy.run_path(str(OBSERVER))["LOG_NAMES"]
+        for step in [*steps["FULL"], *steps["ROUND"], "gate"]:
+            self.assertIn(step, names, f"gate_uncaught.py does not read {step}.log")
+
     def test_lost_partial_step(self):
         (self.run_dir / "steps.tsv").write_text("named\t0\t1\n")
         self.workspace(WORKER)

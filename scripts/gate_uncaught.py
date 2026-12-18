@@ -11,7 +11,10 @@ import sys
 MAX_GROUPS = 64
 MAX_LINE = 65536
 BOUNDARY = re.compile(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
-LOG_NAMES = ("named", "workspace", "harness", "locked", "msvc", "release", "gate")
+# Every step of scripts/gate (gate_results.FULL and ROUND; test_gate_panics.py checks they are
+# all here) and the gate's own log. A step named in steps.tsv but missing here is scanned too.
+LOG_NAMES = ("named", "workspace", "server", "harness", "locked", "msvc", "release", "gate")
+STEP_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 # Exact, source-checked test names from the retained panic inventory. A path
 # that merely resembles one of these must not put arbitrary text in the output.
 KNOWN_TESTS = {
@@ -184,7 +187,9 @@ def scan(run, index):
         incomplete = "missing"
     counts, groups = Counter(), Counter()
     index.write("step\tline\ttest\tworker\tclassification\n")
-    for step in LOG_NAMES:
+    # A step the gate recorded is read even if this list forgot it (G1: server was forgotten).
+    extra = sorted(r for r in recorded if r not in LOG_NAMES and STEP_NAME.fullmatch(r))
+    for step in (*LOG_NAMES, *extra):
         path = os.path.join(run, step + ".log")
         if not os.path.lexists(path):
             if step in recorded or step == "gate":

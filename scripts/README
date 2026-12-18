@@ -7,6 +7,7 @@ gate_finalize.py, gate-observe, gate_uncaught.py
                   the uncaught-panic check bound to the receipt.
 test_gate.py, test_gate_panics.py
                   the gate's own tests, against stand-in steps (python3 -I scripts/test_gate.py).
+                  The server-step tests need the lead's tools and are skipped without them.
 check, dx         the borrow audit and locked build; the build container.
 release, release-beta, package-windows, test_release*.py
                   releases and their tests.
@@ -17,8 +18,10 @@ The server step of the gate (G1, 18 Dec 2026)
   after the workspace tests, in the same build turn and under the same lock, when the commit
   changes production code under server/ or core/ since the line. "The line" is
   origin/t3/nexus-step4 as last fetched; the commit is compared from where it left the line
-  (merge-base) to the commit itself. Test files (a crate's tests/ and benches/ folders, and
-  modules declared under #[cfg(test)]) do not count; anything unsure does.
+  (merge-base) to the commit itself. Every change under server/ counts, its tests included
+  (nothing else runs them: the root workspace excludes server/). Under core/, test files (its
+  tests/ and benches/ folders, and modules declared under #[cfg(test)]) do not count, since the
+  workspace step runs them; anything unsure does.
 
   The rule is not in this repository: the gate asks the lead's tools
   (~/.cache/nexus-music-android/tools/bin/nexus-prodpaths), the same code lead-merge uses, so
@@ -26,7 +29,8 @@ The server step of the gate (G1, 18 Dec 2026)
   is stale (the local t3/nexus-step4 has commits it does not), the server tests run.
 
   Otherwise the step is "not needed" and the verdict says why, in a line of its own (deciding
-  takes well under a second). A failed server test fails the gate; it is never retried.
+  takes well under a second). A failed server test fails the gate; it is never retried. Its log
+  (server.log) is read for uncaught panics like every other step's.
 
   The receipt then says server.suite=ran or server.suite=not-needed, and when it ran also
   server.passed, server.failed, server.ignored, server.seconds and server.base (the line commit

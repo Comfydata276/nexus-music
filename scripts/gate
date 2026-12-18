@@ -14,7 +14,8 @@
 #   workspace  scripts/dx cargo test --locked --workspace --no-fail-fast
 #              Recheck uses up to four workers, or one with NEXUS_RECHECK_SERIAL=1
 #   server     scripts/dx cargo test --locked --manifest-path server/Cargo.toml, only when this
-#              commit changes production code under server/ or core/ since the line
+#              commit changes anything under server/ (tests too) or production code under
+#              core/ since the line
 #              (merge-base with origin/t3/nexus-step4 as last fetched), by lead-merge's own rule
 #              (~/.cache/nexus-music-android/tools/bin/nexus-prodpaths). Otherwise "not needed",
 #              with the reason. It runs when the line ref is missing or stale, or the rule cannot
