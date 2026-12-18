@@ -1366,7 +1366,20 @@ impl Client {
         url: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
-        self.open_stream_following(url, range, 3, None)
+        self.open_stream_following(url, range, 3, None, None)
+    }
+
+    /// The same as `open_stream`, given up by itself when the connection brings nothing for
+    /// `idle` (each read: bytes arriving, however few, start it again; never a limit on the
+    /// whole stream). For fetches nobody is listening to, whose connection may have died without
+    /// closing (PD1b); what is being listened to is opened with `open_stream`, without it.
+    pub fn open_stream_idle(
+        &self,
+        url: &str,
+        range: Option<(u64, Option<u64>)>,
+        idle: Duration,
+    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
+        self.open_stream_following(url, range, 3, None, Some(idle)).map(|(body, length, _)| (body, length))
     }
 
     /// Opens an internet radio stream. Stations that announce what they're playing have
@@ -1376,7 +1389,7 @@ impl Client {
         url: &str,
         title: &std::sync::Arc<std::sync::Mutex<String>>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, None, 3, Some(title)).map(|(body, length, _)| (body, length))
+        self.open_stream_following(url, None, 3, Some(title), None).map(|(body, length, _)| (body, length))
     }
 
     /// `hops` is how many playlist files may be followed before giving up: radio stations
@@ -1387,16 +1400,17 @@ impl Client {
         range: Option<(u64, Option<u64>)>,
         hops: u8,
         live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
+        idle: Option<Duration>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
         // (Only the music server's own addresses wait for, and prove, the sign-in: a radio
         // station's stream does neither.)
         let ours = url.starts_with(&self.inner.base);
         if !ours {
             self.check_online()?;
-            return self.open_stream_once(url, range, hops, live);
+            return self.open_stream_once(url, range, hops, live, idle);
         }
         self.begin()?;
-        self.open_stream_once(url, range, hops, live)
+        self.open_stream_once(url, range, hops, live, idle)
     }
 
     fn open_stream_once(
@@ -1405,6 +1419,7 @@ impl Client {
         range: Option<(u64, Option<u64>)>,
         hops: u8,
         live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
+        idle: Option<Duration>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
         let mut request = self.inner.agent.get(url);
         if live.is_some() {
@@ -1423,6 +1438,7 @@ impl Client {
         let response = request
             .config()
             .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_per_read(idle)
             .build()
             .call()
             .map_err(|e| ApiError::Network(network_hint(&e)))?;
@@ -1466,7 +1482,7 @@ impl Client {
                 .read_to_string()
                 .map_err(|e| ApiError::Network(e.to_string()))?;
             return match (stream_in_playlist(&text), hops) {
-                (Some(target), 1..) => self.open_stream_following(&target, None, hops - 1, live),
+                (Some(target), 1..) => self.open_stream_following(&target, None, hops - 1, live, idle),
                 _ => Err(ApiError::Network("That station's playlist has no stream this app can play.".into())),
             };
         }
@@ -1620,6 +1636,33 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PD1b: which streams have an idle limit. A pause in the middle of a song longer than the
+    /// limit ends a fetch opened with `open_stream_idle`, and never one opened with
+    /// `open_stream` (what is being listened to), which carries on and brings the whole song.
+    #[test]
+    fn only_a_stream_opened_with_an_idle_limit_gives_up_on_a_pause() {
+        use std::io::{Read, Write};
+        let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i % 211) as u8).collect());
+        let theirs = body.clone();
+        let address = fake::server(move |_, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", theirs.len());
+            let _ = stream.write_all(&theirs[..50_000]);
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(1500));
+            let _ = stream.write_all(&theirs[50_000..]);
+        });
+        let client = Client::new(&address, "walker", "fixture");
+        let url = client.stream_url("p", 0, 0);
+        let (mut listened, _) = client.open_stream(&url, None).unwrap();
+        let mut all = Vec::new();
+        listened.read_to_end(&mut all).expect("the stream listened to carried on after the pause");
+        assert_eq!(all, *body);
+        let (mut fetched, _) = client.open_stream_idle(&url, None, Duration::from_millis(400)).unwrap();
+        let mut got = Vec::new();
+        assert!(fetched.read_to_end(&mut got).is_err(), "the fetch with an idle limit waited out the pause");
+        assert!(got.len() < body.len());
+    }
 
     #[test]
     fn c94_proxy_outages_name_the_music_server_and_an_unrecognised_address_keeps_its_hint() {

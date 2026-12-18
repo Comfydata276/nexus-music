@@ -329,6 +329,15 @@ impl Transfer {
 /// How long a fetch may bring nothing before it's walked away from.
 const QUIET: Duration = Duration::from_secs(30);
 
+/// How long a fetch's connection may bring nothing before the transfer gives it up by itself
+/// (PD1b). Only a transfer already walked away from is still waiting by then: anything quiet
+/// for QUIET was walked away from. Bytes arriving, however slowly, restart it: it is never a
+/// limit on the whole song. (The tests' is short: a minute is too long to wait for there.)
+#[cfg(not(test))]
+const IDLE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const IDLE: Duration = Duration::from_secs(2);
+
 /// Downloads one song to where it's kept. Left unfinished if told to stop, the connection
 /// fails or it goes quiet; it'll be asked for again if it's still wanted.
 ///
@@ -362,7 +371,10 @@ fn bring(want: &Wanted, transfer: &Transfer) {
     let (arriving, kept) = (want.path.with_extension("fetch"), want.path.as_path());
     let step = |arrival, bytes: &[u8]| transfer.step(arrival, &arriving, kept, bytes);
     let came = (|| -> Option<bool> {
-        let (mut body, length) = want.client.open_stream(&want.url, None).ok()?;
+        // Given up by itself when its connection brings nothing for IDLE (PD1b): by then the
+        // watcher has walked away, and a connection that died without closing would otherwise
+        // keep this thread and its socket until the app closes.
+        let (mut body, length) = want.client.open_stream_idle(&want.url, None, IDLE).ok()?;
         if !step(Arrival::Answered, &[]) {
             return None;
         }
@@ -615,6 +627,92 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap_or_default(), *body, "the first go, freed last, changed nothing");
         let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("song-c.raw.mp3")], "nothing else is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// PD1b: a go walked away from part-way through the song, on a connection that then says
+    /// nothing and is never closed (one that died silently), lets go of its connection, and of
+    /// its thread, by itself within IDLE; the next go keeps the song, and the first, gone,
+    /// touches nothing.
+    #[test]
+    fn a_go_walked_away_from_on_a_silent_connection_lets_go_of_it_by_itself() {
+        let dir = std::env::temp_dir().join(format!("nexus-songcache-silent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body: Arc<Vec<u8>> = Arc::new((0..300_000u32).map(|i| (i % 239) as u8 + 1).collect());
+        let (first_stalled, stalled) = std::sync::mpsc::channel();
+        let (first_let_go, let_go_of) = std::sync::mpsc::channel();
+        let (theirs, asked) = (body.clone(), Arc::new(AtomicU64::new(0)));
+        let count = asked.clone();
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let go = count.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n\r\n", theirs.len());
+            if go == 0 {
+                let _ = stream.write_all(&theirs[..100_000]);
+                let _ = stream.flush();
+                let _ = first_stalled.send(());
+                // Says nothing more and never closes: only the app's letting go ends this.
+                let mut nothing = [0u8; 64];
+                while matches!(stream.read(&mut nothing), Ok(1..)) {}
+                let _ = first_let_go.send(Instant::now());
+            } else {
+                let _ = stream.write_all(&theirs);
+            }
+        });
+        let client = Client::new(&address, "walker", "fixture");
+        let path = dir.join("song-d.raw.mp3");
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("d", 0, 0), path: path.clone(), least: 0 }];
+
+        let ahead = Ahead::new();
+        ahead.want(wanted());
+        stalled.recv_timeout(Duration::from_secs(10)).expect("the first go stalled");
+        ahead.want(Vec::new());
+        let_go(&ahead);
+        let walked_away = Instant::now();
+        ahead.want(wanted());
+        let at = let_go_of.recv_timeout(IDLE + Duration::from_secs(10)).expect("the first go never let go of its connection");
+        assert!(at - walked_away < IDLE + Duration::from_secs(5), "let go only after {:?}", at - walked_away);
+        let until = Instant::now() + Duration::from_secs(15);
+        while !ready(&path) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(&path).unwrap_or_default(), *body, "the second go kept the song");
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("song-d.raw.mp3")], "nothing else is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// PD1b: a slow transfer still bringing bytes is never cut, however long the whole song
+    /// takes: here it takes about twice IDLE, a little at a time, and is kept whole.
+    #[test]
+    fn a_slow_transfer_still_bringing_bytes_is_kept_whole() {
+        let dir = std::env::temp_dir().join(format!("nexus-songcache-slow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body: Arc<Vec<u8>> = Arc::new((0..120_000u32).map(|i| (i % 233) as u8 + 1).collect());
+        let pieces = 16;
+        let gap = IDLE * 2 / pieces;
+        let theirs = body.clone();
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", theirs.len());
+            for piece in theirs.chunks(theirs.len() / pieces as usize) {
+                let _ = stream.write_all(piece);
+                let _ = stream.flush();
+                std::thread::sleep(gap);
+            }
+        });
+        let client = Client::new(&address, "walker", "fixture");
+        let path = dir.join("song-e.raw.mp3");
+        let ahead = Ahead::new();
+        let began = Instant::now();
+        ahead.want(vec![Wanted { client: client.clone(), url: client.stream_url("e", 0, 0), path: path.clone(), least: 0 }]);
+        let until = Instant::now() + IDLE * 4 + Duration::from_secs(10);
+        while !ready(&path) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read(&path).unwrap_or_default(), *body, "the slow song was not kept whole");
+        assert!(began.elapsed() > IDLE, "the song came faster than IDLE: this proves nothing");
         let _ = fs::remove_dir_all(&dir);
     }
 }
