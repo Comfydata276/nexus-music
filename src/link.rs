@@ -3253,6 +3253,57 @@ mod tests {
         }
     }
 
+    /// PH1: the PC followed the phone; the phone's app was started again with its queue
+    /// restored (the server names nobody; its state is paused with a song). Connect's top row
+    /// is the phone with that song, "This computer" can be clicked, and the row can be clicked.
+    fn ph1_left_rig(ctl: &Rc<Controller>) -> C50Window<'_> {
+        use nexus_core::nexus::line;
+        let rig = C50Window::named(ctl, true, "Pocket");
+        TEST_LINE_PEER.set(Some(rig.peer));
+        let now = crate::nexus::link_now_ms();
+        rig.device.borrow_mut().host_heard(Heard::Word { line: rig.peer.line, word: line::Word {
+            n: 2, device: None, act: None, away: false, car: false, seen: 0,
+        } }, now);
+        // The PC's routine look at the phone, answered paused with its restored song.
+        let look = rig.turn(now, |device, turn| device.ask(rig.peer, LiveAsk::Look(Want::Brief), Nonce::from_bytes([9; 16]), turn)).unwrap();
+        let LiveEffect::Send { peer: ask, .. } = look else { unreachable!() };
+        rig.reply(ask, rig.state(5, false), now);
+        rig.paint(now);
+        let linked = ctl.ui.global::<ui::Linked>();
+        assert!(linked.get_host_name().is_empty() && !linked.get_host_here());
+        assert_eq!(linked.get_playing_on().name.as_str(), "Pocket");
+        assert_eq!(linked.get_playing_on().about.as_str(), "Paused · North Arcade — Pine Atlas");
+        assert!(linked.get_playing_on().tappable, "the phone can still be started there");
+        assert!(linked.get_here_tappable(), "\"This computer\" takes it");
+        rig
+    }
+
+    #[test]
+    fn ph1_this_computer_clicked_takes_the_music_left_here() {
+        with_player_window(|ctl| {
+            let _rig = ph1_left_rig(ctl);
+            let device = ctl.link.device.as_ref().unwrap();
+            assert!(!device.borrow().take_under_way());
+            ctl.link_host_pick_here();
+            assert!(device.borrow().take_under_way(), "the take is under way");
+            assert!(ctl.link.host_presses.borrow().pending.values().any(|(name, _)| *name == PLAY_HERE));
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    #[test]
+    fn ph1_the_left_row_clicked_starts_it_there_as_before() {
+        with_player_window(|ctl| {
+            let rig = ph1_left_rig(ctl);
+            // The row's click (`Linked.pick(place)`) finds the phone, and core starts it there as
+            // a "Play on" row's click does (core: `ph1_the_left_device_can_still_be_started_there`).
+            let place = rig.peer.place.to_hex();
+            assert_eq!(ctl.ui.global::<ui::Linked>().get_playing_on().place.as_str(), place);
+            assert!(ctl.link.rows.borrow().iter().any(|(key, peer)| *key == place && *peer == rig.peer), "the top row is clickable");
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
     #[test]
     fn c93_connect_keeps_the_list_but_no_live_targets_during_a_short_line_loss() {
         with_player_window(|ctl| {

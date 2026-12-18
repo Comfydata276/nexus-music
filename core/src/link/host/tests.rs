@@ -873,6 +873,17 @@ fn ph1_left_by_names_the_host_the_words_left() {
         StartHere,
         /// The line says this is another device now (a new sign-in).
         Renamed,
+        /// The app closes its line on purpose (sign-out, quit), then a line of the same
+        /// account opens and names nobody.
+        Leave,
+        /// A new sign-in of the same device and account: the next line is of a new account
+        /// generation.
+        SignedInAgain,
+        /// A line of the same account on which the server does not judge (linking off), then
+        /// a judging line again.
+        NotJudged,
+        /// The app hands over linking switched off at the server.
+        SwitchedOff,
     }
     use Step::*;
     let table: &[(&str, &[Step], Option<u64>)] = &[
@@ -889,6 +900,10 @@ fn ph1_left_by_names_the_host_the_words_left() {
         ("in the car", &[Word(Some((PC, 5))), Word(None), Car], None),
         ("starting its own music", &[Word(Some((PC, 5))), Word(None), StartHere], None),
         ("a new sign-in forgets", &[Word(Some((PC, 5))), Word(None), Renamed], None),
+        ("a sign-out (leaving) forgets", &[Word(Some((PC, 5))), Word(None), Leave], None),
+        ("a sign-in again forgets", &[Word(Some((PC, 5))), Word(None), SignedInAgain], None),
+        ("linking off at the server forgets", &[Word(Some((PC, 5))), Word(None), NotJudged], None),
+        ("linking switched off forgets", &[Word(Some((PC, 5))), Word(None), SwitchedOff], None),
     ];
     for (name, steps, expected) in table {
         let mut rule = judged();
@@ -918,6 +933,29 @@ fn ph1_left_by_names_the_host_the_words_left() {
                     rule.heard(Heard::Ready(on), now);
                     hear(&mut rule, on, word(1, None, 0), now);
                 }
+                Leave => {
+                    rule.leave();
+                    rule.heard(Heard::Closed(on), now);
+                    on = line(on.line_generation + 1);
+                    rule.heard(Heard::Ready(on), now);
+                    hear(&mut rule, on, word(1, None, 0), now);
+                }
+                SignedInAgain => {
+                    rule.heard(Heard::Closed(on), now);
+                    on = LineId { account_generation: on.account_generation + 1, line_generation: on.line_generation + 1 };
+                    rule.heard(Heard::Ready(on), now);
+                    hear(&mut rule, on, word(1, None, 0), now);
+                }
+                NotJudged => {
+                    rule.heard(Heard::Closed(on), now);
+                    on = line(on.line_generation + 1);
+                    rule.heard(Heard::Ready(on), now);
+                    rule.heard(Heard::NotJudging(on), now);
+                    on = line(on.line_generation + 1);
+                    rule.heard(Heard::Ready(on), now);
+                    hear(&mut rule, on, word(1, None, 0), now);
+                }
+                SwitchedOff => rule.forget_left(),
             }
         }
         assert_eq!(rule.left_by(), expected.map(dev), "{name}");

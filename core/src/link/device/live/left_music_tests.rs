@@ -246,12 +246,13 @@ fn ph1_a_queue_left_music_answers_after_another_device_started_is_not_loaded() {
     // The tablet is named while the queue is on its way.
     phone_node.word(Some((tablet().device, Act::new(99).unwrap())), 0);
     let loaded = phone_node.receive(&pc(), reply.remove(0));
-    if let Some(id) = loaded.iter().find_map(|effect| match effect {
+    // The queue arrives and is handed to the app to load: the load is where it stops.
+    let id = loaded.iter().find_map(|effect| match effect {
         LiveEffect::LoadPull { id, .. } => Some(*id),
         _ => None,
-    }) {
-        phone_node.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
-    }
+    }).expect("the queue is handed over to load");
+    let said = phone_node.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    assert!(said.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == words::MOVED_ELSEWHERE)), "{said:?}");
     assert!(phone_node.player.applies.is_empty(), "{:?}", phone_node.player.applies);
     assert!(!phone_node.device.host_rule().unwrap().state().claims());
     assert!(!phone_node.device.take_under_way());
@@ -291,4 +292,109 @@ fn ph1_a_take_of_left_music_goes_on_when_its_device_becomes_the_host() {
     phone_node.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
     assert!(matches!(phone_node.player.applies.last(), Some((Command::AdoptPaused(_), Who::Here))));
     assert!(phone_node.device.host_report(NOW).unwrap().holding);
+}
+
+/// Linking switched off (at the server, or here) forgets the music left here: nothing is
+/// offered, then or when linking comes back.
+#[test]
+fn ph1_linking_switched_off_forgets_the_music_left_here() {
+    use crate::nexus::client::LineStatus;
+    for off in [LineStatus::Unsupported, LineStatus::Disabled] {
+        let (mut phone_node, _pc_node) = left_by_a_restart(&phone(), &pc());
+        assert!(view(&phone_node).left.is_some());
+        phone_node.device.host_line_status(off);
+        assert_eq!(view(&phone_node).left, None, "{off:?}");
+        phone_node.device.host_line_status(LineStatus::Ready);
+        assert_eq!(view(&phone_node).left, None, "{off:?}: not back with the line");
+        assert_eq!(phone_node.device.may_take_here(NOW, &|_, _| true), None);
+    }
+}
+
+/// A third device named in between: the memory is the newest naming word. Gone, nothing is
+/// offered (not the restarted PC either); still here and paused, its music is offered and
+/// taken (what is shown is what is taken).
+#[test]
+fn ph1_a_third_device_named_in_between() {
+    // The tablet was named last and has gone (not in the roster): the PC is not offered.
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word(Some((pc().device, old_act())), 0);
+    phone_node.word(Some((tablet().device, Act::new(9).unwrap())), 0);
+    phone_node.word(None, 0);
+    let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    pc_node.word(None, 0);
+    brief_look(&mut phone_node, &mut pc_node, &pc(), &phone(), 40);
+    let gone = view(&phone_node);
+    assert_eq!((gone.left, gone.playing_on.is_none(), gone.nothing_playing.as_str()), (None, true, "Nothing is playing"));
+    let said = phone_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(nonce(50), turn));
+    assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == words::NOT_HERE));
+    untouched(&mut pc_node);
+
+    // The tablet is still here, paused with a queue: the tablet is offered and taken.
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    phone_node.word(Some((pc().device, old_act())), 0);
+    phone_node.word(Some((tablet().device, Act::new(9).unwrap())), 0);
+    phone_node.word(None, 0);
+    let mut tablet_node = Node::new(&tablet(), vec![phone(), pc()], Mode::OneHost);
+    tablet_node.word(None, 0);
+    tablet_node.player.title = "Slate Song";
+    brief_look(&mut phone_node, &mut tablet_node, &tablet(), &phone(), 41);
+    let offered = view(&phone_node);
+    assert_eq!(offered.left.as_ref().map(|left| (left.peer, left.title.as_str())), Some((peer_of(&tablet()), "Slate Song")));
+    assert_eq!(offered.playing_on.as_ref().map(|row| row.name.as_str()), Some("Slate"));
+    take(&mut phone_node, &mut tablet_node, &phone(), &tablet());
+    assert!(matches!(phone_node.player.applies.last(), Some((Command::AdoptPaused(_), Who::Here))));
+    untouched(&mut tablet_node);
+}
+
+/// The taker plays its own music (its own Play, as ruled: a device's own Play plays its own
+/// queue) while the offer would show: the offer goes at once, and both screens show what they
+/// show for any start with nobody the host: the phone shows itself once named, the PC shows
+/// the music playing on the phone; nothing is taken from the PC.
+#[test]
+fn ph1_the_taker_playing_its_own_music_withdraws_the_offer() {
+    let (mut phone_node, mut pc_node) = left_by_a_restart(&phone(), &pc());
+    assert!(view(&phone_node).left.is_some());
+    let act = phone_node.device.activated(true, false, NOW).unwrap();
+    phone_node.player.sound();
+    phone_node.device.host_sounding(true);
+    let before_named = view(&phone_node);
+    assert_eq!((before_named.left, before_named.playing_on.is_none()), (None, true));
+    assert_eq!(phone_node.device.may_take_here(NOW, &|_, _| true), None);
+    let seq = phone_node.report().unwrap();
+    phone_node.word(Some((phone().device, act)), seq);
+    pc_node.word(Some((phone().device, act)), 0);
+    assert_eq!(view(&phone_node).shown, Shown::Here);
+    assert_eq!((view(&pc_node).shown, view(&pc_node).line.as_str()), (Shown::There { device: phone().device, car: false }, "Playing on Pocket"));
+    assert!(!phone_node.player.applies.iter().any(|(command, _)| matches!(command, Command::AdoptPaused(_) | Command::Adopt(_))));
+    untouched(&mut pc_node);
+}
+
+/// The taker's own line drops while the take waits for the PC: nothing is loaded or claimed,
+/// and the take ends (it does not wait for the line to come back).
+#[test]
+fn ph1_the_taker_s_line_dropping_ends_the_take() {
+    let (mut phone_node, _pc_node) = left_by_a_restart(&phone(), &pc());
+    phone_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(nonce(50), turn));
+    assert!(phone_node.device.take_under_way());
+    phone_node.turn(NOW + 1, |device, _| device.host_heard(Heard::Closed(LINE), NOW + 1));
+    let closed = phone_node.turn(NOW + 1, |device, _| device.close(LINE, NOW + 1));
+    let polled = phone_node.turn(NOW + 2, |device, turn| device.poll(None, turn));
+    assert!(!phone_node.device.take_under_way(), "{closed:?} {polled:?}");
+    assert!(phone_node.player.applies.is_empty());
+    assert!(!phone_node.device.host_rule().unwrap().state().claims());
+    assert_eq!(view(&phone_node).left, None);
+}
+
+/// Ruled (lead, 23:5x): nothing a person could do before is lost. The left device's row can
+/// still be chosen to start its music there, as a "Play on" row is with nobody the host.
+#[test]
+fn ph1_the_left_device_can_still_be_started_there() {
+    let (mut phone_node, mut pc_node) = left_by_a_restart(&phone(), &pc());
+    let row = view(&phone_node).playing_on.expect("offered");
+    assert!(row.tappable, "the row can be chosen");
+    let mut chosen = phone_node.turn(NOW, |device, turn| device.choose(peer_of(&pc()), false, nonce(60), turn));
+    let start = take_send(&mut chosen);
+    let effects = pc_node.receive(&phone(), start);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Work { command: Command::Play | Command::Start, .. })), "{effects:?}");
+    assert!(!phone_node.device.take_under_way(), "a start there, not a take");
 }

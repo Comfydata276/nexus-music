@@ -314,6 +314,13 @@ impl LiveDevice {
     pub fn host_line_status(&mut self, status: crate::nexus::client::LineStatus) {
         if let Some(side) = self.host.as_mut() {
             side.line_status = Some(status);
+            // PH1: linking switched off (here, or at the server): the music left here is
+            // forgotten.
+            if matches!(status, crate::nexus::client::LineStatus::Unsupported | crate::nexus::client::LineStatus::Disabled)
+                && let Some(rule) = side.rule.as_mut()
+            {
+                rule.forget_left();
+            }
         }
     }
 
@@ -580,16 +587,18 @@ impl LiveDevice {
             None => self.selection = None,
         }
         // PH1: a take of left music waits only while that music is still left here; ended as
-        // a take waiting for a host is when the music goes elsewhere.
+        // a take waiting for a host is when the music goes elsewhere. Only that take: any other
+        // ends as it always did.
         let left = self.host_rule().and_then(HostRule::left_by);
         let left_end = self.host_rule().map(Self::left_take_end);
+        let left_take = self.host.as_ref().and_then(|side| side.left_take);
         let selected = self.selected_peer();
-        if let (Some(end), Some(session)) = (left_end, self.session.as_mut()) {
+        if let (Some(end), Some(take), Some(session)) = (left_end, left_take, self.session.as_mut()) {
             let line = session.line;
             for (place, peer) in &mut session.peers {
                 let target = LivePeer { line, place: *place, device: peer.device };
                 if Some(target) != selected && Some(peer.device) != left {
-                    peer.end_takes(target, end, &mut self.press_outcomes);
+                    peer.end_take(target, take, end, &mut self.press_outcomes);
                 }
             }
         }

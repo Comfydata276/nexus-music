@@ -1814,10 +1814,15 @@ export component HostConnectPanel inherits Rectangle {
 
                     top := VerticalLayout {
                         padding: 4px;
-                        // PH1: or music left here (nobody the host), which core gives as the top row.
-                        if Linked.host-name != "" || (!Linked.host-here && Linked.playing-on.name != ""): HostRowView {
+                        if Linked.host-name != "": HostRowView {
                             device: Linked.playing-on;
                             top: true;
+                        }
+                        // PH1: music left here (nobody the host), which core gives as the top row. Not
+                        // a host: no tick, no accent; a click starts it there, as under "Play on".
+                        if Linked.host-name == "" && !Linked.host-here && Linked.playing-on.name != "": HostRowView {
+                            device: Linked.playing-on;
+                            clicked => { Linked.pick(Linked.playing-on.place); }
                         }
                         if Linked.host-name == "" && Linked.host-here: HostRowView {
                             device: {

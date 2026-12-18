@@ -408,11 +408,13 @@ pub struct Rule {
     /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
     /// claim's hold is measured by.
     clock: u64,
-    /// PH1: the device the newest word that named a host named, on any line of this run: kept
-    /// while later words name nobody, forgotten by a new sign-in. Only this run's words: a
-    /// device started again has heard none (so a restored queue never makes its device the
-    /// one whose music was left).
-    left: Option<DeviceId>,
+    /// PH1: the device the newest word that named a host named, on any line of this run, and
+    /// the account generation of that line: kept while later words name nobody, forgotten at
+    /// a sign-out (`leave`), a new sign-in (another generation, or another device) and when
+    /// linking is switched off (a server that does not judge, or `forget_left`). Only this
+    /// run's words: a device started again has heard none (so a restored queue never makes its
+    /// device the one whose music was left).
+    left: Option<(DeviceId, u64)>,
 }
 
 fn newer(line: LineId, than: LineId) -> bool {
@@ -466,6 +468,8 @@ impl Rule {
                 if let Some(current) = self.line.as_mut().filter(|current| current.id == line && current.judging == Judging::Waiting) {
                     current.judging = Judging::No;
                     self.dropped = None;
+                    // Linking is off at the server: nothing is left here to take.
+                    self.left = None;
                 }
             }
             Heard::Word { line, word } => {
@@ -483,7 +487,7 @@ impl Rule {
                     }
                 }
                 if let (Some(host), Some(_)) = (word.device, word.act) {
-                    self.left = Some(host);
+                    self.left = Some((host, line.account_generation));
                 }
                 current.newest = Some(word);
                 self.dropped = None;
@@ -728,6 +732,7 @@ impl Rule {
     /// twice: the same state again.
     pub fn leave(&mut self) -> State {
         self.leave = true;
+        self.left = None;
         self.owe();
         self.leaving()
     }
@@ -972,7 +977,13 @@ impl Rule {
         if self.car.in_car || self.own_start() || self.authority() != Authority::Nobody {
             return None;
         }
-        self.left.filter(|left| Some(*left) != self.me)
+        let generation = self.line.as_ref().map(|current| current.id.account_generation);
+        self.left.filter(|(left, of)| Some(*left) != self.me && Some(*of) == generation).map(|(left, _)| left)
+    }
+
+    /// PH1: linking was switched off: the music left here is forgotten.
+    pub fn forget_left(&mut self) {
+        self.left = None;
     }
 
     /// Stage A's list of devices (3.1): rows other than this device are tappable only when

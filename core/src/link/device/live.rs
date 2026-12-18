@@ -5411,6 +5411,18 @@ impl Peer {
         });
     }
 
+    /// PH1: the bounded take `nonce`, if it waits here, is ended for `end`.
+    fn end_take(&mut self, target: LivePeer, nonce: Nonce, end: TakeEnd, outcomes: &mut PressOutcomes) {
+        let name = self.name.clone();
+        self.pressed.retain(|press| {
+            if press.nonce == nonce && press.action.take_wait_until().is_some() {
+                outcomes.ended_takes.push(EndedTake { target, nonce: press.nonce, name: name.clone(), end });
+                return false;
+            }
+            true
+        });
+    }
+
     /// The bounded takes past their deadline, taken out: their nonces.
     fn expire_waiting_takes(&mut self, now: u64) -> Vec<Nonce> {
         let mut expired = Vec::new();
