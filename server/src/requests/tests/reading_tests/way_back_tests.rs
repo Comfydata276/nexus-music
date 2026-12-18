@@ -631,6 +631,9 @@ fn s19f_an_import_of_many_looks_once_at_what_lidarr_dropped_and_lets_others_betw
         in_batch(&server, &member, import).iter().filter(|line| matches!(line, BatchLineProgress::Asked { .. })).count() as i64 == MANY
     });
     server.kill_child();
+    // What the stopped server had already sent is written down before the count begins: it
+    // is the restarted server's looks that are counted.
+    lidarr.settle();
     drop_the_reading(&lidarr);
     {
         let mut state = lock(&lidarr.state);

@@ -332,7 +332,21 @@ struct MockLidarr {
     stop: Arc<AtomicBool>,
     hold: Arc<HeldResponse>,
     overlap_seen: Arc<AtomicBool>,
+    /// Calls taken in, calls done with, and passes of the door that found nobody waiting
+    /// ([`MockLidarr::settle`]).
+    taken: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<std::sync::atomic::AtomicUsize>,
+    empty_passes: Arc<std::sync::atomic::AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+/// Counts a call as done with however its worker ends.
+struct DoneWith(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DoneWith {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl MockLidarr {
@@ -349,16 +363,23 @@ impl MockLidarr {
         let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let overlap_seen = Arc::new(AtomicBool::new(false));
         let overlap = overlap_seen.clone();
+        let taken: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let done: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let empty_passes: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let (taking, doing, passing) = (taken.clone(), done.clone(), empty_passes.clone());
         let thread = thread::spawn(move || {
             let mut workers = Vec::new();
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
+                        taking.fetch_add(1, Ordering::SeqCst);
+                        let done_with = DoneWith(doing.clone());
                         let available = available.clone();
                         let blocked = blocked.clone();
                         let in_flight = in_flight.clone();
                         let overlap = overlap.clone();
                         workers.push(thread::spawn(move || {
+                            let _done_with = done_with;
                             let Some(incoming) = question(&mut socket) else { return };
                             if incoming.target == "/api/v1/system/status" {
                                 let mut state = lock(&available);
@@ -434,7 +455,10 @@ impl MockLidarr {
                             let _ = response(&mut socket, "200 OK", "Content-Type: application/json\r\n", body.to_string().as_bytes());
                         }));
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        passing.fetch_add(1, Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(2));
+                    }
                     Err(err) => panic!("stand-in accept failed: {err}"),
                 }
             }
@@ -442,7 +466,7 @@ impl MockLidarr {
                 answer.join().unwrap();
             }
         });
-        Self { address, state, stop, hold, overlap_seen, thread: Some(thread) }
+        Self { address, state, stop, hold, overlap_seen, taken, done, empty_passes, thread: Some(thread) }
     }
 
     fn hold_response(&self, exchange: Option<(&'static str, &'static str)>) {
@@ -459,6 +483,21 @@ impl MockLidarr {
         while lock(&self.state).calls.iter().filter(|&call| call == expected).count() < count {
             assert!(Instant::now() < until, "Lidarr did not receive {expected}");
             thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// Waits until every call that has reached it is done with. A call is written down when
+    /// it is answered, after any delay the test has set, so one a server sent just before it
+    /// was stopped can be written down after that. Whoever counts calls from a point on, with
+    /// the server that sent them gone, settles first.
+    fn settle(&self) {
+        // A pass of the door begun after now that found nobody waiting: whatever had come
+        // before it has been taken in, and counted.
+        let after = self.empty_passes.load(Ordering::SeqCst) + 2;
+        let until = Instant::now() + Duration::from_secs(8);
+        while self.empty_passes.load(Ordering::SeqCst) < after || self.done.load(Ordering::SeqCst) < self.taken.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "Lidarr's stand-in did not finish the calls it had");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
