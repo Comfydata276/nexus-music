@@ -337,6 +337,9 @@ const QUIET: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const IDLE: Duration = Duration::from_secs(2);
+// A transfer still watched is never cut by IDLE only while the watcher walks away first.
+#[cfg(not(test))]
+const _: () = assert!(QUIET.as_secs() < IDLE.as_secs(), "QUIET must stay below IDLE");
 
 /// Downloads one song to where it's kept. Left unfinished if told to stop, the connection
 /// fails or it goes quiet; it'll be asked for again if it's still wanted.
@@ -666,12 +669,22 @@ mod tests {
         let ahead = Ahead::new();
         ahead.want(wanted());
         stalled.recv_timeout(Duration::from_secs(10)).expect("the first go stalled");
+        // Walked away from only once all it was sent is in its file: nothing more is on its way,
+        // so only the idle limit can end it (not PD1's rule meeting a late byte).
+        let arriving = path.with_extension("fetch");
+        let until = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(&arriving).map(|meta| meta.len()).unwrap_or(0) < 100_000 {
+            assert!(Instant::now() < until, "the first go never wrote what it was sent");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         ahead.want(Vec::new());
         let_go(&ahead);
         let walked_away = Instant::now();
         ahead.want(wanted());
         let at = let_go_of.recv_timeout(IDLE + Duration::from_secs(10)).expect("the first go never let go of its connection");
         assert!(at - walked_away < IDLE + Duration::from_secs(5), "let go only after {:?}", at - walked_away);
+        // Not at once: that would be something other than the idle limit ending it.
+        assert!(at - walked_away >= IDLE / 2, "let go after only {:?}: not the idle limit", at - walked_away);
         let until = Instant::now() + Duration::from_secs(15);
         while !ready(&path) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
