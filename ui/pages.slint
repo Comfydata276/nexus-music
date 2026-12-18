@@ -1376,7 +1376,8 @@ export component TrackListPage inherits Rectangle {
     // header, the songs, then any shelves. Songs all have the same height, so the page works out
     // for itself which ones are in view and only those exist at any moment. (A long playlist
     // would otherwise mean thousands of rows.)
-    property <length> hero-height: clamp(self.width * 0.24, 140px, 232px) + 48px;
+    // The header as tall as it is drawn: the cover's height, or more when its words need it.
+    property <length> hero-height: hero.height;
     property <length> row-height: 56px;
     property <length> section-height: 44px;
     property <length> header-height: self.hero-height + 72px + 36px + 8px;
@@ -1418,7 +1419,7 @@ export component TrackListPage inherits Rectangle {
             self.content-y = max(self.content-y, min(0px, self.visible-height - self.content-height));
         }
 
-        Hero {
+        hero := Hero {
             x: 0;
             y: 0;
             width: scroll.visible-width;

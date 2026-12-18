@@ -1,9 +1,11 @@
 //! The red line at the top of a page, such as Downloads' "… couldn't be downloaded. …" beside
 //! "Retry failed", is read whole at both sizes of a laptop: it wraps, as the page's other long
 //! lines do, inside the page's header, and "Retry failed" stays in sight (W-SMALL, x34 D1).
+//! With songs on the page, the header that grew for it pushes the action bar and the songs
+//! down: nothing is drawn over the line.
 //! (Here for the window this module's tests already make.)
 
-use slint::ComponentHandle;
+use slint::{ComponentHandle, ModelRc, VecModel};
 use slint::private_unstable_api::re_exports::{ComplexText, Item, ItemRc, LogicalRect, Orientation, SimpleText, TextWrap, WindowInner};
 
 use super::tests::Shown;
@@ -96,6 +98,46 @@ fn the_failure_line_is_whole_and_retry_failed_in_sight() {
 
             let (retry, parents) = the_one(&shown, "Retry failed");
             inside(&in_window(&retry), &parents, &format!("{at}: Retry failed"));
+        }
+    }
+}
+
+/// Songs downloaded and one failed: the header grows for the line, and the action bar, the
+/// column header and the songs move down with it, so none of them is drawn over the line or
+/// "Retry failed".
+#[test]
+fn the_failure_line_stays_clear_of_the_action_bar_and_the_songs() {
+    let _loop = crate::controller::test_loop::take();
+    for (width, height) in SIZES {
+        for (n, line) in LINES.into_iter().enumerate() {
+            let shown = Shown::new(&format!("nexus-notice-songs-{width}-{n}"), width, height);
+            let (app, view) = (shown.ctl.ui.global::<ui::App>(), shown.ctl.ui.global::<ui::View>());
+            let row = |title: &str| ui::Track { id: title.into(), title: title.into(), ..Default::default() };
+            view.set_tracks(ModelRc::new(VecModel::from(vec![row("Copper One"), row("Copper Three")])));
+            view.set_label("On this PC".into());
+            view.set_title("Downloads".into());
+            view.set_meta("2 songs, 8 MB".into());
+            view.set_action("Download all".into());
+            view.set_notice(line.into());
+            view.set_notice_action("Retry failed".into());
+            view.set_loading(false);
+            app.set_route("downloads".into());
+            app.set_page(ui::Page::Tracklist);
+            shown.settle();
+            shown.picture(&format!("notice-songs-{width}-{n}"));
+
+            let at = format!("{width}x{height}, line {n}");
+            let (bar_words, bar_parents) = the_one(&shown, "Download all");
+            // The action bar: the outermost of the button's parents that is the bar's 72 px.
+            let bar = bar_parents.iter().filter(|rect| (rect.size.height - 72.0).abs() < 0.5).next()
+                .unwrap_or_else(|| panic!("{at}: no action bar around {:?}", in_window(&bar_words)));
+            let (first_song, _) = the_one(&shown, "Copper One");
+            for (words, what) in [(line, "the line"), ("Retry failed", "Retry failed")] {
+                let (item, _) = the_one(&shown, words);
+                let rect = in_window(&item);
+                assert!(rect.max_y() <= bar.min_y() + 0.5, "{at}: {what} reaches {} under the action bar at {}", rect.max_y(), bar.min_y());
+                assert!(rect.max_y() <= in_window(&first_song).min_y(), "{at}: {what} is over the first song");
+            }
         }
     }
 }
