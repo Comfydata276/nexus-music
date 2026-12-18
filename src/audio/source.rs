@@ -137,6 +137,14 @@ struct Shared {
     cancel: AtomicBool,
     /// Something went wrong fetching this track, as against decoding it.
     trouble: AtomicBool,
+    /// The try ended because its connection went silent: the no-bytes rule in `watch`, or the
+    /// idle limit on the connection itself. Its retry is `after_silence` (PD1f).
+    silent: AtomicBool,
+    /// This is a retry of a try of the same song that ended because its connection went
+    /// silent. The server has by then been converting the song for `STALL_GIVE_UP` or more, so
+    /// a conversion that still brings nothing at all is given `STALL_RESTART`, as files sent as
+    /// stored are (PD1f). A first try keeps `STALL_GIVE_UP`.
+    after_silence: bool,
     interrupt: Arc<Interrupt>,
     /// While set, the source claims it can't seek. See `Download::hold_seeking`.
     seek_held: AtomicBool,
@@ -158,9 +166,10 @@ impl Shared {
         // A connection that has brought nothing at all since it answered is as good as dropped:
         // the try ends, as a dropped one does, rather than asking again and again (PD1e). A file
         // sent as stored is asked again at STALL_RESTART anyway; a conversion was always given
-        // STALL_GIVE_UP for its first bytes, and keeps it.
+        // STALL_GIVE_UP for its first bytes, and keeps it on a first try. Asked for again after a
+        // try that went silent, it has STALL_RESTART too (PD1f).
         if !state.brought {
-            if self.ranged() || quiet >= STALL_GIVE_UP {
+            if self.ranged() || self.after_silence || quiet >= STALL_GIVE_UP {
                 self.end_try(state);
             }
             return;
@@ -185,6 +194,7 @@ impl Shared {
         state.error = Some("The connection to the server went quiet.".into());
         state.ended_at = Some(state.downloaded);
         self.trouble.store(true, Ordering::Relaxed);
+        self.silent.store(true, Ordering::Relaxed);
         self.progress.notify_all();
     }
 }
@@ -201,6 +211,7 @@ impl Download {
         ranged: bool,
         size: u64,
         live: bool,
+        after_silence: bool,
         dir: &std::path::Path,
         keep: Option<(PathBuf, u64)>,
         interrupt: Arc<Interrupt>,
@@ -233,6 +244,8 @@ impl Download {
             progress: Condvar::new(),
             cancel: AtomicBool::new(false),
             trouble: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            after_silence,
             interrupt,
             seek_held: AtomicBool::new(false),
         });
@@ -261,6 +274,11 @@ impl Download {
     /// Whether what went wrong with this track was fetching it.
     pub fn troubled(&self) -> bool {
         self.shared.trouble.load(Ordering::Relaxed)
+    }
+
+    /// Whether the try ended because its connection went silent (see `Shared::silent`).
+    pub fn went_silent(&self) -> bool {
+        self.shared.silent.load(Ordering::Relaxed)
     }
 
     /// Makes the source report itself unseekable until `allow_seeking` is called.
@@ -411,7 +429,8 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
                 Err(e) => {
                     failures += 1;
                     if failures > 4 || !shared.ranged() {
-                        return finish(shared, attempt, Some(format!("The connection dropped: {e}")));
+                        // The idle limit ending a connection that went silent is not a drop.
+                        return finish_as(shared, attempt, Some(format!("The connection dropped: {e}")), timed_out(&e));
                     }
                     pause_before_retry(shared, failures);
                     continue 'request;
@@ -457,7 +476,19 @@ fn live_loop(shared: &Shared) {
     }
 }
 
+/// Whether a read failed because the connection's idle limit ran out: it went silent.
+fn timed_out(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::TimedOut
+        || e.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()).is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+}
+
 fn finish(shared: &Shared, attempt: u64, error: Option<String>) {
+    finish_as(shared, attempt, error, false)
+}
+
+/// Ends the try `attempt`: well if there is no `error`. `silent` says the error was the
+/// connection going silent (see `Shared::silent`).
+fn finish_as(shared: &Shared, attempt: u64, error: Option<String>, silent: bool) {
     let mut state = shared.state.lock().unwrap();
     if state.attempt != attempt {
         return;
@@ -474,6 +505,7 @@ fn finish(shared: &Shared, attempt: u64, error: Option<String>) {
         state.error = None;
         state.ended_at = None;
         shared.trouble.store(false, Ordering::Relaxed);
+        shared.silent.store(false, Ordering::Relaxed);
     }
     state.opened = true;
     match error {
@@ -495,6 +527,9 @@ fn finish(shared: &Shared, attempt: u64, error: Option<String>) {
         Some(e) => {
             state.error = Some(e);
             shared.trouble.store(true, Ordering::Relaxed);
+            if silent {
+                shared.silent.store(true, Ordering::Relaxed);
+            }
         }
     }
     shared.progress.notify_all();
@@ -807,7 +842,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, ranged, 0, false, &dir, keep, interrupt), dir)
+        (Download::start(client, url, ranged, 0, false, false, &dir, keep, interrupt), dir)
     }
 
     #[test]
@@ -836,7 +871,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir_all(&dir).unwrap();
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, size, false, &dir, None, Arc::default());
+            let download = Download::start(client, url, false, size, false, false, &dir, None, Arc::default());
             let mut reader = download.reader().unwrap();
             assert_eq!(download.ranged(), whole, "{length:?}, ranges {ranges}, size {size}");
             let mut all = Vec::new();
@@ -953,7 +988,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        let download = Download::start(client, url, false, 0, true, &dir, None, Arc::default());
+        let download = Download::start(client, url, false, 0, true, false, &dir, None, Arc::default());
         let mut reader = download.reader().unwrap();
         let mut got = vec![0u8; 20_000];
         reader.read_exact(&mut got).unwrap();
@@ -1068,7 +1103,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
         // The first connection: nothing at all.
-        let silent = Download::start(client.clone(), url.clone(), false, 0, true, &dir, None, Arc::default());
+        let silent = Download::start(client.clone(), url.clone(), false, 0, true, false, &dir, None, Arc::default());
         let mut reader = silent.reader().unwrap();
         let began = Instant::now();
         let mut got = vec![0u8; 1000];
@@ -1076,7 +1111,7 @@ mod tests {
         assert!(error.to_string().contains("went quiet"), "{error}");
         assert!(began.elapsed() < (STALL_RESTART + STALL_GIVE_UP) / 2, "took {:?}", began.elapsed());
         // The second: it has played, then goes quiet.
-        let playing = Download::start(client, url, false, 0, true, &dir, None, Arc::default());
+        let playing = Download::start(client, url, false, 0, true, false, &dir, None, Arc::default());
         let mut reader = playing.reader().unwrap();
         let mut got = vec![0u8; 20_000];
         reader.read_exact(&mut got).unwrap();
@@ -1091,10 +1126,15 @@ mod tests {
 
     /// Starts a conversion (no byte ranges), kept at `keep` once whole (at least `least` bytes).
     fn start_conversion(url: String, keep: Option<(PathBuf, u64)>) -> (Download, PathBuf) {
+        start_conversion_as(url, keep, false)
+    }
+
+    /// The same, as a retry after a try that went silent if `after_silence`.
+    fn start_conversion_as(url: String, keep: Option<(PathBuf, u64)>, after_silence: bool) -> (Download, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, false, 0, false, &dir, keep, Arc::default()), dir)
+        (Download::start(client, url, false, 0, false, after_silence, &dir, keep, Arc::default()), dir)
     }
 
     /// Waits until the download's own thread has finished with it (only `download` and
@@ -1144,6 +1184,85 @@ mod tests {
         let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
         assert!(error.to_string().contains("went quiet"), "{error}");
         assert!(began.elapsed() >= STALL_GIVE_UP, "gave up after {:?}", began.elapsed());
+        assert!(download.went_silent(), "a try ended for bringing nothing went silent");
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1f: a conversion asked for again after a try of it went silent is given STALL_RESTART
+    /// for its first bytes, not STALL_GIVE_UP: one that brings nothing is given up on sooner (and
+    /// is silent again, so the retry after it is quick too); one whose first bytes come within
+    /// STALL_RESTART plays whole, on one connection.
+    #[test]
+    fn a_retry_after_silence_gives_up_on_a_silent_conversion_sooner() {
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| {
+            head(stream, "200 OK", None);
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start_conversion_as(url, None, true);
+        let began = Instant::now();
+        let mut got = Vec::new();
+        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        let took = began.elapsed();
+        assert!(took >= STALL_RESTART && took < STALL_GIVE_UP, "gave up after {took:?}");
+        assert!(download.went_silent());
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+
+        let content = song(30_000);
+        let served = content.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let url = server(move |_, _, stream| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            head(stream, "200 OK", None);
+            let _ = stream.flush();
+            std::thread::sleep(STALL_RESTART / 2);
+            let _ = stream.write_all(&served);
+        });
+        let (download, dir) = start_conversion_as(url, None, true);
+        let mut got = Vec::new();
+        download.reader().unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == content, "a retry whose bytes come in time arrived whole");
+        assert!(!download.troubled() && !download.went_silent());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1f: a try whose connection the idle limit ends (nobody watching it) went silent; one
+    /// whose connection drops did not, and its retry keeps the first try's wait.
+    #[test]
+    fn only_a_silent_connection_marks_a_try_as_gone_silent() {
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| {
+            head(stream, "200 OK", None);
+            let _ = stream.write_all(&song(10_000));
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start_conversion(url, None);
+        let until = Instant::now() + IDLE + Duration::from_secs(5);
+        while !download.troubled() {
+            assert!(Instant::now() < until, "the idle limit never ended the try");
+            std::thread::sleep(WAIT_STEP);
+        }
+        assert!(download.went_silent(), "the idle limit ended it: it went silent");
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+
+        let url = server(move |_, _, stream| {
+            head(stream, "200 OK", Some(50_000));
+            let _ = stream.write_all(&song(10_000));
+        });
+        let (download, dir) = start_conversion(url, None);
+        let mut got = Vec::new();
+        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        assert!(!error.to_string().contains("went quiet"), "{error}");
+        assert!(download.troubled() && !download.went_silent(), "a drop is not silence");
         drop(download);
         let _ = fs::remove_dir_all(dir);
     }
@@ -1172,7 +1291,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, 0, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
+            let download = Download::start(client, url, false, 0, false, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
             let mut reader = download.reader().unwrap();
             // Some audio in hand: the reader is behind what has arrived.
             let mut got = vec![0u8; 5_000];
@@ -1299,7 +1418,7 @@ mod tests {
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
             // The whole song would come to at least 50,000 bytes.
-            let download = Download::start(client, url, false, 0, false, &dir, Some((keep.clone(), 50_000)), Arc::default());
+            let download = Download::start(client, url, false, 0, false, false, &dir, Some((keep.clone(), 50_000)), Arc::default());
             let mut got = Vec::new();
             download.reader().unwrap().read_to_end(&mut got).unwrap();
             assert!(got == content);

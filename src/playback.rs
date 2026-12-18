@@ -118,6 +118,15 @@ pub struct Playback {
     /// connection failed, and whether it's now waiting for the server to come back.
     reconnects: u32,
     waiting_for_server: bool,
+    /// The current song's last try ended because its connection went silent, and the load
+    /// about to be asked for is its retry: told to the engine as `TrackRequest::after_silence`
+    /// (PD1f). Set only by `retry_current`; taken by the next load, whatever it is.
+    retry_after_silence: bool,
+    /// The current song's last try that failed on the connection ended because it went silent.
+    ended_silent: bool,
+    /// Whether the load last asked for was a retry after silence (what the engine was told).
+    #[cfg(test)]
+    asked_after_silence: bool,
     /// The music login's gate the current song was asked for on (`Client::identity`): a stream
     /// that stops on another one than the login in use now is asked for again at once under
     /// the current one (W7c item 4, C82).
@@ -198,6 +207,10 @@ impl Playback {
             failures: 0,
             reconnects: 0,
             waiting_for_server: false,
+            retry_after_silence: false,
+            ended_silent: false,
+            #[cfg(test)]
+            asked_after_silence: false,
             opened_with: 0,
             seen_at: None,
             stuck_ticks: 0,
@@ -789,7 +802,12 @@ impl Controller {
             pb.scrobbled = false;
             pb.waiting_for_server = false;
             pb.opened_with = client.identity();
-            let request = self.request_for(&mut pb, &song, token, at);
+            let after_silence = std::mem::take(&mut pb.retry_after_silence);
+            #[cfg(test)]
+            {
+                pb.asked_after_silence = after_silence;
+            }
+            let request = TrackRequest { after_silence, ..self.request_for(&mut pb, &song, token, at) };
             (request, pb.playing)
         };
         self.retry_timer.stop();
@@ -846,6 +864,7 @@ impl Controller {
                 base_secs: 0.0,
                 duration_secs: 0.0,
                 continues: false,
+                after_silence: false,
             };
         }
         if let Some(path) = self.downloads.borrow().path_of(&song.id).filter(|_| !pb.bad_downloads.contains(&song.id)) {
@@ -866,6 +885,7 @@ impl Controller {
                 base_secs: 0.0,
                 duration_secs,
                 continues: false,
+                after_silence: false,
             };
         }
         // A copy kept from an earlier play, or fetched ahead, plays from disk too.
@@ -888,6 +908,7 @@ impl Controller {
                 base_secs: 0.0,
                 duration_secs,
                 continues: false,
+                after_silence: false,
             };
         }
         journal::source(token, Sound::Streamed, token == pb.current_token);
@@ -907,6 +928,7 @@ impl Controller {
                 base_secs: 0.0,
                 duration_secs,
                 continues: false,
+                after_silence: false,
             }
         } else {
             // The server skips ahead for us; the stream then starts at `offset`.
@@ -927,6 +949,7 @@ impl Controller {
                 base_secs: offset,
                 duration_secs,
                 continues: false,
+                after_silence: false,
             }
         }
     }
@@ -1836,7 +1859,7 @@ impl Controller {
                     self.toast("No sound device found, so playback is paused.");
                 }
             }
-            Event::Failed { token, message, unsupported, network, shape } => {
+            Event::Failed { token, message, unsupported, network, silent, shape } => {
                 let (retry, title, position) = {
                     let mut pb = self.playback.borrow_mut();
                     if token != pb.current_token {
@@ -1848,6 +1871,7 @@ impl Controller {
                         // The stream stopped arriving. That's the connection, not the song.
                         let attempt = pb.reconnects;
                         pb.reconnects += 1;
+                        pb.ended_silent = silent;
                         drop(pb);
                         return self.reconnect(token, attempt, &song, message, shape);
                     }
@@ -1949,10 +1973,12 @@ impl Controller {
     /// Asks for the current song's stream again, from where it had got to.
     fn retry_current(self: &Rc<Self>, token: u64) {
         let position = {
-            let pb = self.playback.borrow();
+            let mut pb = self.playback.borrow_mut();
             if pb.current_token != token {
                 return;
             }
+            // A try that went silent: its retry is asked for as one (PD1f).
+            pb.retry_after_silence = std::mem::take(&mut pb.ended_silent);
             pb.position
         };
         let radio = self.playback.borrow().current().is_some_and(|song| !song.radio_url.is_empty());
@@ -3694,6 +3720,44 @@ mod tests {
         assert!(!ctl.renewed_since(second.identity()), "opened on the client in use");
         second.set_aside();
         assert!(!ctl.renewed_since(opened), "nothing that may send");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PD1f: only a retry of the current song after a try that went silent is asked for as
+    /// one (a conversion then gives up sooner on a connection that brings nothing). Its next
+    /// retry after a drop, a seek, and another song all start again with the first try's wait.
+    #[test]
+    fn only_a_retry_after_silence_is_asked_for_as_one() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-pd1f-retry")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        let long = |id: &str| Song { id: id.to_string(), duration: 600, ..Default::default() };
+        ctl.play_songs(vec![long("A"), long("B")], 0, "", false);
+        let asked = || ctl.playback.borrow().asked_after_silence;
+        let fail = |silent: bool| {
+            let token = ctl.playback.borrow().current_token;
+            let message = "The connection to the server went quiet.".to_string();
+            ctl.on_engine_event(Event::Failed { token, message, unsupported: false, network: true, silent, shape: FaultShape::Connection });
+            ctl.retry_current(token);
+        };
+        assert!(!asked(), "a first try");
+        fail(true);
+        assert!(asked(), "a retry after a try that went silent");
+        fail(true);
+        assert!(asked(), "and the retry after that one");
+        ctl.seek_here(300.0);
+        assert!(!asked(), "a seek starts again");
+        fail(true);
+        assert!(asked());
+        fail(false);
+        assert!(!asked(), "a retry after a drop");
+        fail(true);
+        ctl.next_track_here();
+        assert!(!asked(), "another song");
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);

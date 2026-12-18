@@ -67,6 +67,9 @@ pub struct TrackRequest {
     /// the album has them, without a crossfade: a live album or a continuous mix mustn't be
     /// blended at every track mark.
     pub continues: bool,
+    /// A retry of the song after a try that ended because its connection went silent: a
+    /// conversion that brings nothing at all is given up on sooner (see `Download::start`).
+    pub after_silence: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -75,8 +78,9 @@ pub enum Event {
     Started(u64),
     /// Everything queued in the engine has finished playing.
     Finished,
-    /// `network` is whether fetching the track is what went wrong, as against playing it.
-    Failed { token: u64, message: String, unsupported: bool, network: bool, shape: FaultShape },
+    /// `network` is whether fetching the track is what went wrong, as against playing it;
+    /// `silent`, whether that was its connection going silent (`Download::went_silent`).
+    Failed { token: u64, message: String, unsupported: bool, network: bool, silent: bool, shape: FaultShape },
     /// A radio station announced what it's playing.
     StreamTitle { token: u64, title: String },
     /// The output device was (re)opened: how it's being driven, in words.
@@ -301,6 +305,7 @@ struct OpenError {
     message: String,
     unsupported: bool,
     network: bool,
+    silent: bool,
     shape: FaultShape,
 }
 
@@ -705,6 +710,7 @@ impl Worker {
                         message: e.message,
                         unsupported: e.unsupported,
                         network: e.network,
+                        silent: e.silent,
                         shape: e.shape,
                     }),
                 }
@@ -779,6 +785,7 @@ impl Worker {
                 message: "Couldn't start a thread to open the track.".into(),
                 unsupported: false,
                 network: false,
+                silent: false,
                 shape: FaultShape::Unavailable,
             });
         }
@@ -952,12 +959,14 @@ impl Worker {
             Err(e) => {
                 let token = deck.token;
                 let network = deck.download.as_ref().is_some_and(|download| download.troubled());
+                let silent = deck.download.as_ref().is_some_and(|download| download.went_silent());
                 // Whatever was decoded so far plays out; the player decides what follows.
                 self.emit(Event::Failed {
                     token,
                     message: if network { format!("{e}") } else { format!("Playback stopped: {e}") },
                     unsupported: false,
                     network,
+                    silent,
                     shape: if network { FaultShape::Connection } else { FaultShape::Read },
                 });
                 self.failed = true;
@@ -994,6 +1003,7 @@ impl Worker {
                     message: format!("Playback stopped: {e}"),
                     unsupported: false,
                     network: false,
+                    silent: false,
                     shape: FaultShape::Decode,
                 });
                 self.failed = true;
@@ -1355,7 +1365,7 @@ fn run_resampler(rs: &mut ResamplerState, out: &mut Vec<f32>) {
 }
 
 fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
-    let fail = |message: String, unsupported: bool, shape| OpenError { message, unsupported, network: false, shape };
+    let fail = |message: String, unsupported: bool, shape| OpenError { message, unsupported, network: false, silent: false, shape };
     let (source, download): (Box<dyn symphonia::core::io::MediaSource>, Option<Download>) = match &request.local {
         Some(path) => {
             let file = std::fs::File::open(path)
@@ -1363,8 +1373,17 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
             (Box::new(file), None)
         }
         None => {
-            let download =
-                Download::start(client, request.url.clone(), request.ranged, request.size, request.live, dir, request.keep.clone(), interrupt);
+            let download = Download::start(
+                client,
+                request.url.clone(),
+                request.ranged,
+                request.size,
+                request.live,
+                request.after_silence,
+                dir,
+                request.keep.clone(),
+                interrupt,
+            );
             // These two formats decide whether they can seek only when asked to, so it's safe
             // to skip the tag check at the end of the file. Others (MP4, Ogg) need the end
             // while opening.
@@ -1372,7 +1391,13 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
                 download.hold_seeking();
             }
             // The download never got going: the server couldn't be reached, or said no.
-            let reader = download.reader().map_err(|e| OpenError { message: e.to_string(), unsupported: false, network: true, shape: FaultShape::Connection })?;
+            let reader = download.reader().map_err(|e| OpenError {
+                message: e.to_string(),
+                unsupported: false,
+                network: true,
+                silent: download.went_silent(),
+                shape: FaultShape::Connection,
+            })?;
             (Box::new(reader), Some(download))
         }
     };
@@ -1393,9 +1418,10 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
             // A file that stopped arriving while it was being opened is the connection's
             // doing, and it isn't a format to ask the server to convert.
             let network = download.as_ref().is_some_and(|download| download.troubled());
+            let silent = download.as_ref().is_some_and(|download| download.went_silent());
             let unsupported = matches!(e, SymError::Unsupported(_)) && !network;
             let shape = if network { FaultShape::Connection } else { FaultShape::Decode };
-            OpenError { message: format!("This file couldn't be read: {e}"), unsupported, network, shape }
+            OpenError { message: format!("This file couldn't be read: {e}"), unsupported, network, silent, shape }
         })?;
     if let Some(download) = &download {
         download.allow_seeking();
@@ -1822,6 +1848,7 @@ mod tests {
             base_secs: 0.0,
             duration_secs: 0.5,
             continues: false,
+            after_silence: false,
         }
     }
 
