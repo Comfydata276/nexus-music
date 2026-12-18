@@ -17,7 +17,9 @@ component Hero inherits Rectangle {
     property <length> title-size: min(
         View.title.character-count > 34 ? 30px : View.title.character-count > 18 ? 42px : 60px,
         max(26px, self.room / (0.64 * clamp(View.title.character-count, 4, 14))));
-    height: self.art + 48px;
+    // As tall as the cover, or taller when the words beside it need it, such as a long red
+    // line that wraps (W-SMALL): never drawn over the list below.
+    height: max(self.art + 48px, words.min-height + 40px);
 
     HorizontalLayout {
         padding-left: Theme.page-pad;
@@ -53,7 +55,7 @@ component Hero inherits Rectangle {
             }
         }
 
-        VerticalLayout {
+        words := VerticalLayout {
             alignment: end;
             spacing: 8px;
 
@@ -99,12 +101,13 @@ component Hero inherits Rectangle {
             if View.notice != "": HorizontalLayout {
                 spacing: 12px;
 
+                // Read whole: it wraps, beside what can be done about it (W-SMALL, x34 D1).
                 Text {
                     horizontal-stretch: 1;
                     text: View.notice;
                     color: Theme.danger;
                     font-size: 13px;
-                    overflow: elide;
+                    wrap: word-wrap;
                     vertical-alignment: center;
                 }
 
