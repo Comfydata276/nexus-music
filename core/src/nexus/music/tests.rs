@@ -250,6 +250,28 @@ fn a_sealed_password_opens_only_under_every_part_of_its_current_binding() {
 }
 
 #[test]
+fn a_password_sealed_by_this_server_still_opens_from_the_bytes_it_kept() {
+    // Independently computed using Python: HChaCha20 written from
+    // draft-irtf-cfrg-xchacha-03 (checked against its vector A.3.1) and the
+    // cryptography package's ChaCha20-Poly1305, over this binding's bytes.
+    let kept = "050505050505050505050505050505050505050505050505b4c214806d1bac0fab1fd56090f4caac49b54cffb48efc646e69658594317b5c";
+    let key = SealingKey::new([7; 32]);
+    let bind = CredentialBinding {
+        backend: BackendId::from_bytes([1; 16]),
+        account: AccountId::new(2).unwrap(),
+        internal: "http://navidrome.example.test:4533".into(),
+        name: Name::new("Alice").unwrap(),
+        count: 4,
+    };
+    let sealed = key.seal(&bind, b"Example password", [5; NONCE_BYTES]).unwrap();
+    let written: String = sealed.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(written, kept);
+    let bytes: Vec<u8> = (0..kept.len()).step_by(2).map(|at| u8::from_str_radix(&kept[at..at + 2], 16).unwrap()).collect();
+    let read = SealedCredential::from_bytes(&bytes).unwrap();
+    assert_eq!(&*key.open(&bind, &read).unwrap(), b"Example password");
+}
+
+#[test]
 fn hand_out_uses_only_the_current_account_and_seal_and_takes_a_fresh_salt() {
     let backend = BackendId::from_bytes([5; 16]);
     let account = AccountId::new(1).unwrap();

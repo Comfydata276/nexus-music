@@ -212,4 +212,24 @@ mod tests {
         assert!(SealedLidarrKey::from_bytes(&[0; LIDARR_NONCE_BYTES]).is_none());
         assert_eq!(format!("{sealing:?} {sealed:?}"), "LidarrSealingKey(..) SealedLidarrKey(..)");
     }
+
+    #[test]
+    fn a_lidarr_key_sealed_by_this_server_still_opens_from_the_bytes_it_kept() {
+        // Independently computed using Python: HChaCha20 written from
+        // draft-irtf-cfrg-xchacha-03 (checked against its vector A.3.1) and the
+        // cryptography package's ChaCha20-Poly1305, over this binding's bytes.
+        let kept = "0909090909090909090909090909090909090909090909091e01fd140810fc781cdab91686694af92ad2194a57eace8ce95b7c";
+        let sealing = LidarrSealingKey::new([5; 32]);
+        let key = LidarrKey::new("made-up-key").unwrap();
+        let bound = LidarrBinding {
+            backend: BackendId::from_bytes([7; 16]),
+            address: InternalAddress::new("http://lidarr.example.test:8686").unwrap(),
+            revision: 2,
+        };
+        let sealed = sealing.seal(&bound, &key, [9; LIDARR_NONCE_BYTES]).unwrap();
+        let written: String = sealed.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(written, kept);
+        let bytes: Vec<u8> = (0..kept.len()).step_by(2).map(|at| u8::from_str_radix(&kept[at..at + 2], 16).unwrap()).collect();
+        assert_eq!(sealing.open(&bound, &SealedLidarrKey::from_bytes(&bytes).unwrap()), Some(key));
+    }
 }
