@@ -226,8 +226,104 @@ impl Ahead {
 struct Transfer {
     arrived: AtomicU64,
     over: AtomicBool,
-    /// The watcher has walked away: the file is no longer this transfer's to touch.
-    dropped: AtomicBool,
+    /// The file arriving, and whether the watcher has walked away. Every step a transfer takes
+    /// with the file is taken holding this, and so is the watcher's walking away: once it has
+    /// walked away, nothing of this transfer's touches the file again, so a later go at the
+    /// same song has it to itself (PD1, the review's item 7).
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    walked_away: bool,
+    file: Option<fs::File>,
+}
+
+/// What has just happened to a transfer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arrival {
+    /// The server has answered: the song is on its way.
+    Answered,
+    /// Some of it has come.
+    Bytes,
+    /// All of it has come.
+    Whole,
+    /// It stopped short, or failed.
+    Short,
+}
+
+/// What a transfer does with the file arriving.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    /// Makes it, empty.
+    Make,
+    /// Adds what came.
+    Add,
+    /// Gives it the song's own name: it is kept.
+    Publish,
+    /// Takes it away.
+    Discard,
+    /// Nothing: the file is no longer this transfer's (the watcher walked away from it, and took
+    /// it away then). However late its answer or its bytes come, they make, add, publish and
+    /// take away nothing: what a later go at the song made is that go's.
+    LeaveAlone,
+}
+
+/// The rule for every step: only a transfer still watched touches the file.
+fn then(walked_away: bool, arrival: Arrival) -> Then {
+    match (walked_away, arrival) {
+        (true, _) => Then::LeaveAlone,
+        (false, Arrival::Answered) => Then::Make,
+        (false, Arrival::Bytes) => Then::Add,
+        (false, Arrival::Whole) => Then::Publish,
+        (false, Arrival::Short) => Then::Discard,
+    }
+}
+
+/// Whether what came is the whole song: something, at least the fewest bytes it can come to,
+/// and all the server said it would send.
+fn whole(got: u64, promised: Option<u64>, least: u64) -> bool {
+    got > 0 && got >= least && promised.is_none_or(|promised| got >= promised)
+}
+
+impl Transfer {
+    /// Takes the step `arrival` calls for, holding the file. False when the transfer is to go
+    /// no further.
+    fn step(&self, arrival: Arrival, arriving: &Path, kept: &Path, bytes: &[u8]) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|stuck| stuck.into_inner());
+        match then(held.walked_away, arrival) {
+            Then::Make => match fs::File::create(arriving) {
+                Ok(file) => {
+                    held.file = Some(file);
+                    true
+                }
+                Err(_) => false,
+            },
+            Then::Add => held.file.as_mut().is_some_and(|file| file.write_all(bytes).is_ok()),
+            Then::Publish => {
+                let flushed = held.file.take().is_some_and(|mut file| file.flush().is_ok());
+                if !flushed || fs::rename(arriving, kept).is_err() {
+                    let _ = fs::remove_file(arriving);
+                }
+                false
+            }
+            Then::Discard => {
+                held.file = None;
+                let _ = fs::remove_file(arriving);
+                false
+            }
+            Then::LeaveAlone => false,
+        }
+    }
+
+    /// The watcher walks away: the transfer's file is closed and taken away, and from now on
+    /// it is not the transfer's to touch.
+    fn walk_away(&self, arriving: &Path) {
+        let mut held = self.held.lock().unwrap_or_else(|stuck| stuck.into_inner());
+        held.walked_away = true;
+        held.file = None;
+        let _ = fs::remove_file(arriving);
+    }
 }
 
 /// How long a fetch may bring nothing before it's walked away from.
@@ -256,27 +352,29 @@ fn fetch(want: &Wanted, stop: &AtomicBool) {
             (had, since) = (now, Instant::now());
         }
         if stop.load(Ordering::Relaxed) || since.elapsed() > QUIET {
-            transfer.dropped.store(true, Ordering::Relaxed);
-            let _ = fs::remove_file(want.path.with_extension("fetch"));
+            transfer.walk_away(&want.path.with_extension("fetch"));
             return;
         }
     }
 }
 
 fn bring(want: &Wanted, transfer: &Transfer) {
-    let arriving = want.path.with_extension("fetch");
-    let dropped = || transfer.dropped.load(Ordering::Relaxed);
-    let done = (|| -> Result<(), String> {
-        let (mut body, length) = want.client.open_stream(&want.url, None).map_err(|e| e.to_string())?;
-        let mut file = fs::File::create(&arriving).map_err(|e| e.to_string())?;
+    let (arriving, kept) = (want.path.with_extension("fetch"), want.path.as_path());
+    let step = |arrival, bytes: &[u8]| transfer.step(arrival, &arriving, kept, bytes);
+    let came = (|| -> Option<bool> {
+        let (mut body, length) = want.client.open_stream(&want.url, None).ok()?;
+        if !step(Arrival::Answered, &[]) {
+            return None;
+        }
         let mut buffer = vec![0u8; 64 * 1024];
         let mut got: u64 = 0;
         loop {
-            match body.read(&mut buffer).map_err(|e| e.to_string())? {
-                _ if dropped() => return Err("stopped".into()),
+            match body.read(&mut buffer).ok()? {
                 0 => break,
                 count => {
-                    file.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+                    if !step(Arrival::Bytes, &buffer[..count]) {
+                        return None;
+                    }
                     got += count as u64;
                     transfer.arrived.store(got, Ordering::Relaxed);
                 }
@@ -284,17 +382,9 @@ fn bring(want: &Wanted, transfer: &Transfer) {
         }
         // Short of what was promised, or of what the whole song must come to: the
         // connection closed early.
-        if got == 0 || got < want.least || length.is_some_and(|length| got < length) {
-            return Err("incomplete".into());
-        }
-        file.flush().map_err(|e| e.to_string())
+        Some(whole(got, length, want.least))
     })();
-    if dropped() {
-        return;
-    }
-    if done.is_err() || fs::rename(&arriving, &want.path).is_err() {
-        let _ = fs::remove_file(&arriving);
-    }
+    step(if came == Some(true) { Arrival::Whole } else { Arrival::Short }, &[]);
 }
 
 #[cfg(test)]
@@ -351,6 +441,180 @@ mod tests {
         assert_ne!(cache.file("song-b", 320, "mp3"), theirs);
         cache.clear();
         assert_eq!(cache.size(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn only_a_transfer_still_watched_touches_the_file_arriving() {
+        use Arrival::*;
+        for (walked_away, arrival, wanted) in [
+            (false, Answered, Then::Make),
+            (false, Bytes, Then::Add),
+            (false, Whole, Then::Publish),
+            (false, Short, Then::Discard),
+            // Walked away from: its answer, its bytes, its end, however late, touch nothing.
+            (true, Answered, Then::LeaveAlone),
+            (true, Bytes, Then::LeaveAlone),
+            (true, Whole, Then::LeaveAlone),
+            (true, Short, Then::LeaveAlone),
+        ] {
+            assert_eq!(then(walked_away, arrival), wanted, "{walked_away} {arrival:?}");
+        }
+    }
+
+    #[test]
+    fn a_song_is_whole_with_all_it_promised_and_its_least() {
+        for (got, promised, least, wanted) in [
+            (0, None, 0, false),
+            (0, Some(0), 0, false),
+            (100, None, 0, true),
+            (100, Some(100), 0, true),
+            (99, Some(100), 0, false),
+            (100, None, 101, false),
+            (101, None, 101, true),
+            (150, Some(150), 120, true),
+            (110, Some(150), 100, false),
+        ] {
+            assert_eq!(whole(got, promised, least), wanted, "{got} {promised:?} {least}");
+        }
+    }
+
+    /// Waits for the fetch ahead to let go of the song it was fetching (walked away from it):
+    /// only then is the song, wanted again, fetched again at once (until then `want` takes it
+    /// for the go still under way, and the app asks again a few seconds later).
+    fn let_go(ahead: &Ahead) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while ahead.plan.0.lock().unwrap().busy.is_some() {
+            assert!(Instant::now() < until, "the fetch ahead never let go of the song");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The song's bytes, and a stand-in server for it whose first answer comes only once the
+    /// second has sent half the song (and the rest after a pause): the first go at the song
+    /// answered late, while the second is arriving. `first_asked` hears when the
+    /// first go asks.
+    fn late_first_answer(body: Arc<Vec<u8>>, first_asked: std::sync::mpsc::Sender<()>) -> (String, Arc<AtomicU64>) {
+        let asked = Arc::new(AtomicU64::new(0));
+        let half = Arc::new((Mutex::new(false), Condvar::new()));
+        let count = asked.clone();
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let go = count.fetch_add(1, Ordering::SeqCst);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let (lock, sent) = &*half;
+            if go == 0 {
+                let _ = first_asked.send(());
+                let guard = lock.lock().unwrap();
+                let _ = sent.wait_timeout_while(guard, Duration::from_secs(10), |half| !*half).unwrap();
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            } else {
+                let middle = body.len() / 2;
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body[..middle]);
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_millis(300));
+                *lock.lock().unwrap() = true;
+                sent.notify_all();
+                // Time for the first go's answer to arrive, then the rest of this one.
+                std::thread::sleep(Duration::from_millis(700));
+                let _ = stream.write_all(&body[middle..]);
+            }
+        });
+        (address, asked)
+    }
+
+    /// PD1 (the review's item 7): a fetch ahead stopped while it waited for the server's answer,
+    /// then asked for again. When the first go's answer comes late, while the second go's
+    /// copy is arriving, the first used to make the file arriving again, empty, under the
+    /// second: the second then published a whole-length copy whose first half was zeros, and
+    /// it was played. Now the first leaves it alone, and the copy kept is the song.
+    #[test]
+    fn a_first_go_answered_late_leaves_the_next_go_s_copy_alone() {
+        let dir = std::env::temp_dir().join(format!("nexus-songcache-late-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body: Arc<Vec<u8>> = Arc::new((0..600_000u32).map(|i| (i % 251) as u8 + 1).collect());
+        let (first_asked, asking) = std::sync::mpsc::channel();
+        let (address, asked) = late_first_answer(body.clone(), first_asked);
+        let client = Client::new(&address, "walker", "fixture");
+        let path = dir.join("song-b.raw.mp3");
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("b", 0, 0), path: path.clone(), least: 0 }];
+
+        let ahead = Ahead::new();
+        ahead.want(wanted());
+        asking.recv_timeout(Duration::from_secs(10)).expect("the first go asked");
+        // Not wanted for a moment (the person skipped to it and back), then wanted again.
+        ahead.want(Vec::new());
+        let_go(&ahead);
+        ahead.want(wanted());
+        let until = Instant::now() + Duration::from_secs(15);
+        while !ready(&path) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The first go's answer has come and gone by now.
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let kept = fs::read(&path).unwrap_or_default();
+        let zeros = kept.iter().take_while(|byte| **byte == 0).count();
+        assert!(kept == *body, "the copy kept is not the song: {} bytes, the first {zeros} of them zeros", kept.len());
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("song-b.raw.mp3")], "nothing else is left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same for a go walked away from part-way through the song, whose connection comes
+    /// back to life after the next go has kept the song: what it brings then is not written
+    /// anywhere, and the copy kept stays the song.
+    #[test]
+    fn a_go_walked_away_from_part_way_and_freed_last_leaves_the_kept_copy_alone() {
+        let dir = std::env::temp_dir().join(format!("nexus-songcache-freed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body: Arc<Vec<u8>> = Arc::new((0..400_000u32).map(|i| (i % 241) as u8 + 1).collect());
+        let free = Arc::new((Mutex::new(false), Condvar::new()));
+        let (first_stalled, stalled) = std::sync::mpsc::channel();
+        let (theirs, freed, asked) = (body.clone(), free.clone(), Arc::new(AtomicU64::new(0)));
+        let count = asked.clone();
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
+            let go = count.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", theirs.len());
+            if go == 0 {
+                let _ = stream.write_all(&theirs[..100_000]);
+                let _ = stream.flush();
+                let _ = first_stalled.send(());
+                let (lock, wake) = &*freed;
+                let guard = lock.lock().unwrap();
+                let _ = wake.wait_timeout_while(guard, Duration::from_secs(10), |free| !*free).unwrap();
+                // Something else entirely, so that a write of it would show.
+                let _ = stream.write_all(&vec![7u8; theirs.len() - 100_000]);
+            } else {
+                let _ = stream.write_all(&theirs);
+            }
+        });
+        let client = Client::new(&address, "walker", "fixture");
+        let path = dir.join("song-c.raw.mp3");
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("c", 0, 0), path: path.clone(), least: 0 }];
+
+        let ahead = Ahead::new();
+        ahead.want(wanted());
+        stalled.recv_timeout(Duration::from_secs(10)).expect("the first go stalled");
+        std::thread::sleep(Duration::from_millis(200));
+        ahead.want(Vec::new());
+        let_go(&ahead);
+        ahead.want(wanted());
+        let until = Instant::now() + Duration::from_secs(15);
+        while !ready(&path) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read(&path).unwrap_or_default(), *body, "the second go kept the song");
+        let (lock, wake) = &*free;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(&path).unwrap_or_default(), *body, "the first go, freed last, changed nothing");
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("song-c.raw.mp3")], "nothing else is left");
         let _ = fs::remove_dir_all(&dir);
     }
 }
