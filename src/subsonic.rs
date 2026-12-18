@@ -1640,8 +1640,9 @@ mod tests {
     use super::*;
 
     /// PD1b: which streams have an idle limit. A pause in the middle of a song longer than the
-    /// limit ends a fetch opened with `open_stream_idle`, and never one opened with
-    /// `open_stream` (what is being listened to), which carries on and brings the whole song.
+    /// limit ends a fetch opened with `open_stream_idle` (as every song fetched or listened to
+    /// is, since PD1e), and never one opened with `open_stream`, which carries on and brings the
+    /// whole song.
     #[test]
     fn only_a_stream_opened_with_an_idle_limit_gives_up_on_a_pause() {
         use std::io::{Read, Write};

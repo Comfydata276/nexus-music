@@ -104,8 +104,12 @@ struct State {
     progressed: Instant,
     restarts: u32,
     /// Whether the connection now open has brought any bytes since it answered. One that
-    /// brings none at all for `STALL_RESTART` ends the try, as a dropped one does (PD1e).
+    /// brings none at all ends the try, as a dropped one does (PD1e): a file sent as stored after
+    /// `STALL_RESTART`, a conversion after the `STALL_GIVE_UP` it always had for its first bytes.
     brought: bool,
+    /// How much had arrived when the try was ended for going quiet. If the same connection
+    /// then brings more and closes cleanly, the song arrived after all.
+    ended_at: Option<u64>,
     /// For a live stream: the stretch of it currently held in memory, and where in the
     /// stream that stretch begins. (A live stream never ends, so it can't go in a file.)
     held: VecDeque<u8>,
@@ -152,11 +156,13 @@ impl Shared {
             return;
         }
         // A connection that has brought nothing at all since it answered is as good as dropped:
-        // the try ends now, as a dropped one does, rather than asking again and again (PD1e).
+        // the try ends, as a dropped one does, rather than asking again and again (PD1e). A file
+        // sent as stored is asked again at STALL_RESTART anyway; a conversion was always given
+        // STALL_GIVE_UP for its first bytes, and keeps it.
         if !state.brought {
-            state.error = Some("The connection to the server went quiet.".into());
-            self.trouble.store(true, Ordering::Relaxed);
-            self.progress.notify_all();
+            if self.ranged() || quiet >= STALL_GIVE_UP {
+                self.end_try(state);
+            }
             return;
         }
         if self.ranged() && state.restarts < STALL_RESTARTS {
@@ -170,10 +176,16 @@ impl Shared {
             }
         }
         if self.ranged() || quiet >= STALL_GIVE_UP {
-            state.error = Some("The connection to the server went quiet.".into());
-            self.trouble.store(true, Ordering::Relaxed);
-            self.progress.notify_all();
+            self.end_try(state);
         }
+    }
+
+    /// Ends the try for going quiet: whoever plays it starts it over.
+    fn end_try(&self, state: &mut State) {
+        state.error = Some("The connection to the server went quiet.".into());
+        state.ended_at = Some(state.downloaded);
+        self.trouble.store(true, Ordering::Relaxed);
+        self.progress.notify_all();
     }
 }
 
@@ -214,6 +226,7 @@ impl Download {
                 progressed: Instant::now(),
                 restarts: 0,
                 brought: false,
+                ended_at: None,
                 held: VecDeque::new(),
                 held_from: 0,
             }),
@@ -446,10 +459,21 @@ fn live_loop(shared: &Shared) {
 
 fn finish(shared: &Shared, attempt: u64, error: Option<String>) {
     let mut state = shared.state.lock().unwrap();
-    // A try already ended (gone quiet) stays ended: its connection closing late is no end of
-    // the song, and is not to be kept.
-    if state.attempt != attempt || state.error.is_some() {
+    if state.attempt != attempt {
         return;
+    }
+    if state.error.is_some() {
+        // A try already ended stays ended: its connection closing late, with nothing more,
+        // is no end of the song, and is not to be kept. But if that same connection brought
+        // more after the try was ended and then closed cleanly, the song arrived after all:
+        // a good end, so the next song follows as it would have (PD1e).
+        let grew = state.ended_at.is_some_and(|at| state.downloaded > at);
+        if error.is_some() || !grew {
+            return;
+        }
+        state.error = None;
+        state.ended_at = None;
+        shared.trouble.store(false, Ordering::Relaxed);
     }
     state.opened = true;
     match error {
@@ -997,11 +1021,12 @@ mod tests {
     }
 
     /// PD1e: a download still bringing bytes, however thinly, is never ended: here its first
-    /// bytes and every piece after come just inside STALL_RESTART, for longer than
-    /// STALL_GIVE_UP in all, on one connection.
+    /// bytes and every piece after come half STALL_RESTART apart, for twice STALL_GIVE_UP in
+    /// all, on one connection.
     #[test]
     fn a_slow_download_still_bringing_bytes_is_never_ended() {
-        let content = song(8_000);
+        let pieces = (STALL_GIVE_UP * 2).as_millis() / (STALL_RESTART / 2).as_millis();
+        let content = song(pieces as usize * 1_000);
         let served = content.clone();
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();
@@ -1010,7 +1035,7 @@ mod tests {
             head(stream, "200 OK", Some(served.len()));
             for piece in served.chunks(1_000) {
                 let _ = stream.flush();
-                std::thread::sleep(STALL_RESTART * 7 / 10);
+                std::thread::sleep(STALL_RESTART / 2);
                 let _ = stream.write_all(piece);
             }
         });
@@ -1062,6 +1087,123 @@ mod tests {
         drop(reader);
         drop((silent, playing));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Starts a conversion (no byte ranges), kept at `keep` once whole (at least `least` bytes).
+    fn start_conversion(url: String, keep: Option<(PathBuf, u64)>) -> (Download, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::new("http://127.0.0.1:9", "someone", "secret");
+        (Download::start(client, url, false, 0, false, &dir, keep, Arc::default()), dir)
+    }
+
+    /// Waits until the download's own thread has finished with it (only `download` and
+    /// `readers` still hold it), with a deadline.
+    fn thread_done(download: &Download, readers: usize) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&download.shared) > 1 + readers {
+            assert!(Instant::now() < until, "the download's thread never finished");
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// PD1e, read: a conversion keeps the STALL_GIVE_UP it always had for its first bytes. One
+    /// whose first bytes come between STALL_RESTART and STALL_GIVE_UP after the answer plays,
+    /// whole, on one connection; one that sends nothing at all is given up on at STALL_GIVE_UP.
+    #[test]
+    fn a_conversion_keeps_its_wait_for_first_bytes() {
+        let content = song(30_000);
+        let served = content.clone();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let url = server(move |_, _, stream| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            head(stream, "200 OK", None);
+            let _ = stream.flush();
+            std::thread::sleep((STALL_RESTART + STALL_GIVE_UP) / 2);
+            let _ = stream.write_all(&served);
+        });
+        let (download, dir) = start_conversion(url, None);
+        let mut got = Vec::new();
+        download.reader().unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == content, "the late conversion arrived whole");
+        assert!(!download.troubled());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+
+        let (tx, _let_go) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let url = server(move |index, range, stream| {
+            head(stream, "200 OK", None);
+            hold(stream, index, range, &tx);
+        });
+        let (download, dir) = start_conversion(url, None);
+        let began = Instant::now();
+        let mut got = Vec::new();
+        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        assert!(error.to_string().contains("went quiet"), "{error}");
+        assert!(began.elapsed() >= STALL_GIVE_UP, "gave up after {:?}", began.elapsed());
+        drop(download);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// PD1e, read: a try ended for going quiet whose same connection then brings the rest and
+    /// closes cleanly is a good end of the song (read whole, not troubled, kept); one whose
+    /// connection closes with nothing more stays ended, never taken for the end of the song.
+    #[test]
+    fn a_try_ended_for_going_quiet_ends_well_only_if_the_rest_came() {
+        for rest_comes in [true, false] {
+            let content = song(50_000);
+            let served = content.clone();
+            let (go_on_tx, go_on) = std::sync::mpsc::channel::<()>();
+            let go_on = Mutex::new(go_on);
+            let url = server(move |_, _, stream| {
+                head(stream, "200 OK", None);
+                let _ = stream.write_all(&served[..10_000]);
+                let _ = stream.flush();
+                // Quiet until the test has seen the try ended; then the rest, or nothing.
+                let _ = go_on.lock().unwrap().recv();
+                if rest_comes {
+                    let _ = stream.write_all(&served[10_000..]);
+                }
+            });
+            let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir_all(&dir).unwrap();
+            let keep = dir.join("kept.320.mp3");
+            let client = Client::new("http://127.0.0.1:9", "someone", "secret");
+            let download = Download::start(client, url, false, 0, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
+            let mut reader = download.reader().unwrap();
+            // Some audio in hand: the reader is behind what has arrived.
+            let mut got = vec![0u8; 5_000];
+            reader.read_exact(&mut got).unwrap();
+            // The engine's check, standing in for its own every 500 ms, ends the try.
+            let until = Instant::now() + STALL_GIVE_UP * 5;
+            while !download.troubled() {
+                assert!(Instant::now() < until, "the quiet conversion was never given up on");
+                download.watch();
+                std::thread::sleep(WAIT_STEP);
+            }
+            go_on_tx.send(()).unwrap();
+            thread_done(&download, 1);
+            let mut rest = Vec::new();
+            let read = reader.read_to_end(&mut rest);
+            got.extend(rest);
+            if rest_comes {
+                read.unwrap();
+                assert!(got == content, "the song was read whole");
+                assert!(!download.troubled(), "a good end is not a fault");
+                assert!(keep.exists(), "the whole song was kept");
+            } else {
+                let error = read.unwrap_err();
+                assert!(error.to_string().contains("went quiet"), "{error}");
+                assert_eq!(got.len(), 10_000);
+                assert!(!keep.exists(), "a song cut short was kept");
+            }
+            drop(reader);
+            drop(download);
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
