@@ -399,6 +399,31 @@ pub const QUALITIES: [(&str, &str, u32); 4] = [
     ),
 ];
 
+/// O2: what a download quality is and about how many songs of it fit in a gigabyte, in the
+/// words both apps use: "320 kbps · about 120 songs per GB", "Original files · about 40 songs per
+/// GB" (not "Lossless ·", which beside an option named Lossless says the word twice).
+/// `kbps` is the quality's bitrate cap as in `QUALITIES` (0 for Lossless). A label only.
+pub fn download_size_words(kbps: u32) -> String {
+    let songs = songs_per_gb(kbps);
+    if kbps == 0 {
+        format!("Original files · about {songs} songs per GB")
+    } else {
+        format!("{kbps} kbps · about {songs} songs per GB")
+    }
+}
+
+/// About how many songs fit in a gigabyte at a bitrate cap (the rule both apps share): a song
+/// is 3 minutes 30 seconds, a GB 1,000,000,000 bytes, Lossless (0) CD-quality FLAC at 900 kbps;
+/// 100 or more rounded to the nearest 10, fewer to the nearest 5.
+pub fn songs_per_gb(kbps: u32) -> u32 {
+    const SONG_SECONDS: f64 = 210.0;
+    const LOSSLESS_KBPS: f64 = 900.0;
+    let kbps = if kbps == 0 { LOSSLESS_KBPS } else { f64::from(kbps) };
+    let songs = 1_000_000_000.0 / (kbps * 1000.0 / 8.0 * SONG_SECONDS);
+    let step = if songs >= 100.0 { 10.0 } else { 5.0 };
+    ((songs / step).round() * step) as u32
+}
+
 /// Loudness targets for evening out volume: name and the offset in dB from the ReplayGain
 /// reference level (which sits between Quiet and Normal).
 pub const VOLUME_LEVELS: [(&str, f32); 3] = [("Quiet", -1.0), ("Normal", 4.0), ("Loud", 7.0)];
@@ -1270,6 +1295,25 @@ pub fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O2: the songs-per-GB rule's figures (the shared spec's table, and this app's own
+    /// qualities), and the words each download quality shows.
+    #[test]
+    fn songs_per_gb_follows_the_shared_rule() {
+        for (kbps, songs) in [(320, 120), (192, 200), (128, 300), (96, 400), (160, 240), (0, 40), (900, 40)] {
+            assert_eq!(songs_per_gb(kbps), songs, "{kbps} kbps");
+        }
+        let words: Vec<String> = QUALITIES.iter().map(|quality| download_size_words(quality.2)).collect();
+        assert_eq!(
+            words,
+            [
+                "96 kbps · about 400 songs per GB",
+                "160 kbps · about 240 songs per GB",
+                "320 kbps · about 120 songs per GB",
+                "Original files · about 40 songs per GB",
+            ],
+        );
+    }
 
     #[test]
     fn an_old_linking_preference_no_longer_round_trips() {

@@ -2939,7 +2939,8 @@ export component SettingsPage inherits Rectangle {
 
                         SettingRow {
                             title: "Download quality";
-                            detail: "What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies.";
+                            detail: "What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies."
+                                + (Settings.download-quality < Settings.download-sizes.length ? "\n" + Settings.download-sizes[Settings.download-quality] : "");
                             Segmented {
                                 keyboard: true;
                                 label: "Download quality";

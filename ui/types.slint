@@ -891,6 +891,9 @@ export global Settings {
     callback reset-songs-folder();
     // Which of `qualities` downloads are saved in.
     in property <int> download-quality;
+    // What each of `qualities` is as a download, and about how many songs of it fit in a GB
+    // ("320 kbps · about 120 songs per GB"; src/config.rs, download_size_words).
+    in property <[string]> download-sizes;
     // Offline mode is switched on.
     in property <bool> offline;
     in property <string> cache-size;

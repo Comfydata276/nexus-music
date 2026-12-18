@@ -5264,6 +5264,9 @@ impl Controller {
                 .collect::<Vec<_>>(),
         )));
         page.set_quality_names(strings(QUALITIES.iter().map(|q| q.0).collect()));
+        page.set_download_sizes(ModelRc::new(VecModel::from(
+            QUALITIES.iter().map(|quality| SharedString::from(config::download_size_words(quality.2))).collect::<Vec<_>>(),
+        )));
         let quality = QUALITIES.iter().position(|q| q.2 == settings.bitrate).unwrap_or(QUALITIES.len() - 1);
         page.set_quality(quality as i32);
         page.set_crossfade(settings.crossfade);
