@@ -162,6 +162,9 @@ pub(crate) struct Link {
     shown_play_projection: Cell<bool>,
     tray_playing: Cell<Option<bool>>,
     shown_list: RefCell<Option<(LivePeer, Against, SourceList)>>,
+    /// The song the followed host is on, as the player bar shows it (MARK): its row is marked
+    /// on the page of the list the host names.
+    shown_song: RefCell<Option<String>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
@@ -276,6 +279,7 @@ impl Link {
             shown_play_projection: Cell::new(false),
             tray_playing: Cell::new(None),
             shown_list: RefCell::default(),
+            shown_song: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
             rows: RefCell::default(),
@@ -1567,6 +1571,11 @@ impl Controller {
         self.sync_mini_link();
     }
 
+    /// The song the followed host is on, if one is shown (see `shown_song`).
+    pub(crate) fn link_host_song(&self) -> Option<String> {
+        self.link.shown_song.borrow().clone().filter(|id| !id.is_empty())
+    }
+
     pub(crate) fn link_source_key(&self) -> Option<String> {
         let shown = self.link.shown_list.borrow();
         let (peer, version, list) = shown.as_ref()?;
@@ -1609,6 +1618,7 @@ impl Controller {
             self.link.shown.borrow_mut().take();
             self.link.shown_summary.borrow_mut().take();
             self.link.shown_list.borrow_mut().take();
+            self.link.shown_song.borrow_mut().take();
             self.ui.global::<ui::Linked>().set_pending_seek_duration(0.0);
             self.show_window_flags(false, true, true, false);
             self.link.kept_over.set(SummaryOverFull::Not);
@@ -1915,6 +1925,8 @@ impl Controller {
             };
             player.set_has_track(song.is_some() || summary.as_ref().is_some_and(|summary| !summary.title.is_empty()));
             player.set_track_id(song.as_ref().map_or("", |song| song.id.as_str()).into());
+            *self.link.shown_song.borrow_mut() = song.as_ref().map(|song| song.id.clone())
+                .or_else(|| summary.as_ref().and(facts.song.clone()));
             player.set_track(track);
             player.set_context(full.map_or("", |full| full.context.as_str()).into());
             player.set_duration(song.as_ref().map_or(0.0, |song| song.duration as f32));

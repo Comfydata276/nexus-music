@@ -3453,7 +3453,8 @@ impl Controller {
             let this_list = !source.is_empty() && source == key;
             self.ui.global::<ui::App>().set_playing_source(source.into());
             self.ui.global::<ui::View>().set_playing_here(this_list);
-            if this_list && !remote { pb.current_origin() } else { None }
+            let host_song = if remote { self.link_host_song() } else { None };
+            row_to_mark(this_list, remote, pb.current_origin(), host_song.as_deref(), &self.page.borrow().songs)
         };
         for row in 0..self.tracks_model.row_count() {
             let Some(mut track) = self.tracks_model.row_data(row) else { continue };
@@ -3648,6 +3649,23 @@ fn level_gain(settings: &Settings, song: &Song, album_run: bool) -> f32 {
     gain.min(headroom / peak)
 }
 
+/// Which song of the page's list `songs` is marked as playing (by its place in the list), if
+/// the page is the list playing (`this_list`). Playing here, it is the place the queue's song
+/// came from. Another device the host (`remote`), it is the host's song `host_song`, found by
+/// its id: only if it is in the list once, since the host's state does not say which place a
+/// song listed twice is playing from (MARK).
+fn row_to_mark(this_list: bool, remote: bool, origin: Option<usize>, host_song: Option<&str>, songs: &[Song]) -> Option<usize> {
+    if !this_list {
+        return None;
+    }
+    if !remote {
+        return origin;
+    }
+    let song = host_song?;
+    let mut places = songs.iter().enumerate().filter(|(_, listed)| listed.id == song).map(|(place, _)| place);
+    places.next().filter(|_| places.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3761,6 +3779,28 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MARK: with another device the host, the row of its song is marked on the page of the list
+    /// it names, found by id; not when the song is listed twice, not on another list's page, not
+    /// once the host has no song; it moves with the host's song. Playing here, the place the
+    /// queue's song came from is marked, as before.
+    #[test]
+    fn the_hosts_song_is_marked_once_on_its_lists_page() {
+        let list: Vec<Song> = ["A", "B", "C"].into_iter().map(named).collect();
+        assert_eq!(row_to_mark(true, true, None, Some("B"), &list), Some(1), "marked");
+        assert_eq!(row_to_mark(true, true, None, Some("C"), &list), Some(2), "moves on Next from the host");
+        let twice: Vec<Song> = ["A", "B", "C", "B"].into_iter().map(named).collect();
+        assert_eq!(row_to_mark(true, true, None, Some("B"), &twice), None, "listed twice: no row");
+        assert_eq!(row_to_mark(true, true, None, Some("A"), &twice), Some(0), "the others still are");
+        assert_eq!(row_to_mark(false, true, None, Some("B"), &list), None, "another list's page");
+        assert_eq!(row_to_mark(true, true, None, None, &list), None, "the host stopped");
+        assert_eq!(row_to_mark(true, true, None, Some("Z"), &list), None, "not in the list");
+        assert_eq!(row_to_mark(true, true, Some(0), Some("B"), &list), Some(1), "a queue here left behind does not count");
+        // This PC the host (or the host left): the queue's own place, even for a song listed twice.
+        assert_eq!(row_to_mark(true, false, Some(3), None, &twice), Some(3), "playing here");
+        assert_eq!(row_to_mark(true, false, Some(3), Some("A"), &twice), Some(3), "playing here");
+        assert_eq!(row_to_mark(false, false, Some(1), None, &list), None, "playing here, another page");
     }
 
     #[test]
