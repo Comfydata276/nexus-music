@@ -1,7 +1,8 @@
 // O2 change 1: in Settings, a button that deletes, clears or removes something a person cannot
-// get back with one press is red (the `danger` style of `TextButton`), as on the phone; a
-// button that signs out or only changes a setting is not. A source check: each button is
-// found by what it does when clicked, and the `TextButton { ... }` around that is read.
+// get back with one press is red (the `danger` style of `TextButton`), as on the phone, and so
+// is signing another device out; signing this PC out, or a button that only changes a
+// setting, is not. A source check: each button is found by what it does when clicked, and the
+// `TextButton { ... }` around that is read.
 
 use std::path::Path;
 
@@ -45,15 +46,17 @@ fn destructive_settings_buttons_are_red_and_the_others_are_not() {
         "Settings.clear-cache();",
         // Account: Listening history ("Delete history…", which opens the password sheet).
         "Listening.show-delete();",
+        // Account: Your devices, signing another device out (red as on the phone: the lead's
+        // ruling). Its confirm box was already red.
+        "Settings.force-out(device.id);",
     ];
     for deed in red {
         let button = button_doing("ui/pages.slint", &pages, deed);
         assert!(button.contains("danger:true;"), "the button that does {deed} should be red: {button}");
     }
     let plain = [
-        // Signing out, this PC or another device: not red (the spec's rule; listed for the lead).
+        // Signing this PC out: not red, as on the phone.
         "App.sign-out();",
-        "Settings.force-out(device.id);",
         // Settings only: the folders back to their default, the equaliser back to flat.
         "Settings.reset-downloads-folder();",
         "Settings.reset-songs-folder();",

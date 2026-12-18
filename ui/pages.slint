@@ -2099,6 +2099,8 @@ component NexusAccount inherits VerticalLayout {
         detail: device.detail;
         if device.can-force-out: TextButton {
             keyboard: true;
+            // Red, as the phone's: it ends that device's sign-in at once (O2, the lead's ruling).
+            danger: true;
             text: "Sign out";
             enabled: !Settings.devices-busy;
             clicked => { Settings.force-out(device.id); }
