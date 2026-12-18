@@ -722,6 +722,8 @@ export component Field inherits Rectangle {
     callback edited;
     // The box lost the keyboard: Tab, a click on something that takes it, Escape.
     callback left;
+    // Escape pressed in the box, before the window takes the keyboard from it (so before `left`).
+    callback escaped;
 
     height: 44px;
     border-radius: 8px;
@@ -777,6 +779,10 @@ export component Field inherits Rectangle {
                 accessible-label: root.label;
                 accepted => { root.accepted(); }
                 edited => { root.edited(); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape { root.escaped(); }
+                    EventResult.reject
+                }
             }
 
             // Keep the editable input in Slint's protected password mode, which also

@@ -2099,6 +2099,12 @@ component NexusAccount inherits VerticalLayout {
                 Settings.set-device-name(self.text);
                 self.text = Settings.device-name;
             }
+            // Escape means "never mind": what was typed is thrown away, here and in the
+            // controller's copy, so the box shows the kept name and `left` keeps nothing.
+            escaped => {
+                self.text = Settings.device-name;
+                Settings.device-name-typed(self.text);
+            }
             // Left any other way, a name typed is kept as Enter keeps it (W-SMALL).
             left => {
                 if self.text != Settings.device-name {

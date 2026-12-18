@@ -2,6 +2,7 @@
 //! (W-SMALL, x34 S4). Before, only Enter kept it: Tab, a click elsewhere, leaving Settings or
 //! closing the app lost it with no word. Each way now keeps it by Enter's own path, with
 //! Enter's checks: a name is trimmed, and an empty one is the computer's own name again.
+//! Escape alone throws away what was typed ("never mind").
 
 use slint::{ComponentHandle, SharedString};
 use slint::platform::Key;
@@ -85,14 +86,39 @@ fn a_click_on_something_else_that_takes_the_keyboard_keeps_the_name() {
     assert_eq!((on_disk(&shown), shown_name(&shown)), ("Porch Lamp".into(), "Porch Lamp".into()));
 }
 
+/// Escape means "never mind" (the lead's ruling, 19 Dec): what was typed is thrown away, the box
+/// shows the kept name again, and nothing is kept then or later (leaving the page, closing).
 #[test]
-fn escape_takes_the_keyboard_away_as_before_and_the_name_is_kept() {
+fn escape_throws_the_typed_name_away() {
     let _loop = crate::controller::test_loop::take();
     let shown = account("nexus-name-escape", Some("Porch"));
     type_in(&shown, lamp());
     shown.key(Key::Escape);
     assert!(!a_text_field_has_it_at(shown.ctl.ui.window(), FIELD.0, FIELD.1), "Escape left the keyboard in the box");
-    assert_eq!(on_disk(&shown), "Porch Lamp");
+    assert_eq!((on_disk(&shown), shown_name(&shown)), ("Porch".into(), "Porch".into()), "kept by Escape");
+    // The box shows the kept name again: Enter in it now keeps "Porch", not what was typed.
+    shown.click(FIELD.0, FIELD.1);
+    shown.key(Key::Return);
+    assert_eq!(on_disk(&shown), "Porch", "the box still held what Escape threw away");
+    // Nor is it kept later, by leaving Settings or by the close.
+    let app = shown.ctl.ui.global::<ui::App>();
+    app.set_route("home".into());
+    app.set_page(ui::Page::Home);
+    shown.settle();
+    shown.ctl.keep_typed_device_name();
+    assert_eq!((on_disk(&shown), shown_name(&shown)), ("Porch".into(), "Porch".into()), "kept after Escape");
+}
+
+/// Escape after Tab has kept a name changes nothing: it throws away only what was not yet kept.
+#[test]
+fn escape_after_a_kept_name_keeps_it() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = account("nexus-name-escape-kept", Some("Porch"));
+    type_in(&shown, lamp());
+    shown.key(Key::Tab);
+    shown.click(FIELD.0, FIELD.1);
+    shown.key(Key::Escape);
+    assert_eq!((on_disk(&shown), shown_name(&shown)), ("Porch Lamp".into(), "Porch Lamp".into()));
 }
 
 #[test]
