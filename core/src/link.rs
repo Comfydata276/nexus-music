@@ -1,8 +1,7 @@
 //! How one person's devices find each other, and what one may ask of another.
 //!
 //! The design is `docs/linking-design.md` (version 3). In short: the devices of an account
-//! share one random secret, kept in a hidden playlist on the music server ([`secret`]);
-//! everything they say to each other through the relay is sealed with a key made from it;
+//! speak to each other over the account's live line to the Nexus server ([`device`]);
 //! they say two kinds of thing, an ask and a tell ([`message`]); and a device
 //! carries out what another asks only if nothing has been chosen on it since the state the
 //! ask was made against ([`rule`]). [`steer`] is the asking side: what makes a state fresh
@@ -68,10 +67,6 @@ impl std::fmt::Debug for Token {
     }
 }
 
-/// How long after one look at the secret finished the next one starts.
-pub const LOOK_AGAIN_MS: u64 = 2 * 60 * 1000;
-/// How long a secret is used, counted from the start of the look that read it.
-pub const SECRET_LIFE_MS: u64 = 10 * 60 * 1000;
 /// How often the device this one is steering is looked at.
 pub const LOOK_EVERY_MS: u64 = 5 * 1000;
 /// How often every other device is looked at. In between, its news prompts a look.
@@ -86,13 +81,6 @@ pub const ASKS_A_SECOND: u32 = 20;
 /// Whole minutes since the app started, from its clock in milliseconds.
 pub fn minute(now_ms: u64) -> u64 {
     now_ms / 60_000
-}
-
-/// Whether a secret read by a look that started at `since_ms` may still be used. Asked
-/// every time the secret is used, so that a device that slept through its ten minutes
-/// finds out on waking.
-pub fn secret_holds(since_ms: u64, now_ms: u64) -> bool {
-    now_ms.checked_sub(since_ms).is_some_and(|age| age < SECRET_LIFE_MS)
 }
 
 /// How many asks a device has answered this second. More than [`ASKS_A_SECOND`] are dropped.
@@ -138,12 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_runs_out_ten_minutes_after_its_look_began() {
-        assert!(secret_holds(1_000, 1_000));
-        assert!(secret_holds(1_000, 1_000 + SECRET_LIFE_MS - 1));
-        assert!(!secret_holds(1_000, 1_000 + SECRET_LIFE_MS));
-        // A clock that reads earlier than the look is not one to trust the secret by.
-        assert!(!secret_holds(1_000, 999));
+    fn a_minute_is_whole_minutes_since_the_app_started() {
         assert_eq!((minute(0), minute(59_999), minute(60_000), minute(u64::MAX)), (0, 0, 1, u64::MAX / 60_000));
     }
 

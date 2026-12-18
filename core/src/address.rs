@@ -1,8 +1,5 @@
-//! A server's address as a person types it: how it's tidied, which addresses are tried for
-//! it, and when sending something over plain HTTP would let others on the way read it.
-//!
-//! The same rules decide how the app signs in to the music server and which jam relay
-//! links it will take, on every device.
+//! A server's address as a person types it, and how it's tidied into the music server's
+//! base URL (the PC's sign-in and its calls to the music server use it).
 
 /// Tidies what the user typed into a base URL: adds a scheme (in small letters), drops
 /// trailing slashes and any `/app/...` path copied from the browser's address bar, and the
@@ -40,87 +37,9 @@ pub fn normalize_server_url(input: &str) -> String {
     format!("{scheme}://{host}{path}")
 }
 
-/// The addresses to try for what was typed as the server's. One that says "http://" or
-/// "https://" is taken at its word. One that doesn't is tried over HTTPS first, and over
-/// plain HTTP as well only when it looks like a home-network address (see `https_only`).
-pub fn addresses_to_try(typed: &str) -> Vec<String> {
-    let typed = typed.trim();
-    if typed.is_empty() {
-        Vec::new()
-    } else if typed.contains("://") {
-        vec![typed.to_string()]
-    } else if https_only(typed) {
-        vec![format!("https://{typed}")]
-    } else {
-        vec![format!("https://{typed}"), format!("http://{typed}")]
-    }
-}
-
-/// Whether what was typed as the server's address is tried over HTTPS alone: it names no
-/// scheme, and doesn't look like an address on the home network, by the same reading of it
-/// as `unencrypted_beyond_home`. Beyond home, a sign-in goes over plain HTTP only if
-/// "http://" was typed.
-pub fn https_only(typed: &str) -> bool {
-    let typed = typed.trim();
-    !typed.is_empty() && !typed.contains("://") && unencrypted_beyond_home(&format!("http://{typed}"))
-}
-
-/// Whether an address is plain HTTP to somewhere that isn't on the home network (or this
-/// PC): the case where what's sent can be read by others on the way.
-pub fn unencrypted_beyond_home(address: &str) -> bool {
-    let Some(rest) = address.strip_prefix("http://") else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    // An IPv6 address is in brackets, with the port after them.
-    let host = match host.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
-    }
-    .to_lowercase();
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        let [a, b, ..] = ip.octets();
-        // Private ranges, this PC, link-local, and the range Tailscale and similar use.
-        return !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b)));
-    }
-    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-        return !(ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00 || (ip.segments()[0] & 0xffc0) == 0xfe80);
-    }
-    let local = ["localhost", ".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain"];
-    !(host.is_empty() || !host.contains('.') || local.iter().any(|ending| host == ending.trim_start_matches('.') || host.ends_with(ending)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tries_https_first_and_knows_when_plain_http_matters() {
-        // With no scheme typed, plain HTTP is tried as well only for an address that looks
-        // like a home one.
-        assert_eq!(addresses_to_try(" music.example.org "), ["https://music.example.org"]);
-        assert_eq!(addresses_to_try("music.example.org:4533"), ["https://music.example.org:4533"]);
-        assert_eq!(addresses_to_try("8.8.8.8:4533"), ["https://8.8.8.8:4533"]);
-        assert_eq!(addresses_to_try("192.168.1.5:4533"), ["https://192.168.1.5:4533", "http://192.168.1.5:4533"]);
-        assert_eq!(addresses_to_try("nas:4533"), ["https://nas:4533", "http://nas:4533"]);
-        assert_eq!(addresses_to_try("music.lan"), ["https://music.lan", "http://music.lan"]);
-        assert_eq!(addresses_to_try("localhost:4533"), ["https://localhost:4533", "http://localhost:4533"]);
-        assert!(https_only(" music.example.org ") && https_only("8.8.8.8"));
-        assert!(!https_only("nas:4533") && !https_only("192.168.1.5") && !https_only("http://music.example.org") && !https_only(" "));
-        // Typed with a scheme it's taken at its word, in whatever case.
-        assert_eq!(addresses_to_try("http://192.168.1.5:4533"), ["http://192.168.1.5:4533"]);
-        assert_eq!(addresses_to_try("http://music.example.org"), ["http://music.example.org"]);
-        assert_eq!(addresses_to_try("HTTP://music.example.org"), ["HTTP://music.example.org"]);
-        assert_eq!(addresses_to_try("https://music.example.org/"), ["https://music.example.org/"]);
-        assert!(addresses_to_try("  ").is_empty());
-        // Plain HTTP only matters where someone else could be listening.
-        for home in ["http://192.168.1.5:4533", "http://10.0.0.2", "http://localhost:4533", "http://nas:4533", "http://nas.local", "http://music.lan/", "http://100.96.1.2:4533", "http://127.0.0.1:4533", "http://[::1]:4533", "http://[fd00::5]:4533"] {
-            assert!(!unencrypted_beyond_home(home), "{home}");
-        }
-        for away in ["http://music.example.org", "http://music.example.org:4533/x", "http://8.8.8.8:4533", "http://100.200.1.2", "http://[2001:db8::1]:4533"] {
-            assert!(unencrypted_beyond_home(away), "{away}");
-        }
-        assert!(!unencrypted_beyond_home("https://music.example.org"));
-    }
 
     #[test]
     fn normalizes_typed_addresses() {

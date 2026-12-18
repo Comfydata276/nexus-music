@@ -268,11 +268,6 @@ pub fn could_not_load_here(name: &str, here: Here) -> String {
     format!("{} couldn't load that. {name} is still playing.", here.this())
 }
 
-/// "Play here", when the device the music came from left before it could be told to stop.
-pub fn took_and_it_has_left(name: &str) -> String {
-    format!("Playing here. {name} is no longer there to be told, so it may still be playing.")
-}
-
 pub fn queue_never_came(name: &str) -> String {
     format!("{name} didn't answer, so nothing was moved. It may still be playing.")
 }
@@ -375,12 +370,13 @@ mod tests {
     }
 
     /// The words a person reads after a command, a move or "Play here", pinned word for word.
-    /// These fifteen were pinned only by the old device's tests (removal slice 2): a change
-    /// to any of them must be seen by a test.
+    /// These fourteen were pinned only by the old device's tests (removal slice 2): a change
+    /// to any of them must be seen by a test. (There were fifteen; the one for a device that
+    /// had left before it could be told was said by nothing, and went in removal slice 6.)
     #[test]
     fn the_sentences_said_after_a_command_or_a_move_are_pinned_word_for_word() {
         let (name, pc) = ("Den", Here::Pc);
-        let pinned: [(String, &str); 15] = [
+        let pinned: [(String, &str); 14] = [
             (outcome(Outcome::Refused(Why::Changed), name), "Den changed before that reached it. Nothing was done."),
             (outcome(Outcome::Refused(Why::Late), name), "That took too long to reach Den. Nothing was done."),
             (outcome(Outcome::NotReached, name), "That hadn't reached Den when checked."),
@@ -393,7 +389,6 @@ mod tests {
             (took(Outcome::Refused(Why::Changed), name), "Playing here. Den was given something else to do before it could be paused, so it may still be playing."),
             (took(Outcome::Unknown, name), "Playing here. Den didn't answer, so it may still be playing."),
             (took_and_linking_ended(name), "Playing here. Linking stopped before Den could be told, so it may still be playing."),
-            (took_and_it_has_left(name), "Playing here. Den is no longer there to be told, so it may still be playing."),
             (queue_never_came(name), "Den didn't answer, so nothing was moved. It may still be playing."),
             (did_not_start_here(name, pc), "This PC didn't start in time, so Den was left playing."),
         ];
