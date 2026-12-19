@@ -1327,3 +1327,6 @@ mod tests {
         assert!(!read.tracker.should_fetch(7), "true empty heard_30s must not retry at fixed change=7");
     }
 }
+
+#[cfg(test)]
+pub(crate) mod queue_probe;

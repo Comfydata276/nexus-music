@@ -3078,6 +3078,8 @@ mod tests {
     use nexus_core::nexus::requests::TransportError;
     use crate::app_nexus_calls;
 
+    mod stats_reads;
+
     struct CallsRig {
         jobs: Receiver<Job>,
     }
@@ -3086,6 +3088,10 @@ mod tests {
 
     impl CallsRig {
         fn start() -> CallsRig {
+            Self::offering(&["accounts"])
+        }
+
+        fn offering(features: &[&str]) -> CallsRig {
             let (sender, jobs) = mpsc::channel();
             *WORKER.lock().unwrap() = Some(sender);
             let app = App { version: Version::parse("0.41.0").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
@@ -3112,7 +3118,7 @@ mod tests {
                 Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
                 _ => None,
             }).unwrap_or_else(|| panic!("the start's check: {out:?}"));
-            rig.answer_hello(hello);
+            rig.hello_with(hello, features);
             assert!(machine().client.app_session().is_some_and(|session| session.verified), "signed in and checked");
             rig.take();
             rig
@@ -3147,7 +3153,11 @@ mod tests {
         }
 
         fn answer_hello(&self, ask: u64) {
-            let hello = proto::Hello::new(Version::parse("0.2.0").unwrap(), proto::BackendId::from_hex(&"5c".repeat(16)).unwrap(), proto::SPEAKS, &["accounts"]).unwrap();
+            self.hello_with(ask, &["accounts"]);
+        }
+
+        fn hello_with(&self, ask: u64, features: &[&str]) {
+            let hello = proto::Hello::new(Version::parse("0.2.0").unwrap(), proto::BackendId::from_hex(&"5c".repeat(16)).unwrap(), proto::SPEAKS, features).unwrap();
             let reply = call::Reply { status: 200, body: Zeroizing::new(hello.to_json().into_bytes()), server_ms: None, backend: None };
             let now = super::super::clock::Point::now();
             ask_ended(ask, None, format!("{ORIGIN}{}", proto::HELLO), Ok(reply), now, now);
