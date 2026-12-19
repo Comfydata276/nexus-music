@@ -1115,7 +1115,7 @@ fn album_subtitle(count: u64, artist: &str) -> String {
     if artist.is_empty() { starts } else { format!("{starts} • {artist}") }
 }
 
-fn song_subtitle(artist: &str, album: &str) -> String {
+pub(super) fn song_subtitle(artist: &str, album: &str) -> String {
     match (artist.is_empty(), album.is_empty()) {
         (false, false) => format!("{artist} • {album}"),
         (false, true) => artist.to_owned(),
