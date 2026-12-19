@@ -1260,7 +1260,12 @@ mod tests {
         });
         let (download, dir) = start_conversion(url, None);
         let mut got = Vec::new();
-        let error = download.reader().unwrap().read_to_end(&mut got).unwrap_err();
+        // The drop may be seen before the reader is asked for (then `reader()` answers it) or
+        // while reading: either way it is a drop, never silence.
+        let error = match download.reader() {
+            Ok(mut reader) => reader.read_to_end(&mut got).unwrap_err(),
+            Err(error) => error,
+        };
         assert!(!error.to_string().contains("went quiet"), "{error}");
         assert!(download.troubled() && !download.went_silent(), "a drop is not silence");
         drop(download);
