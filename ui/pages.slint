@@ -1213,7 +1213,7 @@ export component StackPage inherits Rectangle {
 
             // A page of figures: each a large number over what it counts.
             if View.stats.length > 0: Rectangle {
-                // Up to four stay on one line where there's room (exact legacy layout);
+                // Up to four stay on one line where there's room.
                 // six sit 3x2 at un-maximised widths (820x560, 1143x746) and 6 across when wide.
                 property <length> room: root.width - 2 * Theme.page-pad;
                 property <int> across: View.stats.length <= 4
@@ -1228,9 +1228,11 @@ export component StackPage inherits Rectangle {
                     height: 92px;
                     border-radius: 10px;
                     background: Theme.raised;
+                    // Leave room for "minutes listened" even on a 119px overview tile.
+                    property <bool> compact: View.stats.length == 4 && self.width < 130px;
                     VerticalLayout {
-                        padding-left: 18px;
-                        padding-right: 12px;
+                        padding-left: parent.compact ? 10px : 18px;
+                        padding-right: parent.compact ? 10px : 12px;
                         alignment: center;
                         spacing: 2px;
                         Text {
