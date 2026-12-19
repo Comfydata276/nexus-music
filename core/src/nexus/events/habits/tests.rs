@@ -124,6 +124,15 @@ fn month_links() {
 }
 
 #[test]
+fn month_tokens_must_match_the_spelling_on_the_link() {
+    let cal = calendar(4, "2024-05-31");
+    let data = answer(cal, &[("2024-04-15", 1)]);
+    let selected = |token| view(4, Calendar { month: Some(token), ..cal }, &data).habits;
+    assert_eq!(selected("2024-+3"), selected("2024-04"), "invalid token must open April");
+    assert_eq!(selected("2024-03")[0].range, "1–31 Mar 2024");
+}
+
+#[test]
 fn starts_by_local_clock() {
     let cal = calendar(2, "2026-04-05");
     // Two occurrences of the same Sunday 2 am in Sydney when daylight saving ends.
@@ -193,6 +202,47 @@ fn habit_states() {
     let late = lookback::project_stats(0, &completed, &candidates, Some(cal));
     assert_eq!(late.habits, early.habits);
     assert!(late.first_song.is_some());
+    // Page backwards between the machine's early publication and a failed
+    // first-song call. Retry at the same change and recover on that same page.
+    use lookback::{FetchDecision, FetchMachine, FetchReply, FetchStep, StatsReadTracker};
+    let all = calendar(stats::ALL, "2026-12-20");
+    let prior_month = Calendar { month: Some("2026-11"), ..all };
+    let starts = answer(all, &[("2026-11-02", 2), ("2026-12-20", 3)]);
+    let mut tracker = StatsReadTracker::default();
+    let mut previous = None;
+    for fail in [true, false] {
+        assert!(tracker.should_fetch(7));
+        let (mut machine, _) = FetchMachine::start(Some(all.query));
+        let FetchDecision::PublishAndNext { data, next: FetchStep::AskLookback(q) } =
+            machine.advance(FetchReply::Lookback(Box::new(starts.clone()))) else { panic!("expected early paint") };
+        assert_eq!(q.rule, CountRule::Heard30s);
+        let published = StatsData::merge_refresh(previous.as_ref(), data, true);
+        let opening = lookback::project_stats(stats::ALL, &published, &candidates, Some(all));
+        assert_eq!(opening.habits[0].previous.as_ref().unwrap().token, "2026-11");
+        let selected = lookback::project_stats(stats::ALL, &published, &candidates, Some(prior_month));
+        assert_eq!(selected.habits[0].bars[1].height, 43);
+        let reply = if fail {
+            FetchReply::Unreachable
+        } else {
+            let mut heard = lookback::tally(&[], q, None, 0, None);
+            heard.first_play = Some(lookback::FirstPlay {
+                song_id: "1".into(), title: "One".into(), artist: "Artist".into(), album: "Album".into(),
+                started_at_ms: 1_797_724_800_000, local_date: all.today, local_hour: 0, local_minute: 0, local_estimated: false,
+            });
+            FetchReply::Lookback(Box::new(heard))
+        };
+        let FetchDecision::Done { result, first_heard_failed } = machine.advance(reply)
+            else { panic!("expected completion") };
+        assert_eq!(first_heard_failed, fail);
+        tracker.note_finished(true, &result, first_heard_failed);
+        let merged = StatsData::merge_refresh(Some(&published), result.unwrap(), first_heard_failed);
+        let done = lookback::project_stats(stats::ALL, &merged, &candidates, Some(prior_month));
+        assert_eq!(done.habits, selected.habits);
+        assert_eq!(done.first_song.is_some(), !fail);
+        previous = Some(merged);
+    }
+    assert!(!tracker.should_fetch(7));
+
     let mut empty = answer(cal, &[]);
     assert_eq!(view(0, cal, &empty).habits_note, "");
     empty.unreadable_rows_scanned = 1;
