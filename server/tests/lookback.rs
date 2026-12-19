@@ -1,0 +1,565 @@
+//! S4 server integration tests for `POST /nexus/api/events/lookback` and `events::lookback::read_db`.
+//! Made-up rows and names only.
+
+#[path = "fixtures/loopback.rs"]
+mod loopback;
+
+use std::io::{BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nexus_core::nexus::account::{
+    self, Credential, DeviceKind, DeviceSecret, Name, OneTimeCode, Password, Reply,
+    RequestHead, Session, SignIn, SignedIn, Stamp,
+};
+use nexus_core::nexus::events::lookback::{self, CountRule, LocalDate, Lookback, Query};
+use nexus_core::nexus::events::recap::{self, Credit, LocalTime, NoticeRequest, NoticeStatus, ResultOfUpload, StartFacts, Upload};
+use nexus_core::nexus::events::{
+    self, Batch, Began, EventId, Kind, Placed, PlayedFrom, Record, Sound, Stopped,
+};
+use nexus_core::nexus::proto::{SPEAKS, Version};
+use nexus_music_server::probe;
+use nexus_music_server::store::data;
+use nexus_music_server::store::keeper::{First, Keeper};
+use rusqlite::{Connection, OpenFlags, params};
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_nexus-music-server");
+const EMAIL: &str = "lookback@example.org";
+const PASSWORD: &str = "a good password for lookback tests";
+const BAD_BROWSER: &str = "Origin: https://stranger.example.org\r\nX-Nexus-Admin: 1\r\n";
+
+struct Fixture {
+    root: PathBuf,
+    address: SocketAddr,
+    _lease: Option<socket2::Socket>,
+    child: Option<Child>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("nexus-lookback-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("data")).unwrap();
+        std::fs::create_dir(root.join("state")).unwrap();
+        let (lease, address) = loopback::child();
+        Self { root, address, _lease: Some(lease), child: None }
+    }
+
+    fn program(&self) -> Command {
+        let mut cmd = Command::new(PROGRAM);
+        cmd.env_clear()
+            .env("NEXUS_MUSIC_SERVER", "http://navidrome:4533")
+            .env("NEXUS_PROXY", "127.0.0.1")
+            .env("NEXUS_LISTEN", self.address.to_string())
+            .env("NEXUS_DATA", self.root.join("data"))
+            .env("NEXUS_STATE", self.root.join("state"))
+            .env("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
+        cmd
+    }
+
+    fn set_up(&self) -> OneTimeCode {
+        let out = self.program().args(["set-up", EMAIL, "Lookback owner"]).output().unwrap();
+        assert!(out.status.success(), "set-up failed: {}", String::from_utf8_lossy(&out.stderr));
+        let out = String::from_utf8(out.stdout).unwrap();
+        let (_, code) = out.split_once("one-time code ").unwrap();
+        OneTimeCode::typed(&code[..13]).unwrap()
+    }
+
+    fn start(&mut self) {
+        self._lease.take();
+        self.child = Some(self.program().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if TcpStream::connect(self.address).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("server did not become ready");
+    }
+
+    fn post_with(&self, path: &str, session: Option<&Session>, extra: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(self.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .unwrap();
+        if let Some(session) = session {
+            write!(stream, "Authorization: {}\r\n", session.authorization().as_str()).unwrap();
+        }
+        write!(stream, "{extra}Connection: close\r\n\r\n").unwrap();
+        stream.write_all(body).unwrap();
+        let mut from = BufReader::new(stream);
+        let head = probe::read_head(&mut from).unwrap().expect("an HTTP answer");
+        let mut bytes = Vec::new();
+        probe::body(&head, from).unwrap().read_to_end(&mut bytes).unwrap();
+        (head.status, bytes)
+    }
+
+    fn post(&self, path: &str, session: Option<&Session>, body: &[u8]) -> (u16, Vec<u8>) {
+        self.post_with(path, session, "", body)
+    }
+
+    fn sign_in(&self, code: OneTimeCode) -> (SignedIn, Stamp) {
+        let ask = account::encode(&SignIn {
+            credential: Credential::Code {
+                code,
+                new_password: Password::new(PASSWORD).unwrap(),
+            },
+            device_secret: DeviceSecret::from_bytes([7; 32]),
+            device_name: Name::new("Lookback PC").unwrap(),
+            device_kind: DeviceKind::Pc,
+            app_version: Version::parse("0.41.22").unwrap(),
+            speaks: SPEAKS,
+            restore: None,
+        })
+        .unwrap();
+        let (status, body) = self.post(account::SIGN_IN, None, ask.bytes());
+        let Reply::Done { result, receipt } = account::read_reply::<SignedIn>(status, &body).unwrap() else {
+            panic!("sign-in refused: {status}");
+        };
+        (result, receipt.stamp)
+    }
+
+    fn accept_recap(&self, who: &SignedIn, stamp: &Stamp) -> Stamp {
+        let ask = account::encode(&NoticeRequest {
+            head: RequestHead { speaks: SPEAKS, restore: stamp.restore },
+            version: Some(recap::NOTICE_VERSION),
+        })
+        .unwrap();
+        let (status, body) = self.post(recap::NOTICE_PATH, Some(&who.session), ask.bytes());
+        let Reply::Done { result: NoticeStatus { version, .. }, receipt } =
+            account::read_reply::<NoticeStatus>(status, &body).unwrap()
+        else {
+            panic!("recap notice refused: {status}");
+        };
+        assert_eq!(version, recap::NOTICE_VERSION);
+        receipt.stamp
+    }
+
+    fn send_compact(&self, who: &SignedIn, stamp: &Stamp, events: &[Placed]) -> Stamp {
+        let head = RequestHead { speaks: SPEAKS, restore: stamp.restore };
+        let batch = Batch::prefix(head, stamp.life, events, events::BATCH_BYTES).unwrap();
+        let wire = batch.write().unwrap();
+        let (status, body) = self.post(events::SEND_PATH, Some(&who.session), wire.bytes());
+        let Reply::Done { receipt, .. } = events::read_reply(status, &body, &batch).unwrap() else {
+            panic!("compact send refused: {status}");
+        };
+        receipt.stamp
+    }
+
+    fn send_recap(&self, who: &SignedIn, stamp: &Stamp, rows: &[recap::Row]) -> Stamp {
+        let head = RequestHead { speaks: SPEAKS, restore: stamp.restore };
+        let upload = Upload::prefix(head, stamp.life, rows).unwrap();
+        let wire = upload.write().unwrap();
+        let (status, body) = self.post(recap::PATH, Some(&who.session), wire.bytes());
+        let Reply::Done { result: ResultOfUpload::Events { .. }, receipt } =
+            account::read_reply::<ResultOfUpload>(status, &body).unwrap()
+        else {
+            panic!("recap send refused: {status}");
+        };
+        receipt.stamp
+    }
+
+    fn lookback(&self, who: &SignedIn, stamp: &Stamp, query: Query) -> (Lookback, Stamp) {
+        let head = RequestHead { speaks: SPEAKS, restore: stamp.restore };
+        let wire = lookback::write_request(head, query).unwrap();
+        let (status, body) = self.post(lookback::PATH, Some(&who.session), wire.bytes());
+        let Reply::Done { result, receipt } = lookback::read_reply(status, &body).unwrap() else {
+            panic!("lookback refused: {status} {}", String::from_utf8_lossy(&body));
+        };
+        (result, receipt.stamp)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn eid(n: u64) -> EventId {
+    let mut b = [0u8; 16];
+    b[8..16].copy_from_slice(&n.to_be_bytes());
+    EventId::from_bytes(b)
+}
+
+fn make_start_kind(song: &str, title: &str, artist: &str, album: &str, pl: Option<&str>) -> Kind {
+    Kind::Start {
+        song_id: song.into(),
+        title: title.into(),
+        artist: artist.into(),
+        album: album.into(),
+        genres: vec!["Indie".into()],
+        from: pl.map_or(PlayedFrom::Queue, |id| PlayedFrom::Playlist { id: id.into() }),
+        began: Began::PressedHere,
+        sound: Sound::Streamed,
+        position_ms: 0,
+    }
+}
+
+fn recap_start_row(id: u64, at_ms: u64, seq: u64, kind: Kind, facts: StartFacts) -> recap::Row {
+    let placed = Record::new(eid(id), at_ms, kind).unwrap().place(seq).unwrap();
+    recap::Row::start(&placed, facts).unwrap()
+}
+
+fn recap_stop_row(
+    id: u64,
+    start: u64,
+    at_ms: u64,
+    seq: u64,
+    heard_ms: u32,
+    why: Stopped,
+    local: Option<(i16, &str)>,
+) -> recap::Row {
+    let placed = Record::new(
+        eid(id),
+        at_ms,
+        Kind::Stop {
+            start: eid(start),
+            position_ms: Some(heard_ms),
+            duration_ms: Some(heard_ms.max(180_000)),
+            heard_ms: Some(heard_ms),
+            why,
+        },
+    )
+    .unwrap()
+    .place(seq)
+    .unwrap();
+    let mut val = serde_json::to_value(&placed).unwrap();
+    if let Some((offset_min, zone)) = local {
+        val["local"] = serde_json::json!({ "offset_min": offset_min, "zone": zone });
+    }
+    recap::Row::read(&serde_json::to_vec(&val).unwrap()).unwrap()
+}
+
+fn open_temp_store(name: &str) -> (PathBuf, Connection, u64) {
+    let root = std::env::temp_dir().join(format!("nexus-lb-db-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let (mut keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), now)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (_code, print) = nexus_music_server::accounts::setup::make_code(
+        &nexus_music_server::accounts::setup::CodeKey::of(&keeper),
+    )
+    .unwrap();
+    let account = keeper
+        .make_account(EMAIL, "Owner", true, First::Code(&print, now + 600_000), now)
+        .unwrap();
+    keeper.close();
+    let db = data::connect(
+        &root.join("data").join("nexus.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    (root, db, account)
+}
+
+fn insert_row(
+    tx: &rusqlite::Transaction<'_>,
+    account: u64,
+    device: u64,
+    id: EventId,
+    at_ms: u64,
+    is_start: bool,
+    line: &str,
+    raw_event: Option<&str>,
+    received_ms: Option<u64>,
+) {
+    tx.execute(
+        "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, raw_event, received_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            account as i64,
+            device as i64,
+            id.to_hex(),
+            at_ms as i64,
+            i64::from(is_start),
+            line,
+            raw_event,
+            received_ms.map(|ms| ms as i64),
+        ],
+    )
+    .unwrap();
+}
+
+// 1. End-to-end HTTP test: auth gates, hello capability, mixed recap + compact, and Overview parity.
+#[test]
+fn http_lookback_enforces_auth_and_matches_overview_under_all_starts() {
+    let mut fixture = Fixture::new("http-auth");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(code);
+    let stamp = fixture.accept_recap(&who, &stamp);
+
+    // 2026-12-10 12:00 +10:00 -> 2026-12-10T02:00:00Z
+    let t0 = 1_796_868_000_000;
+    let mut facts = StartFacts::default();
+    facts.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+    facts.artists = vec![
+        Credit { id: Some("art-1".into()), name: "Harbour Band".into(), mbid: None },
+        Credit { id: Some("art-2".into()), name: "Guest Vocal".into(), mbid: None },
+    ];
+    facts.album_id = Some("alb-1".into());
+    facts.source_name = Some("Evening Mix".into());
+
+    let r_start = recap_start_row(
+        1,
+        t0,
+        1,
+        make_start_kind("song-1", "Lantern", "Harbour Band feat. Guest Vocal", "Coast", Some("pl-1")),
+        facts,
+    );
+    let r_stop = recap_stop_row(2, 1, t0 + 180_000, 2, 180_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+    let stamp = fixture.send_recap(&who, &stamp, &[r_start, r_stop]);
+
+    let c_start = Record::new(
+        eid(3),
+        t0 + 200_000,
+        make_start_kind("song-2", "Driftwood", "Solo Folk", "Shore", None),
+    )
+    .unwrap()
+    .place(3)
+    .unwrap();
+    let c_stop = Record::new(
+        eid(4),
+        t0 + 215_000,
+        Kind::Stop {
+            start: eid(3),
+            position_ms: Some(15_000),
+            duration_ms: Some(180_000),
+            heard_ms: Some(15_000),
+            why: Stopped::Next,
+        },
+    )
+    .unwrap()
+    .place(4)
+    .unwrap();
+    let stamp = fixture.send_compact(&who, &stamp, &[c_start, c_stop]);
+
+    // Unauthenticated refused (401), browser refused (403)
+    let q = Query {
+        from_date: LocalDate::from_ymd(2026, 12, 10),
+        through_date: LocalDate::from_ymd(2026, 12, 10),
+        rule: CountRule::AllStarts,
+        fallback_offset_min: 600,
+    };
+    let wire = lookback::write_request(RequestHead { speaks: SPEAKS, restore: stamp.restore }, q).unwrap();
+    assert_eq!(fixture.post(lookback::PATH, None, wire.bytes()).0, 401);
+    assert_eq!(fixture.post_with(lookback::PATH, Some(&who.session), BAD_BROWSER, wire.bytes()).0, 400);
+
+    // Compare AllStarts with existing Overview over the same day!
+    let (lb, stamp) = fixture.lookback(&who, &stamp, q);
+    let ov_req = account::encode(&events::stats::Request {
+        head: RequestHead { speaks: SPEAKS, restore: stamp.restore },
+        span: events::stats::Span {
+            from_ms: t0 - 12 * 3_600_000,
+            before_ms: t0 + 12 * 3_600_000,
+        },
+    })
+    .unwrap();
+    let (st, ov_body) = fixture.post(events::stats::PATH, Some(&who.session), ov_req.bytes());
+    let Reply::Done { result: ov, .. } = events::stats::read_reply(st, &ov_body).unwrap() else {
+        panic!("overview failed");
+    };
+    assert_eq!(lb.starts, ov.starts);
+    assert_eq!(lb.plays, ov.starts);
+    assert_eq!(lb.heard_ms, ov.heard_ms);
+    assert_eq!(lb.unique_songs, ov.unique_songs);
+    assert_eq!(lb.playlists[0].name, "Evening Mix");
+    assert_eq!(lb.unique_artists, 3); // Harbour Band + Guest Vocal + Solo Folk
+
+    // Same day under Heard30s counts only song-1 (180s) and reports short_heard = 1
+    let (lb30, _) = fixture.lookback(&who, &stamp, Query { rule: CountRule::Heard30s, ..q });
+    assert_eq!(lb30.starts, 2);
+    assert_eq!(lb30.plays, 1);
+    assert_eq!(lb30.short_heard, 1);
+    assert_eq!(lb30.unknown_heard, 0);
+    assert_eq!(lb30.heard_ms, 180_000);
+}
+
+// 2. Failing-first server test: fetch follow-ups by PLAY (not by time) across midnight, late
+//    offline Stops, and a Stop whose device clock stepped back within the 24-hour margin.
+#[test]
+fn fetches_stops_by_play_across_midnight_late_offline_and_clock_step_back() {
+    let (root, mut db, account) = open_temp_store("by-play");
+    // 2026-12-31 23:59 +10:00 == 2026-12-31T13:59:00Z
+    let nye_ms = 1_798_725_540_000;
+    // 2026-12-31 12:00 +10:00 == 2026-12-31T02:00:00Z
+    let noon_ms = 1_798_682_400_000;
+    // 2026-12-31 00:30 +10:00 == 2026-12-30T14:30:00Z
+    let early_ms = 1_798_641_000_000;
+
+    let mut f = StartFacts::default();
+    f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+
+    let s1 = recap_start_row(1, nye_ms, 1, make_start_kind("s-1", "Midnight", "A", "B", None), f.clone());
+    // Stop on 2027-01-01 00:02 +10:00 -> outside Dec 31 UTC window if bounded too tightly, and
+    // specifically put a late offline Stop 5 days later (2027-01-05) well past the +14h pad!
+    let e1 = recap_stop_row(2, 1, nye_ms + 3 * 86_400_000, 2, 180_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+
+    let s2 = recap_start_row(3, noon_ms, 3, make_start_kind("s-2", "Offline", "A", "B", None), f.clone());
+    // Late offline Stop recorded 6 days later
+    let e2 = recap_stop_row(4, 3, noon_ms + 6 * 86_400_000, 4, 120_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+
+    let s3 = recap_start_row(5, early_ms, 5, make_start_kind("s-3", "ClockBack", "A", "B", None), f);
+    // Device clock stepped back 20 hours (within the 24-hour margin, BEFORE the -14h UTC pad!)
+    let e3 = recap_stop_row(6, 5, early_ms - 20 * 3_600_000, 6, 60_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+
+    {
+        let tx = db.transaction().unwrap();
+        for (row, is_start) in [(&s1, true), (&e1, false), (&s2, true), (&e2, false), (&s3, true), (&e3, false)] {
+            let line = String::from_utf8(row.ordinary().unwrap().line().unwrap()).unwrap();
+            insert_row(&tx, account, 1, row.id(), row.at_ms(), is_start, &line, Some(row.original()), Some(row.at_ms()));
+        }
+        tx.commit().unwrap();
+    }
+
+    let q = Query {
+        from_date: LocalDate::from_ymd(2026, 12, 31),
+        through_date: LocalDate::from_ymd(2026, 12, 31),
+        rule: CountRule::Heard30s,
+        fallback_offset_min: 600,
+    };
+    let res = nexus_music_server::events::lookback::read_db(&db, account, q, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(res.starts, 3);
+    assert_eq!(res.plays, 3);
+    assert_eq!(res.heard_ms, 360_000);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// 3. Failing-first server test: paging past 32,000 starts without truncation.
+#[test]
+fn pages_past_32000_starts_without_truncation() {
+    let (root, mut db, account) = open_temp_store("over-32k");
+    let base_ms = 1_796_868_000_000u64;
+    let total_plays = 32_500u64;
+    {
+        let tx = db.transaction().unwrap();
+        let mut ins = tx.prepare(
+            "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, raw_event, received_ms)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, NULL, NULL)",
+        ).unwrap();
+        for i in 0..total_plays {
+            let start_id = eid(i * 2 + 1);
+            let stop_id = eid(i * 2 + 2);
+            let at = base_ms + i * 1_000;
+            let start_line = format!(
+                r#"{{"id":"{}","at_ms":{at},"event":{{"kind":"start","song_id":"s-{}","title":"T","artist":"A","album":"B","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0}},"sequence":{}}}"#,
+                start_id.to_hex(), i % 50, i * 2 + 1
+            );
+            let stop_line = format!(
+                r#"{{"id":"{}","at_ms":{},"event":{{"kind":"stop","start":"{}","position_ms":40000,"duration_ms":180000,"heard_ms":40000,"why":{{"kind":"finished"}}}},"sequence":{}}}"#,
+                stop_id.to_hex(), at + 500, start_id.to_hex(), i * 2 + 2
+            );
+            ins.execute(params![account as i64, start_id.to_hex(), at as i64, 1i64, start_line]).unwrap();
+            ins.execute(params![account as i64, stop_id.to_hex(), (at + 500) as i64, 0i64, stop_line]).unwrap();
+        }
+        drop(ins);
+        tx.commit().unwrap();
+    }
+
+    let q = Query {
+        from_date: None,
+        through_date: None,
+        rule: CountRule::Heard30s,
+        fallback_offset_min: 600,
+    };
+    let res = nexus_music_server::events::lookback::read_db(&db, account, q, Instant::now() + Duration::from_secs(15)).unwrap();
+    assert_eq!(res.starts, total_plays);
+    assert_eq!(res.plays, total_plays);
+    assert_eq!(res.heard_ms, total_plays * 40_000);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// 4. Failing-first server test: unreadable rows are counted in invalid_rows without failing valid plays.
+#[test]
+fn counts_unreadable_rows_in_invalid_rows_without_failing_valid_plays() {
+    let (root, mut db, account) = open_temp_store("invalid-rows");
+    let t0 = 1_796_868_000_000u64;
+    let mut f = StartFacts::default();
+    f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+    let s1 = recap_start_row(1, t0, 1, make_start_kind("s-1", "Valid", "A", "B", None), f);
+    let e1 = recap_stop_row(2, 1, t0 + 60_000, 2, 60_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+
+    {
+        let tx = db.transaction().unwrap();
+        let line1 = String::from_utf8(s1.ordinary().unwrap().line().unwrap()).unwrap();
+        let line2 = String::from_utf8(e1.ordinary().unwrap().line().unwrap()).unwrap();
+        insert_row(&tx, account, 1, s1.id(), s1.at_ms(), true, &line1, Some(s1.original()), Some(t0));
+        insert_row(&tx, account, 1, e1.id(), e1.at_ms(), false, &line2, Some(e1.original()), Some(t0 + 60_000));
+        // Two corrupt rows: one bad Start line, one bad follow-up raw_event
+        insert_row(&tx, account, 1, eid(90), t0 + 1_000, true, "not valid json", None, None);
+        insert_row(&tx, account, 1, eid(91), t0 + 2_000, false, "{}", Some("{broken raw"), Some(t0 + 2_000));
+        tx.commit().unwrap();
+    }
+
+    let q = Query {
+        from_date: LocalDate::from_ymd(2026, 12, 10),
+        through_date: LocalDate::from_ymd(2026, 12, 10),
+        rule: CountRule::AllStarts,
+        fallback_offset_min: 600,
+    };
+    let res = nexus_music_server::events::lookback::read_db(&db, account, q, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(res.plays, 1);
+    assert_eq!(res.heard_ms, 60_000);
+    assert_eq!(res.invalid_rows, 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// 5. Failing-first server test: pre-switch period uses account's most-recorded zone from later months.
+#[test]
+fn pre_switch_period_uses_accounts_most_recorded_zone_from_later_months() {
+    let (root, mut db, account) = open_temp_store("fallback-zone");
+    // Compact play at 2026-11-30T15:00:00Z:
+    //   In Australia/Brisbane (+600): 2026-12-01 01:00
+    //   In asker's UTC (0):           2026-11-30 15:00
+    let nov_ms = 1_796_050_800_000u64;
+    // Later December recap plays establishing Australia/Brisbane (+600) as account's home zone
+    let dec_ms = 1_796_868_000_000u64;
+    let c_start = Record::new(eid(1), nov_ms, make_start_kind("s-old", "Old Song", "A", "B", None))
+        .unwrap()
+        .place(1)
+        .unwrap();
+    let c_line = String::from_utf8(c_start.line().unwrap()).unwrap();
+
+    let mut f = StartFacts::default();
+    f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+    let r1 = recap_start_row(2, dec_ms, 2, make_start_kind("s-new", "New Song", "A", "B", None), f.clone());
+    let r2 = recap_start_row(3, dec_ms + 60_000, 3, make_start_kind("s-new2", "New Song 2", "A", "B", None), f);
+
+    {
+        let tx = db.transaction().unwrap();
+        insert_row(&tx, account, 1, eid(1), nov_ms, true, &c_line, None, None);
+        for r in [&r1, &r2] {
+            let line = String::from_utf8(r.ordinary().unwrap().line().unwrap()).unwrap();
+            insert_row(&tx, account, 1, r.id(), r.at_ms(), true, &line, Some(r.original()), Some(r.at_ms()));
+        }
+        tx.commit().unwrap();
+    }
+
+    // Query Dec 1 with asker in UTC (fallback_offset_min = 0); must find the play using account's +600!
+    let q = Query {
+        from_date: LocalDate::from_ymd(2026, 12, 1),
+        through_date: LocalDate::from_ymd(2026, 12, 1),
+        rule: CountRule::AllStarts,
+        fallback_offset_min: 0,
+    };
+    let res = nexus_music_server::events::lookback::read_db(&db, account, q, Instant::now() + Duration::from_secs(5)).unwrap();
+    assert_eq!(res.plays, 1);
+    assert_eq!(res.fallback_local_plays, 1);
+    assert_eq!(res.estimated_offset_min, Some(600));
+    let _ = std::fs::remove_dir_all(&root);
+}

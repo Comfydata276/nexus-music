@@ -30,6 +30,7 @@ use crate::live::Config as LiveConfig;
 use crate::store::keeper::Keeper;
 
 mod held;
+pub mod lookback;
 mod overview;
 pub(crate) mod recap;
 
@@ -42,6 +43,7 @@ pub(crate) struct Calls {
     event_slots: Arc<Mutex<HashSet<u64>>>,
     report_slots: Arc<Mutex<HashSet<u64>>>,
     overview_slots: Arc<overview::Slots>,
+    lookback_state: Arc<lookback::State>,
     pub budget: u64,
     recap_allowance: u64,
     pub jams: Option<Arc<Jams>>,
@@ -58,6 +60,7 @@ pub(crate) fn router(
         event_slots: Arc::default(),
         report_slots: Arc::default(),
         overview_slots: Arc::default(),
+        lookback_state: Arc::default(),
         budget,
         recap_allowance,
         jams: jams.clone(),
@@ -72,6 +75,7 @@ pub(crate) fn router(
         .route(account::GRANT, post(grant))
         .route(STATS_PATH, post(stats))
         .route(events::stats::PATH, post(overview::overview))
+        .route(events::lookback::PATH, post(lookback::lookback))
         .route(crate::diag::SEND_PATH, post(crate::diag::send))
         .route(crate::diag::LIST_PATH, post(crate::diag::list))
         .route(crate::diag::ADMIN_PATH, post(crate::diag::admin));

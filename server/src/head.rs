@@ -330,6 +330,7 @@ pub const ROUTES: &[Route] = &[
     Route::new(account::GRANT, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(crate::events::STATS_PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(events::stats::PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
+    Route::new(events::lookback::PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(nexus_core::nexus::requests::REQUESTS, "POST", nexus_core::nexus::requests::CALL_MAX_BYTES),
     Route::new(diag::SEND_PATH, "POST", diag::CALL_BYTES),
     Route::new(crate::diag::LIST_PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
