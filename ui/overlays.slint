@@ -5,6 +5,7 @@ import { Icons } from "icons.slint";
 import { ScrollView } from "std-widgets.slint";
 import { App, Settings, Menu, Prompt, Toast, Held, MenuEntry } from "types.slint";
 import { Icon, IconButton, TextButton, LinkText, Field, Toggle } from "widgets.slint";
+import { RecapChoice } from "recap.slint";
 
 component MenuRow inherits Rectangle {
     in property <MenuEntry> entry;
@@ -291,6 +292,10 @@ export component NoticeOverlay inherits Rectangle {
     in property <string> message;
     in property <bool> deferrable;
     in property <bool> accepting;
+    // A2: the one-time recap notice at a server that takes choices: Read what is recorded,
+    // Switch off and OK, all core's words (`RecapChoice`); no Later. Escape closes it, which
+    // core puts off for this run. Its line shows whole, above the buttons.
+    in property <bool> choosing;
     // Words beside the buttons (core's: "Accepting…", or that the server couldn't be reached).
     // One line, cut short if it must be: the buttons never move or change size (C53).
     in property <string> status;
@@ -305,7 +310,9 @@ export component NoticeOverlay inherits Rectangle {
 
     modal-keys := FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape && root.deferrable {
+            if event.text == Key.Escape && root.choosing {
+                RecapChoice.press("closed");
+            } else if event.text == Key.Escape && root.deferrable {
                 root.later();
             }
             // The arrows, Page Up and Down, Home and End scroll the words, from its buttons too
@@ -318,7 +325,7 @@ export component NoticeOverlay inherits Rectangle {
         }
 
     box := Rectangle {
-        width: min(root.deferrable ? 680px : 520px, root.width - 32px);
+        width: min(root.deferrable || root.choosing ? 680px : 520px, root.width - 32px);
         height: min(content.preferred-height, root.height - 32px);
         border-radius: 12px;
         background: Theme.overlay;
@@ -361,6 +368,17 @@ export component NoticeOverlay inherits Rectangle {
                 }
             }
 
+            // (Set in as the words above it are, inside their scrolling view.)
+            if root.choosing && RecapChoice.notice-status != "": HorizontalLayout {
+                padding-left: 6px;
+                Text {
+                    text: RecapChoice.notice-status;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+
             HorizontalLayout {
                 spacing: 8px;
                 Text {
@@ -373,13 +391,38 @@ export component NoticeOverlay inherits Rectangle {
                     wrap: no-wrap;
                     overflow: elide;
                 }
+                if root.choosing: TextButton {
+                    horizontal-stretch: 0;
+                    keyboard: true;
+                    text: RecapChoice.read;
+                    clicked => { RecapChoice.read-recorded(); }
+                }
+                if root.choosing: TextButton {
+                    horizontal-stretch: 0;
+                    keyboard: true;
+                    text: RecapChoice.switch-off;
+                    enabled: !RecapChoice.working;
+                    clicked => { RecapChoice.press("switch_off"); }
+                }
                 if root.deferrable: TextButton {
                     horizontal-stretch: 0;
                     keyboard: true;
                     text: "Later";
                     clicked => { root.later(); }
                 }
-                TextButton {
+                if root.choosing: TextButton {
+                    horizontal-stretch: 0;
+                    keyboard: true;
+                    text: RecapChoice.ok;
+                    enabled: !RecapChoice.working;
+                    primary: true;
+                    clicked => {
+                        // Not answered again by the same key while it is saved.
+                        modal-keys.focus();
+                        root.seen();
+                    }
+                }
+                if !root.choosing: TextButton {
                     horizontal-stretch: 0;
                     keyboard: true;
                     text: root.deferrable ? "Accept" : "OK";

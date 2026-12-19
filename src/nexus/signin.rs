@@ -46,7 +46,7 @@ use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, HeldInput, HeldStatus, JournalAccount, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapRow, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapChoiceView, RecapInput, RecapJournalDo, RecapPress, RecapRow, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto;
 use nexus_core::origin::{Address, HandoverSource};
@@ -106,11 +106,13 @@ struct Machine {
     /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
     session: Option<core::AppSession>,
     recap: Option<RecapStatus>,
+    /// A2: core's view at a server that takes choices, as the last list carried it.
+    recap_choice: Option<RecapChoiceView>,
     held: Option<HeldStatus>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, held: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, held: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -442,6 +444,8 @@ struct Batch {
     line: Vec<LineEffect>,
     recap: Vec<RecapJournalDo>,
     recap_status: Option<RecapStatus>,
+    /// A2: what to show at a server that takes choices (`None`: what was shown before A2).
+    recap_choice: Option<RecapChoiceView>,
     /// H1: the question about a held history, and how it just ended.
     held: (Option<HeldStatus>, Option<&'static str>),
     cause: Cause,
@@ -453,7 +457,7 @@ struct Batch {
 #[cfg(test)]
 impl Batch {
     fn of(epoch: u64, dos: Vec<Do>, cause: Cause) -> Batch {
-        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, held: (None, None), cause, made: 0 }
+        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, recap_choice: None, held: (None, None), cause, made: 0 }
     }
 }
 
@@ -558,8 +562,10 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     machine.session = session;
     let recap = machine.client.take_recap_journal();
     let recap_status = machine.client.recap_status();
-    let recap_changed = recap_status != machine.recap;
+    let recap_choice = machine.client.recap_choice();
+    let recap_changed = recap_status != machine.recap || recap_choice != machine.recap_choice;
     machine.recap = recap_status.clone();
+    machine.recap_choice = recap_choice.clone();
     let held = (machine.client.held_status(), machine.client.take_held_said());
     let held_changed = held.0 != machine.held || held.1.is_some();
     machine.held = held.0.clone();
@@ -569,7 +575,7 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
         return;
     }
     machine.made += 1;
-    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, held, cause, made: machine.made }));
+    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, recap_choice, held, cause, made: machine.made }));
 }
 
 /// Offline mode switched by the person (before anything else is done for it when it goes on,
@@ -850,6 +856,19 @@ pub fn install(ui: &ui::MainWindow) {
     });
     app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));
     app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));
+    // A2: a press on the one-time notice or a switch, by the name core's bridge gives it:
+    // told to core, which decides whether anything is sent (and when the notice goes).
+    ui.global::<ui::RecapChoice>().on_press(|press| {
+        if let Some(press) = recap_press_of(&press) {
+            tell(Happened::Recap(RecapInput::Choose(press)));
+        }
+    });
+    // "Read what is recorded" opens the text (`show_recap` keeps it while core gives a view);
+    // the notice stays wanted and comes back after Done.
+    let weak = ui.as_weak();
+    ui.global::<ui::RecapChoice>().on_read_recorded(move || {
+        if let Some(ui) = weak.upgrade() { ui.global::<ui::Listening>().set_page("recap".into()); }
+    });
     held::install(ui);
     crate::keyboard::install(ui);
     // C54: the one row opens the form of the notice core's state says (the row's own words say
@@ -1051,6 +1070,7 @@ fn same_confirmation_session(before: Option<crate::app_nexus_calls::Context>) ->
 
 fn stop_machine(machine: &mut Machine) {
     machine.recap = None;
+    machine.recap_choice = None;
     machine.held = None;
     if machine.line.is_some() {
         machine.client.stop_with_line();
@@ -1208,6 +1228,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let epoch = batch.epoch;
     let line = std::mem::take(&mut batch.line);
     let recap_status = batch.recap_status.clone();
+    let recap_choice = batch.recap_choice.take();
     let held = std::mem::take(&mut batch.held);
     match perform(paths, batch) {
         Done::All => {}
@@ -1232,7 +1253,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         tell(Happened::Held(HeldInput::Enable));
     }
     on_window(epoch, move || {
-        show_recap(recap_status);
+        show_recap(recap_status, recap_choice);
         held::show(held.0, held.1);
     });
     app_calls::publish();
@@ -1386,8 +1407,9 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         machine.made += 1;
         let recap = machine.client.take_recap_journal();
         let recap_status = machine.client.recap_status();
+        let recap_choice = machine.client.recap_choice();
         let batch = Batch {
-            epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status,
+            epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, recap_choice,
             held: (machine.client.held_status(), machine.client.take_held_said()),
             cause: Cause::Start, made: machine.made,
         };
@@ -1751,15 +1773,112 @@ fn read_opens(row: Option<RecapRow>) -> RecapOpens {
     }
 }
 
-fn show_recap(status: Option<RecapStatus>) {
+/// A2: the press of that name (as the bridge names them), from the window.
+pub(crate) fn recap_press_of(name: &str) -> Option<RecapPress> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
+}
+
+/// A2: what the window shows of core's view at a server that takes choices, each field as core
+/// gives it; nothing decided here. `None`: nothing of it (the window as before A2).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RecapChoiceShown {
+    shown: bool,
+    notice: bool,
+    working: bool,
+    title: &'static str,
+    body: &'static str,
+    ok: &'static str,
+    switch_off: &'static str,
+    read: &'static str,
+    /// On the notice: Saving… while a press is out, else the line after one not saved.
+    notice_status: &'static str,
+    known: bool,
+    on: bool,
+    on_word: &'static str,
+    off_word: &'static str,
+    recording_row: &'static str,
+    /// Under the recording switch: its sentence, then Saving…, the line (when the notice is
+    /// not there to carry it) and why the state is not known, each on its own line.
+    recording_detail: String,
+    comparisons_shown: bool,
+    comparisons_in: bool,
+    comparisons_row: &'static str,
+    /// The text "Read what is recorded" opens, under the page's own title.
+    recorded: &'static str,
+}
+
+fn recap_choice_shown(view: Option<&RecapChoiceView>) -> RecapChoiceShown {
+    let Some(view) = view else { return RecapChoiceShown::default(); };
+    let words = view.words;
+    let saving = view.working.then_some(words.saving);
+    let recording_detail = [Some(words.recording_line), saving, view.line.filter(|_| !view.notice_wanted), view.unknown_line]
+        .into_iter().flatten().collect::<Vec<_>>().join("\n");
+    RecapChoiceShown {
+        shown: true,
+        notice: view.notice_wanted,
+        working: view.working,
+        title: words.title,
+        body: words.body,
+        ok: words.ok,
+        switch_off: words.switch_off,
+        read: words.read,
+        notice_status: saving.or(view.line).unwrap_or(""),
+        known: view.switch_on.is_some(),
+        on: view.switch_on == Some(true),
+        on_word: words.on,
+        off_word: words.off,
+        recording_row: words.recording_row,
+        recording_detail,
+        comparisons_shown: view.comparisons.is_some(),
+        comparisons_in: view.comparisons == Some(true),
+        comparisons_row: words.comparisons_row,
+        recorded: words.recorded.split_once("\n\n").map_or(words.recorded, |(_, body)| body),
+    }
+}
+
+/// A2: the text "Read what is recorded" opens, for a test.
+#[cfg(test)]
+pub(crate) fn recap_choice_shown_recorded(view: &RecapChoiceView) -> &'static str {
+    recap_choice_shown(Some(view)).recorded
+}
+
+/// A2: core's view put on the window. The notice comes up only while the journal records for
+/// the account, as the old one did (`recording`).
+pub(crate) fn put_recap_choice(ui: &ui::MainWindow, view: Option<&RecapChoiceView>, recording: bool) {
+    let shown = recap_choice_shown(view);
+    let choice = ui.global::<ui::RecapChoice>();
+    choice.set_shown(shown.shown);
+    choice.set_notice(shown.notice && recording);
+    choice.set_working(shown.working);
+    choice.set_title(shown.title.into());
+    choice.set_body(shown.body.into());
+    choice.set_ok(shown.ok.into());
+    choice.set_switch_off(shown.switch_off.into());
+    choice.set_read(shown.read.into());
+    choice.set_notice_status(shown.notice_status.into());
+    choice.set_known(shown.known);
+    choice.set_on(shown.on);
+    choice.set_on_word(shown.on_word.into());
+    choice.set_off_word(shown.off_word.into());
+    choice.set_recording_row(shown.recording_row.into());
+    choice.set_recording_detail(shown.recording_detail.into());
+    choice.set_comparisons_shown(shown.comparisons_shown);
+    choice.set_comparisons_in(shown.comparisons_in);
+    choice.set_comparisons_row(shown.comparisons_row.into());
+}
+
+fn show_recap(status: Option<RecapStatus>, choice: Option<RecapChoiceView>) {
     crate::journal::recap_confirmed(status.as_ref());
     crate::controller::with(|ctl| {
         let app = ctl.ui.global::<ui::App>();
         let settings = ctl.ui.global::<ui::Settings>();
         settings.set_listening_history_full(status.as_ref().is_some_and(|status| status.account_full));
+        put_recap_choice(&ctl.ui, choice.as_ref(), crate::journal::recording());
         let row = status.as_ref().and_then(RecapStatus::row);
         RECAP_ROW.set(row);
-        let shown = recap_row_shown(row);
+        let mut shown = recap_row_shown(row);
+        // A2: at a server that takes choices, "Read what is recorded" opens the same page.
+        if choice.is_some() { shown.accepted = recap_choice_shown(choice.as_ref()).recorded; }
         settings.set_recap_row(shown.words.into());
         settings.set_recap_row_readable(shown.readable);
         let listening = ctl.ui.global::<ui::Listening>();
@@ -2489,7 +2608,7 @@ mod tests {
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
         assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
         let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
-            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, held: None };
+            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, held: None };
         let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
         let mut signed = saved();
         signed.notice = None;

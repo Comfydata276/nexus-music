@@ -1,0 +1,41 @@
+// A2: yearly recap recording at a server that takes choices, as core's view gives it
+// (`RecapChoiceView`, put here by `put_recap_choice` in src/nexus/signin.rs). Every word and
+// every "is it wanted" is core's; nothing here decides. At a server without choices `shown` is
+// false and the window shows what it showed before A2 (the Accept / Later notice and the row).
+export global RecapChoice {
+    // Core gives a view: the two switches and the row that opens the text are drawn.
+    in property <bool> shown;
+    // The one-time notice is to be on screen.
+    in property <bool> notice;
+    // A press is out (or its answer is being confirmed): no button or switch takes a press,
+    // and `saving` shows.
+    in property <bool> working;
+    in property <string> title;
+    in property <string> body;
+    in property <string> ok;
+    in property <string> switch-off;
+    // "Read what is recorded": the notice's third button and the Settings row that opens
+    // the text.
+    in property <string> read;
+    // What shows on the notice under its words: `saving` while working, or the line after a
+    // press that was not saved. Empty: nothing.
+    in property <string> notice-status;
+    // The recording switch: `known` false while core does not know the state (no position is
+    // drawn and no press taken); `on` its position as the server last answered.
+    in property <bool> known;
+    in property <bool> on;
+    in property <string> on-word;
+    in property <string> off-word;
+    in property <string> recording-row;
+    // The words under it: the row's sentence, then saving, the line or why it is not known.
+    in property <string> recording-detail;
+    // The comparisons switch, drawn only while core gives it.
+    in property <bool> comparisons-shown;
+    in property <bool> comparisons-in;
+    in property <string> comparisons-row;
+    // A press, by the name core's bridge gives it: "ok", "switch_off", "switch_on",
+    // "leave_comparisons", "rejoin_comparisons", "closed".
+    callback press(string);
+    // "Read what is recorded": the text opens over the window; the notice stays wanted.
+    callback read-recorded();
+}

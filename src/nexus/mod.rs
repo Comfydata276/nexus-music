@@ -39,6 +39,8 @@ mod signin;
 pub(crate) use signin::{lyrics_enabled, lookup_lyrics, stats_lookback_supported, stats_overview_supported};
 pub(crate) use signin::carried_over_to;
 pub(crate) use signin::{MUSIC_NOTICE_OWED, check_music_now, hold_connect_rows};
+#[cfg(test)]
+pub(crate) use signin::{put_recap_choice, recap_choice_shown_recorded, recap_press_of};
 pub mod vault;
 
 /// How the program is told it is a look, and at what.

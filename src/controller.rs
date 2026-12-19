@@ -1595,6 +1595,11 @@ impl Controller {
                 app.invoke_form_closed();
                 // The recap dialog goes with the window: not on screen until it is back (C53).
                 app.invoke_recap_hidden();
+                // A2: the one-time notice at a server that takes choices, taken away by the
+                // window closing without a press: core puts it off for this run.
+                if ctl.ui.get_recap_choice_drawn() {
+                    ctl.ui.global::<ui::RecapChoice>().invoke_press("closed".into());
+                }
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();

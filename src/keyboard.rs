@@ -169,6 +169,9 @@ pub fn install(ui: &ui::MainWindow) {
 mod notices;
 
 #[cfg(test)]
+mod recap_choice;
+
+#[cfg(test)]
 mod queue;
 
 #[cfg(test)]

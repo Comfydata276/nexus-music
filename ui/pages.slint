@@ -3,6 +3,7 @@
 import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
+import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
 import { App, Held, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
@@ -3267,6 +3268,48 @@ export component SettingsPage inherits Rectangle {
                                 text: "Read";
                                 enabled: Settings.recap-row-readable;
                                 clicked => { Settings.read-recap-notice(); }
+                            }
+                        }
+
+                        // A2: at a server that takes choices, the recording switch and the
+                        // comparisons switch in the recap row's place, each showing the
+                        // server's answer, never the press; then the row that opens the text.
+                        if App.nexus-signed-in && RecapChoice.shown: SettingRow {
+                            title: RecapChoice.recording-row;
+                            detail: RecapChoice.recording-detail;
+                            if RecapChoice.known: HorizontalLayout {
+                                spacing: 10px;
+                                Text {
+                                    text: RecapChoice.on ? RecapChoice.on-word : RecapChoice.off-word;
+                                    color: Theme.muted;
+                                    font-size: 13px;
+                                    vertical-alignment: center;
+                                }
+                                Toggle {
+                                    on: RecapChoice.on;
+                                    label: RecapChoice.recording-row;
+                                    enabled: !RecapChoice.working;
+                                    toggled(on) => { RecapChoice.press(on ? "switch_on" : "switch_off"); }
+                                }
+                            }
+                        }
+
+                        if App.nexus-signed-in && RecapChoice.shown && RecapChoice.comparisons-shown: SettingRow {
+                            title: RecapChoice.comparisons-row;
+                            Toggle {
+                                on: RecapChoice.comparisons-in;
+                                label: RecapChoice.comparisons-row;
+                                enabled: !RecapChoice.working;
+                                toggled(on) => { RecapChoice.press(on ? "rejoin_comparisons" : "leave_comparisons"); }
+                            }
+                        }
+
+                        if App.nexus-signed-in && RecapChoice.shown: SettingRow {
+                            title: RecapChoice.read;
+                            TextButton {
+                                keyboard: true;
+                                text: "Read";
+                                clicked => { RecapChoice.read-recorded(); }
                             }
                         }
 

@@ -855,6 +855,8 @@ export component PasswordConfirmation inherits Text {
 export component Toggle inherits Rectangle {
     in property <bool> on;
     in property <string> label;
+    // A2: false while what it changes is being saved: it takes no press and is drawn faded.
+    in property <bool> enabled: true;
     callback toggled(on: bool);
 
     width: 40px;
@@ -875,11 +877,13 @@ export component Toggle inherits Rectangle {
         border-color: Theme.text;
     }
 
+    opacity: self.enabled ? 1 : 0.5;
     accessible-role: switch;
     accessible-label: self.label;
     accessible-checkable: true;
     accessible-checked: self.on;
-    accessible-action-default => { root.toggled(!root.on); }
+    accessible-enabled: self.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(!root.on); } }
 
     Rectangle {
         x: root.on ? 19px : 3px;
@@ -893,7 +897,7 @@ export component Toggle inherits Rectangle {
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
-                root.toggled(!root.on);
+                if root.enabled { root.toggled(!root.on); }
                 return accept;
             }
             return reject;
@@ -901,8 +905,8 @@ export component Toggle inherits Rectangle {
     }
 
     TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.toggled(!root.on); }
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { if root.enabled { root.toggled(!root.on); } }
     }
 }
 

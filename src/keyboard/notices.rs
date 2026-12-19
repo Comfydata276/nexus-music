@@ -73,6 +73,13 @@ impl Over {
         app.on_recap_accept(said("accept", |ui| ui.global::<ui::App>().set_recap_open(false)));
         app.on_recap_later(said("later", |ui| ui.global::<ui::App>().set_recap_open(false)));
         ui.global::<ui::Listening>().on_dismiss(said("done", |ui| ui.global::<ui::Listening>().set_page("".into())));
+        // A2: the notice at a server that takes choices, its presses by name.
+        let (to, window) = (answers.clone(), ui.as_weak());
+        ui.global::<ui::RecapChoice>().on_press(move |press| {
+            to.borrow_mut().push(press.to_string());
+            window.unwrap().global::<ui::RecapChoice>().set_notice(false);
+        });
+        ui.global::<ui::RecapChoice>().on_read_recorded(said("read", |ui| ui.global::<ui::RecapChoice>().set_notice(false)));
         let prompt = ui.global::<ui::Prompt>();
         prompt.on_cancelled(said("cancel", |ui| ui.global::<ui::Prompt>().set_open(false)));
         prompt.on_dismissed(said("dismiss", |ui| ui.global::<ui::Prompt>().set_open(false)));
@@ -165,7 +172,7 @@ struct Notice {
     escape: &'static [&'static str],
 }
 
-const NOTICES: [Notice; 5] = [
+const NOTICES: [Notice; 6] = [
     Notice {
         name: "what the server records",
         open: |ui| ui.global::<ui::App>().set_nexus_notice("It records what you play.".into()),
@@ -209,6 +216,12 @@ const NOTICES: [Notice; 5] = [
         },
         buttons: &["done"],
         escape: &["done"],
+    },
+    Notice {
+        name: "the recap notice at a server that takes choices",
+        open: |ui| crate::nexus::put_recap_choice(ui, Some(&super::recap_choice::view(Some(nexus_core::nexus::events::recap::Recording::NotTold))), true),
+        buttons: &["read", "switch_off", "ok"],
+        escape: &["closed"],
     },
 ];
 
