@@ -692,6 +692,8 @@ mod tests {
             assert!(allowed(false, &url, Some(&session)), "{path}");
             assert!(!allowed(false, &url, None), "{path}");
             assert!(!allowed(true, &url, Some(&session)), "{path}");
+            assert!(!allowed(false, &format!("{url}?q=a"), Some(&session)), "{path}");
+            assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)), "{path}");
         }
     }
 
