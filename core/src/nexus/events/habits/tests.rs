@@ -207,7 +207,7 @@ fn habit_states() {
     use lookback::{FetchDecision, FetchMachine, FetchReply, FetchStep, StatsReadTracker};
     let all = calendar(stats::ALL, "2026-12-20");
     let prior_month = Calendar { month: Some("2026-11"), ..all };
-    let starts = answer(all, &[("2026-11-02", 2), ("2026-12-20", 3)]);
+    let starts = answer(all, &[("2026-11-01", 1), ("2026-11-02", 2), ("2026-12-20", 3)]);
     let mut tracker = StatsReadTracker::default();
     let mut previous = None;
     for fail in [true, false] {
@@ -220,6 +220,9 @@ fn habit_states() {
         let opening = lookback::project_stats(stats::ALL, &published, &candidates, Some(all));
         assert_eq!(opening.habits[0].previous.as_ref().unwrap().token, "2026-11");
         let selected = lookback::project_stats(stats::ALL, &published, &candidates, Some(prior_month));
+        assert_eq!(selected.habits[0].range, "1–30 Nov 2026");
+        assert_eq!(selected.habits[0].bars[0].height, 21);
+        assert_eq!(selected.habits[0].bars[1].text, "Mon 2 Nov 2026 · 2 starts");
         assert_eq!(selected.habits[0].bars[1].height, 43);
         let reply = if fail {
             FetchReply::Unreachable
