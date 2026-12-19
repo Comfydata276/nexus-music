@@ -76,6 +76,24 @@ export struct Stat {
     label: string,
 }
 
+export struct HabitBar {
+    tick: string,
+    caption: string,
+    steps: int,
+    today: bool,
+}
+
+export struct HabitChart {
+    title: string,
+    dates: string,
+    scale: string,
+    previous-label: string,
+    previous-token: string,
+    next-label: string,
+    next-token: string,
+    bars: [HabitBar],
+}
+
 export struct Shelf {
     title: string,
     // Route opened by "Show all"; empty hides the link.
@@ -356,6 +374,9 @@ export global View {
     callback notice-other-acted();
     // Figures shown across the top of the page.
     in property <[Stat]> stats;
+    in property <[HabitChart]> stats-habits;
+    in property <string> stats-habits-note;
+    callback stats-month(token: string);
     in property <string> stats-note;
     in property <string> stats-first-lead;
     in property <string> stats-first-title;

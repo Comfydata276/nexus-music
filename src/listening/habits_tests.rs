@@ -74,3 +74,46 @@ fn empty_lookback_keeps_the_unreadable_warning() {
     assert_eq!(blank.empty, stats::empty(stats::ALL));
     assert!(blank.stats_habits.is_empty() && blank.stats.is_empty());
 }
+
+#[test]
+fn slint_receives_chart_words_links_and_heights_and_clears_them() {
+    use crate::config::{Paths, temp_for};
+    use slint::Model;
+
+    let _event_loop = crate::controller::test_loop::take();
+    let folder = std::env::temp_dir().join(temp_for(std::path::Path::new("habits")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    let read = read_for(stats::ALL);
+    let draw = |month: Option<&str>| {
+        let calendar = events::habits::Calendar {
+            query: read.key.lookback_query.unwrap(), today: read.key.today.unwrap(), month,
+        };
+        let (stats_habits, stats_habits_note) = events::habits::project(
+            stats::ALL, read.data.as_ref().unwrap(), Some(calendar),
+        );
+        ctl.apply_page(PageData { stats_habits, stats_habits_note, ..Default::default() }, 0.);
+    };
+    let view = ctl.ui.global::<ui::View>();
+    draw(None);
+    let charts = view.get_stats_habits();
+    assert_eq!(charts.row_count(), 3);
+    let december = charts.row_data(0).unwrap();
+    assert_eq!(december.title, "Song starts by day");
+    assert_eq!(december.previous_label, "Previous month");
+    assert!(december.next_label.is_empty());
+    assert_eq!(december.bars.row_data(19).unwrap().steps, 64);
+    assert!(december.bars.row_data(19).unwrap().today);
+    assert_eq!(view.get_stats_habits_note(), "Some listening times are estimates.");
+    draw(Some(december.previous_token.as_str()));
+    let november = charts.row_data(0).unwrap();
+    assert_eq!(november.dates, "1–30 Nov 2026");
+    let first = november.bars.row_data(0).unwrap();
+    assert_eq!(first.steps, 32);
+    assert_eq!(first.caption, "Sun 1 Nov 2026 · 1 start");
+    assert_eq!(first.tick, "1");
+    ctl.apply_page(PageData::default(), 0.);
+    assert_eq!(view.get_stats_habits().row_count(), 0);
+    assert!(view.get_stats_habits_note().is_empty());
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
