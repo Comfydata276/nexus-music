@@ -106,6 +106,24 @@ impl Bench {
         accounts.music = super::music::MusicSide::new(accounts.music.client.clone(), address);
     }
 
+    pub fn put_back_and_reopen(&mut self, copy: &std::path::Path, at_ms: u64) {
+        let accounts = &self.accounts;
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while Arc::strong_count(accounts) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+        });
+        self.set(at_ms);
+        let state = self.root.join("state");
+        let data = self.root.join("data");
+        let accounts = Arc::get_mut(&mut self.accounts).expect("all test operations have returned");
+        accounts.desk.reopen_after(&state, &data, accounts.clock.clone(), || {
+            crate::store::keeper::put_back(&state, &data, copy, at_ms).unwrap();
+        });
+    }
+
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }

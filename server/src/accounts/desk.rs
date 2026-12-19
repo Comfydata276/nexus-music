@@ -213,8 +213,20 @@ impl Desk {
 
     #[cfg(test)]
     pub(super) fn reopen(&mut self, state: &std::path::Path, data: &std::path::Path, clock: Clock) {
+        self.reopen_after(state, data, clock, || {});
+    }
+
+    #[cfg(test)]
+    pub(super) fn reopen_after(
+        &mut self,
+        state: &std::path::Path,
+        data: &std::path::Path,
+        clock: Clock,
+        while_closed: impl FnOnce(),
+    ) {
         self.shut();
         self.thread.take().unwrap().join().unwrap().close();
+        while_closed();
         let (keeper, _) = Keeper::open(state, data, clock()).unwrap();
         *self = Self::open(keeper, clock).unwrap();
     }

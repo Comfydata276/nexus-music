@@ -896,13 +896,12 @@ mod tests {
                 .to_vec()
         };
 
-        // Build real plays using today's actual local time so the real `key(ctx, 0)` query matches.
-        let now = crate::local_time::now();
-        let offset_min = (now.offset().local_minus_utc() / 60) as i16;
-        let t0 = (now.timestamp_millis() as u64).saturating_sub(120_000);
+        // Build real plays at a fixed UTC instant and query All time via the real `key(ctx, stats::ALL)`
+        // so the test can never straddle midnight at any local time of day (e.g. 00:00–00:02).
+        let t0 = 1_796_074_920_000u64; // 2026-12-01 07:42 +10:00
         let make_plays = |heard_ms: u32| {
             let mut facts = events::recap::StartFacts::default();
-            facts.local = events::recap::LocalTime { offset_min: Some(offset_min), zone: None };
+            facts.local = events::recap::LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
             let start_row = events::recap::Row::start(
                 &events::Record::new(
                     events::EventId::from_bytes([1; 16]),
@@ -983,7 +982,7 @@ mod tests {
             .to_vec()
         };
 
-        // 0. Capability selection from real Hello drives real `key(ctx, 0)`.
+        // 0. Capability selection from real Hello drives real `key(ctx, ...)`.
         let legacy_hello = Hello::new(
             Version { major: 0, minor: 2, patch: 0 },
             ctx.backend,
@@ -992,7 +991,7 @@ mod tests {
         )
         .unwrap();
         TEST_LOOKBACK_SUPPORTED.set(Some(legacy_hello.does(lookback::CAPABILITY)));
-        let legacy_key = key(ctx, 0);
+        let legacy_key = key(ctx, stats::ALL);
         assert!(legacy_key.lookback_query.is_none(), "legacy Hello must leave lookback_query None");
 
         let modern_hello = Hello::new(
@@ -1003,9 +1002,14 @@ mod tests {
         )
         .unwrap();
         TEST_LOOKBACK_SUPPORTED.set(Some(modern_hello.does(lookback::CAPABILITY)));
-        let live_key = key(ctx, 0);
+        let today_key = key(ctx, 0);
+        let live_key = key(ctx, stats::ALL);
         TEST_LOOKBACK_SUPPORTED.set(None);
-        assert!(live_key.lookback_query.is_some(), "modern Hello must populate lookback_query via key()");
+        let today_q = today_key.lookback_query.expect("modern Hello must populate Today lookback_query via key()");
+        assert_eq!(today_q.from_date, today_q.through_date);
+        assert!(today_q.from_date.is_some());
+        let all_q = live_key.lookback_query.expect("modern Hello must populate All time lookback_query via key()");
+        assert_eq!((all_q.from_date, all_q.through_date), (None, None));
 
         // 1. Busy once on all_starts -> waits once, retries, publishes 6 figures immediately,
         //    fetches heard_30s (decoding every outgoing request and checking allow-list),

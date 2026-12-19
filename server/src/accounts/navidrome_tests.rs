@@ -1004,18 +1004,10 @@ fn held_history_erase_evicts_lookback_cache_immediately() {
     assert_eq!(st, 200);
     assert_eq!(bench.accounts.admission.lookback_cached_for(made[0].number), 1);
 
-    // 4. Put the older copy back and reopen Desk on the SAME Admission (history is now Held,
-    //    and the cached entry from step 3 is still present in Admission).
+    // 4. Close Desk (releasing the NEXUS_STATE lock), put the older copy back, and reopen Desk
+    //    on the SAME Admission (history is now Held, and the cached entry from step 3 is still in Admission).
     drop(app);
-    crate::store::keeper::put_back(
-        &bench.root().join("state"),
-        &bench.root().join("data"),
-        &copy.path,
-        bench::START + 180_000,
-    )
-    .unwrap();
-    bench.set(bench::START + 180_000);
-    bench.restart_music("http://127.0.0.1:9".into());
+    bench.put_back_and_reopen(&copy.path, bench::START + 180_000);
     assert_eq!(bench.accounts.admission.lookback_cached_for(made[0].number), 1);
 
     // 5. Sign in and answer DeleteAgain on POST /nexus/api/events/held -> MUST evict cache immediately!
