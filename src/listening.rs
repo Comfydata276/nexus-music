@@ -2,11 +2,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
 use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, lookback, stats};
-use nexus_core::nexus::requests::TransportError;
+use nexus_core::nexus::requests::{TransportError, TransportReply};
 use slint::ComponentHandle;
 
 use crate::app_nexus_calls::{self as calls, Context};
@@ -67,6 +68,11 @@ impl Error {
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
 
+/// Shared atomic generation for the active stats read: bumped whenever a newer chip/period
+/// supersedes an older read or the person leaves the page, so abandoned workers stop before
+/// their next call or busy-retry sleep and never paint stale figures.
+static ACTIVE_READ_ID: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadKey {
     context: Context,
@@ -78,15 +84,22 @@ struct ReadKey {
 struct Read {
     key: ReadKey,
     data: Option<lookback::StatsData>,
-    attempted_change: Option<u64>,
+    tracker: lookback::StatsReadTracker,
     status: &'static str,
-    in_flight: Option<Instant>,
+    in_flight: Option<u64>,
     again: bool,
 }
 
 impl Read {
     fn new(key: ReadKey) -> Self {
-        Self { key, data: None, attempted_change: None, status: stats::CHECKING, in_flight: None, again: false }
+        Self {
+            key,
+            data: None,
+            tracker: lookback::StatsReadTracker::default(),
+            status: stats::CHECKING,
+            in_flight: None,
+            again: false,
+        }
     }
 
     fn received(&mut self, result: Result<Option<lookback::StatsData>, &'static str>) -> bool {
@@ -195,6 +208,7 @@ pub(crate) fn session_changed() {
         let current = calls::current();
         READ.with_borrow_mut(|read| {
             if read.as_ref().is_some_and(|read| !read_is_current(read.key, current)) {
+                ACTIVE_READ_ID.fetch_add(1, Ordering::SeqCst);
                 *read = None;
             }
         });
@@ -287,9 +301,10 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
 }
 
 pub(crate) fn leave() {
+    ACTIVE_READ_ID.fetch_add(1, Ordering::SeqCst);
     READ.with_borrow_mut(|read| {
         if let Some(read) = read.as_mut() {
-            read.attempted_change = None;
+            read.tracker.reset_for_new_key();
             read.in_flight = None;
             read.again = false;
         }
@@ -297,9 +312,10 @@ pub(crate) fn leave() {
 }
 
 fn start(key: ReadKey, after_upload: bool) {
-    let began = Instant::now();
-    let Some(mut attempted_change) = READ.with_borrow_mut(|read| {
+    let Some((read_id, mut tracker)) = READ.with_borrow_mut(|read| {
         if read.as_ref().is_none_or(|state| state.key != key) {
+            // Supersede any older chip/period read immediately so its worker stops.
+            ACTIVE_READ_ID.fetch_add(1, Ordering::SeqCst);
             *read = Some(Read::new(key));
         }
         let state = read.as_mut()?;
@@ -307,11 +323,53 @@ fn start(key: ReadKey, after_upload: bool) {
             state.again |= after_upload;
             return None;
         }
-        state.in_flight = Some(began);
-        Some(state.attempted_change)
+        let id = ACTIVE_READ_ID.fetch_add(1, Ordering::SeqCst) + 1;
+        state.tracker.begin();
+        state.in_flight = Some(id);
+        Some((id, state.tracker.clone()))
     }) else { return };
     std::thread::spawn(move || {
-        let result = fetch(key, &mut attempted_change);
+        let is_current = || ACTIVE_READ_ID.load(Ordering::SeqCst) == read_id;
+        let result = fetch_with(
+            key,
+            &mut tracker,
+            is_current,
+            |ctx, path, body| calls::post(ctx, path, body),
+            |partial_data| {
+                if ACTIVE_READ_ID.load(Ordering::SeqCst) != read_id {
+                    return;
+                }
+                post(move |ctl| {
+                    if ACTIVE_READ_ID.load(Ordering::SeqCst) != read_id {
+                        return;
+                    }
+                    let current = calls::current();
+                    if !read_is_current(key, current) {
+                        return;
+                    }
+                    let visible = ctl.current_route() == Some(Route::Stats(key.period));
+                    let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+                    READ.with_borrow_mut(|read| {
+                        let Some(read) = read.as_mut().filter(|r| r.key == key && r.in_flight == Some(read_id)) else { return };
+                        if read.received(Ok(Some(partial_data))) && visible {
+                            read.render(ctl, scroll);
+                        }
+                    });
+                });
+            },
+            |wait_ms| {
+                let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                while Instant::now() < deadline {
+                    if ACTIVE_READ_ID.load(Ordering::SeqCst) != read_id {
+                        return false;
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(rem.min(Duration::from_millis(50)));
+                }
+                ACTIVE_READ_ID.load(Ordering::SeqCst) == read_id
+            },
+            log_lookback_failure,
+        );
         post(move |ctl| {
             let current = calls::current();
             let visible = ctl.current_route() == Some(Route::Stats(key.period));
@@ -320,7 +378,7 @@ fn start(key: ReadKey, after_upload: bool) {
                 // The checked reply may have moved the account life before
                 // this completion reaches the window. Never apply old figures.
                 let old_read = READ.with_borrow_mut(|read| {
-                    read.take_if(|state| state.key == key && state.in_flight == Some(began)).is_some()
+                    read.take_if(|state| state.key == key && state.in_flight == Some(read_id)).is_some()
                 });
                 if visible && old_read {
                     show(ctl, key.period, scroll, false);
@@ -328,8 +386,8 @@ fn start(key: ReadKey, after_upload: bool) {
                 return;
             }
             let again = READ.with_borrow_mut(|read| {
-                let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(began)) else { return false };
-                read.attempted_change = attempted_change;
+                let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(read_id)) else { return false };
+                read.tracker = tracker;
                 if read.received(result) && visible {
                     read.render(ctl, scroll);
                 }
@@ -343,67 +401,98 @@ fn start(key: ReadKey, after_upload: bool) {
     });
 }
 
-fn take_change(attempted: &mut Option<u64>, observed: u64) -> bool {
-    if attempted.is_some_and(|prior| !stats::overview_changed(prior, observed)) {
-        return false;
-    }
-    *attempted = Some(observed);
-    true
-}
-
-fn fetch(key: ReadKey, attempted_change: &mut Option<u64>) -> Result<Option<lookback::StatsData>, &'static str> {
-    let context = key.context;
-    let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
-    check_stats_life(context, stamp.life)?;
-    // The overview/lookback receipt can be newer than its snapshot. Fence attempts at
-    // the revision seen before the read, including when the call fails.
-    if !take_change(attempted_change, stamp.change) {
+fn fetch_with<P, Pub, Wait, Log>(
+    key: ReadKey,
+    tracker: &mut lookback::StatsReadTracker,
+    is_current: impl Fn() -> bool,
+    mut post_call: P,
+    mut on_intermediate: Pub,
+    mut wait_ms: Wait,
+    mut on_failure: Log,
+) -> Result<Option<lookback::StatsData>, &'static str>
+where
+    P: FnMut(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+    Pub: FnMut(lookback::StatsData),
+    Wait: FnMut(u64) -> bool,
+    Log: FnMut(lookback::CountRule, &str),
+{
+    if !is_current() {
         return Ok(None);
     }
-    let (mut machine, mut step) = match key.lookback_query {
-        Some(base) => lookback::FetchMachine::start(true, base),
-        None => lookback::FetchMachine::start(
-            false,
-            lookback::Query {
-                from_date: None,
-                through_date: None,
-                rule: lookback::CountRule::AllStarts,
-                fallback_offset_min: 0,
-            },
-        ),
-    };
+    let context = key.context;
+    let (stamp, _) = read_stats_with(context, &mut post_call).map_err(|_| stats::UNREACHABLE)?;
+    check_stats_life(context, stamp.life)?;
+    // Fence attempts at the revision seen before the read, including when the call fails;
+    // core's tracker retries on the next tick after a fallback even if `stamp.change` did not move.
+    if !tracker.should_fetch(stamp.change) {
+        return Ok(None);
+    }
+    let (mut machine, mut step) = lookback::FetchMachine::start(key.lookback_query);
     loop {
-        let reply = match step {
-            lookback::FetchStep::AskOverview => fetch_overview(context, key.span),
-            lookback::FetchStep::AskLookback(query) => fetch_lookback(context, query),
+        if !is_current() {
+            return Ok(None);
+        }
+        let (reply, failure_log) = match step {
+            lookback::FetchStep::AskOverview => (fetch_overview_with(context, key.span, &mut post_call), None),
+            lookback::FetchStep::AskLookback(query) => {
+                let (reply, reason) = fetch_lookback_with(context, query, &mut post_call);
+                (reply, reason.map(|why| (query.rule, why)))
+            }
+            lookback::FetchStep::WaitThenAskLookback { wait_ms: delay, query } => {
+                if !wait_ms(delay) || !is_current() {
+                    return Ok(None);
+                }
+                let (reply, reason) = fetch_lookback_with(context, query, &mut post_call);
+                (reply, reason.map(|why| (query.rule, why)))
+            }
         };
-        match machine.advance(reply) {
+        if !is_current() {
+            return Ok(None);
+        }
+        let decision = machine.advance(reply);
+        if !matches!(decision, lookback::FetchDecision::Next(lookback::FetchStep::WaitThenAskLookback { .. })) {
+            if let Some((rule, reason)) = failure_log {
+                on_failure(rule, &reason);
+            }
+        }
+        match decision {
             lookback::FetchDecision::Next(next) => step = next,
-            lookback::FetchDecision::Done(Ok(data)) => return Ok(Some(data)),
-            lookback::FetchDecision::Done(Err(status)) => return Err(status),
+            lookback::FetchDecision::PublishAndNext { data, next } => {
+                on_intermediate(data);
+                step = next;
+            }
+            lookback::FetchDecision::Done(result) => {
+                tracker.note_finished(key.lookback_query.is_some(), &result);
+                return result.map(Some);
+            }
         }
     }
 }
 
-fn fetch_overview(context: Context, span: stats::Span) -> lookback::FetchReply {
+fn fetch_overview_with(
+    context: Context,
+    span: stats::Span,
+    post_call: &mut impl FnMut(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+) -> lookback::FetchReply {
     let Ok(ask) = account::encode(&stats::Request { head: context.head(), span }) else {
         return lookback::FetchReply::Unavailable;
     };
-    let Ok(answer) = calls::post(context, stats::PATH, ask.bytes()) else {
-        return lookback::FetchReply::Unreachable;
-    };
-    let Ok(reply) = stats::read_reply(answer.status, &answer.body) else {
-        return lookback::FetchReply::Unavailable;
-    };
-    match reply {
-        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => {
-            lookback::FetchReply::Overview(result)
-        }
-        _ => lookback::FetchReply::Unavailable,
-    }
+    let reply = post_call(context, stats::PATH, ask.bytes());
+    let raw = reply.as_ref().map(|answer| (answer.status, answer.body.as_slice())).map_err(|error| *error);
+    lookback::classify_overview_reply(raw, |receipt| context.scope().accepts_receipt(receipt))
 }
 
-fn log_lookback_failure(rule: lookback::CountRule, reason: &str) {
+const LOOKBACK_LOG_MAX_BYTES: usize = 32 * 1024;
+
+fn write_lookback_log_line(
+    path: &std::path::Path,
+    gate: &mut lookback::LookbackLogGate,
+    rule: lookback::CountRule,
+    reason: &str,
+) {
+    if !gate.should_log(rule, reason) {
+        return;
+    }
     let kind = match rule {
         lookback::CountRule::AllStarts => "all_starts",
         lookback::CountRule::Heard30s => "heard_30s",
@@ -413,46 +502,32 @@ fn log_lookback_failure(rule: lookback::CountRule, reason: &str) {
         chrono::Utc::now().to_rfc3339()
     );
     eprint!("{line}");
-    let path = crate::config::Paths::new().crash_log.with_file_name("stats-lookback.log");
-    if path.metadata().is_ok_and(|meta| meta.len() >= 32 * 1024) {
-        return;
-    }
     if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) {
-        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
-            let _ = std::io::Write::write_all(&mut file, line.as_bytes());
-        }
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let trimmed = lookback::trim_log_to_newest(&existing, &line, LOOKBACK_LOG_MAX_BYTES);
+        let _ = std::fs::write(path, trimmed.as_bytes());
     }
 }
 
-fn fetch_lookback(context: Context, query: lookback::Query) -> lookback::FetchReply {
+fn log_lookback_failure(rule: lookback::CountRule, reason: &str) {
+    static GATE: std::sync::LazyLock<std::sync::Mutex<lookback::LookbackLogGate>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(lookback::LookbackLogGate::default()));
+    let path = crate::config::Paths::new().crash_log.with_file_name("stats-lookback.log");
+    let mut gate = GATE.lock().unwrap_or_else(|e| e.into_inner());
+    write_lookback_log_line(&path, &mut gate, rule, reason);
+}
+
+fn fetch_lookback_with(
+    context: Context,
+    query: lookback::Query,
+    post_call: &mut impl FnMut(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+) -> (lookback::FetchReply, Option<String>) {
     let Ok(ask) = lookback::write_request(context.head(), query) else {
-        log_lookback_failure(query.rule, "request encode");
-        return lookback::FetchReply::Unavailable;
+        return (lookback::FetchReply::Unavailable, Some("request encode".to_owned()));
     };
-    let answer = match calls::post(context, lookback::PATH, ask.bytes()) {
-        Ok(answer) => answer,
-        Err(error) => {
-            log_lookback_failure(query.rule, &format!("transport {error:?}"));
-            return lookback::FetchReply::Unreachable;
-        }
-    };
-    let Ok(reply) = lookback::read_reply(answer.status, &answer.body) else {
-        log_lookback_failure(query.rule, &format!("unreadable reply (status {})", answer.status));
-        return lookback::FetchReply::Unavailable;
-    };
-    match reply {
-        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => {
-            lookback::FetchReply::Lookback(Box::new(result))
-        }
-        Reply::Done { .. } => {
-            log_lookback_failure(query.rule, "receipt scope mismatch");
-            lookback::FetchReply::Unavailable
-        }
-        _ => {
-            log_lookback_failure(query.rule, &format!("refused (status {})", answer.status));
-            lookback::FetchReply::Unavailable
-        }
-    }
+    let reply = post_call(context, lookback::PATH, ask.bytes());
+    let raw = reply.as_ref().map(|answer| (answer.status, answer.body.as_slice())).map_err(|error| *error);
+    lookback::classify_lookback_reply(raw, |receipt| context.scope().accepts_receipt(receipt))
 }
 
 fn check_stats_life(context: Context, life: u64) -> Result<(), &'static str> {
@@ -463,8 +538,15 @@ fn check_stats_life(context: Context, life: u64) -> Result<(), &'static str> {
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
+    read_stats_with(context, &mut |ctx, path, body| calls::post(ctx, path, body))
+}
+
+fn read_stats_with(
+    context: Context,
+    post_call: &mut impl FnMut(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+) -> Result<(Stamp, StatsPage), Error> {
     let ask = account::encode(&StatsRequest::summary(context.head())).map_err(|_| Error::Invalid)?;
-    let answer = calls::post(context, events::STATS_PATH, ask.bytes())?;
+    let answer = post_call(context, events::STATS_PATH, ask.bytes())?;
     match events::read_stats_reply(answer.status, &answer.body).map_err(|_| Error::Invalid)? {
         Reply::Done { result, receipt } if receipt.stamp.account == context.account
             && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore => {
@@ -689,14 +771,14 @@ mod tests {
     #[test]
     fn a_visible_page_attempts_each_overview_revision_at_most_once() {
         let mut read = Read::new(key(context(), 0));
-        assert!(take_change(&mut read.attempted_change, 9));
+        assert!(read.tracker.should_fetch(9));
         read.received(Err(stats::UNAVAILABLE));
-        assert!(!take_change(&mut read.attempted_change, 8));
-        assert!(!take_change(&mut read.attempted_change, 9));
-        assert!(take_change(&mut read.attempted_change, 10));
+        assert!(!read.tracker.should_fetch(8));
+        assert!(!read.tracker.should_fetch(9));
+        assert!(read.tracker.should_fetch(10));
         read.received(Ok(Some(lookback::StatsData::Overview(stats::Overview::default()))));
-        assert!(!take_change(&mut read.attempted_change, 10));
-        assert!(take_change(&mut read.attempted_change, 42));
+        assert!(!read.tracker.should_fetch(10));
+        assert!(read.tracker.should_fetch(42));
     }
 
     #[test]
@@ -719,5 +801,238 @@ mod tests {
         assert!(!accepts(Context { session: account::SessionId::new(3).unwrap(), ..session }));
         assert!(!accepts(Context { backend: BackendId::from_bytes([8; 16]), ..session }));
         assert!(!read_is_current(key, None));
+    }
+
+    #[test]
+    fn stats_lookback_log_dedups_per_kind_and_drops_oldest_lines_when_full() {
+        let dir = std::env::temp_dir().join(format!("nexus-lb-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("stats-lookback.log");
+        let mut gate = lookback::LookbackLogGate::default();
+
+        // Same kind twice in one run writes at most ONE line.
+        write_lookback_log_line(&path, &mut gate, lookback::CountRule::AllStarts, "transport Unreachable");
+        write_lookback_log_line(&path, &mut gate, lookback::CountRule::AllStarts, "transport Unreachable");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 1, "same failure kind must be logged at most once per run");
+
+        // When the file fills past 32 KiB, the OLDEST lines are dropped so the newest survive.
+        for i in 0..700 {
+            let mut fresh_gate = lookback::LookbackLogGate::default();
+            write_lookback_log_line(&path, &mut fresh_gate, lookback::CountRule::AllStarts, &format!("refused (status {i:04})"));
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(final_text.len() <= LOOKBACK_LOG_MAX_BYTES, "log must stay within 32 KiB cap");
+        assert!(final_text.contains("refused (status 0699)"), "newest failure must be kept when rolling over");
+        assert!(!final_text.contains("refused (status 0000)"), "oldest failure must be dropped when rolling over");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_fetch_really_asks_lookback_supersedes_during_wait_and_retries_busy() {
+        use nexus_core::nexus::account::{Receipt, Refusal, StampTag, Wait};
+        let ctx = context();
+        let make_receipt = |change| Receipt {
+            stamp: Stamp {
+                backend: ctx.backend,
+                account: ctx.account,
+                restore: ctx.restore,
+                life: ctx.life,
+                change,
+                tag: StampTag::from_bytes([1; 32]),
+            },
+            music_login_count: 1,
+        };
+        let stats_body = |change| {
+            let page = StatsPage {
+                starts: 4,
+                recent: Vec::new(),
+                next: None,
+                account_revision: None,
+            };
+            account::encode(&Reply::Done { result: page, receipt: make_receipt(change) })
+                .unwrap()
+                .bytes()
+                .to_vec()
+        };
+        let t0 = 1_797_630_120_000; // 2026-12-19 07:42 +10:00
+        let mut facts = events::recap::StartFacts::default();
+        facts.local = events::recap::LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        let start_row = events::recap::Row::start(
+            &events::Record::new(
+                events::EventId::from_bytes([1; 16]),
+                t0,
+                events::Kind::Start {
+                    song_id: "s-1".into(),
+                    title: "Lantern".into(),
+                    artist: "Pine".into(),
+                    album: "Coast".into(),
+                    genres: vec!["Folk".into()],
+                    from: events::PlayedFrom::Queue,
+                    began: events::Began::PressedHere,
+                    sound: events::Sound::Streamed,
+                    position_ms: 0,
+                },
+            )
+            .unwrap()
+            .place(1)
+            .unwrap(),
+            facts,
+        )
+        .unwrap();
+        let stop_row = events::recap::Row::read(
+            &events::Record::new(
+                events::EventId::from_bytes([2; 16]),
+                t0 + 90_000,
+                events::Kind::Stop {
+                    start: events::EventId::from_bytes([1; 16]),
+                    position_ms: Some(90_000),
+                    duration_ms: Some(180_000),
+                    heard_ms: Some(90_000),
+                    why: events::Stopped::Finished,
+                },
+            )
+            .unwrap()
+            .place(2)
+            .unwrap()
+            .line()
+            .unwrap(),
+        )
+        .unwrap();
+        let mut reader = events::plays::PlayReader::new();
+        let device = account::DeviceId::new(1).unwrap();
+        reader.observe(events::plays::StoredRow::recap(device, start_row.original(), Some(t0)));
+        reader.observe(events::plays::StoredRow::recap(device, stop_row.original(), Some(t0 + 90_000)));
+        let real_plays = reader.finish();
+
+        let base_query = lookback::Query {
+            from_date: lookback::LocalDate::from_ymd(2026, 12, 19),
+            through_date: lookback::LocalDate::from_ymd(2026, 12, 19),
+            rule: lookback::CountRule::AllStarts,
+            fallback_offset_min: 600,
+        };
+        let lb_body = |rule| {
+            let q = lookback::Query { rule, ..base_query };
+            let answer = lookback::tally(&real_plays, q, Some(t0), 0, None);
+            account::encode(&Reply::Done { result: answer, receipt: make_receipt(5) })
+                .unwrap()
+                .bytes()
+                .to_vec()
+        };
+        let busy_reply = |wait: Option<Wait>| {
+            let reply = Reply::<lookback::Lookback>::Refused(Refusal::Busy {
+                retry_after_seconds: wait,
+            });
+            TransportReply {
+                status: reply.status(),
+                body: account::encode(&reply).unwrap().bytes().to_vec(),
+            }
+        };
+        let ov_body = || {
+            account::encode(&Reply::Done {
+                result: stats::Overview { starts: 1, ..Default::default() },
+                receipt: make_receipt(5),
+            })
+            .unwrap()
+            .bytes()
+            .to_vec()
+        };
+        let key = ReadKey {
+            context: ctx,
+            period: 0,
+            span: stats::span(0, &crate::local_time::now()),
+            lookback_query: Some(base_query),
+        };
+
+        // 1. Busy once on all_starts -> waits once, retries, publishes 6 figures immediately,
+        //    fetches heard_30s, and does NOT log the retried busy as a failure.
+        let mut tracker = lookback::StatsReadTracker::default();
+        let mut paths = Vec::new();
+        let mut waits = Vec::new();
+        let mut intermediates = Vec::new();
+        let mut failures = Vec::new();
+        let mut lb_calls = 0usize;
+        let out = fetch_with(
+            key,
+            &mut tracker,
+            || true,
+            |_, path, _| {
+                paths.push(path.to_owned());
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(5) })
+                } else if path == lookback::PATH {
+                    lb_calls += 1;
+                    match lb_calls {
+                        1 => Ok(busy_reply(Wait::new(1))),
+                        2 => Ok(TransportReply { status: 200, body: lb_body(lookback::CountRule::AllStarts) }),
+                        _ => Ok(TransportReply { status: 200, body: lb_body(lookback::CountRule::Heard30s) }),
+                    }
+                } else {
+                    panic!("unexpected path {path}");
+                }
+            },
+            |data| intermediates.push(data),
+            |ms| {
+                waits.push(ms);
+                true
+            },
+            |rule, reason| failures.push((rule, reason.to_owned())),
+        );
+        assert_eq!(paths, vec![events::STATS_PATH, lookback::PATH, lookback::PATH, lookback::PATH]);
+        assert_eq!(waits, vec![1_000]);
+        assert_eq!(intermediates.len(), 1, "6 figures published before heard_30s finishes");
+        assert!(failures.is_empty(), "a retried busy that succeeds must not be logged as a failure");
+        assert!(matches!(out, Ok(Some(lookback::StatsData::Lookback { first_heard: Some(_), .. }))));
+
+        // 2. Superseded during busy wait -> NO retry call leaves after the wait, nothing logged.
+        let mut tracker2 = lookback::StatsReadTracker::default();
+        let mut paths2 = Vec::new();
+        let mut failures2 = Vec::new();
+        let out2 = fetch_with(
+            key,
+            &mut tracker2,
+            || true,
+            |_, path, _| {
+                paths2.push(path.to_owned());
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(5) })
+                } else {
+                    Ok(busy_reply(None))
+                }
+            },
+            |_| {},
+            |_| false, // superseded during wait!
+            |rule, reason| failures2.push((rule, reason.to_owned())),
+        );
+        assert_eq!(paths2, vec![events::STATS_PATH, lookback::PATH]);
+        assert!(failures2.is_empty());
+        assert!(matches!(out2, Ok(None)));
+
+        // 3. Busy twice -> logs once, falls back to overview, AND tracker retries on next tick even at same change=5.
+        let mut tracker3 = lookback::StatsReadTracker::default();
+        let mut paths3 = Vec::new();
+        let mut failures3 = Vec::new();
+        let out3 = fetch_with(
+            key,
+            &mut tracker3,
+            || true,
+            |_, path, _| {
+                paths3.push(path.to_owned());
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(5) })
+                } else if path == lookback::PATH {
+                    Ok(busy_reply(None))
+                } else {
+                    Ok(TransportReply { status: 200, body: ov_body() })
+                }
+            },
+            |_| {},
+            |_| true,
+            |rule, reason| failures3.push((rule, reason.to_owned())),
+        );
+        assert_eq!(paths3, vec![events::STATS_PATH, lookback::PATH, lookback::PATH, stats::PATH]);
+        assert_eq!(failures3, vec![(lookback::CountRule::AllStarts, "busy (status 429)".to_owned())]);
+        assert!(matches!(out3, Ok(Some(lookback::StatsData::Overview(_)))));
+        assert!(tracker3.should_fetch(5), "after fallback, next 20 s tick must retry even without change advancing");
     }
 }

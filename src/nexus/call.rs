@@ -752,10 +752,12 @@ mod tests {
     fn lookback_post_requires_a_bearer_and_the_exact_https_path() {
         use nexus_core::nexus::events::lookback::{self, CountRule, FetchMachine, FetchStep, Query};
         let session = account::Session::from_bytes([23; 32]).authorization();
-        let (_, step) = FetchMachine::start(
-            true,
-            Query { from_date: None, through_date: None, rule: CountRule::AllStarts, fallback_offset_min: 600 },
-        );
+        let (_, step) = FetchMachine::start(Some(Query {
+            from_date: None,
+            through_date: None,
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 600,
+        }));
         assert!(matches!(step, FetchStep::AskLookback(_)));
         let url = format!("https://nexus.example.org{}", lookback::PATH);
         assert!(allowed(false, &url, Some(&session)), "transport allow-list must permit {}", lookback::PATH);

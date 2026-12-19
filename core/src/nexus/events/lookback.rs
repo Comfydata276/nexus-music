@@ -1336,13 +1336,15 @@ impl StatsData {
 pub enum FetchStep {
     AskOverview,
     AskLookback(Query),
+    WaitThenAskLookback { wait_ms: u64, query: Query },
 }
 
 /// Outcome of executing one [`FetchStep`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchReply {
     Overview(super::stats::Overview),
     Lookback(Box<Lookback>),
+    Busy { retry_after_ms: u64 },
     Unreachable,
     Unavailable,
 }
@@ -1351,30 +1353,169 @@ pub enum FetchReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchDecision {
     Next(FetchStep),
+    PublishAndNext { data: StatsData, next: FetchStep },
     Done(Result<StatsData, &'static str>),
+}
+
+const BUSY_RETRY_MIN_MS: u64 = 250;
+const BUSY_RETRY_MAX_MS: u64 = 2_000;
+const BUSY_RETRY_DEFAULT_MS: u64 = 500;
+
+/// Deduplicates look-back diagnostic log lines to at most one per `(rule, reason)` per run,
+/// and trims an over-limit log file by dropping the OLDEST lines so the newest failures survive.
+#[derive(Debug, Default)]
+pub struct LookbackLogGate {
+    seen: std::collections::HashSet<String>,
+}
+
+impl LookbackLogGate {
+    pub fn should_log(&mut self, rule: CountRule, reason: &str) -> bool {
+        let kind = match rule {
+            CountRule::AllStarts => "all_starts",
+            CountRule::Heard30s => "heard_30s",
+        };
+        self.seen.insert(format!("{kind}:{reason}"))
+    }
+}
+
+/// Append `new_line` to `existing`, dropping the oldest complete lines if total bytes exceed `max_bytes`.
+pub fn trim_log_to_newest(existing: &str, new_line: &str, max_bytes: usize) -> String {
+    let mut combined = String::with_capacity(existing.len() + new_line.len());
+    combined.push_str(existing);
+    combined.push_str(new_line);
+    if combined.len() <= max_bytes {
+        return combined;
+    }
+    let excess = combined.len() - max_bytes;
+    let cut = combined[excess..]
+        .find('\n')
+        .map_or(combined.len() - new_line.len().min(max_bytes), |offset| excess + offset + 1);
+    let kept = &combined[cut..];
+    if kept.len() <= max_bytes {
+        kept.to_owned()
+    } else {
+        new_line.chars().take(max_bytes).collect()
+    }
+}
+
+/// Classify an `/events/overview` raw transport + wire reply `(status, body)` into a [`FetchReply`].
+pub fn classify_overview_reply(
+    reply: Result<(u16, &[u8]), crate::nexus::requests::TransportError>,
+    accepts: impl Fn(&account::Receipt) -> bool,
+) -> FetchReply {
+    match reply {
+        Err(_) => FetchReply::Unreachable,
+        Ok((status, body)) => match super::stats::read_reply(status, body) {
+            Ok(Reply::Done { result, receipt }) if accepts(&receipt) => FetchReply::Overview(result),
+            _ => FetchReply::Unavailable,
+        },
+    }
+}
+
+/// Classify an `/events/lookback` raw transport + wire reply `(status, body)` into a
+/// [`FetchReply`] and optional non-secret failure reason for diagnostic logging.
+pub fn classify_lookback_reply(
+    reply: Result<(u16, &[u8]), crate::nexus::requests::TransportError>,
+    accepts: impl Fn(&account::Receipt) -> bool,
+) -> (FetchReply, Option<String>) {
+    match reply {
+        Err(error) => (FetchReply::Unreachable, Some(format!("transport {error:?}"))),
+        Ok((status, body)) => match read_reply(status, body) {
+            Err(_) => (FetchReply::Unavailable, Some(format!("unreadable reply (status {status})"))),
+            Ok(Reply::Done { result, receipt }) if accepts(&receipt) => {
+                (FetchReply::Lookback(Box::new(result)), None)
+            }
+            Ok(Reply::Done { .. }) => (FetchReply::Unavailable, Some("receipt scope mismatch".to_owned())),
+            Ok(Reply::Refused(account::Refusal::Busy { retry_after_seconds })) => {
+                let retry_after_ms = retry_after_seconds
+                    .map_or(BUSY_RETRY_DEFAULT_MS, |wait| wait.seconds().saturating_mul(1_000));
+                (FetchReply::Busy { retry_after_ms }, Some(format!("busy (status {status})")))
+            }
+            Ok(Reply::RefusedWithReceipt(refused))
+                if matches!(refused.reason(), account::Refusal::Busy { .. }) =>
+            {
+                let retry_after_ms = match refused.reason() {
+                    account::Refusal::Busy { retry_after_seconds } => retry_after_seconds
+                        .map_or(BUSY_RETRY_DEFAULT_MS, |wait| wait.seconds().saturating_mul(1_000)),
+                    _ => BUSY_RETRY_DEFAULT_MS,
+                };
+                (FetchReply::Busy { retry_after_ms }, Some(format!("busy (status {status})")))
+            }
+            Ok(_) => (FetchReply::Unavailable, Some(format!("refused (status {status})"))),
+        },
+    }
+}
+
+/// Pure core coordinator for one "Your stats" page read slot: supersedes older chip reads and
+/// retries on the next 20-second tick after a look-back fallback even if `stamp.change` did not move.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StatsReadTracker {
+    active_id: u64,
+    attempted_change: Option<u64>,
+    fell_back_from_lookback: bool,
+}
+
+impl StatsReadTracker {
+    pub fn begin(&mut self) -> u64 {
+        self.active_id = self.active_id.wrapping_add(1);
+        self.active_id
+    }
+
+    pub fn cancel(&mut self) {
+        self.active_id = self.active_id.wrapping_add(1);
+    }
+
+    pub fn is_current(&self, id: u64) -> bool {
+        self.active_id == id
+    }
+
+    pub fn should_fetch(&mut self, observed_change: u64) -> bool {
+        if self.fell_back_from_lookback {
+            self.attempted_change = Some(observed_change);
+            return true;
+        }
+        if self.attempted_change.is_some_and(|prior| !super::stats::overview_changed(prior, observed_change)) {
+            return false;
+        }
+        self.attempted_change = Some(observed_change);
+        true
+    }
+
+    pub fn note_finished(&mut self, lookback_expected: bool, result: &Result<StatsData, &'static str>) {
+        self.fell_back_from_lookback = lookback_expected && !matches!(result, Ok(StatsData::Lookback { .. }));
+    }
+
+    pub fn reset_for_new_key(&mut self) {
+        self.active_id = self.active_id.wrapping_add(1);
+        self.attempted_change = None;
+        self.fell_back_from_lookback = false;
+    }
 }
 
 /// Pure decision machine for one "Your stats" refresh pass (no I/O, no threads).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchMachine {
-    base_query: Query,
+    base_query: Option<Query>,
     state: FetchState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FetchState {
     WaitingOverview,
-    WaitingAllStarts,
-    WaitingFirstHeard(Box<Lookback>),
+    WaitingAllStarts { retried_busy: bool },
+    WaitingFirstHeard { answer: Box<Lookback>, retried_busy: bool },
 }
 
 impl FetchMachine {
-    pub fn start(lookback_supported: bool, base_query: Query) -> (Self, FetchStep) {
-        if lookback_supported {
-            let query = Query { rule: CountRule::AllStarts, ..base_query };
-            (Self { base_query: query, state: FetchState::WaitingAllStarts }, FetchStep::AskLookback(query))
+    pub fn start(lookback_query: Option<Query>) -> (Self, FetchStep) {
+        if let Some(base) = lookback_query {
+            let query = Query { rule: CountRule::AllStarts, ..base };
+            (
+                Self { base_query: Some(query), state: FetchState::WaitingAllStarts { retried_busy: false } },
+                FetchStep::AskLookback(query),
+            )
         } else {
-            (Self { base_query, state: FetchState::WaitingOverview }, FetchStep::AskOverview)
+            (Self { base_query: None, state: FetchState::WaitingOverview }, FetchStep::AskOverview)
         }
     }
 
@@ -1384,32 +1525,55 @@ impl FetchMachine {
             FetchState::WaitingOverview => match reply {
                 FetchReply::Overview(overview) => FetchDecision::Done(Ok(StatsData::Overview(overview))),
                 FetchReply::Unreachable => FetchDecision::Done(Err(super::stats::UNREACHABLE)),
-                FetchReply::Unavailable | FetchReply::Lookback(_) => {
+                FetchReply::Unavailable | FetchReply::Busy { .. } | FetchReply::Lookback(_) => {
                     FetchDecision::Done(Err(super::stats::UNAVAILABLE))
                 }
             },
-            FetchState::WaitingAllStarts => match reply {
+            FetchState::WaitingAllStarts { retried_busy } => match reply {
                 FetchReply::Lookback(answer) => {
                     if answer.starts == 0 {
                         FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard: None }))
                     } else {
-                        let next_query = Query { rule: CountRule::Heard30s, ..self.base_query };
-                        self.state = FetchState::WaitingFirstHeard(answer);
-                        FetchDecision::Next(FetchStep::AskLookback(next_query))
+                        let base = self.base_query.expect("lookback query present");
+                        let next_query = Query { rule: CountRule::Heard30s, ..base };
+                        let publish = StatsData::Lookback { answer: answer.clone(), first_heard: None };
+                        self.state = FetchState::WaitingFirstHeard { answer, retried_busy: false };
+                        FetchDecision::PublishAndNext {
+                            data: publish,
+                            next: FetchStep::AskLookback(next_query),
+                        }
                     }
                 }
-                FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Overview(_) => {
+                FetchReply::Busy { retry_after_ms } if !retried_busy => {
+                    let query = Query { rule: CountRule::AllStarts, ..self.base_query.expect("lookback query present") };
+                    self.state = FetchState::WaitingAllStarts { retried_busy: true };
+                    FetchDecision::Next(FetchStep::WaitThenAskLookback {
+                        wait_ms: retry_after_ms.clamp(BUSY_RETRY_MIN_MS, BUSY_RETRY_MAX_MS),
+                        query,
+                    })
+                }
+                FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Busy { .. } | FetchReply::Overview(_) => {
                     self.state = FetchState::WaitingOverview;
                     FetchDecision::Next(FetchStep::AskOverview)
                 }
             },
-            FetchState::WaitingFirstHeard(answer) => {
-                let first_heard = match reply {
-                    FetchReply::Lookback(heard) => heard.first_play,
-                    FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Overview(_) => None,
-                };
-                FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard }))
-            }
+            FetchState::WaitingFirstHeard { answer, retried_busy } => match reply {
+                FetchReply::Lookback(heard) => FetchDecision::Done(Ok(StatsData::Lookback {
+                    answer,
+                    first_heard: heard.first_play,
+                })),
+                FetchReply::Busy { retry_after_ms } if !retried_busy => {
+                    let query = Query { rule: CountRule::Heard30s, ..self.base_query.expect("lookback query present") };
+                    self.state = FetchState::WaitingFirstHeard { answer, retried_busy: true };
+                    FetchDecision::Next(FetchStep::WaitThenAskLookback {
+                        wait_ms: retry_after_ms.clamp(BUSY_RETRY_MIN_MS, BUSY_RETRY_MAX_MS),
+                        query,
+                    })
+                }
+                FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Busy { .. } | FetchReply::Overview(_) => {
+                    FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard: None }))
+                }
+            },
         }
     }
 }
@@ -2193,7 +2357,7 @@ mod tests {
         };
 
         // 1. Old server without stats_lookback: asks ONLY overview.
-        let (mut m, step) = FetchMachine::start(false, base);
+        let (mut m, step) = FetchMachine::start(None);
         assert_eq!(step, FetchStep::AskOverview);
         let overview = super::super::stats::Overview { starts: 3, ..Default::default() };
         assert_eq!(
@@ -2202,15 +2366,16 @@ mod tests {
         );
 
         // 2. New server with starts > 0: asks all_starts, then sequentially heard_30s.
-        let (mut m, step) = FetchMachine::start(true, base);
+        let (mut m, step) = FetchMachine::start(Some(base));
         assert_eq!(step, FetchStep::AskLookback(Query { rule: CountRule::AllStarts, ..base }));
         let mut lb_all = tally(&[], base, None, 0, None);
         lb_all.starts = 4;
         lb_all.unique_albums = 2;
-        assert_eq!(
-            m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))),
-            FetchDecision::Next(FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }))
-        );
+        let next_step = match m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))) {
+            FetchDecision::Next(s) | FetchDecision::PublishAndNext { next: s, .. } => s,
+            other => panic!("expected heard_30s next, got {other:?}"),
+        };
+        assert_eq!(next_step, FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }));
         let first = FirstPlay {
             song_id: "s-1".into(),
             title: "Lantern".into(),
@@ -2233,7 +2398,7 @@ mod tests {
         );
 
         // 3. New server with starts == 0: finishes immediately without asking heard_30s.
-        let (mut m, _) = FetchMachine::start(true, base);
+        let (mut m, _) = FetchMachine::start(Some(base));
         let lb_empty = tally(&[], base, None, 0, None);
         assert_eq!(
             m.advance(FetchReply::Lookback(Box::new(lb_empty.clone()))),
@@ -2244,11 +2409,12 @@ mod tests {
         );
 
         // 4. New server where heard_30s fails: still returns all 6 figures cleanly without first_heard.
-        let (mut m, _) = FetchMachine::start(true, base);
-        assert_eq!(
-            m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))),
-            FetchDecision::Next(FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }))
-        );
+        let (mut m, _) = FetchMachine::start(Some(base));
+        let next_step = match m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))) {
+            FetchDecision::Next(s) | FetchDecision::PublishAndNext { next: s, .. } => s,
+            other => panic!("expected heard_30s next, got {other:?}"),
+        };
+        assert_eq!(next_step, FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }));
         assert_eq!(
             m.advance(FetchReply::Unreachable),
             FetchDecision::Done(Ok(StatsData::Lookback {
@@ -2259,19 +2425,162 @@ mod tests {
 
         // 5. New server where all_starts fails: falls back once to overview; if overview answers,
         // returns today's 4-figure page; if overview also fails, returns standard status words.
-        let (mut m, _) = FetchMachine::start(true, base);
+        let (mut m, _) = FetchMachine::start(Some(base));
         assert_eq!(m.advance(FetchReply::Unavailable), FetchDecision::Next(FetchStep::AskOverview));
         assert_eq!(
             m.advance(FetchReply::Overview(overview.clone())),
             FetchDecision::Done(Ok(StatsData::Overview(overview)))
         );
 
-        let (mut m, _) = FetchMachine::start(true, base);
+        let (mut m, _) = FetchMachine::start(Some(base));
         assert_eq!(m.advance(FetchReply::Unreachable), FetchDecision::Next(FetchStep::AskOverview));
         assert_eq!(
             m.advance(FetchReply::Unreachable),
             FetchDecision::Done(Err(super::super::stats::UNREACHABLE))
         );
+    }
+
+    #[test]
+    fn fetch_machine_retries_once_on_busy_publishes_six_figures_first_and_classifies_replies() {
+        let base = Query {
+            from_date: LocalDate::from_ymd(2026, 12, 1),
+            through_date: LocalDate::from_ymd(2026, 12, 19),
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 600,
+        };
+        let mut lb_all = tally(&[], base, None, 0, None);
+        lb_all.starts = 4;
+
+        // Busy once on all_starts -> waits briefly and retries once -> succeeds and publishes 6 figures immediately.
+        let (mut m, _) = FetchMachine::start(Some(base));
+        assert_eq!(
+            m.advance(FetchReply::Busy { retry_after_ms: 1_000 }),
+            FetchDecision::Next(FetchStep::WaitThenAskLookback {
+                wait_ms: 1_000,
+                query: Query { rule: CountRule::AllStarts, ..base },
+            })
+        );
+        assert_eq!(
+            m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))),
+            FetchDecision::PublishAndNext {
+                data: StatsData::Lookback { answer: Box::new(lb_all.clone()), first_heard: None },
+                next: FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }),
+            }
+        );
+        // Busy once on heard_30s -> waits and retries once; busy twice -> finishes without first_heard.
+        assert_eq!(
+            m.advance(FetchReply::Busy { retry_after_ms: 100 }),
+            FetchDecision::Next(FetchStep::WaitThenAskLookback {
+                wait_ms: 250,
+                query: Query { rule: CountRule::Heard30s, ..base },
+            })
+        );
+        assert_eq!(
+            m.advance(FetchReply::Busy { retry_after_ms: 500 }),
+            FetchDecision::Done(Ok(StatsData::Lookback { answer: Box::new(lb_all), first_heard: None }))
+        );
+
+        // Busy twice on all_starts -> falls back to overview.
+        let (mut m, _) = FetchMachine::start(Some(base));
+        assert!(matches!(m.advance(FetchReply::Busy { retry_after_ms: 5_000 }), FetchDecision::Next(FetchStep::WaitThenAskLookback { wait_ms: 2_000, .. })));
+        assert_eq!(m.advance(FetchReply::Busy { retry_after_ms: 1_000 }), FetchDecision::Next(FetchStep::AskOverview));
+
+        // Classifiers decode raw wire status + bytes in core using the server's real 200 and 429 shapes:
+        // - 200 OK: real `tally` answer encoded as `Reply::Done { result, receipt }`
+        // - server/src/events.rs `busy()` -> status 429, `{"refused":{"busy":{"retry_after_seconds":null}}}`
+        // - server/src/accounts/session.rs `desk::Busy` -> status 429, `{"refused":{"busy":{"retry_after_seconds":1}}}`
+        let t0 = 1_797_630_120_000; // 2026-12-19 07:42 +10:00 (UTC 2026-12-18 21:42)
+        let mut facts = StartFacts::default();
+        facts.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        let mut reader = PlayReader::new();
+        reader.observe(StoredRow::recap(
+            dev(1),
+            &recap_start(1, t0, 1, song_start("s-1", "Lantern", "Pine", "Coast", PlayedFrom::Queue), facts),
+            Some(t0),
+        ));
+        reader.observe(StoredRow::recap(
+            dev(1),
+            &recap_stop(2, 1, t0 + 90_000, 2, Some(90_000), Stopped::Finished),
+            Some(t0 + 90_000),
+        ));
+        let real_plays = reader.finish();
+        let real_lb = tally(&real_plays, Query { rule: CountRule::AllStarts, ..base }, Some(t0), 0, None);
+        let receipt = account::Receipt {
+            stamp: account::Stamp {
+                backend: crate::nexus::proto::BackendId::from_bytes([1; 16]),
+                restore: 1,
+                account: account::AccountId::new(1).unwrap(),
+                life: 1,
+                change: 5,
+                tag: account::StampTag::from_bytes([2; 32]),
+            },
+            music_login_count: 1,
+        };
+        let done_bytes = account::encode(&Reply::Done { result: real_lb.clone(), receipt }).unwrap();
+        let (r_ok, reason) = classify_lookback_reply(Ok((200, done_bytes.bytes())), |_| true);
+        assert_eq!(r_ok, FetchReply::Lookback(Box::new(real_lb)));
+        assert_eq!(reason, None);
+
+        let (r_unreach, reason) = classify_lookback_reply(Err(crate::nexus::requests::TransportError::Unreachable), |_| true);
+        assert!(matches!(r_unreach, FetchReply::Unreachable));
+        assert_eq!(reason.as_deref(), Some("transport Unreachable"));
+
+        let slot_busy = Reply::<Lookback>::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        let slot_busy_bytes = account::encode(&slot_busy).unwrap();
+        assert_eq!(slot_busy.status(), 429);
+        assert_eq!(slot_busy_bytes.bytes(), br#"{"refused":{"busy":{"retry_after_seconds":null}}}"#);
+        let (r_slot_busy, reason) = classify_lookback_reply(Ok((429, slot_busy_bytes.bytes())), |_| true);
+        assert_eq!(r_slot_busy, FetchReply::Busy { retry_after_ms: BUSY_RETRY_DEFAULT_MS });
+        assert_eq!(reason.as_deref(), Some("busy (status 429)"));
+
+        let desk_busy = Reply::<Lookback>::Refused(account::Refusal::Busy { retry_after_seconds: account::Wait::new(1) });
+        let desk_busy_bytes = account::encode(&desk_busy).unwrap();
+        assert_eq!(desk_busy.status(), 429);
+        assert_eq!(desk_busy_bytes.bytes(), br#"{"refused":{"busy":{"retry_after_seconds":1}}}"#);
+        let (r_desk_busy, reason) = classify_lookback_reply(Ok((429, desk_busy_bytes.bytes())), |_| true);
+        assert_eq!(r_desk_busy, FetchReply::Busy { retry_after_ms: 1_000 });
+        assert_eq!(reason.as_deref(), Some("busy (status 429)"));
+
+        // Real 503 answers (`not_dealt_with` or empty timeout shell) classify as Unavailable (fall back).
+        let (r_not_dealt, reason) = classify_lookback_reply(Ok((503, br#"{"refused":"not_dealt_with"}"#)), |_| true);
+        assert_eq!(r_not_dealt, FetchReply::Unavailable);
+        assert_eq!(reason.as_deref(), Some("refused (status 503)"));
+        let (r_timeout, reason) = classify_lookback_reply(Ok((503, b"")), |_| true);
+        assert_eq!(r_timeout, FetchReply::Unavailable);
+        assert_eq!(reason.as_deref(), Some("unreadable reply (status 503)"));
+
+        assert!(matches!(classify_overview_reply(Err(crate::nexus::requests::TransportError::Unreachable), |_| true), FetchReply::Unreachable));
+    }
+
+    #[test]
+    fn stats_read_tracker_supersedes_older_reads_and_retries_after_fallback_without_change() {
+        let mut tracker = StatsReadTracker::default();
+        let first = tracker.begin();
+        assert!(tracker.is_current(first));
+        let second = tracker.begin();
+        assert!(!tracker.is_current(first));
+        assert!(tracker.is_current(second));
+
+        // Normal change gating: same change skips fetch.
+        assert!(tracker.should_fetch(10));
+        assert!(!tracker.should_fetch(10));
+
+        // After falling back to Overview on a lookback-capable server, next tick MUST fetch even at change 10.
+        let ov = Ok(StatsData::Overview(super::super::stats::Overview::default()));
+        tracker.note_finished(true, &ov);
+        assert!(tracker.should_fetch(10));
+
+        // Once lookback succeeds, same change skips fetch again.
+        let lb = Ok(StatsData::Lookback {
+            answer: Box::new(tally(&[], query_all(CountRule::AllStarts, 600), None, 0, None)),
+            first_heard: None,
+        });
+        tracker.note_finished(true, &lb);
+        assert!(!tracker.should_fetch(10));
+        assert!(tracker.should_fetch(11));
+
+        tracker.cancel();
+        assert!(!tracker.is_current(second));
     }
 
     #[test]
