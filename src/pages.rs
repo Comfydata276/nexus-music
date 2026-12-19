@@ -17,13 +17,18 @@ pub(crate) use outside_search::{carry_search_changes, same_search_slots};
 pub(crate) use nexus_core::nexus::events::lookback::StatsData;
 pub(crate) use nexus_core::nexus::events::stats::PERIODS as STATS_PERIODS;
 
+pub(crate) struct StatsInput<'a> {
+    pub data: &'a StatsData,
+    pub calendar: Option<nexus_core::nexus::events::habits::Calendar<'a>>,
+}
+
 pub(crate) fn stats_page(
     period: usize, first: Option<u64>, status: &str,
-    data: Option<&StatsData>, playlists: &[Playlist],
+    data: Option<StatsInput<'_>>, playlists: &[Playlist],
 ) -> PageData {
     if let Some(data) = data {
         let index = crate::search::current();
-        let mut page = stats::project(period, data, index.as_deref().map(|index| &index.library), playlists);
+        let mut page = stats::project(period, data.data, index.as_deref().map(|index| &index.library), playlists, data.calendar);
         if !status.is_empty() {
             page.notice = status.into();
         }
@@ -208,6 +213,10 @@ pub struct PageData {
     pub stats_first_artist: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stats_first_time: String,
+    #[serde(skip)]
+    pub stats_habits: Vec<nexus_core::nexus::events::habits::HabitChart>,
+    #[serde(skip)]
+    pub stats_habits_note: String,
     pub about: String,
     pub cover: String,
     pub cover_round: bool,

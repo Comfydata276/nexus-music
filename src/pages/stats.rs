@@ -18,7 +18,10 @@ pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
     PageData { title: stats::TITLE.into(), filters, filter, local: true, ..Default::default() }
 }
 
-pub(in crate::pages) fn project(period: usize, data: &StatsData, library: Option<&Library>, playlists: &[Playlist]) -> PageData {
+pub(in crate::pages) fn project(
+    period: usize, data: &StatsData, library: Option<&Library>, playlists: &[Playlist],
+    calendar: Option<nexus_core::nexus::events::habits::Calendar<'_>>,
+) -> PageData {
     let artist_candidates: Vec<ArtistCandidate<'_>> = library
         .map(|lib| lib.artists.iter().map(|c| ArtistCandidate { id: &c.id, name: &c.title }).collect())
         .unwrap_or_default();
@@ -34,7 +37,7 @@ pub(in crate::pages) fn project(period: usize, data: &StatsData, library: Option
         albums: &album_candidates,
         playlists: &playlist_candidates,
     };
-    let view = lookback::project_stats(period, data, &candidates, None);
+    let view = lookback::project_stats(period, data, &candidates, calendar);
     let blank = blank(period, view.first_ms);
     if !view.empty.is_empty() {
         return PageData { empty: view.empty, ..blank };
@@ -170,7 +173,7 @@ mod tests {
             artists: vec![rank("", "Sample Artist")], playlists: vec![rank("removed-playlist", "")],
             ..Default::default()
         };
-        let page = project(0, &StatsData::Overview(overview.clone()), None, &[]);
+        let page = project(0, &StatsData::Overview(overview.clone()), None, &[], None);
         assert_eq!(page.songs[0].title, "Recorded title");
         assert!(page.songs[0].id.is_empty());
         assert_eq!(page.song_notes[0], "1 start");
@@ -181,7 +184,7 @@ mod tests {
         assert!(page.stats_note.is_empty());
 
         let tagged = Overview { genres: vec![Rank { detail: String::new(), album: String::new(), ..rank("", "Chamber Pop") }], ..overview };
-        let page = project(0, &StatsData::Overview(tagged), None, &[]);
+        let page = project(0, &StatsData::Overview(tagged), None, &[], None);
         let shelf = page.shelves.iter().find(|shelf| shelf.title == stats::TOP_GENRES_TITLE).unwrap();
         assert_eq!((shelf.cards[0].title.as_str(), shelf.cards[0].subtitle.as_str()), ("Chamber Pop", "1 start"));
     }
@@ -263,6 +266,7 @@ mod tests {
             &StatsData::Lookback { answer: Box::new(answer), first_heard: Some(first_heard) },
             Some(&library),
             &live_playlists,
+            None,
         );
         assert_eq!(page.stats.len(), 6);
         assert_eq!(page.stats[4], ("2".into(), "albums".into()));
@@ -318,6 +322,7 @@ mod tests {
             &StatsData::Lookback { answer: Box::new(answer), first_heard: None },
             None,
             &[],
+            None,
         );
         assert_eq!(page.stats.len(), 6);
         assert!(page.stats_note.is_empty());
@@ -330,7 +335,7 @@ mod tests {
     fn a_top_genre_opens_as_the_genres_pages_card_does() {
         let genre = |name: &str| Rank { key: String::new(), name: name.into(), detail: String::new(), album: String::new(), starts: 2 };
         let overview = Overview { starts: 2, genres: vec![genre("Chamber Pop"), genre("Gone Genre")], ..Default::default() };
-        let page = project(0, &StatsData::Overview(overview), None, &[]);
+        let page = project(0, &StatsData::Overview(overview), None, &[], None);
         let shelf = page.shelves.iter().find(|shelf| shelf.title == stats::TOP_GENRES_TITLE).unwrap();
         let listed = super::super::genre_card(&crate::subsonic::Genre { name: "Chamber Pop".into(), ..Default::default() });
         assert_eq!((shelf.cards[0].kind, shelf.cards[0].id.as_str()), (listed.kind, listed.id.as_str()));

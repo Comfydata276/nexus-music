@@ -79,10 +79,12 @@ struct ReadKey {
     period: usize,
     span: stats::Span,
     lookback_query: Option<lookback::Query>,
+    today: Option<lookback::LocalDate>,
 }
 
 struct Read {
     key: ReadKey,
+    month: Option<String>,
     data: Option<lookback::StatsData>,
     tracker: lookback::StatsReadTracker,
     status: &'static str,
@@ -94,6 +96,7 @@ impl Read {
     fn new(key: ReadKey) -> Self {
         Self {
             key,
+            month: None,
             data: None,
             tracker: lookback::StatsReadTracker::default(),
             status: stats::CHECKING,
@@ -127,9 +130,17 @@ impl Read {
         true
     }
 
+    fn input(&self) -> Option<crate::pages::StatsInput<'_>> {
+        self.data.as_ref().map(|data| crate::pages::StatsInput { data, calendar: None })
+    }
+
+    fn browse_month(&mut self, _token: String) -> Vec<events::habits::HabitChart> {
+        Vec::new()
+    }
+
     fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
         let figures = self.data.as_ref();
-        ctl.render_stats(self.key.period, scroll, figures.and_then(lookback::StatsData::first_ms), self.status, figures);
+        ctl.render_stats(self.key.period, scroll, figures.and_then(lookback::StatsData::first_ms), self.status, self.input());
     }
 }
 
@@ -221,7 +232,8 @@ fn key(context: Context, period: usize) -> ReadKey {
     let now = crate::local_time::now();
     let lookback_query = lookback_supported()
         .then(|| lookback::query_for_period(period, &now, lookback::CountRule::AllStarts));
-    ReadKey { context, period, span: stats::span(period, &now), lookback_query }
+    let today = lookback_query.and_then(|_| lookback::LocalDate::new(now.date_naive()));
+    ReadKey { context, period, span: stats::span(period, &now), lookback_query, today }
 }
 
 pub(crate) fn session_changed() {
@@ -704,6 +716,9 @@ fn delete(context: Context, password: Password) -> Result<u64, Error> {
 }
 
 #[cfg(test)]
+mod habits_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nexus_core::nexus::proto::BackendId;
@@ -712,7 +727,7 @@ mod tests {
         pub(super) static TEST_LOOKBACK_SUPPORTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
-    fn context() -> Context {
+    pub(super) fn context() -> Context {
         Context {
             generation: 1,
             account: account::AccountId::new(1).unwrap(),
@@ -779,7 +794,7 @@ mod tests {
         assert_eq!(check_stats_life(now, now.life), Ok(()));
         fresh.received(Ok(Some(lookback::StatsData::Overview(stats::Overview::default()))));
         assert_eq!(fresh.status, "");
-        let page = crate::pages::stats_page(0, None, fresh.status, fresh.data.as_ref(), &[]);
+        let page = crate::pages::stats_page(0, None, fresh.status, fresh.input(), &[]);
         assert_eq!(page.empty, stats::empty(0));
     }
 
@@ -794,7 +809,7 @@ mod tests {
         let expected = figures.figures();
         assert!(read.received(Ok(Some(lookback::StatsData::Overview(figures)))));
         assert!(read.received(Err(stats::UNAVAILABLE)));
-        let page = crate::pages::stats_page(0, None, read.status, read.data.as_ref(), &[]);
+        let page = crate::pages::stats_page(0, None, read.status, read.input(), &[]);
         assert_eq!(page.notice, stats::UNAVAILABLE);
         assert_eq!(page.stats, expected);
     }
@@ -820,6 +835,7 @@ mod tests {
             period: 0,
             span: stats::span(0, &crate::local_time::now()),
             lookback_query: None,
+            today: None,
         };
         let accepts = |now| read_is_current(key, Some(now));
         assert!(accepts(session));

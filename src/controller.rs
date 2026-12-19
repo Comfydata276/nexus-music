@@ -3759,7 +3759,7 @@ impl Controller {
 
     pub(crate) fn render_stats(
         self: &Rc<Self>, period: usize, scroll: f32, first: Option<u64>, status: &str,
-        data: Option<&pages::StatsData>,
+        data: Option<pages::StatsInput<'_>>,
     ) {
         let data = pages::stats_page(period, first, status, data, &self.playlists.borrow());
         self.apply_page(data, scroll);
