@@ -250,16 +250,37 @@ enum ReplyTarget {
 }
 
 fn reply_target(
-    slot: &mut Option<Read>, key: ReadKey, id: u64, current: Option<Context>, _today: Option<lookback::LocalDate>,
+    slot: &mut Option<Read>,
+    key: ReadKey,
+    id: u64,
+    current: Option<Context>,
+    today: Option<lookback::LocalDate>,
 ) -> ReplyTarget {
     if !slot.as_ref().is_some_and(|read| read.key == key && read.in_flight == Some(id)) {
         return ReplyTarget::Superseded;
     }
-    if !read_is_current(key, current) {
+    if !read_is_current(key, current) || key.today != today {
         *slot = None;
         return ReplyTarget::Restart;
     }
     ReplyTarget::Apply
+}
+
+// Called on the window thread for both the early figures and the completion.
+// A request can span midnight even if the 20-second timer has not fired yet.
+fn may_apply_reply(ctl: &Rc<Controller>, key: ReadKey, id: u64) -> bool {
+    let current = calls::current();
+    let today = key.today.and_then(|_| lookback::LocalDate::new(crate::local_time::now().date_naive()));
+    match READ.with_borrow_mut(|slot| reply_target(slot, key, id, current, today)) {
+        ReplyTarget::Apply => true,
+        ReplyTarget::Superseded => false,
+        ReplyTarget::Restart => {
+            if ctl.current_route() == Some(Route::Stats(key.period)) {
+                show(ctl, key.period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
+            }
+            false
+        }
+    }
 }
 
 fn lookback_supported() -> bool {
@@ -333,10 +354,12 @@ fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
         return;
     }
     if let Some(Route::Stats(period)) = ctl.current_route() {
-        if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported() && !HELD.get())
-            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.data.is_some()))
+        let candidate = online().filter(|_| crate::nexus::stats_overview_supported() && !HELD.get())
+            .map(|now| key(now, period));
+        if let Some(key) = candidate
+            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key && read.data.is_some()))
         {
-            start(key(now, period), after_upload);
+            start(key, after_upload);
         } else {
             show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), after_upload);
         }
@@ -421,14 +444,13 @@ fn start(key: ReadKey, after_upload: bool) {
                     if ACTIVE_READ_ID.load(Ordering::SeqCst) != read_id {
                         return;
                     }
-                    let current = calls::current();
-                    if !read_is_current(key, current) {
+                    if !may_apply_reply(ctl, key, read_id) {
                         return;
                     }
                     let visible = ctl.current_route() == Some(Route::Stats(key.period));
                     let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
                     READ.with_borrow_mut(|read| {
-                        let Some(read) = read.as_mut().filter(|r| r.key == key && r.in_flight == Some(read_id)) else { return };
+                        let Some(read) = read.as_mut() else { return };
                         if read.received_with(Ok(Some(partial_data)), true) && visible {
                             read.render(ctl, scroll);
                         }
@@ -449,22 +471,13 @@ fn start(key: ReadKey, after_upload: bool) {
             log_lookback_failure,
         );
         post(move |ctl| {
-            let current = calls::current();
-            let visible = ctl.current_route() == Some(Route::Stats(key.period));
-            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-            if !read_is_current(key, current) {
-                // The checked reply may have moved the account life before
-                // this completion reaches the window. Never apply old figures.
-                let old_read = READ.with_borrow_mut(|read| {
-                    read.take_if(|state| state.key == key && state.in_flight == Some(read_id)).is_some()
-                });
-                if visible && old_read {
-                    show(ctl, key.period, scroll, false);
-                }
+            if !may_apply_reply(ctl, key, read_id) {
                 return;
             }
+            let visible = ctl.current_route() == Some(Route::Stats(key.period));
+            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
             let again = READ.with_borrow_mut(|read| {
-                let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(read_id)) else { return false };
+                let Some(read) = read.as_mut() else { return false };
                 read.tracker = tracker;
                 let (data, preserve_first_heard) = match result {
                     Ok(Some((data, first_heard_failed))) => (Ok(Some(data)), first_heard_failed),
