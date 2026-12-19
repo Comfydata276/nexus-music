@@ -1,9 +1,12 @@
 //! The December 2026 listening recap.
 
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
 
-use super::lookback::{CountRule, LibraryCandidates, LocalDate, Lookback, Query};
+use super::lookback::{
+    self, CountRule, DayTotal, FirstPlay, LibraryCandidates, LocalDate, Lookback, Query, Rank,
+};
+use super::stats::{self, UNNAMED_PLAYLIST, grouped};
 
 pub const TITLE: &str = "Your December 2026";
 pub const SUBTITLE: &str = "1–31 December · Plays recorded on this account";
@@ -323,40 +326,718 @@ pub struct DecemberView {
     pub accessible_summary: String,
 }
 
+const LIST_LIMIT: usize = 5;
+
+fn dec_start() -> LocalDate {
+    LocalDate::from_ymd(2026, 12, 1).expect("2026-12-01 is a valid LocalDate")
+}
+
+fn dec_end() -> LocalDate {
+    LocalDate::from_ymd(2026, 12, 31).expect("2026-12-31 is a valid LocalDate")
+}
+
+fn open_local_time() -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(2027, 1, 2)
+        .and_then(|d| d.and_hms_opt(12, 0, 0))
+        .expect("2027-01-02 12:00:00 is valid")
+}
+
+fn close_local_time() -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(2027, 2, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .expect("2027-02-01 00:00:00 is valid")
+}
+
+fn local_instant_ms<T: TimeZone>(local: NaiveDateTime, zone: &T) -> Option<u64> {
+    // Offset changes (DST) can skip a local wall-clock instant; advance by minutes until valid.
+    (0..=1_440)
+        .find_map(|minute| {
+            let candidate = local.checked_add_signed(TimeDelta::minutes(minute))?;
+            zone.from_local_datetime(&candidate).earliest()
+        })
+        .and_then(|at| u64::try_from(at.timestamp_millis()).ok())
+}
+
 /// Decide whether the December entry row appears in "Your stats" for this viewer.
 pub fn entry<T: TimeZone>(
-    _now: &DateTime<T>,
-    _session: EntrySession,
-    _history: HistoryState,
-    _recording: RecordingState,
-    _policy: Policy,
+    now: &DateTime<T>,
+    session: EntrySession,
+    history: HistoryState,
+    recording: RecordingState,
+    policy: Policy,
 ) -> EntryDecision {
-    EntryDecision::Hidden { next_boundary_ms: None }
+    if !session.signed_in
+        || !session.verified
+        || session.offline
+        || !session.stats_lookback
+        || history != HistoryState::Open
+    {
+        return EntryDecision::Hidden { next_boundary_ms: None };
+    }
+
+    let note = match recording {
+        RecordingState::On => None,
+        RecordingState::Off if policy.show_when_recording_off => {
+            Some(RECORDING_OFF_NOTE.to_owned())
+        }
+        RecordingState::NotAccepted if policy.show_when_recording_off => {
+            Some(NOT_ACCEPTED_NOTE.to_owned())
+        }
+        RecordingState::Off
+        | RecordingState::NotAccepted
+        | RecordingState::SwitchingOff
+        | RecordingState::Unknown => return EntryDecision::Hidden { next_boundary_ms: None },
+    };
+
+    let local = now.naive_local();
+    let zone = now.timezone();
+    let open = open_local_time();
+    if local < open {
+        return EntryDecision::Hidden { next_boundary_ms: local_instant_ms(open, &zone) };
+    }
+
+    let close = close_local_time();
+    if policy.close_after_january && local >= close {
+        return EntryDecision::Hidden { next_boundary_ms: None };
+    }
+
+    let next_boundary_ms =
+        if policy.close_after_january { local_instant_ms(close, &zone) } else { None };
+
+    EntryDecision::Shown(Entry {
+        label: TITLE.to_owned(),
+        note,
+        destination: Destination::December2026,
+        next_boundary_ms,
+    })
 }
 
 /// Project an optional [`Lookback`] answer, app library candidates, and pure view state into
 /// final display values for "Your December 2026".
 pub fn view(
-    _answer: Option<&Lookback>,
-    _candidates: &LibraryCandidates<'_>,
-    _state: ViewState,
+    answer: Option<&Lookback>,
+    candidates: &LibraryCandidates<'_>,
+    state: ViewState,
+) -> DecemberView {
+    match state.phase {
+        ViewPhase::Loading => {
+            return shell_view(
+                PageStatus::Loading,
+                Some(LOADING_MESSAGE.to_owned()),
+                format!("{TITLE}. {LOADING_MESSAGE}"),
+            );
+        }
+        ViewPhase::Failed => {
+            return shell_view(
+                PageStatus::Error,
+                Some(ERROR_MESSAGE.to_owned()),
+                format!("{TITLE}. {ERROR_MESSAGE}"),
+            );
+        }
+        ViewPhase::Ready => {}
+    }
+
+    let Some(answer) = answer.filter(|a| is_valid_december_answer(a)) else {
+        return shell_view(
+            PageStatus::Error,
+            Some(ERROR_MESSAGE.to_owned()),
+            format!("{TITLE}. {ERROR_MESSAGE}"),
+        );
+    };
+
+    if answer.plays == 0 {
+        let message = if answer.starts == 0 {
+            EMPTY_NO_STARTS
+        } else if answer.unknown_heard == 0 {
+            EMPTY_SHORT_ONLY
+        } else {
+            EMPTY_UNCONFIRMED
+        };
+        return DecemberView {
+            title: TITLE.to_owned(),
+            subtitle: SUBTITLE.to_owned(),
+            rule_note: RULE_NOTE.to_owned(),
+            back_label: BACK_LABEL.to_owned(),
+            refresh_label: REFRESH_LABEL.to_owned(),
+            status: PageStatus::Empty,
+            status_message: None,
+            notices: coverage_notices(answer, state.recording),
+            empty_message: Some(message.to_owned()),
+            empty_notes: short_and_unknown_notes(answer),
+            blocks: Vec::new(),
+            pending_sections: Vec::new(),
+            about: Some(about_block()),
+            accessible_summary: format!("{TITLE}. {message}"),
+        };
+    }
+
+    let first = answer.first_play.as_ref().expect("validated non-empty first_play");
+    let first_song = first_song_card(answer, first, candidates);
+    let figure_list = figures(answer);
+    let mut overview_notes = vec![TIME_APPROXIMATE_NOTE.to_owned()];
+    if let Some(est) = estimated_line(answer.fallback_local_plays) {
+        overview_notes.push(est);
+    }
+    overview_notes.push(EARLIER_PLAYS_GROUPING_NOTE.to_owned());
+    overview_notes.extend(short_and_unknown_notes(answer));
+
+    let accessible_summary = format!(
+        "{TITLE}. {}, {}. {}",
+        figure_list[0].spoken, figure_list[1].spoken, first_song.spoken
+    );
+
+    let mut blocks = vec![Block::Overview(OverviewBlock {
+        first_song,
+        figures: figure_list,
+        notes: overview_notes,
+    })];
+    let mut pending_sections = Vec::new();
+    if answer.plays >= 2 {
+        blocks.extend(sections(answer, candidates));
+        if let Some(days) = days_block(answer, state.policy) {
+            blocks.push(Block::Days(days));
+            pending_sections.push(PendingSection::DaysBars);
+            if answer.days.len() >= 2 {
+                pending_sections.push(PendingSection::WhenYouListened);
+            }
+        }
+    }
+
+    DecemberView {
+        title: TITLE.to_owned(),
+        subtitle: SUBTITLE.to_owned(),
+        rule_note: RULE_NOTE.to_owned(),
+        back_label: BACK_LABEL.to_owned(),
+        refresh_label: REFRESH_LABEL.to_owned(),
+        status: PageStatus::Ready,
+        status_message: None,
+        notices: coverage_notices(answer, state.recording),
+        empty_message: None,
+        empty_notes: Vec::new(),
+        blocks,
+        pending_sections,
+        about: Some(about_block()),
+        accessible_summary,
+    }
+}
+
+fn shell_view(
+    status: PageStatus,
+    status_message: Option<String>,
+    accessible_summary: String,
 ) -> DecemberView {
     DecemberView {
-        title: String::new(),
-        subtitle: String::new(),
-        rule_note: String::new(),
-        back_label: String::new(),
-        refresh_label: String::new(),
-        status: PageStatus::Loading,
-        status_message: None,
+        title: TITLE.to_owned(),
+        subtitle: SUBTITLE.to_owned(),
+        rule_note: RULE_NOTE.to_owned(),
+        back_label: BACK_LABEL.to_owned(),
+        refresh_label: REFRESH_LABEL.to_owned(),
+        status,
+        status_message,
         notices: Vec::new(),
         empty_message: None,
         empty_notes: Vec::new(),
         blocks: Vec::new(),
         pending_sections: Vec::new(),
         about: None,
-        accessible_summary: String::new(),
+        accessible_summary,
     }
+}
+
+fn about_block() -> AboutBlock {
+    AboutBlock {
+        heading: ABOUT_HEADING.to_owned(),
+        lines: ABOUT_LINES.iter().map(|line| (*line).to_owned()).collect(),
+    }
+}
+
+fn is_valid_december_answer(answer: &Lookback) -> bool {
+    if answer.rule != CountRule::Heard30s {
+        return false;
+    }
+    let start = dec_start();
+    let end = dec_end();
+    if answer.plays > 0 && answer.first_play.is_none() {
+        return false;
+    }
+    if let Some(first) = &answer.first_play {
+        if first.local_date < start || first.local_date > end {
+            return false;
+        }
+    }
+    answer.days.iter().all(|day| day.plays > 0 && day.date >= start && day.date <= end)
+}
+
+fn coverage_notices(answer: &Lookback, recording: RecordingState) -> Vec<String> {
+    let mut notices = Vec::new();
+    match recording {
+        RecordingState::Off => notices.push(RECORDING_OFF_NOTE.to_owned()),
+        RecordingState::NotAccepted => notices.push(NOT_ACCEPTED_NOTE.to_owned()),
+        RecordingState::On | RecordingState::SwitchingOff | RecordingState::Unknown => {}
+    }
+    if answer.unreadable_rows_scanned > 0 {
+        notices.push(UNREADABLE_HISTORY_NOTICE.to_owned());
+    }
+    notices
+}
+
+fn plays_count(count: u64) -> String {
+    format!("{} {}", grouped(count), if count == 1 { "play" } else { "plays" })
+}
+
+fn estimated_line(fallback_local_plays: u64) -> Option<String> {
+    (fallback_local_plays > 0)
+        .then(|| format!("Local time was estimated for {}.", plays_count(fallback_local_plays)))
+}
+
+fn short_and_unknown_notes(answer: &Lookback) -> Vec<String> {
+    let mut lines = Vec::new();
+    if answer.short_heard == 1 {
+        lines.push("1 start was under 30 seconds.".to_owned());
+    } else if answer.short_heard > 1 {
+        lines.push(format!("{} starts were under 30 seconds.", grouped(answer.short_heard)));
+    }
+    if answer.unknown_heard == 1 {
+        lines.push("Time heard was missing for 1 start.".to_owned());
+    } else if answer.unknown_heard > 1 {
+        lines.push(format!(
+            "Time heard was missing for {} starts.",
+            grouped(answer.unknown_heard)
+        ));
+    }
+    lines
+}
+
+fn resolve_playlist(
+    key: &str,
+    copied_name: &str,
+    candidates: &LibraryCandidates<'_>,
+) -> (String, Option<RowTarget>) {
+    let live = candidates.playlists.iter().find(|p| p.id == key);
+    let live_name = live.map(|p| p.name).filter(|name| !name.trim().is_empty());
+    let name = live_name.map_or_else(
+        || {
+            if copied_name.trim().is_empty() {
+                UNNAMED_PLAYLIST.to_owned()
+            } else {
+                copied_name.to_owned()
+            }
+        },
+        str::to_owned,
+    );
+    let target = live.map(|p| RowTarget { kind: TargetKind::Playlist, id: p.id.to_owned() });
+    (name, target)
+}
+
+fn first_song_card(
+    answer: &Lookback,
+    first: &FirstPlay,
+    candidates: &LibraryCandidates<'_>,
+) -> FirstSongCard {
+    let one_play = answer.plays == 1;
+    let heading = if one_play { YOUR_SONG_HEADING } else { FIRST_SONG_HEADING }.to_owned();
+    let title = if first.title.trim().is_empty() {
+        UNKNOWN_SONG.to_owned()
+    } else {
+        first.title.clone()
+    };
+    let artist = (!first.artist.trim().is_empty()).then(|| first.artist.clone());
+
+    let (album, playlist) = if one_play {
+        let album = if !first.album.trim().is_empty() {
+            Some(first.album.clone())
+        } else if let Some(row) = answer.albums.first() {
+            if !row.name.trim().is_empty() {
+                Some(row.name.clone())
+            } else if !row.key.trim().is_empty() {
+                Some(UNKNOWN_ALBUM.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let playlist = answer
+            .playlists
+            .first()
+            .map(|row| resolve_playlist(&row.key, &row.name, candidates).0);
+        (album, playlist)
+    } else {
+        (None, None)
+    };
+
+    // Reuse S5b's local date + 12-hour clock + "about" formatting (month period = 2 omits year).
+    let parts = lookback::first_song_parts(2, first);
+    let when = parts.time.strip_prefix(", ").unwrap_or(&parts.time).to_owned();
+
+    let mut spoken = format!("{heading}: {title}");
+    if let Some(artist) = &artist {
+        spoken.push_str(" by ");
+        spoken.push_str(artist);
+    }
+    if let Some(album) = &album {
+        spoken.push_str(", on ");
+        spoken.push_str(album);
+    }
+    if let Some(playlist) = &playlist {
+        spoken.push_str(", from playlist ");
+        spoken.push_str(playlist);
+    }
+    spoken.push_str(", ");
+    spoken.push_str(&when);
+
+    FirstSongCard { heading, title, artist, album, playlist, when, spoken }
+}
+
+fn counted_figure(n: u64, one: &str, many: &str) -> Figure {
+    let (value, label) = stats::figure(n, one, many);
+    let spoken = format!("{value} {label}");
+    Figure { value: Some(value), label, spoken }
+}
+
+fn missing_details_figure(label: &str) -> Figure {
+    Figure { value: None, label: label.to_owned(), spoken: label.to_owned() }
+}
+
+fn figures(answer: &Lookback) -> Vec<Figure> {
+    let listening_time = if answer.heard_ms < 60_000 {
+        counted_figure(answer.heard_ms / 1_000, "second listened", "seconds listened")
+    } else {
+        counted_figure(answer.heard_ms / 60_000, "minute listened", "minutes listened")
+    };
+    let artists = if answer.unique_artists == 0 {
+        missing_details_figure(NO_ARTIST_DETAILS)
+    } else {
+        counted_figure(answer.unique_artists, "artist", "artists")
+    };
+    let albums = if answer.unique_albums == 0 {
+        missing_details_figure(NO_ALBUM_DETAILS)
+    } else {
+        counted_figure(answer.unique_albums, "album", "albums")
+    };
+    vec![
+        counted_figure(answer.plays, "play", "plays"),
+        listening_time,
+        counted_figure(answer.unique_songs, "song", "songs"),
+        artists,
+        albums,
+        counted_figure(answer.unique_playlists, "playlist", "playlists"),
+    ]
+}
+
+fn list_footnotes(raw: &[&Rank], shown_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if shown_len >= 2 && raw.iter().take(shown_len).all(|row| row.plays == 1) {
+        out.push(EACH_ONE_PLAY_NOTE.to_owned());
+    }
+    if raw.len() > LIST_LIMIT && raw[LIST_LIMIT - 1].plays == raw[LIST_LIMIT].plays {
+        out.push(MORE_TIED_ENTRIES_NOTE.to_owned());
+    }
+    out
+}
+
+fn join_spoken(parts: &[&str]) -> String {
+    parts.iter().copied().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block> {
+    let mut out = Vec::new();
+
+    // B · Songs
+    let song_raw: Vec<&Rank> = answer.songs.iter().collect();
+    if !song_raw.is_empty() {
+        let rows: Vec<ListRow> = song_raw
+            .iter()
+            .take(LIST_LIMIT)
+            .map(|row| {
+                let name = if row.name.trim().is_empty() {
+                    UNKNOWN_SONG.to_owned()
+                } else {
+                    row.name.clone()
+                };
+                let detail = lookback::song_subtitle(&row.detail, &row.album);
+                let count = plays_count(row.plays);
+                let target = (!row.key.is_empty())
+                    .then(|| RowTarget { kind: TargetKind::Song, id: row.key.clone() });
+                let spoken = join_spoken(&[&name, &row.detail, &row.album, &count]);
+                ListRow { name, detail, count, target, spoken }
+            })
+            .collect();
+        let footnotes = list_footnotes(&song_raw, rows.len());
+        out.push(Block::List(ListBlock {
+            section: ListSection::Songs,
+            heading: SONGS_HEADING.to_owned(),
+            summary: None,
+            note: SONGS_NOTE.to_owned(),
+            rows,
+            footnotes,
+        }));
+    }
+
+    // B · Artists
+    let artist_raw: Vec<&Rank> = answer.artists.iter().collect();
+    if !artist_raw.is_empty() {
+        let rows: Vec<ListRow> = artist_raw
+            .iter()
+            .take(LIST_LIMIT)
+            .map(|row| {
+                let matched = lookback::match_library_by_id_or_unique(
+                    &row.key,
+                    candidates.artists,
+                    |c| c.id,
+                    |c| c.name == row.name,
+                );
+                let count = plays_count(row.plays);
+                let spoken = join_spoken(&[&row.name, &count]);
+                ListRow {
+                    name: row.name.clone(),
+                    detail: String::new(),
+                    count,
+                    target: matched
+                        .map(|c| RowTarget { kind: TargetKind::Artist, id: c.id.to_owned() }),
+                    spoken,
+                }
+            })
+            .collect();
+        let footnotes = list_footnotes(&artist_raw, rows.len());
+        out.push(Block::List(ListBlock {
+            section: ListSection::Artists,
+            heading: ARTISTS_HEADING.to_owned(),
+            summary: None,
+            note: ARTISTS_NOTE.to_owned(),
+            rows,
+            footnotes,
+        }));
+    }
+
+    // C · Albums
+    let album_raw: Vec<&Rank> = answer
+        .albums
+        .iter()
+        .filter(|row| !row.name.trim().is_empty() || !row.key.trim().is_empty())
+        .collect();
+    if !album_raw.is_empty() {
+        let rows: Vec<ListRow> = album_raw
+            .iter()
+            .take(LIST_LIMIT)
+            .map(|row| {
+                let name = if row.name.trim().is_empty() {
+                    UNKNOWN_ALBUM.to_owned()
+                } else {
+                    row.name.clone()
+                };
+                let matched = lookback::match_library_by_id_or_unique(
+                    &row.key,
+                    candidates.albums,
+                    |c| c.id,
+                    |c| !row.name.is_empty() && c.title == row.name && c.artist == row.detail,
+                );
+                let count = plays_count(row.plays);
+                let spoken = join_spoken(&[&name, &row.detail, &count]);
+                ListRow {
+                    name,
+                    detail: row.detail.clone(),
+                    count,
+                    target: matched
+                        .map(|c| RowTarget { kind: TargetKind::Album, id: c.id.to_owned() }),
+                    spoken,
+                }
+            })
+            .collect();
+        let footnotes = list_footnotes(&album_raw, rows.len());
+        out.push(Block::List(ListBlock {
+            section: ListSection::Albums,
+            heading: ALBUMS_HEADING.to_owned(),
+            summary: None,
+            note: ALBUMS_NOTE.to_owned(),
+            rows,
+            footnotes,
+        }));
+    }
+
+    // C · Genres
+    let genre_raw: Vec<&Rank> = answer.genres.iter().collect();
+    if !genre_raw.is_empty() {
+        let rows: Vec<ListRow> = genre_raw
+            .iter()
+            .take(LIST_LIMIT)
+            .map(|row| {
+                let count = plays_count(row.plays);
+                let spoken = join_spoken(&[&row.name, &count]);
+                ListRow {
+                    name: row.name.clone(),
+                    detail: String::new(),
+                    count,
+                    target: (!row.name.is_empty())
+                        .then(|| RowTarget { kind: TargetKind::Genre, id: row.name.clone() }),
+                    spoken,
+                }
+            })
+            .collect();
+        let footnotes = list_footnotes(&genre_raw, rows.len());
+        let summary = format!(
+            "{} {}",
+            grouped(answer.unique_genres),
+            if answer.unique_genres == 1 { "genre" } else { "genres" }
+        );
+        out.push(Block::List(ListBlock {
+            section: ListSection::Genres,
+            heading: GENRES_HEADING.to_owned(),
+            summary: Some(summary),
+            note: GENRES_NOTE.to_owned(),
+            rows,
+            footnotes,
+        }));
+    }
+
+    // D · Playlists
+    let playlist_raw: Vec<&Rank> = answer.playlists.iter().collect();
+    if !playlist_raw.is_empty() {
+        let rows: Vec<ListRow> = playlist_raw
+            .iter()
+            .take(LIST_LIMIT)
+            .map(|row| {
+                let (name, target) = resolve_playlist(&row.key, &row.name, candidates);
+                let count = plays_count(row.plays);
+                let spoken = join_spoken(&[&name, &count]);
+                ListRow { name, detail: String::new(), count, target, spoken }
+            })
+            .collect();
+        let footnotes = list_footnotes(&playlist_raw, rows.len());
+        out.push(Block::List(ListBlock {
+            section: ListSection::Playlists,
+            heading: PLAYLISTS_HEADING.to_owned(),
+            summary: None,
+            note: PLAYLISTS_NOTE.to_owned(),
+            rows,
+            footnotes,
+        }));
+    }
+
+    out
+}
+
+fn short_december_date(date: LocalDate) -> String {
+    let d = date.date();
+    let weekday = match d.weekday() {
+        Weekday::Mon => "Mon",
+        Weekday::Tue => "Tue",
+        Weekday::Wed => "Wed",
+        Weekday::Thu => "Thu",
+        Weekday::Fri => "Fri",
+        Weekday::Sat => "Sat",
+        Weekday::Sun => "Sun",
+    };
+    format!("{weekday} {} Dec", d.day())
+}
+
+fn longest_run_line(days: &[DayTotal]) -> Option<String> {
+    let mut dates: Vec<NaiveDate> = days.iter().map(|d| d.date.date()).collect();
+    dates.sort_unstable();
+    dates.dedup();
+    if dates.len() < 2 {
+        return None;
+    }
+
+    let mut best_len: u64 = 0;
+    let mut best_start: u32 = 0;
+    let mut best_end: u32 = 0;
+    let mut ties: u64 = 0;
+
+    let mut run_start = dates[0];
+    let mut prev = dates[0];
+    let mut run_len: u64 = 1;
+
+    let mut record = |start: NaiveDate, end: NaiveDate, len: u64| {
+        if len < 2 {
+            return;
+        }
+        if len > best_len {
+            best_len = len;
+            best_start = start.day();
+            best_end = end.day();
+            ties = 1;
+        } else if len == best_len {
+            ties += 1;
+        }
+    };
+
+    for &date in &dates[1..] {
+        if prev.succ_opt() == Some(date) {
+            run_len += 1;
+        } else {
+            record(run_start, prev, run_len);
+            run_start = date;
+            run_len = 1;
+        }
+        prev = date;
+    }
+    record(run_start, prev, run_len);
+
+    if best_len < 2 {
+        return None;
+    }
+    let suffix = if ties > 1 { " (tied)" } else { "" };
+    Some(format!("Longest run · {} days, {best_start}–{best_end} Dec{suffix}", grouped(best_len)))
+}
+
+fn ensure_period(sentence: &str) -> String {
+    if sentence.ends_with('.') || sentence.ends_with('…') {
+        sentence.to_owned()
+    } else {
+        format!("{sentence}.")
+    }
+}
+
+fn days_block(answer: &Lookback, policy: Policy) -> Option<DaysBlock> {
+    if answer.days.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    if answer.days.len() == 1 {
+        let only = answer.days[0];
+        lines.push(format!("{} · {}", short_december_date(only.date), plays_count(only.plays)));
+    } else {
+        lines.push(format!("{} days with a play", grouped(answer.days.len() as u64)));
+        let max_plays = answer.days.iter().map(|d| d.plays).max().unwrap_or(0);
+        if max_plays == 1 {
+            lines.push(ONE_PLAY_EACH_DAY_LINE.to_owned());
+        } else {
+            let peaks: Vec<&DayTotal> =
+                answer.days.iter().filter(|d| d.plays == max_plays).collect();
+            if peaks.len() == 1 {
+                lines.push(format!(
+                    "Most plays on {} · {}",
+                    short_december_date(peaks[0].date),
+                    plays_count(max_plays)
+                ));
+            } else {
+                lines.push(format!(
+                    "{} days tied at {}",
+                    grouped(peaks.len() as u64),
+                    plays_count(max_plays)
+                ));
+            }
+        }
+        if policy.show_longest_run {
+            if let Some(run) = longest_run_line(&answer.days) {
+                lines.push(run);
+            }
+        }
+    }
+
+    let mut notes = vec![DAYS_GAP_NOTE.to_owned()];
+    if let Some(est) = estimated_line(answer.fallback_local_plays) {
+        notes.push(est);
+    }
+
+    let mut spoken_parts = vec![ensure_period(DAYS_HEADING)];
+    spoken_parts.extend(lines.iter().map(|l| ensure_period(l)));
+    spoken_parts.extend(notes.iter().map(|n| ensure_period(n)));
+    let spoken = spoken_parts.join(" ");
+
+    Some(DaysBlock { heading: DAYS_HEADING.to_owned(), lines, notes, spoken })
 }
 
 #[cfg(test)]
