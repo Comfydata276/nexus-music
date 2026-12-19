@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use nexus_core::nexus::account::{
     self, CODE_LIFETIME_MS, Credential, DeviceKind, DeviceSecret, Email, Name, OneTimeCode, Password, Refusal, Reply, RequestHead, SignIn, SignedIn,
@@ -92,6 +93,14 @@ impl Bench {
     }
 
     pub fn restart_music(&mut self, address: String) {
+        let accounts = &self.accounts;
+        self.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while Arc::strong_count(accounts) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await;
+        });
         let accounts = Arc::get_mut(&mut self.accounts).expect("all test operations have returned");
         accounts.desk.reopen(&self.root.join("state"), &self.root.join("data"), accounts.clock.clone());
         accounts.music = super::music::MusicSide::new(accounts.music.client.clone(), address);

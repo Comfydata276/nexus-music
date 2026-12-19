@@ -258,6 +258,27 @@ impl Rig {
         }))
     }
 
+    /// If `add` outlasted the page wait (`StillFinishing`) under load, waits for the spawned
+    /// background task to drop its `Arc<Accounts>` and returns any recorded problem on that job.
+    fn wait_added(&self, added: &admin::NavidromeAdded) -> Option<NavidromeProblem> {
+        match added.navidrome {
+            None => None,
+            Some(NavidromeProblem::StillFinishing) => {
+                let accounts = &self.bench.accounts;
+                self.bench.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while Arc::strong_count(accounts) > 1 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }).await.expect("in-flight add completed");
+                });
+                self.setting().pending.0.into_iter().find(|job| job.account == added.account)
+                    .and_then(|job| job.problem)
+            }
+            other => other,
+        }
+    }
+
     fn setting(&self) -> admin::NavidromeSetting {
         decode(self.bench.runtime.block_on(self.bench.accounts.get_navidrome(
             self.session(), admin::GetNavidrome { head: bench::head(self.staff.restore) }, false,
@@ -323,7 +344,7 @@ fn admin_login_checked_saved_and_forgotten_without_touching_managed_login() {
     rig.save_admin();
     assert_eq!(rig.setting().name.unwrap().as_str(), "operator");
     let added = rig.add("fan", "fan@example.test");
-    assert!(added.navidrome.is_none() && rig.owns(added.account));
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
     let reply: admin::NavidromeApplied = rig.change(NavidromeChange::Forget(()));
     assert_eq!(reply.navidrome, None);
     assert!(!rig.setting().available);
@@ -562,7 +583,9 @@ fn automatic_cutoffs_retry_at_the_deadline_and_keep_work_after_account_removal()
 fn cutoff_retries_after_one_cold_login_500() {
     let mut rig = Rig::new("nav-cutoff-500", true);
     rig.save_admin();
-    let id = rig.add("listener", "listener@example.test").account;
+    let added = rig.add("listener", "listener@example.test");
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+    let id = added.account;
     let before = rig.pass_mark("listener");
     let address = rig.bench.accounts.music.internal.clone();
     rig.bench.restart_music(address);
@@ -582,7 +605,9 @@ fn cutoff_retries_after_one_cold_login_500() {
 fn retained_user_cutoff_retries_after_one_proxy_put_404() {
     let mut rig = Rig::new("nav-cutoff-html", true);
     rig.save_admin();
-    let id = rig.add("listener", "listener@example.test").account;
+    let added = rig.add("listener", "listener@example.test");
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+    let id = added.account;
     let before = rig.pass_mark("listener");
     rig.server.lock().unwrap().next_failure = Some((Method::PUT, "/api/user/", StatusCode::NOT_FOUND,
         "<html><title>Proxy 404</title></html>"));
@@ -601,7 +626,9 @@ fn retained_user_cutoff_retries_after_one_proxy_put_404() {
 fn cutoff_stops_retrying_on_native_missing_user() {
     let mut rig = Rig::new("nav-cutoff-missing", true);
     rig.save_admin();
-    let id = rig.add("listener", "listener@example.test").account;
+    let added = rig.add("listener", "listener@example.test");
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+    let id = added.account;
     rig.server.lock().unwrap().unavailable = true;
     assert!(rig.switch(id, false).nexus_changed && rig.pending(id));
     {
@@ -620,7 +647,9 @@ fn cutoff_stops_retrying_on_native_missing_user() {
 fn cutoff_stays_waiting_and_shows_elapsed_time_at_the_backoff_ceiling() {
     let mut rig = Rig::new("nav-cutoff-ceiling", true);
     rig.save_admin();
-    let id = rig.add("listener", "listener@example.test").account;
+    let added = rig.add("listener", "listener@example.test");
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+    let id = added.account;
     rig.server.lock().unwrap().unavailable = true;
     assert!(rig.switch(id, false).nexus_changed);
     let mut minutes = 0;
@@ -650,7 +679,9 @@ fn abandon_grant_cannot_cross_cutoff_staging_completion_or_restart() {
     ] {
         let mut rig = Rig::new(case, true);
         rig.save_admin();
-        let id = rig.add("listener", "listener@example.test").account;
+        let added = rig.add("listener", "listener@example.test");
+        assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+        let id = added.account;
         rig.server.lock().unwrap().reject_verification = true;
         let _: NavidromeApplied = rig.change(NavidromeChange::Renew(id));
         assert!(rig.pending(id) && !rig.job(id).cutoff);
@@ -704,7 +735,9 @@ fn switch_off_and_reset_preserve_the_name_of_an_unfinished_create() {
 fn cutoff_survives_a_changed_address_and_resumes_after_it_is_restored() {
     let mut rig = Rig::new("nav-cutoff-address", true);
     rig.save_admin();
-    let id = rig.add("listener", "listener@example.test").account;
+    let added = rig.add("listener", "listener@example.test");
+    assert!(rig.wait_added(&added).is_none() && rig.owns(added.account));
+    let id = added.account;
     let before = rig.pass_mark("listener");
     rig.server.lock().unwrap().unavailable = true;
     assert!(rig.switch(id, false).nexus_changed && rig.pending(id));

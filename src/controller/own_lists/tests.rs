@@ -2470,6 +2470,9 @@ fn c59_b6_a_change_draws_only_the_rows_it_changes_and_an_unchanged_reading_nothi
     rows_made();
 
     // A reading the same as the copy kept: nothing drawn, nothing written.
+    // Wait for any earlier unlike's delayed disk write to finish on the single-thread disk pool
+    // before snapshotting `disk_writes`, so the assertion measures from a quiet disk.
+    ctl.write_lists_now();
     let kept = ctl.cache.borrow().get(LIKED).map(|(_, page)| page.clone()).expect("kept in memory");
     let writes = ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst);
     ctl.take_reading(LIKED, kept.clone(), None);
