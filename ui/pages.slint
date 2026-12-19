@@ -2,6 +2,7 @@
 
 import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { DecemberContent } from "december.slint";
 import { HabitPanel } from "habits.slint";
 import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
@@ -1050,6 +1051,16 @@ export component StackPage inherits Rectangle {
             spacing: 8px;
             padding-bottom: 32px;
 
+            if View.december.title != "": DecemberContent {
+                reveal(top, bottom) => {
+                    App.keys-in-queue = false;
+                    if top < scroll.absolute-position.y {
+                        scroll.content-y += scroll.absolute-position.y - top + 8px;
+                    } else if bottom > scroll.absolute-position.y + scroll.visible-height {
+                        scroll.content-y -= bottom - scroll.absolute-position.y - scroll.visible-height + 8px;
+                    }
+                }
+            }
             if root.hero: Hero { }
             if root.hero: ActionBar { }
 

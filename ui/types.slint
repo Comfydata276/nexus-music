@@ -76,6 +76,31 @@ export struct Stat {
     label: string,
 }
 
+// December has its own final labels, including spoken descriptions and empty figures.
+export struct DecemberFigure {
+    value: string, label: string, spoken: string,
+}
+
+export struct DecemberRow {
+    name: string, detail: string, count: string, spoken: string,
+    available: bool, art: string,
+}
+
+export struct DecemberBlock {
+    slot: int, heading: string, spoken: string,
+    song: string, artist: string, album: string, playlist: string, time: string,
+    figures: [DecemberFigure],
+    summary: string, note: string, rows: [DecemberRow],
+    lines: [string], notes: [string],
+}
+
+export struct DecemberPage {
+    title: string, subtitle: string, rule: string, announcement: string,
+    back-label: string, refresh-label: string,
+    notices: [string], message: string, empty-notes: [string],
+    blocks: [DecemberBlock], about-heading: string, about: [string],
+}
+
 export struct HabitBar {
     tick: string,
     caption: string,
@@ -373,6 +398,8 @@ export global View {
     in property <string> notice-other;
     callback notice-other-acted();
     // Figures shown across the top of the page.
+    in property <DecemberPage> december;
+    callback december-activate(slot: int, row: int);
     in property <[Stat]> stats;
     in property <[HabitChart]> stats-habits;
     in property <string> stats-habits-note;

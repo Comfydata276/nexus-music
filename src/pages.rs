@@ -11,6 +11,7 @@ use crate::subsonic::{Album, AlbumList, ApiResult, Artist, Client, Playlist, Son
 use crate::ui;
 
 mod stats;
+pub(crate) mod december;
 mod outside_search;
 use outside_search::{OutsideSearch, begin_outside, search_update};
 pub(crate) use outside_search::{carry_search_changes, same_search_slots};
@@ -218,6 +219,8 @@ pub struct PageData {
     pub stats_habits: Vec<nexus_core::nexus::events::habits::HabitChart>,
     #[serde(skip)]
     pub stats_habits_note: String,
+    #[serde(skip)]
+    pub(crate) december: Option<Box<december::Content>>,
     pub about: String,
     pub cover: String,
     pub cover_round: bool,
