@@ -3145,13 +3145,17 @@ impl Controller {
                     crate::search::set_current(Some(crate::search::Index::new(library)));
                     renewed = true;
                     // S19j: the first copy after a start; the renewal below may take a while.
-                    post(|ctl| ctl.asked_for_library());
+                    post(|ctl| {
+                        ctl.asked_for_library();
+                        crate::listening::candidates_changed(ctl);
+                    });
                 }
             }
             let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library));
             if let Some(library) = online.then(renew).flatten() {
                 library.save(&file);
                 crate::search::set_current(Some(crate::search::Index::new(library)));
+                post(|ctl| crate::listening::candidates_changed(ctl));
                 renewed = true;
             }
             if renewed && online {
