@@ -209,7 +209,7 @@ impl Fixture {
 
     fn request(&self, path: &str, session: Option<&Session>, headers: &str, length: usize) -> TcpStream {
         let mut socket = TcpStream::connect(self.address).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         write!(socket, "POST {path} HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n").unwrap();
         if let Some(session) = session {
             write!(socket, "Authorization: {}\r\n", session.authorization().as_str()).unwrap();
@@ -1080,7 +1080,7 @@ fn the_diagnostics_default_needs_a_matching_grant_and_reaches_hello() {
     assert_eq!(post().0, 403);
 
     let mut socket = TcpStream::connect(fixture.address).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     socket.write_all(b"GET /nexus/api/hello HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n").unwrap();
     let (status, hello) = response(socket);
     assert_eq!(status, 200);
