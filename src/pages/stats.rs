@@ -44,9 +44,11 @@ pub(in crate::pages) fn project(period: usize, overview: &Overview, library: Opt
             cover: known.map_or_else(String::new, |list| list.cover_art.clone()),
         }
     }).collect();
+    // A genre opens by its name, as on the Genres page (one the library no longer has opens a
+    // page that says no albums are tagged with it).
     let genres = overview.genres.iter().map(|row| CardData {
         kind: Kind::Genre, title: row.name.clone(), subtitle: stats::starts(row.starts),
-        id: String::new(), cover: String::new(),
+        id: row.name.clone(), cover: String::new(),
     }).collect();
     let songs = overview.songs.iter().map(|row| {
         let known = library.and_then(|library| library.songs.iter().find(|song| song.id == row.key));
@@ -114,5 +116,19 @@ mod tests {
         let page = project(0, &tagged, None, &[]);
         let shelf = page.shelves.iter().find(|shelf| shelf.title == stats::TOP_GENRES_TITLE).unwrap();
         assert_eq!((shelf.cards[0].title.as_str(), shelf.cards[0].subtitle.as_str()), ("Chamber Pop", "1 start"));
+    }
+
+    /// STATS-G: a top genre opens that genre's page, as the Genres page's card for it does (a
+    /// genre opens by its name). A recorded name the library no longer has opens its page too,
+    /// which says no albums are tagged with it.
+    #[test]
+    fn a_top_genre_opens_as_the_genres_pages_card_does() {
+        let genre = |name: &str| Rank { key: String::new(), name: name.into(), detail: String::new(), album: String::new(), starts: 2 };
+        let overview = Overview { starts: 2, genres: vec![genre("Chamber Pop"), genre("Gone Genre")], ..Default::default() };
+        let page = project(0, &overview, None, &[]);
+        let shelf = page.shelves.iter().find(|shelf| shelf.title == stats::TOP_GENRES_TITLE).unwrap();
+        let listed = super::super::genre_card(&crate::subsonic::Genre { name: "Chamber Pop".into(), ..Default::default() });
+        assert_eq!((shelf.cards[0].kind, shelf.cards[0].id.as_str()), (listed.kind, listed.id.as_str()));
+        assert_eq!(shelf.cards[1].id, "Gone Genre");
     }
 }
