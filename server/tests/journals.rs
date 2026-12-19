@@ -2819,6 +2819,65 @@ mod recap_choice {
     }
 
     #[test]
+    fn switched_off_before_ever_being_on_then_on_records_from_the_on() {
+        let mut fixture = Fixture::new("a2-off-first");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))), ("off".into(), 0, 1));
+        let off = facts(&fixture).1.unwrap() as u64;
+        // Nothing made before the off was made while it was on.
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(1, off - 5)]), &["taken"]);
+        assert_eq!(stored(&fixture, 1).0, false);
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("on"))), ("on".into(), 0, 1));
+        let on = facts(&fixture).0.unwrap() as u64;
+        assert!(on > off);
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(2, off), play_row(3, on - 1), play_row(4, on)]),
+            &["taken", "taken", "taken"]);
+        assert_eq!((stored(&fixture, 2).0, stored(&fixture, 3).0, stored(&fixture, 4).0), (false, false, true),
+            "the off time is in the window, the on time is not");
+    }
+
+    #[test]
+    fn ok_from_a_new_app_after_an_old_app_s_accept_keeps_the_accepted_plays_whole() {
+        let mut fixture = Fixture::new("a2-off-accept-ok");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        state(choose(&fixture, &who, &stamp, Some("off")));
+        assert_eq!(old_version(&fixture, &who, &stamp, true), 4);
+        let accepted = facts(&fixture).3.unwrap() as u64;
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("accepted".into(), 4, 1));
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(1, accepted + 1)]), &["taken"]);
+        assert!(stored(&fixture, 1).0, "made while accepted, sent after the OK: kept whole");
+    }
+
+    #[test]
+    fn form_eleven_is_atomic_at_each_statement() {
+        use nexus_music_server::store::data::{Data, MIGRATIONS, Migration, Opened};
+        use nexus_core::nexus::proto::BackendId;
+        let fixture = Fixture::new("a2-form-eleven-cut");
+        let root = fixture.root.join("data");
+        let ten = &MIGRATIONS[..10];
+        let step = MIGRATIONS[10].sql;
+        Data::create_with(&root, &BackendId::from_bytes([5; 16]), 1000, ten).unwrap().close();
+        let ends: Vec<_> = step.match_indices(";\n").map(|(at, _)| at + 1).collect();
+        assert_eq!(ends.len(), 3);
+        for (n, end) in ends.into_iter().enumerate() {
+            let cut = format!("{}\nINSERT INTO missing_table VALUES (1);", &step[..end]);
+            let mut known = ten.to_vec();
+            known.push(Migration { form: 11, sql: cut.leak() });
+            let why = Data::open_with(&root, 2000 + n as u64, &known).err().unwrap();
+            assert!(why.contains("from form 10 to form 11"), "{why}");
+            let Opened::Open(still) = Data::open_with(&root, 3000, ten).unwrap() else { panic!("missing data"); };
+            assert_eq!(still.form().unwrap(), 10);
+            assert!(still.connection().prepare("SELECT recap_told_ms FROM accounts").is_err(), "statement {n} was kept");
+            still.close();
+        }
+    }
+
+    #[test]
     fn form_eleven_adds_three_empty_facts_in_one_step_and_an_older_server_refuses_it() {
         use nexus_music_server::store::data::{Data, MIGRATIONS, Opened};
         use nexus_core::nexus::proto::BackendId;

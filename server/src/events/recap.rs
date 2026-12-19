@@ -70,14 +70,25 @@ impl Recap {
         )
     }
 
+    fn accepted(&self) -> Option<i64> {
+        self.accepted_ms.filter(|_| self.version >= events::recap::NOTICE_VERSION)
+    }
+
     /// Since when it has been on: the later of being told and pressing Accept.
     fn on_since(&self) -> Option<i64> {
-        self.told_ms.max(self.accepted_ms.filter(|_| self.version >= events::recap::NOTICE_VERSION))
+        self.told_ms.max(self.accepted())
+    }
+
+    /// When it came on again after the latest off: the EARLIEST of being told and pressing Accept
+    /// that is after it, so a later OK never moves the window's end. None: still off.
+    fn back_on(&self) -> Option<i64> {
+        let off = self.off_ms?;
+        [self.told_ms, self.accepted()].into_iter().flatten().filter(|&on| on > off).min()
     }
 
     fn recording(&self) -> Recording {
-        match (self.off_ms, self.on_since()) {
-            (Some(off), on) if on.is_none_or(|on| off >= on) => Recording::Off,
+        match self.off_ms {
+            Some(_) if self.back_on().is_none() => Recording::Off,
             _ if self.version >= events::recap::NOTICE_VERSION => Recording::Accepted,
             _ if self.told_ms.is_some() => Recording::On,
             _ => Recording::NotTold,
@@ -90,9 +101,13 @@ impl Recap {
     }
 
     /// Whether an event made at `at_ms` (the device's clock) was made while it was off: in the
-    /// latest off window, the only one kept.
+    /// latest off window, the only one kept. An account never on made nothing while on.
     fn off_at(&self, at_ms: i64) -> bool {
-        self.off_ms.is_some_and(|off| at_ms >= off && (self.recording() == Recording::Off || self.on_since().is_none_or(|on| at_ms < on)))
+        let Some(off) = self.off_ms else { return false };
+        match self.back_on() {
+            Some(on) => (off..on).contains(&at_ms),
+            None => at_ms >= off || self.on_since().is_none(),
+        }
     }
 
     fn state(&self, account_full: bool) -> RecapState {
@@ -113,8 +128,9 @@ fn choose(tx: &Connection, account: i64, choice: Choice, now: u64) -> rusqlite::
     match choice {
         Choice::Shown if recap.told_ms.is_none() && recap.recording() != Recording::Off =>
             set("UPDATE accounts SET recap_told_ms = ?2 WHERE number = ?1", sql(now)?),
+        // Never before the time it came on: a clock gone back still switches it off.
         Choice::Off if recap.recording() != Recording::Off =>
-            set("UPDATE accounts SET recap_off_ms = ?2 WHERE number = ?1", sql(now)?),
+            set("UPDATE accounts SET recap_off_ms = ?2 WHERE number = ?1", sql(now)?.max(recap.on_since().unwrap_or(i64::MIN))),
         Choice::On => switch_on(tx, account, &recap, now),
         Choice::LeaveComparisons if !recap.compare_out =>
             set("UPDATE accounts SET recap_compare_out = ?2 WHERE number = ?1", 1),
@@ -303,4 +319,68 @@ fn insert(
     }
     tx.execute_batch("RELEASE recap_batch")?;
     Ok(((result, started, true), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recap(accepted: Option<i64>, told: Option<i64>, off: Option<i64>) -> Recap {
+        Recap { version: if accepted.is_some() { 4 } else { 0 }, accepted_ms: accepted, told_ms: told, off_ms: off, compare_out: false, bytes: 0 }
+    }
+
+    /// An account table with only what these steps read and write.
+    fn one_account(accepted: Option<i64>, told: Option<i64>, off: Option<i64>) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE accounts (number INTEGER PRIMARY KEY, recap_notice_version INTEGER NOT NULL,
+            recap_notice_accepted_ms INTEGER, recap_told_ms INTEGER, recap_off_ms INTEGER,
+            recap_compare_out INTEGER NOT NULL DEFAULT 0, recap_bytes INTEGER NOT NULL DEFAULT 0);").unwrap();
+        db.execute("INSERT INTO accounts VALUES (1, ?1, ?2, ?3, ?4, 0, 0)",
+            params![if accepted.is_some() { 4 } else { 0 }, accepted, told, off]).unwrap();
+        db
+    }
+
+    #[test]
+    fn the_window_starts_at_the_off_and_ends_at_the_on() {
+        let back_on = recap(None, Some(200), Some(100));
+        assert_eq!(back_on.recording(), Recording::On);
+        assert_eq!((back_on.off_at(99), back_on.off_at(100), back_on.off_at(199), back_on.off_at(200)), (false, true, true, false));
+        assert_eq!(recap(None, Some(100), Some(100)).recording(), Recording::Off, "off and told in one millisecond: off");
+        assert_eq!(recap(Some(100), None, Some(100)).recording(), Recording::Off, "off and Accept in one millisecond: off");
+    }
+
+    #[test]
+    fn an_account_never_on_keeps_nothing_in_the_recap_form() {
+        let never = recap(None, None, Some(100));
+        assert_eq!(never.recording(), Recording::Off);
+        assert!(never.off_at(50) && never.off_at(150), "before or after its off, nothing was made while on");
+    }
+
+    #[test]
+    fn ok_after_an_accept_does_not_widen_the_window() {
+        // Switch off on the notice (never told), an old app's Accept, then a new app's OK.
+        let db = one_account(None, None, Some(100));
+        db.execute("UPDATE accounts SET recap_notice_version = 4, recap_notice_accepted_ms = 200 WHERE number = 1", []).unwrap();
+        assert_eq!(Recap::read(&db, 1).unwrap().recording(), Recording::Accepted);
+        choose(&db, 1, Choice::Shown, 300).unwrap();
+        let after = Recap::read(&db, 1).unwrap();
+        assert_eq!(after.recording(), Recording::Accepted);
+        assert_eq!((after.off_at(150), after.off_at(200), after.off_at(250)), (true, false, false), "played while accepted: kept whole");
+    }
+
+    #[test]
+    fn a_switch_off_switches_off_whatever_the_clock_says() {
+        for (accepted, told, now) in [(Some(500), None, 400), (None, Some(500), 400), (None, Some(500), 500)] {
+            let db = one_account(accepted, told, None);
+            choose(&db, 1, Choice::Off, now).unwrap();
+            assert_eq!(Recap::read(&db, 1).unwrap().recording(), Recording::Off, "{accepted:?} {told:?} at {now}");
+        }
+        // Off, then on in the same millisecond as the off, then off again in that millisecond.
+        let db = one_account(None, Some(50), None);
+        choose(&db, 1, Choice::Off, 100).unwrap();
+        choose(&db, 1, Choice::On, 100).unwrap();
+        assert_eq!(Recap::read(&db, 1).unwrap().recording(), Recording::On);
+        choose(&db, 1, Choice::Off, 100).unwrap();
+        assert_eq!(Recap::read(&db, 1).unwrap().recording(), Recording::Off);
+    }
 }
