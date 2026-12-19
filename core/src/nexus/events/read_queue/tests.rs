@@ -21,8 +21,12 @@ fn access() -> Access {
     }
 }
 
+fn clock() -> DateTime<chrono::FixedOffset> {
+    DateTime::parse_from_rfc3339("2026-12-09T09:00:00+10:00").unwrap()
+}
+
 fn stats_want(period: usize) -> Option<Want> {
-    let now = DateTime::parse_from_rfc3339("2026-12-09T09:00:00+10:00").unwrap();
+    let now = clock();
     access().stats(period, &now, stats::span(period, &now))
 }
 
@@ -51,12 +55,22 @@ fn prepared(effects: Effects) -> Call {
     effects.prepare.unwrap()
 }
 
+// Ordinary driver order for the original fetch tests. The race tests
+// deliver the two signals independently, in both orders.
+impl ReadQueue {
+    fn finish(&mut self, result: Completion, now: u64) -> Effects {
+        let ended = self.transport_ended(result.call, self.selected(), now);
+        assert!(ended.prepare.is_none());
+        self.driver_done(result, self.selected(), now)
+    }
+}
+
 fn summary(q: &mut ReadQueue, call: Call) -> Effects {
     let (path, body, limit) = call.post().unwrap();
     assert_eq!((path, limit), (events::STATS_PATH, events::STATS_REPLY_BYTES));
     let ask: events::StatsRequest = account::read(body.bytes()).unwrap();
     assert!(ask.after.is_some());
-    assert!(q.grant(call));
+    assert!(q.claim(call, q.selected()).allowed);
     let result = StatsPage { starts: 1, recent: vec![], next: None, account_revision: None };
     let body = account::encode(&Reply::Done { result, receipt: receipt(call.scope) }).unwrap();
     q.finish(call.decode(Ok((200, body.bytes()))), 0)
@@ -88,13 +102,13 @@ fn one(rule: CountRule) -> Lookback {
 }
 
 fn answer(q: &mut ReadQueue, call: Call, result: Lookback) -> Effects {
-    assert!(q.grant(call));
+    assert!(q.claim(call, q.selected()).allowed);
     let body = account::encode(&Reply::Done { result, receipt: receipt(call.scope) }).unwrap();
     q.finish(call.decode(Ok((200, body.bytes()))), 0)
 }
 
 fn busy(q: &mut ReadQueue, call: Call, now: u64) -> Effects {
-    assert!(q.grant(call));
+    assert!(q.claim(call, q.selected()).allowed);
     let body = account::encode(&Reply::<Lookback>::Refused(Refusal::Busy {
         retry_after_seconds: None,
     })).unwrap();
@@ -139,15 +153,15 @@ fn held_before_grant_only_c_sends_and_paints() {
     let mut q = ReadQueue::default();
     let start = prepared(q.select(1, stats_want(stats::ALL)));
     let a = prepared(summary(&mut q, start));
-    assert!(q.may_send(a));
+    assert!(q.admit(a, q.selected(), 0).allowed);
     let b = q.select(2, stats_want(1));
     assert_eq!(b.revoke, Some(a.id));
     assert!(b.prepare.is_none());
     assert!(q.select(3, stats_want(2)).prepare.is_none());
-    assert!(!q.may_send(a));
-    assert!(!q.grant(a));
-    let c = prepared(q.unsent(a));
-    assert!(q.unsent(a).prepare.is_none());
+    assert!(!q.admit(a, q.selected(), 0).allowed);
+    assert!(!q.claim(a, q.selected()).allowed);
+    let c = prepared(q.driver_done(stopped(a), q.selected(), 0));
+    assert!(q.driver_done(stopped(a), q.selected(), 0).prepare.is_none());
     only_c(&mut q, c);
 }
 
@@ -157,13 +171,13 @@ fn sent_a_drains_before_c_no_fallback() {
     let start = prepared(q.select(1, stats_want(stats::ALL)));
     let a = prepared(summary(&mut q, start));
     assert_eq!(query(a).rule, CountRule::AllStarts);
-    assert!(q.grant(a));
-    assert!(!q.grant(a));
+    assert!(q.claim(a, q.selected()).allowed);
+    assert!(!q.claim(a, q.selected()).allowed);
     for generation in [2, 3] {
         let next = q.select(generation, stats_want(generation as usize - 1));
         assert!(next.revoke.is_none() && next.prepare.is_none());
     }
-    assert!(q.unsent(a).prepare.is_none());
+    assert!(q.transport_ended(a, q.selected(), 800).prepare.is_none());
     assert!(q.finish(start.decode(Err(TransportError::Stopped)), 900).prepare.is_none());
     let drained = q.finish(a.decode(Err(TransportError::Unreachable)), 1_200);
     assert!(drained.show.is_none() && drained.wait.is_none());
@@ -176,7 +190,7 @@ fn aba_rejects_late_partial() {
     let start = prepared(q.select(1, stats_want(0)));
     let partial = figures(&mut q, start);
     let heard = partial.prepare.unwrap();
-    assert!(q.grant(heard));
+    assert!(q.claim(heard, q.selected()).allowed);
     assert!(q.select(2, stats_want(1)).prepare.is_none());
     assert!(q.select(3, stats_want(0)).prepare.is_none());
     assert!(q.select(2, stats_want(1)).show.is_none());
@@ -195,24 +209,24 @@ fn busy_once_per_rule_stale_wake_drops() {
     let all = prepared(summary(&mut q, start));
     let wait = busy(&mut q, all, 10).wait.unwrap();
     assert_eq!(wait.due_ms, 510);
-    assert!(q.wake(wait.token, 509).prepare.is_none());
-    let retry = prepared(q.wake(wait.token, 510));
+    assert!(q.timer(wait.token, q.selected(), 509).prepare.is_none());
+    let retry = prepared(q.timer(wait.token, q.selected(), 510));
     assert_eq!(query(retry), query(all));
     assert_ne!(retry.id, all.id);
     let heard = prepared(answer(&mut q, retry, one(CountRule::AllStarts)));
     let second = busy(&mut q, heard, 600).wait.unwrap();
-    assert!(q.wake(wait.token, 1_200).prepare.is_none());
-    let retry = prepared(q.wake(second.token, 1_200));
+    assert!(q.timer(wait.token, q.selected(), 1_200).prepare.is_none());
+    let retry = prepared(q.timer(second.token, q.selected(), 1_200));
     let done = busy(&mut q, retry, 1_300);
     assert!(done.wait.is_none() && done.prepare.is_none());
     assert_eq!(first(&q, done.show.unwrap(), Status::RetryNextTick), None);
 
-    let start = prepared(q.select(2, access().december(december())));
+    let start = prepared(q.select(2, access().december(december(), &clock())));
     let dec = prepared(summary(&mut q, start));
     let old = busy(&mut q, dec, 2_000).wait.unwrap();
     let next = prepared(q.select(3, stats_want(1)));
-    assert!(q.wake(old.token, 2_600).prepare.is_none());
-    assert!(q.may_send(next));
+    assert!(q.timer(old.token, q.selected(), 2_600).prepare.is_none());
+    assert!(q.admit(next, q.selected(), 0).allowed);
 }
 
 #[test]
@@ -237,7 +251,7 @@ fn failed_first_recovers_at_mark_5() {
     let partial = figures(&mut q, start);
     assert_eq!(first(&q, partial.show.unwrap(), Status::Partial), Some("Copper Rain"));
     let heard = prepared(partial);
-    assert!(q.grant(heard));
+    assert!(q.claim(heard, q.selected()).allowed);
     let failed = q.finish(heard.decode(Err(TransportError::Unreachable)), 0);
     assert_eq!(first(&q, failed.show.unwrap(), Status::RetryNextTick), Some("Copper Rain"));
     assert!(q.view(done.show.unwrap()).is_none());
@@ -272,10 +286,10 @@ fn fallback_retries_at_mark_5() {
     let start = prepared(q.select(1, stats_want(0)));
     let all = prepared(summary(&mut q, start));
     let wait = busy(&mut q, all, 0).wait.unwrap();
-    let retry = prepared(q.wake(wait.token, wait.due_ms));
+    let retry = prepared(q.timer(wait.token, q.selected(), wait.due_ms));
     let overview = prepared(busy(&mut q, retry, 600));
     assert_eq!(overview.post().unwrap().0, stats::PATH);
-    assert!(q.grant(overview));
+    assert!(q.claim(overview, q.selected()).allowed);
     let result = stats::Overview::default();
     let body = account::encode(&Reply::Done { result, receipt: receipt(overview.scope) }).unwrap();
     let done = q.finish(overview.decode(Ok((200, body.bytes()))), 700);
@@ -299,15 +313,15 @@ fn zero_skips_second_legacy_skips_lookback() {
     let start = prepared(q.select(2, legacy.stats(0, &now, stats::span(0, &now))));
     let overview = prepared(summary(&mut q, start));
     assert_eq!(overview.post().unwrap().0, stats::PATH);
-    assert!(legacy.december(december()).is_none());
+    assert!(legacy.december(december(), &clock()).is_none());
 }
 
 #[test]
 fn december_shares_slot_rejects_wrong_answer() {
     let mut q = ReadQueue::default();
     let a = prepared(q.select(1, stats_want(0)));
-    assert!(q.grant(a));
-    assert!(q.select(2, access().december(december())).prepare.is_none());
+    assert!(q.claim(a, q.selected()).allowed);
+    assert!(q.select(2, access().december(december(), &clock())).prepare.is_none());
     let start = prepared(q.finish(a.decode(Err(TransportError::Stopped)), 0));
     let mut bad_date = one(CountRule::Heard30s);
     bad_date.days[0].date = LocalDate::from_ymd(2027, 1, 1).unwrap();
@@ -324,7 +338,7 @@ fn december_shares_slot_rejects_wrong_answer() {
     }
     let call = prepared(summary(&mut q, start));
     let wait = busy(&mut q, call, 10).wait.unwrap();
-    let retry = prepared(q.wake(wait.token, 510));
+    let retry = prepared(q.timer(wait.token, q.selected(), 510));
     let expected = one(CountRule::Heard30s);
     let done = answer(&mut q, retry, expected.clone());
     assert!(done.prepare.is_none());
@@ -340,25 +354,25 @@ fn reset_drains_without_paint() {
     let start = prepared(q.select(1, stats_want(0)));
     let partial = figures(&mut q, start);
     let heard = partial.prepare.unwrap();
-    assert!(q.grant(heard));
+    assert!(q.claim(heard, q.selected()).allowed);
     let clear = q.select(2, None);
     assert!(matches!(q.view(clear.show.unwrap()), Some((Status::Cleared, None))));
     assert!(q.view(partial.show.unwrap()).is_none());
     let mut next = access();
     next.session.scope.life += 1;
-    assert!(q.select(3, next.december(december())).prepare.is_none());
+    assert!(q.select(3, next.december(december(), &clock())).prepare.is_none());
     let drained = q.finish(heard.decode(Err(TransportError::Stopped)), 0);
     assert!(drained.show.is_none());
     assert_eq!(prepared(drained).scope, next.session.scope);
     assert!(q.refresh(1, true).prepare.is_none());
     next.held = true;
-    assert!(next.december(december()).is_none());
+    assert!(next.december(december(), &clock()).is_none());
     next.held = false;
     next.session.offline = true;
-    assert!(next.december(december()).is_none());
+    assert!(next.december(december(), &clock()).is_none());
     next.session.offline = false;
     next.session.verified = false;
-    assert!(next.december(december()).is_none());
+    assert!(next.december(december(), &clock()).is_none());
 }
 
 #[test]
@@ -390,7 +404,7 @@ fn refreshes_coalesce_without_losing_a_forced_read() {
     let done = answer(&mut q, heard, one(CountRule::Heard30s));
     assert!(done.prepare.is_none());
     let start = prepared(q.refresh(1, false));
-    assert!(q.grant(start));
+    assert!(q.claim(start, q.selected()).allowed);
     let failed = q.finish(start.decode(Err(TransportError::Unreachable)), 0);
     assert_eq!(first(&q, failed.show.unwrap(), Status::Error(stats::UNREACHABLE)), Some("Copper Rain"));
     let start = prepared(q.refresh(1, false));
@@ -407,7 +421,7 @@ fn foreign_summary_cannot_start_a_read() {
     foreign.stamp.life += 1;
     let result = StatsPage { starts: 1, recent: vec![], next: None, account_revision: None };
     let body = account::encode(&Reply::Done { result, receipt: foreign }).unwrap();
-    assert!(q.grant(start));
+    assert!(q.claim(start, q.selected()).allowed);
     let failed = q.finish(start.decode(Ok((200, body.bytes()))), 0);
     assert!(failed.prepare.is_none());
     assert!(matches!(q.view(failed.show.unwrap()), Some((Status::Error(_), None))));

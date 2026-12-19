@@ -2,14 +2,14 @@
 //! Serialise the short transitions, including selection and the driver's last
 //! write grant. Run calls, decoding, timers and rendering outside that lock.
 
-use chrono::{DateTime, TimeZone};
+use chrono::{DateTime, NaiveDate, Offset, TimeZone};
 
 use super::lookback::{
     self, CountRule, FetchDecision, FetchMachine, FetchReply, FetchStep, Lookback, Query, StatsData,
 };
 use super::stats;
 use crate::nexus::account::{self, BadMessage, Reply, WireBody};
-use crate::nexus::client::{AppScope, AppSession};
+use crate::nexus::client::{AppScope, AppSession, app_room_wait_ms};
 use crate::nexus::requests::TransportError;
 
 #[derive(Clone, Copy)]
@@ -26,12 +26,24 @@ pub struct Access {
 pub struct Want {
     scope: AppScope,
     page: Page,
+    day: NaiveDate,
+    offset_min: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     Stats { period: usize, span: stats::Span, query: Option<Query> },
     December(Query),
+}
+
+impl Want {
+    pub fn page(self) -> Page {
+        self.page
+    }
+
+    pub fn scope(self) -> AppScope {
+        self.scope
+    }
 }
 
 impl Access {
@@ -47,21 +59,32 @@ impl Access {
             return None;
         }
         let query = self.lookback.then(|| lookback::query_for_period(period, now, CountRule::AllStarts));
-        Some(Want { scope: self.session.scope, page: Page::Stats { period, span, query } })
+        Some(self.want(Page::Stats { period, span, query }, now))
+    }
+
+    fn want<T: TimeZone>(self, page: Page, now: &DateTime<T>) -> Want {
+        Want {
+            scope: self.session.scope,
+            page,
+            day: now.date_naive(),
+            offset_min: now.offset().fix().local_minus_utc() / 60,
+        }
     }
 
     /// The December entry policy and fixed dates belong to the caller.
-    pub fn december(self, query: Query) -> Option<Want> {
+    pub fn december<T: TimeZone>(self, query: Query, now: &DateTime<T>) -> Option<Want> {
         (self.allowed() && self.lookback && query.rule == CountRule::Heard30s
             && (-840..=840).contains(&query.fallback_offset_min)
+            && i32::from(query.fallback_offset_min) == now.offset().fix().local_minus_utc() / 60
             && matches!((query.from_date, query.through_date), (Some(a), Some(b)) if a <= b))
-            .then_some(Want { scope: self.session.scope, page: Page::December(query) })
+            .then(|| self.want(Page::December(query), now))
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Call {
     id: u64,
+    attempt: u64,
     generation: u64,
     scope: AppScope,
     request: Request,
@@ -77,6 +100,11 @@ enum Request {
 impl Call {
     pub fn id(self) -> u64 {
         self.id
+    }
+
+    /// Changes only on local re-admission of this same logical call.
+    pub fn attempt(self) -> u64 {
+        self.attempt
     }
 
     pub fn generation(self) -> u64 {
@@ -167,13 +195,14 @@ pub struct Version {
 }
 
 /// A partial publication can accompany the next request. Revoking a local
-/// admission still requires an explicit terminal unsent acknowledgement.
+/// admission still requires the final driver outcome.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Effects {
     pub prepare: Option<Call>,
     pub revoke: Option<u64>,
     pub wait: Option<Wake>,
+    pub cancel_timer: Option<u64>,
     pub show: Option<Version>,
     /// For the existing bounded, deduplicated look-back diagnostic log.
     pub failure: Option<(CountRule, String)>,
@@ -202,29 +231,42 @@ pub enum Data {
     December(Box<Lookback>),
 }
 
+#[derive(Clone, Copy)]
+enum Retry {
+    Busy(Query),
+    Room { call: Call, began: u64 },
+}
+
 struct Flight {
     id: u64,
+    attempt: u64,
     generation: u64,
     scope: AppScope,
     granted: bool,
+    began: Option<u64>,
+    awaiting_readmission: bool,
+    wire_ended: bool,
+    retired: Option<Completion>,
 }
 
 impl Flight {
     fn owns(&self, call: Call) -> bool {
-        self.id == call.id && self.generation == call.generation && self.scope == call.scope
+        self.id == call.id && self.attempt == call.attempt
+            && self.generation == call.generation && self.scope == call.scope
     }
 }
 
 #[derive(Default)]
 pub struct ReadQueue {
     version: Version,
+    hidden: bool,
     selected: Option<Want>,
     status: Status,
     data: Option<Data>,
     change: Option<u64>,
     next_id: u64,
     flight: Option<Flight>,
-    wait: Option<(Wake, Query)>,
+    wait: Option<(Wake, Retry)>,
     again: Option<bool>,
     stats: Option<FetchMachine>,
     december_retried: bool,
@@ -235,25 +277,61 @@ impl ReadQueue {
         self.selected
     }
 
+    pub fn generation(&self) -> u64 {
+        self.version.generation
+    }
+
+    /// Hide invalidates the displayed version immediately. Retain the owner
+    /// for any outstanding terminal callback, even with no visible route.
+    pub fn hide(&mut self, generation: u64) -> Effects {
+        if generation > self.generation() {
+            self.hidden = true;
+        }
+        self.select(generation, None)
+    }
+
+    /// Apply the new selection before making the window/screen visible.
+    pub fn restore(&mut self, generation: u64, fresh: Option<Want>) -> Effects {
+        if generation > self.generation() {
+            self.hidden = false;
+        }
+        self.select(generation, fresh)
+    }
+
+    /// Sample live state under the same serialization as select. A callback
+    /// from an older source cannot select over a later tap.
+    pub fn boundary(&mut self, generation: u64, fresh: Option<Want>) -> Effects {
+        let Some(current) = self.selected else { return Effects::default() };
+        if generation != self.generation() || self.selected == fresh {
+            return Effects::default();
+        }
+        let same_owner = fresh.filter(|w| w.scope.backend == current.scope.backend
+            && w.scope.account == current.scope.account);
+        self.select(generation + 1, same_owner)
+    }
+
     /// Use increasing generations starting at one, including for leave/reset
     /// (None). Do this at selection time, before queuing any worker.
     pub fn select(&mut self, generation: u64, want: Option<Want>) -> Effects {
-        if generation <= self.version.generation {
+        if generation <= self.version.generation || (self.hidden && want.is_some()) {
             return Effects::default();
         }
         let mut out = Effects::default();
-        if let Some(old) = &self.flight {
+        if let Some(old) = &mut self.flight {
+            if let Some(retired) = &mut old.retired {
+                *retired = retired.call.decode(Err(TransportError::Stopped));
+            }
             if old.generation == self.version.generation && !old.granted {
                 out.revoke = Some(old.id);
             }
         }
-        // Only the transport retains the old call. Keep its slot until it ends.
+        // Keep the old slot until both the driver and any granted transport end.
         self.selected = want;
         self.version = Version { generation, sequence: 0 };
         self.data = None;
         self.change = None;
         self.again = None;
-        self.wait = None;
+        out.cancel_timer = self.wait.take().map(|(wake, _)| wake.token);
         self.stats = None;
         self.december_retried = false;
         if want.is_some() {
@@ -289,37 +367,86 @@ impl ReadQueue {
     }
 
     /// Sample at local admission and on each retry for room.
-    pub fn may_send(&self, call: Call) -> bool {
+    fn may_send(&self, call: Call) -> bool {
         self.flight.as_ref().is_some_and(|f| {
             !f.granted && f.owns(call) && f.generation == self.version.generation
         })
     }
 
-    /// The final, one-use write permit. Once granted, even a superseded
-    /// request must settle through finish, never through unsent.
-    pub fn grant(&mut self, call: Call) -> bool {
+    /// Called at admission and each room retry with freshly sampled facts.
+    pub fn admit(&mut self, call: Call, fresh: Option<Want>, now_ms: u64) -> Permission {
         if !self.may_send(call) {
-            return false;
+            return Permission::default();
         }
-        self.flight.as_mut().unwrap().granted = true;
-        true
+        let mut effects = self.boundary(call.generation, fresh);
+        let allowed = self.may_send(call);
+        if allowed {
+            let flight = self.flight.as_mut().unwrap();
+            let began = *flight.began.get_or_insert(now_ms);
+            // Once admitted, later pending checks cannot time out a live driver.
+            if flight.awaiting_readmission && app_room_wait_ms(now_ms.saturating_sub(began)).is_none() {
+                self.flight = None;
+                self.exhausted(&mut effects);
+                return Permission { allowed: false, effects };
+            }
+            flight.awaiting_readmission = false;
+        }
+        Permission { allowed, effects }
     }
 
-    /// The driver confirms that no write happened and none can still happen.
-    pub fn unsent(&mut self, call: Call) -> Effects {
-        self.settle(call.decode(Err(TransportError::Stopped)), false, 0)
+    /// One-use claim immediately before writing, under the same lock as
+    /// selection and driver retirement. A failed check can itself reselect.
+    pub fn claim(&mut self, call: Call, fresh: Option<Want>) -> Permission {
+        if !self.may_send(call) {
+            return Permission::default();
+        }
+        let effects = self.boundary(call.generation, fresh);
+        let allowed = self.may_send(call);
+        if allowed {
+            self.flight.as_mut().unwrap().granted = true;
+        }
+        Permission { allowed, effects }
     }
 
-    pub fn finish(&mut self, completed: Completion, now_ms: u64) -> Effects {
-        self.settle(completed, true, now_ms)
-    }
-
-    fn settle(&mut self, completed: Completion, granted: bool, now_ms: u64) -> Effects {
-        let mut out = Effects::default();
-        let Some(flight) = &self.flight else { return out };
-        if !flight.owns(completed.call) || flight.granted != granted {
+    /// The session driver submits its final result once, regardless of
+    /// whether it believes a write occurred. Only the queue knows the claim.
+    pub fn driver_done(&mut self, completed: Completion, fresh: Option<Want>, now_ms: u64) -> Effects {
+        let call = completed.call;
+        let Some(f) = &self.flight else { return Effects::default() };
+        if !f.owns(call) || f.retired.is_some() {
+            return Effects::default();
+        }
+        let mut out = self.boundary(call.generation, fresh);
+        out.revoke = None; // driver already retired
+        let current = self.generation() == call.generation;
+        let f = self.flight.as_mut().unwrap();
+        let result = if f.granted && current {
+            completed
+        } else {
+            call.decode(Err(TransportError::Stopped))
+        };
+        if f.granted && !f.wire_ended {
+            f.retired = Some(result);
             return out;
         }
+        self.settle(result, now_ms, out)
+    }
+
+    /// Signal from the transport's finally path, even if the session has
+    /// already removed the corresponding app request. Either end can win.
+    pub fn transport_ended(&mut self, call: Call, fresh: Option<Want>, now_ms: u64) -> Effects {
+        let Some(f) = &self.flight else { return Effects::default() };
+        if !f.owns(call) || !f.granted || f.wire_ended {
+            return Effects::default();
+        }
+        let out = self.boundary(call.generation, fresh);
+        let f = self.flight.as_mut().unwrap();
+        f.wire_ended = true;
+        let Some(completed) = f.retired.take() else { return out };
+        self.settle(completed, now_ms, out)
+    }
+
+    fn settle(&mut self, completed: Completion, now_ms: u64, mut out: Effects) -> Effects {
         self.flight = None;
         let Some(want) = self.selected else { return out };
         if completed.call.generation != self.version.generation {
@@ -354,7 +481,7 @@ impl ReadQueue {
                     Page::December(query) => match reply {
                         FetchReply::Busy { retry_after_ms } if !self.december_retried => {
                             self.december_retried = true;
-                            self.delay(query, busy_delay_ms(retry_after_ms), now_ms, &mut out);
+                            self.arm(Retry::Busy(query), busy_delay_ms(retry_after_ms), now_ms, &mut out);
                         }
                         FetchReply::Lookback(answer) => {
                             self.data = Some(Data::December(answer));
@@ -413,7 +540,7 @@ impl ReadQueue {
                 self.prepare(Request::Overview(span), out);
             }
             FetchStep::AskLookback(query) => self.prepare(Request::Lookback(query), out),
-            FetchStep::WaitThenAskLookback { wait_ms, query } => self.delay(query, wait_ms, now_ms, out),
+            FetchStep::WaitThenAskLookback { wait_ms, query } => self.arm(Retry::Busy(query), wait_ms, now_ms, out),
         }
     }
 
@@ -423,25 +550,85 @@ impl ReadQueue {
         self.next_id += 1;
         let id = self.next_id;
         let generation = self.version.generation;
-        self.flight = Some(Flight { id, generation, scope, granted: false });
-        out.prepare = Some(Call { id, generation, scope, request });
+        self.reserve(Call { id, attempt: 0, generation, scope, request }, None, out);
     }
 
-    fn delay(&mut self, query: Query, ms: u64, now_ms: u64, out: &mut Effects) {
+    fn reserve(&mut self, call: Call, began: Option<u64>, out: &mut Effects) {
+        self.flight = Some(Flight {
+            id: call.id,
+            attempt: call.attempt,
+            generation: call.generation,
+            scope: call.scope,
+            granted: false,
+            began,
+            awaiting_readmission: began.is_some(),
+            wire_ended: false,
+            retired: None,
+        });
+        out.prepare = Some(call);
+    }
+
+    fn arm(&mut self, retry: Retry, ms: u64, now_ms: u64, out: &mut Effects) {
+        self.next_id += 1;
         let wake = Wake { token: self.next_id, due_ms: now_ms.saturating_add(ms) };
-        self.wait = Some((wake, query));
+        self.wait = Some((wake, retry));
         out.wait = Some(wake);
     }
 
-    /// A stale or duplicate wake has no effects. An early one re-arms the same timer.
-    pub fn wake(&mut self, token: u64, now_ms: u64) -> Effects {
+    /// A terminal NoRoom is local to this driver attempt. Its place is
+    /// released already, so a new selection can cancel the wait immediately.
+    pub fn no_room(&mut self, call: Call, fresh: Option<Want>, now_ms: u64) -> Effects {
+        let Some(f) = &self.flight else { return Effects::default() };
+        if !f.owns(call) || f.granted {
+            return Effects::default();
+        }
+        if f.generation != self.generation() || self.selected != fresh {
+            return self.driver_done(call.decode(Err(TransportError::Stopped)), fresh, now_ms);
+        }
+        let began = f.began.unwrap_or(now_ms);
+        self.flight = None;
         let mut out = Effects::default();
-        if let Some((wake, query)) = self.wait.filter(|(wake, _)| wake.token == token) {
-            if now_ms < wake.due_ms {
-                out.wait = Some(wake);
-            } else {
-                self.wait = None;
-                self.prepare(Request::Lookback(query), &mut out);
+        if let Some(ms) = app_room_wait_ms(now_ms.saturating_sub(began)) {
+            self.arm(Retry::Room { call, began }, ms, now_ms, &mut out);
+        } else {
+            self.exhausted(&mut out);
+        }
+        out
+    }
+
+    fn exhausted(&mut self, out: &mut Effects) {
+        self.stats = None;
+        self.done(Status::Error(stats::UNREACHABLE), out);
+    }
+
+    /// Validate and install under the owner's lock. Cancel by token only.
+    pub fn installable(&self, wake: Wake) -> bool {
+        self.wait.is_some_and(|(current, _)| current == wake)
+    }
+
+    /// Use the same monotonic clock as admission and driver completion.
+    pub fn timer(&mut self, token: u64, fresh: Option<Want>, now_ms: u64) -> Effects {
+        let Some((wake, retry)) = self.wait.filter(|(w, _)| w.token == token) else {
+            return Effects::default();
+        };
+        if self.selected != fresh {
+            return self.boundary(self.generation(), fresh);
+        }
+        let mut out = Effects::default();
+        if now_ms < wake.due_ms {
+            out.wait = Some(wake);
+            return out;
+        }
+        self.wait = None;
+        match retry {
+            Retry::Busy(query) => self.prepare(Request::Lookback(query), &mut out),
+            Retry::Room { mut call, began } => {
+                if app_room_wait_ms(now_ms.saturating_sub(began)).is_none() {
+                    self.exhausted(&mut out);
+                } else {
+                    call.attempt += 1;
+                    self.reserve(call, Some(began), &mut out);
+                }
             }
         }
         out
@@ -482,31 +669,12 @@ fn busy_delay_ms(ms: u64) -> u64 {
     ms.clamp(250, 2_000)
 }
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Default)]
+#[must_use]
 pub struct Permission {
     pub allowed: bool,
     pub effects: Effects,
 }
 
-// Baseline adapters for the round-one regression run.
-impl ReadQueue {
-    pub fn admit(&mut self, call: Call, _: Option<Want>, _: u64) -> Permission {
-        Permission { allowed: self.may_send(call), effects: Effects::default() }
-    }
-    pub fn claim(&mut self, call: Call, _: Option<Want>) -> Permission {
-        Permission { allowed: self.grant(call), effects: Effects::default() }
-    }
-    pub fn driver_done(&mut self, c: Completion, _: Option<Want>, now: u64) -> Effects {
-        self.finish(c, now)
-    }
-    pub fn transport_ended(&mut self, _: Call, _: Option<Want>, _: u64) -> Effects { Effects::default() }
-    pub fn no_room(&mut self, call: Call, _: Option<Want>, _: u64) -> Effects { self.unsent(call) }
-    pub fn timer(&mut self, token: u64, _: Option<Want>, now: u64) -> Effects { self.wake(token, now) }
-    pub fn installable(&self, _: Wake) -> bool { true }
-    pub fn hide(&mut self, _: u64) -> Effects { Effects::default() }
-    pub fn restore(&mut self, generation: u64, fresh: Option<Want>) -> Effects { self.select(generation, fresh) }
-    pub fn boundary(&mut self, _: u64, _: Option<Want>) -> Effects { Effects::default() }
-}
+#[cfg(test)]
+mod tests;
