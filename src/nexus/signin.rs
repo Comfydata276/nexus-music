@@ -2656,6 +2656,12 @@ mod tests {
         // One at a time: they share the driver's view of what is kept. Apart from the tests
         // that hold the window's loop, too: what the machine posts must not reach theirs.
         let one = crate::controller::test_loop::apart();
+        let (dir, paths) = reset_profile(name);
+        (one, dir, paths)
+    }
+
+    // The caller holds the shared window loop or its exclusive guard.
+    fn reset_profile(name: &str) -> (std::path::PathBuf, config::Paths) {
         *view() = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
         NOT_KEPT.store(false, Ordering::SeqCst);
         *legacy_now() = None;
@@ -2665,7 +2671,7 @@ mod tests {
         for kept in [DEVICE, SIGNED_IN].into_iter().map(str::to_string).chain((0..NOTE_SLOTS).map(note_slot)) {
             assert!(vault::forget(&paths, &kept));
         }
-        (one, dir, paths)
+        (dir, paths)
     }
 
     fn saved() -> Saved {

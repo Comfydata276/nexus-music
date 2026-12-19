@@ -87,7 +87,13 @@ fn query(ask: &Ask) -> lookback::Query {
 }
 
 fn success(ask: Ask, who: core::AppScope) {
-    let q = query(&ask);
+    let data = listening_answer(&ask);
+    let body = account::encode(&account::Reply::Done { result: data, receipt: receipt(who) }).unwrap();
+    respond(ask, 200, body.bytes());
+}
+
+fn listening_answer(ask: &Ask) -> lookback::Lookback {
+    let q = query(ask);
     let mut data = lookback::tally(&[], q, None, 0, None);
     let date = q.through_date.unwrap_or_else(|| lookback::LocalDate::from_ymd(2026, 12, 9).unwrap());
     data.first_ms = Some(1_593_561_600_000); // July 2020 in every local zone
@@ -103,8 +109,7 @@ fn success(ask: Ask, who: core::AppScope) {
     data.by_hour_heard_ms[9] = 30_000;
     data.by_weekday_plays[2] = 1;
     data.by_weekday_heard_ms[2] = 30_000;
-    let body = account::encode(&account::Reply::Done { result: data, receipt: receipt(who) }).unwrap();
-    respond(ask, 200, body.bytes());
+    data
 }
 
 fn deliver(rig: &CallsRig) {
@@ -428,4 +433,96 @@ fn unchanged_tick_replaces_a_final_paint_rejected_by_the_window() {
         assert_eq!(page.counts().0, 4, "no extra fetch");
         assert_eq!(page.paints.try_recv(), Ok((0, 6, true)), "final figures and first song");
     });
+}
+
+#[test]
+fn disk_library_matches_the_visible_stats_artist_before_renewal() {
+    match_published_artist(true);
+}
+
+#[test]
+fn renewed_library_matches_the_visible_stats_artist_before_starred() {
+    match_published_artist(false);
+}
+
+fn match_published_artist(disk: bool) {
+    use crate::controller::{Controller, test_loop};
+    use crate::pages::{CardData, Kind};
+    use crate::subsonic::{self, fake};
+
+    let events = test_loop::take();
+    let (dir, paths) = reset_profile(if disk { "stats-disk" } else { "stats-online" });
+    let rig = CallsRig::offering(&[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY]);
+    let session = machine().client.app_session().unwrap();
+    app_calls::publish_for_stats_test(Some(session));
+    crate::search::set_current(None);
+
+    // Hold the first call after publication. Neither completion of the load
+    // nor another publication can be responsible for the new row target.
+    let (reached, blocked) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let server = fake::server(move |target, _, stream| {
+        let scan = target.starts_with("/rest/getScanStatus");
+        if (disk && scan) || (!disk && target.starts_with("/rest/getStarred2")) {
+            reached.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        let fields = if disk && scan {
+            r#""scanStatus":{"scanning":true,"count":0}"#
+        } else if scan {
+            r#""scanStatus":{"scanning":false,"count":1}"#
+        } else if target.starts_with("/rest/search3") {
+            r#""searchResult3":{"artist":[{"id":"pine","name":"Pine"}]}"#
+        } else {
+            r#""starred2":{}"#
+        };
+        fake::ok(stream, fields);
+    });
+    let ctl = Controller::test_window(paths);
+    ctl.set_test_client(subsonic::Client::new(&server, "fixture", "fixture"));
+    ctl.ui.show().unwrap();
+    ctl.open_stats_fixture(stats::ALL);
+    crate::listening::show(&ctl, stats::ALL, 0., false);
+    summary(&rig, session.scope);
+    for rule in [AllStarts, Heard30s] {
+        let ask = next(&rig, lookback::PATH);
+        assert_eq!(query(&ask).rule, rule);
+        grant(&ask).unwrap()();
+        let mut data = listening_answer(&ask);
+        data.unique_artists = 1;
+        data.artists.push(lookback::Rank {
+            key: "pine".into(), name: "Pine".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 30_000,
+        });
+        let body = account::encode(&account::Reply::Done { result: data, receipt: receipt(session.scope) }).unwrap();
+        respond(ask, 200, body.bytes());
+        deliver(&rig);
+    }
+    let pump = |until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("window update")();
+        }
+    };
+    pump(&|| !ctl.page.borrow().stats_note.is_empty());
+    let artist = || ctl.page.borrow().lead[0].cards[0].clone();
+    assert_eq!(artist().title, "Pine");
+    assert!(artist().id.is_empty());
+
+    let busy = ctl.load_stats_library_fixture(disk.then(|| crate::search::Library {
+        artists: vec![CardData { kind: Kind::Artist, id: "pine".into(), title: "Pine".into(), ..Default::default() }],
+        ..Default::default()
+    }));
+    blocked.recv_timeout(Duration::from_secs(10)).expect("library published");
+    pump(&|| artist().id == "pine");
+    assert!(busy());
+    resume.send(()).unwrap();
+    pump(&|| !busy());
+    crate::listening::leave();
+    ctl.ui.hide().unwrap();
+    ctl.release_test_window();
+    crate::search::set_current(None);
+    app_calls::publish_for_stats_test(None);
+    *WORKER.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(dir);
 }

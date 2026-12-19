@@ -7,6 +7,18 @@ use crate::ui;
 
 impl Controller {
     #[cfg(test)]
+    pub(crate) fn load_stats_library_fixture(self: &std::rc::Rc<Self>, disk: Option<crate::search::Library>) -> impl Fn() -> bool + '_ {
+        if let Some(library) = disk {
+            let dir = self.pages_dir().unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            library.save(&crate::config::library_file(&dir));
+        }
+        self.load_library();
+        assert!(self.library_busy.get());
+        move || self.library_busy.get()
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_stats_fixture(&self, period: usize) {
         let route = super::Route::Stats(period);
         let app = self.ui.global::<ui::App>();
