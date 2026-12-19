@@ -130,7 +130,7 @@ fn the_state_is_read_at_a_start_and_shown_as_the_server_answered() {
     let view = rig.choice();
     assert_eq!((view.recording, view.form, view.switch_on, view.comparisons, view.notice_wanted),
         (None, RecapForm::AsKept, None, None, false));
-    assert_eq!(view.unknown_line, Some(words::RECAP_ROW_CHECKING));
+    assert_eq!(view.unknown_line, Some(words::RECAP_STATE_CHECKING), "beside a switch, not a notice's words");
     assert!(!rig.client.recap_status().unwrap().confirmed);
     rig.reply(read, state_in(Recording::On, false, 1));
     let view = rig.choice();
@@ -186,6 +186,25 @@ fn an_answer_for_another_life_is_not_taken() {
     rig.reply(read, state_in(Recording::On, true, 2));
     assert_eq!(rig.choice().recording, None, "another life's state is not this one's");
     assert_eq!(rig.choice().form, RecapForm::AsKept);
+}
+
+/// The lead's note of 19 Dec: a call the device refuses before any byte leaves (an app's own
+/// list of allowed paths) comes to core as a failure. A read refused so is "not known", never "a
+/// server without choices" (that is a view of `None`) and never a state; a press refused so is
+/// the plain line with the switch where the server last said.
+#[test]
+fn a_call_refused_on_the_device_is_a_failure_not_an_old_server() {
+    let (mut rig, read) = choosing();
+    rig.fail(read, How::Connect);
+    let view = rig.client.recap_choice().expect("still a server that takes choices");
+    assert_eq!((view.recording, view.switch_on, view.form, view.notice_wanted), (None, None, RecapForm::AsKept, false));
+    assert_eq!(view.unknown_line, Some(words::RECAP_ROW_UNREACHED));
+
+    let mut rig = answered(Recording::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    rig.fail(off, How::Connect);
+    let view = rig.choice();
+    assert_eq!((view.switch_on, view.form, view.working, view.line), (Some(true), RecapForm::Recap, false, Some(words::RECAP_NOT_SAVED)));
 }
 
 // ---------------------------------------------------------------------------------------

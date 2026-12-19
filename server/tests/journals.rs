@@ -63,6 +63,9 @@ struct Fixture {
     clock_server: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>,
     budget: Option<u64>,
     recap_allowance: Option<u64>,
+    /// A2-CORE: the clock server says hello without the choice capability, as a server from
+    /// before A2 does (its routes are this tree's).
+    without_choices: bool,
 }
 
 impl Fixture {
@@ -74,7 +77,7 @@ impl Fixture {
         let (lease, address) = loopback::child();
         Self {
             root, address, _lease: Some(lease), child_listen: address,
-            child: None, clock_server: None, budget: None, recap_allowance: None,
+            child: None, clock_server: None, budget: None, recap_allowance: None, without_choices: false,
         }
     }
 
@@ -140,6 +143,7 @@ impl Fixture {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (ready, bound) = std::sync::mpsc::channel();
         let root = self.root.clone();
+        let without_choices = self.without_choices;
         let thread = std::thread::spawn(move || {
             let (mut keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), now)
                 .unwrap_or_else(|why| panic!("{why}"));
@@ -159,8 +163,14 @@ impl Fixture {
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
                 let listener = serve::listen(on).unwrap();
                 let address = listener.local_addr().unwrap();
+                let mut hello = nexus_music_server::hello(backend);
+                if without_choices {
+                    let has: Vec<&str> = hello.has().iter().map(String::as_str)
+                        .filter(|name| *name != nexus_core::nexus::events::recap::CHOICE_CAPABILITY).collect();
+                    hello = nexus_core::nexus::proto::Hello::new(nexus_music_server::version(), backend, SPEAKS, &has).unwrap();
+                }
                 let shell = Shell::backend(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &nexus_music_server::hello(backend), accounts,
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &hello, accounts,
                     Some("https://nexus.example.org"), DATA_BUDGET_DEFAULT,
                 );
                 let serving = tokio::spawn(serve::serve(listener, shell, false));
@@ -2006,7 +2016,7 @@ fn no_temp_server_child() {
     assert!(address.ip().is_loopback());
     let mut fixture = Fixture {
         root: PathBuf::from(root), address, _lease: None, child_listen: address,
-        child: None, clock_server: None, budget: None, recap_allowance: None,
+        child: None, clock_server: None, budget: None, recap_allowance: None, without_choices: false,
     };
     fixture.start_clock_on(address);
     loop {
@@ -2904,5 +2914,338 @@ mod recap_choice {
         let error = Data::open_with(&root, 3000, ten).err().unwrap();
         assert!(error.contains("newer Nexus server"), "{error}");
         assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
+    }
+
+    /// A2-CORE: core's own client, as both apps drive it, against this tree's real server: its
+    /// reads, presses, views and the journal form it decides. The test plays only the app's
+    /// part: it records each play in the form core decides, keeps the switch file as the app
+    /// does, and hands core the rows it asks for.
+    mod core_client {
+        use super::*;
+        use nexus_core::nexus::account::NexusOrigin;
+        use nexus_core::nexus::client::{
+            AnswerBody, App, Ask, Client, Do, Given, Happened, JournalDo, Kept, Look, Method, Press, Random,
+            RecapChoiceView, RecapInput, RecapJournalDo, RecapPress, Typed,
+        };
+        use nexus_core::nexus::events::recap::{self as form, RecapForm, Recording, RecordingForm, Switch};
+
+        const ADDRESS: &str = "nexus.example.org";
+
+        /// One device running core, and what its journals hold not yet settled.
+        struct Device<'a> {
+            fixture: &'a Fixture,
+            client: Client,
+            switch: Option<Switch>,
+            legacy: Vec<Placed>,
+            recap: Vec<form::Row>,
+            /// Every path core called, in order, with the choice it carried.
+            called: Vec<(String, Option<String>)>,
+            next: u64,
+            /// The line's clock, as the apps hand it in (moved on by hand to pass core's pacing).
+            line: u64,
+        }
+
+        fn now_ms() -> u64 {
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+        }
+
+        fn given() -> Given {
+            Given { now_ms: now_ms(), local_offset_minutes: 600, random: Some(Random::new([0x5a; 32])) }
+        }
+
+        impl<'a> Device<'a> {
+            /// Signed in through core with the account's password.
+            fn signed_in(fixture: &'a Fixture) -> Self {
+                let app = App { version: Version::parse("0.41.0").unwrap(), kind: DeviceKind::Pc, device_name: Name::new("Test PC").unwrap() };
+                let mut client = Client::default();
+                let line = 1_000_000;
+                let start = client.start_with_line_at(app, Kept::default(), line, &given()).things;
+                let mut device = Device { fixture, client, switch: None, legacy: Vec::new(), recap: Vec::new(), called: Vec::new(), next: 1, line };
+                device.drive(start);
+                device.happen(Happened::Recap(RecapInput::Enable));
+                device.happen(Happened::Pressed(Press::SignIn {
+                    address: ADDRESS.into(), email: EMAIL.into(), password: Typed::new(PASSWORD), look: Look::default(),
+                }));
+                assert!(device.client.app_session().is_some(), "signed in through core: {:?}", device.called);
+                device
+            }
+
+            fn happen(&mut self, event: Happened) {
+                let out = self.client.happened_with_line(event, self.line, &given()).things;
+                self.drive(out);
+            }
+
+            /// As the apps drive it, `ms` later on the line's clock.
+            fn after(&mut self, ms: u64, event: Happened) {
+                self.line += ms;
+                self.happen(event);
+            }
+
+            /// Every call core asks is made to the server and its answer handed back; every read
+            /// of a journal is answered from what this device holds; until nothing more is asked.
+            fn drive(&mut self, first: Vec<Do>) {
+                let mut things = first;
+                for _ in 0..200 {
+                    let mut next = Vec::new();
+                    for thing in std::mem::take(&mut things) {
+                        match thing {
+                            Do::Ask(ask) => {
+                                if !self.client.waits_for(ask.id) { continue; }
+                                let (status, body) = self.call(&ask);
+                                next.push(Happened::Answered { ask: ask.id, status, body: AnswerBody::new(body) });
+                            }
+                            Do::Journal(JournalDo::ReadEvents { read, account, life, from_sequence, .. }) => {
+                                let events = self.legacy.iter().filter(|row| row.sequence() >= from_sequence).cloned().collect();
+                                next.push(Happened::EventsRead { read, account, life, events });
+                            }
+                            Do::Journal(JournalDo::Taken { ids, .. } | JournalDo::Refused { ids, .. }) => {
+                                self.legacy.retain(|row| !ids.contains(&row.record().id()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    for effect in self.client.take_recap_journal() {
+                        match effect {
+                            RecapJournalDo::Read { read, account, life, from_sequence, .. } => {
+                                let rows = self.recap.iter().filter(|row| row.sequence() >= from_sequence).cloned().collect();
+                                next.push(Happened::Recap(RecapInput::Read { read, account, life, rows }));
+                            }
+                            RecapJournalDo::Taken { ids, .. } | RecapJournalDo::Refused { ids, .. } => {
+                                self.recap.retain(|row| !ids.contains(&row.id()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if next.is_empty() { return; }
+                    for event in next {
+                        things.extend(self.client.happened_with_line(event, self.line, &given()).things);
+                    }
+                }
+                panic!("core kept asking: a loop");
+            }
+
+            fn call(&mut self, ask: &Ask) -> (u16, Vec<u8>) {
+                let origin = NexusOrigin::typed(ADDRESS).unwrap().origin().to_string();
+                let path = ask.url.strip_prefix(origin.as_str()).expect("a call to the session's server").to_owned();
+                let body = ask.body.as_ref().map(|body| body.expose().as_bytes().to_vec()).unwrap_or_default();
+                let choice = (path == form::CHOICE_PATH).then(|| serde_json::from_slice::<serde_json::Value>(&body).unwrap()["choice"].as_str().map(str::to_owned)).flatten();
+                self.called.push((path.clone(), choice));
+                let mut socket = TcpStream::connect(self.fixture.address).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let method = match ask.method { Method::Get => "GET", Method::Post => "POST" };
+                write!(socket, "{method} {path} HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\n").unwrap();
+                if !body.is_empty() {
+                    write!(socket, "Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()).unwrap();
+                }
+                if let Some(authorization) = &ask.authorization {
+                    write!(socket, "Authorization: {}\r\n", authorization.expose()).unwrap();
+                }
+                write!(socket, "Connection: close\r\n\r\n").unwrap();
+                socket.write_all(&body).unwrap();
+                response(socket)
+            }
+
+            fn view(&self) -> RecapChoiceView {
+                self.client.recap_choice().expect("a server that takes choices")
+            }
+
+            fn press(&mut self, press: RecapPress) {
+                self.happen(Happened::Recap(RecapInput::Choose(press)));
+            }
+
+            /// The choices core sent, in order.
+            fn chosen(&self) -> Vec<String> {
+                self.called.iter().filter_map(|(_, choice)| choice.clone()).collect()
+            }
+
+            /// A play, recorded in the form core decides (as the app's journal does) and handed
+            /// to core to send: its number and whether it went in the recap form.
+            fn play(&mut self) -> (u64, bool) {
+                let played = self.record();
+                self.tell_waiting();
+                played
+            }
+
+            /// A play recorded in the form core decides, not yet handed to core (as with no
+            /// connection): its number and whether it went in the recap form.
+            fn record(&mut self) -> (u64, bool) {
+                let n = self.next;
+                self.next += 1;
+                let status = self.client.recap_status().expect("recap recording enabled");
+                let state = self.client.recap_choice().map_or(RecapForm::AsKept, |view| view.form);
+                let decided = form::recording_form_now(status.life, self.switch, status.confirmed, state);
+                if decided.remove_switch { self.switch = None; }
+                let in_recap = match decided.form {
+                    RecordingForm::Legacy => false,
+                    RecordingForm::InstallSwitch(switch) => { self.switch = Some(switch); true }
+                    RecordingForm::Recap => true,
+                };
+                let placed = start(n, now_ms(), 0);
+                if in_recap {
+                    self.recap.push(form::Row::read(&placed.line().unwrap()).unwrap());
+                } else {
+                    self.legacy.push(placed);
+                }
+                (n, in_recap)
+            }
+
+            /// Both journals tell core what is waiting, as the app's writer does.
+            fn tell_waiting(&mut self) {
+                let status = self.client.recap_status().expect("recap recording enabled");
+                let (account, life) = (status.account, status.life);
+                let n = self.next;
+                let first = |sequences: &mut dyn Iterator<Item = u64>| sequences.min().unwrap_or(n);
+                let legacy_from = first(&mut self.legacy.iter().map(Placed::sequence));
+                self.happen(Happened::EventsWaiting { account, life, pending: self.legacy.len() as u64, from_sequence: legacy_from });
+                let recap_from = first(&mut self.recap.iter().map(form::Row::sequence));
+                self.happen(Happened::Recap(RecapInput::Waiting { account, life, pending: self.recap.len() as u64, from_sequence: recap_from }));
+            }
+
+            /// Nothing of either journal is left unsettled.
+            fn all_settled(&self) -> bool {
+                self.legacy.is_empty() && self.recap.is_empty()
+            }
+        }
+
+        /// The account set up, its password set on another device, and the server running.
+        fn server(name: &str) -> Fixture {
+            let mut fixture = Fixture::new(name);
+            let code = fixture.set_up();
+            fixture.start();
+            fixture.sign_in(with_code(code), 1);
+            fixture
+        }
+
+        /// not_told, then OK: the notice is wanted until the server's answer, and a play after
+        /// it goes in the recap form and is kept whole.
+        #[test]
+        fn core_on_a_new_account_records_the_recap_form_after_ok() {
+            let fixture = server("a2-core-ok");
+            let mut device = Device::signed_in(&fixture);
+            let view = device.view();
+            assert_eq!((view.recording, view.notice_wanted, view.form), (Some(Recording::NotTold), true, RecapForm::Old));
+            assert!(!device.called.iter().any(|(path, _)| path.ends_with("/recap/notice")), "the old notice is not read");
+            let (before, in_recap) = device.play();
+            assert!(!in_recap, "nothing in the recap form before OK");
+            device.press(RecapPress::Ok);
+            assert_eq!(device.chosen(), ["shown"]);
+            let view = device.view();
+            assert_eq!((view.recording, view.notice_wanted, view.form, view.line), (Some(Recording::On), false, RecapForm::Recap, None));
+            let (after, in_recap) = device.play();
+            assert!(in_recap, "a play after OK goes in the recap form");
+            assert!(device.all_settled(), "both plays taken");
+            assert!(!stored(&fixture, before).0, "the play before OK in the old form only");
+            assert!(stored(&fixture, after).0, "the play after OK kept whole");
+            assert!(facts(&fixture).0.is_some() && facts(&fixture).3.is_none(), "told, never an Accept");
+        }
+
+        /// not_told, then Switch off: nothing goes in the recap form, and a play is kept in the
+        /// old form only.
+        #[test]
+        fn core_switched_off_from_the_notice_keeps_the_old_form_only() {
+            let fixture = server("a2-core-off");
+            let mut device = Device::signed_in(&fixture);
+            assert!(device.view().notice_wanted);
+            device.press(RecapPress::SwitchOff);
+            assert_eq!(device.chosen(), ["off"]);
+            let view = device.view();
+            assert_eq!((view.recording, view.notice_wanted, view.switch_on, view.form, view.comparisons),
+                (Some(Recording::Off), false, Some(false), RecapForm::Old, None));
+            let (n, in_recap) = device.play();
+            assert!(!in_recap && device.switch.is_none());
+            assert!(device.all_settled());
+            assert_eq!((stored(&fixture, n).0, stored(&fixture, n).1), (false, false), "the old form only");
+            assert_eq!(count(&fixture, "listening_events"), 1);
+        }
+
+        /// on, off, on with a play in each stretch: recap form, old form (the switch removed),
+        /// recap form again (the switch installed again), all settled with nothing left.
+        #[test]
+        fn core_on_off_on_records_each_stretch_in_its_form() {
+            let fixture = server("a2-core-on-off-on");
+            let mut device = Device::signed_in(&fixture);
+            device.press(RecapPress::Ok);
+            let (first, in_recap) = device.play();
+            assert!(in_recap && device.switch.is_some());
+            device.press(RecapPress::SwitchOff);
+            assert_eq!(device.view().switch_on, Some(false));
+            let (second, in_recap) = device.play();
+            assert!(!in_recap && device.switch.is_none(), "off: the old form, the switch removed");
+            device.press(RecapPress::SwitchOn);
+            assert_eq!((device.view().switch_on, device.view().recording), (Some(true), Some(Recording::On)));
+            let (third, in_recap) = device.play();
+            assert!(in_recap && device.switch.is_some());
+            assert_eq!(device.chosen(), ["shown", "off", "on"]);
+            assert!(device.all_settled(), "nothing left to send");
+            assert_eq!((stored(&fixture, first).0, stored(&fixture, second).0, stored(&fixture, third).0), (true, false, true));
+        }
+
+        /// A device that still thinks `on` after another device switched off: its recap rows
+        /// inside the off window are stripped or refused and dropped, nothing is left to send,
+        /// and it learns the state at its next read.
+        #[test]
+        fn core_on_a_second_device_ends_with_nothing_left_after_another_switched_off() {
+            let fixture = server("a2-core-second");
+            let mut device = Device::signed_in(&fixture);
+            device.press(RecapPress::Ok);
+            let (before, _) = device.play();
+            // The other device (the fixture's own sign-in) switches recording off.
+            let (who, stamp) = fixture.sign_in(with_password(), 1);
+            assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))).0, "off");
+            assert_eq!(device.view().switch_on, Some(true), "not known here yet");
+            let (inside, in_recap) = device.play();
+            assert!(in_recap, "still on here");
+            assert!(device.all_settled(), "taken stripped, nothing held");
+            assert_eq!((stored(&fixture, inside).0, stored(&fixture, inside).1), (false, false), "stored short, as the old form");
+            assert!(stored(&fixture, before).0);
+            device.after(20_000, Happened::Recap(RecapInput::Wanted));
+            assert_eq!((device.view().switch_on, device.view().form), (Some(false), RecapForm::Old), "learnt at the next read");
+        }
+
+        /// Switched off with a play of the recap form still waiting (recorded while on, not yet
+        /// sent): it still goes, is kept whole (it is before the off window), and nothing is
+        /// left to send.
+        #[test]
+        fn core_switched_off_still_sends_what_was_recorded_while_on() {
+            let fixture = server("a2-core-waiting");
+            let mut device = Device::signed_in(&fixture);
+            device.press(RecapPress::Ok);
+            let (waiting, in_recap) = device.record();
+            assert!(in_recap);
+            device.press(RecapPress::SwitchOff);
+            assert_eq!(device.view().form, RecapForm::Old);
+            device.tell_waiting();
+            assert!(device.all_settled(), "sent while off, nothing left");
+            assert!(stored(&fixture, waiting).0, "recorded while on: kept whole");
+            let (after, in_recap) = device.play();
+            assert!(!in_recap && device.all_settled());
+            assert!(!stored(&fixture, after).0);
+        }
+
+        /// A server without the choice capability: core sends it nothing new, offers the old
+        /// notice and records as before.
+        #[test]
+        fn core_against_a_server_without_choices_sends_nothing_new() {
+            let mut fixture = Fixture::new("a2-core-old");
+            fixture.without_choices = true;
+            let code = fixture.set_up();
+            fixture.start_with_clock();
+            fixture.sign_in(with_code(code), 1);
+            let mut device = Device::signed_in(&fixture);
+            assert!(device.client.recap_choice().is_none());
+            let status = device.client.recap_status().unwrap();
+            assert!(status.notice.is_some() && !status.confirmed, "the old notice, as before");
+            for each in [RecapPress::Ok, RecapPress::SwitchOff, RecapPress::SwitchOn, RecapPress::LeaveComparisons,
+                RecapPress::RejoinComparisons, RecapPress::Closed]
+            {
+                device.press(each);
+            }
+            let (n, in_recap) = device.play();
+            assert!(!in_recap);
+            assert!(device.all_settled());
+            assert!(!stored(&fixture, n).0);
+            assert!(!device.called.iter().any(|(path, _)| path == form::CHOICE_PATH), "no choice call: {:?}", device.called);
+            assert!(device.called.iter().any(|(path, _)| path.ends_with("/recap/notice")), "the notice read as before");
+        }
     }
 }

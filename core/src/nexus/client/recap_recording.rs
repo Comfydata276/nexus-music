@@ -1130,7 +1130,11 @@ impl Client {
             switch_on: recording.map(|_| recorded),
             comparisons: recorded.then_some(in_comparisons),
             line: (live.recap.not_saved == Some(scope)).then_some(words::RECAP_NOT_SAVED),
-            unknown_line: recording.is_none().then_some(status.row_words),
+            unknown_line: recording.is_none().then_some(match status.row {
+                RecapRow::Checking => words::RECAP_STATE_CHECKING,
+                RecapRow::Offline => words::RECAP_STATE_OFFLINE,
+                row => row.words(),
+            }),
             words: RecapWords::WORDS,
         })
     }

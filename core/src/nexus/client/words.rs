@@ -52,6 +52,10 @@ pub const RECAP_RECORDING_OFF: &str = "Off";
 pub const RECAP_RECORDING_LINE: &str = "Off stops the detailed record for your yearly recap. Your plays still count in Your stats, and what was already recorded is kept until you use Delete my listening data.";
 /// A2: Settings, About: the comparisons switch, shown only while recording is on.
 pub const RECAP_COMPARISONS_ROW: &str = "Include me in comparisons";
+/// A2: under the recording switch while its state is not known yet: being read, or Offline
+/// mode on (otherwise the recap row's own words for why).
+pub const RECAP_STATE_CHECKING: &str = "Checking…";
+pub const RECAP_STATE_OFFLINE: &str = "Offline mode is on. Turn it off to change this.";
 /// A2: while a press's call is out.
 pub const RECAP_SAVING: &str = "Saving…";
 /// A2: a press whose call failed (no connection, a refusal, no answer): nothing changed.
