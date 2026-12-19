@@ -1,11 +1,16 @@
 //! Render the account's recorded listening using the sidebar page layout.
+//! Every figure, section order, row wording, and library match is decided in `nexus-core`;
+//! this file only passes library candidates to core and places the returned [`StatsView`].
 
-use nexus_core::nexus::events::lookback::{self, Lookback, StatsData};
-use nexus_core::nexus::events::stats::{self, Overview};
+use nexus_core::nexus::events::lookback::{
+    self, AlbumCandidate, ArtistCandidate, LibraryCandidates, PlaylistCandidate, StatsData,
+    StatsSectionKind,
+};
+use nexus_core::nexus::events::stats;
 
 use super::{CardData, Kind, PageData, ShelfData};
 use crate::search::Library;
-use crate::subsonic::{Playlist, Song};
+use crate::subsonic::Playlist;
 
 pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
     let filters = if period >= stats::ALL { stats::filters(first, &crate::local_time::now()) } else { Vec::new() };
@@ -14,179 +19,152 @@ pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
 }
 
 pub(in crate::pages) fn project(period: usize, data: &StatsData, library: Option<&Library>, playlists: &[Playlist]) -> PageData {
-    match data {
-        StatsData::Overview(overview) => project_overview(period, overview, library, playlists),
-        StatsData::Lookback { answer, first_heard } => project_lookback(period, answer, first_heard.as_ref(), library, playlists),
+    let artist_candidates: Vec<ArtistCandidate<'_>> = library
+        .map(|lib| lib.artists.iter().map(|c| ArtistCandidate { id: &c.id, name: &c.title }).collect())
+        .unwrap_or_default();
+    let album_candidates: Vec<AlbumCandidate<'_>> = library
+        .map(|lib| lib.albums.iter().map(|c| AlbumCandidate { id: &c.id, title: &c.title, artist: &c.subtitle }).collect())
+        .unwrap_or_default();
+    let playlist_candidates: Vec<PlaylistCandidate<'_>> = playlists
+        .iter()
+        .map(|p| PlaylistCandidate { id: &p.id, name: &p.name })
+        .collect();
+    let candidates = LibraryCandidates {
+        artists: &artist_candidates,
+        albums: &album_candidates,
+        playlists: &playlist_candidates,
+    };
+    let view = lookback::project_stats(period, data, &candidates);
+    let blank = blank(period, view.first_ms);
+    if !view.empty.is_empty() {
+        return PageData { empty: view.empty, ..blank };
     }
-}
 
-fn project_lookback(
-    period: usize, answer: &Lookback, first_heard: Option<&lookback::FirstPlay>, library: Option<&Library>, playlists: &[Playlist],
-) -> PageData {
-    let blank = blank(period, answer.first_ms);
-    if answer.starts == 0 {
-        return PageData { empty: stats::empty(period).into(), ..blank };
+    let artist_cover = |id: Option<&str>| -> String {
+        id.and_then(|id| library?.artists.iter().find(|c| c.id == id))
+            .map_or_else(String::new, |c| c.cover.clone())
+    };
+    let album_cover = |id: Option<&str>| -> String {
+        id.and_then(|id| library?.albums.iter().find(|c| c.id == id))
+            .map_or_else(String::new, |c| c.cover.clone())
+    };
+    let playlist_cover = |id: Option<&str>| -> String {
+        id.and_then(|id| playlists.iter().find(|p| p.id == id))
+            .map_or_else(String::new, |p| p.cover_art.clone())
+    };
+
+    let mut lead = Vec::new();
+    let mut shelves = Vec::new();
+    let mut songs = Vec::new();
+    let mut song_notes = Vec::new();
+    let mut tracks_title = String::new();
+
+    for section in view.sections {
+        match section.kind {
+            StatsSectionKind::Artists => {
+                let cards = section.rows.into_iter().map(|row| {
+                    let cover = artist_cover(row.open_id.as_deref());
+                    CardData {
+                        kind: Kind::Artist,
+                        title: row.title,
+                        subtitle: row.subtitle,
+                        id: row.open_id.unwrap_or_default(),
+                        cover,
+                    }
+                }).collect();
+                lead.push(ShelfData { title: section.title, cards, ..Default::default() });
+            }
+            StatsSectionKind::Songs => {
+                tracks_title = section.title;
+                for row in section.rows {
+                    let known = library.and_then(|lib| lib.songs.iter().find(|s| s.id == row.key));
+                    let mut song = known.cloned().unwrap_or_default();
+                    song.title = row.title;
+                    song.album = row.album;
+                    song.artist = row.artist.clone();
+                    song.display_artist = row.artist;
+                    songs.push(song);
+                    song_notes.push(row.count_label);
+                }
+            }
+            StatsSectionKind::Albums => {
+                let cards = section.rows.into_iter().map(|row| {
+                    let cover = album_cover(row.open_id.as_deref());
+                    CardData {
+                        kind: Kind::Album,
+                        title: row.title,
+                        subtitle: row.subtitle,
+                        id: row.open_id.unwrap_or_default(),
+                        cover,
+                    }
+                }).collect();
+                shelves.push(ShelfData { title: section.title, cards, ..Default::default() });
+            }
+            StatsSectionKind::Playlists => {
+                let cards = section.rows.into_iter().map(|row| {
+                    let cover = playlist_cover(row.open_id.as_deref());
+                    CardData {
+                        kind: Kind::Playlist,
+                        title: row.title,
+                        subtitle: row.subtitle,
+                        id: row.open_id.unwrap_or_default(),
+                        cover,
+                    }
+                }).collect();
+                shelves.push(ShelfData { title: section.title, cards, ..Default::default() });
+            }
+            StatsSectionKind::Genres => {
+                let cards = section.rows.into_iter().map(|row| CardData {
+                    kind: Kind::Genre,
+                    title: row.title,
+                    subtitle: row.subtitle,
+                    id: row.open_id.unwrap_or_default(),
+                    cover: String::new(),
+                }).collect();
+                shelves.push(ShelfData { title: section.title, cards, ..Default::default() });
+            }
+        }
     }
 
-    let artists = answer.artists.iter().map(|row| {
-        let known = library.and_then(|library| {
-            (!row.key.is_empty())
-                .then(|| library.artists.iter().find(|card| card.id == row.key))
-                .flatten()
-                .or_else(|| unique(library.artists.iter().filter(|card| card.title == row.name)))
-        });
-        CardData {
-            kind: Kind::Artist, title: row.name.clone(), subtitle: stats::starts(row.plays),
-            id: known.map_or_else(String::new, |card| card.id.clone()),
-            cover: known.map_or_else(String::new, |card| card.cover.clone()),
-        }
-    }).collect();
-    let albums = answer.albums.iter().map(|row| {
-        let known = library.and_then(|library| {
-            (!row.key.is_empty())
-                .then(|| library.albums.iter().find(|card| card.id == row.key))
-                .flatten()
-                .or_else(|| unique(library.albums.iter().filter(|card| card.title == row.name && card.subtitle == row.detail)))
-        });
-        CardData {
-            kind: Kind::Album, title: row.name.clone(),
-            subtitle: if row.detail.is_empty() { stats::starts(row.plays) } else { format!("{} • {}", stats::starts(row.plays), row.detail) },
-            id: known.map_or_else(String::new, |card| card.id.clone()),
-            cover: known.map_or_else(String::new, |card| card.cover.clone()),
-        }
-    }).collect();
-    let lists = answer.playlists.iter().map(|row| {
-        let known = playlists.iter().find(|list| list.id == row.key);
-        let title = known.map_or_else(
-            || if row.name.is_empty() { stats::UNNAMED_PLAYLIST.into() } else { row.name.clone() },
-            |list| list.name.clone(),
-        );
-        CardData {
-            kind: Kind::Playlist, subtitle: stats::starts(row.plays), title,
-            id: known.map_or_else(String::new, |list| list.id.clone()),
-            cover: known.map_or_else(String::new, |list| list.cover_art.clone()),
-        }
-    }).collect();
-    let genres = answer.genres.iter().map(|row| CardData {
-        kind: Kind::Genre, title: row.name.clone(), subtitle: stats::starts(row.plays),
-        id: row.name.clone(), cover: String::new(),
-    }).collect();
-    let songs = answer.songs.iter().map(|row| {
-        let known = library.and_then(|library| library.songs.iter().find(|song| song.id == row.key));
-        let mut song = known.cloned().unwrap_or_default();
-        song.title.clone_from(&row.name);
-        song.album.clone_from(&row.album);
-        song.artist.clone_from(&row.detail);
-        song.display_artist.clone_from(&row.detail);
-        song
-    }).collect::<Vec<Song>>();
+    let (stats_note, stats_first_lead, stats_first_title, stats_first_artist, stats_first_time) =
+        match view.first_song {
+            Some(first) => (
+                first.text,
+                format!("{}: ", first.lead),
+                first.title,
+                if first.artist.is_empty() { String::new() } else { format!(" by {}", first.artist) },
+                format!(", {}", first.time),
+            ),
+            None => (String::new(), String::new(), String::new(), String::new(), String::new()),
+        };
 
-    let shelf = |title: &str, cards: Vec<CardData>| (!cards.is_empty()).then(|| ShelfData {
-        title: title.into(), cards, ..Default::default()
-    });
     PageData {
-        stats: answer.figures(),
-        stats_note: first_heard.map_or_else(String::new, |first| lookback::first_song_line(period, first)),
-        about: stats::ABOUT.into(),
-        notice: String::new(),
-        lead: shelf(stats::TOP_ARTISTS_TITLE, artists).into_iter().collect(),
+        stats: view.figures,
+        stats_note,
+        stats_first_lead,
+        stats_first_title,
+        stats_first_artist,
+        stats_first_time,
+        about: view.about,
+        notice: view.notice,
+        lead,
         songs,
-        song_notes: answer.songs.iter().map(|row| stats::starts(row.plays)).collect(),
-        tracks_title: stats::TOP_SONGS_TITLE.into(),
+        song_notes,
+        tracks_title: if tracks_title.is_empty() { stats::TOP_SONGS_TITLE.into() } else { tracks_title },
         show_album: true,
         show_cover: true,
         show_number: true,
-        shelves: [
-            shelf(stats::TOP_ALBUMS_TITLE, albums),
-            shelf(stats::TOP_PLAYLISTS_TITLE, lists),
-            shelf(stats::TOP_GENRES_TITLE, genres),
-        ].into_iter().flatten().collect(),
+        shelves,
         context: stats::TOP_SONGS_TITLE.into(),
         ..blank
     }
-}
-
-fn project_overview(period: usize, overview: &Overview, library: Option<&Library>, playlists: &[Playlist]) -> PageData {
-    let blank = blank(period, overview.first_ms);
-    if overview.starts == 0 {
-        return PageData { empty: stats::empty(period).into(), ..blank };
-    }
-
-    let artists = overview.artists.iter().map(|row| {
-        let known = library.and_then(|library| unique(library.artists.iter().filter(|card| card.title == row.name)));
-        CardData {
-            kind: Kind::Artist, title: row.name.clone(), subtitle: stats::starts(row.starts),
-            id: known.map_or_else(String::new, |card| card.id.clone()),
-            cover: known.map_or_else(String::new, |card| card.cover.clone()),
-        }
-    }).collect();
-    let albums = overview.albums.iter().map(|row| {
-        let known = library.and_then(|library| unique(library.albums.iter().filter(|card| card.title == row.name && card.subtitle == row.detail)));
-        CardData {
-            kind: Kind::Album, title: row.name.clone(),
-            subtitle: if row.detail.is_empty() { stats::starts(row.starts) } else { format!("{} • {}", stats::starts(row.starts), row.detail) },
-            id: known.map_or_else(String::new, |card| card.id.clone()),
-            cover: known.map_or_else(String::new, |card| card.cover.clone()),
-        }
-    }).collect();
-    let lists = overview.playlists.iter().map(|row| {
-        let known = playlists.iter().find(|list| list.id == row.key);
-        CardData {
-            kind: Kind::Playlist, subtitle: stats::starts(row.starts),
-            title: known.map_or_else(|| stats::UNNAMED_PLAYLIST.into(), |list| list.name.clone()),
-            id: known.map_or_else(String::new, |list| list.id.clone()),
-            cover: known.map_or_else(String::new, |list| list.cover_art.clone()),
-        }
-    }).collect();
-    // A genre opens by its name, as on the Genres page (one the library no longer has opens a
-    // page that says no albums are tagged with it).
-    let genres = overview.genres.iter().map(|row| CardData {
-        kind: Kind::Genre, title: row.name.clone(), subtitle: stats::starts(row.starts),
-        id: row.name.clone(), cover: String::new(),
-    }).collect();
-    let songs = overview.songs.iter().map(|row| {
-        let known = library.and_then(|library| library.songs.iter().find(|song| song.id == row.key));
-        let mut song = known.cloned().unwrap_or_default();
-        song.title.clone_from(&row.name);
-        song.album.clone_from(&row.album);
-        song.artist.clone_from(&row.detail);
-        song.display_artist.clone_from(&row.detail);
-        song
-    }).collect::<Vec<Song>>();
-
-    let shelf = |title: &str, cards: Vec<CardData>| (!cards.is_empty()).then(|| ShelfData {
-        title: title.into(), cards, ..Default::default()
-    });
-    PageData {
-        stats: overview.figures(),
-        about: stats::ABOUT.into(),
-        notice: if overview.partial { stats::partial() } else { String::new() },
-        lead: shelf(stats::TOP_ARTISTS_TITLE, artists).into_iter().collect(),
-        songs,
-        song_notes: overview.songs.iter().map(|row| stats::starts(row.starts)).collect(),
-        tracks_title: stats::TOP_SONGS_TITLE.into(),
-        show_album: true,
-        show_cover: true,
-        show_number: true,
-        shelves: [
-            shelf(stats::TOP_ALBUMS_TITLE, albums),
-            shelf(stats::TOP_PLAYLISTS_TITLE, lists),
-            shelf(stats::TOP_GENRES_TITLE, genres),
-        ].into_iter().flatten().collect(),
-        context: stats::TOP_SONGS_TITLE.into(),
-        ..blank
-    }
-}
-
-fn unique<'a, T>(mut rows: impl Iterator<Item = &'a T>) -> Option<&'a T> {
-    let first = rows.next()?;
-    rows.next().is_none().then_some(first)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stats::Rank;
+    use lookback::Lookback;
+    use stats::{Overview, Rank};
 
     #[test]
     fn recorded_rows_stay_visible_without_the_music_library_or_a_playlist_name() {

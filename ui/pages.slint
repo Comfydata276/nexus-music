@@ -1249,16 +1249,42 @@ export component StackPage inherits Rectangle {
                 }
             }
 
-            if View.stats-note != "": VerticalLayout {
+            if View.stats-first-lead != "": HorizontalLayout {
                 padding-left: Theme.page-pad;
                 padding-right: Theme.page-pad;
                 padding-top: 2px;
                 padding-bottom: 10px;
+                spacing: 0px;
                 Text {
-                    text: View.stats-note;
+                    text: View.stats-first-lead;
                     color: Theme.muted;
                     font-size: 13px;
-                    wrap: word-wrap;
+                    horizontal-stretch: 0;
+                }
+                Text {
+                    text: View.stats-first-title;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-stretch: 0;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if View.stats-first-artist != "": Text {
+                    text: View.stats-first-artist;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-stretch: 0;
+                    min-width: min(self.preferred-width, 120px);
+                    overflow: elide;
+                }
+                Text {
+                    text: View.stats-first-time;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    horizontal-stretch: 0;
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
                 }
             }
 

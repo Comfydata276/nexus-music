@@ -4208,6 +4208,10 @@ impl Controller {
             view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
         }
         view.set_stats_note(data.stats_note.as_str().into());
+        view.set_stats_first_lead(data.stats_first_lead.as_str().into());
+        view.set_stats_first_title(data.stats_first_title.as_str().into());
+        view.set_stats_first_artist(data.stats_first_artist.as_str().into());
+        view.set_stats_first_time(data.stats_first_time.as_str().into());
         view.set_tracks_route(data.tracks_route.as_str().into());
         view.set_tracks_action(data.tracks_action.as_str().into());
         view.set_offers_route(data.offers_route.as_str().into());

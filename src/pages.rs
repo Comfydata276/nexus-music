@@ -200,6 +200,14 @@ pub struct PageData {
     pub stats: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stats_note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stats_first_lead: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stats_first_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stats_first_artist: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stats_first_time: String,
     pub about: String,
     pub cover: String,
     pub cover_round: bool,

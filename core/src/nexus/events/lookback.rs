@@ -916,44 +916,36 @@ pub fn query_for_period<T: TimeZone>(period: usize, now: &DateTime<T>, rule: Cou
     Query { from_date, through_date, rule, fallback_offset_min: offset_min }
 }
 
-fn grouped(number: u64) -> String {
-    let digits = number.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (position, digit) in digits.chars().enumerate() {
-        if position > 0 && (digits.len() - position) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
 impl Lookback {
     /// Six summary figures for "Your stats": minutes/hours listened, song starts,
     /// different songs, artists (by credit), albums, and playlists.
     pub fn figures(&self) -> Vec<(String, String)> {
-        fn figure(n: u64, one: &str, many: &str) -> (String, String) {
-            (grouped(n), if n == 1 { one } else { many }.into())
-        }
-        let minutes = self.heard_ms / 60_000;
-        vec![
-            if minutes >= 6_000 {
-                figure(minutes / 60, "hour listened", "hours listened")
-            } else {
-                figure(minutes, "minute listened", "minutes listened")
-            },
-            figure(self.starts, "song start", "song starts"),
-            figure(self.unique_songs, "different song", "different songs"),
-            figure(self.unique_artists, "artist", "artists"),
-            figure(self.unique_albums, "album", "albums"),
-            figure(self.unique_playlists, "playlist", "playlists"),
-        ]
+        let mut out = super::stats::base_figures(
+            self.heard_ms,
+            self.starts,
+            self.unique_songs,
+            self.unique_artists,
+        );
+        out.push(super::stats::figure(self.unique_albums, "album", "albums"));
+        out.push(super::stats::figure(self.unique_playlists, "playlist", "playlists"));
+        out
     }
 }
 
-/// Plain-English line naming the first song heard for 30+ seconds in the period, in Windows' voice.
-pub fn first_song_line(period: usize, first: &FirstPlay) -> String {
-    let prefix = match period {
+/// Structured parts of the first-song line so an app can elide a long title while keeping
+/// the lead-in, artist, and time intact (and still read the assembled `text` sentence).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FirstSongLine {
+    pub lead: String,
+    pub title: String,
+    pub artist: String,
+    pub time: String,
+    pub text: String,
+}
+
+/// Build the first-song line in parts, inserting "about" before the time when `local_estimated`.
+pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
+    let lead = match period {
         0 => "First song today".to_owned(),
         1 => "First song this week".to_owned(),
         2 => "First song this month".to_owned(),
@@ -964,11 +956,11 @@ pub fn first_song_line(period: usize, first: &FirstPlay) -> String {
         1000..=9999 => format!("First song in {period}"),
         _ => "First song in this period".to_owned(),
     };
-    let song = match (first.title.is_empty(), first.artist.is_empty()) {
-        (false, false) => format!("{} by {}", first.title, first.artist),
-        (false, true) => first.title.clone(),
-        (true, false) => first.artist.clone(),
-        (true, true) => "Unknown song".to_owned(),
+    let (title, artist) = match (first.title.is_empty(), first.artist.is_empty()) {
+        (false, false) => (first.title.clone(), first.artist.clone()),
+        (false, true) => (first.title.clone(), String::new()),
+        (true, false) => (first.artist.clone(), String::new()),
+        (true, true) => ("Unknown song".to_owned(), String::new()),
     };
     let (h12, meridiem) = match first.local_hour {
         0 => (12, "am"),
@@ -976,40 +968,343 @@ pub fn first_song_line(period: usize, first: &FirstPlay) -> String {
         12 => (12, "pm"),
         h => (h - 12, "pm"),
     };
-    let time = format!("{h12}:{:02} {meridiem}", first.local_minute);
-    if period == 0 {
-        return format!("{prefix}: {song}, {time}");
-    }
-    let date = first.local_date.date();
-    let weekday = match date.weekday() {
-        chrono::Weekday::Mon => "Mon",
-        chrono::Weekday::Tue => "Tue",
-        chrono::Weekday::Wed => "Wed",
-        chrono::Weekday::Thu => "Thu",
-        chrono::Weekday::Fri => "Fri",
-        chrono::Weekday::Sat => "Sat",
-        chrono::Weekday::Sun => "Sun",
-    };
-    let month = match date.month() {
-        1 => "Jan",
-        2 => "Feb",
-        3 => "Mar",
-        4 => "Apr",
-        5 => "May",
-        6 => "Jun",
-        7 => "Jul",
-        8 => "Aug",
-        9 => "Sep",
-        10 => "Oct",
-        11 => "Nov",
-        _ => "Dec",
-    };
-    let include_year = matches!(period, super::stats::ALL | 4 | 5 | 6);
-    if include_year {
-        format!("{prefix}: {song}, {weekday} {} {month} {}, {time}", date.day(), date.year())
+    let clock = if first.local_estimated {
+        format!("about {h12}:{:02} {meridiem}", first.local_minute)
     } else {
-        format!("{prefix}: {song}, {weekday} {} {month}, {time}", date.day())
+        format!("{h12}:{:02} {meridiem}", first.local_minute)
+    };
+    let time = if period == 0 {
+        clock
+    } else {
+        let date = first.local_date.date();
+        let weekday = match date.weekday() {
+            chrono::Weekday::Mon => "Mon",
+            chrono::Weekday::Tue => "Tue",
+            chrono::Weekday::Wed => "Wed",
+            chrono::Weekday::Thu => "Thu",
+            chrono::Weekday::Fri => "Fri",
+            chrono::Weekday::Sat => "Sat",
+            chrono::Weekday::Sun => "Sun",
+        };
+        let month = match date.month() {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            _ => "Dec",
+        };
+        let include_year = matches!(period, super::stats::ALL | 4 | 5 | 6);
+        if include_year {
+            format!("{weekday} {} {month} {}, {clock}", date.day(), date.year())
+        } else {
+            format!("{weekday} {} {month}, {clock}", date.day())
+        }
+    };
+    let text = if artist.is_empty() {
+        format!("{lead}: {title}, {time}")
+    } else {
+        format!("{lead}: {title} by {artist}, {time}")
+    };
+    FirstSongLine { lead, title, artist, time, text }
+}
+
+/// Candidate artist in the local library passed by an app for id-first / unique-name matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtistCandidate<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
+/// Candidate album in the local library passed by an app for id-first / unique-name matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlbumCandidate<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+}
+
+/// Candidate live playlist passed by an app for id lookup and live-name resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaylistCandidate<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
+/// Library and playlist candidates supplied by an app to resolve ids and live playlist names.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LibraryCandidates<'a> {
+    pub artists: &'a [ArtistCandidate<'a>],
+    pub albums: &'a [AlbumCandidate<'a>],
+    pub playlists: &'a [PlaylistCandidate<'a>],
+}
+
+/// Core's exact, unique library matching rule: match by recorded `id` first when non-empty;
+/// otherwise match only if exactly one candidate satisfies `matches_name`.
+pub fn match_library_by_id_or_unique<'a, T>(
+    recorded_id: &str,
+    candidates: &'a [T],
+    id_of: impl Fn(&T) -> &str,
+    matches_name: impl Fn(&T) -> bool,
+) -> Option<&'a T> {
+    if !recorded_id.is_empty() {
+        if let Some(found) = candidates.iter().find(|c| id_of(c) == recorded_id) {
+            return Some(found);
+        }
     }
+    let mut matching = candidates.iter().filter(|c| matches_name(c));
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+/// Kind of one ordered section in [`StatsView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatsSectionKind {
+    Artists,
+    Songs,
+    Albums,
+    Playlists,
+    Genres,
+}
+
+/// One row in a [`StatsSection`] carrying final display words and resolved open id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsRow {
+    pub key: String,
+    pub open_id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub count_label: String,
+    pub artist: String,
+    pub album: String,
+}
+
+/// One ordered section in [`StatsView`] with its final heading and rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsSection {
+    pub kind: StatsSectionKind,
+    pub title: String,
+    pub rows: Vec<StatsRow>,
+}
+
+/// Final, decision-free view of "Your stats" for one period, shared by Windows and the phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StatsView {
+    pub first_ms: Option<u64>,
+    pub starts: u64,
+    pub empty: String,
+    pub figures: Vec<(String, String)>,
+    pub first_song: Option<FirstSongLine>,
+    pub about: String,
+    pub notice: String,
+    pub sections: Vec<StatsSection>,
+}
+
+fn album_subtitle(count: u64, artist: &str) -> String {
+    let starts = super::stats::starts(count);
+    if artist.is_empty() { starts } else { format!("{starts} • {artist}") }
+}
+
+fn song_subtitle(artist: &str, album: &str) -> String {
+    match (artist.is_empty(), album.is_empty()) {
+        (false, false) => format!("{artist} • {album}"),
+        (false, true) => artist.to_owned(),
+        (true, false) => album.to_owned(),
+        (true, true) => String::new(),
+    }
+}
+
+fn build_sections<'a>(
+    artists_in: impl Iterator<Item = (&'a str, &'a str, u64)>,
+    songs_in: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str, u64)>,
+    albums_in: impl Iterator<Item = (&'a str, &'a str, &'a str, u64)>,
+    playlists_in: impl Iterator<Item = (&'a str, &'a str, u64)>,
+    genres_in: impl Iterator<Item = (&'a str, u64)>,
+    candidates: &LibraryCandidates<'_>,
+) -> Vec<StatsSection> {
+    let artists: Vec<StatsRow> = artists_in
+        .map(|(key, name, count)| {
+            let matched = match_library_by_id_or_unique(
+                key,
+                candidates.artists,
+                |c| c.id,
+                |c| c.name == name,
+            );
+            let count_label = super::stats::starts(count);
+            StatsRow {
+                key: key.to_owned(),
+                open_id: matched.map(|c| c.id.to_owned()),
+                title: name.to_owned(),
+                subtitle: count_label.clone(),
+                count_label,
+                artist: String::new(),
+                album: String::new(),
+            }
+        })
+        .collect();
+    let songs: Vec<StatsRow> = songs_in
+        .map(|(key, title, artist, album, count)| StatsRow {
+            key: key.to_owned(),
+            open_id: (!key.is_empty()).then(|| key.to_owned()),
+            title: title.to_owned(),
+            subtitle: song_subtitle(artist, album),
+            count_label: super::stats::starts(count),
+            artist: artist.to_owned(),
+            album: album.to_owned(),
+        })
+        .collect();
+    let albums: Vec<StatsRow> = albums_in
+        .map(|(key, name, detail, count)| {
+            let matched = match_library_by_id_or_unique(
+                key,
+                candidates.albums,
+                |c| c.id,
+                |c| c.title == name && c.artist == detail,
+            );
+            StatsRow {
+                key: key.to_owned(),
+                open_id: matched.map(|c| c.id.to_owned()),
+                title: name.to_owned(),
+                subtitle: album_subtitle(count, detail),
+                count_label: super::stats::starts(count),
+                artist: detail.to_owned(),
+                album: String::new(),
+            }
+        })
+        .collect();
+    let playlists: Vec<StatsRow> = playlists_in
+        .map(|(key, copied_name, count)| {
+            let live = candidates.playlists.iter().find(|p| p.id == key);
+            let title = live.map_or_else(
+                || {
+                    if copied_name.is_empty() {
+                        super::stats::UNNAMED_PLAYLIST.to_owned()
+                    } else {
+                        copied_name.to_owned()
+                    }
+                },
+                |p| p.name.to_owned(),
+            );
+            let count_label = super::stats::starts(count);
+            StatsRow {
+                key: key.to_owned(),
+                open_id: live.map(|p| p.id.to_owned()),
+                title,
+                subtitle: count_label.clone(),
+                count_label,
+                artist: String::new(),
+                album: String::new(),
+            }
+        })
+        .collect();
+    let genres: Vec<StatsRow> = genres_in
+        .map(|(name, count)| {
+            let count_label = super::stats::starts(count);
+            StatsRow {
+                key: String::new(),
+                open_id: Some(name.to_owned()),
+                title: name.to_owned(),
+                subtitle: count_label.clone(),
+                count_label,
+                artist: String::new(),
+                album: String::new(),
+            }
+        })
+        .collect();
+
+    [
+        (StatsSectionKind::Artists, super::stats::TOP_ARTISTS_TITLE, artists),
+        (StatsSectionKind::Songs, super::stats::TOP_SONGS_TITLE, songs),
+        (StatsSectionKind::Albums, super::stats::TOP_ALBUMS_TITLE, albums),
+        (StatsSectionKind::Playlists, super::stats::TOP_PLAYLISTS_TITLE, playlists),
+        (StatsSectionKind::Genres, super::stats::TOP_GENRES_TITLE, genres),
+    ]
+    .into_iter()
+    .filter(|(_, _, rows)| !rows.is_empty())
+    .map(|(kind, title, rows)| StatsSection { kind, title: title.to_owned(), rows })
+    .collect()
+}
+
+/// Project [`StatsData`] and app-supplied [`LibraryCandidates`] into final display values.
+pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandidates<'_>) -> StatsView {
+    match data {
+        StatsData::Overview(ov) => {
+            if ov.starts == 0 {
+                return StatsView {
+                    first_ms: ov.first_ms,
+                    starts: 0,
+                    empty: super::stats::empty(period).to_owned(),
+                    figures: Vec::new(),
+                    first_song: None,
+                    about: String::new(),
+                    notice: String::new(),
+                    sections: Vec::new(),
+                };
+            }
+            let sections = build_sections(
+                ov.artists.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.starts)),
+                ov.songs.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.detail.as_str(), r.album.as_str(), r.starts)),
+                ov.albums.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.detail.as_str(), r.starts)),
+                ov.playlists.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.starts)),
+                ov.genres.iter().map(|r| (r.name.as_str(), r.starts)),
+                candidates,
+            );
+            StatsView {
+                first_ms: ov.first_ms,
+                starts: ov.starts,
+                empty: String::new(),
+                figures: ov.figures(),
+                first_song: None,
+                about: super::stats::ABOUT.to_owned(),
+                notice: if ov.partial { super::stats::partial() } else { String::new() },
+                sections,
+            }
+        }
+        StatsData::Lookback { answer, first_heard } => {
+            if answer.starts == 0 {
+                return StatsView {
+                    first_ms: answer.first_ms,
+                    starts: 0,
+                    empty: super::stats::empty(period).to_owned(),
+                    figures: Vec::new(),
+                    first_song: None,
+                    about: String::new(),
+                    notice: String::new(),
+                    sections: Vec::new(),
+                };
+            }
+            let sections = build_sections(
+                answer.artists.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.plays)),
+                answer.songs.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.detail.as_str(), r.album.as_str(), r.plays)),
+                answer.albums.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.detail.as_str(), r.plays)),
+                answer.playlists.iter().map(|r| (r.key.as_str(), r.name.as_str(), r.plays)),
+                answer.genres.iter().map(|r| (r.name.as_str(), r.plays)),
+                candidates,
+            );
+            StatsView {
+                first_ms: answer.first_ms,
+                starts: answer.starts,
+                empty: String::new(),
+                figures: answer.figures(),
+                first_song: first_heard.as_ref().map(|first| first_song_parts(period, first)),
+                about: super::stats::ABOUT_WITH_FIRST_SONG.to_owned(),
+                notice: String::new(),
+                sections,
+            }
+        }
+    }
+}
+
+/// Plain-English line naming the first song heard for 30+ seconds in the period, in Windows' voice.
+pub fn first_song_line(period: usize, first: &FirstPlay) -> String {
+    first_song_parts(period, first).text
 }
 
 /// One coherent source of listening figures handed to the "Your stats" page.
@@ -1032,28 +1327,6 @@ impl StatsData {
         match self {
             Self::Overview(overview) => overview.first_ms,
             Self::Lookback { answer, .. } => answer.first_ms,
-        }
-    }
-
-    pub fn starts(&self) -> u64 {
-        match self {
-            Self::Overview(overview) => overview.starts,
-            Self::Lookback { answer, .. } => answer.starts,
-        }
-    }
-
-    pub fn figures(&self) -> Vec<(String, String)> {
-        match self {
-            Self::Overview(overview) => overview.figures(),
-            Self::Lookback { answer, .. } => answer.figures(),
-        }
-    }
-
-    pub fn first_song_line(&self, period: usize) -> String {
-        match self {
-            Self::Overview(_) => String::new(),
-            Self::Lookback { first_heard: Some(first), .. } => first_song_line(period, first),
-            Self::Lookback { first_heard: None, .. } => String::new(),
         }
     }
 }
@@ -1999,5 +2272,184 @@ mod tests {
             m.advance(FetchReply::Unreachable),
             FetchDecision::Done(Err(super::super::stats::UNREACHABLE))
         );
+    }
+
+    #[test]
+    fn first_song_parts_uses_about_when_estimated_and_exposes_parts() {
+        let exact = FirstPlay {
+            song_id: "s-1".into(),
+            title: "Lantern".into(),
+            artist: "Pine".into(),
+            album: "Coast".into(),
+            started_at_ms: 1_796_074_920_000,
+            local_date: LocalDate::from_ymd(2026, 12, 1).unwrap(),
+            local_hour: 7,
+            local_minute: 42,
+            local_estimated: false,
+        };
+        let parts = first_song_parts(2, &exact);
+        assert_eq!(parts.lead, "First song this month");
+        assert_eq!(parts.title, "Lantern");
+        assert_eq!(parts.artist, "Pine");
+        assert_eq!(parts.time, "Tue 1 Dec, 7:42 am");
+        assert_eq!(parts.text, "First song this month: Lantern by Pine, Tue 1 Dec, 7:42 am");
+
+        let est = FirstPlay { local_estimated: true, ..exact };
+        let p0 = first_song_parts(0, &est);
+        assert_eq!(p0.time, "about 7:42 am");
+        assert_eq!(p0.text, "First song today: Lantern by Pine, about 7:42 am");
+
+        let p2 = first_song_parts(2, &est);
+        assert_eq!(p2.time, "Tue 1 Dec, about 7:42 am");
+        assert_eq!(p2.text, "First song this month: Lantern by Pine, Tue 1 Dec, about 7:42 am");
+
+        let pall = first_song_parts(super::super::stats::ALL, &est);
+        assert_eq!(pall.time, "Tue 1 Dec 2026, about 7:42 am");
+        assert_eq!(pall.text, "First song recorded: Lantern by Pine, Tue 1 Dec 2026, about 7:42 am");
+    }
+
+    #[test]
+    fn project_stats_returns_final_ordered_sections_row_words_library_ids_and_about() {
+        let mut lb = tally(&[], query_all(CountRule::AllStarts, 600), Some(1_796_074_920_000), 0, None);
+        lb.starts = 5;
+        lb.plays = 5;
+        lb.heard_ms = 480_000;
+        lb.unique_songs = 3;
+        lb.unique_artists = 4;
+        lb.unique_albums = 2;
+        lb.unique_playlists = 3;
+        lb.unique_genres = 1;
+        lb.artists = vec![
+            Rank { key: "art-pine".into(), name: "Pine".into(), detail: String::new(), album: String::new(), plays: 3, heard_ms: 180_000 },
+            Rank { key: String::new(), name: "Pine".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
+            Rank { key: String::new(), name: "Cedar".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
+        ];
+        lb.songs = vec![
+            Rank { key: "song-1".into(), name: "Lantern".into(), detail: "Pine & Cedar".into(), album: "Coast".into(), plays: 3, heard_ms: 180_000 },
+        ];
+        lb.albums = vec![
+            Rank { key: "alb-coast".into(), name: "Coast".into(), detail: "Pine".into(), album: String::new(), plays: 3, heard_ms: 180_000 },
+            Rank { key: String::new(), name: "Solo".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
+        ];
+        lb.playlists = vec![
+            Rank { key: "pl-live".into(), name: "Old Label".into(), detail: String::new(), album: String::new(), plays: 2, heard_ms: 120_000 },
+            Rank { key: "pl-deleted".into(), name: "Late Night Mix".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
+            Rank { key: "pl-unnamed".into(), name: String::new(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
+        ];
+        lb.genres = vec![
+            Rank { key: String::new(), name: "Indie Folk".into(), detail: String::new(), album: String::new(), plays: 3, heard_ms: 180_000 },
+        ];
+        let first = FirstPlay {
+            song_id: "song-1".into(),
+            title: "Lantern".into(),
+            artist: "Pine".into(),
+            album: "Coast".into(),
+            started_at_ms: 1_796_074_920_000,
+            local_date: LocalDate::from_ymd(2026, 12, 1).unwrap(),
+            local_hour: 7,
+            local_minute: 42,
+            local_estimated: true,
+        };
+        let artists = [
+            ArtistCandidate { id: "art-pine", name: "Pine" },
+            ArtistCandidate { id: "art-pine-2", name: "Pine" },
+            ArtistCandidate { id: "art-cedar", name: "Cedar" },
+        ];
+        let albums = [AlbumCandidate { id: "alb-coast", title: "Coast", artist: "Pine" }];
+        let playlists = [PlaylistCandidate { id: "pl-live", name: "Renamed Live Playlist" }];
+        let candidates = LibraryCandidates { artists: &artists, albums: &albums, playlists: &playlists };
+
+        let view = project_stats(2, &StatsData::Lookback { answer: Box::new(lb), first_heard: Some(first) }, &candidates);
+        assert_eq!(view.figures.len(), 6);
+        assert_eq!(view.about, super::super::stats::ABOUT_WITH_FIRST_SONG);
+        assert_eq!(view.first_song.as_ref().unwrap().time, "Tue 1 Dec, about 7:42 am");
+        let kinds: Vec<_> = view.sections.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, vec![
+            StatsSectionKind::Artists,
+            StatsSectionKind::Songs,
+            StatsSectionKind::Albums,
+            StatsSectionKind::Playlists,
+            StatsSectionKind::Genres,
+        ]);
+        // Artists: id-first disambiguates Pine; ambiguous nameless Pine stays None; unique Cedar resolves.
+        assert_eq!(view.sections[0].rows[0].open_id.as_deref(), Some("art-pine"));
+        assert_eq!(view.sections[0].rows[0].subtitle, "3 starts");
+        assert_eq!(view.sections[0].rows[1].open_id, None);
+        assert_eq!(view.sections[0].rows[2].open_id.as_deref(), Some("art-cedar"));
+        // Songs: final "Artist • Album" subtitle + count_label.
+        assert_eq!(view.sections[1].rows[0].subtitle, "Pine & Cedar • Coast");
+        assert_eq!(view.sections[1].rows[0].count_label, "3 starts");
+        // Albums: "3 starts • Pine" and "1 start" (no empty bullet).
+        assert_eq!(view.sections[2].rows[0].open_id.as_deref(), Some("alb-coast"));
+        assert_eq!(view.sections[2].rows[0].subtitle, "3 starts • Pine");
+        assert_eq!(view.sections[2].rows[1].subtitle, "1 start");
+        // Playlists: live name (with open_id), copied name (no open_id), unavailable (no open_id).
+        assert_eq!((view.sections[3].rows[0].title.as_str(), view.sections[3].rows[0].open_id.as_deref()), ("Renamed Live Playlist", Some("pl-live")));
+        assert_eq!((view.sections[3].rows[1].title.as_str(), view.sections[3].rows[1].open_id.as_deref()), ("Late Night Mix", None));
+        assert_eq!((view.sections[3].rows[2].title.as_str(), view.sections[3].rows[2].open_id.as_deref()), (super::super::stats::UNNAMED_PLAYLIST, None));
+        // Genres: open by name.
+        assert_eq!(view.sections[4].rows[0].open_id.as_deref(), Some("Indie Folk"));
+
+        // Legacy Overview keeps original ABOUT, 4 figures, no first_song, and partial notice.
+        let ov = super::super::stats::Overview { starts: 1, partial: true, ..Default::default() };
+        let ov_view = project_stats(0, &StatsData::Overview(ov), &LibraryCandidates::default());
+        assert_eq!(ov_view.figures.len(), 4);
+        assert_eq!(ov_view.about, super::super::stats::ABOUT);
+        assert_eq!(ov_view.notice, super::super::stats::partial());
+        assert!(ov_view.first_song.is_none());
+    }
+
+    #[test]
+    fn query_for_period_matches_stats_span_days_for_every_period() {
+        use chrono::FixedOffset;
+        for offset_hours in [10, -5] {
+            let zone = FixedOffset::east_opt(offset_hours * 3600).unwrap();
+            let now = zone.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+            for period in [0, 1, 2, super::super::stats::ALL, 4, 5, 6, 2025] {
+                let span = super::super::stats::span(period, &now);
+                let q = query_for_period(period, &now, CountRule::AllStarts);
+                if period == super::super::stats::ALL {
+                    assert_eq!((q.from_date, q.through_date), (None, None));
+                } else {
+                    let from_dt = DateTime::from_timestamp_millis(span.from_ms as i64).unwrap().with_timezone(&zone);
+                    let last_dt = DateTime::from_timestamp_millis((span.before_ms - 1) as i64).unwrap().with_timezone(&zone);
+                    assert_eq!(q.from_date, LocalDate::new(from_dt.date_naive()), "period {period} offset {offset_hours}");
+                    assert_eq!(q.through_date, LocalDate::new(last_dt.date_naive()), "period {period} offset {offset_hours}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn query_for_period_handles_dst_transition_month_end_and_year_end_in_non_utc_zone() {
+        use chrono::FixedOffset;
+        // DST offset change in Australia/Sydney (+10:00 winter vs +11:00 summer)
+        let aest = FixedOffset::east_opt(10 * 3600).unwrap();
+        let aedt = FixedOffset::east_opt(11 * 3600).unwrap();
+        let before_dst = aest.with_ymd_and_hms(2026, 10, 3, 23, 30, 0).unwrap();
+        let after_dst = aedt.with_ymd_and_hms(2026, 10, 4, 3, 30, 0).unwrap();
+        let q_before = query_for_period(0, &before_dst, CountRule::AllStarts);
+        let q_after = query_for_period(0, &after_dst, CountRule::AllStarts);
+        assert_eq!(q_before.fallback_offset_min, 600);
+        assert_eq!(q_after.fallback_offset_min, 660);
+        assert_eq!(q_before.from_date, LocalDate::from_ymd(2026, 10, 3));
+        assert_eq!(q_after.from_date, LocalDate::from_ymd(2026, 10, 4));
+
+        // Month-end clamping (May 31 - 3 months = Feb 28 in non-leap 2026; May 31 - 3 months = Feb 29 in leap 2024)
+        let may31_2026 = aest.with_ymd_and_hms(2026, 5, 31, 12, 0, 0).unwrap();
+        assert_eq!(query_for_period(4, &may31_2026, CountRule::AllStarts).from_date, LocalDate::from_ymd(2026, 2, 28));
+        let may31_2024 = aest.with_ymd_and_hms(2024, 5, 31, 12, 0, 0).unwrap();
+        assert_eq!(query_for_period(4, &may31_2024, CountRule::AllStarts).from_date, LocalDate::from_ymd(2024, 2, 29));
+
+        // Year-end & cross-year Monday week boundary (Thu 1 Jan 2026 in -05:00 -> Monday is 29 Dec 2025)
+        let est = FixedOffset::west_opt(5 * 3600).unwrap();
+        let jan1 = est.with_ymd_and_hms(2026, 1, 1, 0, 15, 0).unwrap();
+        let q_week = query_for_period(1, &jan1, CountRule::AllStarts);
+        assert_eq!(q_week.from_date, LocalDate::from_ymd(2025, 12, 29));
+        assert_eq!(q_week.through_date, LocalDate::from_ymd(2026, 1, 1));
+        assert_eq!(q_week.fallback_offset_min, -300);
+        let dec31 = aest.with_ymd_and_hms(2026, 12, 31, 23, 59, 0).unwrap();
+        let q_yr = query_for_period(2026, &dec31, CountRule::AllStarts);
+        assert_eq!((q_yr.from_date, q_yr.through_date), (LocalDate::from_ymd(2026, 1, 1), LocalDate::from_ymd(2026, 12, 31)));
     }
 }

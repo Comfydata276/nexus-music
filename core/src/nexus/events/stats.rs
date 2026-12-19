@@ -54,6 +54,7 @@ pub const DELETED_SIGNED_OUT: &str = "The listening history of the account you s
 pub const DELETE_SIGNED_OUT_UNCONFIRMED: &str = "You signed out before your Nexus server confirmed whether that account's listening history was deleted. Sign in to it again and open Your stats: if its history is still there, delete it again.";
 pub const NOT_DELETED_SIGNED_OUT: &str = "Nothing was deleted from the account you signed out of.";
 pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song.";
+pub const ABOUT_WITH_FIRST_SONG: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song. The first song is the first one you listened to for 30 seconds or more.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Span {
@@ -145,7 +146,7 @@ pub fn partial() -> String {
     format!("Showing the latest {} song starts in this period.", grouped(START_LIMIT))
 }
 
-fn grouped(number: u64) -> String {
+pub(super) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut grouped = String::new();
     for (position, digit) in digits.chars().enumerate() {
@@ -281,19 +282,24 @@ pub fn read_reply(status: u16, body: &[u8]) -> Result<Reply<Overview>, BadMessag
     account::read_reply(status, body)
 }
 
+pub(super) fn figure(n: u64, one: &str, many: &str) -> (String, String) {
+    (grouped(n), if n == 1 { one } else { many }.into())
+}
+
+pub(super) fn base_figures(heard_ms: u64, starts: u64, unique_songs: u64, unique_artists: u64) -> Vec<(String, String)> {
+    let minutes = heard_ms / 60_000;
+    vec![
+        if minutes >= 6_000 { figure(minutes / 60, "hour listened", "hours listened") }
+        else { figure(minutes, "minute listened", "minutes listened") },
+        figure(starts, "song start", "song starts"),
+        figure(unique_songs, "different song", "different songs"),
+        figure(unique_artists, "artist", "artists"),
+    ]
+}
+
 impl Overview {
     pub fn figures(&self) -> Vec<(String, String)> {
-        fn figure(n: u64, one: &str, many: &str) -> (String, String) {
-            (grouped(n), if n == 1 { one } else { many }.into())
-        }
-        let minutes = self.heard_ms / 60_000;
-        vec![
-            if minutes >= 6_000 { figure(minutes / 60, "hour listened", "hours listened") }
-            else { figure(minutes, "minute listened", "minutes listened") },
-            figure(self.starts, "song start", "song starts"),
-            figure(self.unique_songs, "different song", "different songs"),
-            figure(self.unique_artists, "artist", "artists"),
-        ]
+        base_figures(self.heard_ms, self.starts, self.unique_songs, self.unique_artists)
     }
 }
 
