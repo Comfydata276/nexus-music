@@ -78,3 +78,29 @@ fn chart_row(chart: &HabitChart) -> ui::HabitChart {
         bars: ModelRc::new(VecModel::from(bars)),
     }
 }
+
+#[test]
+fn four_stats_tiles_show_the_last_letter_of_minutes_listened() {
+    let _event_loop = crate::controller::test_loop::take();
+    for (width, height) in [(820., 560.), (1143., 746.)] {
+        let win = ui::MainWindow::new().unwrap();
+        win.window().set_size(slint::LogicalSize::new(width, height));
+        let app = win.global::<ui::App>();
+        app.set_signed_in(true);
+        app.set_route("stats".into());
+        app.set_queue_open(width >= 1100.);
+        win.show().unwrap();
+        let figures = ModelRc::new(VecModel::from(vec![ui::Stat::default(); 4]));
+        win.global::<ui::View>().set_stats(figures.clone());
+        let draw = |label: &str| {
+            figures.set_row_data(0, ui::Stat { value: "9".into(), label: label.into() });
+            win.window().take_snapshot().unwrap();
+            win.window().take_snapshot().unwrap()
+        };
+        // Only the last glyph changes. Both elided labels paint as "minutes listen…".
+        let full = draw("minutes listened");
+        let other = draw("minutes listeneb");
+        assert!(full.as_bytes() != other.as_bytes(), "last letter lost at {width}x{height}");
+        win.hide().unwrap();
+    }
+}
