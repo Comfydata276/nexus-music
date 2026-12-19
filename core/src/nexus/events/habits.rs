@@ -122,8 +122,12 @@ fn month_start(day: NaiveDate) -> NaiveDate {
     day.with_day(1).expect("every month has a first day")
 }
 
+fn month_token(month: NaiveDate) -> String {
+    month.format("%Y-%m").to_string()
+}
+
 fn month_link(label: &str, month: NaiveDate) -> MonthLink {
-    MonthLink { label: label.into(), token: month.format("%Y-%m").to_string() }
+    MonthLink { label: label.into(), token: month_token(month) }
 }
 
 fn range(first: NaiveDate, last: NaiveDate) -> String {
@@ -158,8 +162,10 @@ fn daily(period: usize, answer: &Lookback, cal: Calendar<'_>) -> Option<HabitCha
     let (first, last) = if period >= stats::ALL {
         let month = cal.month
             .filter(|s| s.is_ascii() && s.len() == 7)
-            .and_then(|s| LocalDate::parse(&format!("{s}-01")))
-            .map(LocalDate::date)
+            .and_then(|token| {
+                let parsed = LocalDate::parse(&format!("{token}-01"))?.date();
+                (month_token(parsed) == token).then_some(parsed)
+            })
             .filter(|&m| m >= month_start(lower) && m <= upper)
             .unwrap_or_else(|| month_start(latest));
         let next = month.checked_add_months(Months::new(1))?;
