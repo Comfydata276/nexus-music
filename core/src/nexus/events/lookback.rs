@@ -944,6 +944,60 @@ pub struct FirstSongLine {
     pub text: String,
 }
 
+pub(super) fn short_date(date: LocalDate, include_year: bool) -> String {
+    let date = date.date();
+    let weekday = match date.weekday() {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
+    };
+    let month = match date.month() {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    if include_year {
+        format!("{weekday} {} {month} {}", date.day(), date.year())
+    } else {
+        format!("{weekday} {} {month}", date.day())
+    }
+}
+
+pub(super) fn format_local_clock(hour: u8, minute: u8, estimated: bool) -> String {
+    let (h12, meridiem) = match hour {
+        0 => (12, "am"),
+        1..=11 => (hour, "am"),
+        12 => (12, "pm"),
+        h => (h - 12, "pm"),
+    };
+    if estimated {
+        format!("about {h12}:{minute:02} {meridiem}")
+    } else {
+        format!("{h12}:{minute:02} {meridiem}")
+    }
+}
+
+pub(super) fn format_first_play_time(first: &FirstPlay, include_year: bool) -> String {
+    format!(
+        "{}, {}",
+        short_date(first.local_date, include_year),
+        format_local_clock(first.local_hour, first.local_minute, first.local_estimated),
+    )
+}
+
 /// Build the first-song line as ready-to-place runs, inserting "about" before the time when
 /// `local_estimated`. Neither Windows nor the phone needs to add colons, commas, or " by ".
 pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
@@ -964,50 +1018,10 @@ pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
         (true, false) => (first.artist.clone(), String::new()),
         (true, true) => ("Unknown song".to_owned(), String::new()),
     };
-    let (h12, meridiem) = match first.local_hour {
-        0 => (12, "am"),
-        1..=11 => (first.local_hour, "am"),
-        12 => (12, "pm"),
-        h => (h - 12, "pm"),
-    };
-    let clock = if first.local_estimated {
-        format!("about {h12}:{:02} {meridiem}", first.local_minute)
-    } else {
-        format!("{h12}:{:02} {meridiem}", first.local_minute)
-    };
     let time_words = if period == 0 {
-        clock
+        format_local_clock(first.local_hour, first.local_minute, first.local_estimated)
     } else {
-        let date = first.local_date.date();
-        let weekday = match date.weekday() {
-            chrono::Weekday::Mon => "Mon",
-            chrono::Weekday::Tue => "Tue",
-            chrono::Weekday::Wed => "Wed",
-            chrono::Weekday::Thu => "Thu",
-            chrono::Weekday::Fri => "Fri",
-            chrono::Weekday::Sat => "Sat",
-            chrono::Weekday::Sun => "Sun",
-        };
-        let month = match date.month() {
-            1 => "Jan",
-            2 => "Feb",
-            3 => "Mar",
-            4 => "Apr",
-            5 => "May",
-            6 => "Jun",
-            7 => "Jul",
-            8 => "Aug",
-            9 => "Sep",
-            10 => "Oct",
-            11 => "Nov",
-            _ => "Dec",
-        };
-        let include_year = matches!(period, super::stats::ALL | 4 | 5 | 6);
-        if include_year {
-            format!("{weekday} {} {month} {}, {clock}", date.day(), date.year())
-        } else {
-            format!("{weekday} {} {month}, {clock}", date.day())
-        }
+        format_first_play_time(first, matches!(period, super::stats::ALL | 4 | 5 | 6))
     };
     let lead = format!("{lead_words}: ");
     let artist = if artist_raw.is_empty() { String::new() } else { format!(" by {artist_raw}") };
@@ -1115,6 +1129,21 @@ fn album_subtitle(count: u64, artist: &str) -> String {
     if artist.is_empty() { starts } else { format!("{starts} • {artist}") }
 }
 
+pub(super) fn resolve_playlist_display(
+    key: &str,
+    copied_name: &str,
+    playlists: &[PlaylistCandidate<'_>],
+) -> (String, Option<String>, bool) {
+    let live = playlists.iter().find(|p| p.id == key);
+    let live_name = live.map(|p| p.name).filter(|name| !name.trim().is_empty());
+    let (name, unavailable) = match live_name {
+        Some(name) => (name.to_owned(), false),
+        None if !copied_name.trim().is_empty() => (copied_name.to_owned(), false),
+        None => (super::stats::UNNAMED_PLAYLIST.to_owned(), true),
+    };
+    (name, live.map(|p| p.id.to_owned()), unavailable)
+}
+
 pub(super) fn song_subtitle(artist: &str, album: &str) -> String {
     match (artist.is_empty(), album.is_empty()) {
         (false, false) => format!("{artist} • {album}"),
@@ -1184,22 +1213,12 @@ fn build_sections<'a>(
         .collect();
     let playlists: Vec<StatsRow> = playlists_in
         .map(|(key, copied_name, count)| {
-            let live = candidates.playlists.iter().find(|p| p.id == key);
-            let live_name = live.map(|p| p.name).filter(|name| !name.trim().is_empty());
-            let title = live_name.map_or_else(
-                || {
-                    if copied_name.trim().is_empty() {
-                        super::stats::UNNAMED_PLAYLIST.to_owned()
-                    } else {
-                        copied_name.to_owned()
-                    }
-                },
-                str::to_owned,
-            );
+            let (title, open_id, _) =
+                resolve_playlist_display(key, copied_name, candidates.playlists);
             let count_label = super::stats::starts(count);
             StatsRow {
                 key: key.to_owned(),
-                open_id: live.map(|p| p.id.to_owned()),
+                open_id,
                 title,
                 subtitle: count_label.clone(),
                 count_label,

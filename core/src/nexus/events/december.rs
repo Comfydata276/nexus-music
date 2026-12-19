@@ -1,12 +1,14 @@
 //! The December 2026 listening recap.
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Weekday};
+use std::fmt;
+
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use super::lookback::{
-    self, CountRule, DayTotal, FirstPlay, LibraryCandidates, LocalDate, Lookback, Query, Rank,
+    self, CountRule, DayTotal, FirstPlay, LibraryCandidates, LocalDate, Lookback, Query,
 };
-use super::stats::{self, UNNAMED_PLAYLIST, grouped};
+use super::stats::{self, grouped};
 
 pub const TITLE: &str = "Your December 2026";
 pub const SUBTITLE: &str = "1–31 December · Plays recorded on this account";
@@ -30,6 +32,8 @@ pub const FIRST_SONG_HEADING: &str = "First song";
 pub const YOUR_SONG_HEADING: &str = "Your song";
 pub const NO_ARTIST_DETAILS: &str = "No artist details";
 pub const NO_ALBUM_DETAILS: &str = "No album details";
+pub const TIME_APPROXIMATE_ONE_PLAY_NOTE: &str =
+    "Listening time is approximate and includes only this play.";
 pub const TIME_APPROXIMATE_NOTE: &str =
     "Listening time is approximate and includes only these plays.";
 pub const EARLIER_PLAYS_GROUPING_NOTE: &str =
@@ -44,7 +48,8 @@ pub const ALBUMS_NOTE: &str = "Earlier plays can show the same album under diffe
 pub const GENRES_HEADING: &str = "Genres";
 pub const GENRES_NOTE: &str = "Only saved tags count. One song can have several.";
 pub const PLAYLISTS_HEADING: &str = "Playlists";
-pub const PLAYLISTS_NOTE: &str = "These plays started from a playlist. Names can change.";
+pub const PLAYLISTS_NOTE: &str =
+    "A play counts here if it started from a playlist. Names can change.";
 pub const MORE_TIED_ENTRIES_NOTE: &str = "More entries had the same count.";
 pub const EACH_ONE_PLAY_NOTE: &str = "Each had one play.";
 pub const DAYS_HEADING: &str = "Days you listened";
@@ -197,7 +202,7 @@ pub enum PageStatus {
 }
 
 /// First-song card (Block A).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirstSongCard {
     pub heading: String,
     pub title: String,
@@ -208,20 +213,38 @@ pub struct FirstSongCard {
     pub spoken: String,
 }
 
+impl fmt::Debug for FirstSongCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FirstSongCard(..)")
+    }
+}
+
 /// One headline figure in Block A.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Figure {
     pub value: Option<String>,
     pub label: String,
     pub spoken: String,
 }
 
+impl fmt::Debug for Figure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Figure(..)")
+    }
+}
+
 /// Block A: first song, headline totals, and coverage notes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverviewBlock {
     pub first_song: FirstSongCard,
     pub figures: Vec<Figure>,
     pub notes: Vec<String>,
+}
+
+impl fmt::Debug for OverviewBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OverviewBlock(..)")
+    }
 }
 
 /// Which ranked list a [`ListBlock`] represents.
@@ -235,7 +258,7 @@ pub enum ListSection {
     Playlists,
 }
 
-/// Kind of already-resolved navigation or cover target on a [`ListRow`].
+/// Kind of navigation or cover lookup key on a [`ListRow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -246,15 +269,21 @@ pub enum TargetKind {
     Playlist,
 }
 
-/// Resolved target for an app's existing Stats action or cover lookup.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Lookup key for an app's existing Stats action or cover lookup.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowTarget {
     pub kind: TargetKind,
     pub id: String,
 }
 
-/// One row in Blocks B–D with final display text and optional resolved target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for RowTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RowTarget(..)")
+    }
+}
+
+/// One row in Blocks B–D with final display text and optional lookup target.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRow {
     pub name: String,
     pub detail: String,
@@ -263,8 +292,14 @@ pub struct ListRow {
     pub spoken: String,
 }
 
+impl fmt::Debug for ListRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ListRow(..)")
+    }
+}
+
 /// One ranked list block (Blocks B–D), capped at five rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListBlock {
     pub section: ListSection,
     pub heading: String,
@@ -274,8 +309,14 @@ pub struct ListBlock {
     pub footnotes: Vec<String>,
 }
 
+impl fmt::Debug for ListBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ListBlock(..)")
+    }
+}
+
 /// Block E ("Days you listened") — text only in slice 7b; bars land in slice 7e.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaysBlock {
     pub heading: String,
     pub lines: Vec<String>,
@@ -283,13 +324,25 @@ pub struct DaysBlock {
     pub spoken: String,
 }
 
+impl fmt::Debug for DaysBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DaysBlock(..)")
+    }
+}
+
 /// One ordered block on the December page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Block {
     Overview(OverviewBlock),
     List(ListBlock),
     Days(DaysBlock),
+}
+
+impl fmt::Debug for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Block(..)")
+    }
 }
 
 /// Footnote block always shown on `Ready` and `Empty` views.
@@ -308,7 +361,7 @@ pub enum PendingSection {
 }
 
 /// Final, decision-free model for "Your December 2026" shared by Windows and Android.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecemberView {
     pub title: String,
     pub subtitle: String,
@@ -324,6 +377,12 @@ pub struct DecemberView {
     pub pending_sections: Vec<PendingSection>,
     pub about: Option<AboutBlock>,
     pub accessible_summary: String,
+}
+
+impl fmt::Debug for DecemberView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DecemberView(..)")
+    }
 }
 
 const LIST_LIMIT: usize = 5;
@@ -474,7 +533,12 @@ pub fn view(
     let first = answer.first_play.as_ref().expect("validated non-empty first_play");
     let first_song = first_song_card(answer, first, candidates);
     let figure_list = figures(answer);
-    let mut overview_notes = vec![TIME_APPROXIMATE_NOTE.to_owned()];
+    let time_note = if answer.plays == 1 {
+        TIME_APPROXIMATE_ONE_PLAY_NOTE
+    } else {
+        TIME_APPROXIMATE_NOTE
+    };
+    let mut overview_notes = vec![time_note.to_owned()];
     if let Some(est) = estimated_line(answer.fallback_local_plays) {
         overview_notes.push(est);
     }
@@ -612,21 +676,11 @@ fn resolve_playlist(
     key: &str,
     copied_name: &str,
     candidates: &LibraryCandidates<'_>,
-) -> (String, Option<RowTarget>) {
-    let live = candidates.playlists.iter().find(|p| p.id == key);
-    let live_name = live.map(|p| p.name).filter(|name| !name.trim().is_empty());
-    let name = live_name.map_or_else(
-        || {
-            if copied_name.trim().is_empty() {
-                UNNAMED_PLAYLIST.to_owned()
-            } else {
-                copied_name.to_owned()
-            }
-        },
-        str::to_owned,
-    );
-    let target = live.map(|p| RowTarget { kind: TargetKind::Playlist, id: p.id.to_owned() });
-    (name, target)
+) -> (String, Option<RowTarget>, bool) {
+    let (name, open_id, unavailable) =
+        lookback::resolve_playlist_display(key, copied_name, candidates.playlists);
+    let target = open_id.map(|id| RowTarget { kind: TargetKind::Playlist, id });
+    (name, target, unavailable)
 }
 
 fn first_song_card(
@@ -643,7 +697,7 @@ fn first_song_card(
     };
     let artist = (!first.artist.trim().is_empty()).then(|| first.artist.clone());
 
-    let (album, playlist) = if one_play {
+    let (album, playlist, playlist_unavailable) = if one_play {
         let album = if !first.album.trim().is_empty() {
             Some(first.album.clone())
         } else if let Some(row) = answer.albums.first() {
@@ -657,18 +711,19 @@ fn first_song_card(
         } else {
             None
         };
-        let playlist = answer
-            .playlists
-            .first()
-            .map(|row| resolve_playlist(&row.key, &row.name, candidates).0);
-        (album, playlist)
+        let (playlist, playlist_unavailable) = match answer.playlists.first() {
+            Some(row) => {
+                let (name, _, unavailable) = resolve_playlist(&row.key, &row.name, candidates);
+                (Some(name), unavailable)
+            }
+            None => (None, false),
+        };
+        (album, playlist, playlist_unavailable)
     } else {
-        (None, None)
+        (None, None, false)
     };
 
-    // Reuse S5b's local date + 12-hour clock + "about" formatting (month period = 2 omits year).
-    let parts = lookback::first_song_parts(2, first);
-    let when = parts.time.strip_prefix(", ").unwrap_or(&parts.time).to_owned();
+    let when = lookback::format_first_play_time(first, false);
 
     let mut spoken = format!("{heading}: {title}");
     if let Some(artist) = &artist {
@@ -679,12 +734,17 @@ fn first_song_card(
         spoken.push_str(", on ");
         spoken.push_str(album);
     }
-    if let Some(playlist) = &playlist {
+    if let Some(playlist) = &playlist
+        && !playlist_unavailable
+    {
         spoken.push_str(", from playlist ");
         spoken.push_str(playlist);
     }
     spoken.push_str(", ");
     spoken.push_str(&when);
+    if playlist_unavailable {
+        spoken.push_str(". Playlist name unavailable.");
+    }
 
     FirstSongCard { heading, title, artist, album, playlist, when, spoken }
 }
@@ -725,12 +785,26 @@ fn figures(answer: &Lookback) -> Vec<Figure> {
     ]
 }
 
-fn list_footnotes(raw: &[&Rank], shown_len: usize) -> Vec<String> {
+fn list_footnotes(mut plays: impl Iterator<Item = u64>, shown_len: usize) -> Vec<String> {
     let mut out = Vec::new();
-    if shown_len >= 2 && raw.iter().take(shown_len).all(|row| row.plays == 1) {
+    let mut all_one = shown_len >= 2;
+    let mut fifth = None;
+    for index in 0..shown_len {
+        if let Some(count) = plays.next() {
+            if count != 1 {
+                all_one = false;
+            }
+            if index + 1 == LIST_LIMIT {
+                fifth = Some(count);
+            }
+        }
+    }
+    if all_one {
         out.push(EACH_ONE_PLAY_NOTE.to_owned());
     }
-    if raw.len() > LIST_LIMIT && raw[LIST_LIMIT - 1].plays == raw[LIST_LIMIT].plays {
+    if let (Some(fifth_count), Some(sixth_count)) = (fifth, plays.next())
+        && fifth_count == sixth_count
+    {
         out.push(MORE_TIED_ENTRIES_NOTE.to_owned());
     }
     out
@@ -744,9 +818,9 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
     let mut out = Vec::new();
 
     // B · Songs
-    let song_raw: Vec<&Rank> = answer.songs.iter().collect();
-    if !song_raw.is_empty() {
-        let rows: Vec<ListRow> = song_raw
+    if !answer.songs.is_empty() {
+        let rows: Vec<ListRow> = answer
+            .songs
             .iter()
             .take(LIST_LIMIT)
             .map(|row| {
@@ -763,7 +837,7 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
                 ListRow { name, detail, count, target, spoken }
             })
             .collect();
-        let footnotes = list_footnotes(&song_raw, rows.len());
+        let footnotes = list_footnotes(answer.songs.iter().map(|row| row.plays), rows.len());
         out.push(Block::List(ListBlock {
             section: ListSection::Songs,
             heading: SONGS_HEADING.to_owned(),
@@ -775,9 +849,9 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
     }
 
     // B · Artists
-    let artist_raw: Vec<&Rank> = answer.artists.iter().collect();
-    if !artist_raw.is_empty() {
-        let rows: Vec<ListRow> = artist_raw
+    if !answer.artists.is_empty() {
+        let rows: Vec<ListRow> = answer
+            .artists
             .iter()
             .take(LIST_LIMIT)
             .map(|row| {
@@ -799,7 +873,7 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
                 }
             })
             .collect();
-        let footnotes = list_footnotes(&artist_raw, rows.len());
+        let footnotes = list_footnotes(answer.artists.iter().map(|row| row.plays), rows.len());
         out.push(Block::List(ListBlock {
             section: ListSection::Artists,
             heading: ARTISTS_HEADING.to_owned(),
@@ -811,54 +885,53 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
     }
 
     // C · Albums
-    let album_raw: Vec<&Rank> = answer
-        .albums
-        .iter()
-        .filter(|row| !row.name.trim().is_empty() || !row.key.trim().is_empty())
-        .collect();
-    if !album_raw.is_empty() {
-        let rows: Vec<ListRow> = album_raw
+    let album_iter = || {
+        answer
+            .albums
             .iter()
-            .take(LIST_LIMIT)
-            .map(|row| {
-                let name = if row.name.trim().is_empty() {
-                    UNKNOWN_ALBUM.to_owned()
-                } else {
-                    row.name.clone()
-                };
-                let matched = lookback::match_library_by_id_or_unique(
-                    &row.key,
-                    candidates.albums,
-                    |c| c.id,
-                    |c| !row.name.is_empty() && c.title == row.name && c.artist == row.detail,
-                );
-                let count = plays_count(row.plays);
-                let spoken = join_spoken(&[&name, &row.detail, &count]);
-                ListRow {
-                    name,
-                    detail: row.detail.clone(),
-                    count,
-                    target: matched
-                        .map(|c| RowTarget { kind: TargetKind::Album, id: c.id.to_owned() }),
-                    spoken,
-                }
-            })
-            .collect();
-        let footnotes = list_footnotes(&album_raw, rows.len());
+            .filter(|row| !row.name.trim().is_empty() || !row.key.trim().is_empty())
+    };
+    let album_rows: Vec<ListRow> = album_iter()
+        .take(LIST_LIMIT)
+        .map(|row| {
+            let name = if row.name.trim().is_empty() {
+                UNKNOWN_ALBUM.to_owned()
+            } else {
+                row.name.clone()
+            };
+            let matched = lookback::match_library_by_id_or_unique(
+                &row.key,
+                candidates.albums,
+                |c| c.id,
+                |c| !row.name.is_empty() && c.title == row.name && c.artist == row.detail,
+            );
+            let count = plays_count(row.plays);
+            let spoken = join_spoken(&[&name, &row.detail, &count]);
+            ListRow {
+                name,
+                detail: row.detail.clone(),
+                count,
+                target: matched.map(|c| RowTarget { kind: TargetKind::Album, id: c.id.to_owned() }),
+                spoken,
+            }
+        })
+        .collect();
+    if !album_rows.is_empty() {
+        let footnotes = list_footnotes(album_iter().map(|row| row.plays), album_rows.len());
         out.push(Block::List(ListBlock {
             section: ListSection::Albums,
             heading: ALBUMS_HEADING.to_owned(),
             summary: None,
             note: ALBUMS_NOTE.to_owned(),
-            rows,
+            rows: album_rows,
             footnotes,
         }));
     }
 
     // C · Genres
-    let genre_raw: Vec<&Rank> = answer.genres.iter().collect();
-    if !genre_raw.is_empty() {
-        let rows: Vec<ListRow> = genre_raw
+    if !answer.genres.is_empty() {
+        let rows: Vec<ListRow> = answer
+            .genres
             .iter()
             .take(LIST_LIMIT)
             .map(|row| {
@@ -874,7 +947,7 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
                 }
             })
             .collect();
-        let footnotes = list_footnotes(&genre_raw, rows.len());
+        let footnotes = list_footnotes(answer.genres.iter().map(|row| row.plays), rows.len());
         let summary = format!(
             "{} {}",
             grouped(answer.unique_genres),
@@ -891,19 +964,19 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
     }
 
     // D · Playlists
-    let playlist_raw: Vec<&Rank> = answer.playlists.iter().collect();
-    if !playlist_raw.is_empty() {
-        let rows: Vec<ListRow> = playlist_raw
+    if !answer.playlists.is_empty() {
+        let rows: Vec<ListRow> = answer
+            .playlists
             .iter()
             .take(LIST_LIMIT)
             .map(|row| {
-                let (name, target) = resolve_playlist(&row.key, &row.name, candidates);
+                let (name, target, _) = resolve_playlist(&row.key, &row.name, candidates);
                 let count = plays_count(row.plays);
                 let spoken = join_spoken(&[&name, &count]);
                 ListRow { name, detail: String::new(), count, target, spoken }
             })
             .collect();
-        let footnotes = list_footnotes(&playlist_raw, rows.len());
+        let footnotes = list_footnotes(answer.playlists.iter().map(|row| row.plays), rows.len());
         out.push(Block::List(ListBlock {
             section: ListSection::Playlists,
             heading: PLAYLISTS_HEADING.to_owned(),
@@ -915,20 +988,6 @@ fn sections(answer: &Lookback, candidates: &LibraryCandidates<'_>) -> Vec<Block>
     }
 
     out
-}
-
-fn short_december_date(date: LocalDate) -> String {
-    let d = date.date();
-    let weekday = match d.weekday() {
-        Weekday::Mon => "Mon",
-        Weekday::Tue => "Tue",
-        Weekday::Wed => "Wed",
-        Weekday::Thu => "Thu",
-        Weekday::Fri => "Fri",
-        Weekday::Sat => "Sat",
-        Weekday::Sun => "Sun",
-    };
-    format!("{weekday} {} Dec", d.day())
 }
 
 fn longest_run_line(days: &[DayTotal]) -> Option<String> {
@@ -997,7 +1056,7 @@ fn days_block(answer: &Lookback, policy: Policy) -> Option<DaysBlock> {
     let mut lines = Vec::new();
     if answer.days.len() == 1 {
         let only = answer.days[0];
-        lines.push(format!("{} · {}", short_december_date(only.date), plays_count(only.plays)));
+        lines.push(format!("{} · {}", lookback::short_date(only.date, false), plays_count(only.plays)));
     } else {
         lines.push(format!("{} days with a play", grouped(answer.days.len() as u64)));
         let max_plays = answer.days.iter().map(|d| d.plays).max().unwrap_or(0);
@@ -1009,7 +1068,7 @@ fn days_block(answer: &Lookback, policy: Policy) -> Option<DaysBlock> {
             if peaks.len() == 1 {
                 lines.push(format!(
                     "Most plays on {} · {}",
-                    short_december_date(peaks[0].date),
+                    lookback::short_date(peaks[0].date, false),
                     plays_count(max_plays)
                 ));
             } else {
@@ -1373,6 +1432,70 @@ mod tests {
         stop_at(start, heard_ms, heard_ms)
     }
 
+    #[test]
+    fn account_fallback_beats_viewer_offset_at_month_edge_with_tied_zones() {
+        let mut reader = PlayReader::new();
+        let utc = |ts: &str| DateTime::parse_from_rfc3339(ts).unwrap().timestamp_millis() as u64;
+        let device = DeviceId::new(1).unwrap();
+
+        // Two detailed November starts in tied zones: Pacific/Auckland (+780) and
+        // America/Chicago (-360). Equal counts favour lexicographically first zone (-360).
+        for (n, at_ts, offset, zone) in [
+            (1, "2026-11-10T01:00:00Z", 780, "Pacific/Auckland"),
+            (3, "2026-11-12T01:00:00Z", -360, "America/Chicago"),
+        ] {
+            let at = utc(at_ts);
+            let facts = StartFacts {
+                local: LocalTime { offset_min: Some(offset), zone: Some(zone.into()) },
+                ..StartFacts::default()
+            };
+            let start = Row::start(&placed(n, at, lantern()), facts).unwrap();
+            let end = placed(n + 1, at + 30_000, stop(n, 30_000));
+            let end = Row::read(&end.line().unwrap()).unwrap();
+            for row in [start, end] {
+                assert_eq!(reader.observe(StoredRow::recap(device, row.original(), None)), RowOutcome::Accepted);
+            }
+        }
+
+        // Compact start at 2026-12-01T02:00:00Z: Nov 30 20:00 in -360 (out of December),
+        // even though it would be Dec 1 12:00 in the viewer's +600 offset.
+        let nov_edge = utc("2026-12-01T02:00:00Z");
+        compact(&mut reader, 5, nov_edge, song("nov-edge", "Early Drift", "Juniper Static", "Glasswork", PlayedFrom::Queue));
+        compact(&mut reader, 6, nov_edge + 30_000, stop(5, 30_000));
+
+        // Compact start at 2027-01-01T02:00:00Z: Dec 31 20:00 in -360 (in December),
+        // even though it would be Jan 1 12:00 in the viewer's +600 offset.
+        let dec_edge = utc("2027-01-01T02:00:00Z");
+        compact(&mut reader, 7, dec_edge, song("dec-edge", "Midnight Coast", "Violet Sundial", "Ink Harbour", PlayedFrom::Queue));
+        compact(&mut reader, 8, dec_edge + 40_000, stop(7, 40_000));
+
+        // Viewer sits at +600 (Brisbane), completely different from the inferred -360.
+        let answer = read(reader, query(600));
+        assert_eq!(answer.estimated_offset_min, Some(-360));
+        assert_eq!(answer.starts, 1);
+        assert_eq!(answer.plays, 1);
+        assert_eq!(answer.fallback_local_plays, 1);
+        let first = answer.first_play.as_ref().unwrap();
+        assert_eq!(first.title, "Midnight Coast");
+        assert_eq!(first.local_date, LocalDate::from_ymd(2026, 12, 31).unwrap());
+        assert_eq!((first.local_hour, first.local_minute), (20, 0));
+        assert!(first.local_estimated);
+
+        let got = super::view(
+            Some(&answer),
+            &lookback::LibraryCandidates::default(),
+            super::ViewState::default(),
+        );
+        assert_eq!(got.status, super::PageStatus::Ready);
+        let super::Block::Overview(ov) = &got.blocks[0] else {
+            panic!("expected OverviewBlock");
+        };
+        assert_eq!(ov.first_song.heading, "Your song");
+        assert_eq!(ov.first_song.when, "Thu 31 Dec, about 8:00 pm");
+        assert_eq!(ov.notes[0], "Listening time is approximate and includes only this play.");
+        assert_eq!(ov.notes[1], "Local time was estimated for 1 play.");
+    }
+
     fn stop_at(start: u8, heard_ms: u32, position_ms: u32) -> Kind {
         Kind::Stop {
             start: id(start),
@@ -1456,8 +1579,15 @@ mod view_tests {
 
     fn expected_about() -> AboutBlock {
         AboutBlock {
-            heading: ABOUT_HEADING.to_owned(),
-            lines: ABOUT_LINES.iter().map(|line| (*line).to_owned()).collect(),
+            heading: "About these figures".to_owned(),
+            lines: vec![
+                "This uses the history your devices have sent. Plays made offline can arrive later."
+                    .to_owned(),
+                "Detailed recording starts after you accept the notice. Ordinary history counts too, including plays before then or while detailed recording was off. Older apps can send fewer details."
+                    .to_owned(),
+                "Where local time is missing, we estimate it. This can change which plays fall in December."
+                    .to_owned(),
+            ],
         }
     }
 
@@ -1487,39 +1617,44 @@ mod view_tests {
     fn zero_short_unknown_and_one_have_distinct_words() {
         let none = LibraryCandidates::default();
 
-        // Loading state.
-        let loading = view(None, &none, ViewState::loading());
-        assert_eq!(loading.title, TITLE);
-        assert_eq!(loading.subtitle, SUBTITLE);
-        assert_eq!(loading.rule_note, RULE_NOTE);
-        assert_eq!(loading.back_label, BACK_LABEL);
-        assert_eq!(loading.refresh_label, REFRESH_LABEL);
+        // Loading state ignores any stale answer.
+        let stale = super::example_month();
+        let loading = view(Some(&stale), &none, ViewState::loading());
+        assert_eq!(loading.title, "Your December 2026");
+        assert_eq!(loading.subtitle, "1–31 December · Plays recorded on this account");
+        assert_eq!(
+            loading.rule_note,
+            "A play counts once you've heard 30 seconds. Your stats counts every start."
+        );
+        assert_eq!(loading.back_label, "Back");
+        assert_eq!(loading.refresh_label, "Refresh");
         assert_eq!(loading.status, PageStatus::Loading);
-        assert_eq!(loading.status_message.as_deref(), Some(LOADING_MESSAGE));
+        assert_eq!(loading.status_message.as_deref(), Some("Getting your December plays…"));
         assert!(loading.blocks.is_empty());
         assert!(loading.pending_sections.is_empty());
         assert!(loading.about.is_none());
 
-        // Failed state never shows zero.
-        let failed = view(None, &none, ViewState::failed());
+        // Failed state ignores any stale answer and never shows zero.
+        let failed = view(Some(&stale), &none, ViewState::failed());
         assert_eq!(failed.status, PageStatus::Error);
-        assert_eq!(failed.status_message.as_deref(), Some(ERROR_MESSAGE));
+        assert_eq!(
+            failed.status_message.as_deref(),
+            Some("Couldn't get your December plays. Try again.")
+        );
         assert!(failed.empty_message.is_none());
         assert!(failed.blocks.is_empty());
         assert!(failed.about.is_none());
 
-        // Wrong rule, missing answer on Ready, or out-of-month date are rejected as Error.
+        // Wrong rule, missing answer on Ready, or out-of-month date (even with valid first_play)
+        // are rejected as Error.
         let wrong_rule = Lookback { rule: CountRule::AllStarts, ..base_lookback() };
         assert_eq!(view(Some(&wrong_rule), &none, ViewState::default()).status, PageStatus::Error);
         assert_eq!(view(None, &none, ViewState::default()).status, PageStatus::Error);
-        let bad_day = Lookback {
+        let bad_day_only = Lookback {
             plays: 1,
             starts: 1,
             heard_ms: 30_000,
-            first_play: Some(FirstPlay {
-                local_date: LocalDate::from_ymd(2027, 1, 1).unwrap(),
-                ..first_play(1, 7, 42, false)
-            }),
+            first_play: Some(first_play(1, 7, 42, false)),
             days: vec![DayTotal {
                 date: LocalDate::from_ymd(2027, 1, 1).unwrap(),
                 plays: 1,
@@ -1527,12 +1662,15 @@ mod view_tests {
             }],
             ..base_lookback()
         };
-        assert_eq!(view(Some(&bad_day), &none, ViewState::default()).status, PageStatus::Error);
+        assert_eq!(view(Some(&bad_day_only), &none, ViewState::default()).status, PageStatus::Error);
 
         // Zero state 1: no recorded starts.
         let no_starts = view(Some(&base_lookback()), &none, ViewState::default());
         assert_eq!(no_starts.status, PageStatus::Empty);
-        assert_eq!(no_starts.empty_message.as_deref(), Some(EMPTY_NO_STARTS));
+        assert_eq!(
+            no_starts.empty_message.as_deref(),
+            Some("No December starts were found in your history.")
+        );
         assert!(no_starts.empty_notes.is_empty());
         assert!(no_starts.notices.is_empty());
         assert!(no_starts.blocks.is_empty());
@@ -1543,7 +1681,10 @@ mod view_tests {
         let short_only = Lookback { starts: 2, short_heard: 2, ..base_lookback() };
         let short_view = view(Some(&short_only), &none, ViewState::default());
         assert_eq!(short_view.status, PageStatus::Empty);
-        assert_eq!(short_view.empty_message.as_deref(), Some(EMPTY_SHORT_ONLY));
+        assert_eq!(
+            short_view.empty_message.as_deref(),
+            Some("No recorded play reached 30 seconds.")
+        );
         assert_eq!(short_view.empty_notes, vec!["2 starts were under 30 seconds."]);
         assert_eq!(short_view.about, Some(expected_about()));
 
@@ -1557,23 +1698,31 @@ mod view_tests {
         };
         let unknown_view = view(Some(&unknown), &none, ViewState::default());
         assert_eq!(unknown_view.status, PageStatus::Empty);
-        assert_eq!(unknown_view.notices, vec![UNREADABLE_HISTORY_NOTICE]);
-        assert_eq!(unknown_view.empty_message.as_deref(), Some(EMPTY_UNCONFIRMED));
+        assert_eq!(
+            unknown_view.notices,
+            vec!["Some history couldn't be read. These figures may be incomplete."]
+        );
+        assert_eq!(
+            unknown_view.empty_message.as_deref(),
+            Some("We couldn't confirm 30 seconds for any December play.")
+        );
         assert_eq!(
             unknown_view.empty_notes,
             vec!["1 start was under 30 seconds.", "Time heard was missing for 1 start."]
         );
         assert_eq!(unknown_view.about, Some(expected_about()));
 
-        // One-play mode: seconds (< 1 min), blank title -> "Unknown song", blank artist omitted,
-        // retained album ID without title -> "Unknown album", playlist fallback -> unavailable,
-        // zero artists -> "No artist details", A only + About, no lists or charts.
+        // One-play mode: fractional 59,999 ms (< 1 min -> 59 seconds), blank title -> "Unknown song",
+        // blank artist omitted, retained album ID without title -> "Unknown album", deleted unnamed
+        // playlist -> separate spoken fallback sentence, zero artists -> "No artist details",
+        // singular time-approximation note, A only + About, no lists or charts.
         let one_play = Lookback {
             starts: 4,
             plays: 1,
-            heard_ms: 45_000,
+            heard_ms: 59_999,
             short_heard: 1,
             unknown_heard: 2,
+            unreadable_rows_scanned: 2,
             fallback_local_plays: 1,
             unique_songs: 1,
             unique_artists: 0,
@@ -1595,37 +1744,45 @@ mod view_tests {
                 local_minute: 42,
                 local_estimated: true,
             }),
-            days: vec![DayTotal { date: dec(1), plays: 1, heard_ms: 45_000 }],
+            days: vec![DayTotal { date: dec(1), plays: 1, heard_ms: 59_999 }],
             ..base_lookback()
         };
         let one_view = view(Some(&one_play), &none, ViewState::default());
         assert_eq!(one_view.status, PageStatus::Ready);
+        assert_eq!(
+            one_view.notices,
+            vec!["Some history couldn't be read. These figures may be incomplete."]
+        );
         assert!(one_view.pending_sections.is_empty());
         assert_eq!(one_view.about, Some(expected_about()));
         assert_eq!(one_view.blocks.len(), 1);
         let Block::Overview(ov) = &one_view.blocks[0] else {
             panic!("expected OverviewBlock");
         };
-        assert_eq!(ov.first_song.heading, YOUR_SONG_HEADING);
-        assert_eq!(ov.first_song.title, UNKNOWN_SONG);
+        assert_eq!(ov.first_song.heading, "Your song");
+        assert_eq!(ov.first_song.title, "Unknown song");
         assert_eq!(ov.first_song.artist, None);
-        assert_eq!(ov.first_song.album.as_deref(), Some(UNKNOWN_ALBUM));
-        assert_eq!(ov.first_song.playlist.as_deref(), Some(super::super::stats::UNNAMED_PLAYLIST));
+        assert_eq!(ov.first_song.album.as_deref(), Some("Unknown album"));
+        assert_eq!(ov.first_song.playlist.as_deref(), Some("Playlist name unavailable"));
         assert_eq!(ov.first_song.when, "Tue 1 Dec, about 7:42 am");
+        assert_eq!(
+            ov.first_song.spoken,
+            "Your song: Unknown song, on Unknown album, Tue 1 Dec, about 7:42 am. Playlist name unavailable."
+        );
         assert_eq!(
             ov.figures,
             vec![
                 Figure { value: Some("1".into()), label: "play".into(), spoken: "1 play".into() },
                 Figure {
-                    value: Some("45".into()),
+                    value: Some("59".into()),
                     label: "seconds listened".into(),
-                    spoken: "45 seconds listened".into(),
+                    spoken: "59 seconds listened".into(),
                 },
                 Figure { value: Some("1".into()), label: "song".into(), spoken: "1 song".into() },
                 Figure {
                     value: None,
-                    label: NO_ARTIST_DETAILS.into(),
-                    spoken: NO_ARTIST_DETAILS.into(),
+                    label: "No artist details".into(),
+                    spoken: "No artist details".into(),
                 },
                 Figure { value: Some("1".into()), label: "album".into(), spoken: "1 album".into() },
                 Figure {
@@ -1638,25 +1795,37 @@ mod view_tests {
         assert_eq!(
             ov.notes,
             vec![
-                TIME_APPROXIMATE_NOTE,
+                "Listening time is approximate and includes only this play.",
                 "Local time was estimated for 1 play.",
-                EARLIER_PLAYS_GROUPING_NOTE,
+                "Earlier plays can list several artists as one and split one album across artists.",
                 "1 start was under 30 seconds.",
                 "Time heard was missing for 2 starts.",
             ]
         );
 
-        // One-play mode with 1 minute, no album, 0 playlists, and live playlist rename check.
+        // Real playlist literally named "Playlist name unavailable" still speaks as a playlist name.
+        let literal_pl = [PlaylistCandidate { id: "pl-1", name: "Playlist name unavailable" }];
+        let literal_candidates = LibraryCandidates { playlists: &literal_pl, ..none };
+        let literal_view = view(Some(&one_play), &literal_candidates, ViewState::default());
+        let Block::Overview(ov_lit) = &literal_view.blocks[0] else {
+            panic!("expected OverviewBlock");
+        };
+        assert_eq!(
+            ov_lit.first_song.spoken,
+            "Your song: Unknown song, on Unknown album, from playlist Playlist name unavailable, Tue 1 Dec, about 7:42 am"
+        );
+
+        // One-play mode with 119,999 ms (floors to 1 minute), no album, 0 playlists.
         let one_min = Lookback {
             starts: 1,
             plays: 1,
-            heard_ms: 60_000,
+            heard_ms: 119_999,
             unique_songs: 1,
             unique_artists: 1,
             unique_albums: 0,
             unique_playlists: 0,
             first_play: Some(FirstPlay { album: String::new(), ..first_play(1, 7, 42, false) }),
-            days: vec![DayTotal { date: dec(1), plays: 1, heard_ms: 60_000 }],
+            days: vec![DayTotal { date: dec(1), plays: 1, heard_ms: 119_999 }],
             ..base_lookback()
         };
         let one_min_view = view(Some(&one_min), &none, ViewState::default());
@@ -1669,9 +1838,10 @@ mod view_tests {
         assert_eq!(ov2.figures[1].value.as_deref(), Some("1"));
         assert_eq!(ov2.figures[1].label, "minute listened");
         assert_eq!(ov2.figures[4].value, None);
-        assert_eq!(ov2.figures[4].label, NO_ALBUM_DETAILS);
+        assert_eq!(ov2.figures[4].label, "No album details");
         assert_eq!(ov2.figures[5].value.as_deref(), Some("0"));
         assert_eq!(ov2.figures[5].label, "playlists");
+        assert_eq!(ov2.notes[0], "Listening time is approximate and includes only this play.");
     }
 
     #[test]
@@ -1790,6 +1960,10 @@ mod view_tests {
         // Playlists: live rename + target; deleted playlist keeps copied name and target None.
         let Block::List(playlists_block) = &v.blocks[5] else { panic!("expected Playlists block") };
         assert_eq!(playlists_block.section, ListSection::Playlists);
+        assert_eq!(
+            playlists_block.note,
+            "A play counts here if it started from a playlist. Names can change."
+        );
         assert_eq!(playlists_block.rows[0].name, "Current Drive");
         assert_eq!(
             playlists_block.rows[0].target,
@@ -1797,6 +1971,49 @@ mod view_tests {
         );
         assert_eq!(playlists_block.rows[1].name, "Saved Copy");
         assert_eq!(playlists_block.rows[1].target, None);
+
+        // Several plays from one playlist (plus blank live name falling back to copied name)
+        // still uses the same number-independent playlist note and plural time note.
+        let one_playlist_many = Lookback {
+            starts: 3,
+            plays: 3,
+            heard_ms: 120_000,
+            fallback_local_plays: 14,
+            unique_songs: 1,
+            unique_playlists: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 3)],
+            playlists: vec![rank("pl-blank", "Morning Walk", "", "", 3)],
+            first_play: Some(first_play(8, 19, 0, false)),
+            days: vec![DayTotal { date: dec(8), plays: 3, heard_ms: 120_000 }],
+            ..base_lookback()
+        };
+        let blank_live = [PlaylistCandidate { id: "pl-blank", name: "   " }];
+        let one_pl_view = view(
+            Some(&one_playlist_many),
+            &LibraryCandidates { playlists: &blank_live, ..LibraryCandidates::default() },
+            ViewState::default(),
+        );
+        let Block::Overview(one_pl_ov) = &one_pl_view.blocks[0] else {
+            panic!("expected OverviewBlock");
+        };
+        assert_eq!(
+            one_pl_ov.notes[0],
+            "Listening time is approximate and includes only these plays."
+        );
+        assert_eq!(one_pl_ov.notes[1], "Local time was estimated for 14 plays.");
+        let Block::List(one_pl_block) = &one_pl_view.blocks[2] else {
+            panic!("expected Playlists block");
+        };
+        assert_eq!(one_pl_block.section, ListSection::Playlists);
+        assert_eq!(
+            one_pl_block.note,
+            "A play counts here if it started from a playlist. Names can change."
+        );
+        assert_eq!(one_pl_block.rows[0].name, "Morning Walk");
+        assert_eq!(
+            one_pl_block.rows[0].target,
+            Some(RowTarget { kind: TargetKind::Playlist, id: "pl-blank".into() })
+        );
 
         // Days: 2 days tied at 9 plays.
         let Block::Days(days_block) = &v.blocks[6] else { panic!("expected Days block") };
@@ -2015,11 +2232,13 @@ mod view_tests {
         let got = view(Some(&answer), &LibraryCandidates::default(), ViewState::default());
 
         let expected = DecemberView {
-            title: TITLE.to_owned(),
-            subtitle: SUBTITLE.to_owned(),
-            rule_note: RULE_NOTE.to_owned(),
-            back_label: BACK_LABEL.to_owned(),
-            refresh_label: REFRESH_LABEL.to_owned(),
+            title: "Your December 2026".to_owned(),
+            subtitle: "1–31 December · Plays recorded on this account".to_owned(),
+            rule_note:
+                "A play counts once you've heard 30 seconds. Your stats counts every start."
+                    .to_owned(),
+            back_label: "Back".to_owned(),
+            refresh_label: "Refresh".to_owned(),
             status: PageStatus::Ready,
             status_message: None,
             notices: Vec::new(),
@@ -2028,7 +2247,7 @@ mod view_tests {
             blocks: vec![
                 Block::Overview(OverviewBlock {
                     first_song: FirstSongCard {
-                        heading: FIRST_SONG_HEADING.to_owned(),
+                        heading: "First song".to_owned(),
                         title: "Glass Lantern".to_owned(),
                         artist: Some("Juniper Static".to_owned()),
                         album: None,
@@ -2070,18 +2289,20 @@ mod view_tests {
                         },
                     ],
                     notes: vec![
-                        TIME_APPROXIMATE_NOTE.to_owned(),
+                        "Listening time is approximate and includes only these plays.".to_owned(),
                         "Local time was estimated for 1 play.".to_owned(),
-                        EARLIER_PLAYS_GROUPING_NOTE.to_owned(),
+                        "Earlier plays can list several artists as one and split one album across artists."
+                            .to_owned(),
                         "1 start was under 30 seconds.".to_owned(),
                         "Time heard was missing for 1 start.".to_owned(),
                     ],
                 }),
                 Block::List(ListBlock {
                     section: ListSection::Songs,
-                    heading: SONGS_HEADING.to_owned(),
+                    heading: "Songs".to_owned(),
                     summary: None,
-                    note: SONGS_NOTE.to_owned(),
+                    note: "Separate copies in your library can count as different songs."
+                        .to_owned(),
                     rows: vec![
                         ListRow {
                             name: "Copper Rain".to_owned(),
@@ -2114,13 +2335,14 @@ mod view_tests {
                             spoken: "Tidal Window, Violet Sundial, Ink Harbour, 1 play".to_owned(),
                         },
                     ],
-                    footnotes: vec![EACH_ONE_PLAY_NOTE.to_owned()],
+                    footnotes: vec!["Each had one play.".to_owned()],
                 }),
                 Block::List(ListBlock {
                     section: ListSection::Artists,
-                    heading: ARTISTS_HEADING.to_owned(),
+                    heading: "Artists".to_owned(),
                     summary: None,
-                    note: ARTISTS_NOTE.to_owned(),
+                    note: "A play can count for several artists. Earlier credits can appear under one name."
+                        .to_owned(),
                     rows: vec![
                         ListRow {
                             name: "Juniper Static".to_owned(),
@@ -2141,9 +2363,10 @@ mod view_tests {
                 }),
                 Block::List(ListBlock {
                     section: ListSection::Albums,
-                    heading: ALBUMS_HEADING.to_owned(),
+                    heading: "Albums".to_owned(),
                     summary: None,
-                    note: ALBUMS_NOTE.to_owned(),
+                    note: "Earlier plays can show the same album under different artists."
+                        .to_owned(),
                     rows: vec![
                         ListRow {
                             name: "Glasswork".to_owned(),
@@ -2164,9 +2387,9 @@ mod view_tests {
                 }),
                 Block::List(ListBlock {
                     section: ListSection::Genres,
-                    heading: GENRES_HEADING.to_owned(),
+                    heading: "Genres".to_owned(),
                     summary: Some("1 genre".to_owned()),
-                    note: GENRES_NOTE.to_owned(),
+                    note: "Only saved tags count. One song can have several.".to_owned(),
                     rows: vec![ListRow {
                         name: "Indie Folk".to_owned(),
                         detail: String::new(),
@@ -2181,9 +2404,10 @@ mod view_tests {
                 }),
                 Block::List(ListBlock {
                     section: ListSection::Playlists,
-                    heading: PLAYLISTS_HEADING.to_owned(),
+                    heading: "Playlists".to_owned(),
                     summary: None,
-                    note: PLAYLISTS_NOTE.to_owned(),
+                    note: "A play counts here if it started from a playlist. Names can change."
+                        .to_owned(),
                     rows: vec![ListRow {
                         name: "Night Drive".to_owned(),
                         detail: String::new(),
@@ -2194,13 +2418,13 @@ mod view_tests {
                     footnotes: Vec::new(),
                 }),
                 Block::Days(DaysBlock {
-                    heading: DAYS_HEADING.to_owned(),
+                    heading: "Days you listened".to_owned(),
                     lines: vec![
                         "2 days with a play".to_owned(),
                         "Most plays on Tue 8 Dec · 2 plays".to_owned(),
                     ],
                     notes: vec![
-                        DAYS_GAP_NOTE.to_owned(),
+                        "A gap means no play was recorded for that day.".to_owned(),
                         "Local time was estimated for 1 play.".to_owned(),
                     ],
                     spoken: "Days you listened. 2 days with a play. Most plays on Tue 8 Dec · 2 plays. A gap means no play was recorded for that day. Local time was estimated for 1 play."
@@ -2385,6 +2609,93 @@ mod view_tests {
             let encoded = serde_json::to_string(&decision).unwrap();
             let decoded: EntryDecision = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, decision);
+        }
+
+        // Raw consumer JSON check (decoupled from Rust Deserialize): notices precede blocks,
+        // song targets carry lookup keys while absent artists stay null, and literal M1 notes
+        // appear on the wire.
+        let warned = Lookback { unreadable_rows_scanned: 2, ..super::example_month() };
+        let warned_view = view(
+            Some(&warned),
+            &none,
+            ViewState::ready(
+                RecordingState::Off,
+                Policy { show_when_recording_off: true, ..Policy::default() },
+            ),
+        );
+        let raw: JsonValue = serde_json::to_value(&warned_view).unwrap();
+        assert_no_raw_numbers_or_bools(&raw, "DecemberView.warned");
+        assert_eq!(raw["status"], "ready");
+        assert_eq!(
+            raw["notices"],
+            serde_json::json!([
+                "Detailed recording is off. This uses your ordinary listening history and any earlier details you kept.",
+                "Some history couldn't be read. These figures may be incomplete."
+            ])
+        );
+        assert_eq!(raw["blocks"][0]["kind"], "overview");
+        assert_eq!(
+            raw["blocks"][0]["notes"][0],
+            "Listening time is approximate and includes only these plays."
+        );
+        assert_eq!(
+            raw["blocks"][1]["rows"][0]["target"],
+            serde_json::json!({ "kind": "song", "id": "copper" })
+        );
+        assert!(raw["blocks"][2]["rows"][0]["target"].is_null());
+        assert_eq!(
+            raw["blocks"][5]["note"],
+            "A play counts here if it started from a playlist. Names can change."
+        );
+        assert_eq!(raw["about"]["lines"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn debug_output_redacts_listening_history() {
+        let v = view(Some(&super::example_month()), &LibraryCandidates::default(), ViewState::default());
+        let mut rendered = vec![format!("{v:?}")];
+        assert_eq!(rendered[0], "DecemberView(..)");
+        for block in &v.blocks {
+            rendered.push(format!("{block:?}"));
+            match block {
+                Block::Overview(ov) => {
+                    rendered.push(format!("{ov:?}"));
+                    rendered.push(format!("{:?}", ov.first_song));
+                    for fig in &ov.figures {
+                        rendered.push(format!("{fig:?}"));
+                    }
+                }
+                Block::List(list) => {
+                    rendered.push(format!("{list:?}"));
+                    for row in &list.rows {
+                        rendered.push(format!("{row:?}"));
+                        if let Some(target) = &row.target {
+                            rendered.push(format!("{target:?}"));
+                        }
+                    }
+                }
+                Block::Days(days) => rendered.push(format!("{days:?}")),
+            }
+        }
+        let all_debug = rendered.join("\n");
+        for secret in [
+            "Glass Lantern",
+            "Copper Rain",
+            "Tidal Window",
+            "Juniper Static",
+            "Violet Sundial",
+            "Glasswork",
+            "Ink Harbour",
+            "Night Drive",
+            "Indie Folk",
+            "copper",
+            "lantern",
+            "tidal",
+            "7:42",
+            "Tue 1 Dec",
+            "Tue 8 Dec",
+        ] {
+            assert!(!all_debug.contains(secret), "Debug output leaked {secret:?}: {all_debug}");
         }
     }
 }
