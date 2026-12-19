@@ -496,6 +496,47 @@ fn an_off_account_uploads_what_is_waiting_and_ends_with_nothing_left() {
     }
 }
 
+/// The lead's ruling of 19 Dec (O3's walk of the released phones): rows a device made and held
+/// under the old rules (its old version read "not accepted" for an account switched off
+/// elsewhere, or on by default and never accepted) are in its recap journal when it updates.
+/// Core sends them once it knows the state, whatever it is: taken in `accepted` and `on`,
+/// stripped or refused in `off`, and settled; in `not_told` held until OK or Switch off is
+/// answered. Nothing stays held for ever, and nothing is dropped unsent.
+#[test]
+fn rows_held_by_an_older_version_go_once_the_state_is_known() {
+    let cases = [
+        (Recording::Off, None), (Recording::On, None), (Recording::Accepted, None),
+        (Recording::NotTold, Some((RecapPress::Ok, Recording::On))),
+        (Recording::NotTold, Some((RecapPress::SwitchOff, Recording::Off))),
+    ];
+    for (first, then) in cases {
+        let (mut rig, read) = choosing();
+        // Held from before the update: waiting in the recap journal at the start.
+        rig.waiting(1, 0, 1);
+        rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 1, pending: 2, from_sequence: 1 }));
+        assert!(rig.recap_effects().is_empty(), "{first:?}: nothing read while the state is not known");
+        rig.reply(read, state(first));
+        if let Some((press_it, answer)) = then {
+            rig.happen(Happened::Wake);
+            assert!(rig.recap_effects().is_empty(), "{first:?}: held until OK or Switch off is answered");
+            let (pressed, _) = sent(&rig.happen(press(press_it)));
+            rig.reply(pressed, state(answer));
+        }
+        rig.happen(Happened::Wake);
+        let effects = rig.recap_effects();
+        let [RecapJournalDo::Read { read, .. }] = effects.as_slice() else { panic!("{first:?} {then:?}: the held rows are read: {effects:?}") };
+        let out = rig.happen(Happened::Recap(RecapInput::Read { read: *read, account: ours(), life: 1, rows: vec![row(1, "play"), row(2, "action")] }));
+        let upload = ask_to(&out, ev::recap::PATH).id;
+        let second = if matches!(first, Recording::Off) || matches!(then, Some((_, Recording::Off))) { ev::Outcome::Refused } else { ev::Outcome::Taken };
+        rig.reply(upload, upload_answer(&[(1, ev::Outcome::Taken), (2, second)]));
+        let settled: Vec<EventId> = rig.recap_effects().into_iter().flat_map(|effect| match effect {
+            RecapJournalDo::Taken { ids, .. } | RecapJournalDo::Refused { ids, .. } => ids,
+            _ => Vec::new(),
+        }).collect();
+        assert_eq!(settled, vec![event_id(1), event_id(2)], "{first:?} {then:?}: both settled, none dropped unsent");
+    }
+}
+
 /// Point 7: `not_told` holds uploads (the server says the notice is needed, as before), and
 /// it is the notice that ends the hold: after OK the rows go.
 #[test]
