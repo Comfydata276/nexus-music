@@ -310,6 +310,7 @@ impl Accounts {
                         return Err(busy());
                     }
                     spend(keeper, &request, &hash, now, None, &admission.seen, cutoff.settings)?;
+                    admission.evict_lookback(account.get());
                     Ok(Plan::Work(cutoff.result, true))
                 }
                 change => {

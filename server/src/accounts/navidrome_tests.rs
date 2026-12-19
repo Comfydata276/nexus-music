@@ -830,3 +830,69 @@ fn six_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
     release.send(()).unwrap();
     rig.bench.runtime.block_on(clock).unwrap().unwrap();
 }
+
+#[test]
+fn removing_an_account_with_or_without_navidrome_evicts_its_lookback_cache_immediately() {
+    use nexus_core::nexus::events::lookback::{self, CountRule, Query};
+    let mut rig = Rig::new("nav-evict-lookback", true);
+    rig.save_admin();
+    let kept = rig.add("evict-kept", "evict-kept@example.test");
+    let removed = rig.add("evict-removed", "evict-removed@example.test");
+    let CodeDelivery::Issued(kept_code) = kept.code else { panic!("no code for kept") };
+    let CodeDelivery::Issued(removed_code) = removed.code else { panic!("no code for removed") };
+    let kept_user = bench::signed_in(&rig.bench.sign_in(bench::with_code(&kept_code, &rig.nexus_password), 3));
+    let removed_user = bench::signed_in(&rig.bench.sign_in(bench::with_code(&removed_code, &rig.nexus_password), 4));
+
+    let app = crate::events::router(
+        Router::new(),
+        rig.bench.accounts.clone(),
+        None,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        None,
+    );
+    let query = Query {
+        from_date: None,
+        through_date: None,
+        rule: CountRule::AllStarts,
+        fallback_offset_min: 600,
+    };
+    for user in [&kept_user, &removed_user] {
+        let body = lookback::write_request(bench::head(user.restore), query).unwrap();
+        let auth = user.session.authorization();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(lookback::PATH)
+            .header("authorization", auth.as_str())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.bytes().to_vec()))
+            .unwrap();
+        let resp = rig.bench.runtime.block_on(app.clone().oneshot(req)).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(rig.bench.accounts.admission.lookback_cached_for(kept.account.get()), 1);
+    assert_eq!(rig.bench.accounts.admission.lookback_cached_for(removed.account.get()), 1);
+
+    // Path 3: delete_without_navidrome evicts kept immediately without touching removed.
+    let (request_id, grant) = rig.grant(Action::DeleteAccount(kept.account));
+    let request = admin::DeleteAccount {
+        request_id,
+        grant,
+        head: bench::head(rig.staff.restore),
+        change: admin::DeleteTarget { account: kept.account },
+    };
+    let _: admin::Applied = decode(rig.bench.runtime.block_on(
+        rig.bench.accounts.delete_without_navidrome(rig.session(), request),
+    ));
+    assert_eq!(rig.bench.accounts.admission.lookback_cached_for(kept.account.get()), 0);
+    assert_eq!(rig.bench.accounts.admission.lookback_cached_for(removed.account.get()), 1);
+
+    // Path 4: NavidromeChange::Remove (remove account with its music login) must also evict immediately.
+    let reply: admin::NavidromeApplied = rig.change(NavidromeChange::Remove(removed.account));
+    assert_eq!(reply.navidrome, None);
+    assert_eq!(
+        rig.bench.accounts.admission.lookback_cached_for(removed.account.get()),
+        0,
+        "NavidromeChange::Remove must evict the removed account's cached look-back answers at once"
+    );
+}
