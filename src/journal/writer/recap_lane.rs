@@ -174,13 +174,18 @@ impl Lane {
             self.disk.switch = Some(Switch { life });
             self.disk.off = OffMarker::Absent;
         } else {
-            self.disk.off = OffMarker::Kept(SwitchedOff { life });
-            self.disk.switch = None;
+            self.hold_off(life);
             fs::create_dir_all(&self.dir.0)?;
             write_json(&off, &SwitchedOff { life })?;
             remove(&switch)?;
         }
         Ok(())
+    }
+
+    /// A2: an off of `life` held in memory, whatever is on disk (the marker not written yet).
+    pub(super) fn hold_off(&mut self, life: u64) {
+        self.disk.off = OffMarker::Kept(SwitchedOff { life });
+        self.disk.switch = None;
     }
 
     pub(super) fn append(&mut self, life: u64, row: &Row) -> io::Result<bool> {

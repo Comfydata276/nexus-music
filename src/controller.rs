@@ -1595,11 +1595,8 @@ impl Controller {
                 app.invoke_form_closed();
                 // The recap dialog goes with the window: not on screen until it is back (C53).
                 app.invoke_recap_hidden();
-                // A2: the one-time notice at a server that takes choices, taken away by the
-                // window closing without a press: core puts it off for this run.
-                if ctl.ui.get_recap_choice_drawn() {
-                    ctl.ui.global::<ui::RecapChoice>().invoke_press("closed".into());
-                }
+                // A2: the one-time notice, taken away without a press.
+                ctl.recap_choice_gone_with_the_window();
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
@@ -1911,6 +1908,14 @@ impl Controller {
         self.save_settings();
         self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
+    }
+
+    /// A2: the one-time notice at a server that takes choices, taken away by the window going
+    /// (to the tray, or the app ending) without a press: core puts it off for this run.
+    pub(crate) fn recap_choice_gone_with_the_window(&self) {
+        if self.ui.get_recap_choice_drawn() {
+            self.ui.global::<ui::RecapChoice>().invoke_press("closed".into());
+        }
     }
 
     fn finish_quit(self: &Rc<Self>) {

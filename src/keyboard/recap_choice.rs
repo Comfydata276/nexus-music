@@ -137,7 +137,10 @@ fn the_notice_waits_for_what_comes_before_it() {
     let ui = window.ui();
     let (app, prompt, pane) = (ui.global::<ui::App>(), ui.global::<ui::Prompt>(), ui.global::<ui::Listening>());
     window.put(Some(&view(Some(Recording::NotTold))));
-    let before_it: [(&str, &dyn Fn(bool)); 4] = [
+    let before_it: [(&str, &dyn Fn(bool)); 5] = [
+        // R-A2W should-know 4: a kept session while the sign-in form is up (another backend
+        // answered at the address): the form, never the notice over it.
+        ("the sign-in form", &|on| app.set_show_sign_in(on)),
         ("what the server records", &|on| app.set_nexus_notice(if on { "It records." } else { "" }.into())),
         ("requests changed", &|on| app.set_requests_upgrade(if on { "Changed." } else { "" }.into())),
         ("a prompt", &|on| prompt.set_open(on)),
@@ -276,7 +279,10 @@ fn the_rows_are_bound_to_the_view() {
     assert_eq!(rows.matches("enabled: !RecapChoice.working;").count(), 2);
     assert!(rows.contains("if App.nexus-signed-in && RecapChoice.shown && RecapChoice.comparisons-shown: SettingRow {"));
     assert!(!rows.contains("RecapChoice.on =") && !rows.contains("comparisons-in ="), "a press never moves a switch");
-    assert!(rows.contains("title: RecapChoice.read;") && rows.contains("RecapChoice.read-recorded();"));
+    // The row that opens the text: named by the text's own heading, its button core's
+    // `words.read`, as on the phone (R-A2W should-know 3).
+    assert!(rows.contains("title: RecapChoice.recorded-title;") && rows.contains("text: RecapChoice.read;")
+        && rows.contains("RecapChoice.read-recorded();"));
     let toggle = std::fs::read_to_string("ui/widgets.slint").unwrap();
     let toggle = &toggle[toggle.find("export component Toggle").unwrap()..];
     let toggle = &toggle[..toggle.find("\n}\n").unwrap()];
@@ -286,7 +292,7 @@ fn the_rows_are_bound_to_the_view() {
     let controller = std::fs::read_to_string("src/controller.rs").unwrap();
     let close = &controller[controller.find("app.invoke_recap_hidden();").unwrap()..];
     let close = &close[..close.find("CloseRequestResponse").unwrap()];
-    assert!(close.contains("if ctl.ui.get_recap_choice_drawn() {\n                    ctl.ui.global::<ui::RecapChoice>().invoke_press(\"closed\".into());"));
+    assert!(close.contains("ctl.recap_choice_gone_with_the_window();"), "the window's close: see the_window_closing_is_closed");
 }
 
 /// What core says is put on the window each time it changes, and "Read what is recorded"
@@ -309,4 +315,112 @@ fn the_view_is_put_on_the_window_and_the_text_kept_open() {
     let text = nexus_core::nexus::account::Notice::RECAP_TEXT;
     assert_eq!(text.split_once("\n\n").unwrap().0, "What this server records");
     assert_eq!(crate::nexus::recap_choice_shown_recorded(&view(Some(Recording::NotTold))), text.split_once("\n\n").unwrap().1);
+    let _loop = crate::controller::test_loop::take();
+    let window = Window::new("nexus-recap-choice-row-words", SIZES[0]);
+    window.put(Some(&view(Some(Recording::On))));
+    let choice = window.ui().global::<ui::RecapChoice>();
+    assert_eq!((choice.get_recorded_title().as_str(), choice.get_read().as_str()), ("What this server records", words::RECAP_ONCE_READ));
+}
+
+/// R-A2W should-know 6: the window really closing while the notice is drawn is `closed`, once;
+/// not drawn (at a server without choices, or after an answer), it presses nothing.
+#[test]
+fn the_window_closing_is_closed() {
+    let _loop = crate::controller::test_loop::take();
+    let window = Window::new("nexus-recap-choice-close", SIZES[0]);
+    let ctl = window.shown.ctl.clone();
+    window.ui().window().on_close_requested(move || {
+        ctl.recap_choice_gone_with_the_window();
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    let close = || {
+        window.ui().window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        window.pressed()
+    };
+    window.put(Some(&view(Some(Recording::NotTold))));
+    assert_eq!(close(), ["closed"], "drawn: closed");
+    window.put(Some(&view(Some(Recording::On))));
+    assert!(close().is_empty(), "not wanted: nothing");
+    window.put(None);
+    assert!(close().is_empty(), "no view: nothing");
+}
+
+/// The middles of the switches drawn on (the accent's colour) in the right half of the
+/// window, top to bottom.
+fn switches_on(window: &Window) -> Vec<(f32, f32)> {
+    let picture = window.ui().window().take_snapshot().unwrap();
+    let (width, height) = (picture.width() as usize, picture.height() as usize);
+    let accent = window.ui().global::<ui::Theme>().get_accent_bright();
+    let near = |pixel: &slint::Rgba8Pixel| [(pixel.r, accent.red()), (pixel.g, accent.green()), (pixel.b, accent.blue())]
+        .iter().all(|(a, b)| a.abs_diff(*b) <= 6);
+    let pixels = picture.as_slice();
+    let mut found: Vec<(f32, f32)> = Vec::new();
+    for y in 0..height {
+        for x in width / 2..width {
+            if near(&pixels[y * width + x]) && !found.iter().any(|(fx, fy)| (fx - x as f32).abs() < 40.0 && (fy - y as f32).abs() < 30.0) {
+                // A switch is 40 by 24: its middle from its first lit pixel (the top of its
+                // round end, 12 below and 8 to the right of which is inside).
+                found.push((x as f32 + 8.0, y as f32 + 12.0));
+            }
+        }
+    }
+    found
+}
+
+/// Whether the keyboard's ring is drawn around the switch at `at` (3 px outside its left end).
+fn ringed(window: &Window, (x, y): (f32, f32)) -> bool {
+    let picture = window.ui().window().take_snapshot().unwrap();
+    let text = window.ui().global::<ui::Theme>().get_text();
+    let pixel = picture.as_slice()[y as usize * picture.width() as usize + (x - 21.0) as usize];
+    [(pixel.r, text.red()), (pixel.g, text.green()), (pixel.b, text.blue())].iter().all(|(a, b)| a.abs_diff(*b) <= 24)
+}
+
+/// R-A2W should-know 6: the Settings switches really worked, by the pointer and by the keys:
+/// each asks the press of its row and is not moved by it; while saving, unknown, it asks
+/// nothing; off, it asks to switch on.
+#[test]
+fn the_switches_are_worked_by_the_pointer_and_the_keys() {
+    let _loop = crate::controller::test_loop::take();
+    let window = Window::new("nexus-recap-choice-worked", SIZES[0]);
+    let ui = window.ui();
+    let (app, settings) = (ui.global::<ui::App>(), ui.global::<ui::Settings>());
+    app.set_nexus_signed_in(true);
+    app.set_page(ui::Page::Settings);
+    settings.set_tab(5);
+    window.put(Some(&view(Some(Recording::On))));
+    let lit = switches_on(&window);
+    assert!(lit.len() >= 2, "the recording and comparisons switches, on: {lit:?}");
+    let (recording, comparisons) = (lit[0], lit[1]);
+    window.shown.click(recording.0, recording.1);
+    assert_eq!(window.pressed(), ["switch_off"], "the recording switch, clicked");
+    assert_eq!(switches_on(&window)[..2], lit[..2], "not moved by the press");
+    window.shown.click(comparisons.0, comparisons.1);
+    assert_eq!(window.pressed(), ["leave_comparisons"], "the comparisons switch, clicked");
+    // By the keys: Tab to the recording switch, then Return and Space.
+    let mut tabs = 0;
+    while !ringed(&window, recording) {
+        window.shown.key(Key::Tab);
+        tabs += 1;
+        assert!(tabs < 40, "Tab never reached the recording switch");
+    }
+    assert!(window.pressed().is_empty(), "Tab presses nothing");
+    window.shown.key(Key::Return);
+    assert_eq!(window.pressed(), ["switch_off"], "Return");
+    window.shown.key(" ");
+    assert_eq!(window.pressed(), ["switch_off"], "Space");
+    // Saving: neither the pointer nor the keys ask anything.
+    let mut saving = view(Some(Recording::On));
+    saving.working = true;
+    window.put(Some(&saving));
+    window.shown.click(recording.0, recording.1);
+    window.shown.key(Key::Return);
+    assert!(window.pressed().is_empty(), "while saving");
+    // Off: the same switch asks to switch on.
+    window.put(Some(&view(Some(Recording::Off))));
+    window.shown.click(recording.0, recording.1);
+    assert_eq!(window.pressed(), ["switch_on"], "off, clicked");
+    // Not known: no switch there to work.
+    window.put(Some(&view(None)));
+    window.shown.click(recording.0, recording.1);
+    assert!(window.pressed().is_empty(), "not known");
 }

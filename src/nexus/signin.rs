@@ -1805,6 +1805,8 @@ struct RecapChoiceShown {
     comparisons_row: &'static str,
     /// The text "Read what is recorded" opens, under the page's own title.
     recorded: &'static str,
+    /// The name of the Settings row that opens it: the text's own heading, as on the phone.
+    recorded_title: &'static str,
 }
 
 fn recap_choice_shown(view: Option<&RecapChoiceView>) -> RecapChoiceShown {
@@ -1833,6 +1835,7 @@ fn recap_choice_shown(view: Option<&RecapChoiceView>) -> RecapChoiceShown {
         comparisons_in: view.comparisons == Some(true),
         comparisons_row: words.comparisons_row,
         recorded: words.recorded.split_once("\n\n").map_or(words.recorded, |(_, body)| body),
+        recorded_title: words.recorded.split_once("\n\n").map_or("", |(heading, _)| heading),
     }
 }
 
@@ -1855,6 +1858,7 @@ pub(crate) fn put_recap_choice(ui: &ui::MainWindow, view: Option<&RecapChoiceVie
     choice.set_ok(shown.ok.into());
     choice.set_switch_off(shown.switch_off.into());
     choice.set_read(shown.read.into());
+    choice.set_recorded_title(shown.recorded_title.into());
     choice.set_notice_status(shown.notice_status.into());
     choice.set_known(shown.known);
     choice.set_on(shown.on);

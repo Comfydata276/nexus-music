@@ -3305,10 +3305,10 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         if App.nexus-signed-in && RecapChoice.shown: SettingRow {
-                            title: RecapChoice.read;
+                            title: RecapChoice.recorded-title;
                             TextButton {
                                 keyboard: true;
-                                text: "Read";
+                                text: RecapChoice.read;
                                 clicked => { RecapChoice.read-recorded(); }
                             }
                         }

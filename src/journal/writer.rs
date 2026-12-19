@@ -130,6 +130,9 @@ struct Writer {
     current: Option<Current>,
     recovered: HashSet<Scope>,
     resumed: Option<Resumed>,
+    /// A2: core's offs whose marker is not on disk yet (its write failed and waits to be tried
+    /// again): each lane of these read from disk holds the off in memory (R-A2W should-know 5).
+    offs_unwritten: HashSet<Scope>,
 }
 
 struct Current {
@@ -373,7 +376,7 @@ impl Writer {
         let mut writer = Self {
             sequence: state.reserved.max(recap_lane::high_water(&root)?),
             root, prior_line_full: state.loss.line_full, state, persisted_drops: 0,
-            current: None, recovered: HashSet::new(), resumed: None,
+            current: None, recovered: HashSet::new(), resumed: None, offs_unwritten: HashSet::new(),
         };
         writer.complete_change()?;
         writer.complete_resend()?;
@@ -448,6 +451,15 @@ impl Writer {
         Ok(sequence)
     }
 
+    /// The recap lane of `scope` as on disk, with an off not yet written held (A2).
+    fn scan_recap(&self, scope: Scope, collect_rows: bool) -> io::Result<(recap_lane::Lane, Vec<events::recap::Row>)> {
+        let (mut lane, rows) = recap_lane::Lane::scan(&self.root, scope, collect_rows)?;
+        if self.offs_unwritten.contains(&scope) {
+            lane.hold_off(scope.life);
+        }
+        Ok((lane, rows))
+    }
+
     fn activate(&mut self, scope: Scope) -> io::Result<()> {
         self.complete_change()?;
         let directory = JournalDirectory::new(&self.root, scope.account);
@@ -466,7 +478,7 @@ impl Writer {
         let continuation = directory.read_continuation().filter(|saved| saved.life == scope.life)
             .map(|saved| saved.play).unwrap_or_default();
         let recover = !self.recovered.contains(&scope);
-        let (recap, recap_rows) = recap_lane::Lane::scan(&self.root, scope, true)?;
+        let (recap, recap_rows) = self.scan_recap(scope, true)?;
         let mut current = Current {
             scope, directory, numbers: Vec::new(), files: Vec::new(),
             first_waiting: Vec::new(), oldest_at_ms: Vec::new(), recap,
@@ -867,21 +879,26 @@ impl Writer {
             }
             Update::RecapResendAll(backend) => {
                 recap_lane::resend(&self.root, backend)?;
-                if let Some(current) = &mut self.current
-                    && current.scope.account.backend == backend
+                if let Some(scope) = self.current.as_ref().map(|current| current.scope)
+                    && scope.account.backend == backend
                 {
-                    current.recap = recap_lane::Lane::scan(&self.root, current.scope, false)?.0;
+                    let recap = self.scan_recap(scope, false)?.0;
+                    if let Some(current) = self.current.as_mut() { current.recap = recap; }
                 }
             }
             Update::RecapSwitch(scope, on) => {
                 // Core tells only the current life; a late one for an older life is not kept.
                 let directory = JournalDirectory::new(&self.root, scope.account);
                 if read_json::<u64>(&directory.life())?.is_some_and(|life| life > scope.life) { return Ok(()); }
+                // An off holds from now, also for a lane read from disk before its marker is
+                // written; an on only once it is on disk.
+                if !on { self.offs_unwritten.insert(scope); }
                 if let Some(current) = self.current.as_mut().filter(|current| current.scope == scope) {
                     current.recap.switch(scope.life, on)?;
                 } else {
                     recap_lane::Lane::scan(&self.root, scope, false)?.0.switch(scope.life, on)?;
                 }
+                self.offs_unwritten.remove(&scope);
             }
             Update::ResendAll(backend) => {
                 self.complete_resend()?;
@@ -2027,6 +2044,47 @@ mod tests {
         assert!(dir.join("off.json").is_file() && !dir.join("switch.json").exists());
         drop(writer);
         assert!(!recap_lane::has_switch(&root, scope));
+    }
+
+    /// R-A2W should-know 5: an off whose marker cannot be written holds for the rest of the run
+    /// also when no lane of the account was open as it came (the lane opened later reads the
+    /// old switch from disk) and when the open lane is read again from disk; the write is tried
+    /// again and, once it lands, the next run reads it.
+    #[cfg(unix)]
+    #[test]
+    fn an_off_not_written_holds_for_a_lane_read_again_from_disk() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(50, 1, 1);
+        let dir = recap_lane::directory(&root, scope.account).0;
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(1))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "on: the recap form");
+        drop(writer);
+        // A new run: the off comes before any lane of the account is open, and nothing can be
+        // written in the account's folder just then (nothing is left in the marker's place).
+        use std::os::unix::fs::PermissionsExt;
+        let mut writer = Writer::open(root.clone()).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = writer.update(&Update::RecapSwitch(scope, false));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(failed.is_err(), "the marker could not be written");
+        assert!(dir.join("switch.json").exists() && !dir.join("off.json").exists());
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "the lane opened after it: the old form");
+        // The open lane read again from disk (a resend of everything) keeps it too.
+        writer.update(&Update::RecapResendAll(scope.account.backend)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(3))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "read again from disk: the old form");
+        writer.update(&Update::RecapSwitch(scope, false)).unwrap();
+        assert!(dir.join("off.json").is_file() && !recap_lane::has_switch(&root, scope), "tried again, kept");
+        // Written, it is no longer held over the disk: the server's on is the recap form again,
+        // also for a lane read again from disk.
+        writer.update(&Update::RecapSwitch(scope, true)).unwrap();
+        writer.update(&Update::RecapResendAll(scope.account.backend)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(4))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 2, "on again: the recap form");
     }
 
     /// A2 (ruling 5): rows recorded while on still go after an off: the window is told they

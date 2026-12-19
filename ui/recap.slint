@@ -17,6 +17,8 @@ export global RecapChoice {
     // "Read what is recorded": the notice's third button and the Settings row that opens
     // the text.
     in property <string> read;
+    // The name of the Settings row that opens the text: the text's own heading.
+    in property <string> recorded-title;
     // What shows on the notice under its words: `saving` while working, or the line after a
     // press that was not saved. Empty: nothing.
     in property <string> notice-status;

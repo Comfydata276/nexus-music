@@ -996,7 +996,10 @@ export component MainWindow inherits Window {
     // one's place and turn; "Read what is recorded" puts it aside while the text is open.
     property <string> notice-on: App.requests-upgrade != "" ? "requests" : App.nexus-notice != "" ? "nexus"
         : App.recap-open && App.recap-text != "" ? "recap"
-        : RecapChoice.notice && Listening.page != "recap" ? "choice" : "";
+        : RecapChoice.notice && Listening.page != "recap" && !root.sign-in-up ? "choice" : "";
+    // The sign-in screen is on the window (as `LoginPage` is drawn above): the one-time notice
+    // never sits over it, also with a session kept while another backend answered (R-A2W).
+    property <bool> sign-in-up: (!App.signed-in && !App.nexus-signed-in && !App.nexus-starting) || App.show-sign-in;
     property <bool> notice-up: self.notice-on != "" && !Prompt.open && Listening.page != "delete";
     changed notice-up => {
         if self.notice-up { notice-popup.show(); } else { notice-popup.close(); }
