@@ -22,43 +22,60 @@ pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
     PageData { title: stats::TITLE.into(), filters, filter, local: true, ..Default::default() }
 }
 
+/// Both listening pages pass the same candidates to core and resolve the returned IDs here.
+/// An empty cover is distinct from a missing target.
+pub(super) struct Sources<'a> {
+    pub library: Option<&'a Library>,
+    pub playlists: &'a [Playlist],
+}
+
+impl Sources<'_> {
+    pub fn with_candidates<T>(&self, project: impl FnOnce(&LibraryCandidates<'_>) -> T) -> T {
+        let artist_candidates: Vec<ArtistCandidate<'_>> = self.library
+            .map(|lib| lib.artists.iter().map(|c| ArtistCandidate { id: &c.id, name: &c.title }).collect())
+            .unwrap_or_default();
+        let album_candidates: Vec<AlbumCandidate<'_>> = self.library
+            .map(|lib| lib.albums.iter().map(|c| AlbumCandidate { id: &c.id, title: &c.title, artist: &c.subtitle }).collect())
+            .unwrap_or_default();
+        let playlist_candidates: Vec<PlaylistCandidate<'_>> = self.playlists
+            .iter()
+            .map(|p| PlaylistCandidate { id: &p.id, name: &p.name })
+            .collect();
+        let candidates = LibraryCandidates {
+            artists: &artist_candidates,
+            albums: &album_candidates,
+            playlists: &playlist_candidates,
+        };
+        project(&candidates)
+    }
+
+    pub fn song(&self, id: &str) -> Option<&crate::subsonic::Song> {
+        self.library?.songs.iter().find(|s| s.id == id)
+    }
+
+    pub fn artist_cover(&self, id: Option<&str>) -> Option<&str> {
+        id.and_then(|id| self.library?.artists.iter().find(|c| c.id == id)).map(|c| c.cover.as_str())
+    }
+
+    pub fn album_cover(&self, id: Option<&str>) -> Option<&str> {
+        id.and_then(|id| self.library?.albums.iter().find(|c| c.id == id)).map(|c| c.cover.as_str())
+    }
+
+    pub fn playlist_cover(&self, id: Option<&str>) -> Option<&str> {
+        id.and_then(|id| self.playlists.iter().find(|p| p.id == id)).map(|p| p.cover_art.as_str())
+    }
+}
+
 pub(in crate::pages) fn project(
     period: usize, data: &StatsData, library: Option<&Library>, playlists: &[Playlist],
     calendar: Option<nexus_core::nexus::events::habits::Calendar<'_>>,
 ) -> PageData {
-    let artist_candidates: Vec<ArtistCandidate<'_>> = library
-        .map(|lib| lib.artists.iter().map(|c| ArtistCandidate { id: &c.id, name: &c.title }).collect())
-        .unwrap_or_default();
-    let album_candidates: Vec<AlbumCandidate<'_>> = library
-        .map(|lib| lib.albums.iter().map(|c| AlbumCandidate { id: &c.id, title: &c.title, artist: &c.subtitle }).collect())
-        .unwrap_or_default();
-    let playlist_candidates: Vec<PlaylistCandidate<'_>> = playlists
-        .iter()
-        .map(|p| PlaylistCandidate { id: &p.id, name: &p.name })
-        .collect();
-    let candidates = LibraryCandidates {
-        artists: &artist_candidates,
-        albums: &album_candidates,
-        playlists: &playlist_candidates,
-    };
-    let view = lookback::project_stats(period, data, &candidates, calendar);
+    let sources = Sources { library, playlists };
+    let view = sources.with_candidates(|candidates| lookback::project_stats(period, data, candidates, calendar));
     let blank = blank(period, view.first_ms);
     if !view.empty.is_empty() {
         return PageData { empty: view.empty, stats_habits_note: view.habits_note, ..blank };
     }
-
-    let artist_cover = |id: Option<&str>| -> String {
-        id.and_then(|id| library?.artists.iter().find(|c| c.id == id))
-            .map_or_else(String::new, |c| c.cover.clone())
-    };
-    let album_cover = |id: Option<&str>| -> String {
-        id.and_then(|id| library?.albums.iter().find(|c| c.id == id))
-            .map_or_else(String::new, |c| c.cover.clone())
-    };
-    let playlist_cover = |id: Option<&str>| -> String {
-        id.and_then(|id| playlists.iter().find(|p| p.id == id))
-            .map_or_else(String::new, |p| p.cover_art.clone())
-    };
 
     let mut lead = Vec::new();
     let mut shelves = Vec::new();
@@ -70,7 +87,7 @@ pub(in crate::pages) fn project(
         match section.kind {
             StatsSectionKind::Artists => {
                 let cards = section.rows.into_iter().map(|row| {
-                    let cover = artist_cover(row.open_id.as_deref());
+                    let cover = sources.artist_cover(row.open_id.as_deref()).unwrap_or_default().to_owned();
                     CardData {
                         kind: Kind::Artist,
                         title: row.title,
@@ -84,7 +101,7 @@ pub(in crate::pages) fn project(
             StatsSectionKind::Songs => {
                 tracks_title = section.title;
                 for row in section.rows {
-                    let known = library.and_then(|lib| lib.songs.iter().find(|s| s.id == row.key));
+                    let known = sources.song(&row.key);
                     let mut song = known.cloned().unwrap_or_default();
                     song.title = row.title;
                     song.album = row.album;
@@ -96,7 +113,7 @@ pub(in crate::pages) fn project(
             }
             StatsSectionKind::Albums => {
                 let cards = section.rows.into_iter().map(|row| {
-                    let cover = album_cover(row.open_id.as_deref());
+                    let cover = sources.album_cover(row.open_id.as_deref()).unwrap_or_default().to_owned();
                     CardData {
                         kind: Kind::Album,
                         title: row.title,
@@ -109,7 +126,7 @@ pub(in crate::pages) fn project(
             }
             StatsSectionKind::Playlists => {
                 let cards = section.rows.into_iter().map(|row| {
-                    let cover = playlist_cover(row.open_id.as_deref());
+                    let cover = sources.playlist_cover(row.open_id.as_deref()).unwrap_or_default().to_owned();
                     CardData {
                         kind: Kind::Playlist,
                         title: row.title,

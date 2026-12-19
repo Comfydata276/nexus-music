@@ -1,3 +1,183 @@
+// One page inside StackPage's scroll view. All wording and section order come from core.
+import { Theme } from "theme.slint";
+import { App, View, DecemberBlock, DecemberFigure, DecemberRow } from "types.slint";
+import { Cover, TextButton } from "widgets.slint";
+
+component Note inherits Text {
+    color: Theme.muted;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component Heading inherits Text {
+    color: Theme.text;
+    font-family: Theme.display;
+    font-size: 20px;
+    font-weight: 700;
+    wrap: word-wrap;
+}
+
+component RankedRow inherits Rectangle {
+    in property <DecemberRow> item;
+    callback activate();
+    callback keys-gained();
+    height: root.item.detail == "" ? 40px : 52px;
+    border-radius: 6px;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.text;
+    background: touch.has-hover && root.item.available ? Theme.hover : transparent;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        Rectangle {
+            width: 32px;
+            if root.item.art != "": Cover {
+                y: (parent.height - self.height) / 2;
+                width: 32px; height: 32px; art: root.item.art;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            Text { text: root.item.name; color: Theme.text; font-size: 15px; overflow: elide; accessible-role: none; }
+            if root.item.detail != "": Text {
+                text: root.item.detail; color: Theme.muted; font-size: 13px; overflow: elide; accessible-role: none;
+            }
+        }
+        Text {
+            text: root.item.count; color: Theme.text; font-size: 14px;
+            horizontal-stretch: 0; vertical-alignment: center; accessible-role: none;
+        }
+    }
+    accessible-role: button;
+    accessible-label: root.item.spoken;
+    accessible-enabled: root.item.available;
+    accessible-action-default => { if root.item.available { root.activate(); } }
+    keys := FocusScope {
+        enabled: root.item.available;
+        focus-gained(reason) => { root.keys-gained(); }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.item.available;
+        mouse-cursor: root.item.available ? pointer : default;
+        clicked => { root.activate(); }
+    }
+}
+
+component Figure inherits Rectangle {
+    in property <DecemberFigure> item;
+    background: Theme.raised;
+    border-radius: Theme.radius;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    min-height: max(88px, words.min-height);
+    accessible-role: text;
+    accessible-label: root.item.spoken;
+    words := VerticalLayout {
+        padding: 10px;
+        spacing: 3px;
+        alignment: center;
+        if root.item.value != "": Text {
+            text: root.item.value;
+            color: Theme.text;
+            font-family: Theme.display;
+            font-size: 26px;
+            font-weight: 800;
+            wrap: char-wrap;
+            accessible-role: none;
+        }
+        Note { text: root.item.label; accessible-role: none; }
+    }
+}
+
+component FirstSong inherits Rectangle {
+    in property <DecemberBlock> card;
+    background: Theme.raised;
+    border-radius: Theme.radius;
+    accessible-role: text;
+    accessible-label: root.card.spoken;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 4px;
+        Note { text: root.card.heading; color: Theme.accent-bright; font-weight: 700; accessible-role: none; }
+        Heading {
+            text: root.card.song; font-size: 23px; max-lines: 2; overflow: elide; accessible-role: none;
+        }
+        if root.card.artist != "": Note { text: root.card.artist; color: Theme.text; accessible-role: none; }
+        if root.card.album != "": Note { text: root.card.album; accessible-role: none; }
+        if root.card.playlist != "": Note { text: root.card.playlist; accessible-role: none; }
+        Note { text: root.card.time; color: Theme.text; accessible-role: none; }
+    }
+}
+
 export component DecemberContent inherits VerticalLayout {
     callback reveal(top: length, bottom: length);
+    padding-left: Theme.page-pad;
+    padding-right: Theme.page-pad;
+    padding-top: 8px;
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 10px;
+        TextButton {
+            text: View.december.back-label; keyboard: true; compact: true; horizontal-stretch: 0;
+            clicked => { App.go-back(); }
+            keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+        }
+        Heading {
+            text: View.december.title; font-size: 25px; vertical-alignment: center; horizontal-stretch: 1;
+            accessible-role: text; accessible-label: View.december.title;
+        }
+        TextButton {
+            text: View.december.refresh-label; keyboard: true; compact: true; horizontal-stretch: 0;
+            clicked => { App.refresh(); }
+            keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+        }
+    }
+    Note { text: View.december.subtitle; color: Theme.text; }
+    Note { text: View.december.rule; }
+    for notice in View.december.notices: Note { text: notice; color: Theme.warm; }
+    if View.december.message != "": Heading { text: View.december.message; }
+    for words in View.december.empty-notes: Note { text: words; }
+    for section in View.december.blocks: VerticalLayout {
+        padding-top: 8px;
+        spacing: 6px;
+        if section.song != "": FirstSong { card: section; }
+        if section.figures.length > 0: VerticalLayout {
+            spacing: 8px;
+            for line in 2: HorizontalLayout {
+                spacing: 8px;
+                for cell in 3: Figure { item: section.figures[line * 3 + cell]; }
+            }
+        }
+        if section.song == "": Heading {
+            text: section.heading;
+            accessible-role: text;
+            accessible-label: section.spoken != "" ? section.spoken : section.heading;
+        }
+        if section.summary != "": Note { text: section.summary; color: Theme.text; }
+        if section.note != "": Note { text: section.note; }
+        for item[index] in section.rows: RankedRow {
+            item: item;
+            activate => { View.december-activate(section.slot, index); }
+            keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
+        }
+        for words in section.lines: Note { text: words; color: Theme.text; accessible-role: none; }
+        // Days already includes the gap and estimate notes in its spoken summary.
+        for words in section.notes: VerticalLayout {
+            if section.lines.length > 0: Note { text: words; accessible-role: none; }
+            if section.lines.length == 0: Note { text: words; }
+        }
+    }
+    if View.december.about-heading != "": Heading { text: View.december.about-heading; }
+    for words in View.december.about: Note { text: words; }
 }
