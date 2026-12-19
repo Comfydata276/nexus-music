@@ -2,7 +2,18 @@
 // Only the local clock and destination of the projected page are supplied.
 use super::*;
 use chrono::TimeZone;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, mpsc, atomic::{AtomicBool, Ordering::SeqCst}};
+
+// Change only the window's clock sample. The worker always gets the original
+// offset, including when its check follows the blank immediately.
+thread_local! { static OTHER_OFFSET: Cell<bool> = const { Cell::new(false) }; }
+
+fn with_other_offset<T>(sample: impl FnOnce() -> T) -> T {
+    OTHER_OFFSET.set(true);
+    let result = sample();
+    OTHER_OFFSET.set(false);
+    result
+}
 
 type Paint = (usize, usize, bool);
 
@@ -17,13 +28,14 @@ pub(crate) struct Probe {
     pub day: u32,
     period: usize,
     previous: Arc<Mutex<Option<reads::Paint>>>,
+    reject: Arc<AtomicBool>,
 }
 
 impl Probe {
     pub fn new() -> Self {
         let (send, paints) = mpsc::channel();
         let (loading, blanks) = mpsc::channel();
-        Self { initial_first: None, loading, blanks, window: reads::Window::default(), send, paints, displayed: false, day: 9, period: 0, previous: Arc::default() }
+        Self { initial_first: None, loading, blanks, window: reads::Window::default(), send, paints, displayed: false, day: 9, period: 0, previous: Arc::default(), reject: Arc::default() }
     }
 
     pub fn open(&mut self, period: usize) {
@@ -36,8 +48,17 @@ impl Probe {
         if let Some(paint) = self.previous.lock().unwrap().as_ref().filter(|paint| paint.current()) {
             self.window.remember(paint);
         }
-        self.initial_first = self.window.open(period, access, Vec::new(), Arc::new(move || now), move |paint| {
-            if !paint.current() { return; }
+        let clock = Arc::new(move || {
+            if !OTHER_OFFSET.get() { return now; }
+            let seconds = if now.offset().local_minus_utc() == 0 { 3600 } else { 0 };
+            chrono::DateTime::from_naive_utc_and_offset(now.naive_utc(), chrono::FixedOffset::east_opt(seconds).unwrap())
+        });
+        let reject = self.reject.clone();
+        self.initial_first = self.window.open(period, access, Vec::new(), clock, move |paint| {
+            let accepted = if reject.swap(false, SeqCst) {
+                with_other_offset(|| paint.current())
+            } else { paint.current() };
+            if !accepted { return; }
             if paint.page.stats.is_empty() {
                 let _ = loading.send((paint.period, paint.page.filters));
             } else {
@@ -48,6 +69,16 @@ impl Probe {
             }
         });
     }
+
+    pub fn temporary_offset(&mut self) {
+        let paint = self.previous.lock().unwrap().take().unwrap();
+        assert!(paint.current());
+        assert!(!with_other_offset(|| paint.current()));
+        self.displayed = false;
+        self.window.check(None);
+    }
+
+    pub fn reject_next(&self) { self.reject.store(true, SeqCst); }
 
     pub fn notice(&self) -> String {
         self.previous.lock().unwrap().as_ref().unwrap().page.notice.clone()

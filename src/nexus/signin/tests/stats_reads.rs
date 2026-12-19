@@ -199,7 +199,10 @@ fn chip_a_on_wire_drains_before_c_without_overview_or_stale_paint() {
 #[test]
 fn hidden_today_rekeys_before_restore_without_a_tick() {
     run("stats-hidden", false, |rig, page, who| {
+        open(page, 2);
+        complete(rig, page, who, 2, false);
         open(page, 0);
+        assert_eq!(page.initial_first, Some(1_593_561_600_000), "year hint seeded before hide");
         complete(rig, page, who, 0, false);
         page.hide();
         page.day += 1;
@@ -377,5 +380,52 @@ fn three_unchanged_ticks_skip_projection_but_candidates_and_recovery_paint() {
         deliver(rig);
         assert_eq!(painted(), baseline + 3, "same mark clears the error");
         assert!(page.notice().is_empty());
+    });
+}
+
+#[test]
+fn unchanged_today_returns_after_a_window_only_offset_change() {
+    run("stats-clock", false, |rig, page, who| {
+        open(page, 0);
+        complete(rig, page, who, 0, false);
+        page.temporary_offset();
+        page.tick();
+        summary(rig, who);
+        deliver(rig);
+        let (prepared, projected) = page.counts();
+        assert_eq!(prepared, 4, "only an unchanged summary after the clock correction");
+        assert_eq!(page.paints.try_recv(), Ok((0, 6, true)), "Today is back");
+        for _ in 0..3 {
+            page.tick();
+            summary(rig, who);
+            deliver(rig);
+            assert_eq!(page.counts().1, projected, "steady Today stays on screen");
+        }
+    });
+}
+
+#[test]
+fn unchanged_tick_replaces_a_final_paint_rejected_by_the_window() {
+    run("stats-rejected", false, |rig, page, who| {
+        open(page, 0);
+        summary(rig, who);
+        for rule in [AllStarts, Heard30s] {
+            let ask = next(rig, lookback::PATH);
+            assert_eq!(query(&ask).rule, rule);
+            grant(&ask).unwrap()();
+            if rule == Heard30s { page.reject_next(); }
+            success(ask, who);
+            deliver(rig);
+            if rule == AllStarts {
+                assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (0, 6, false));
+            }
+        }
+        assert_eq!(page.counts().1, 3, "loading, partial and final projected");
+        assert!(page.paints.try_recv().is_err(), "the final paint failed its window check");
+        page.tick();
+        summary(rig, who);
+        deliver(rig);
+        assert_eq!(page.counts().0, 4, "no extra fetch");
+        assert_eq!(page.paints.try_recv(), Ok((0, 6, true)), "final figures and first song");
     });
 }
