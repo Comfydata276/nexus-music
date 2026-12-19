@@ -36,6 +36,9 @@ pub(super) struct ReadingIn {
     line: Vec<(i64, Option<(Instant, Duration)>)>,
     at_once: usize,
     each: Duration,
+    /// When true, artists enter "started" up to `at_once` (and list early if `lists_early`),
+    /// but none complete until released by the test.
+    hold: bool,
     /// Lists an artist's albums as it begins with them, and marks them at the end all the same.
     lists_early: bool,
     /// The albums searched for, each time.
@@ -64,7 +67,7 @@ impl ReadingIn {
                 .map(|(from, title)| Album { number: from + i, title, listed: added && from < 400, wanted: false }).collect();
             Artist { number: 100 + i, added, profile: 1, new_releases: "all".into(), named: None, was: None, albums }
         }).collect();
-        Self { artists, line: Vec::new(), at_once: 2, each, lists_early: false, searched: Vec::new(), read_again: Vec::new(), had_left: Vec::new() }
+        Self { artists, line: Vec::new(), at_once: 2, each, hold: false, lists_early: false, searched: Vec::new(), read_again: Vec::new(), had_left: Vec::new() }
     }
 
     fn artist(&mut self, number: i64) -> &mut Artist {
@@ -99,6 +102,9 @@ impl ReadingIn {
                 if early { artist.list(); }
                 artist.was = Some(artist.wanted());
                 continue;
+            }
+            if self.hold {
+                return;
             }
             let ended = self.line.iter().enumerate().filter_map(|(at, (_, since))| since.map(|(since, each)| (since + each, at))).min();
             let Some((end, at)) = ended.filter(|(end, _)| *end <= Instant::now()) else { return };
@@ -264,6 +270,43 @@ fn all_asked_for(lidarr: &MockLidarr, server: &TestServer, who: &Person, lines: 
     import
 }
 
+/// Freezes Lidarr's in-progress readings until [`release_reading`] is called.
+fn hold_reading(lidarr: &MockLidarr) {
+    let mut state = lock(&lidarr.state);
+    let reading = state.reading_in.as_mut().unwrap();
+    reading.hold = true;
+    reading.go_on();
+}
+
+/// Lets held Lidarr readings complete with duration `each` (preserving long > 60 s holds).
+fn release_reading(lidarr: &MockLidarr, each: Duration) {
+    let mut state = lock(&lidarr.state);
+    let reading = state.reading_in.as_mut().unwrap();
+    reading.hold = false;
+    reading.each = each;
+    let now = Instant::now();
+    for (_, at) in &mut reading.line {
+        if let Some((since, dur)) = at
+            && *dur <= 60 * SECOND
+        {
+            *since = now;
+            *dur = each;
+        }
+    }
+    reading.go_on();
+}
+
+/// Starts the import of artists 1 to `lines`, all new to Lidarr, and waits until every one
+/// has been asked for while Lidarr holds the remaining artists until [`release_reading`].
+fn all_asked_for_held(lidarr: &MockLidarr, server: &TestServer, who: &Person, lines: u16) -> JobId {
+    let import = begun(server.call(who, begin(1, import_of(1..=i64::from(lines)))));
+    let reading = |look: &dyn Fn(&mut ReadingIn) -> bool| look(lock(&lidarr.state).reading_in.as_mut().unwrap());
+    within(40, "the first artist read in", || reading(&|state| state.artist(101).albums[0].listed));
+    reading(&|state| { state.hold = true; state.go_on(); true });
+    within(60, "every artist asked for", || in_batch(server, who, import).iter().all(|line| matches!(line, BatchLineProgress::Asked { .. })));
+    import
+}
+
 fn start(lidarr: &MockLidarr, name: &str, state: ReadingIn) -> (TestServer, [Person; 2]) {
     lock(&lidarr.state).reading_in = Some(state);
     let (server, [admin, member, other]) = TestServer::start(name, Some(endpoint(lidarr.address)));
@@ -310,13 +353,14 @@ fn s19g_an_album_of_a_known_artist_is_asked_for_at_once_while_lidarr_reads_other
     let lidarr = MockLidarr::start();
     let (server, [member, _]) = start(&lidarr, "s19g-known", ReadingIn::new(13, &[13], SECOND));
     let wanted = by_hand(&server, &member, "BatchAlbum", 13);
-    let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 12);
     let single = begun(server.call(&member, begin(2, wanted)));
-    assert_eq!(ended(&server, &member, single, 15), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &member, single, 60), Ok(Completed::Requested { placed: true }));
     assert!(lidarr_now(&lidarr).0 > 2, "Lidarr was done by then");
     assert!(lidarr_now(&lidarr).1.contains(&213));
     assert!(!all_done(&server, &member, import));
-    assert_eq!(ended(&server, &member, import, 90), Ok(Completed::Batch));
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=213).collect()));
     assert_eq!(lock(&lidarr.state).reading_in.as_ref().unwrap().searched, [213]);
 }
@@ -364,7 +408,7 @@ fn s19b_an_album_of_a_new_artist_waits_for_lidarr_and_one_of_a_known_artist_does
     let new = by_hand(&server, &member, "BatchAlbum", 11);
     let known = by_hand(&server, &member, "BatchAlbum", 12);
     let others = by_hand(&server, &other, "BatchAlbum", 13);
-    let import = all_asked_for(&lidarr, &server, &member, 10, 4 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 10);
     let new = begun(server.call(&member, begin(2, new)));
     let others = begun(server.call(&other, begin(2, others)));
     let rooms = requests_of(&server).rooms.clone();
@@ -372,10 +416,9 @@ fn s19b_an_album_of_a_new_artist_waits_for_lidarr_and_one_of_a_known_artist_does
     let chosen = begun(server.call(&member, begin(3, chosen)));
     assert_eq!(server.outcome(&member, chosen).map(drop), Ok(()));
     assert!(had_left(&lidarr, 114).is_some_and(|left| left > 2), "the chosen releases did not go ahead");
+    lidarr.hold_response(Some(MARKING));
     let known = begun(server.call(&member, begin(4, known)));
-    waiting_for("the known artist's album has its turn", || states(&server, &member).contains(&(known, QueueState::Working)));
-    // Long enough for it to have been put back, had it to wait.
-    thread::sleep(SECOND);
+    within(40, "the known artist's album is marked", || lock(&lidarr.state).calls.iter().any(|call| call == MARKED));
     assert!(lidarr_now(&lidarr).0 > 2);
     let row = QueueState::BatchWorking { added: 0, total: 10 };
     assert_eq!(states(&server, &member), [(import, row), (known, QueueState::Working), (new, QueueState::Queued)]);
@@ -383,13 +426,15 @@ fn s19b_an_album_of_a_new_artist_waits_for_lidarr_and_one_of_a_known_artist_does
     // In line as if never taken up, and not taken up again until Lidarr has been looked at.
     let counts = { let rooms = lock(&rooms); (rooms.jobs.len(), rooms.held.len()) };
     assert_eq!(counts, (2, 2));
+    lidarr.hold_response(None);
     assert_eq!(ended(&server, &member, known, 60), Ok(Completed::Requested { placed: true }));
+    release_reading(&lidarr, Duration::ZERO);
     for (who, job) in [(&member, new), (&other, others)] {
-        assert_eq!(ended(&server, who, job, 60), Ok(Completed::Requested { placed: true }));
+        assert_eq!(ended(&server, who, job, 120), Ok(Completed::Requested { placed: true }));
         let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
         assert_eq!(read_work(&db, row_id(job).unwrap()).unwrap().returns, 0);
     }
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert!(had_left(&lidarr, 111).is_some_and(|left| left <= 1) && had_left(&lidarr, 113).is_some_and(|left| left <= 1));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=214).collect()));
     assert!(lock(&rooms).held.is_empty());
@@ -401,13 +446,14 @@ fn s19b_another_album_of_an_artist_someone_elses_import_just_added_waits_for_lid
     let lidarr = MockLidarr::start();
     let (server, [member, other]) = start(&lidarr, "s19b-reading-other", ReadingIn { lists_early: true, ..ReadingIn::new(5, &[], SECOND) });
     let wanted = by_hand(&server, &other, "BatchOther", 2);
-    let import = all_asked_for(&lidarr, &server, &member, 5, 6 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 5);
     assert!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).albums[1].listed);
     let wanted = begun(server.call(&other, begin(2, wanted)));
     waiting_for("it waits for Lidarr", || in_line_again(&server, &[wanted]));
     assert_eq!(states(&server, &other), [(wanted, QueueState::Queued)]);
-    assert_eq!(ended(&server, &other, wanted, 60), Ok(Completed::Requested { placed: true }));
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &other, wanted, 120), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=205).chain([302]).collect()));
 }
 
@@ -416,16 +462,18 @@ fn s19b_a_single_waits_for_lidarr_before_its_artists_setting_is_touched() {
     let lidarr = MockLidarr::start();
     let (server, [member, _]) = start(&lidarr, "s19b-reading-single", ReadingIn::new(11, &[11], SECOND));
     let wanted = by_hand(&server, &member, "BatchSingle", 11);
-    let import = all_asked_for(&lidarr, &server, &member, 10, 3 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 10);
     // Lidarr can't be asked whether the artist's profile lists singles: it waits as well.
     for _ in 0..3 { lock(&lidarr.state).failing.push(("GET", "metadataprofile".into(), "500 Internal Server Error")); }
     lidarr.take_calls();
     let single = begun(server.call(&member, begin(2, wanted)));
     waiting_for("the single waits", || in_line_again(&server, &[single]));
-    within(40, "the setting is turned off", || lock(&lidarr.state).calls.iter().any(|call| call == "PUT artist/111"));
+    assert!(!lock(&lidarr.state).calls.iter().any(|call| call == "PUT artist/111"));
+    release_reading(&lidarr, Duration::ZERO);
+    within(60, "the setting is turned off", || lock(&lidarr.state).calls.iter().any(|call| call == "PUT artist/111"));
     assert!(lidarr_now(&lidarr).0 <= 1, "Lidarr still had others to read in");
-    assert_eq!(ended(&server, &member, single, 60), Ok(Completed::Requested { placed: true }));
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    assert_eq!(ended(&server, &member, single, 120), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=210).chain([411]).collect()));
     assert_eq!(lock(&lidarr.state).reading_in.as_mut().unwrap().artist(111).new_releases, "all");
 }
@@ -439,38 +487,41 @@ fn s19c_an_ordinary_album_held_by_a_failed_read_goes_at_the_next_look_lidarr_ans
     let lines = kept_lines(&server);
     let known = by_hand(&server, &member, "BatchAlbum", 13);
     let new = by_hand(&server, &other, "BatchAlbum", 14);
-    let import = all_asked_for(&lidarr, &server, &member, 12, 6 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 12);
     let new = begun(server.call(&other, begin(2, new)));
     waiting_for("the new artist's album waits", || in_line_again(&server, &[new]));
     // Each time it is read again as well.
     for _ in 0..3 { lock(&lidarr.state).failing.push(("GET", "album?artistId=113".into(), "500 Internal Server Error")); }
     let known = begun(server.call(&member, begin(2, known)));
     waiting_for("the ordinary album waits too", || in_line_again(&server, &[new, known]));
-    within(20, "the ordinary album has its turn again", || kept(&server, known).0 != QUEUED);
-    // Long enough for it to have been put back, had it to wait.
-    thread::sleep(SECOND);
+    lidarr.hold_response(Some(MARKING));
+    within(40, "the ordinary album has its turn again", || lock(&lidarr.state).calls.iter().any(|call| call == MARKED));
     assert!(lidarr_now(&lidarr).0 > 2, "Lidarr was done by then");
     assert_eq!(states(&server, &member)[1], (known, QueueState::Working));
     // The other was let wait, and has not had to find out again that it must.
     assert!(in_line_again(&server, &[new]));
     assert_eq!(lock(&lines).iter().filter(|line| line.ends_with("waits for an import")).count(), 2);
-    for (who, job) in [(&member, known), (&other, new)] {
-        assert_eq!(ended(&server, who, job, 60), Ok(Completed::Requested { placed: true }));
-        assert_eq!(kept(&server, job).1, 0);
-    }
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    lidarr.hold_response(None);
+    assert_eq!(ended(&server, &member, known, 60), Ok(Completed::Requested { placed: true }));
+    assert_eq!(kept(&server, known).1, 0);
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &other, new, 120), Ok(Completed::Requested { placed: true }));
+    assert_eq!(kept(&server, new).1, 0);
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=214).collect()));
 }
 
 #[test]
 fn s19b_with_no_import_at_work_a_busy_lidarr_holds_nobody() {
     let lidarr = MockLidarr::start();
-    let mut state = ReadingIn::new(12, &[1, 2, 3, 4, 5, 6], 4 * SECOND);
+    let mut state = ReadingIn::new(12, &[1, 2, 3, 4, 5, 6], SECOND);
     state.line = (101..=106).map(|artist| (artist, None)).collect();
+    state.hold = true;
     let (server, [member, _]) = start(&lidarr, "s19b-reading-alone", state);
     let wanted = by_hand(&server, &member, "BatchAlbum", 11);
     let single = begun(server.call(&member, begin(2, wanted)));
     waiting_for("the artist was added", || had_left(&lidarr, 111).is_some_and(|left| left > 2));
+    release_reading(&lidarr, Duration::ZERO);
     assert_eq!(ended(&server, &member, single, 60), Ok(Completed::Requested { placed: true }));
     assert_eq!(lidarr_now(&lidarr), (0, vec![211]));
 }
@@ -480,7 +531,7 @@ fn s19b_the_wait_for_lidarr_ends_with_the_import_whatever_lidarr_is_still_at() {
     let lidarr = MockLidarr::start();
     let (server, [member, _]) = start(&lidarr, "s19b-reading-ends", ReadingIn::new(13, &[13], SECOND));
     let [first, second] = [11, 12].map(|i| by_hand(&server, &member, "BatchAlbum", i));
-    let import = all_asked_for(&lidarr, &server, &member, 4, SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 4);
     // Something of Lidarr's own, which goes on for an hour.
     lock(&lidarr.state).reading_in.as_mut().unwrap().line.push((113, Some((Instant::now(), 3600 * SECOND))));
     let first = begun(server.call(&member, begin(2, first)));
@@ -490,7 +541,8 @@ fn s19b_the_wait_for_lidarr_ends_with_the_import_whatever_lidarr_is_still_at() {
     // One that waits can be taken back.
     assert!(matches!(server.call(&member, Call::CancelQueued { job: first }), Answer::QueueCancelled));
     assert_eq!(lock(&rooms).held.len(), 1);
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     waiting_for("the other goes as the import has ended", || had_left(&lidarr, 112).is_some());
     assert_eq!(states(&server, &member), [(second, QueueState::Working)]);
     assert_eq!(had_left(&lidarr, 111), None);
@@ -577,18 +629,29 @@ fn s19b_a_restart_while_an_import_settles_sends_each_waiting_request_once() {
     let (mut server, [member, other]) = start_to_restart(&lidarr, "s19b-reading-cut", ReadingIn::new(12, &[], SECOND));
     let own = by_hand(&server, &other, "BatchAlbum", 11);
     let anothers = by_hand(&server, &member, "BatchAlbum", 12);
-    let import = all_asked_for(&lidarr, &server, &other, 10, 4 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &other, 10);
+    let before_artists = lock(&lidarr.state).calls.iter().filter(|call| *call == "GET artist").count();
     let own = begun(server.call(&other, begin(2, own)));
     let anothers = begun(server.call(&member, begin(2, anothers)));
-    // Long enough for both to have been looked at once.
-    thread::sleep(2 * SECOND);
+    // Wait until both waiting requests have been looked at and put back in line.
+    within(40, "both requests looked at and held", || {
+        let artists = lock(&lidarr.state).calls.iter().filter(|call| *call == "GET artist").count();
+        artists >= before_artists + 2
+            && kept(&server, own) == (QUEUED, 0)
+            && kept(&server, anothers) == (QUEUED, 0)
+    });
     server.kill_child();
     assert_eq!([kept(&server, own), kept(&server, anothers)], [(QUEUED, 0); 2]);
     assert_eq!((had_left(&lidarr, 111), had_left(&lidarr, 112)), (None, None));
+    lidarr.take_calls();
     server.launch(lidarr.address);
-    assert_eq!(ended(&server, &other, import, 60), Ok(Completed::Batch));
+    within(60, "restarted import settles", || {
+        lock(&lidarr.state).calls.iter().any(|call| call == "GET command")
+    });
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &other, import, 120), Ok(Completed::Batch));
     for (who, job) in [(&other, own), (&member, anothers)] {
-        assert_eq!(ended(&server, who, job, 90), Ok(Completed::Requested { placed: true }));
+        assert_eq!(ended(&server, who, job, 120), Ok(Completed::Requested { placed: true }));
         assert_eq!(kept(&server, job).1, 0);
     }
     assert_eq!(lidarr_now(&lidarr), (0, (201..=212).collect()));

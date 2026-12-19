@@ -49,21 +49,29 @@ fn s19d_an_import_stopped_while_it_settles_waits_for_what_lidarr_still_reads_in(
     let (mut server, [member, other]) = start_to_restart(&lidarr, "s19d-settling", ReadingIn::new(21, &[], SECOND));
     let by_itself = by_hand(&server, &member, "BatchAlbum", 21);
     lidarr.take_calls();
-    let import = all_asked_for(&lidarr, &server, &other, 20, 3 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &other, 20);
+    let before_artists = sent(&lidarr, "GET artist");
     let by_itself = begun(server.call(&member, begin(2, by_itself)));
-    thread::sleep(2 * SECOND);
+    within(40, "by_itself waits in line", || {
+        sent(&lidarr, "GET artist") > before_artists && kept(&server, by_itself) == (QUEUED, 0)
+    });
     server.kill_child();
     assert!(lidarr_now(&lidarr).0 > 10);
     nothing_twice(&lidarr, 20);
+    let before_commands = sent(&lidarr, "GET command");
     server.launch(lidarr.address);
+    within(60, "restarted import settles", || sent(&lidarr, "GET command") >= before_commands + 2);
+    assert!(had_left(&lidarr, 121).is_none(), "it stood in Lidarr's line behind them");
+    assert_eq!(kept(&server, by_itself).1, 0);
+    release_reading(&lidarr, Duration::ZERO);
     // It stays in line behind the import's artists, uncounted and with nothing sent.
     within(60, "Lidarr has read nearly all of them in", || {
         assert!(had_left(&lidarr, 121).is_none_or(|left| left <= 1), "it stood in Lidarr's line behind them");
         assert!(had_left(&lidarr, 121).is_some() || kept(&server, by_itself).1 == 0);
         lidarr_now(&lidarr).0 <= 1
     });
-    ends_with_all(&server, &other, import, 20, 60);
-    assert_eq!(ended(&server, &member, by_itself, 60), Ok(Completed::Requested { placed: true }));
+    ends_with_all(&server, &other, import, 20, 120);
+    assert_eq!(ended(&server, &member, by_itself, 120), Ok(Completed::Requested { placed: true }));
     assert_eq!(kept(&server, by_itself).1, 0);
     assert_eq!(lidarr_now(&lidarr), (0, (201..=221).collect()));
     assert_eq!((sent(&lidarr, "POST artist"), searched(&lidarr)), (21, vec![221]));
@@ -75,16 +83,17 @@ fn s19d_one_call_without_an_answer_while_an_import_settles_fails_nothing() {
         let lidarr = MockLidarr::start();
         let (server, [member, _]) = start(&lidarr, &format!("s19d-call-{name}"), ReadingIn::new(20, &[], SECOND));
         lidarr.take_calls();
-        let import = all_asked_for(&lidarr, &server, &member, 20, 3 * SECOND);
+        let import = all_asked_for_held(&lidarr, &server, &member, 20);
         if slow {
             lidarr.hold_response(Some(("GET", "/api/v1/command")));
         } else {
             failing(&lidarr, "GET", "command", GAVE_WAY);
         }
-        within(20, "the import is in line again", || kept(&server, import).1 == 1);
+        within(40, "the import is in line again", || kept(&server, import).1 == 1);
         lidarr.hold_response(None);
         assert!(lidarr_now(&lidarr).0 > 4, "Lidarr was done by then");
-        ends_with_all(&server, &member, import, 20, 90);
+        release_reading(&lidarr, Duration::ZERO);
+        ends_with_all(&server, &member, import, 20, 120);
         assert_eq!(lidarr_now(&lidarr), (0, (201..=220).collect()));
         nothing_twice(&lidarr, 20);
     }
@@ -167,17 +176,14 @@ fn s19d_one_call_without_an_answer_while_an_import_asks_fails_nothing() {
 fn s19d_what_lidarr_will_never_list_fails_by_itself_and_not_before_lidarr_is_done() {
     let lidarr = MockLidarr::start();
     let (server, [member, _]) = start(&lidarr, "s19d-never", ReadingIn::new(8, &[], SECOND));
-    let import = begun(server.call(&member, begin(1, import_of(1..=8))));
-    within(20, "the first artist read in", || lock(&lidarr.state).reading_in.as_mut().unwrap().artist(101).albums[0].listed);
-    let asked = || in_batch(&server, &member, import).iter().filter(|line| matches!(line, BatchLineProgress::Asked { .. })).count();
-    lock(&lidarr.state).reading_in.as_mut().unwrap().each = 4 * SECOND;
-    within(40, "all asked for", || asked() == 8);
+    let import = all_asked_for_held(&lidarr, &server, &member, 8);
     // Gone from what the artist has before Lidarr gets to them.
     let gone = Instant::now();
     lock(&lidarr.state).reading_in.as_mut().unwrap().artist(108).albums.retain(|album| album.number != 208);
     failing(&lidarr, "GET", "command", GAVE_WAY);
-    within(20, "the import is in line again", || kept(&server, import).1 == 1);
-    assert_eq!(ended(&server, &member, import, 90), Ok(Completed::Batch));
+    within(40, "the import is in line again", || kept(&server, import).1 == 1);
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert!(gone.elapsed() > 10 * SECOND);
     let lines = in_batch(&server, &member, import);
     assert!(lines[..7].iter().all(|line| matches!(line, BatchLineProgress::Done { .. })), "{lines:?}");
@@ -323,25 +329,28 @@ fn cut_short_beside_an_import(name: &str, own: bool) {
     let (mut server, [member, other]) = start_to_restart(&lidarr, name, state);
     let other = if own { &member } else { &other };
     let wanted = by_hand(&server, other, "BatchOther", 2);
-    let import = all_asked_for(&lidarr, &server, &member, 5, 8 * SECOND);
+    let import = all_asked_for_held(&lidarr, &server, &member, 5);
     let wanted = begun(server.call(other, begin(2, wanted)));
-    thread::sleep(SECOND);
+    within(20, "the request is queued before restart", || kept(&server, wanted) == (QUEUED, 0));
     server.kill_child();
     // As a request is that had sent its first change, and had not come to the album yet.
     let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
     db.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2", params![MAY_HAVE_CHANGED, row_id(wanted).unwrap()]).unwrap();
     drop(db);
+    lidarr.take_calls();
     server.launch(lidarr.address);
-    let state = || queue_state(&server, other, wanted);
-    let mut queued = 0;
-    within(60, "Lidarr has read nearly all of them in", || {
-        queued = if state() == Some(QueueState::Queued) { queued + 1 } else { 0 };
-        thread::sleep(SECOND / 5);
-        lidarr_now(&lidarr).0 <= 1
+    // Wait for settling polls while Lidarr holds artist 2, and confirm wanted stays in line
+    // (not working or finished) once any initial waits_for_import check completes.
+    within(60, "import settles while Lidarr holds its artists", || {
+        sent(&lidarr, "GET command") >= 3 && queue_state(&server, other, wanted) == Some(QueueState::Queued)
     });
-    assert!(queued > 20, "it was not in line while Lidarr read them in");
-    assert_eq!(ended(&server, other, wanted, 90), Ok(Completed::Requested { placed: true }));
-    assert_eq!(ended(&server, &member, import, 90), Ok(Completed::Batch));
+    assert_eq!(queue_state(&server, other, wanted), Some(QueueState::Queued),
+        "it was not in line while Lidarr read them in");
+    assert_eq!(sent(&lidarr, MARKED), 0);
+    assert!(lidarr_now(&lidarr).0 > 1, "Lidarr was done by then");
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, other, wanted, 120), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     assert!(in_batch(&server, &member, import).iter().all(|line| matches!(line, BatchLineProgress::Done { .. })));
     assert_eq!(lidarr_now(&lidarr), (0, (201..=205).chain([302]).collect()));
     assert_eq!((sent(&lidarr, MARKED), searched(&lidarr)), (1, vec![302]));

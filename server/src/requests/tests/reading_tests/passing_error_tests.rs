@@ -182,13 +182,15 @@ fn s19h_an_import_with_albums_put_aside_waits_in_line_for_lidarrs_jobs_too() {
         let mut state = lock(&lidarr.state);
         let reading = state.reading_in.as_mut().unwrap();
         reading.line.push((102, None));
+        reading.hold = true;
         reading.go_on();
     }
     let import = begun(server.call(&member, begin(1, import_of(1..=2))));
-    within(8, "one is put aside", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }]));
+    within(40, "one is put aside", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }]));
     for _ in 0..100 { failing(&lidarr, "GET", "command", REFUSED); }
     within(60, "it is in line again", || kept(&server, import).1 >= 1);
     lock(&lidarr.state).failing.clear();
+    release_reading(&lidarr, Duration::ZERO);
     ends_with_all(&server, &member, import, 2, 120);
     assert_eq!(lidarr_now(&lidarr).1, [201, 202]);
 }

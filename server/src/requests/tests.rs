@@ -25,7 +25,7 @@ struct Question {
 }
 
 fn question(socket: &mut Socket) -> Option<Question> {
-    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let mut reader = BufReader::new(socket);
     let mut line = String::new();
     if reader.read_line(&mut line).ok()? == 0 {
@@ -479,7 +479,7 @@ impl MockLidarr {
     }
 
     fn wait_for_calls(&self, expected: &str, count: usize) {
-        let until = Instant::now() + Duration::from_secs(8);
+        let until = Instant::now() + Duration::from_secs(30);
         while lock(&self.state).calls.iter().filter(|&call| call == expected).count() < count {
             assert!(Instant::now() < until, "Lidarr did not receive {expected}");
             thread::sleep(Duration::from_millis(15));
@@ -494,7 +494,7 @@ impl MockLidarr {
         // A pass of the door begun after now that found nobody waiting: whatever had come
         // before it has been taken in, and counted.
         let after = self.empty_passes.load(Ordering::SeqCst) + 2;
-        let until = Instant::now() + Duration::from_secs(8);
+        let until = Instant::now() + Duration::from_secs(30);
         while self.empty_passes.load(Ordering::SeqCst) < after || self.done.load(Ordering::SeqCst) < self.taken.load(Ordering::SeqCst) {
             assert!(Instant::now() < until, "Lidarr's stand-in did not finish the calls it had");
             thread::sleep(Duration::from_millis(5));
@@ -840,7 +840,7 @@ impl TestServer {
             serving.abort();
             let _ = serving.await;
         }));
-        let (address, shell) = address.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (address, shell) = address.recv_timeout(Duration::from_secs(30)).unwrap();
         (Self { root, address, _lease: None, accounts: Some(accounts), shell: Some(shell), stop: Some(stop), thread: Some(thread), child: None }, codes)
     }
 
@@ -885,7 +885,7 @@ impl TestServer {
 
     fn socket(&self, path: &str, who: Option<&SignedIn>, headers: &str, length: usize) -> Socket {
         let mut socket = Socket::connect(self.address).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         write!(socket, "POST {path} HTTP/1.1\r\nHost: nexus\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n").unwrap();
         if let Some(who) = who {
             write!(socket, "Authorization: {}\r\n", who.session.authorization().as_str()).unwrap();

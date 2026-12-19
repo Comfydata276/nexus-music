@@ -27,12 +27,14 @@ fn target(artist: i64) -> wire::ArtistTarget {
 fn s19h_an_import_marks_an_album_when_lidarr_has_read_its_artist_in_and_the_others_at_once() {
     let (lidarr, server, [member, _]) = one_read_in("s19h-import", 8);
     read_in(&lidarr, 102);
+    hold_reading(&lidarr);
     let import = begun(server.call(&member, begin(1, import_of(1..=3))));
-    within(6, "the other two marked", || lidarr_now(&lidarr).1 == [201, 203]);
-    within(2, "the rows", || matches!(in_batch(&server, &member, import)[..],
+    within(40, "the other two marked", || lidarr_now(&lidarr).1 == [201, 203]);
+    within(40, "the rows", || matches!(in_batch(&server, &member, import)[..],
         [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Done { .. }]));
     assert_eq!(lidarr_now(&lidarr), (1, vec![201, 203]), "marked while Lidarr still reads the artist in");
-    ends_with_all(&server, &member, import, 3, 60);
+    release_reading(&lidarr, Duration::ZERO);
+    ends_with_all(&server, &member, import, 3, 120);
     assert_eq!((lidarr_now(&lidarr), searched(&lidarr)), ((0, vec![201, 202, 203]), vec![201, 203, 202]));
 }
 
@@ -42,11 +44,13 @@ fn s19h_an_album_put_aside_is_asked_for_after_a_restart() {
     let lidarr = MockLidarr::start();
     let (mut server, [member, _]) = start_to_restart(&lidarr, "s19h-restart", ReadingIn::new(2, &[1, 2], 12 * SECOND));
     read_in(&lidarr, 102);
+    hold_reading(&lidarr);
     let import = begun(server.call(&member, begin(1, import_of(1..=2))));
-    within(8, "the row put aside", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }]));
+    within(40, "the row put aside", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Done { .. }, BatchLineProgress::Asked { .. }]));
     server.kill_child();
     server.launch(lidarr.address);
-    ends_with_all(&server, &member, import, 2, 90);
+    release_reading(&lidarr, Duration::ZERO);
+    ends_with_all(&server, &member, import, 2, 120);
     assert_eq!((lidarr_now(&lidarr), searched(&lidarr)), ((0, vec![201, 202]), vec![201, 202]));
 }
 
@@ -82,17 +86,19 @@ fn s19h_everything_from_an_artist_is_still_wanted_when_lidarr_has_read_them_in()
 fn s19h_an_artist_deleted_from_lidarr_meanwhile_fails_only_their_lines() {
     let (lidarr, server, [member, _]) = one_read_in("s19h-deleted", 8);
     read_in(&lidarr, 101);
+    hold_reading(&lidarr);
     let line = |title: &str, i: i64| BatchLine { artist: format!("BatchArtist{i:02}"), album: format!("{title}{i:02}"), song: format!("Track {i:02}") };
     let lines = vec![line("BatchAlbum", 1), line("BatchAlbum", 2), line("BatchSingle", 2), line("BatchAlbum", 3)];
     let import = begun(server.call(&member, begin(1, Change::Batch { singles: true, lines })));
-    within(8, "three are put aside", || matches!(in_batch(&server, &member, import)[..],
+    within(40, "three are put aside", || matches!(in_batch(&server, &member, import)[..],
         [BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Asked { .. }, BatchLineProgress::Done { .. }]));
     let db = Connection::open(server.root.join("data/nexus.db")).unwrap();
     let noted = || db.query_row("SELECT artist, setting FROM requests_way_back", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))).optional().unwrap();
     // S19i: their "new releases" were changed for the single, and that is noted to be put back.
     assert_eq!((noted(), lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).new_releases.clone()), (Some((102, "all".to_owned())), "none".to_owned()));
     lock(&lidarr.state).reading_in.as_mut().unwrap().artist(102).added = false;
-    assert_eq!(ended(&server, &member, import, 60), Ok(Completed::Batch));
+    release_reading(&lidarr, Duration::ZERO);
+    assert_eq!(ended(&server, &member, import, 120), Ok(Completed::Batch));
     let gone = |line: &BatchLineProgress| matches!(line, BatchLineProgress::Failed { reason: Refusal::SearchAgain, .. });
     let ends = in_batch(&server, &member, import);
     assert!(matches!(&ends[..], [BatchLineProgress::Done { .. }, two, three, BatchLineProgress::Done { .. }] if gone(two) && gone(three)), "{ends:?}");

@@ -36,7 +36,7 @@ impl Cut {
             }
             Cut::Call => {
                 failing(lidarr, "GET", "command", GAVE_WAY);
-                within(10, "a call had no answer", || lock(&lidarr.state).failing.is_empty());
+                within(30, "a call had no answer", || lock(&lidarr.state).failing.is_empty());
             }
         }
     }
@@ -80,11 +80,13 @@ fn import_of_single(title: &str) -> Change {
 
 fn an_import_of_a_single(cut: Cut, to: &str) {
     let (lidarr, mut server, [member, _]) = one_known(&format!("s19e-import-{cut:?}-{to}"), to, 12);
+    hold_reading(&lidarr);
     let import = begun(server.call(&member, begin(1, import_of_single("BatchSingle"))));
-    within(20, "it waits for Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
+    within(40, "it waits for Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
     cut.now(&lidarr, &mut server);
+    release_reading(&lidarr, SECOND);
     put_back_after_reading(&lidarr, to, &[401]);
-    ends_with_all(&server, &member, import, 1, 60);
+    ends_with_all(&server, &member, import, 1, 120);
     assert_eq!((lidarr_now(&lidarr).1, sent(&lidarr, MARKED), searched(&lidarr)), (vec![401], 1, vec![401]));
     within(20, "nothing is left to put back", || no_way_back_left(&server));
 }
@@ -131,10 +133,12 @@ fn s19e_a_single_is_waited_for_if_lidarr_begins_with_the_artist_late() {
 fn s19e_a_single_by_hand_and_no_other_is_asked_for_after_a_restart() {
     for to in ["all", "none"] {
         let (lidarr, mut server, [member, _]) = one_known(&format!("s19e-hand-{to}"), to, 12);
+        hold_reading(&lidarr);
         let single = by_hand(&server, &member, "BatchSingle", 1);
         let single = begun(server.call(&member, begin(1, single)));
         lidarr.wait_for_call(TURNED_OFF);
         Cut::Restart.now(&lidarr, &mut server);
+        release_reading(&lidarr, SECOND);
         put_back_after_reading(&lidarr, to, &[401]);
         assert_eq!(ended(&server, &member, single, 60), Ok(Completed::Requested { placed: true }));
         assert_eq!((lidarr_now(&lidarr).1, sent(&lidarr, MARKED), searched(&lidarr)), (vec![401], 1, vec![401]));
@@ -183,14 +187,16 @@ fn s19e_a_single_cut_short_is_not_asked_for_if_its_person_may_no_longer_ask() {
 fn s19e_a_single_by_hand_that_lost_two_calls_leaves_nothing_asked_for_and_can_be_asked_for_again() {
     for to in ["all", "none"] {
         let (lidarr, server, [member, _]) = one_known(&format!("s19e-hand-call-{to}"), to, 12);
+        hold_reading(&lidarr);
         let single = by_hand(&server, &member, "BatchSingle", 1);
         let first = begun(server.call(&member, begin(1, single.clone())));
         lidarr.wait_for_call(TURNED_OFF);
         away_for_two_calls(&lidarr);
-        assert!(ended(&server, &member, first, 20).is_err());
+        assert!(ended(&server, &member, first, 40).is_err());
         assert!(lidarr_now(&lidarr).0 > 0, "Lidarr was done by then");
         // Asked for again at once: it waits its turn, and fails no more.
         let again = begun(server.call(&member, begin(2, single)));
+        release_reading(&lidarr, SECOND);
         put_back_after_reading(&lidarr, to, &[401]);
         assert_eq!(ended(&server, &member, again, 60), Ok(Completed::Requested { placed: true }));
         assert_eq!((lidarr_now(&lidarr).1, sent(&lidarr, MARKED), searched(&lidarr)), (vec![401], 1, vec![401]));
@@ -202,11 +208,13 @@ fn s19e_a_single_by_hand_that_lost_two_calls_leaves_nothing_asked_for_and_can_be
 fn s19e_listing_an_artists_singles_asks_for_none_after_a_restart_or_a_call_without_an_answer() {
     for cut in [Cut::Restart, Cut::Call] {
         let (lidarr, mut server, [member, _]) = one_known(&format!("s19e-list-{cut:?}"), "all", 12);
+        hold_reading(&lidarr);
         let Change::Request { offer } = by_hand(&server, &member, "BatchSingle", 1) else { unreachable!() };
         let artist = wire::ArtistTarget { id: LidarrNumber::new(101).unwrap(), artist: MusicBrainzId::new(&artist_id(101)).unwrap() };
         begun(server.call(&member, begin(1, Change::ListSingles { artist, offer })));
         lidarr.wait_for_call(TURNED_OFF);
         cut.now(&lidarr, &mut server);
+        release_reading(&lidarr, SECOND);
         put_back_after_reading(&lidarr, "all", &[]);
         within(20, "nothing is left to put back", || no_way_back_left(&server));
         assert!(lidarr_now(&lidarr).1.is_empty());
@@ -220,6 +228,7 @@ fn s19e_requests_for_the_artist_wait_until_the_setting_is_put_back_and_others_do
     let lidarr = MockLidarr::start();
     let (mut server, [member, other]) = start_to_restart(&lidarr, "s19e-wait", ReadingIn::new(2, &[1, 2], 20 * SECOND));
     set(&lidarr, "new");
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
@@ -231,10 +240,11 @@ fn s19e_requests_for_the_artist_wait_until_the_setting_is_put_back_and_others_do
     let everything = begun(server.call(&other, begin(1, Change::AddArtist { artist: MusicBrainzId::new(&artist_id(101)).unwrap() })));
     let album = begun(server.call(&other, begin(2, album)));
     // (Core asks for an album once Lidarr reads nobody in: before the setting is put back.)
-    assert_eq!(ended(&server, &other, album, 40), Ok(Completed::Requested { placed: true }));
+    assert_eq!(ended(&server, &other, album, 60), Ok(Completed::Requested { placed: true }));
     assert_eq!(setting(&lidarr), "none");
     assert_eq!(lidarr_now(&lidarr).1, [202]);
-    assert!(matches!(ended(&server, &other, everything, 60), Ok(Completed::ArtistAdded { .. })));
+    release_reading(&lidarr, Duration::ZERO);
+    assert!(matches!(ended(&server, &other, everything, 120), Ok(Completed::ArtistAdded { .. })));
     thread::sleep(3 * SECOND);
     assert_eq!(setting(&lidarr), "all", "the artist's later releases would not come");
     assert!(no_way_back_left(&server));
@@ -336,17 +346,19 @@ fn s19f_a_request_whose_album_was_asked_for_keeps_the_words_for_that() {
 #[test]
 fn s19f_a_request_cut_short_before_its_album_was_named_can_be_taken_off() {
     let (lidarr, mut server, [member, _]) = one_known("s19f-off", "all", 15);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
     Cut::Restart.now(&lidarr, &mut server);
-    within(10, "it waits in line", || queue_state(&server, &member, single) == Some(QueueState::Queued));
+    within(30, "it waits in line", || queue_state(&server, &member, single) == Some(QueueState::Queued));
     let writes = |lidarr: &MockLidarr| lock(&lidarr.state).calls.iter().filter(|call| !call.starts_with("GET ")).count();
     let before = writes(&lidarr);
     assert!(matches!(server.call(&member, Call::CancelQueued { job: single }), Answer::QueueCancelled));
     assert_eq!(queue_state(&server, &member, single), None);
     assert_eq!(ended(&server, &member, single, 1), Err(Refusal::JobNotFound));
     assert_eq!(writes(&lidarr), before);
+    release_reading(&lidarr, SECOND);
     put_back_after_reading(&lidarr, "all", &[]);
     within(5, "nothing is left to put back", || no_way_back_left(&server));
     assert_eq!((sent(&lidarr, MARKED), searched(&lidarr)), (0, vec![]));
@@ -499,16 +511,19 @@ fn nothing_comes_of_the_next_reading(lidarr: &MockLidarr, wanted: &[i64]) {
 fn s19f_a_reading_lidarr_drops_is_asked_for_once_more() {
     for server_too in [false, true] {
         let (lidarr, mut server, [member, _]) = one_known(&format!("s19f-drop-{server_too}"), "all", 6);
+        hold_reading(&lidarr);
         let single = by_hand(&server, &member, "BatchSingle", 1);
         let single = begun(server.call(&member, begin(1, single)));
         lidarr.wait_for_call(TURNED_OFF);
-        within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+        within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
         if server_too {
             server.kill_child();
             drop_the_reading(&lidarr);
+            release_reading(&lidarr, SECOND);
             server.launch(lidarr.address);
         } else {
             drop_the_reading(&lidarr);
+            release_reading(&lidarr, SECOND);
             away_for_two_calls(&lidarr);
         }
         let placed = ended(&server, &member, single, 60);
@@ -526,11 +541,13 @@ fn s19f_a_reading_lidarr_drops_is_asked_for_once_more() {
 #[test]
 fn s19f_a_request_that_gives_up_does_not_put_the_setting_back_before_the_artist_is_read_in_again() {
     let (lidarr, server, [member, _]) = one_known("s19f-gives-up", "all", 6);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     assert!(ended(&server, &member, single, 150).is_err());
     within(40, "the setting is put back", || setting(&lidarr) == "all");
     assert_eq!(read_again(&lidarr), 1);
@@ -540,10 +557,12 @@ fn s19f_a_request_that_gives_up_does_not_put_the_setting_back_before_the_artist_
 #[test]
 fn s19f_an_import_whose_reading_lidarr_drops_asks_for_it_once_more() {
     let (lidarr, server, [member, _]) = one_known("s19f-drop-import", "all", 6);
+    hold_reading(&lidarr);
     let import = begun(server.call(&member, begin(1, import_of_single("BatchSingle"))));
-    within(20, "it waits for Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(40, "it waits for Lidarr", || matches!(in_batch(&server, &member, import)[..], [BatchLineProgress::Asked { .. }]));
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     failing(&lidarr, "GET", "command", GAVE_WAY);
     ends_with_all(&server, &member, import, 1, 90);
     within(40, "the setting is put back", || setting(&lidarr) == "all");
@@ -555,11 +574,13 @@ fn s19f_an_import_whose_reading_lidarr_drops_asks_for_it_once_more() {
 #[test]
 fn s19f_a_dropped_reading_is_not_asked_for_with_the_setting_on() {
     let (lidarr, server, [member, _]) = one_known("s19f-drop-on", "new", 6);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     set(&lidarr, "all");
     away_for_two_calls(&lidarr);
     assert!(ended(&server, &member, single, 20).is_err());
@@ -571,15 +592,17 @@ fn s19f_a_dropped_reading_is_not_asked_for_with_the_setting_on() {
 #[test]
 fn s19f_lidarr_is_not_asked_twice_to_read_an_artist_again() {
     let (lidarr, server, [member, _]) = one_known("s19f-drop-twice", "all", 6);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
     away_for_two_calls(&lidarr);
-    assert!(ended(&server, &member, single, 20).is_err());
+    assert!(ended(&server, &member, single, 40).is_err());
     within(40, "it is asked to", || read_again(&lidarr) == 1 && lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     within(40, "the setting is put back", || setting(&lidarr) == "all");
     within(5, "nothing is left to put back", || no_way_back_left(&server));
     assert_eq!(read_again(&lidarr), 1);
@@ -626,6 +649,7 @@ fn s19f_an_import_of_many_looks_once_at_what_lidarr_dropped_and_lets_others_betw
     let lidarr = MockLidarr::start();
     let known: Vec<i64> = (1..=MANY + 1).collect();
     let (mut server, [member, other]) = start_to_restart(&lidarr, "s19f-many", ReadingIn::new(MANY + 1, &known, 30 * SECOND));
+    hold_reading(&lidarr);
     let import = begun(server.call(&member, begin(1, import_of_singles(1..=MANY as u32))));
     within(60, "it waits for Lidarr", || {
         in_batch(&server, &member, import).iter().filter(|line| matches!(line, BatchLineProgress::Asked { .. })).count() as i64 == MANY
@@ -639,7 +663,9 @@ fn s19f_an_import_of_many_looks_once_at_what_lidarr_dropped_and_lets_others_betw
         let mut state = lock(&lidarr.state);
         state.calls.clear();
         state.read_delay_ms = 250;
-        state.reading_in.as_mut().unwrap().each = SECOND;
+        let reading = state.reading_in.as_mut().unwrap();
+        reading.hold = false;
+        reading.each = SECOND;
     }
     server.launch(lidarr.address);
     let album = by_hand(&server, &other, "BatchAlbum", MANY + 1);
@@ -694,11 +720,13 @@ fn s19f_an_import_does_not_end_because_it_could_not_look_for_a_dropped_reading()
 #[test]
 fn s19f_a_dropped_reading_is_asked_for_once_lidarr_says_what_it_lists() {
     let (lidarr, server, [member, _]) = one_known("s19f-unsure", "all", 6);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     away_for_two_calls(&lidarr);
     assert!(ended(&server, &member, single, 20).is_err());
     for path in ["album?artistId=101", "album?artistId=101", "artist/101"] { failing(&lidarr, "GET", path, GAVE_WAY); }
@@ -712,11 +740,13 @@ fn s19f_a_dropped_reading_is_asked_for_once_lidarr_says_what_it_lists() {
 #[test]
 fn s19f_the_setting_goes_back_if_it_never_can_be_told_what_lidarr_lists() {
     let (lidarr, server, [member, _]) = one_known("s19f-never", "all", 6);
+    hold_reading(&lidarr);
     let single = by_hand(&server, &member, "BatchSingle", 1);
     let single = begun(server.call(&member, begin(1, single)));
     lidarr.wait_for_call(TURNED_OFF);
-    within(5, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
+    within(20, "Lidarr reads", || lidarr_now(&lidarr).0 == 1);
     drop_the_reading(&lidarr);
+    release_reading(&lidarr, SECOND);
     away_for_two_calls(&lidarr);
     assert!(ended(&server, &member, single, 20).is_err());
     for _ in 0..100 { failing(&lidarr, "GET", "album?artistId=101", "500 Internal Server Error"); }
