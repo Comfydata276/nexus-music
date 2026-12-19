@@ -444,6 +444,7 @@ enum Parsed {
 pub struct PlayReader {
     seen: HashMap<(DeviceId, EventId), SeenEvent>,
     buckets: HashMap<(DeviceId, EventId), PlayBucket>,
+    starts: usize,
 }
 
 impl PlayReader {
@@ -451,9 +452,25 @@ impl PlayReader {
         Self::default()
     }
 
+    /// Whether at least one Start row has been accepted so far.
+    pub fn has_starts(&self) -> bool {
+        self.starts > 0
+    }
+
     /// Observe one stored row. Rows may arrive in any order, with duplicates, and in either
     /// compact or recap form.
     pub fn observe(&mut self, row: StoredRow<'_>) -> RowOutcome {
+        self.observe_inner(row, false)
+    }
+
+    /// Observe a follow-up row (Stop, Pause, Resume, Seek) only when its Start is already
+    /// present in this reader. Unreadable rows still return [`RowOutcome::Invalid`]; follow-up
+    /// rows for Starts outside the reader are skipped without allocating orphan buckets.
+    pub fn observe_for_started(&mut self, row: StoredRow<'_>) -> RowOutcome {
+        self.observe_inner(row, true)
+    }
+
+    fn observe_inner(&mut self, row: StoredRow<'_>, only_known_starts: bool) -> RowOutcome {
         let parsed = match row.raw_event {
             Some(raw) => parse_recap(raw, row.received_ms),
             None => parse_compact(row.line, row.received_ms),
@@ -470,6 +487,15 @@ impl PlayReader {
             PlayEventKind::Resume { start } => (*start, EventTag::Resume),
             PlayEventKind::Seek { start, .. } => (*start, EventTag::Seek),
         };
+        if only_known_starts && tag != EventTag::Start {
+            let known = self
+                .buckets
+                .get(&(row.device, target_start))
+                .is_some_and(|bucket| bucket.start.is_some());
+            if !known {
+                return RowOutcome::Ignored;
+            }
+        }
         let key = (row.device, event.id);
         if let Some(existing) = self.seen.get(&key) {
             if existing.form >= event.form
@@ -485,7 +511,12 @@ impl PlayReader {
         );
         let bucket = self.buckets.entry((row.device, target_start)).or_default();
         match event.kind {
-            PlayEventKind::Start(start) => bucket.start = Some(*start),
+            PlayEventKind::Start(start) => {
+                if bucket.start.is_none() {
+                    self.starts += 1;
+                }
+                bucket.start = Some(*start);
+            }
             PlayEventKind::Stop { entry, .. } => {
                 bucket.stops.insert(entry.id, entry);
             }
@@ -972,6 +1003,14 @@ fn parse_recap(raw: &str, received_ms: Option<u64>) -> Parsed {
 
 fn is_clock_ahead(started_at_ms: u64, received_ms: Option<u64>) -> bool {
     received_ms.is_some_and(|received| started_at_ms > received.saturating_add(CLOCK_AHEAD_SLACK_MS))
+}
+
+/// Extract a validated `(zone, offset_min)` pair from a raw recap JSON event, if present.
+pub fn read_local_hint(raw: &str) -> Option<(Option<String>, Option<i16>)> {
+    let raw_value = wire::read_raw(raw.as_bytes(), recap::EVENT_LIMIT).ok()?;
+    let fields = Fields::read(raw_value).ok()?;
+    let (offset_min, zone) = parse_local(fields.0.get("local").copied());
+    (zone.is_some() || offset_min.is_some()).then_some((zone, offset_min))
 }
 
 fn parse_local(raw: Option<&RawValue>) -> (Option<i16>, Option<String>) {

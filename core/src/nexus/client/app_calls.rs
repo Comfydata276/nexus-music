@@ -88,6 +88,7 @@ pub fn app_room_wait_ms(waited_ms: u64) -> Option<u64> {
 pub(super) enum Endpoint {
     Stats,
     StatsOverview,
+    StatsLookback,
     Lyrics,
     Grant,
     Delete,
@@ -103,6 +104,7 @@ impl Endpoint {
         Some(match path {
             events::STATS_PATH => Self::Stats,
             events::stats::PATH => Self::StatsOverview,
+            events::lookback::PATH => Self::StatsLookback,
             lyrics::PATH => Self::Lyrics,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
@@ -122,6 +124,7 @@ impl Endpoint {
         match self {
             Self::Stats => events::STATS_PATH,
             Self::StatsOverview => events::stats::PATH,
+            Self::StatsLookback => events::lookback::PATH,
             Self::Lyrics => lyrics::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
@@ -137,6 +140,7 @@ impl Endpoint {
         match self {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
             Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
+            Self::StatsLookback => (CALL_WITHIN_MS, events::lookback::REPLY_BYTES),
             Self::Lyrics => (lyrics::WITHIN_MS, lyrics::ANSWER_BYTES),
             Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
@@ -152,6 +156,7 @@ impl Endpoint {
         let head = match self {
             Self::Stats => account::read::<events::StatsRequest>(bytes)?.head,
             Self::StatsOverview => account::read::<events::stats::Request>(bytes)?.head,
+            Self::StatsLookback => account::read::<events::lookback::Request>(bytes)?.head,
             Self::Lyrics => account::read::<lyrics::Request>(bytes)?.head,
             Self::Grant => {
                 let ask = account::read::<account::GrantRequest>(bytes)?;
@@ -195,6 +200,7 @@ impl Endpoint {
         match self {
             Self::Stats => app_answer(events::read_stats_reply(status, body), scope, |_| None),
             Self::StatsOverview => app_answer(events::stats::read_reply(status, body), scope, |_| None),
+            Self::StatsLookback => app_answer(events::lookback::read_reply(status, body), scope, |_| None),
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
             // Lyrics successes have no receipt and are checked in answer_for_app.
             // Refusals use the same account envelope as other calls.

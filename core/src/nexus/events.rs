@@ -15,6 +15,7 @@ use super::proto::{BackendId, Version};
 use super::wire::{self, BadMessage, Fields, WireBody};
 pub mod continuation;
 pub mod held;
+pub mod lookback;
 pub mod plays;
 pub mod recap;
 pub mod stats;

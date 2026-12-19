@@ -1,0 +1,1310 @@
+//! Look-back listening figures for any local-date period, counted from [`super::plays::Play`].
+//!
+//! Pure counting rules, wire types, and client request/reply codecs shared by the server and
+//! both apps. No I/O, no clock, no threads.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use chrono::{Datelike, NaiveDate};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use super::plays::{LocalMoment, Play, Source};
+use super::{
+    GENRES_MAX, GENRE_CHARS, PLAY_MAX_MS, TEXT_CHARS, TIME_MAX_MS, clean_text,
+    disallowed_display_char,
+};
+use crate::nexus::account::{self, Reply, ReplyResult, RequestHead, WireBody};
+use crate::nexus::wire::{self, BadMessage, Fields, Value};
+
+pub const PATH: &str = "/nexus/api/events/lookback";
+pub const CAPABILITY: &str = "stats_lookback";
+pub const REPLY_BYTES: usize = 512 * 1024;
+pub const TOP_SONGS: usize = 25;
+pub const TOP_GROUPS: usize = 10;
+pub const HEARD_THRESHOLD_MS: u32 = 30_000;
+
+const FIRST_YEAR: i32 = 1000;
+const LAST_YEAR: i32 = 9999;
+const OFFSET_MIN_BOUND: i16 = 840;
+const MAX_OFFSET_MS: u64 = (OFFSET_MIN_BOUND as u64) * 60 * 1_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// A local calendar date serialized as `YYYY-MM-DD` (years 1000–9999).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LocalDate(NaiveDate);
+
+impl LocalDate {
+    pub fn new(date: NaiveDate) -> Option<Self> {
+        (FIRST_YEAR..=LAST_YEAR).contains(&date.year()).then_some(Self(date))
+    }
+
+    pub fn from_ymd(year: i32, month: u32, day: u32) -> Option<Self> {
+        NaiveDate::from_ymd_opt(year, month, day).and_then(Self::new)
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+            return None;
+        }
+        let year: i32 = text[0..4].parse().ok()?;
+        let month: u32 = text[5..7].parse().ok()?;
+        let day: u32 = text[8..10].parse().ok()?;
+        Self::from_ymd(year, month, day)
+    }
+
+    pub fn date(self) -> NaiveDate {
+        self.0
+    }
+}
+
+impl fmt::Display for LocalDate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.0.year(), self.0.month(), self.0.day())
+    }
+}
+
+impl Serialize for LocalDate {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl Value for LocalDate {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::read_text(raw, Self::parse)
+    }
+}
+
+/// Which plays count toward the figures in this look-back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum CountRule {
+    /// "Your stats": every song started in the period counts.
+    #[serde(rename = "all_starts")]
+    AllStarts,
+    /// Yearly recap & "first song": only plays with measured `heard_ms >= 30_000` count.
+    /// Plays whose heard time is unknown (`None`) are excluded and reported in `unknown_heard`.
+    #[serde(rename = "heard_30s")]
+    Heard30s,
+}
+
+impl Value for CountRule {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::read_text(raw, |word| match word {
+            "all_starts" => Some(Self::AllStarts),
+            "heard_30s" => Some(Self::Heard30s),
+            _ => None,
+        })
+    }
+}
+
+/// Inclusive local-date range, counting rule, and asker's fallback UTC offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct Query {
+    pub from_date: Option<LocalDate>,
+    pub through_date: Option<LocalDate>,
+    pub rule: CountRule,
+    pub fallback_offset_min: i16,
+}
+
+impl Query {
+    /// Conservative UTC millisecond bounds `[from_ms, before_ms)` covering every possible
+    /// timezone (`-14:00` to `+14:00`) for the requested local-date range.
+    pub fn utc_bounds(&self) -> (u64, u64) {
+        let from_ms = self
+            .from_date
+            .and_then(|d| d.0.and_hms_opt(0, 0, 0))
+            .map(|dt| {
+                let utc = dt.and_utc().timestamp_millis();
+                if utc <= 0 {
+                    0
+                } else {
+                    (utc as u64).saturating_sub(MAX_OFFSET_MS)
+                }
+            })
+            .unwrap_or(0);
+        let before_ms = self
+            .through_date
+            .and_then(|d| d.0.and_hms_opt(0, 0, 0))
+            .map(|dt| {
+                let utc = dt.and_utc().timestamp_millis();
+                let next_day = if utc <= 0 {
+                    DAY_MS
+                } else {
+                    (utc as u64).saturating_add(DAY_MS)
+                };
+                next_day.saturating_add(MAX_OFFSET_MS).min(TIME_MAX_MS + 1)
+            })
+            .unwrap_or(TIME_MAX_MS + 1);
+        (from_ms, before_ms)
+    }
+}
+
+impl Value for Query {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let offset_raw = fields.0.get("fallback_offset_min").ok_or(BadMessage::Form)?;
+        let fallback_offset_min: i16 = wire::plain_json(offset_raw.get())?;
+        let query = Self {
+            from_date: fields.get("from_date")?,
+            through_date: fields.get("through_date")?,
+            rule: fields.get("rule")?,
+            fallback_offset_min,
+        };
+        query.check()?;
+        Ok(query)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        if !(-OFFSET_MIN_BOUND..=OFFSET_MIN_BOUND).contains(&self.fallback_offset_min) {
+            return Err(BadMessage::Form);
+        }
+        if let (Some(from), Some(through)) = (self.from_date, self.through_date) {
+            if from > through {
+                return Err(BadMessage::Form);
+            }
+        }
+        Ok(())
+    }
+}
+
+wire::object! {
+    Request { head: RequestHead, query: Query }
+    check(request) { request.query.check() }
+}
+
+impl wire::Message for Request {
+    const MAX_BYTES: usize = account::SMALL_REQUEST_MAX_BYTES;
+}
+
+/// Encode a look-back request for the authenticated app session.
+pub fn write_request(head: RequestHead, query: Query) -> Result<WireBody, BadMessage> {
+    account::encode(&Request { head, query })
+}
+
+/// Decode a stamped look-back answer from the server.
+pub fn read_reply(status: u16, body: &[u8]) -> Result<Reply<Lookback>, BadMessage> {
+    account::read_reply(status, body)
+}
+
+/// One ranked entry (song, artist, album, playlist, or genre).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Rank {
+    pub key: String,
+    pub name: String,
+    pub detail: String,
+    pub album: String,
+    pub plays: u64,
+    pub heard_ms: u64,
+}
+
+impl fmt::Debug for Rank {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Rank(..)")
+    }
+}
+
+fn read_text_field(fields: &Fields<'_>, key: &str, max_chars: usize) -> Result<String, BadMessage> {
+    let raw = fields.0.get(key).ok_or(BadMessage::Form)?;
+    wire::read_text(raw, |value| {
+        (value.chars().take(max_chars + 1).count() <= max_chars
+            && !value.chars().any(disallowed_display_char))
+        .then(|| value.to_string())
+    })
+}
+
+impl Value for Rank {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        Ok(Self {
+            key: read_text_field(&fields, "key", TEXT_CHARS)?,
+            name: read_text_field(&fields, "name", TEXT_CHARS)?,
+            detail: read_text_field(&fields, "detail", TEXT_CHARS)?,
+            album: read_text_field(&fields, "album", TEXT_CHARS)?,
+            plays: fields.get("plays")?,
+            heard_ms: fields.get("heard_ms")?,
+        })
+    }
+}
+
+/// The earliest counted play in the requested period.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct FirstPlay {
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub started_at_ms: u64,
+    pub local_date: LocalDate,
+    pub local_hour: u8,
+    pub local_minute: u8,
+    pub local_estimated: bool,
+}
+
+impl fmt::Debug for FirstPlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FirstPlay(..)")
+    }
+}
+
+impl Value for FirstPlay {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let local_hour: u8 =
+            wire::plain_json(fields.0.get("local_hour").ok_or(BadMessage::Form)?.get())?;
+        let local_minute: u8 =
+            wire::plain_json(fields.0.get("local_minute").ok_or(BadMessage::Form)?.get())?;
+        let first = Self {
+            song_id: read_text_field(&fields, "song_id", TEXT_CHARS)?,
+            title: read_text_field(&fields, "title", TEXT_CHARS)?,
+            artist: read_text_field(&fields, "artist", TEXT_CHARS)?,
+            album: read_text_field(&fields, "album", TEXT_CHARS)?,
+            started_at_ms: fields.get("started_at_ms")?,
+            local_date: fields.get("local_date")?,
+            local_hour,
+            local_minute,
+            local_estimated: fields.get("local_estimated")?,
+        };
+        first.check()?;
+        Ok(first)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        if self.song_id.trim().is_empty()
+            || self.started_at_ms > TIME_MAX_MS
+            || self.local_hour >= 24
+            || self.local_minute >= 60
+        {
+            return Err(BadMessage::Form);
+        }
+        Ok(())
+    }
+}
+
+/// One local day's listening totals (non-zero days only, sorted ascending by date).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DayTotal {
+    pub date: LocalDate,
+    pub plays: u64,
+    pub heard_ms: u64,
+}
+
+impl Value for DayTotal {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        Ok(Self {
+            date: fields.get("date")?,
+            plays: fields.get("plays")?,
+            heard_ms: fields.get("heard_ms")?,
+        })
+    }
+}
+
+/// Full look-back figures for one account and period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Lookback {
+    pub first_ms: Option<u64>,
+    pub rule: CountRule,
+    pub starts: u64,
+    pub plays: u64,
+    pub heard_ms: u64,
+    pub short_heard: u64,
+    pub unknown_heard: u64,
+    pub invalid_rows: u64,
+    pub fallback_local_plays: u64,
+    pub estimated_offset_min: Option<i16>,
+
+    pub unique_songs: u64,
+    pub unique_artists: u64,
+    pub unique_albums: u64,
+    pub unique_playlists: u64,
+    pub unique_genres: u64,
+
+    pub songs: Vec<Rank>,
+    pub artists: Vec<Rank>,
+    pub albums: Vec<Rank>,
+    pub playlists: Vec<Rank>,
+    pub genres: Vec<Rank>,
+
+    pub first_play: Option<FirstPlay>,
+    pub days: Vec<DayTotal>,
+    pub by_hour_plays: [u64; 24],
+    pub by_hour_heard_ms: [u64; 24],
+    pub by_weekday_plays: [u64; 7],
+    pub by_weekday_heard_ms: [u64; 7],
+}
+
+fn read_u64_array<const N: usize>(fields: &Fields<'_>, key: &str) -> Result<[u64; N], BadMessage> {
+    let raw = fields.0.get(key).ok_or(BadMessage::Form)?;
+    let values: Vec<u64> = wire::plain_json(raw.get())?;
+    values.try_into().map_err(|_| BadMessage::Form)
+}
+
+impl Value for Lookback {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let list = |name: &str, limit: usize| -> Result<Vec<Rank>, BadMessage> {
+            let raw = fields.0.get(name).ok_or(BadMessage::Form)?;
+            let rows: Vec<&RawValue> = wire::plain_json(raw.get())?;
+            if rows.len() > limit {
+                return Err(BadMessage::Form);
+            }
+            rows.into_iter().map(Rank::read).collect()
+        };
+        let days_raw = fields.0.get("days").ok_or(BadMessage::Form)?;
+        let days_items: Vec<&RawValue> = wire::plain_json(days_raw.get())?;
+        let days = days_items
+            .into_iter()
+            .map(DayTotal::read)
+            .collect::<Result<Vec<_>, _>>()?;
+        let estimated_offset_min =
+            match fields.0.get("estimated_offset_min").ok_or(BadMessage::Form)? {
+                raw if raw.get() == "null" => None,
+                raw => Some(wire::plain_json::<i16>(raw.get())?),
+            };
+        let lookback = Self {
+            first_ms: fields.get("first_ms")?,
+            rule: fields.get("rule")?,
+            starts: fields.get("starts")?,
+            plays: fields.get("plays")?,
+            heard_ms: fields.get("heard_ms")?,
+            short_heard: fields.get("short_heard")?,
+            unknown_heard: fields.get("unknown_heard")?,
+            invalid_rows: fields.get("invalid_rows")?,
+            fallback_local_plays: fields.get("fallback_local_plays")?,
+            estimated_offset_min,
+            unique_songs: fields.get("unique_songs")?,
+            unique_artists: fields.get("unique_artists")?,
+            unique_albums: fields.get("unique_albums")?,
+            unique_playlists: fields.get("unique_playlists")?,
+            unique_genres: fields.get("unique_genres")?,
+            songs: list("songs", TOP_SONGS)?,
+            artists: list("artists", TOP_GROUPS)?,
+            albums: list("albums", TOP_GROUPS)?,
+            playlists: list("playlists", TOP_GROUPS)?,
+            genres: list("genres", TOP_GROUPS)?,
+            first_play: fields.get("first_play")?,
+            days,
+            by_hour_plays: read_u64_array::<24>(&fields, "by_hour_plays")?,
+            by_hour_heard_ms: read_u64_array::<24>(&fields, "by_hour_heard_ms")?,
+            by_weekday_plays: read_u64_array::<7>(&fields, "by_weekday_plays")?,
+            by_weekday_heard_ms: read_u64_array::<7>(&fields, "by_weekday_heard_ms")?,
+        };
+        lookback.check()?;
+        Ok(lookback)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        let max_heard = self.plays.saturating_mul(u64::from(PLAY_MAX_MS));
+        if self.first_ms.is_some_and(|ms| ms > TIME_MAX_MS)
+            || self.plays > self.starts
+            || self.heard_ms > max_heard
+            || self.short_heard.saturating_add(self.unknown_heard) > self.starts
+            || (self.rule == CountRule::Heard30s
+                && self
+                    .plays
+                    .saturating_add(self.short_heard)
+                    .saturating_add(self.unknown_heard)
+                    != self.starts)
+            || self.fallback_local_plays > self.plays
+            || self
+                .estimated_offset_min
+                .is_some_and(|o| !(-OFFSET_MIN_BOUND..=OFFSET_MIN_BOUND).contains(&o))
+            || self.unique_songs > self.plays
+            || self.unique_artists > self.plays.saturating_mul(32)
+            || self.unique_albums > self.plays
+            || self.unique_playlists > self.plays
+            || self.unique_genres > self.plays.saturating_mul(GENRES_MAX as u64)
+            || self.songs.len() > TOP_SONGS
+            || [&self.artists, &self.albums, &self.playlists, &self.genres]
+                .into_iter()
+                .any(|ranks| ranks.len() > TOP_GROUPS)
+            || [&self.songs, &self.artists, &self.albums, &self.playlists, &self.genres]
+                .into_iter()
+                .any(|ranks| {
+                    ranks.iter().any(|row| row.plays == 0 || row.plays > self.plays)
+                        || ranks.windows(2).any(|rows| rows[0].plays < rows[1].plays)
+                })
+            || self.genres.iter().any(|row| {
+                row.name.trim().is_empty()
+                    || row.name.chars().take(GENRE_CHARS + 1).count() > GENRE_CHARS
+                    || !row.key.is_empty()
+                    || !row.detail.is_empty()
+                    || !row.album.is_empty()
+            })
+            || (self.first_play.is_some() && self.plays == 0)
+            || (self.first_play.is_none() && self.plays > 0)
+            || self.days.iter().any(|d| d.plays == 0)
+            || self.days.windows(2).any(|w| w[0].date >= w[1].date)
+            || self.days.iter().map(|d| d.plays).sum::<u64>() != self.plays
+            || self.days.iter().map(|d| d.heard_ms).sum::<u64>() != self.heard_ms
+            || self.by_hour_plays.iter().sum::<u64>() != self.plays
+            || self.by_hour_heard_ms.iter().sum::<u64>() != self.heard_ms
+            || self.by_weekday_plays.iter().sum::<u64>() != self.plays
+            || self.by_weekday_heard_ms.iter().sum::<u64>() != self.heard_ms
+        {
+            return Err(BadMessage::Form);
+        }
+        Ok(())
+    }
+}
+
+impl ReplyResult for Lookback {
+    const MAX_DONE_BYTES: usize = REPLY_BYTES;
+}
+
+/// Choose the fallback UTC offset for plays without an offset of their own:
+/// the most-recorded offset inside the account's most-recorded time zone, else the account's
+/// most-recorded offset overall, else the asker's `asker_offset_min`.
+pub fn resolve_fallback_offset<'a>(
+    samples: impl IntoIterator<Item = (Option<&'a str>, Option<i16>)>,
+    asker_offset_min: i16,
+) -> i16 {
+    let mut zone_totals: BTreeMap<&'a str, usize> = BTreeMap::new();
+    let mut zone_offsets: BTreeMap<&'a str, BTreeMap<i16, usize>> = BTreeMap::new();
+    let mut all_offsets: BTreeMap<i16, usize> = BTreeMap::new();
+
+    for (zone, offset) in samples {
+        let valid_offset = offset.filter(|o| (-OFFSET_MIN_BOUND..=OFFSET_MIN_BOUND).contains(o));
+        if let Some(o) = valid_offset {
+            *all_offsets.entry(o).or_default() += 1;
+        }
+        if let Some(z) = zone.filter(|z| !z.is_empty()) {
+            *zone_totals.entry(z).or_default() += 1;
+            if let Some(o) = valid_offset {
+                *zone_offsets.entry(z).or_default().entry(o).or_default() += 1;
+            }
+        }
+    }
+
+    let mut best_zone: Option<(&'a str, usize)> = None;
+    for (zone, count) in zone_totals {
+        if zone_offsets.get(zone).is_some_and(|offsets| !offsets.is_empty())
+            && best_zone.is_none_or(|(_, best)| count > best)
+        {
+            best_zone = Some((zone, count));
+        }
+    }
+    if let Some((zone, _)) = best_zone {
+        if let Some(offsets) = zone_offsets.get(zone) {
+            if let Some(offset) = most_common_offset(offsets) {
+                return offset;
+            }
+        }
+    }
+    most_common_offset(&all_offsets).unwrap_or(asker_offset_min)
+}
+
+fn most_common_offset(counts: &BTreeMap<i16, usize>) -> Option<i16> {
+    let mut best: Option<(i16, usize)> = None;
+    for (&offset, &count) in counts {
+        if best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((offset, count));
+        }
+    }
+    best.map(|(offset, _)| offset)
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum ArtistBucketKey<'a> {
+    Id(&'a str),
+    Name(&'a str),
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum AlbumBucketKey<'a> {
+    Id(&'a str),
+    NameAndArtist(&'a str, &'a str),
+}
+
+/// Count look-back figures over assembled plays for `query`.
+///
+/// `account_fallback_offset_min`: when `Some`, supplies the account's most-recorded offset
+/// (resolved across the account's history) for plays that carry no offset of their own.
+pub fn tally(
+    plays: &[Play],
+    query: Query,
+    first_ms: Option<u64>,
+    invalid_rows: u64,
+    account_fallback_offset_min: Option<i16>,
+) -> Lookback {
+    let fallback_offset = account_fallback_offset_min
+        .filter(|o| (-OFFSET_MIN_BOUND..=OFFSET_MIN_BOUND).contains(o))
+        .unwrap_or_else(|| {
+            resolve_fallback_offset(
+                plays
+                    .iter()
+                    .map(|p| (p.local_zone.as_deref(), p.started_local.map(|m| m.offset_min))),
+                query.fallback_offset_min,
+            )
+        });
+
+    let mut order: Vec<usize> = (0..plays.len()).collect();
+    order.sort_by_key(|&i| {
+        let p = &plays[i];
+        (p.started_at_ms, p.device, p.sequence, p.id)
+    });
+
+    let mut starts = 0u64;
+    let mut counted = 0u64;
+    let mut heard_ms = 0u64;
+    let mut short_heard = 0u64;
+    let mut unknown_heard = 0u64;
+    let mut fallback_local_plays = 0u64;
+    let mut first_play: Option<FirstPlay> = None;
+
+    let mut songs: HashMap<&str, Rank> = HashMap::new();
+    let mut artists: HashMap<ArtistBucketKey<'_>, Rank> = HashMap::new();
+    let mut albums: HashMap<AlbumBucketKey<'_>, Rank> = HashMap::new();
+    let mut playlists: HashMap<&str, Rank> = HashMap::new();
+    let mut genres: HashMap<&str, Rank> = HashMap::new();
+    let mut days_map: BTreeMap<LocalDate, (u64, u64)> = BTreeMap::new();
+    let mut by_hour_plays = [0u64; 24];
+    let mut by_hour_heard_ms = [0u64; 24];
+    let mut by_weekday_plays = [0u64; 7];
+    let mut by_weekday_heard_ms = [0u64; 7];
+
+    for idx in order {
+        let play = &plays[idx];
+        let (moment, estimated) = match play.started_local {
+            Some(moment) => (moment, false),
+            None => match LocalMoment::from_utc(play.started_at_ms, fallback_offset) {
+                Some(moment) => (moment, true),
+                None => continue,
+            },
+        };
+        let Some(local_date) = LocalDate::new(moment.date) else { continue };
+        if query.from_date.is_some_and(|from| local_date < from)
+            || query.through_date.is_some_and(|through| local_date > through)
+        {
+            continue;
+        }
+
+        starts += 1;
+        match play.heard_ms {
+            None => unknown_heard += 1,
+            Some(ms) if ms < HEARD_THRESHOLD_MS => short_heard += 1,
+            Some(_) => {}
+        }
+        let counts = match query.rule {
+            CountRule::AllStarts => true,
+            CountRule::Heard30s => play.heard_ms.is_some_and(|ms| ms >= HEARD_THRESHOLD_MS),
+        };
+        if !counts {
+            continue;
+        }
+
+        counted += 1;
+        let play_heard = u64::from(play.heard_ms.unwrap_or(0));
+        heard_ms = heard_ms.saturating_add(play_heard);
+        if estimated {
+            fallback_local_plays += 1;
+        }
+
+        if first_play.is_none() {
+            first_play = Some(FirstPlay {
+                song_id: play.song_id.clone(),
+                title: play.title.clone(),
+                artist: play.artist.clone(),
+                album: play.album.clone(),
+                started_at_ms: play.started_at_ms,
+                local_date,
+                local_hour: moment.hour,
+                local_minute: moment.minute,
+                local_estimated: estimated,
+            });
+        }
+
+        let day = days_map.entry(local_date).or_insert((0, 0));
+        day.0 += 1;
+        day.1 = day.1.saturating_add(play_heard);
+
+        let hour = usize::from(moment.hour).min(23);
+        by_hour_plays[hour] += 1;
+        by_hour_heard_ms[hour] = by_hour_heard_ms[hour].saturating_add(play_heard);
+
+        let weekday = moment.date.weekday().num_days_from_monday() as usize;
+        if weekday < 7 {
+            by_weekday_plays[weekday] += 1;
+            by_weekday_heard_ms[weekday] = by_weekday_heard_ms[weekday].saturating_add(play_heard);
+        }
+
+        let song = songs.entry(play.song_id.as_str()).or_insert_with(|| Rank {
+            key: play.song_id.clone(),
+            name: play.title.clone(),
+            detail: play.artist.clone(),
+            album: play.album.clone(),
+            plays: 0,
+            heard_ms: 0,
+        });
+        // Ascending iteration: newest recorded song_id and tags win.
+        song.key.clone_from(&play.song_id);
+        song.name.clone_from(&play.title);
+        song.detail.clone_from(&play.artist);
+        song.album.clone_from(&play.album);
+        song.plays += 1;
+        song.heard_ms = song.heard_ms.saturating_add(play_heard);
+
+        if !play.artists.is_empty() {
+            let mut seen_ids: Vec<&str> = Vec::with_capacity(play.artists.len());
+            for credit in &play.artists {
+                if seen_ids.contains(&credit.id.as_str()) {
+                    continue;
+                }
+                seen_ids.push(credit.id.as_str());
+                let entry = artists
+                    .entry(ArtistBucketKey::Id(credit.id.as_str()))
+                    .or_insert_with(|| Rank {
+                        key: credit.id.clone(),
+                        name: credit.name.clone(),
+                        detail: String::new(),
+                        album: String::new(),
+                        plays: 0,
+                        heard_ms: 0,
+                    });
+                entry.name.clone_from(&credit.name);
+                entry.plays += 1;
+                entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            }
+        } else if !play.artist.is_empty() {
+            let entry = artists
+                .entry(ArtistBucketKey::Name(play.artist.as_str()))
+                .or_insert_with(|| Rank {
+                    key: String::new(),
+                    name: play.artist.clone(),
+                    detail: String::new(),
+                    album: String::new(),
+                    plays: 0,
+                    heard_ms: 0,
+                });
+            entry.plays += 1;
+            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+        }
+
+        if let Some(album_id) = play.album_id.as_deref() {
+            let detail = if !play.album_artists.is_empty() {
+                let joined: Vec<&str> = play
+                    .album_artists
+                    .iter()
+                    .map(|credit| credit.name.as_str())
+                    .collect();
+                clean_text(&joined.join(", "))
+            } else {
+                play.artist.clone()
+            };
+            let entry = albums
+                .entry(AlbumBucketKey::Id(album_id))
+                .or_insert_with(|| Rank {
+                    key: album_id.to_owned(),
+                    name: play.album.clone(),
+                    detail: detail.clone(),
+                    album: String::new(),
+                    plays: 0,
+                    heard_ms: 0,
+                });
+            if !play.album.is_empty() {
+                entry.name.clone_from(&play.album);
+            }
+            if !detail.is_empty() {
+                entry.detail = detail;
+            }
+            entry.plays += 1;
+            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+        } else if !play.album.is_empty() {
+            let entry = albums
+                .entry(AlbumBucketKey::NameAndArtist(
+                    play.album.as_str(),
+                    play.artist.as_str(),
+                ))
+                .or_insert_with(|| Rank {
+                    key: String::new(),
+                    name: play.album.clone(),
+                    detail: play.artist.clone(),
+                    album: String::new(),
+                    plays: 0,
+                    heard_ms: 0,
+                });
+            entry.plays += 1;
+            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+        }
+
+        if let Some(Source::Playlist { id, name }) = &play.from {
+            let entry = playlists.entry(id.as_str()).or_insert_with(|| Rank {
+                key: id.clone(),
+                name: String::new(),
+                detail: String::new(),
+                album: String::new(),
+                plays: 0,
+                heard_ms: 0,
+            });
+            if let Some(label) = name {
+                entry.name.clone_from(label);
+            }
+            entry.plays += 1;
+            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+        }
+
+        for genre in &play.genres {
+            let entry = genres.entry(genre.as_str()).or_insert_with(|| Rank {
+                key: String::new(),
+                name: genre.clone(),
+                detail: String::new(),
+                album: String::new(),
+                plays: 0,
+                heard_ms: 0,
+            });
+            entry.plays += 1;
+            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+        }
+    }
+
+    let days = days_map
+        .into_iter()
+        .map(|(date, (plays, heard_ms))| DayTotal { date, plays, heard_ms })
+        .collect();
+
+    Lookback {
+        first_ms,
+        rule: query.rule,
+        starts,
+        plays: counted,
+        heard_ms,
+        short_heard,
+        unknown_heard,
+        invalid_rows,
+        fallback_local_plays,
+        estimated_offset_min: (fallback_local_plays > 0).then_some(fallback_offset),
+        unique_songs: songs.len() as u64,
+        unique_artists: artists.len() as u64,
+        unique_albums: albums.len() as u64,
+        unique_playlists: playlists.len() as u64,
+        unique_genres: genres.len() as u64,
+        songs: top(songs.into_values(), TOP_SONGS),
+        artists: top(artists.into_values(), TOP_GROUPS),
+        albums: top(albums.into_values(), TOP_GROUPS),
+        playlists: top(playlists.into_values(), TOP_GROUPS),
+        genres: top(genres.into_values(), TOP_GROUPS),
+        first_play,
+        days,
+        by_hour_plays,
+        by_hour_heard_ms,
+        by_weekday_plays,
+        by_weekday_heard_ms,
+    }
+}
+
+fn top(rows: impl Iterator<Item = Rank>, limit: usize) -> Vec<Rank> {
+    let mut rows: Vec<_> = rows.collect();
+    let order = |a: &Rank, b: &Rank| {
+        b.plays
+            .cmp(&a.plays)
+            .then((&a.name, &a.detail, &a.key).cmp(&(&b.name, &b.detail, &b.key)))
+    };
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, order);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by(order);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nexus::account::DeviceId;
+    use crate::nexus::events::plays::{PlayReader, RowOutcome, StoredRow, read as read_plays};
+    use crate::nexus::events::recap::{self, Credit, LocalTime, StartFacts};
+    use crate::nexus::events::{
+        Began, EventId, Kind, PlayedFrom, Record, Sound, Stopped, end_open_start,
+    };
+    use crate::nexus::proto::SPEAKS;
+
+    fn dev(n: u64) -> DeviceId {
+        DeviceId::new(n).unwrap()
+    }
+
+    fn eid(n: u8) -> EventId {
+        EventId::from_bytes([n; 16])
+    }
+
+    fn compact_line(id: u8, at_ms: u64, seq: u64, kind: Kind) -> String {
+        let placed = Record::new(eid(id), at_ms, kind).unwrap().place(seq).unwrap();
+        String::from_utf8(placed.line().unwrap()).unwrap()
+    }
+
+    fn recap_start(id: u8, at_ms: u64, seq: u64, kind: Kind, facts: StartFacts) -> String {
+        let placed = Record::new(eid(id), at_ms, kind).unwrap().place(seq).unwrap();
+        recap::Row::start(&placed, facts).unwrap().original().to_owned()
+    }
+
+    fn recap_stop(
+        id: u8,
+        start: u8,
+        at_ms: u64,
+        seq: u64,
+        heard_ms: Option<u32>,
+        why: Stopped,
+    ) -> String {
+        let placed = Record::new(
+            eid(id),
+            at_ms,
+            Kind::Stop {
+                start: eid(start),
+                position_ms: heard_ms,
+                duration_ms: heard_ms.map(|h| h.max(180_000)),
+                heard_ms,
+                why,
+            },
+        )
+        .unwrap()
+        .place(seq)
+        .unwrap();
+        recap::Row::read(&placed.line().unwrap())
+            .unwrap()
+            .original()
+            .to_owned()
+    }
+
+    fn song_start(song_id: &str, title: &str, artist: &str, album: &str, from: PlayedFrom) -> Kind {
+        Kind::Start {
+            song_id: song_id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            genres: vec!["Folk".into()],
+            from,
+            began: Began::PressedHere,
+            sound: Sound::Streamed,
+            position_ms: 0,
+        }
+    }
+
+    fn query_all(rule: CountRule, offset: i16) -> Query {
+        Query {
+            from_date: None,
+            through_date: None,
+            rule,
+            fallback_offset_min: offset,
+        }
+    }
+
+    #[test]
+    fn request_wire_round_trip_and_invalid_queries_refused() {
+        let head = RequestHead { speaks: SPEAKS, restore: 2 };
+        let q = Query {
+            from_date: LocalDate::from_ymd(2026, 12, 1),
+            through_date: LocalDate::from_ymd(2026, 12, 31),
+            rule: CountRule::Heard30s,
+            fallback_offset_min: 600,
+        };
+        let encoded = write_request(head, q).unwrap();
+        let decoded: Request = account::read(encoded.bytes()).unwrap();
+        assert_eq!(decoded.query, q);
+
+        let bad_dates = Request {
+            head: RequestHead { speaks: SPEAKS, restore: 2 },
+            query: Query {
+                from_date: LocalDate::from_ymd(2026, 12, 31),
+                through_date: LocalDate::from_ymd(2026, 12, 1),
+                rule: CountRule::AllStarts,
+                fallback_offset_min: 0,
+            },
+        };
+        assert!(account::encode(&bad_dates).is_err());
+
+        let bad_offset = Request {
+            head: RequestHead { speaks: SPEAKS, restore: 2 },
+            query: Query {
+                from_date: None,
+                through_date: None,
+                rule: CountRule::AllStarts,
+                fallback_offset_min: 900,
+            },
+        };
+        assert!(account::encode(&bad_offset).is_err());
+    }
+
+    #[test]
+    fn heard_30s_rule_excludes_short_and_unknown_heard_and_reports_unknown_count() {
+        let t0 = 1_796_868_000_000;
+        let mut facts = StartFacts::default();
+        facts.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+
+        let s1 = recap_start(1, t0, 1, song_start("s-1", "Long Song", "Pine", "A", PlayedFrom::Queue), facts.clone());
+        let e1 = recap_stop(2, 1, t0 + 30_000, 2, Some(30_000), Stopped::Next);
+        let s2 = recap_start(3, t0 + 60_000, 3, song_start("s-2", "Short Skip", "Pine", "A", PlayedFrom::Queue), facts.clone());
+        let e2 = recap_stop(4, 3, t0 + 89_999, 4, Some(29_999), Stopped::Next);
+        let s3 = compact_line(5, t0 + 120_000, 5, song_start("s-3", "Killed Song", "Pine", "A", PlayedFrom::Queue));
+        let e3 = String::from_utf8(
+            end_open_start(eid(5), None, eid(6), t0 + 150_000)
+                .unwrap()
+                .place(6)
+                .unwrap()
+                .line()
+                .unwrap(),
+        )
+        .unwrap();
+
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None),
+            StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None),
+            StoredRow::recap(dev(1), &e2, None),
+            StoredRow::compact(dev(1), &s3),
+            StoredRow::compact(dev(1), &e3),
+        ]);
+
+        let recap = tally(&plays, query_all(CountRule::Heard30s, 600), Some(t0), 0, None);
+        assert_eq!(recap.starts, 3);
+        assert_eq!(recap.plays, 1);
+        assert_eq!(recap.heard_ms, 30_000);
+        assert_eq!(recap.unknown_heard, 1);
+        assert_eq!(recap.songs.len(), 1);
+        assert_eq!(recap.songs[0].key, "s-1");
+
+        let stats = tally(&plays, query_all(CountRule::AllStarts, 600), Some(t0), 0, None);
+        assert_eq!(stats.starts, 3);
+        assert_eq!(stats.plays, 3);
+        assert_eq!(stats.heard_ms, 59_999);
+        assert_eq!(stats.unknown_heard, 1);
+    }
+
+    #[test]
+    fn counts_by_artist_credits_album_id_playlist_name_and_recording_mbid() {
+        let t0 = 1_796_868_000_000;
+        let mbid = "11111111-2222-3333-4444-555555555555";
+        let mut f1 = StartFacts::default();
+        f1.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f1.artists = vec![
+            Credit { id: Some("art-a".into()), name: "Artist A".into(), mbid: None },
+            Credit { id: Some("art-b".into()), name: "Artist B".into(), mbid: None },
+        ];
+        f1.album_artists = vec![Credit { id: Some("art-va".into()), name: "Various".into(), mbid: None }];
+        f1.album_id = Some("alb-comp".into());
+        f1.recording_mbid = Some(mbid.into());
+        f1.source_name = Some("Road Trip".into());
+
+        let mut f2 = StartFacts::default();
+        f2.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f2.artists = vec![Credit { id: Some("art-a".into()), name: "Artist A".into(), mbid: None }];
+        f2.album_artists = vec![Credit { id: Some("art-va".into()), name: "Various".into(), mbid: None }];
+        f2.album_id = Some("alb-comp".into());
+        f2.recording_mbid = Some(mbid.into());
+        f2.source_name = Some("Road Trip Renamed".into());
+
+        let s1 = recap_start(
+            1,
+            t0,
+            1,
+            song_start("s-old", "Morning", "Artist A feat. Artist B", "Comp", PlayedFrom::Playlist { id: "pl-1".into() }),
+            f1,
+        );
+        let e1 = recap_stop(2, 1, t0 + 180_000, 2, Some(180_000), Stopped::Finished);
+        let s2 = recap_start(
+            3,
+            t0 + 200_000,
+            3,
+            song_start("s-new", "Morning (Remaster)", "Artist A", "Comp", PlayedFrom::Playlist { id: "pl-1".into() }),
+            f2,
+        );
+        let e2 = recap_stop(4, 3, t0 + 380_000, 4, Some(180_000), Stopped::Finished);
+
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None),
+            StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None),
+            StoredRow::recap(dev(1), &e2, None),
+        ]);
+
+        let res = tally(&plays, query_all(CountRule::AllStarts, 600), Some(t0), 0, None);
+        assert_eq!(res.unique_artists, 2);
+        assert_eq!(res.artists[0].key, "art-a");
+        assert_eq!(res.artists[0].plays, 2);
+        assert_eq!(res.artists[1].key, "art-b");
+        assert_eq!(res.artists[1].plays, 1);
+        assert_eq!(res.unique_albums, 1);
+        assert_eq!(res.albums[0].key, "alb-comp");
+        assert_eq!(res.albums[0].detail, "Various");
+        assert_eq!(res.albums[0].plays, 2);
+        assert_eq!(res.unique_playlists, 1);
+        assert_eq!(res.playlists[0].key, "pl-1");
+        assert_eq!(res.playlists[0].name, "Road Trip Renamed");
+    }
+
+    // Failing-first test (Point 3): measured plays under 30 s are reported in short_heard.
+    #[test]
+    fn heard_30s_reports_short_heard_count_and_partitions_all_starts() {
+        let t0 = 1_796_868_000_000;
+        let mut f = StartFacts::default();
+        f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        let s1 = recap_start(1, t0, 1, song_start("s-1", "Long", "Pine", "A", PlayedFrom::Queue), f.clone());
+        let e1 = recap_stop(2, 1, t0 + 45_000, 2, Some(45_000), Stopped::Finished);
+        let s2 = recap_start(3, t0 + 60_000, 3, song_start("s-2", "Short", "Pine", "A", PlayedFrom::Queue), f);
+        let e2 = recap_stop(4, 3, t0 + 75_000, 4, Some(15_000), Stopped::Next);
+        let s3 = compact_line(5, t0 + 120_000, 5, song_start("s-3", "Killed", "Pine", "A", PlayedFrom::Queue));
+        let e3 = String::from_utf8(
+            end_open_start(eid(5), None, eid(6), t0 + 140_000)
+                .unwrap()
+                .place(6)
+                .unwrap()
+                .line()
+                .unwrap(),
+        )
+        .unwrap();
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None), StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None), StoredRow::recap(dev(1), &e2, None),
+            StoredRow::compact(dev(1), &s3), StoredRow::compact(dev(1), &e3),
+        ]);
+        let res = tally(&plays, query_all(CountRule::Heard30s, 600), Some(t0), 0, None);
+        assert_eq!(res.short_heard, 1);
+        assert_eq!(res.plays + res.short_heard + res.unknown_heard, res.starts);
+        let bytes = serde_json::to_vec(&res).unwrap();
+        let decoded: Lookback = wire::read_value(&bytes, REPLY_BYTES).unwrap();
+        assert_eq!(decoded.short_heard, 1);
+    }
+
+    // Failing-first test (Point 2): AllStarts matches stats::Overview on starts, heard_ms, songs,
+    // playlists, and genres on the exact same rows (even when two song_ids share a recording_mbid),
+    // while differing deliberately only on artists (by credit) and albums (by album_id).
+    #[test]
+    fn all_starts_matches_stats_overview_on_shared_figures() {
+        use crate::nexus::events::stats::Tally as OverviewTally;
+        let t0 = 1_796_868_000_000;
+        let mbid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+        let mut f1 = StartFacts::default();
+        f1.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f1.artists = vec![
+            Credit { id: Some("art-1".into()), name: "Kestrel".into(), mbid: None },
+            Credit { id: Some("art-2".into()), name: "Guest".into(), mbid: None },
+        ];
+        f1.album_id = Some("alb-shared".into());
+        f1.recording_mbid = Some(mbid.into());
+        f1.source_name = Some("Drive".into());
+
+        let mut f2 = StartFacts::default();
+        f2.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f2.artists = vec![Credit { id: Some("art-1".into()), name: "Kestrel".into(), mbid: None }];
+        f2.album_id = Some("alb-shared".into());
+        f2.recording_mbid = Some(mbid.into());
+
+        let k1 = song_start("song-a", "Harbour", "Kestrel feat. Guest", "Anthology", PlayedFrom::Playlist { id: "pl-1".into() });
+        let k2 = song_start("song-b", "Harbour", "Kestrel", "Anthology", PlayedFrom::Playlist { id: "pl-1".into() });
+        let k3 = song_start("song-c", "Anchor", "Solo", "Solo Album", PlayedFrom::Queue);
+
+        let r1 = Record::new(eid(1), t0, k1.clone()).unwrap();
+        let r2 = Record::new(eid(3), t0 + 100_000, k2.clone()).unwrap();
+        let r3 = Record::new(eid(5), t0 + 200_000, k3.clone()).unwrap();
+
+        // Feed newest-first to OverviewTally (as server/src/events/overview.rs does)
+        let mut ov_tally = OverviewTally::default();
+        ov_tally.observe(&r3, Some(15_000));
+        ov_tally.observe(&r2, Some(90_000));
+        ov_tally.observe(&r1, Some(180_000));
+        let ov = ov_tally.finish(Some(t0));
+
+        let s1 = recap_start(1, t0, 1, k1, f1);
+        let e1 = recap_stop(2, 1, t0 + 180_000, 2, Some(180_000), Stopped::Finished);
+        let s2 = recap_start(3, t0 + 100_000, 3, k2, f2);
+        let e2 = recap_stop(4, 3, t0 + 190_000, 4, Some(90_000), Stopped::Finished);
+        let s3 = compact_line(5, t0 + 200_000, 5, k3);
+        let e3 = compact_line(
+            6,
+            t0 + 215_000,
+            6,
+            Kind::Stop {
+                start: eid(5),
+                position_ms: Some(15_000),
+                duration_ms: Some(180_000),
+                heard_ms: Some(15_000),
+                why: Stopped::Next,
+            },
+        );
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None), StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None), StoredRow::recap(dev(1), &e2, None),
+            StoredRow::compact(dev(1), &s3), StoredRow::compact(dev(1), &e3),
+        ]);
+        let lb = tally(&plays, query_all(CountRule::AllStarts, 600), Some(t0), 0, None);
+
+        // Shared figures MUST match Overview identically:
+        assert_eq!(lb.starts, ov.starts);
+        assert_eq!(lb.plays, ov.starts);
+        assert_eq!(lb.heard_ms, ov.heard_ms);
+        assert_eq!(lb.unique_songs, ov.unique_songs);
+        let ov_songs: Vec<(&str, u64)> = ov.songs.iter().map(|r| (r.key.as_str(), r.starts)).collect();
+        let lb_songs: Vec<(&str, u64)> = lb.songs.iter().map(|r| (r.key.as_str(), r.plays)).collect();
+        assert_eq!(lb_songs, ov_songs);
+        let ov_playlists: Vec<(&str, u64)> = ov.playlists.iter().map(|r| (r.key.as_str(), r.starts)).collect();
+        let lb_playlists: Vec<(&str, u64)> = lb.playlists.iter().map(|r| (r.key.as_str(), r.plays)).collect();
+        assert_eq!(lb_playlists, ov_playlists);
+        let ov_genres: Vec<(&str, u64)> = ov.genres.iter().map(|r| (r.name.as_str(), r.starts)).collect();
+        let lb_genres: Vec<(&str, u64)> = lb.genres.iter().map(|r| (r.name.as_str(), r.plays)).collect();
+        assert_eq!(lb_genres, ov_genres);
+
+        // Deliberate S5 differences:
+        // - Overview split "Anthology" into 2 albums by track artist; Lookback groups by album_id (1 + Solo Album = 2 vs Overview's 3).
+        assert_eq!(ov.albums.len(), 3);
+        assert_eq!(lb.unique_albums, 2);
+        // - Overview counted "Kestrel feat. Guest" as one artist; Lookback credits Kestrel (2), Guest (1), Solo (1).
+        assert_eq!(lb.unique_artists, 3);
+        assert_eq!(lb.artists[0].key, "art-1");
+        assert_eq!(lb.artists[0].plays, 2);
+    }
+
+    #[test]
+    fn local_date_filter_handles_midnight_and_dst_fall_back_hour() {
+        let eve_ms = 1_775_307_300_000;
+        let dst1_ms = 1_775_315_700_000;
+        let dst2_ms = 1_775_321_100_000;
+        let next_ms = 1_775_397_900_000;
+
+        let make = |id: u8, at_ms: u64, offset: i16| {
+            let mut f = StartFacts::default();
+            f.local = LocalTime { offset_min: Some(offset), zone: Some("Australia/Sydney".into()) };
+            let s = recap_start(id, at_ms, u64::from(id), song_start(&format!("s-{id}"), "T", "A", "B", PlayedFrom::Queue), f);
+            let e = recap_stop(id + 10, id, at_ms + 60_000, u64::from(id) + 10, Some(60_000), Stopped::Finished);
+            (s, e)
+        };
+        let (s1, e1) = make(1, eve_ms, 660);
+        let (s2, e2) = make(2, dst1_ms, 660);
+        let (s3, e3) = make(3, dst2_ms, 600);
+        let (s4, e4) = make(4, next_ms, 600);
+
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None), StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None), StoredRow::recap(dev(1), &e2, None),
+            StoredRow::recap(dev(1), &s3, None), StoredRow::recap(dev(1), &e3, None),
+            StoredRow::recap(dev(1), &s4, None), StoredRow::recap(dev(1), &e4, None),
+        ]);
+
+        let q = Query {
+            from_date: LocalDate::from_ymd(2026, 4, 5),
+            through_date: LocalDate::from_ymd(2026, 4, 5),
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 0,
+        };
+        let res = tally(&plays, q, Some(eve_ms), 0, None);
+        assert_eq!(res.plays, 2);
+        assert_eq!(res.by_hour_plays[2], 2);
+        assert_eq!(res.days, vec![DayTotal {
+            date: LocalDate::from_ymd(2026, 4, 5).unwrap(),
+            plays: 2,
+            heard_ms: 120_000,
+        }]);
+        assert_eq!(res.by_weekday_plays[6], 2);
+    }
+
+    #[test]
+    fn fallback_offset_uses_most_recorded_account_zone_else_askers_offset() {
+        let samples = [
+            (Some("Australia/Brisbane"), Some(600)),
+            (Some("Australia/Brisbane"), Some(600)),
+            (Some("America/New_York"), Some(-300)),
+        ];
+        assert_eq!(resolve_fallback_offset(samples, -480), 600);
+        assert_eq!(resolve_fallback_offset(std::iter::empty(), -480), -480);
+
+        let t0 = 1_796_050_800_000;
+        let s = compact_line(1, t0, 1, song_start("s-1", "Pre-switch", "A", "B", PlayedFrom::Queue));
+        let plays = read_plays([StoredRow::compact(dev(1), &s)]);
+        let q = Query {
+            from_date: LocalDate::from_ymd(2026, 12, 1),
+            through_date: LocalDate::from_ymd(2026, 12, 1),
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 0,
+        };
+        let res = tally(&plays, q, Some(t0), 0, Some(600));
+        assert_eq!(res.plays, 1);
+        assert_eq!(res.fallback_local_plays, 1);
+        assert_eq!(res.estimated_offset_min, Some(600));
+        assert_eq!(res.first_play.as_ref().unwrap().local_date, LocalDate::from_ymd(2026, 12, 1).unwrap());
+        assert!(res.first_play.as_ref().unwrap().local_estimated);
+    }
+
+    #[test]
+    fn first_play_respects_counting_rule_and_populates_daily_and_hour_bars() {
+        let mon_ms = 1_797_200_100_000;
+        let mon2_ms = mon_ms + 300_000;
+        let tue_ms = mon_ms + 86_400_000 + (11 * 60 + 25) * 60_000;
+
+        let mut f = StartFacts::default();
+        f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+
+        let s1 = recap_start(1, mon_ms, 1, song_start("s-skip", "Quick Skip", "A", "B", PlayedFrom::Queue), f.clone());
+        let e1 = recap_stop(2, 1, mon_ms + 10_000, 2, Some(10_000), Stopped::Next);
+        let s2 = recap_start(3, mon2_ms, 3, song_start("s-real", "Real First", "A", "B", PlayedFrom::Queue), f.clone());
+        let e2 = recap_stop(4, 3, mon2_ms + 120_000, 4, Some(120_000), Stopped::Finished);
+        let s3 = recap_start(5, tue_ms, 5, song_start("s-tue", "Evening Track", "A", "B", PlayedFrom::Queue), f);
+        let e3 = recap_stop(6, 5, tue_ms + 90_000, 6, Some(90_000), Stopped::Finished);
+
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &s1, None), StoredRow::recap(dev(1), &e1, None),
+            StoredRow::recap(dev(1), &s2, None), StoredRow::recap(dev(1), &e2, None),
+            StoredRow::recap(dev(1), &s3, None), StoredRow::recap(dev(1), &e3, None),
+        ]);
+
+        let res = tally(&plays, query_all(CountRule::Heard30s, 600), Some(mon_ms), 2, None);
+        let fp = res.first_play.as_ref().expect("first_play present");
+        assert_eq!(fp.song_id, "s-real");
+        assert_eq!(fp.title, "Real First");
+        assert_eq!(fp.local_date, LocalDate::from_ymd(2026, 12, 14).unwrap());
+        assert_eq!((fp.local_hour, fp.local_minute), (8, 20));
+        assert!(!fp.local_estimated);
+        assert_eq!(res.invalid_rows, 2);
+        assert_eq!(res.days.len(), 2);
+        assert_eq!(res.days[0], DayTotal { date: LocalDate::from_ymd(2026, 12, 14).unwrap(), plays: 1, heard_ms: 120_000 });
+        assert_eq!(res.days[1], DayTotal { date: LocalDate::from_ymd(2026, 12, 15).unwrap(), plays: 1, heard_ms: 90_000 });
+        assert_eq!(res.by_hour_plays[8], 1);
+        assert_eq!(res.by_hour_heard_ms[8], 120_000);
+        assert_eq!(res.by_hour_plays[19], 1);
+        assert_eq!(res.by_weekday_plays[0], 1);
+        assert_eq!(res.by_weekday_plays[1], 1);
+    }
+
+    #[test]
+    fn lookback_answer_round_trips_over_wire_and_hides_names_in_debug() {
+        let t0 = 1_797_200_100_000;
+        let mut f = StartFacts::default();
+        f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f.source_name = Some("Private Playlist Name".into());
+        let s = recap_start(
+            1,
+            t0,
+            1,
+            song_start("s-1", "Private Song Title", "Private Artist", "Private Album", PlayedFrom::Playlist { id: "pl-1".into() }),
+            f,
+        );
+        let e = recap_stop(2, 1, t0 + 60_000, 2, Some(60_000), Stopped::Finished);
+        let plays = read_plays([StoredRow::recap(dev(1), &s, None), StoredRow::recap(dev(1), &e, None)]);
+        let answer = tally(&plays, query_all(CountRule::AllStarts, 600), Some(t0), 0, None);
+
+        let bytes = serde_json::to_vec(&answer).unwrap();
+        let decoded: Lookback = wire::read_value(&bytes, REPLY_BYTES).unwrap();
+        assert_eq!(decoded, answer);
+        let dbg = format!("{:?} {:?}", decoded.songs, decoded.first_play);
+        assert!(!dbg.contains("Private"));
+    }
+
+    #[test]
+    fn observe_for_started_attaches_known_stops_skips_orphans_and_counts_invalid() {
+        let t0 = 1_797_200_100_000;
+        let s1 = compact_line(1, t0, 1, song_start("s-1", "A", "B", "C", PlayedFrom::Queue));
+        let stop_known = recap_stop(2, 1, t0 + 45_000, 2, Some(45_000), Stopped::Finished);
+        let stop_orphan = recap_stop(3, 99, t0 + 50_000, 3, Some(50_000), Stopped::Finished);
+
+        let mut reader = PlayReader::new();
+        assert!(!reader.has_starts());
+        assert_eq!(reader.observe(StoredRow::compact(dev(1), &s1)), RowOutcome::Accepted);
+        assert!(reader.has_starts());
+        assert_eq!(reader.observe_for_started(StoredRow::recap(dev(1), &stop_known, None)), RowOutcome::Accepted);
+        assert_eq!(reader.observe_for_started(StoredRow::recap(dev(1), &stop_orphan, None)), RowOutcome::Ignored);
+        assert_eq!(reader.observe_for_started(StoredRow::compact(dev(1), "{bad")), RowOutcome::Invalid);
+        let plays = reader.finish();
+        assert_eq!(plays.len(), 1);
+        assert_eq!(plays[0].heard_ms, Some(45_000));
+    }
+}
