@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
-use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, stats};
+use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, lookback, stats};
 use nexus_core::nexus::requests::TransportError;
 use slint::ComponentHandle;
 
@@ -72,11 +72,12 @@ struct ReadKey {
     context: Context,
     period: usize,
     span: stats::Span,
+    lookback_query: Option<lookback::Query>,
 }
 
 struct Read {
     key: ReadKey,
-    overview: Option<stats::Overview>,
+    data: Option<lookback::StatsData>,
     attempted_change: Option<u64>,
     status: &'static str,
     in_flight: Option<Instant>,
@@ -85,13 +86,13 @@ struct Read {
 
 impl Read {
     fn new(key: ReadKey) -> Self {
-        Self { key, overview: None, attempted_change: None, status: stats::CHECKING, in_flight: None, again: false }
+        Self { key, data: None, attempted_change: None, status: stats::CHECKING, in_flight: None, again: false }
     }
 
-    fn received(&mut self, result: Result<Option<stats::Overview>, &'static str>) -> bool {
+    fn received(&mut self, result: Result<Option<lookback::StatsData>, &'static str>) -> bool {
         match result {
-            Ok(Some(overview)) => {
-                self.overview = Some(overview);
+            Ok(Some(data)) => {
+                self.data = Some(data);
                 self.status = "";
             }
             Err(status) => self.status = status,
@@ -101,8 +102,8 @@ impl Read {
     }
 
     fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
-        let figures = self.overview.as_ref();
-        ctl.render_stats(self.key.period, scroll, figures.and_then(|figures| figures.first_ms), self.status, figures);
+        let figures = self.data.as_ref();
+        ctl.render_stats(self.key.period, scroll, figures.and_then(lookback::StatsData::first_ms), self.status, figures);
     }
 }
 
@@ -183,7 +184,10 @@ fn read_is_current(key: ReadKey, current: Option<Context>) -> bool {
 }
 
 fn key(context: Context, period: usize) -> ReadKey {
-    ReadKey { context, period, span: stats::span(period, &crate::local_time::now()) }
+    let now = crate::local_time::now();
+    let lookback_query = crate::nexus::stats_lookback_supported()
+        .then(|| lookback::query_for_period(period, &now, lookback::CountRule::AllStarts));
+    ReadKey { context, period, span: stats::span(period, &now), lookback_query }
 }
 
 pub(crate) fn session_changed() {
@@ -238,7 +242,7 @@ fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
     }
     if let Some(Route::Stats(period)) = ctl.current_route() {
         if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported() && !HELD.get())
-            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.overview.is_some()))
+            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.data.is_some()))
         {
             start(key(now, period), after_upload);
         } else {
@@ -271,7 +275,7 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
                 if let Some(read) = previous.filter(|read| read.key == key) {
                     read.render(ctl, scroll);
                 } else {
-                    let first = previous.and_then(|read| read.overview.as_ref()).and_then(|figures| figures.first_ms);
+                    let first = previous.and_then(|read| read.data.as_ref()).and_then(lookback::StatsData::first_ms);
                     ctl.render_stats(period, scroll, first, stats::CHECKING, None);
                 }
             });
@@ -347,21 +351,73 @@ fn take_change(attempted: &mut Option<u64>, observed: u64) -> bool {
     true
 }
 
-fn fetch(key: ReadKey, attempted_change: &mut Option<u64>) -> Result<Option<stats::Overview>, &'static str> {
+fn fetch(key: ReadKey, attempted_change: &mut Option<u64>) -> Result<Option<lookback::StatsData>, &'static str> {
     let context = key.context;
     let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
     check_stats_life(context, stamp.life)?;
-    // The overview receipt can be newer than its snapshot. Fence attempts at
-    // the revision seen before the read, including when the overview fails.
+    // The overview/lookback receipt can be newer than its snapshot. Fence attempts at
+    // the revision seen before the read, including when the call fails.
     if !take_change(attempted_change, stamp.change) {
         return Ok(None);
     }
-    let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
-    let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
-    let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
+    let (mut machine, mut step) = match key.lookback_query {
+        Some(base) => lookback::FetchMachine::start(true, base),
+        None => lookback::FetchMachine::start(
+            false,
+            lookback::Query {
+                from_date: None,
+                through_date: None,
+                rule: lookback::CountRule::AllStarts,
+                fallback_offset_min: 0,
+            },
+        ),
+    };
+    loop {
+        let reply = match step {
+            lookback::FetchStep::AskOverview => fetch_overview(context, key.span),
+            lookback::FetchStep::AskLookback(query) => fetch_lookback(context, query),
+        };
+        match machine.advance(reply) {
+            lookback::FetchDecision::Next(next) => step = next,
+            lookback::FetchDecision::Done(Ok(data)) => return Ok(Some(data)),
+            lookback::FetchDecision::Done(Err(status)) => return Err(status),
+        }
+    }
+}
+
+fn fetch_overview(context: Context, span: stats::Span) -> lookback::FetchReply {
+    let Ok(ask) = account::encode(&stats::Request { head: context.head(), span }) else {
+        return lookback::FetchReply::Unavailable;
+    };
+    let Ok(answer) = calls::post(context, stats::PATH, ask.bytes()) else {
+        return lookback::FetchReply::Unreachable;
+    };
+    let Ok(reply) = stats::read_reply(answer.status, &answer.body) else {
+        return lookback::FetchReply::Unavailable;
+    };
     match reply {
-        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => Ok(Some(result)),
-        _ => Err(stats::UNAVAILABLE),
+        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => {
+            lookback::FetchReply::Overview(result)
+        }
+        _ => lookback::FetchReply::Unavailable,
+    }
+}
+
+fn fetch_lookback(context: Context, query: lookback::Query) -> lookback::FetchReply {
+    let Ok(ask) = lookback::write_request(context.head(), query) else {
+        return lookback::FetchReply::Unavailable;
+    };
+    let Ok(answer) = calls::post(context, lookback::PATH, ask.bytes()) else {
+        return lookback::FetchReply::Unreachable;
+    };
+    let Ok(reply) = lookback::read_reply(answer.status, &answer.body) else {
+        return lookback::FetchReply::Unavailable;
+    };
+    match reply {
+        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => {
+            lookback::FetchReply::Lookback(Box::new(result))
+        }
+        _ => lookback::FetchReply::Unavailable,
     }
 }
 
@@ -574,9 +630,9 @@ mod tests {
         let mut fresh = Read::new(key(now, 0));
         assert_eq!(fresh.status, stats::CHECKING);
         assert_eq!(check_stats_life(now, now.life), Ok(()));
-        fresh.received(Ok(Some(stats::Overview::default())));
+        fresh.received(Ok(Some(lookback::StatsData::Overview(stats::Overview::default()))));
         assert_eq!(fresh.status, "");
-        let page = crate::pages::stats_page(0, None, fresh.status, fresh.overview.as_ref(), &[]);
+        let page = crate::pages::stats_page(0, None, fresh.status, fresh.data.as_ref(), &[]);
         assert_eq!(page.empty, stats::empty(0));
     }
 
@@ -585,13 +641,13 @@ mod tests {
         let mut read = Read::new(key(context(), 0));
         assert!(read.received(Err(stats::UNREACHABLE)));
         assert_eq!(read.status, stats::UNREACHABLE);
-        assert!(read.overview.is_none());
+        assert!(read.data.is_none());
 
         let figures = stats::Overview { starts: 3, unique_songs: 2, ..Default::default() };
         let expected = figures.figures();
-        assert!(read.received(Ok(Some(figures))));
+        assert!(read.received(Ok(Some(lookback::StatsData::Overview(figures)))));
         assert!(read.received(Err(stats::UNAVAILABLE)));
-        let page = crate::pages::stats_page(0, None, read.status, read.overview.as_ref(), &[]);
+        let page = crate::pages::stats_page(0, None, read.status, read.data.as_ref(), &[]);
         assert_eq!(page.notice, stats::UNAVAILABLE);
         assert_eq!(page.stats, expected);
     }
@@ -604,7 +660,7 @@ mod tests {
         assert!(!take_change(&mut read.attempted_change, 8));
         assert!(!take_change(&mut read.attempted_change, 9));
         assert!(take_change(&mut read.attempted_change, 10));
-        read.received(Ok(Some(stats::Overview::default())));
+        read.received(Ok(Some(lookback::StatsData::Overview(stats::Overview::default()))));
         assert!(!take_change(&mut read.attempted_change, 10));
         assert!(take_change(&mut read.attempted_change, 42));
     }
@@ -612,7 +668,12 @@ mod tests {
     #[test]
     fn an_overview_is_fenced_by_account_session_backend_restore_and_life() {
         let session = context();
-        let key = ReadKey { context: session, period: 0, span: stats::span(0, &crate::local_time::now()) };
+        let key = ReadKey {
+            context: session,
+            period: 0,
+            span: stats::span(0, &crate::local_time::now()),
+            lookback_query: None,
+        };
         let accepts = |now| read_is_current(key, Some(now));
         assert!(accepts(session));
         assert!(!accepts(Context { offline: true, ..session }));

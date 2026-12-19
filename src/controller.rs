@@ -3749,9 +3749,9 @@ impl Controller {
 
     pub(crate) fn render_stats(
         self: &Rc<Self>, period: usize, scroll: f32, first: Option<u64>, status: &str,
-        overview: Option<&pages::StatsOverview>,
+        data: Option<&pages::StatsData>,
     ) {
-        let data = pages::stats_page(period, first, status, overview, &self.playlists.borrow());
+        let data = pages::stats_page(period, first, status, data, &self.playlists.borrow());
         self.apply_page(data, scroll);
     }
 
@@ -4207,6 +4207,7 @@ impl Controller {
         } else {
             view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
         }
+        view.set_stats_note(data.stats_note.as_str().into());
         view.set_tracks_route(data.tracks_route.as_str().into());
         view.set_tracks_action(data.tracks_action.as_str().into());
         view.set_offers_route(data.offers_route.as_str().into());

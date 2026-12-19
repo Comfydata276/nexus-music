@@ -222,6 +222,10 @@ pub(crate) fn stats_overview_supported() -> bool {
     machine().client.stats_overview_supported()
 }
 
+pub(crate) fn stats_lookback_supported() -> bool {
+    machine().client.stats_lookback_supported()
+}
+
 pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
     let machine = machine();
     machine.client.app_session().is_some_and(|now| now.scope == scope)

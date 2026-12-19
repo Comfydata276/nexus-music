@@ -1211,9 +1211,12 @@ export component StackPage inherits Rectangle {
 
             // A page of figures: each a large number over what it counts.
             if View.stats.length > 0: Rectangle {
-                // All on one line where there's room; otherwise two to a line.
+                // Up to four stay on one line where there's room (exact legacy layout);
+                // six sit 3x2 at un-maximised widths (820x560, 1143x746) and 6 across when wide.
                 property <length> room: root.width - 2 * Theme.page-pad;
-                property <int> across: self.room >= View.stats.length * 128px ? View.stats.length : 2;
+                property <int> across: View.stats.length <= 4
+                    ? (self.room >= View.stats.length * 128px ? View.stats.length : 2)
+                    : (self.room >= View.stats.length * 156px ? View.stats.length : (self.room >= 3 * 136px ? 3 : 2));
                 property <length> tile: (self.room - (self.across - 1) * 12px) / self.across;
                 height: ceil(View.stats.length / self.across) * 104px;
                 for stat[index] in View.stats: Rectangle {
@@ -1243,6 +1246,19 @@ export component StackPage inherits Rectangle {
                             overflow: elide;
                         }
                     }
+                }
+            }
+
+            if View.stats-note != "": VerticalLayout {
+                padding-left: Theme.page-pad;
+                padding-right: Theme.page-pad;
+                padding-top: 2px;
+                padding-bottom: 10px;
+                Text {
+                    text: View.stats-note;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
             }
 

@@ -14,15 +14,16 @@ mod stats;
 mod outside_search;
 use outside_search::{OutsideSearch, begin_outside, search_update};
 pub(crate) use outside_search::{carry_search_changes, same_search_slots};
-pub(crate) use nexus_core::nexus::events::stats::{Overview as StatsOverview, PERIODS as STATS_PERIODS};
+pub(crate) use nexus_core::nexus::events::lookback::StatsData;
+pub(crate) use nexus_core::nexus::events::stats::PERIODS as STATS_PERIODS;
 
 pub(crate) fn stats_page(
     period: usize, first: Option<u64>, status: &str,
-    overview: Option<&StatsOverview>, playlists: &[Playlist],
+    data: Option<&StatsData>, playlists: &[Playlist],
 ) -> PageData {
-    if let Some(overview) = overview {
+    if let Some(data) = data {
         let index = crate::search::current();
-        let mut page = stats::project(period, overview, index.as_deref().map(|index| &index.library), playlists);
+        let mut page = stats::project(period, data, index.as_deref().map(|index| &index.library), playlists);
         if !status.is_empty() {
             page.notice = status.into();
         }
@@ -197,6 +198,8 @@ pub struct PageData {
     pub meta: String,
     /// Figures across the top of the page: each a number and what it counts.
     pub stats: Vec<(String, String)>,
+    #[serde(default)]
+    pub stats_note: String,
     pub about: String,
     pub cover: String,
     pub cover_round: bool,
