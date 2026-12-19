@@ -405,6 +405,16 @@ fn a_press_whose_answer_was_lost_says_only_what_the_server_says() {
         let view = rig.choice();
         assert_eq!((view.working, view.switch_on, view.line), (false, Some(answer == Recording::On), line), "{answer:?}");
     }
+    // R-A2W must fix 2: an account that pressed Accept before, switched off and on again, the
+    // On's answer lost: the read says `accepted` (the server keeps the acceptance), which is
+    // the On done: on, no line, the recap form.
+    let mut rig = answered(Recording::Off);
+    let (on, _) = sent(&rig.happen(press(RecapPress::SwitchOn)));
+    let out = rig.fail(on, How::Cut);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::Accepted));
+    let view = rig.choice();
+    assert_eq!((view.working, view.switch_on, view.line, recorded(&rig)), (false, Some(true), None, true), "accepted is the On done");
     let mut rig = answered(Recording::On);
     let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
     let out = rig.fail(off, How::Cut);
@@ -638,6 +648,40 @@ fn a_read_answered_after_a_press_does_not_undo_it() {
     let again = read_of(&out);
     rig.happen_lined(answered_with(again, state(Recording::Off)));
     assert_eq!(rig.choice().switch_on, Some(false));
+}
+
+/// R-A2W must fix 1: a read asked before a Switch off (About's, or one after an upload) that
+/// saw on and is answered while the off is out never switches the journal back on; the off's
+/// answer then lost and the state not read again: the journal stays off, and a new run with no
+/// connection records the old form. Asserted on what the journal keeps on disk.
+#[test]
+fn a_read_that_saw_on_never_undoes_a_switch_off_that_is_out() {
+    let mut disk = Disk::default();
+    let mut rig = answered(Recording::On);
+    disk.apply(&mut rig);
+    assert!(disk.play(&rig), "on: the recap form");
+    let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+    let (off, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOff)));
+    assert_eq!(disk.apply(&mut rig), [(false, 1)], "off as the press goes");
+    rig.happen_lined(answered_with(read, state(Recording::On)));
+    assert!(disk.apply(&mut rig).is_empty(), "the read from before the press switches nothing");
+    assert!(!disk.play(&rig), "the old form while the off is out");
+    // The server takes the off; its answer and the connection are lost.
+    let out = rig.fail(off, How::Cut);
+    let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id).expect("the server checked again");
+    rig.fail(check, How::Connect);
+    assert_eq!(rig.choice().switch_on, None, "not known");
+    assert!(disk.apply(&mut rig).iter().all(|(on, _)| !on), "nothing switches it on");
+    assert!(!disk.play(&rig), "not known after an off: the old form");
+    drop(rig);
+    let mut next = Rig::new(DeviceKind::Pc);
+    next.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+    next.happen(Happened::Recap(RecapInput::Enable));
+    next.happen(Happened::Network { up: false });
+    later(&mut next, 60_000, Happened::Recap(RecapInput::Wanted));
+    assert!(disk.apply(&mut next).is_empty());
+    assert!(!disk.play(&next), "a new run with no connection: the old form");
+    assert_eq!((disk.0.switch, disk.0.off), (None, OffMarker::Kept(SwitchedOff { life: 1 })));
 }
 
 /// Point 5: switching on from `not_told` is a real press and settles the notice.

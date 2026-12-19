@@ -1229,6 +1229,8 @@ impl Client {
         let asked = self.ask(Purpose::RecapChoice { scope, choice: Some(choice), serial }, recap::CHOICE_PATH, Some(&session), Some(body), out);
         if asked && let Some(live) = self.live.as_mut() {
             live.recap.pressed = Some((scope, choice));
+            // A read asked before the press is never taken (R-A2W must fix 1).
+            live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
         }
         asked
     }
@@ -1312,7 +1314,9 @@ impl Client {
     }
 
     /// A2: the state, read or after a press. Taken only for this session's account and life,
-    /// and a read only if no press ended since it was asked (it is asked again instead).
+    /// and a read only if it was asked after the last press went and no press ended since
+    /// (R-A2W must fix 1: a read that saw the state from before a Switch off never switches
+    /// the journal back on; none is asked while a press is out); otherwise it is asked again.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn answered_recap_choice(&mut self, scope: AppScope, choice: Option<Choice>, serial: u64, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         let pressed = choice.is_some() && self.live.as_mut()
@@ -1407,7 +1411,8 @@ fn tell_journal(live: &mut Live, scope: AppScope, on: bool) {
 fn done(choice: Choice, state: &RecapState) -> bool {
     match choice {
         Choice::Shown => matches!(state.recording, Recording::Accepted | Recording::On),
-        Choice::On => state.recording == Recording::On,
+        // The server keeps an earlier Accept: switched on again, it answers `accepted` (R-A2W must fix 2).
+        Choice::On => matches!(state.recording, Recording::Accepted | Recording::On),
         Choice::Off => state.recording == Recording::Off,
         Choice::LeaveComparisons => !state.in_comparisons,
         Choice::RejoinComparisons => state.in_comparisons,
