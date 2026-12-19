@@ -232,7 +232,8 @@ mod guard_callers {
             (".keep_preset(", &[("src/controller.rs", 2)]),
             (".export_playlist_to(", &[("src/actions.rs", 3)]),
             // The press itself, where its check is let go of (C89, no way in), and tests (C61, C89).
-            ("Press::SignOut", &[("src/nexus/signin.rs", 6)]),
+            // The stats-reads test signs out while a read is outstanding.
+            ("Press::SignOut", &[("src/nexus/signin.rs", 6), ("src/nexus/signin/tests/stats_reads.rs", 1)]),
             ("Press::ForceOut", &[("src/nexus/signin.rs", 1)]),
             ("App.sign-out(", &[("ui/pages.slint", 1)]),
             ("Settings.force-out(", &[("ui/pages.slint", 1)]),
