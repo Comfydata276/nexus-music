@@ -4466,6 +4466,32 @@ fn lyrics_search_requires_the_current_hello_and_checks_the_unstamped_answer() {
 }
 
 #[test]
+fn stats_lookback_supported_tracks_hello_capability() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    assert!(!rig.client.stats_lookback_supported());
+    rig.reply(
+        ask_to(&opening, proto::HELLO).id,
+        hello_from(backend(), &[proto::HAS_ACCOUNTS, events::stats::CAPABILITY]),
+    );
+    assert!(rig.client.stats_overview_supported());
+    assert!(!rig.client.stats_lookback_supported());
+
+    let capabilities = |has: &[&str]| Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, has).unwrap();
+    rig.client.heard_search_and_overview_hello(
+        NEXUS,
+        &capabilities(&[proto::HAS_ACCOUNTS, events::stats::CAPABILITY, events::lookback::CAPABILITY]),
+    );
+    assert!(rig.client.stats_lookback_supported());
+
+    rig.client.heard_search_and_overview_hello(
+        NEXUS,
+        &capabilities(&[proto::HAS_ACCOUNTS, events::stats::CAPABILITY]),
+    );
+    assert!(!rig.client.stats_lookback_supported());
+}
+
+#[test]
 fn lyrics_search_cancellation_is_not_a_report_about_the_server() {
     use crate::nexus::lyrics;
     for transport_first in [false, true] {

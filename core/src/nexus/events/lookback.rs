@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, Offset, TimeZone};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -891,6 +891,256 @@ fn top(rows: impl Iterator<Item = Rank>, limit: usize) -> Vec<Rank> {
     rows
 }
 
+/// Build the look-back [`Query`] corresponding to a "Your stats" `period` code
+/// (same period numbering as [`super::stats::span`]), using the viewer's local date and offset.
+pub fn query_for_period<T: TimeZone>(period: usize, now: &DateTime<T>, rule: CountRule) -> Query {
+    let today = now.date_naive();
+    let offset_min = (now.offset().fix().local_minus_utc() / 60)
+        .clamp(-i32::from(OFFSET_MIN_BOUND), i32::from(OFFSET_MIN_BOUND)) as i16;
+    let (from_date, through_date) = match period {
+        0 => (LocalDate::new(today), LocalDate::new(today)),
+        1 => {
+            let monday = today - Days::new(today.weekday().num_days_from_monday().into());
+            (LocalDate::new(monday), LocalDate::new(today))
+        }
+        2 => (LocalDate::new(today.with_day(1).unwrap_or(today)), LocalDate::new(today)),
+        4 => (today.checked_sub_months(Months::new(3)).and_then(LocalDate::new), LocalDate::new(today)),
+        5 => (today.checked_sub_months(Months::new(6)).and_then(LocalDate::new), LocalDate::new(today)),
+        6 => (today.checked_sub_months(Months::new(12)).and_then(LocalDate::new), LocalDate::new(today)),
+        1000..=9999 => (
+            LocalDate::from_ymd(period as i32, 1, 1),
+            LocalDate::from_ymd(period as i32, 12, 31),
+        ),
+        _ => (None, None),
+    };
+    Query { from_date, through_date, rule, fallback_offset_min: offset_min }
+}
+
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (position, digit) in digits.chars().enumerate() {
+        if position > 0 && (digits.len() - position) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+impl Lookback {
+    /// Six summary figures for "Your stats": minutes/hours listened, song starts,
+    /// different songs, artists (by credit), albums, and playlists.
+    pub fn figures(&self) -> Vec<(String, String)> {
+        fn figure(n: u64, one: &str, many: &str) -> (String, String) {
+            (grouped(n), if n == 1 { one } else { many }.into())
+        }
+        let minutes = self.heard_ms / 60_000;
+        vec![
+            if minutes >= 6_000 {
+                figure(minutes / 60, "hour listened", "hours listened")
+            } else {
+                figure(minutes, "minute listened", "minutes listened")
+            },
+            figure(self.starts, "song start", "song starts"),
+            figure(self.unique_songs, "different song", "different songs"),
+            figure(self.unique_artists, "artist", "artists"),
+            figure(self.unique_albums, "album", "albums"),
+            figure(self.unique_playlists, "playlist", "playlists"),
+        ]
+    }
+}
+
+/// Plain-English line naming the first song heard for 30+ seconds in the period, in Windows' voice.
+pub fn first_song_line(period: usize, first: &FirstPlay) -> String {
+    let prefix = match period {
+        0 => "First song today".to_owned(),
+        1 => "First song this week".to_owned(),
+        2 => "First song this month".to_owned(),
+        super::stats::ALL => "First song recorded".to_owned(),
+        4 => "First song in the last 3 months".to_owned(),
+        5 => "First song in the last 6 months".to_owned(),
+        6 => "First song in the last 12 months".to_owned(),
+        1000..=9999 => format!("First song in {period}"),
+        _ => "First song in this period".to_owned(),
+    };
+    let song = match (first.title.is_empty(), first.artist.is_empty()) {
+        (false, false) => format!("{} by {}", first.title, first.artist),
+        (false, true) => first.title.clone(),
+        (true, false) => first.artist.clone(),
+        (true, true) => "Unknown song".to_owned(),
+    };
+    let (h12, meridiem) = match first.local_hour {
+        0 => (12, "am"),
+        1..=11 => (first.local_hour, "am"),
+        12 => (12, "pm"),
+        h => (h - 12, "pm"),
+    };
+    let time = format!("{h12}:{:02} {meridiem}", first.local_minute);
+    if period == 0 {
+        return format!("{prefix}: {song}, {time}");
+    }
+    let date = first.local_date.date();
+    let weekday = match date.weekday() {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
+    };
+    let month = match date.month() {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    let include_year = matches!(period, super::stats::ALL | 4 | 5 | 6);
+    if include_year {
+        format!("{prefix}: {song}, {weekday} {} {month} {}, {time}", date.day(), date.year())
+    } else {
+        format!("{prefix}: {song}, {weekday} {} {month}, {time}", date.day())
+    }
+}
+
+/// One coherent source of listening figures handed to the "Your stats" page.
+/// Never mixes counts from `overview` and `lookback` on the same page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatsData {
+    /// Legacy server without `stats_lookback`, or look-back unavailable/failed:
+    /// exact 4-figure overview page as before.
+    Overview(super::stats::Overview),
+    /// Server offering `stats_lookback`: 6-figure look-back (`all_starts`) plus
+    /// optional `heard_30s` first-song play (omitted cleanly if none or unavailable).
+    Lookback {
+        answer: Box<Lookback>,
+        first_heard: Option<FirstPlay>,
+    },
+}
+
+impl StatsData {
+    pub fn first_ms(&self) -> Option<u64> {
+        match self {
+            Self::Overview(overview) => overview.first_ms,
+            Self::Lookback { answer, .. } => answer.first_ms,
+        }
+    }
+
+    pub fn starts(&self) -> u64 {
+        match self {
+            Self::Overview(overview) => overview.starts,
+            Self::Lookback { answer, .. } => answer.starts,
+        }
+    }
+
+    pub fn figures(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Overview(overview) => overview.figures(),
+            Self::Lookback { answer, .. } => answer.figures(),
+        }
+    }
+
+    pub fn first_song_line(&self, period: usize) -> String {
+        match self {
+            Self::Overview(_) => String::new(),
+            Self::Lookback { first_heard: Some(first), .. } => first_song_line(period, first),
+            Self::Lookback { first_heard: None, .. } => String::new(),
+        }
+    }
+}
+
+/// What HTTP call to make next when refreshing "Your stats" for one period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchStep {
+    AskOverview,
+    AskLookback(Query),
+}
+
+/// Outcome of executing one [`FetchStep`].
+#[derive(Debug, Clone)]
+pub enum FetchReply {
+    Overview(super::stats::Overview),
+    Lookback(Box<Lookback>),
+    Unreachable,
+    Unavailable,
+}
+
+/// Next action or final result from [`FetchMachine::advance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchDecision {
+    Next(FetchStep),
+    Done(Result<StatsData, &'static str>),
+}
+
+/// Pure decision machine for one "Your stats" refresh pass (no I/O, no threads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchMachine {
+    base_query: Query,
+    state: FetchState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FetchState {
+    WaitingOverview,
+    WaitingAllStarts,
+    WaitingFirstHeard(Box<Lookback>),
+}
+
+impl FetchMachine {
+    pub fn start(lookback_supported: bool, base_query: Query) -> (Self, FetchStep) {
+        if lookback_supported {
+            let query = Query { rule: CountRule::AllStarts, ..base_query };
+            (Self { base_query: query, state: FetchState::WaitingAllStarts }, FetchStep::AskLookback(query))
+        } else {
+            (Self { base_query, state: FetchState::WaitingOverview }, FetchStep::AskOverview)
+        }
+    }
+
+    pub fn advance(&mut self, reply: FetchReply) -> FetchDecision {
+        let current = std::mem::replace(&mut self.state, FetchState::WaitingOverview);
+        match current {
+            FetchState::WaitingOverview => match reply {
+                FetchReply::Overview(overview) => FetchDecision::Done(Ok(StatsData::Overview(overview))),
+                FetchReply::Unreachable => FetchDecision::Done(Err(super::stats::UNREACHABLE)),
+                FetchReply::Unavailable | FetchReply::Lookback(_) => {
+                    FetchDecision::Done(Err(super::stats::UNAVAILABLE))
+                }
+            },
+            FetchState::WaitingAllStarts => match reply {
+                FetchReply::Lookback(answer) => {
+                    if answer.starts == 0 {
+                        FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard: None }))
+                    } else {
+                        let next_query = Query { rule: CountRule::Heard30s, ..self.base_query };
+                        self.state = FetchState::WaitingFirstHeard(answer);
+                        FetchDecision::Next(FetchStep::AskLookback(next_query))
+                    }
+                }
+                FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Overview(_) => {
+                    self.state = FetchState::WaitingOverview;
+                    FetchDecision::Next(FetchStep::AskOverview)
+                }
+            },
+            FetchState::WaitingFirstHeard(answer) => {
+                let first_heard = match reply {
+                    FetchReply::Lookback(heard) => heard.first_play,
+                    FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Overview(_) => None,
+                };
+                FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard }))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,5 +1788,216 @@ mod tests {
         let plays = reader.finish();
         assert_eq!(plays.len(), 1);
         assert_eq!(plays[0].heard_ms, Some(45_000));
+    }
+
+    #[test]
+    fn query_for_period_maps_every_stats_period_and_offset() {
+        use chrono::FixedOffset;
+        // Sat 19 Dec 2026 18:30 +10:00 (Monday of that week is 14 Dec 2026).
+        let bris = FixedOffset::east_opt(10 * 3600).unwrap();
+        let now = bris.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+
+        let today = query_for_period(0, &now, CountRule::AllStarts);
+        assert_eq!(today.from_date, LocalDate::from_ymd(2026, 12, 19));
+        assert_eq!(today.through_date, LocalDate::from_ymd(2026, 12, 19));
+        assert_eq!(today.fallback_offset_min, 600);
+        assert_eq!(today.rule, CountRule::AllStarts);
+
+        let week = query_for_period(1, &now, CountRule::Heard30s);
+        assert_eq!(week.from_date, LocalDate::from_ymd(2026, 12, 14));
+        assert_eq!(week.through_date, LocalDate::from_ymd(2026, 12, 19));
+        assert_eq!(week.rule, CountRule::Heard30s);
+
+        let month = query_for_period(2, &now, CountRule::AllStarts);
+        assert_eq!(month.from_date, LocalDate::from_ymd(2026, 12, 1));
+        assert_eq!(month.through_date, LocalDate::from_ymd(2026, 12, 19));
+
+        let all = query_for_period(super::super::stats::ALL, &now, CountRule::AllStarts);
+        assert_eq!((all.from_date, all.through_date), (None, None));
+
+        let m3 = query_for_period(4, &now, CountRule::AllStarts);
+        assert_eq!(m3.from_date, LocalDate::from_ymd(2026, 9, 19));
+        assert_eq!(m3.through_date, LocalDate::from_ymd(2026, 12, 19));
+
+        let m6 = query_for_period(5, &now, CountRule::AllStarts);
+        assert_eq!(m6.from_date, LocalDate::from_ymd(2026, 6, 19));
+        assert_eq!(m6.through_date, LocalDate::from_ymd(2026, 12, 19));
+
+        let m12 = query_for_period(6, &now, CountRule::AllStarts);
+        assert_eq!(m12.from_date, LocalDate::from_ymd(2025, 12, 19));
+        assert_eq!(m12.through_date, LocalDate::from_ymd(2026, 12, 19));
+
+        let yr = query_for_period(2025, &now, CountRule::AllStarts);
+        assert_eq!(yr.from_date, LocalDate::from_ymd(2025, 1, 1));
+        assert_eq!(yr.through_date, LocalDate::from_ymd(2025, 12, 31));
+
+        let ny = FixedOffset::west_opt(5 * 3600).unwrap();
+        let ny_now = ny.with_ymd_and_hms(2026, 12, 19, 3, 30, 0).unwrap();
+        assert_eq!(query_for_period(0, &ny_now, CountRule::AllStarts).fallback_offset_min, -300);
+    }
+
+    #[test]
+    fn lookback_figures_formats_six_figures_with_singular_plural_and_hour_threshold() {
+        let mut lb = tally(&[], query_all(CountRule::AllStarts, 600), None, 0, None);
+        lb.heard_ms = 60_000;
+        lb.starts = 1;
+        lb.unique_songs = 1;
+        lb.unique_artists = 1;
+        lb.unique_albums = 1;
+        lb.unique_playlists = 1;
+        assert_eq!(
+            lb.figures(),
+            vec![
+                ("1".into(), "minute listened".into()),
+                ("1".into(), "song start".into()),
+                ("1".into(), "different song".into()),
+                ("1".into(), "artist".into()),
+                ("1".into(), "album".into()),
+                ("1".into(), "playlist".into()),
+            ]
+        );
+
+        lb.heard_ms = 6_000 * 60_000;
+        lb.starts = 1_234;
+        lb.unique_songs = 42;
+        lb.unique_artists = 15;
+        lb.unique_albums = 12;
+        lb.unique_playlists = 3;
+        assert_eq!(
+            lb.figures(),
+            vec![
+                ("100".into(), "hours listened".into()),
+                ("1,234".into(), "song starts".into()),
+                ("42".into(), "different songs".into()),
+                ("15".into(), "artists".into()),
+                ("12".into(), "albums".into()),
+                ("3".into(), "playlists".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn first_song_line_formats_each_period_in_windows_voice() {
+        let first = FirstPlay {
+            song_id: "s-1".into(),
+            title: "Lantern".into(),
+            artist: "Pine".into(),
+            album: "Coast".into(),
+            started_at_ms: 1_796_074_920_000,
+            local_date: LocalDate::from_ymd(2026, 12, 1).unwrap(), // Tuesday
+            local_hour: 7,
+            local_minute: 42,
+            local_estimated: false,
+        };
+        assert_eq!(first_song_line(0, &first), "First song today: Lantern by Pine, 7:42 am");
+        assert_eq!(first_song_line(1, &first), "First song this week: Lantern by Pine, Tue 1 Dec, 7:42 am");
+        assert_eq!(first_song_line(2, &first), "First song this month: Lantern by Pine, Tue 1 Dec, 7:42 am");
+        assert_eq!(
+            first_song_line(super::super::stats::ALL, &first),
+            "First song recorded: Lantern by Pine, Tue 1 Dec 2026, 7:42 am"
+        );
+        assert_eq!(
+            first_song_line(4, &first),
+            "First song in the last 3 months: Lantern by Pine, Tue 1 Dec 2026, 7:42 am"
+        );
+        assert_eq!(first_song_line(2026, &first), "First song in 2026: Lantern by Pine, Tue 1 Dec, 7:42 am");
+
+        let midnight = FirstPlay { local_hour: 0, local_minute: 5, ..first.clone() };
+        assert_eq!(first_song_line(0, &midnight), "First song today: Lantern by Pine, 12:05 am");
+        let noon = FirstPlay { local_hour: 12, local_minute: 0, ..first.clone() };
+        assert_eq!(first_song_line(0, &noon), "First song today: Lantern by Pine, 12:00 pm");
+        let evening = FirstPlay { local_hour: 19, local_minute: 9, artist: String::new(), ..first };
+        assert_eq!(first_song_line(0, &evening), "First song today: Lantern, 7:09 pm");
+    }
+
+    #[test]
+    fn fetch_machine_uses_only_overview_when_lookback_unsupported_and_falls_back_cleanly() {
+        let base = Query {
+            from_date: LocalDate::from_ymd(2026, 12, 1),
+            through_date: LocalDate::from_ymd(2026, 12, 19),
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 600,
+        };
+
+        // 1. Old server without stats_lookback: asks ONLY overview.
+        let (mut m, step) = FetchMachine::start(false, base);
+        assert_eq!(step, FetchStep::AskOverview);
+        let overview = super::super::stats::Overview { starts: 3, ..Default::default() };
+        assert_eq!(
+            m.advance(FetchReply::Overview(overview.clone())),
+            FetchDecision::Done(Ok(StatsData::Overview(overview.clone())))
+        );
+
+        // 2. New server with starts > 0: asks all_starts, then sequentially heard_30s.
+        let (mut m, step) = FetchMachine::start(true, base);
+        assert_eq!(step, FetchStep::AskLookback(Query { rule: CountRule::AllStarts, ..base }));
+        let mut lb_all = tally(&[], base, None, 0, None);
+        lb_all.starts = 4;
+        lb_all.unique_albums = 2;
+        assert_eq!(
+            m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))),
+            FetchDecision::Next(FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }))
+        );
+        let first = FirstPlay {
+            song_id: "s-1".into(),
+            title: "Lantern".into(),
+            artist: "Pine".into(),
+            album: "Coast".into(),
+            started_at_ms: 1_796_074_920_000,
+            local_date: LocalDate::from_ymd(2026, 12, 1).unwrap(),
+            local_hour: 7,
+            local_minute: 42,
+            local_estimated: false,
+        };
+        let mut lb_heard = tally(&[], Query { rule: CountRule::Heard30s, ..base }, None, 0, None);
+        lb_heard.first_play = Some(first.clone());
+        assert_eq!(
+            m.advance(FetchReply::Lookback(Box::new(lb_heard))),
+            FetchDecision::Done(Ok(StatsData::Lookback {
+                answer: Box::new(lb_all.clone()),
+                first_heard: Some(first),
+            }))
+        );
+
+        // 3. New server with starts == 0: finishes immediately without asking heard_30s.
+        let (mut m, _) = FetchMachine::start(true, base);
+        let lb_empty = tally(&[], base, None, 0, None);
+        assert_eq!(
+            m.advance(FetchReply::Lookback(Box::new(lb_empty.clone()))),
+            FetchDecision::Done(Ok(StatsData::Lookback {
+                answer: Box::new(lb_empty),
+                first_heard: None,
+            }))
+        );
+
+        // 4. New server where heard_30s fails: still returns all 6 figures cleanly without first_heard.
+        let (mut m, _) = FetchMachine::start(true, base);
+        assert_eq!(
+            m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))),
+            FetchDecision::Next(FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }))
+        );
+        assert_eq!(
+            m.advance(FetchReply::Unreachable),
+            FetchDecision::Done(Ok(StatsData::Lookback {
+                answer: Box::new(lb_all),
+                first_heard: None,
+            }))
+        );
+
+        // 5. New server where all_starts fails: falls back once to overview; if overview answers,
+        // returns today's 4-figure page; if overview also fails, returns standard status words.
+        let (mut m, _) = FetchMachine::start(true, base);
+        assert_eq!(m.advance(FetchReply::Unavailable), FetchDecision::Next(FetchStep::AskOverview));
+        assert_eq!(
+            m.advance(FetchReply::Overview(overview.clone())),
+            FetchDecision::Done(Ok(StatsData::Overview(overview)))
+        );
+
+        let (mut m, _) = FetchMachine::start(true, base);
+        assert_eq!(m.advance(FetchReply::Unreachable), FetchDecision::Next(FetchStep::AskOverview));
+        assert_eq!(
+            m.advance(FetchReply::Unreachable),
+            FetchDecision::Done(Err(super::super::stats::UNREACHABLE))
+        );
     }
 }

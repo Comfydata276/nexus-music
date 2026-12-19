@@ -302,6 +302,14 @@ impl Client {
         )
     }
 
+    /// Whether the current, verified server offers the look-back listening answer.
+    pub fn stats_lookback_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
+        self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.lookback_hello.iter().any(|(origin, backend)| *origin == saved.nexus && *backend == session.scope.backend)
+        )
+    }
+
     /// The current online session has a confirmed origin offering lyric search.
     /// Never ask for a hello just to service an optional typeahead lookup.
     pub fn lyrics_search_supported(&self) -> bool {
@@ -323,6 +331,10 @@ impl Client {
         self.overview_hello.retain(|(at, _)| at != origin);
         if hello.does(events::stats::CAPABILITY) {
             self.overview_hello.push((origin.to_owned(), hello.id));
+        }
+        self.lookback_hello.retain(|(at, _)| at != origin);
+        if hello.does(events::lookback::CAPABILITY) {
+            self.lookback_hello.push((origin.to_owned(), hello.id));
         }
     }
 

@@ -1174,6 +1174,7 @@ pub struct Client {
     line_hello: Vec<(String, BackendId)>,
     jams_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
+    lookback_hello: Vec<(String, BackendId)>,
     lyrics_hello: Vec<(String, BackendId)>,
     /// C61 (L1, L2): every app call from its post until the app has taken its result. Core is
     /// the only owner of a call's completion: each gets exactly one result, and it is kept
