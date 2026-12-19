@@ -229,7 +229,7 @@ async fn a_guests_steering_is_written_in_the_form_there_was() {
         let mut query = db.prepare("SELECT what FROM jam_events ORDER BY n").unwrap();
         (form, query.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect())
     }).await.unwrap();
-    assert_eq!((form, nexus_music_server::store::data::FORM), (10, 10));
+    assert_eq!((form, nexus_music_server::store::data::FORM), (11, 11), "form 11 is A2's recap facts, nothing of Jams");
     assert_eq!(words, ["removed", "jumped", "went_back", "cleared", "paused", "resumed", "seeked", "shuffle", "repeat"]);
 }
 

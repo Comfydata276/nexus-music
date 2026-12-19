@@ -292,7 +292,20 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { form: 8, sql: FORM_8 },
     Migration { form: 9, sql: FORM_9 },
     Migration { form: 10, sql: FORM_10 },
+    Migration { form: 11, sql: FORM_11 },
 ];
+
+/// Form 11: yearly recap recording on by default (A2, `briefs/a2-contract.md`), three facts per
+/// account and nothing else. `recap_told_ms`: when the person was last told recording is on (OK
+/// pressed on the one-time notice, set once; or switched on again, moved to then). `recap_off_ms`:
+/// the latest switch-off, never cleared. `recap_compare_out`: 1 once they left comparisons.
+/// The accepted version and time keep their meaning: pressing Accept. A history deletion keeps
+/// all three (no trigger touches them); deleting the account deletes them with its row.
+const FORM_11: &str = "
+ALTER TABLE accounts ADD COLUMN recap_told_ms INTEGER;
+ALTER TABLE accounts ADD COLUMN recap_off_ms INTEGER;
+ALTER TABLE accounts ADD COLUMN recap_compare_out INTEGER NOT NULL DEFAULT 0 CHECK (recap_compare_out IN (0, 1));
+";
 
 /// Form 10: the history of the Jams an account has hosted (`docs/JAMS.md`). One row of
 /// `jams` for each, who came and went, and what was done, in order.

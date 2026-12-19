@@ -69,6 +69,7 @@ pub(crate) fn router(
         .route(events::SEND_PATH, post(send))
         .route(events::recap::PATH, post(recap::send))
         .route(events::recap::NOTICE_PATH, post(recap::notice))
+        .route(events::recap::CHOICE_PATH, post(recap::choice))
         .route(events::held::PATH, post(held::held))
         .route(events::DELETE_PATH, post(delete))
         .route(account::DELETE_LISTENING_DATA, post(delete))

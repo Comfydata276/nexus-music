@@ -355,6 +355,58 @@ impl wire::Message for NoticeRequest {}
 wire::object! { NoticeStatus { version: u64, account_full: bool } }
 impl ReplyResult for NoticeStatus {}
 
+/// A2 (`briefs/a2-contract.md`): recap recording on by default. A server that says
+/// `CHOICE_CAPABILITY` takes `RecapChoice` at `CHOICE_PATH`; an app sends nothing new to one
+/// that does not.
+pub const CHOICE_CAPABILITY: &str = "recap_choice_1";
+pub const CHOICE_PATH: &str = "/nexus/api/events/recap/choice";
+
+/// What the person chose. Each is safe to repeat. `Shown` is sent when the one-time notice's OK
+/// was pressed, `Off` when Switch off was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice { Shown, Off, On, LeaveComparisons, RejoinComparisons }
+
+impl wire::Value for Choice {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::read_text(raw, |word| Some(match word {
+            "shown" => Self::Shown,
+            "off" => Self::Off,
+            "on" => Self::On,
+            "leave_comparisons" => Self::LeaveComparisons,
+            "rejoin_comparisons" => Self::RejoinComparisons,
+            _ => return None,
+        }))
+    }
+}
+
+/// The account's recap recording: `Accepted` (Accept pressed, not off since), `On` (told it is on
+/// by default, not off), `Off`, or `NotTold` (held until told, as before A2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recording { Accepted, On, Off, NotTold }
+
+impl wire::Value for Recording {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::read_text(raw, |word| Some(match word {
+            "accepted" => Self::Accepted,
+            "on" => Self::On,
+            "off" => Self::Off,
+            "not_told" => Self::NotTold,
+            _ => return None,
+        }))
+    }
+}
+
+wire::object! {
+    /// `choice: null` only reads the state.
+    RecapChoice { head: RequestHead, choice: Option<Choice> } }
+impl wire::Message for RecapChoice {}
+wire::object! {
+    /// The state after the call. `version` is what the old notice path answers: 4 only when `Accepted`.
+    RecapState { version: u64, account_full: bool, recording: Recording, in_comparisons: bool } }
+impl ReplyResult for RecapState {}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResultOfUpload {

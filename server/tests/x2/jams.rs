@@ -37,6 +37,7 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
     keeper.close();
     let (dir, path) = (root.data(), data::place(&root.data()));
     let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../fixtures/remove-form-11-test-schema.sql")).unwrap();
     db.execute_batch(include_str!("../fixtures/remove-form-10-test-schema.sql")).unwrap();
     db.execute_batch("PRAGMA user_version = 9; PRAGMA journal_mode = DELETE; VACUUM;").unwrap();
     let nine = shape(&db);
@@ -78,7 +79,7 @@ fn form_10_is_atomic_at_each_step_and_refused_by_the_form_9_opener() {
     let left = [".making-7-before-form-10-9-1.db", ".making-7-before-form-10-9-1.db-journal"].map(|name| copies::folder(&dir).join(name));
     fs::create_dir_all(copies::folder(&dir)).unwrap();
     left.iter().for_each(|left| fs::write(left, [0; 4096]).unwrap());
-    let data::Opened::Open(new) = Data::open(&dir, FROM).unwrap() else { panic!("no data") };
+    let data::Opened::Open(new) = Data::open_with(&dir, FROM, &data::MIGRATIONS[..10]).unwrap() else { panic!("no data") };
     assert!(left.iter().all(|left| !left.exists()));
     assert_eq!(new.form().unwrap(), 10);
     new.close();

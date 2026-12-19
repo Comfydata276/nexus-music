@@ -1439,7 +1439,7 @@ mod listening {
         assert!(stopped.rows.as_slice().is_empty() && stopped.next.is_none());
     }
 
-    fn delete_history(fixture: &Fixture, who: &SignedIn, stamp: &Stamp) {
+    pub(super) fn delete_history(fixture: &Fixture, who: &SignedIn, stamp: &Stamp) {
         let request_id = RequestId::new(20).unwrap();
         let request = account::encode(&GrantRequest {
             head: head(stamp), password: Password::presented(PASSWORD).unwrap(),
@@ -1457,7 +1457,7 @@ mod listening {
         assert_eq!(fixture.post(events::DELETE_PATH, Some(who), delete.bytes()).0, 200);
     }
 
-    fn delete_account(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, target: account::AccountId) {
+    pub(super) fn delete_account(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, target: account::AccountId) {
         let request_id = RequestId::new(21).unwrap();
         let body = admin::encode(&admin::RequestGrant {
             head: head(stamp),
@@ -1838,6 +1838,7 @@ mod listening {
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
         let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-11-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-10-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-9-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-8-test-schema.sql")).unwrap();
@@ -2625,5 +2626,224 @@ mod held_history {
         let (who, stamp) = held.fixture.sign_in(with_password(), 1);
         assert_eq!(kept(&held.fixture, &who), 2);
         assert_eq!(history(ask(&held.fixture, Some(&who), &stamp, None)), History::Held);
+    }
+}
+
+/// A2 (19 Dec): yearly recap recording on by default. `shown` is sent when the person pressed OK
+/// on the one-time notice; `off` when they pressed Switch off, or later in Settings.
+mod recap_choice {
+    use super::*;
+
+    const CHOICE: &str = "/nexus/api/events/recap/choice";
+
+    fn choose(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, choice: Option<&str>) -> (u16, Vec<u8>) {
+        let body = serde_json::json!({"head": head(stamp), "choice": choice}).to_string();
+        fixture.post(CHOICE, Some(who), body.as_bytes())
+    }
+
+    /// The state as the choice call answers it: (recording, version, in comparisons).
+    fn state(reply: (u16, Vec<u8>)) -> (String, i64, i64) {
+        assert_eq!(reply.0, 200, "{}", String::from_utf8_lossy(&reply.1));
+        let body = &reply.1;
+        (json(body, "$.done.result.recording"), json(body, "$.done.result.version"), json(body, "$.done.result.in_comparisons"))
+    }
+
+    fn old_version(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, accept: bool) -> i64 {
+        let (status, body) = recap_notice(fixture, who, stamp, accept.then_some(4));
+        assert_eq!(status, 200);
+        json(&body, "$.done.result.version")
+    }
+
+    /// (told, off, out, accepted) as stored.
+    fn facts(fixture: &Fixture) -> (Option<i64>, Option<i64>, i64, Option<i64>) {
+        fixture.db().query_row(
+            "SELECT recap_told_ms, recap_off_ms, recap_compare_out, recap_notice_accepted_ms FROM accounts WHERE email = ?1",
+            [EMAIL], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap()
+    }
+
+    fn play_row(n: u64, at: u64) -> String {
+        String::from_utf8(start(n, at, 0).line().unwrap()).unwrap().trim_end().to_owned()
+    }
+
+    fn action_row(n: u64, at: u64) -> String {
+        format!(r#"{{"id":"{}","at_ms":{at},"sequence":{n},"event":{{"kind":"future","fact":"x"}}}}"#, id(n).to_hex())
+    }
+
+    /// (raw kept, received kept, line) of an event, by its number.
+    fn stored(fixture: &Fixture, n: u64) -> (bool, bool, String) {
+        fixture.db().query_row(
+            "SELECT raw_event IS NOT NULL, received_ms IS NOT NULL, line FROM listening_events WHERE event_id = ?1",
+            [id(n).to_hex()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap()
+    }
+
+    fn charge(fixture: &Fixture) -> i64 {
+        fixture.db().query_row("SELECT recap_bytes FROM accounts WHERE email = ?1", [EMAIL], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn the_server_says_it_takes_choices() {
+        let capabilities = nexus_music_server::hello(nexus_core::nexus::proto::BackendId::from_bytes([1; 16]));
+        assert!(capabilities.does(events::recap::CHOICE_CAPABILITY));
+        assert_eq!(events::recap::CHOICE_PATH, CHOICE);
+    }
+
+    #[test]
+    fn an_unanswered_account_is_held_until_ok_is_pressed_then_recorded_and_each_choice_repeats_safely() {
+        let mut fixture = Fixture::new("a2-states");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        assert_eq!(state(choose(&fixture, &who, &stamp, None)), ("not_told".into(), 0, 1));
+        let (_, held) = recap_upload(&fixture, &who, &stamp, &[play_row(1, 100)]);
+        assert_eq!(json::<String>(&held, "$.done.result.kind"), "notice_needed");
+
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("on".into(), 0, 1));
+        let told = facts(&fixture).0.expect("the time OK was pressed");
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("on".into(), 0, 1));
+        assert_eq!(facts(&fixture), (Some(told), None, 0, None), "a repeat changes nothing; default-on is no Accept");
+        assert_eq!(old_version(&fixture, &who, &stamp, false), 0, "an old app sees it not accepted");
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(1, 100)]), &["taken"]);
+        assert!(stored(&fixture, 1).0, "on by default keeps the recap form");
+
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("leave_comparisons"))), ("on".into(), 0, 0));
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("leave_comparisons"))), ("on".into(), 0, 0));
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("rejoin_comparisons"))), ("on".into(), 0, 1));
+
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))), ("off".into(), 0, 1));
+        let off = facts(&fixture).1.expect("the time it was switched off");
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))), ("off".into(), 0, 1));
+        assert_eq!(facts(&fixture).1, Some(off));
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("off".into(), 0, 1), "OK again does not switch it on");
+        assert_eq!(count(&fixture, "listening_events"), 1, "switching off deletes nothing");
+
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("on"))), ("on".into(), 0, 1));
+        let again = facts(&fixture).0.unwrap();
+        assert!(again > off);
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("on"))), ("on".into(), 0, 1));
+        assert_eq!(facts(&fixture).0, Some(again));
+
+        assert_eq!(old_version(&fixture, &who, &stamp, true), 4);
+        assert_eq!(state(choose(&fixture, &who, &stamp, None)), ("accepted".into(), 4, 1));
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("accepted".into(), 4, 1));
+    }
+
+    #[test]
+    fn a_choice_needs_an_app_session_and_a_known_choice() {
+        let mut fixture = Fixture::new("a2-refusals");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        let body = serde_json::json!({"head": head(&stamp), "choice": "maybe"}).to_string();
+        assert_eq!(fixture.post(CHOICE, Some(&who), body.as_bytes()).0, 400);
+        let body = serde_json::json!({"head": head(&stamp), "choice": null}).to_string();
+        assert_ne!(fixture.post(CHOICE, None, body.as_bytes()).0, 200);
+        let (page, page_stamp) = fixture.sign_in_with(with_password(), 2, BROWSER);
+        assert_ne!(choose(&fixture, &page, &page_stamp, Some("off")).0, 200);
+        assert_eq!(facts(&fixture), (None, None, 0, None));
+    }
+
+    #[test]
+    fn plays_from_while_it_was_off_keep_only_the_short_form_and_other_rows_are_refused() {
+        let mut fixture = Fixture::new("a2-off-window");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        assert_eq!(old_version(&fixture, &who, &stamp, true), 4);
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))), ("off".into(), 0, 1));
+        let off = facts(&fixture).1.unwrap() as u64;
+        // A device that had not heard yet: one play from before the off, one after, and an action after.
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(2, off + 5), action_row(3, off + 6)]),
+            &["taken", "refused"]);
+        assert_eq!(count(&fixture, "listening_device_labels"), 0, "a short play alone brings no recap label");
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(1, off - 5)]), &["taken"]);
+        assert_eq!(stored(&fixture, 1).0, true);
+        let short = stored(&fixture, 2);
+        assert_eq!((short.0, short.1), (false, false), "no recap facts are kept from while it was off");
+        assert_eq!(count(&fixture, "listening_device_labels"), 1, "the label came with play 1");
+        assert_eq!(short.2, String::from_utf8(start(2, off + 5, 0).line().unwrap()).unwrap(), "kept as the old route keeps a play");
+        let charged = charge(&fixture);
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(2, off + 5)]), &["taken"]);
+        assert_eq!((count(&fixture, "listening_events"), charge(&fixture)), (2, charged), "a retry settles once, uncharged");
+
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("on"))), ("accepted".into(), 4, 1));
+        let on = facts(&fixture).0.unwrap() as u64;
+        // Held through the off and sent after it was switched on again: still from while it was off.
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(4, off + 7), action_row(5, off + 8), play_row(6, on + 1)]),
+            &["taken", "refused", "taken"]);
+        assert_eq!(stored(&fixture, 4).0, false);
+        assert_eq!(stored(&fixture, 6).0, true);
+        assert_eq!(json::<i64>(&fixture.stats(&who, &stamp, None), "$.done.result.starts"), 4, "every play is in the history");
+    }
+
+    #[test]
+    fn an_old_app_s_accept_on_a_switched_off_account_switches_it_back_on() {
+        let mut fixture = Fixture::new("a2-old-accept");
+        let code = fixture.set_up();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        assert_eq!(old_version(&fixture, &who, &stamp, true), 4);
+        let accepted = facts(&fixture).3;
+        assert_eq!(state(choose(&fixture, &who, &stamp, Some("off"))), ("off".into(), 0, 1));
+        assert_eq!(old_version(&fixture, &who, &stamp, false), 0, "switched off looks not accepted to an old app");
+        assert_eq!(old_version(&fixture, &who, &stamp, true), 4, "a real press switches it back on");
+        let (told, off, _, still) = facts(&fixture);
+        assert_eq!(still, accepted, "the accepted time keeps its write rule");
+        assert!(told.unwrap() > off.unwrap());
+        assert_eq!(state(choose(&fixture, &who, &stamp, None)), ("accepted".into(), 4, 1));
+    }
+
+    #[test]
+    fn the_three_facts_outlive_a_history_deletion_and_go_with_the_account() {
+        let mut fixture = Fixture::new("a2-deletions");
+        let code = fixture.set_up();
+        let member_code = fixture.other();
+        fixture.start();
+        let (who, stamp) = fixture.sign_in(with_code(code), 1);
+        state(choose(&fixture, &who, &stamp, Some("shown")));
+        state(choose(&fixture, &who, &stamp, Some("off")));
+        state(choose(&fixture, &who, &stamp, Some("leave_comparisons")));
+        let before = facts(&fixture);
+        super::listening::delete_history(&fixture, &who, &stamp);
+        assert_eq!(facts(&fixture), before);
+
+        let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
+        state(choose(&fixture, &member, &member_stamp, Some("shown")));
+        state(choose(&fixture, &member, &member_stamp, Some("leave_comparisons")));
+        let (page, page_stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        super::listening::delete_account(&fixture, &page, &page_stamp, member.person.id);
+        let left: i64 = fixture.db().query_row(
+            "SELECT count(*) FROM accounts WHERE recap_told_ms IS NOT NULL OR recap_compare_out = 1", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 1, "only the owner's facts remain");
+    }
+
+    #[test]
+    fn form_eleven_adds_three_empty_facts_in_one_step_and_an_older_server_refuses_it() {
+        use nexus_music_server::store::data::{Data, MIGRATIONS, Opened};
+        use nexus_core::nexus::proto::BackendId;
+        let fixture = Fixture::new("a2-form-eleven");
+        let root = fixture.root.join("data");
+        assert_eq!(MIGRATIONS.last().unwrap().form, 11);
+        let ten = &MIGRATIONS[..10];
+        let old = Data::create_with(&root, &BackendId::from_bytes([4; 16]), 1000, ten).unwrap();
+        old.connection().execute_batch(
+            "INSERT INTO accounts (number, email, shown, life, status, password_changes, reset_required, code_used, admin,
+                music_login, music_managed, history_held, revision, recap_notice_version, recap_notice_accepted_ms)
+             VALUES (1, 'wren@example.org', 'Wren', 1, 'on', 0, 0, 0, 1, 0, 0, 0, 1, 4, 500),
+                    (2, 'finch@example.org', 'Finch', 1, 'on', 0, 0, 0, 0, 0, 0, 0, 1, 0, NULL);").unwrap();
+        old.close();
+        let Opened::Open(new) = Data::open(&root, 2000).unwrap() else { panic!("missing data"); };
+        assert_eq!(new.form().unwrap(), 11);
+        let rows: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, i64)> = new.connection()
+            .prepare("SELECT recap_notice_version, recap_notice_accepted_ms, recap_told_ms, recap_off_ms, recap_compare_out FROM accounts ORDER BY number").unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert_eq!(rows, [(4, Some(500), None, None, 0), (0, None, None, None, 0)]);
+        new.close();
+        let before = std::fs::read(root.join("nexus.db")).unwrap();
+        let error = Data::open_with(&root, 3000, ten).err().unwrap();
+        assert!(error.contains("newer Nexus server"), "{error}");
+        assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
     }
 }

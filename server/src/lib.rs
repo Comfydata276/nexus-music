@@ -46,6 +46,7 @@ pub fn hello(id: nexus_core::nexus::proto::BackendId) -> Hello {
         nexus_core::nexus::account::Notice::RECORDING_CAPABILITY,
         nexus_core::nexus::events::recap::CAPABILITY,
         nexus_core::nexus::events::recap::NOTICE_CAPABILITY,
+        nexus_core::nexus::events::recap::CHOICE_CAPABILITY,
         nexus_core::nexus::events::held::CAPABILITY,
     ]).expect("valid backend capabilities")
 }
