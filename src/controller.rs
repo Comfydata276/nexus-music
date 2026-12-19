@@ -6494,6 +6494,36 @@ mod person_waiting_tests {
         assert!(body(include_str!("controller.rs"), "show_window").contains("self.watch_once();"));
     }
 
+    /// LEFT-PLACE B: a quit (the tray's Quit, or the window closed with the tray off) and the end
+    /// of the Windows session send one last save of the shared queue's place, asked for before
+    /// the line is told this PC leaves, and wait for its answer only inside the bound they
+    /// already had (`LEAVE_MS` from the start); `quitting` (no ask granted its send) comes after.
+    #[test]
+    fn a_quit_makes_one_last_shared_save_and_waits_for_it_inside_its_bound() {
+        let in_order = |name: &str, text: &str, order: &[&str]| {
+            let at: Vec<usize> = order.iter().map(|step| text.find(step).unwrap_or_else(|| panic!("{name}: {step}"))).collect();
+            assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{name}: {order:?} at {at:?}");
+        };
+        let quit = body(include_str!("controller.rs"), "quit");
+        in_order("quit", &quit, &["self.save_shared_queue_at_leaving()", "LEAVE_MS", "self.link_host_leave_then(", "after_last_save("]);
+        let end = body(include_str!("controller.rs"), "end_windows_session");
+        in_order("session end", &end, &["self.link_host_leave_word();", "self.save_shared_queue_at_leaving()", "LEAVE_MS",
+            "self.saver.flush();", "self.link_host_leave_wait(", "self.last_save_wait(", "self.finish_quit();"]);
+        assert!(body(include_str!("controller.rs"), "finish_quit").contains("crate::nexus::quitting();"));
+        let player = include_str!("sync/shared/player.rs");
+        // The quit's wait is a timer on the window's thread that ends at the bound; nothing in it
+        // sleeps. The session's end may block (its handler must not return first), bounded too.
+        let after = body(player, "after_last_save");
+        assert!(after.contains("timer.start(slint::TimerMode::Repeated") && after.contains("last_save_waits("));
+        assert!(!after.contains("sleep(") && !after.contains("recv("), "nothing in it waits");
+        assert!(body(player, "last_save_wait").contains("last_save_waits("));
+        // Sent only for this PC's own queue, only while owed, and once.
+        let last = body(player, "save_shared_queue_at_leaving");
+        for guard in ["self.link_handed_queue()", "self.link_steering()", "last_save_owed(", "player.last."] {
+            assert!(last.contains(guard), "{guard}");
+        }
+    }
+
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history
     /// or refreshed, which includes the few one-shot navigations an answer makes: `enter`,
     /// Home's fall-back to Downloads, the import report, a deleted playlist; Connect opened; the

@@ -5561,7 +5561,7 @@ fn leave_waits(open: bool, live: bool) -> bool {
 
 /// The longest quit or sign-out waits for `leaving` to be written and the line closed: the
 /// line's own bound on a report's write (C21), and well inside Windows' time at session end.
-const LEAVE_MS: u64 = 2_000;
+pub(crate) const LEAVE_MS: u64 = 2_000;
 
 /// How long output may stand still and still count as sounding: a few output callbacks,
 /// well under the player's own 1.5 s stall spinner, which stays as it is.

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use nexus_core::{
-    nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}, line::Nonce},
+    nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}, line::{Nonce, PlaceId}},
     ways::Owed,
 };
 use crate::config::{QueuePlace, SavedQueue};
@@ -115,7 +115,8 @@ impl Controller {
             return;
         }
         let changed = player.last_queue.replace(Some((shape, cursor))) != Some((shape, cursor));
-        if !changed || self.queue_quiet.get() || player.claim.get().pending().is_none() {
+        let pending = player.claim.get().pending().is_some();
+        if !progress_saves(changed, self.queue_quiet.get(), pending, false) {
             return;
         }
         if let Some(permit) = player.sending.borrow_mut().take() {
@@ -278,8 +279,7 @@ impl Controller {
         let Some(generation) = player.generation.get() else { return };
         let Some(queue) = self.shared_queue_window() else { return };
         let claim = player.claim.get();
-        let sounding = self.shared_sounding();
-        let place = crate::nexus::sharing_line_place(network.scope());
+        let (sounding, place) = sound_to_say(false, self.shared_sounding(), crate::nexus::sharing_line_place(network.scope()));
         let Ok(Some(capture)) = claim.capture(queue, chrono::Utc::now().timestamp(), sounding, place) else { return };
         let Some(path) = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone()) else { return };
         let shape = self.queue_saved.get();
@@ -556,10 +556,122 @@ impl Controller {
     }
 }
 
+/// What a save says of sound (LEFT-PLACE).
+pub(crate) fn sound_to_say(leaving: bool, sounding: bool, place: Option<PlaceId>) -> (bool, Option<PlaceId>) {
+    let _ = leaving;
+    (sounding, place)
+}
+
+/// Whether a last save of the place is owed as this PC leaves (LEFT-PLACE B). Today: never.
+#[cfg_attr(not(test), allow(dead_code))] // LEFT-PLACE B wires it.
+pub(crate) fn last_save_owed(sounding: bool, settling: bool, pending: bool) -> bool {
+    let _ = (sounding, settling, pending);
+    false
+}
+
+/// Whether the quit still waits for the last save (LEFT-PLACE B). Today: it never waits.
+#[cfg_attr(not(test), allow(dead_code))] // LEFT-PLACE B wires it.
+pub(crate) fn last_save_waits(done: bool, now_ms: u64, until_ms: u64) -> bool {
+    let _ = (done, now_ms, until_ms);
+    false
+}
+
+/// Whether a change of the queue or its place, noticed as the queue is kept on this PC, asks
+/// for a shared save (after the settle). Today: only a choice not yet saved.
+pub(crate) fn progress_saves(changed: bool, quiet: bool, pending: bool, host_sounding: bool) -> bool {
+    let _ = host_sounding;
+    changed && !quiet && pending
+}
+
 fn queue_idle(serial: u64, permit: Arc<AtomicBool>) {
     post(move |ctl| {
         if ctl.sharing.network_serial.get() == serial {
             ctl.queue_idle_matching(&permit);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place() -> PlaceId {
+        PlaceId::from_bytes([7; 16])
+    }
+
+    /// The queue as this PC has it: three songs, the second `at` seconds in.
+    fn window(at: f64) -> Queue {
+        let songs: Vec<Song> = ["lantern", "harbour", "meadow"].iter()
+            .map(|id| Song { id: id.to_string(), ..Default::default() }).collect();
+        let refs: Vec<&Song> = songs.iter().collect();
+        queue::saved_window(&refs, 1, at, 0, "Glass Walk").unwrap().unwrap()
+    }
+
+    /// LEFT-PLACE: a save says sound only with its place, as core's form has it, and a save made
+    /// as this PC leaves says neither. So a paused queue's save, with the line up, is one core
+    /// takes (it named the line's place, core refused the capture as malformed, and nothing was
+    /// sent), and the last save as this PC leaves carries the player's place then, under the
+    /// claim already held, not sounding.
+    #[test]
+    fn a_save_says_sound_only_with_its_place_and_never_as_this_pc_leaves() {
+        let mut claim = QueueClaim::default();
+        claim.chose(Owed { claim: true, count: true }, 1_700_000_000, 4);
+        // Playing, the line up or not: sounding, at its place if it has one, as before.
+        assert_eq!(sound_to_say(false, true, Some(place())), (true, Some(place())));
+        assert_eq!(sound_to_say(false, true, None), (true, None));
+        // Paused, with the line up: not sounding, and so no place.
+        let (sounding, at) = sound_to_say(false, false, Some(place()));
+        assert_eq!((sounding, at), (false, None), "a save that is not sounding names no place");
+        let paused = claim.capture(window(30.0), 1_700_000_005, sounding, at);
+        assert!(matches!(paused, Ok(Some(_))), "core takes the paused save: {paused:?}");
+        // The minute's save while playing is stored: the claim is held, no longer pending.
+        let tick = claim.capture(window(30.0), 1_700_000_010, true, Some(place())).unwrap().unwrap();
+        assert!(claim.stored(&tick));
+        assert_eq!(claim.pending(), None);
+        // Leaving while it plays, 44 s on: the place now, not sounding, under the same claim.
+        let (sounding, at) = sound_to_say(true, true, Some(place()));
+        assert_eq!((sounding, at), (false, None), "leaving says it is not sounding");
+        let last = claim.capture(window(74.0), 1_700_000_054, sounding, at).unwrap().unwrap();
+        assert_eq!((last.queue().current(), last.queue().position_ms()), ("harbour", 74_000));
+        assert_eq!((last.sounding(), last.place()), (false, None));
+        assert_eq!((last.claimed_at(), last.observed_revision()), (tick.claimed_at(), tick.observed_revision()));
+    }
+
+    /// LEFT-PLACE B: a last save is owed as this PC leaves while it sounds (its place has moved
+    /// on since the last save), while a press is settling (a seek within the last 3 s, playing
+    /// or paused), or while a choice is not yet stored; a paused queue already saved owes nothing.
+    #[test]
+    fn a_last_save_is_owed_while_sounding_or_with_a_choice_not_yet_saved() {
+        assert!(last_save_owed(true, false, false), "playing");
+        assert!(last_save_owed(true, true, true), "a seek while playing, quit within 3 s");
+        assert!(last_save_owed(false, true, true), "a seek while paused, quit within 3 s");
+        assert!(last_save_owed(false, false, true), "a press whose save is not yet stored");
+        assert!(!last_save_owed(false, false, false), "paused and saved: nothing new");
+    }
+
+    /// LEFT-PLACE B: the quit waits for the last save only while it is under way, and only
+    /// inside the bound it already had for the line (`LEAVE_MS` from the quit).
+    #[test]
+    fn the_quit_waits_for_the_last_save_only_inside_its_bound() {
+        let until = 10_000 + crate::link::LEAVE_MS;
+        assert!(last_save_waits(false, 10_000, until), "under way, inside the bound");
+        assert!(last_save_waits(false, until - 1, until));
+        assert!(!last_save_waits(true, 10_000, until), "answered or given up: on at once");
+        assert!(!last_save_waits(false, until, until), "at the bound: never past it");
+        assert!(!last_save_waits(false, until + 5_000, until));
+    }
+
+    /// LEFT-PLACE B2: the next song coming on by itself while this PC plays its own queue is a
+    /// change to save (after the same settle as a press); a choice not yet saved is saved as
+    /// before; nothing when the place did not change, while the player is put back quietly, or
+    /// when this PC is not playing its own queue (following another device, handed on, paused).
+    #[test]
+    fn a_song_change_by_itself_while_playing_its_own_queue_is_saved() {
+        assert!(progress_saves(true, false, false, true), "the next song came on by itself");
+        assert!(progress_saves(true, false, true, false), "a choice not yet saved, as before");
+        assert!(!progress_saves(true, false, false, false), "following, handed on or paused");
+        assert!(!progress_saves(false, false, false, true), "the place did not change");
+        assert!(!progress_saves(true, true, false, true), "put back quietly");
+        assert!(!progress_saves(true, true, true, false));
+    }
 }

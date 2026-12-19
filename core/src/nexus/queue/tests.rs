@@ -432,6 +432,41 @@ fn cached_pickup_falls_forward_only_when_the_exact_start_cannot_play() {
     assert_eq!(picked.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["dawn", "cedar", "bay"]);
 }
 
+/// LEFT-PLACE (a pin, true before the apps' change): the last save a host makes as it leaves
+/// (its claim already stored, not sounding, naming no place) is stored over its own earlier
+/// save, and a reader picks it up at that place exactly, however long after: nothing is added
+/// for the time since. It takes nothing from a device that claimed later and plays.
+#[test]
+fn a_hosts_last_save_as_it_leaves_is_picked_up_at_its_place_unchanged() {
+    let mut world = World::default();
+    world.open(A);
+    let mut ways = Ways::default();
+    let mut host = QueueClaim::default();
+    host.chose(ways.touch(Who::Here, What::Playing), START + 1, 0);
+    let tick = host.capture(queue("ash", 15_000), START + 10, true, Some(place(A))).unwrap().unwrap();
+    assert_eq!(winning(&world.submit(&request(A, 1, tick.clone()), 10, clock(0, 0, 0))), scope(A).device);
+    assert!(host.stored(&tick));
+    // 44 s later the host leaves while playing: its place now, not sounding, under the same claim.
+    let last = host.capture(queue("ash", 59_000), START + 54, false, None).unwrap().unwrap();
+    let answer = world.submit(&request(A, 2, last), 54, clock(0, 0, 0));
+    assert_eq!(winning(&answer), scope(A).device);
+    world.close(A);
+    let song = |id: &str| Song { id: id.into(), duration: 240, ..Song::default() };
+    let (dawn, ash) = (song("dawn"), song("ash"));
+    for later in [55, 120, 3_600] {
+        let view = world.view(later);
+        let authority = view.authority.as_ref().unwrap();
+        assert_eq!((authority.device, authority.queue.position_ms()), (scope(A).device, 59_000), "{later}");
+        let picked = pickup(&authority.queue, &[Some(&dawn), Some(&dawn), Some(&ash)]).unwrap();
+        assert_eq!((picked.index, picked.position), (1, 59.0), "read {later} s on");
+    }
+    // A device that claimed after it and plays keeps the say against a later save from it.
+    world.open(B);
+    world.submit(&save_for(B, 1, answer.revision, 60, 60, true), 60, clock(0, 0, 0));
+    let again = host.capture(queue("ash", 61_000), START + 61, false, None).unwrap().unwrap();
+    assert_eq!(winning(&world.submit(&request(A, 3, again), 61, clock(0, 0, 0))), scope(B).device);
+}
+
 #[test]
 fn viewing_a_queue_translates_claims_and_handles_repeated_start_exactly() {
     let mut world = World::default();

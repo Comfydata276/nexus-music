@@ -2030,6 +2030,88 @@ mod tests {
         assert!(frames.len() > 100_000, "{} frames came out", frames.len());
     }
 
+    /// Opens a song (or a station, `live`) from a server whose every connection `answer` writes,
+    /// asked for as the file itself (`ranged`, Lossless) or as a conversion, and gives why it
+    /// could not be opened.
+    fn open_failure(name: &str, live: bool, ranged: bool, answer: impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static) -> OpenError {
+        let address = crate::subsonic::fake::server(move |_, _, stream| answer(stream));
+        let client = Client::new(&address, "someone", "secret");
+        let url = if live { format!("{address}/station") } else { client.stream_url("song-1", if ranged { 0 } else { 320 }, 0) };
+        let request = TrackRequest {
+            local: None, url, live, ranged, size: 0, suffix: "mp3".into(), duration_secs: 240.0,
+            ..track(1, &format!("{name}.mp3"), MP3)
+        };
+        let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let failed = open_deck(client, request, &dir, Arc::default()).err();
+        let _ = std::fs::remove_dir_all(&dir);
+        failed.unwrap_or_else(|| panic!("{name} opened"))
+    }
+
+    /// Answers with `head`, then keeps the connection open and sends nothing.
+    fn goes_quiet(head: &'static str) -> impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static {
+        move |stream: &mut std::net::TcpStream| {
+            use std::io::Write;
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    /// Bytes that are no kind of audio.
+    fn not_a_song(len: usize) -> Vec<u8> {
+        b"Not a song: only words, over and over. ".iter().copied().cycle().take(len).collect()
+    }
+
+    /// P2 (SILENT-WORDS): a connection that answers and then sends nothing, while the song is
+    /// being opened, is said to have gone quiet, in the words the app says it with later in a
+    /// song: not "This file couldn't be read: unsupported feature: core (probe): no suitable format
+    /// reader found", which is only the decoder having been given nothing. The same for a
+    /// conversion (a quality below Lossless) and, in its own words, for a station.
+    #[test]
+    fn a_connection_that_goes_quiet_as_a_song_opens_is_said_to_have_gone_quiet() {
+        let file = open_failure("quiet-file", false, true, goes_quiet(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 50000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"));
+        let conversion = open_failure("quiet-conversion", false, false, goes_quiet(
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"));
+        for (case, error) in [("file", &file), ("conversion", &conversion)] {
+            assert_eq!(error.message, "The connection to the server went quiet.", "{case}");
+            assert!(error.network && error.silent && !error.unsupported, "{case}: the connection's doing, not the file's");
+        }
+        let station = open_failure("quiet-station", true, false, goes_quiet("HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n"));
+        assert_eq!(station.message, "The station's stream went quiet.");
+        assert!(station.network && !station.unsupported);
+    }
+
+    /// P2: a connection that drops while the song is being opened (closed short of what it said
+    /// it would send) is said as a drop later in a song is said, not as a file that couldn't be
+    /// read. (A conversion: a file as stored is asked for again from where it stopped first.)
+    #[test]
+    fn a_connection_that_drops_as_a_song_opens_is_said_to_have_dropped() {
+        let error = open_failure("dropped", false, false, |stream| {
+            use std::io::Write;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 50000\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&not_a_song(1_000));
+        });
+        assert!(error.message.starts_with("The connection dropped"), "{}", error.message);
+        assert!(error.network && !error.silent && !error.unsupported);
+    }
+
+    /// P2: a file that came whole and is no kind of audio is still said to be a file that
+    /// couldn't be read, and is one the server may be asked to convert.
+    #[test]
+    fn a_file_that_came_whole_and_is_not_audio_is_still_said_to_be_unreadable() {
+        let error = open_failure("unreadable", false, true, |stream| {
+            use std::io::Write;
+            let body = not_a_song(5_000);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&body);
+        });
+        assert!(error.message.starts_with("This file couldn't be read: "), "{}", error.message);
+        assert!(error.unsupported && !error.network && !error.silent);
+    }
+
     #[test]
     fn a_song_kept_by_0_40_1_plays_and_seeks_with_the_server_out_of_reach() {
         // The song cache as 0.40.1 left it: an MP3 within a limit of 320 kbps, asked for as a
