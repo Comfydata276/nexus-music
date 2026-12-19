@@ -157,6 +157,7 @@ pub struct Admission {
     pub(crate) live_registry: crate::live::RegistrySlot,
     pub(crate) recap_allowance: OnceLock<u64>,
     pub(crate) recap_blocked: Mutex<BTreeMap<u64, u64>>,
+    pub(crate) lookback_cache: Mutex<crate::events::lookback::Cache>,
     pub seen: Seen,
     codes: CodeKey,
     clock: Clock,
@@ -183,8 +184,23 @@ impl Admission {
         Ok(Admission {
             reader: Mutex::new(reader), live_registry, seen: Seen::new(known),
             recap_allowance: OnceLock::new(), recap_blocked: Mutex::new(BTreeMap::new()),
+            lookback_cache: Mutex::new(crate::events::lookback::Cache::default()),
             codes: CodeKey::of(keeper), clock, sharing_clock: keeper.sharing_clock.clone(),
         })
+    }
+
+    pub fn lookback_cached_for(&self, account: u64) -> usize {
+        self.lookback_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .count_for(account)
+    }
+
+    pub(crate) fn evict_lookback(&self, account: u64) {
+        self.lookback_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .evict_account(account);
     }
 
     fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {

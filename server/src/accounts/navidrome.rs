@@ -465,6 +465,7 @@ impl Accounts {
                 return Ok((request, hash, Some(Ok(work))));
             }
             spend(keeper, &request, &hash, now, None, &admission.seen, cutoff.settings)?;
+            admission.evict_lookback(id.get());
             Ok((request, hash, match cutoff.result { Ok(None) => None, Ok(Some(_)) => Some(Err(StillFinishing)), Err(err) => Some(Err(err)) }))
         }).await.map_err(|_| busy())??;
         let Some(staged) = staged else { return Ok(applied(None, true)); };
@@ -492,6 +493,7 @@ impl Accounts {
                 _ => settings.settle(&finished, reason, now),
             }
             spend(keeper, &request, &hash, now, None, &admission.seen, Some((id, settings)))?;
+            admission.evict_lookback(id.get());
             Ok(reason)
         }).await.map_err(|_| busy())??;
         drop(active);

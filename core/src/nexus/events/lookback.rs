@@ -312,7 +312,7 @@ pub struct Lookback {
     pub heard_ms: u64,
     pub short_heard: u64,
     pub unknown_heard: u64,
-    pub invalid_rows: u64,
+    pub unreadable_rows_scanned: u64,
     pub fallback_local_plays: u64,
     pub estimated_offset_min: Option<i16>,
 
@@ -372,7 +372,7 @@ impl Value for Lookback {
             heard_ms: fields.get("heard_ms")?,
             short_heard: fields.get("short_heard")?,
             unknown_heard: fields.get("unknown_heard")?,
-            invalid_rows: fields.get("invalid_rows")?,
+            unreadable_rows_scanned: fields.get("unreadable_rows_scanned")?,
             fallback_local_plays: fields.get("fallback_local_plays")?,
             estimated_offset_min,
             unique_songs: fields.get("unique_songs")?,
@@ -519,6 +519,23 @@ enum AlbumBucketKey<'a> {
     NameAndArtist(&'a str, &'a str),
 }
 
+fn norm_name(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+fn album_artist_label(play: &Play) -> String {
+    if !play.album_artists.is_empty() {
+        let joined: Vec<&str> = play
+            .album_artists
+            .iter()
+            .map(|credit| credit.name.as_str())
+            .collect();
+        clean_text(&joined.join(", "))
+    } else {
+        play.artist.clone()
+    }
+}
+
 /// Count look-back figures over assembled plays for `query`.
 ///
 /// `account_fallback_offset_min`: when `Some`, supplies the account's most-recorded offset
@@ -527,7 +544,7 @@ pub fn tally(
     plays: &[Play],
     query: Query,
     first_ms: Option<u64>,
-    invalid_rows: u64,
+    unreadable_rows_scanned: u64,
     account_fallback_offset_min: Option<i16>,
 ) -> Lookback {
     let fallback_offset = account_fallback_offset_min
@@ -555,16 +572,11 @@ pub fn tally(
     let mut fallback_local_plays = 0u64;
     let mut first_play: Option<FirstPlay> = None;
 
-    let mut songs: HashMap<&str, Rank> = HashMap::new();
-    let mut artists: HashMap<ArtistBucketKey<'_>, Rank> = HashMap::new();
-    let mut albums: HashMap<AlbumBucketKey<'_>, Rank> = HashMap::new();
-    let mut playlists: HashMap<&str, Rank> = HashMap::new();
-    let mut genres: HashMap<&str, Rank> = HashMap::new();
-    let mut days_map: BTreeMap<LocalDate, (u64, u64)> = BTreeMap::new();
-    let mut by_hour_plays = [0u64; 24];
-    let mut by_hour_heard_ms = [0u64; 24];
-    let mut by_weekday_plays = [0u64; 7];
-    let mut by_weekday_heard_ms = [0u64; 7];
+    // Pass A: filter to counted plays in the window and collect unique recap artist/album IDs
+    // so old-form plays fold into a recap ID ONLY on an exact, unique normalized-name match.
+    let mut counted_plays: Vec<(&Play, LocalMoment, LocalDate, bool)> = Vec::new();
+    let mut artist_name_to_id: HashMap<String, Option<(&str, &str)>> = HashMap::new();
+    let mut album_key_to_id: HashMap<(String, String), Option<(&str, &str, String)>> = HashMap::new();
 
     for idx in order {
         let play = &plays[idx];
@@ -596,6 +608,53 @@ pub fn tally(
             continue;
         }
 
+        for credit in &play.artists {
+            let key = norm_name(&credit.name);
+            if key.is_empty() {
+                continue;
+            }
+            artist_name_to_id
+                .entry(key)
+                .and_modify(|existing| match existing {
+                    Some((id, name)) if *id == credit.id.as_str() => {
+                        *name = credit.name.as_str();
+                    }
+                    _ => *existing = None,
+                })
+                .or_insert(Some((credit.id.as_str(), credit.name.as_str())));
+        }
+        if let Some(album_id) = play.album_id.as_deref() {
+            let alb_norm = norm_name(&play.album);
+            let detail = album_artist_label(play);
+            let art_norm = norm_name(&detail);
+            if !alb_norm.is_empty() {
+                album_key_to_id
+                    .entry((alb_norm, art_norm))
+                    .and_modify(|existing| match existing {
+                        Some((id, name, det)) if *id == album_id => {
+                            *name = play.album.as_str();
+                            *det = detail.clone();
+                        }
+                        _ => *existing = None,
+                    })
+                    .or_insert(Some((album_id, play.album.as_str(), detail)));
+            }
+        }
+        counted_plays.push((play, moment, local_date, estimated));
+    }
+
+    let mut songs: HashMap<&str, Rank> = HashMap::new();
+    let mut artists: HashMap<ArtistBucketKey<'_>, Rank> = HashMap::new();
+    let mut albums: HashMap<AlbumBucketKey<'_>, Rank> = HashMap::new();
+    let mut playlists: HashMap<&str, Rank> = HashMap::new();
+    let mut genres: HashMap<&str, Rank> = HashMap::new();
+    let mut days_map: BTreeMap<LocalDate, (u64, u64)> = BTreeMap::new();
+    let mut by_hour_plays = [0u64; 24];
+    let mut by_hour_heard_ms = [0u64; 24];
+    let mut by_weekday_plays = [0u64; 7];
+    let mut by_weekday_heard_ms = [0u64; 7];
+
+    for (play, moment, local_date, estimated) in counted_plays {
         counted += 1;
         let play_heard = u64::from(play.heard_ms.unwrap_or(0));
         heard_ms = heard_ms.saturating_add(play_heard);
@@ -669,31 +728,37 @@ pub fn tally(
                 entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
             }
         } else if !play.artist.is_empty() {
-            let entry = artists
-                .entry(ArtistBucketKey::Name(play.artist.as_str()))
-                .or_insert_with(|| Rank {
-                    key: String::new(),
-                    name: play.artist.clone(),
-                    detail: String::new(),
-                    album: String::new(),
-                    plays: 0,
-                    heard_ms: 0,
-                });
-            entry.plays += 1;
-            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            if let Some(Some((unique_id, canonical_name))) = artist_name_to_id.get(&norm_name(&play.artist)) {
+                let entry = artists
+                    .entry(ArtistBucketKey::Id(*unique_id))
+                    .or_insert_with(|| Rank {
+                        key: (*unique_id).to_owned(),
+                        name: (*canonical_name).to_owned(),
+                        detail: String::new(),
+                        album: String::new(),
+                        plays: 0,
+                        heard_ms: 0,
+                    });
+                entry.plays += 1;
+                entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            } else {
+                let entry = artists
+                    .entry(ArtistBucketKey::Name(play.artist.as_str()))
+                    .or_insert_with(|| Rank {
+                        key: String::new(),
+                        name: play.artist.clone(),
+                        detail: String::new(),
+                        album: String::new(),
+                        plays: 0,
+                        heard_ms: 0,
+                    });
+                entry.plays += 1;
+                entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            }
         }
 
         if let Some(album_id) = play.album_id.as_deref() {
-            let detail = if !play.album_artists.is_empty() {
-                let joined: Vec<&str> = play
-                    .album_artists
-                    .iter()
-                    .map(|credit| credit.name.as_str())
-                    .collect();
-                clean_text(&joined.join(", "))
-            } else {
-                play.artist.clone()
-            };
+            let detail = album_artist_label(play);
             let entry = albums
                 .entry(AlbumBucketKey::Id(album_id))
                 .or_insert_with(|| Rank {
@@ -713,21 +778,37 @@ pub fn tally(
             entry.plays += 1;
             entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
         } else if !play.album.is_empty() {
-            let entry = albums
-                .entry(AlbumBucketKey::NameAndArtist(
-                    play.album.as_str(),
-                    play.artist.as_str(),
-                ))
-                .or_insert_with(|| Rank {
-                    key: String::new(),
-                    name: play.album.clone(),
-                    detail: play.artist.clone(),
-                    album: String::new(),
-                    plays: 0,
-                    heard_ms: 0,
-                });
-            entry.plays += 1;
-            entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            let lookup = (norm_name(&play.album), norm_name(&play.artist));
+            if let Some(Some((unique_id, canonical_name, canonical_detail))) = album_key_to_id.get(&lookup) {
+                let entry = albums
+                    .entry(AlbumBucketKey::Id(*unique_id))
+                    .or_insert_with(|| Rank {
+                        key: (*unique_id).to_owned(),
+                        name: (*canonical_name).to_owned(),
+                        detail: canonical_detail.clone(),
+                        album: String::new(),
+                        plays: 0,
+                        heard_ms: 0,
+                    });
+                entry.plays += 1;
+                entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            } else {
+                let entry = albums
+                    .entry(AlbumBucketKey::NameAndArtist(
+                        play.album.as_str(),
+                        play.artist.as_str(),
+                    ))
+                    .or_insert_with(|| Rank {
+                        key: String::new(),
+                        name: play.album.clone(),
+                        detail: play.artist.clone(),
+                        album: String::new(),
+                        plays: 0,
+                        heard_ms: 0,
+                    });
+                entry.plays += 1;
+                entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
+            }
         }
 
         if let Some(Source::Playlist { id, name }) = &play.from {
@@ -773,7 +854,7 @@ pub fn tally(
         heard_ms,
         short_heard,
         unknown_heard,
-        invalid_rows,
+        unreadable_rows_scanned,
         fallback_local_plays,
         estimated_offset_min: (fallback_local_plays > 0).then_some(fallback_offset),
         unique_songs: songs.len() as u64,
@@ -1155,6 +1236,157 @@ mod tests {
         assert_eq!(lb.artists[0].plays, 2);
     }
 
+    // Failing-first test (S5 Ruling 1): December 2026 shape (1-6 Dec compact, 7+ Dec recap) folds
+    // old-form artist/album into unique matching recap IDs while leaving multi-artist strings alone.
+    #[test]
+    fn old_form_artist_and_album_fold_into_unique_recap_ids_across_december_switch() {
+        // 2026-12-03 10:00 +10:00 == 2026-12-03T00:00:00Z (pre-switch compact)
+        let dec3 = 1_796_256_000_000;
+        // 2026-12-10 12:00 +10:00 == 2026-12-10T02:00:00Z (post-switch recap)
+        let dec10 = 1_796_868_000_000;
+
+        // Pre-switch compact play 1: matches unique recap credit "Kestrel Trio" (different case & outer spaces)
+        // and matches unique recap album ("Northern Crossing", "Kestrel Trio").
+        let c1 = compact_line(
+            1,
+            dec3,
+            1,
+            song_start("s-1", "Dawn", "  kestrel trio  ", "Northern Crossing", PlayedFrom::Queue),
+        );
+        let c1_stop = compact_line(
+            2,
+            dec3 + 120_000,
+            2,
+            Kind::Stop {
+                start: eid(1),
+                position_ms: Some(120_000),
+                duration_ms: Some(180_000),
+                heard_ms: Some(120_000),
+                why: Stopped::Finished,
+            },
+        );
+        // Pre-switch compact play 2: multi-artist display string "Kestrel Trio & Guest Voice"
+        // matches NO single credit -> must stay as its own entry and NOT fold.
+        let c2 = compact_line(
+            3,
+            dec3 + 300_000,
+            3,
+            song_start("s-2", "Duet", "Kestrel Trio & Guest Voice", "Northern Crossing", PlayedFrom::Queue),
+        );
+        let c2_stop = compact_line(
+            4,
+            dec3 + 420_000,
+            4,
+            Kind::Stop {
+                start: eid(3),
+                position_ms: Some(120_000),
+                duration_ms: Some(180_000),
+                heard_ms: Some(120_000),
+                why: Stopped::Finished,
+            },
+        );
+
+        // Post-switch recap play on Dec 10 with credit id "art-kestrel" and album_id "alb-crossing"
+        let mut f = StartFacts::default();
+        f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        f.artists = vec![Credit { id: Some("art-kestrel".into()), name: "Kestrel Trio".into(), mbid: None }];
+        f.album_artists = vec![Credit { id: Some("art-kestrel".into()), name: "Kestrel Trio".into(), mbid: None }];
+        f.album_id = Some("alb-crossing".into());
+        let r1 = recap_start(
+            5,
+            dec10,
+            5,
+            song_start("s-3", "Dusk", "Kestrel Trio", "Northern Crossing", PlayedFrom::Queue),
+            f,
+        );
+        let r1_stop = recap_stop(6, 5, dec10 + 180_000, 6, Some(180_000), Stopped::Finished);
+
+        let plays = read_plays([
+            StoredRow::compact(dev(1), &c1),
+            StoredRow::compact(dev(1), &c1_stop),
+            StoredRow::compact(dev(1), &c2),
+            StoredRow::compact(dev(1), &c2_stop),
+            StoredRow::recap(dev(1), &r1, None),
+            StoredRow::recap(dev(1), &r1_stop, None),
+        ]);
+
+        let q = Query {
+            from_date: LocalDate::from_ymd(2026, 12, 1),
+            through_date: LocalDate::from_ymd(2026, 12, 31),
+            rule: CountRule::AllStarts,
+            fallback_offset_min: 600,
+        };
+        let res = tally(&plays, q, Some(dec3), 0, None);
+        // Only 2 artists: "art-kestrel" (2 plays: c1 folded + r1) and "Kestrel Trio & Guest Voice" (1 play)
+        assert_eq!(res.unique_artists, 2);
+        assert_eq!(res.artists[0].key, "art-kestrel");
+        assert_eq!(res.artists[0].name, "Kestrel Trio");
+        assert_eq!(res.artists[0].plays, 2);
+        assert_eq!(res.artists[0].heard_ms, 300_000);
+        assert_eq!(res.artists[1].key, "");
+        assert_eq!(res.artists[1].name, "Kestrel Trio & Guest Voice");
+        assert_eq!(res.artists[1].plays, 1);
+
+        // Only 2 albums: "alb-crossing" (2 plays: c1 folded + r1) and ("Northern Crossing", "Kestrel Trio & Guest Voice") (1 play)
+        assert_eq!(res.unique_albums, 2);
+        assert_eq!(res.albums[0].key, "alb-crossing");
+        assert_eq!(res.albums[0].plays, 2);
+        assert_eq!(res.albums[1].key, "");
+        assert_eq!(res.albums[1].plays, 1);
+    }
+
+    // Failing-first test (S5 Ruling 1): ambiguous name (two distinct credit/album IDs sharing one
+    // name) MUST NOT fold old-form plays, while a unique name in the same window DOES fold.
+    #[test]
+    fn ambiguous_artist_or_album_name_with_two_recap_ids_does_not_fold_old_form() {
+        let t0 = 1_796_868_000_000;
+        let mut base = StartFacts::default();
+        base.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+
+        // Two distinct recap artists both named "North", and two distinct albums both named "Echo" by "North"
+        let mut f_n1 = base.clone();
+        f_n1.artists = vec![Credit { id: Some("art-north-1".into()), name: "North".into(), mbid: None }];
+        f_n1.album_artists = vec![Credit { id: Some("art-north-1".into()), name: "North".into(), mbid: None }];
+        f_n1.album_id = Some("alb-echo-1".into());
+        let r_n1 = recap_start(1, t0, 1, song_start("s-1", "One", "North", "Echo", PlayedFrom::Queue), f_n1);
+
+        let mut f_n2 = base.clone();
+        f_n2.artists = vec![Credit { id: Some("art-north-2".into()), name: "North".into(), mbid: None }];
+        f_n2.album_artists = vec![Credit { id: Some("art-north-2".into()), name: "North".into(), mbid: None }];
+        f_n2.album_id = Some("alb-echo-2".into());
+        let r_n2 = recap_start(2, t0 + 10_000, 2, song_start("s-2", "Two", "North", "Echo", PlayedFrom::Queue), f_n2);
+
+        // One unique artist "Harbour" and unique album "Coast"
+        let mut f_h = base;
+        f_h.artists = vec![Credit { id: Some("art-harbour".into()), name: "Harbour".into(), mbid: None }];
+        f_h.album_artists = vec![Credit { id: Some("art-harbour".into()), name: "Harbour".into(), mbid: None }];
+        f_h.album_id = Some("alb-coast".into());
+        let r_h = recap_start(3, t0 + 20_000, 3, song_start("s-3", "Three", "Harbour", "Coast", PlayedFrom::Queue), f_h);
+
+        // Old-form play of ambiguous "North" / "Echo" (must NOT fold)
+        let c_amb = compact_line(4, t0 + 30_000, 4, song_start("s-4", "Four", "North", "Echo", PlayedFrom::Queue));
+        // Old-form play of unique "Harbour" / "Coast" (MUST fold)
+        let c_uniq = compact_line(5, t0 + 40_000, 5, song_start("s-5", "Five", "Harbour", "Coast", PlayedFrom::Queue));
+
+        let plays = read_plays([
+            StoredRow::recap(dev(1), &r_n1, None),
+            StoredRow::recap(dev(1), &r_n2, None),
+            StoredRow::recap(dev(1), &r_h, None),
+            StoredRow::compact(dev(1), &c_amb),
+            StoredRow::compact(dev(1), &c_uniq),
+        ]);
+
+        let res = tally(&plays, query_all(CountRule::AllStarts, 600), Some(t0), 0, None);
+        // Artists: art-harbour (2), art-north-1 (1), art-north-2 (1), unkeyed "North" (1) => 4 unique
+        assert_eq!(res.unique_artists, 4);
+        assert_eq!(res.artists[0].key, "art-harbour");
+        assert_eq!(res.artists[0].plays, 2);
+        // Albums: alb-coast (2), alb-echo-1 (1), alb-echo-2 (1), unkeyed ("Echo","North") (1) => 4 unique
+        assert_eq!(res.unique_albums, 4);
+        assert_eq!(res.albums[0].key, "alb-coast");
+        assert_eq!(res.albums[0].plays, 2);
+    }
+
     #[test]
     fn local_date_filter_handles_midnight_and_dst_fall_back_hour() {
         let eve_ms = 1_775_307_300_000;
@@ -1254,7 +1486,7 @@ mod tests {
         assert_eq!(fp.local_date, LocalDate::from_ymd(2026, 12, 14).unwrap());
         assert_eq!((fp.local_hour, fp.local_minute), (8, 20));
         assert!(!fp.local_estimated);
-        assert_eq!(res.invalid_rows, 2);
+        assert_eq!(res.unreadable_rows_scanned, 2);
         assert_eq!(res.days.len(), 2);
         assert_eq!(res.days[0], DayTotal { date: LocalDate::from_ymd(2026, 12, 14).unwrap(), plays: 1, heard_ms: 120_000 });
         assert_eq!(res.days[1], DayTotal { date: LocalDate::from_ymd(2026, 12, 15).unwrap(), plays: 1, heard_ms: 90_000 });

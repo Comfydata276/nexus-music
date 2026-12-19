@@ -38,7 +38,6 @@ const SLOT_WAIT: Duration = Duration::from_millis(300);
 #[derive(Default)]
 pub(super) struct State {
     slots: Arc<Slots>,
-    cache: Mutex<Cache>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -51,7 +50,7 @@ struct CacheKey {
 }
 
 #[derive(Default)]
-struct Cache {
+pub(crate) struct Cache {
     entries: HashMap<CacheKey, Lookback>,
     order: VecDeque<CacheKey>,
 }
@@ -60,6 +59,15 @@ impl Cache {
     fn purge_stale_life(&mut self, account: u64, life: u64) {
         self.entries.retain(|k, _| k.account != account || k.life == life);
         self.order.retain(|k| k.account != account || k.life == life);
+    }
+
+    pub(crate) fn evict_account(&mut self, account: u64) {
+        self.entries.retain(|k, _| k.account != account);
+        self.order.retain(|k| k.account != account);
+    }
+
+    pub(crate) fn count_for(&self, account: u64) -> usize {
+        self.entries.keys().filter(|k| k.account == account).count()
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<Lookback> {
@@ -168,7 +176,7 @@ pub(super) async fn lookback(
         let clock = calls.accounts.clock.clone();
         let head = RequestHead { speaks: request.head.speaks, restore: request.head.restore };
         let lookup = hash.clone();
-        let state = calls.lookback_state.clone();
+        let admission = calls.accounts.admission.clone();
         let first = calls
             .accounts
             .desk
@@ -178,8 +186,8 @@ pub(super) async fn lookback(
                 let restore = keeper.restore();
                 let life = account.state().life;
                 let key = CacheKey { restore, account: number, life, changes, query };
-                if let Some(cached) = state
-                    .cache
+                if let Some(cached) = admission
+                    .lookback_cache
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .get(&key)
@@ -215,7 +223,7 @@ pub(super) async fn lookback(
 
         let clock = calls.accounts.clock.clone();
         let head = request.head;
-        let state = calls.lookback_state.clone();
+        let admission = calls.accounts.admission.clone();
         calls
             .accounts
             .desk
@@ -227,8 +235,8 @@ pub(super) async fn lookback(
                 let now_changes = keeper.data().meta().map_err(unavailable)?.changes;
                 if now_changes == changes && keeper.restore() == restore {
                     let key = CacheKey { restore, account: number, life, changes, query };
-                    state
-                        .cache
+                    admission
+                        .lookback_cache
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
                         .insert(key, answer.clone());

@@ -11,8 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexus_core::nexus::account::{
-    self, Credential, DeviceKind, DeviceSecret, Name, OneTimeCode, Password, Reply,
-    RequestHead, Session, SignIn, SignedIn, Stamp,
+    self, Credential, DeleteListeningData, DeleteListeningDataTarget, DeviceKind, DeviceSecret,
+    GrantChange, GrantIssued, GrantRequest, Name, OneTimeCode, Password, Reply, RequestHead,
+    RequestId, Session, SignIn, SignedIn, SignedOut, Stamp,
 };
 use nexus_core::nexus::events::lookback::{self, CountRule, LocalDate, Lookback, Query};
 use nexus_core::nexus::events::recap::{self, Credit, LocalTime, NoticeRequest, NoticeStatus, ResultOfUpload, StartFacts, Upload};
@@ -20,7 +21,14 @@ use nexus_core::nexus::events::{
     self, Batch, Began, EventId, Kind, Placed, PlayedFrom, Record, Sound, Stopped,
 };
 use nexus_core::nexus::proto::{SPEAKS, Version};
+use nexus_music_server::accounts::{
+    admit::Admission, check::PasswordWorkers, desk::Desk, music::MusicSide, session::Accounts,
+    setup::{CodeKey, SetUpCode, dummy_salt_key, make_code},
+};
+use nexus_music_server::music::MusicClient;
 use nexus_music_server::probe;
+use nexus_music_server::serve::{self, Shell};
+use nexus_music_server::settings::DATA_BUDGET_DEFAULT;
 use nexus_music_server::store::data;
 use nexus_music_server::store::keeper::{First, Keeper};
 use rusqlite::{Connection, OpenFlags, params};
@@ -106,13 +114,13 @@ impl Fixture {
         self.post_with(path, session, "", body)
     }
 
-    fn sign_in(&self, code: OneTimeCode) -> (SignedIn, Stamp) {
+    fn sign_in(&self, code: OneTimeCode, device: u8) -> (SignedIn, Stamp) {
         let ask = account::encode(&SignIn {
             credential: Credential::Code {
                 code,
                 new_password: Password::new(PASSWORD).unwrap(),
             },
-            device_secret: DeviceSecret::from_bytes([7; 32]),
+            device_secret: DeviceSecret::from_bytes([device; 32]),
             device_name: Name::new("Lookback PC").unwrap(),
             device_kind: DeviceKind::Pc,
             app_version: Version::parse("0.41.22").unwrap(),
@@ -137,7 +145,7 @@ impl Fixture {
         let Reply::Done { result: NoticeStatus { version, .. }, receipt } =
             account::read_reply::<NoticeStatus>(status, &body).unwrap()
         else {
-            panic!("recap notice refused: {status}");
+            panic!("recap notice refused: {status} {}", String::from_utf8_lossy(&body));
         };
         assert_eq!(version, recap::NOTICE_VERSION);
         receipt.stamp
@@ -301,7 +309,7 @@ fn http_lookback_enforces_auth_and_matches_overview_under_all_starts() {
     let mut fixture = Fixture::new("http-auth");
     let code = fixture.set_up();
     fixture.start();
-    let (who, stamp) = fixture.sign_in(code);
+    let (who, stamp) = fixture.sign_in(code, 7);
     let stamp = fixture.accept_recap(&who, &stamp);
 
     // 2026-12-10 12:00 +10:00 -> 2026-12-10T02:00:00Z
@@ -515,7 +523,7 @@ fn counts_unreadable_rows_in_invalid_rows_without_failing_valid_plays() {
     let res = nexus_music_server::events::lookback::read_db(&db, account, q, Instant::now() + Duration::from_secs(5)).unwrap();
     assert_eq!(res.plays, 1);
     assert_eq!(res.heard_ms, 60_000);
-    assert_eq!(res.invalid_rows, 2);
+    assert_eq!(res.unreadable_rows_scanned, 2);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -562,6 +570,113 @@ fn pre_switch_period_uses_accounts_most_recorded_zone_from_later_months() {
     assert_eq!(res.fallback_local_plays, 1);
     assert_eq!(res.estimated_offset_min, Some(600));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// 6. Failing-first test (S5 Ruling 3 + R-S4 Should know 6): second-account isolation and
+//    immediate eviction of an account's cached look-back answers when history is deleted.
+#[test]
+fn cache_is_evicted_immediately_on_history_delete_and_second_account_isolated() {
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+    let mut fixture = Fixture::new("evict-isolate");
+    let code1 = fixture.set_up();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+        + 2 * nexus_core::nexus::kept::CLOCK_MARK_INTERVAL_MS;
+    let (mut keeper, _) = Keeper::open(&fixture.root.join("state"), &fixture.root.join("data"), now)
+        .unwrap_or_else(|why| panic!("{why}"));
+    let (code2, print2) = make_code(&CodeKey::of(&keeper)).unwrap();
+    keeper.make_account("second-lb@example.org", "Second Owner", false, First::Code(&print2, now + 600_000), now).unwrap();
+
+    let backend = keeper.backend();
+    let clock_val = Arc::new(AtomicU64::new(now));
+    let clock_srv = clock_val.clone();
+    let clock: nexus_music_server::accounts::session::Clock = Arc::new(move || clock_srv.load(Ordering::SeqCst));
+    let admission = Arc::new(Admission::open(&mut keeper, clock.clone()).unwrap());
+    let admission_check = admission.clone();
+    let accounts = Arc::new(Accounts {
+        workers: PasswordWorkers::new(dummy_salt_key(&keeper)).unwrap(),
+        set_up_code: SetUpCode::at_start(keeper.set_up(), now).0,
+        admission,
+        desk: Desk::open(keeper, clock.clone()).unwrap(),
+        clock,
+        backend,
+        music: MusicSide::new(MusicClient::from_this_machine().0, "http://navidrome:4533".into()),
+        lidarr: None,
+    });
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (ready, bound) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
+            let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shell = Shell::backend(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                &nexus_music_server::hello(backend),
+                accounts,
+                Some("https://nexus.example.org"),
+                DATA_BUDGET_DEFAULT,
+            );
+            let serving = tokio::spawn(serve::serve(listener, shell, false));
+            let _ = ready.send(addr);
+            let _ = stopped.await;
+            serving.abort();
+            let _ = serving.await;
+        });
+    });
+    fixture.address = bound.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    let (who1, stamp1) = fixture.sign_in(code1, 7);
+    let (who2, stamp2) = fixture.sign_in(code2, 8);
+    let stamp1 = fixture.accept_recap(&who1, &stamp1);
+
+    let t0 = 1_796_868_000_000;
+    let mut f = StartFacts::default();
+    f.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+    let r_start = recap_start_row(1, t0, 1, make_start_kind("s-1", "Lantern", "Pine", "Coast", None), f);
+    let r_stop = recap_stop_row(2, 1, t0 + 90_000, 2, 90_000, Stopped::Finished, Some((600, "Australia/Brisbane")));
+    let stamp1 = fixture.send_recap(&who1, &stamp1, &[r_start, r_stop]);
+
+    let q = Query {
+        from_date: LocalDate::from_ymd(2026, 12, 10),
+        through_date: LocalDate::from_ymd(2026, 12, 10),
+        rule: CountRule::AllStarts,
+        fallback_offset_min: 600,
+    };
+    let (lb1, stamp1) = fixture.lookback(&who1, &stamp1, q);
+    assert_eq!(lb1.plays, 1);
+    assert_eq!(admission_check.lookback_cached_for(stamp1.account.get()), 1);
+
+    // Second account sees 0 of first account's plays.
+    let (lb2, _) = fixture.lookback(&who2, &stamp2, q);
+    assert_eq!(lb2.plays, 0);
+
+    // Delete first account's listening history over HTTP: cached look-back must be evicted AT ONCE!
+    let stats_ask = account::encode(&events::StatsRequest::summary(RequestHead { speaks: SPEAKS, restore: stamp1.restore })).unwrap();
+    let (st, stats_body) = fixture.post(events::STATS_PATH, Some(&who1.session), stats_ask.bytes());
+    let Reply::Done { result: page, .. } = events::read_stats_reply(st, &stats_body).unwrap() else { panic!("stats failed") };
+    let rev = page.account_revision.unwrap();
+    let req_id = RequestId::new(1).unwrap();
+    let grant_ask = account::encode(&GrantRequest {
+        head: RequestHead { speaks: SPEAKS, restore: stamp1.restore },
+        change: GrantChange::DeleteListeningData { account: stamp1.account, target_revision: rev, request_id: req_id },
+        password: Password::presented(PASSWORD).unwrap(),
+    }).unwrap();
+    let (st, grant_body) = fixture.post(account::GRANT, Some(&who1.session), grant_ask.bytes());
+    let Reply::Done { result: GrantIssued { grant }, .. } = account::read_reply::<GrantIssued>(st, &grant_body).unwrap() else { panic!("grant failed") };
+    let del_ask = account::encode(&DeleteListeningData {
+        head: RequestHead { speaks: SPEAKS, restore: stamp1.restore },
+        request_id: req_id,
+        change: DeleteListeningDataTarget { account: stamp1.account, target_revision: rev },
+        grant,
+    }).unwrap();
+    let (st, del_body) = fixture.post(account::DELETE_LISTENING_DATA, Some(&who1.session), del_ask.bytes());
+    let Reply::Done { result: SignedOut {}, .. } = account::read_reply::<SignedOut>(st, &del_body).unwrap() else { panic!("delete failed") };
+
+    // Immediately after deletion (before any further lookback query!), cache must hold 0 entries for account 1.
+    assert_eq!(admission_check.lookback_cached_for(stamp1.account.get()), 0);
+
+    let _ = stop.send(());
+    let _ = thread.join();
 }
 
 fn proc_mem_kib(field: &str) -> u64 {
@@ -753,6 +868,97 @@ fn synthetic_year_size_fixture_benchmark() {
             drop(tx);
             drop(db);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+#[ignore = "account-zone pass measurement on December-shaped period (run explicitly in --release)"]
+fn account_zone_pass_december_switch_benchmark() {
+    // Models an account with compact rows (no saved offset) on 2026-12-01..2026-12-06
+    // plus a full year of recap Starts carrying saved offsets/zones, so reading
+    // "This month" (2026-12-01..2026-12-31) triggers the account-zone fallback pass.
+    for (label, plays_per_account) in [("21,900 starts (typical year)", 21_900u64), ("109,500 starts (5x heavy year)", 109_500u64)] {
+        let root = std::env::temp_dir().join(format!("nexus-lb-zone-{}-{plays_per_account}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let (mut keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), now)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (_code, print) = nexus_music_server::accounts::setup::make_code(
+            &nexus_music_server::accounts::setup::CodeKey::of(&keeper),
+        )
+        .unwrap();
+        let acc = keeper
+            .make_account("zone-bench@example.org", "Zone Bench", true, First::Code(&print, now + 600_000), now)
+            .unwrap();
+        keeper.close();
+
+        let db_path = root.join("data").join("nexus.db");
+        let mut db = data::connect(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        db.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = WAL;").unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, raw_event, received_ms)
+                     VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .unwrap();
+            let year_start: u64 = 1_767_189_600_000; // 2026-01-01 00:00 +10:00
+            let year_span: u64 = 365 * 86_400_000;
+            let step = year_span / plays_per_account.max(1);
+            let dec1_ms: u64 = 1_796_047_200_000; // 2026-12-01 00:00 +10:00
+            let dec7_ms: u64 = 1_796_565_600_000; // 2026-12-07 00:00 +10:00
+            for i in 0..plays_per_account {
+                let at = year_start + i * step;
+                let id_hex = eid(i + 1).to_hex();
+                let start_line = format!(
+                    r#"{{"id":"{id_hex}","at_ms":{at},"event":{{"kind":"start","song_id":"song-{}","title":"Track {}","artist":"Artist {}","album":"Album {}","genres":["Indie"],"from":{{"kind":"library"}},"began":"pressed_here","sound":"streamed","position_ms":0}},"sequence":{}}}"#,
+                    i % 1000, i % 1000, i % 100, i % 100, i + 1
+                );
+                // Early December rows have compact JSON only (raw_event = NULL) -> forces account-zone pass.
+                let raw: Option<String> = if (dec1_ms..dec7_ms).contains(&at) {
+                    None
+                } else {
+                    Some(format!(
+                        r#"{{"id":"{id_hex}","at_ms":{at},"sequence":{},"local":{{"offset_min":600,"zone":"Australia/Brisbane"}},"event":{{"kind":"start","song_id":"song-{}","title":"Track {}","artist":"Artist {}","album":"Album {}","genres":["Indie"],"from":{{"kind":"library"}},"began":"pressed_here","sound":"streamed","position_ms":0}}}}"#,
+                        i + 1, i % 1000, i % 1000, i % 100, i % 100
+                    ))
+                };
+                ins.execute(params![acc as i64, id_hex, at as i64, 1i64, start_line, raw, (at + 1000) as i64]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        drop(db);
+
+        let mut db = data::connect(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).unwrap();
+        let t0 = Instant::now();
+        let tx = db.transaction().unwrap();
+        let res = nexus_music_server::events::lookback::read_db(
+            &tx,
+            acc,
+            Query {
+                from_date: LocalDate::from_ymd(2026, 12, 1),
+                through_date: LocalDate::from_ymd(2026, 12, 31),
+                rule: CountRule::AllStarts,
+                fallback_offset_min: 0,
+            },
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "ZONE-PASS {label:<32} | dec starts={:<5} | {:.1} ms",
+            res.starts, elapsed_ms
+        );
+        drop(tx);
+        drop(db);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

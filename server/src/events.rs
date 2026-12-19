@@ -533,6 +533,7 @@ async fn delete(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> 
             account.request(request.head.restore, keeper.clock(now), |turn| turn.delete_history(Bearer { device, hash: &hash, grant }))
                 .apply(|effects| keeper.persist(effects, &[], now)).map_err(unavailable)?.map_err(said)?;
             let receipt = receipt(keeper, account.state())?;
+            accounts.admission.evict_lookback(account.state().id.get());
             if let Some(jams) = &calls.jams {
                 jams.erased(account.state().id);
             }

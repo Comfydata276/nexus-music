@@ -88,6 +88,7 @@ async fn erase(
         println!("{ERASED}");
         // "Your history is full" was of the rows that went; the life it names has not moved.
         accounts.admission.recap_blocked.lock().unwrap_or_else(|error| error.into_inner()).remove(&number);
+        accounts.admission.evict_lookback(number);
         if let Some(jams) = &jams { jams.erased(account.state().id); }
         said_now(&accounts, keeper, &account, true)
     }).await)
