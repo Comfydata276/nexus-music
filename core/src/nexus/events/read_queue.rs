@@ -484,3 +484,29 @@ fn busy_delay_ms(ms: u64) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Default)]
+pub struct Permission {
+    pub allowed: bool,
+    pub effects: Effects,
+}
+
+// Baseline adapters for the round-one regression run.
+impl ReadQueue {
+    pub fn admit(&mut self, call: Call, _: Option<Want>, _: u64) -> Permission {
+        Permission { allowed: self.may_send(call), effects: Effects::default() }
+    }
+    pub fn claim(&mut self, call: Call, _: Option<Want>) -> Permission {
+        Permission { allowed: self.grant(call), effects: Effects::default() }
+    }
+    pub fn driver_done(&mut self, c: Completion, _: Option<Want>, now: u64) -> Effects {
+        self.finish(c, now)
+    }
+    pub fn transport_ended(&mut self, _: Call, _: Option<Want>, _: u64) -> Effects { Effects::default() }
+    pub fn no_room(&mut self, call: Call, _: Option<Want>, _: u64) -> Effects { self.unsent(call) }
+    pub fn timer(&mut self, token: u64, _: Option<Want>, now: u64) -> Effects { self.wake(token, now) }
+    pub fn installable(&self, _: Wake) -> bool { true }
+    pub fn hide(&mut self, _: u64) -> Effects { Effects::default() }
+    pub fn restore(&mut self, generation: u64, fresh: Option<Want>) -> Effects { self.select(generation, fresh) }
+    pub fn boundary(&mut self, _: u64, _: Option<Want>) -> Effects { Effects::default() }
+}

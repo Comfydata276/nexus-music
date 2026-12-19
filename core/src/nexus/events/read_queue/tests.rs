@@ -412,3 +412,200 @@ fn foreign_summary_cannot_start_a_read() {
     assert!(failed.prepare.is_none());
     assert!(matches!(q.view(failed.show.unwrap()), Some((Status::Error(_), None))));
 }
+
+fn tomorrow() -> Option<Want> {
+    let now = DateTime::parse_from_rfc3339("2026-12-10T00:00:01+10:00").unwrap();
+    access().stats(0, &now, stats::span(0, &now))
+}
+
+fn stopped(call: Call) -> Completion {
+    call.decode(Err(TransportError::Stopped))
+}
+
+#[test]
+fn midnight_before_grant_reselects_before_local_retirement() {
+    let mut q = ReadQueue::default();
+    let start = prepared(q.select(1, stats_want(0)));
+    let all = prepared(summary(&mut q, start));
+    assert!(q.admit(all, stats_want(0), 1).allowed);
+    let denied = q.claim(all, tomorrow());
+    assert!(!denied.allowed, "yesterday cannot be written");
+    assert_eq!(denied.effects.revoke, Some(all.id));
+    assert_eq!(q.selected(), tomorrow());
+    assert!(q.view(denied.effects.show.unwrap()).unwrap().1.is_none());
+    let next = prepared(q.driver_done(stopped(all), tomorrow(), 10));
+    assert_eq!(next.post().unwrap().0, events::STATS_PATH);
+    assert!(next.generation > all.generation);
+    assert!(!q.claim(all, stats_want(0)).allowed);
+    assert_eq!(q.selected(), tomorrow());
+}
+
+#[test]
+fn new_life_denies_old_admission_and_grant_without_a_tick() {
+    for at_grant in [true, false] {
+        let mut q = ReadQueue::default();
+        let start = prepared(q.select(1, stats_want(0)));
+        let partial = figures(&mut q, start);
+        let heard = partial.prepare.unwrap();
+        let mut fresh = stats_want(0).unwrap();
+        fresh.scope.life += 1;
+        let permission = if at_grant {
+            q.claim(heard, Some(fresh))
+        } else {
+            q.admit(heard, Some(fresh), 12)
+        };
+        assert!(!permission.allowed, "driver life has already moved");
+        assert!(q.view(partial.show.unwrap()).is_none());
+        let next = prepared(q.driver_done(stopped(heard), Some(fresh), 13));
+        assert_eq!(next.scope, fresh.scope);
+        assert_eq!(next.post().unwrap().0, events::STATS_PATH);
+    }
+}
+
+#[test]
+fn grant_then_retirement_joins_wire_end_once_across_reentry() {
+    let mut q = ReadQueue::default();
+    let a = prepared(q.select(1, stats_want(0)));
+    assert!(q.claim(a, stats_want(0)).allowed);
+    // Pause the sender immediately after the Rust claim. The worker retires
+    // the session before the sender observes that its claim succeeded.
+    let _ = q.select(2, None);
+    let retired = q.driver_done(stopped(a), None, 10);
+    assert!(retired.prepare.is_none());
+    assert!(!q.claim(a, stats_want(0)).allowed);
+    let next = q.select(3, stats_want(1));
+    assert!(next.prepare.is_none(), "the old transport still owns the slot");
+    let b = prepared(q.transport_ended(a, stats_want(1), 20));
+    assert_eq!(b.generation, 3);
+    assert!(q.transport_ended(a, stats_want(1), 21).prepare.is_none());
+    assert!(q.driver_done(stopped(a), None, 22).prepare.is_none());
+    assert!(q.claim(b, stats_want(1)).allowed);
+}
+
+#[test]
+fn no_room_preserves_call_and_busy_budget() {
+    let mut q = ReadQueue::default();
+    let start = prepared(q.select(1, stats_want(0)));
+    let all = prepared(summary(&mut q, start));
+    assert!(q.admit(all, stats_want(0), 10).allowed);
+    let full = q.no_room(all, stats_want(0), 12);
+    assert!(full.wait.is_some() && full.prepare.is_none(), "wait locally, no overview");
+    let wake = full.wait.unwrap();
+    assert_eq!(wake.due_ms, 112);
+    assert!(!q.claim(all, stats_want(0)).allowed);
+    let retry = prepared(q.timer(wake.token, stats_want(0), wake.due_ms));
+    assert_eq!(retry.id, all.id);
+    assert_eq!(query(retry), query(all));
+    assert!(!q.claim(all, stats_want(0)).allowed);
+    assert!(q.admit(retry, stats_want(0), 112).allowed);
+    let server = busy(&mut q, retry, 120).wait.unwrap();
+    assert_eq!(server.due_ms, 620);
+    let retry = prepared(q.timer(server.token, stats_want(0), 620));
+    assert_ne!(retry.id, all.id);
+    assert!(q.claim(retry, stats_want(0)).allowed);
+    let ignored = q.no_room(retry, stats_want(0), 622);
+    assert!(ignored.wait.is_none() && ignored.prepare.is_none());
+}
+
+#[test]
+fn no_room_withdrawal_wakes_newest_selection() {
+    let mut q = ReadQueue::default();
+    let start = prepared(q.select(1, stats_want(0)));
+    let all = prepared(summary(&mut q, start));
+    let full = q.no_room(all, stats_want(0), 10);
+    assert!(full.wait.is_some(), "local room wait required");
+    let wake = full.wait.unwrap();
+    let next = prepared(q.select(2, stats_want(1)));
+    assert_eq!(next.generation, 2);
+    assert!(q.timer(wake.token, stats_want(0), 120).prepare.is_none());
+    assert!(q.driver_done(stopped(all), stats_want(0), 125).prepare.is_none());
+    assert!(q.claim(next, stats_want(1)).allowed);
+}
+
+#[test]
+fn room_retry_rechecks_clock_and_exhaustion_never_falls_back() {
+    for expired in [false, true] {
+        let mut q = ReadQueue::default();
+        let start = prepared(q.select(1, stats_want(0)));
+        let all = prepared(summary(&mut q, start));
+        assert!(q.admit(all, stats_want(0), 0).allowed);
+        let full = q.no_room(all, stats_want(0), 10);
+        assert!(full.wait.is_some(), "must retain the room budget");
+        let wake = full.wait.unwrap();
+        if expired {
+            let out = q.timer(wake.token, stats_want(0), 60_000);
+            assert!(out.prepare.is_none() && out.wait.is_none());
+            assert!(matches!(q.view(out.show.unwrap()), Some((Status::Error(_), None))));
+            let start = prepared(q.refresh(1, false));
+            assert_eq!(query(prepared(summary(&mut q, start))).rule, CountRule::AllStarts);
+        } else {
+            let out = q.timer(wake.token, tomorrow(), 110);
+            assert_eq!(prepared(out).post().unwrap().0, events::STATS_PATH);
+            assert_eq!(q.selected(), tomorrow());
+        }
+    }
+}
+
+#[test]
+fn restore_before_tick_rekeys_hidden_today() {
+    for outstanding in [false, true] {
+        let mut q = ReadQueue::default();
+        let start = prepared(q.select(1, stats_want(0)));
+        let heard = prepared(figures(&mut q, start));
+        let done = answer(&mut q, heard, one(CountRule::Heard30s));
+        let old = outstanding.then(|| {
+            let call = prepared(q.refresh(1, true));
+            assert!(q.claim(call, stats_want(0)).allowed);
+            call
+        });
+        let _ = q.hide(2);
+        assert!(q.view(done.show.unwrap()).is_none(), "tray must invalidate yesterday");
+        assert!(q.refresh(2, false).prepare.is_none());
+        assert!(q.boundary(2, tomorrow()).prepare.is_none());
+        let restored = q.restore(3, tomorrow());
+        assert!(matches!(q.view(restored.show.unwrap()), Some((Status::Loading, None))));
+        let next = if let Some(call) = old {
+            assert!(restored.prepare.is_none());
+            assert!(q.transport_ended(call, tomorrow(), 0).prepare.is_none());
+            prepared(q.driver_done(stopped(call), tomorrow(), 1))
+        } else {
+            prepared(restored)
+        };
+        assert_eq!(query(prepared(summary(&mut q, next))).from_date, LocalDate::from_ymd(2026, 12, 10));
+    }
+}
+
+#[test]
+fn visible_midnight_needs_no_reply() {
+    let mut q = ReadQueue::default();
+    let start = prepared(q.select(1, stats_want(0)));
+    let heard = prepared(figures(&mut q, start));
+    let done = answer(&mut q, heard, one(CountRule::Heard30s));
+    let new = q.boundary(1, tomorrow());
+    assert!(q.view(done.show.unwrap()).is_none(), "date boundary invalidates the painted version");
+    assert_eq!(prepared(new).post().unwrap().0, events::STATS_PATH);
+}
+
+#[test]
+fn reversed_timer_handoffs_cannot_displace_current_wait() {
+    let mut q = ReadQueue::default();
+    let a = prepared(q.select(1, stats_want(0)));
+    let all = prepared(summary(&mut q, a));
+    let old = busy(&mut q, all, 0).wait.unwrap();
+    let early = q.timer(old.token, stats_want(0), 10).wait.unwrap();
+    let b = prepared(q.select(2, stats_want(1)));
+    let all = prepared(summary(&mut q, b));
+    let new = busy(&mut q, all, 100).wait.unwrap();
+    let mut installed = None;
+    for handoff in [new, early, old] {
+        if q.installable(handoff) {
+            installed = Some(handoff);
+        }
+    }
+    assert_eq!(installed, Some(new));
+    assert!(q.timer(old.token, stats_want(0), old.due_ms).prepare.is_none());
+    let retry = prepared(q.timer(new.token, stats_want(1), new.due_ms));
+    assert_eq!(query(retry), query(all));
+    assert_eq!(retry.generation, 2);
+    assert!(!q.installable(new));
+}
