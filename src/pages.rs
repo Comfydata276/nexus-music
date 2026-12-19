@@ -26,9 +26,9 @@ pub(crate) fn stats_page(
     period: usize, first: Option<u64>, status: &str,
     data: Option<StatsInput<'_>>, playlists: &[Playlist],
 ) -> PageData {
-    if let Some(data) = data {
+    if let Some(input) = data {
         let index = crate::search::current();
-        let mut page = stats::project(period, data.data, index.as_deref().map(|index| &index.library), playlists, data.calendar);
+        let mut page = stats::project(period, input.data, index.as_deref().map(|index| &index.library), playlists, input.calendar);
         if !status.is_empty() {
             page.notice = status.into();
         }
@@ -213,6 +213,7 @@ pub struct PageData {
     pub stats_first_artist: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stats_first_time: String,
+    // Local to this read. Keep listening history out of page caches and pins.
     #[serde(skip)]
     pub stats_habits: Vec<nexus_core::nexus::events::habits::HabitChart>,
     #[serde(skip)]

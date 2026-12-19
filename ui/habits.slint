@@ -1,0 +1,118 @@
+// Shared projection supplies every string, the slot order and the height in 64 steps.
+import { Theme } from "theme.slint";
+import { View, HabitChart } from "types.slint";
+import { LinkText } from "widgets.slint";
+
+export component HabitPanel inherits Rectangle {
+    in property <HabitChart> chart;
+    property <length> room: self.width - 2 * Theme.page-pad;
+    property <length> slot: self.room / max(1, self.chart.bars.length);
+    property <length> top: self.chart.dates == "" ? 36px : 62px;
+    property <int> hovered: pointer-area.has-hover && self.slot > 0px
+        ? floor(pointer-area.mouse-x / self.slot) : -1;
+    height: self.top + 96px;
+
+    HorizontalLayout {
+        x: Theme.page-pad;
+        width: root.room;
+        height: 26px;
+        spacing: 8px;
+        Text {
+            text: root.chart.title;
+            font-family: Theme.display;
+            font-size: 19px;
+            font-weight: 700;
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+        Text {
+            text: root.hovered >= 0 && root.hovered < root.chart.bars.length
+                ? root.chart.bars[root.hovered].caption : root.chart.scale;
+            color: root.hovered >= 0 ? Theme.text : Theme.muted;
+            font-size: 13px;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if root.chart.dates != "": HorizontalLayout {
+        x: Theme.page-pad;
+        y: 29px;
+        width: root.room;
+        height: 20px;
+        spacing: 18px;
+        Text {
+            text: root.chart.dates;
+            color: Theme.muted;
+            font-size: 13px;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        if root.chart.previous-label != "": LinkText {
+            text: root.chart.previous-label;
+            ink: Theme.accent-bright;
+            keyboard: true;
+            clicked => { View.stats-month(root.chart.previous-token); }
+        }
+        if root.chart.next-label != "": LinkText {
+            text: root.chart.next-label;
+            ink: Theme.accent-bright;
+            keyboard: true;
+            clicked => { View.stats-month(root.chart.next-token); }
+        }
+    }
+
+    Rectangle {
+        x: Theme.page-pad;
+        y: root.top + 64px;
+        width: root.room;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    for bar[index] in root.chart.bars: Rectangle {
+        x: Theme.page-pad + index * root.slot;
+        y: root.top;
+        width: root.slot;
+        height: 90px;
+        accessible-role: list-item;
+        accessible-label: bar.caption;
+
+        Rectangle {
+            width: min(44px, parent.width * 0.72);
+            x: (parent.width - self.width) / 2;
+            y: 64px - self.height;
+            height: bar.steps * 1px;
+            background: root.hovered == index ? Theme.text : bar.today ? Theme.accent-bright : Theme.accent;
+            border-radius: min(3px, self.height / 2);
+        }
+        if bar.today: Rectangle {
+            y: 66px;
+            width: min(44px, parent.width * 0.85);
+            x: (parent.width - self.width) / 2;
+            height: 2px;
+            background: Theme.accent-bright;
+        }
+        if bar.tick != "": Text {
+            // Centre interior labels. Keep the first and last inside the plot.
+            width: self.preferred-width;
+            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.room - index * root.slot - self.width);
+            y: 71px;
+            text: bar.tick;
+            color: bar.today ? Theme.text : Theme.muted;
+            font-size: 12px;
+            accessible-role: none;
+        }
+    }
+    pointer-area := TouchArea {
+        x: Theme.page-pad;
+        y: root.top;
+        width: root.room;
+        height: 90px;
+        accessible-role: none;
+    }
+}

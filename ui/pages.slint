@@ -2,6 +2,7 @@
 
 import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { HabitPanel } from "habits.slint";
 import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
@@ -1286,6 +1287,21 @@ export component StackPage inherits Rectangle {
                 }
                 Rectangle {
                     horizontal-stretch: 1;
+                }
+            }
+
+            for chart in View.stats-habits: HabitPanel {
+                chart: chart;
+            }
+            if View.stats-habits-note != "": HorizontalLayout {
+                padding-left: Theme.page-pad;
+                padding-right: Theme.page-pad;
+                padding-bottom: 8px;
+                Text {
+                    text: View.stats-habits-note;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
             }
 

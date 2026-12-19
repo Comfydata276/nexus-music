@@ -40,7 +40,7 @@ pub(in crate::pages) fn project(
     let view = lookback::project_stats(period, data, &candidates, calendar);
     let blank = blank(period, view.first_ms);
     if !view.empty.is_empty() {
-        return PageData { empty: view.empty, ..blank };
+        return PageData { empty: view.empty, stats_habits_note: view.habits_note, ..blank };
     }
 
     let artist_cover = |id: Option<&str>| -> String {
@@ -137,6 +137,8 @@ pub(in crate::pages) fn project(
 
     PageData {
         stats: view.figures,
+        stats_habits: view.habits,
+        stats_habits_note: view.habits_note,
         stats_note,
         stats_first_lead,
         stats_first_title,

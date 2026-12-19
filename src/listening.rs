@@ -131,11 +131,18 @@ impl Read {
     }
 
     fn input(&self) -> Option<crate::pages::StatsInput<'_>> {
-        self.data.as_ref().map(|data| crate::pages::StatsInput { data, calendar: None })
+        let data = self.data.as_ref()?;
+        let calendar = self.key.lookback_query.zip(self.key.today).map(|(query, today)| {
+            events::habits::Calendar { query, today, month: self.month.as_deref() }
+        });
+        Some(crate::pages::StatsInput { data, calendar })
     }
 
-    fn browse_month(&mut self, _token: String) -> Vec<events::habits::HabitChart> {
-        Vec::new()
+    // A presentation choice on the cached answer, independent of the worker and change mark.
+    fn browse_month(&mut self, token: String) -> Vec<events::habits::HabitChart> {
+        self.month = Some(token);
+        let Some(input) = self.input() else { return Vec::new() };
+        events::habits::project(self.key.period, input.data, input.calendar).0
     }
 
     fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
@@ -154,6 +161,20 @@ thread_local! {
 }
 
 pub(crate) fn install(window: &ui::MainWindow) {
+    window.global::<ui::View>().on_stats_month(|token| {
+        with(|ctl| {
+            let Some(Route::Stats(period)) = ctl.current_route() else { return };
+            if HELD.get() { return; }
+            let current = calls::current();
+            let charts = READ.with_borrow_mut(|read| {
+                let read = read.as_mut().filter(|r| r.key.period == period && read_is_current(r.key, current))?;
+                Some(read.browse_month(token.to_string()))
+            });
+            if let Some(charts) = charts {
+                ctl.replace_stats_charts(charts);
+            }
+        });
+    });
     let pane = window.global::<ui::Listening>();
     pane.set_delete_label(stats::DELETE_HISTORY.into());
     pane.on_show_recording(|| with(|ctl| {

@@ -22,6 +22,7 @@ use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
 mod asked_for;
+mod habits;
 pub(crate) mod lyric_search;
 pub(crate) mod jam;
 pub(crate) mod likes;
@@ -4217,6 +4218,8 @@ impl Controller {
         } else {
             view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
         }
+        self.draw_stats_charts(&data.stats_habits);
+        view.set_stats_habits_note(data.stats_habits_note.as_str().into());
         view.set_stats_note(data.stats_note.as_str().into());
         view.set_stats_first_lead(data.stats_first_lead.as_str().into());
         view.set_stats_first_title(data.stats_first_title.as_str().into());
