@@ -3454,7 +3454,8 @@ impl Controller {
             self.ui.global::<ui::App>().set_playing_source(source.into());
             self.ui.global::<ui::View>().set_playing_here(this_list);
             let host_song = if remote { self.link_host_song() } else { None };
-            row_to_mark(this_list, remote, pb.current_origin(), host_song.as_deref(), &self.page.borrow().songs)
+            let taken = taken_song(remote, pb.link_source.is_some(), pb.current_origin(), pb.current().map(|song| song.id.as_str()));
+            row_to_mark(this_list, remote || taken.is_some(), pb.current_origin(), host_song.as_deref().or(taken), &self.page.borrow().songs)
         };
         for row in 0..self.tracks_model.row_count() {
             let Some(mut track) = self.tracks_model.row_data(row) else { continue };
@@ -3649,6 +3650,14 @@ fn level_gain(settings: &Settings, song: &Song, album_run: bool) -> f32 {
     gain.min(headroom / peak)
 }
 
+/// MARK 2b: the song `current` of a queue taken from another device (`taken_list`: the list it
+/// came with), to be found on that list's page by id as the host's is. Such a queue has no
+/// place in the list (`origin`) for its songs; following a host (`remote`), the host's song
+/// decides instead.
+fn taken_song<'a>(remote: bool, taken_list: bool, origin: Option<usize>, current: Option<&'a str>) -> Option<&'a str> {
+    current.filter(|_| !remote && taken_list && origin.is_none())
+}
+
 /// Which song of the page's list `songs` is marked as playing (by its place in the list), if
 /// the page is the list playing (`this_list`). Playing here, it is the place the queue's song
 /// came from. Another device the host (`remote`), it is the host's song `host_song`, found by
@@ -3801,6 +3810,28 @@ mod tests {
         assert_eq!(row_to_mark(true, false, Some(3), None, &twice), Some(3), "playing here");
         assert_eq!(row_to_mark(true, false, Some(3), Some("A"), &twice), Some(3), "playing here");
         assert_eq!(row_to_mark(false, false, Some(1), None, &list), None, "playing here, another page");
+    }
+
+    /// MARK 2b: a queue taken from another device (its list named, no place in it known here)
+    /// is marked on that list's page by its song's id, when listed once, as the host's is. A song
+    /// listed twice is not marked, and stays so as the queue goes on: an adopted queue never
+    /// learns its places. A queue started here, or a song queued here by hand, is as before.
+    #[test]
+    fn a_taken_queues_song_is_marked_once_on_its_lists_page() {
+        fn mark(taken_list: bool, origin: Option<usize>, current: &str, songs: &[Song]) -> Option<usize> {
+            let found = taken_song(false, taken_list, origin, Some(current));
+            row_to_mark(true, found.is_some(), origin, found, songs)
+        }
+        let list: Vec<Song> = ["A", "B", "C"].into_iter().map(named).collect();
+        let twice: Vec<Song> = ["A", "B", "C", "B"].into_iter().map(named).collect();
+        assert_eq!(mark(true, None, "B", &list), Some(1), "marked at once");
+        assert_eq!(mark(true, None, "C", &list), Some(2), "moves on Next");
+        assert_eq!(mark(true, None, "B", &twice), None, "listed twice: no row");
+        assert_eq!(mark(true, None, "C", &twice), Some(2), "the others still are");
+        assert_eq!(mark(true, Some(3), "B", &twice), Some(3), "a place known here is kept");
+        assert_eq!(mark(false, Some(1), "B", &list), Some(1), "started here: its place");
+        assert_eq!(mark(false, None, "B", &list), None, "queued here by hand: as before");
+        assert_eq!(taken_song(true, true, None, Some("B")), None, "following a host: the host's song decides");
     }
 
     #[test]
