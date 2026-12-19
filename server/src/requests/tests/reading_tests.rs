@@ -301,7 +301,13 @@ fn release_reading(lidarr: &MockLidarr, each: Duration) {
 fn all_asked_for_held(lidarr: &MockLidarr, server: &TestServer, who: &Person, lines: u16) -> JobId {
     let import = begun(server.call(who, begin(1, import_of(1..=i64::from(lines)))));
     let reading = |look: &dyn Fn(&mut ReadingIn) -> bool| look(lock(&lidarr.state).reading_in.as_mut().unwrap());
-    within(40, "the first artist read in", || reading(&|state| state.artist(101).albums[0].listed));
+    within(40, "the first artist read in", || {
+        reading(&|state| {
+            state.go_on();
+            state.artist(101).albums[0].listed
+                && !state.line.iter().any(|(number, _)| *number == 101)
+        })
+    });
     reading(&|state| { state.hold = true; state.go_on(); true });
     within(60, "every artist asked for", || in_batch(server, who, import).iter().all(|line| matches!(line, BatchLineProgress::Asked { .. })));
     import
