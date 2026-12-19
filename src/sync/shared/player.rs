@@ -75,6 +75,9 @@ impl Controller {
         player.dirty.set(false);
         player.last_queue.set(None);
         player.settle.stop();
+        // The last save's mark goes with the queue: a queue shared again later saves as usual.
+        // A quit already waiting keeps its own copy of the mark, so its wait is unchanged.
+        player.last.borrow_mut().take();
         self.clear_shared_queue_network();
     }
 
