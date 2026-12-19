@@ -34,7 +34,7 @@ pub(in crate::pages) fn project(period: usize, data: &StatsData, library: Option
         albums: &album_candidates,
         playlists: &playlist_candidates,
     };
-    let view = lookback::project_stats(period, data, &candidates);
+    let view = lookback::project_stats(period, data, &candidates, None);
     let blank = blank(period, view.first_ms);
     if !view.empty.is_empty() {
         return PageData { empty: view.empty, ..blank };

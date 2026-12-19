@@ -14,6 +14,7 @@ use super::account::{self, AccountId, DeviceId, Reply, ReplyResult, RequestHead}
 use super::proto::{BackendId, Version};
 use super::wire::{self, BadMessage, Fields, WireBody};
 pub mod continuation;
+pub mod habits;
 pub mod held;
 pub mod lookback;
 pub mod plays;

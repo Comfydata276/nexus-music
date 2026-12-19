@@ -1106,6 +1106,8 @@ pub struct StatsView {
     pub about: String,
     pub notice: String,
     pub sections: Vec<StatsSection>,
+    pub habits: Vec<super::habits::HabitChart>,
+    pub habits_note: String,
 }
 
 fn album_subtitle(count: u64, artist: &str) -> String {
@@ -1235,7 +1237,10 @@ fn build_sections<'a>(
 }
 
 /// Project [`StatsData`] and app-supplied [`LibraryCandidates`] into final display values.
-pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandidates<'_>) -> StatsView {
+pub fn project_stats(
+    period: usize, data: &StatsData, candidates: &LibraryCandidates<'_>, calendar: Option<super::habits::Calendar<'_>>,
+) -> StatsView {
+    let (habits, habits_note) = super::habits::project(period, data, calendar);
     match data {
         StatsData::Overview(ov) => {
             if ov.starts == 0 {
@@ -1248,6 +1253,8 @@ pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandid
                     about: String::new(),
                     notice: String::new(),
                     sections: Vec::new(),
+                    habits,
+                    habits_note,
                 };
             }
             let sections = build_sections(
@@ -1267,6 +1274,8 @@ pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandid
                 about: super::stats::ABOUT.to_owned(),
                 notice: if ov.partial { super::stats::partial() } else { String::new() },
                 sections,
+                habits,
+                habits_note,
             }
         }
         StatsData::Lookback { answer, first_heard } => {
@@ -1280,6 +1289,8 @@ pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandid
                     about: String::new(),
                     notice: String::new(),
                     sections: Vec::new(),
+                    habits,
+                    habits_note,
                 };
             }
             let sections = build_sections(
@@ -1299,6 +1310,8 @@ pub fn project_stats(period: usize, data: &StatsData, candidates: &LibraryCandid
                 about: super::stats::ABOUT_WITH_FIRST_SONG.to_owned(),
                 notice: String::new(),
                 sections,
+                habits,
+                habits_note,
             }
         }
     }
@@ -2790,7 +2803,7 @@ mod tests {
         ];
         let candidates = LibraryCandidates { artists: &artists, albums: &albums, playlists: &playlists };
 
-        let view = project_stats(2, &StatsData::Lookback { answer: Box::new(lb), first_heard: Some(first) }, &candidates);
+        let view = project_stats(2, &StatsData::Lookback { answer: Box::new(lb), first_heard: Some(first) }, &candidates, None);
         assert_eq!(view.figures.len(), 6);
         assert_eq!(view.about, super::super::stats::ABOUT_WITH_FIRST_SONG);
         assert_eq!(view.first_song.as_ref().unwrap().time, ", Tue 1 Dec, about 7:42 am");
@@ -2825,7 +2838,7 @@ mod tests {
 
         // Legacy Overview keeps original ABOUT, 4 figures, no first_song, and partial notice.
         let ov = super::super::stats::Overview { starts: 1, partial: true, ..Default::default() };
-        let ov_view = project_stats(0, &StatsData::Overview(ov), &LibraryCandidates::default());
+        let ov_view = project_stats(0, &StatsData::Overview(ov), &LibraryCandidates::default(), None);
         assert_eq!(ov_view.figures.len(), 4);
         assert_eq!(ov_view.about, super::super::stats::ABOUT);
         assert_eq!(ov_view.notice, super::super::stats::partial());
