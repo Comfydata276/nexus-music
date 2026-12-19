@@ -779,7 +779,7 @@ fn unanswered() -> (Rig, u64) {
 fn row(rig: &Rig) -> RecapRow {
     let view = rig.view();
     assert_eq!(view.row, view.row(), "one row");
-    view.row
+    view.row.expect("an old server's row")
 }
 
 /// Rule 1: "wanted" asks the notice's state at most once per 15 s of the last ask, never
@@ -833,7 +833,7 @@ fn accepted_on_another_device_shows_within_one_ask_of_the_row_coming_into_view()
     rig.after(300, answered(ask, recap_notice(ev::recap::NOTICE_VERSION, 1)));
     let view = rig.view();
     assert!(view.confirmed && view.notice.is_none());
-    assert_eq!((view.row, view.row.words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
+    assert_eq!((view.row.unwrap(), view.row.unwrap().words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
 }
 
 /// Rule 2: "checking" always ends, in core's words: no answer, any answer core cannot use,
@@ -860,8 +860,8 @@ fn checking_ends_in_cores_words_for_each_way_the_first_check_can_end() {
     endings.push(("no answer".to_owned(), rig));
     for (case, mut rig) in endings {
         let view = rig.view();
-        assert_eq!((view.row, view.row.words()), (RecapRow::Unreached, words::RECAP_ROW_UNREACHED), "{case}: {view:?}");
-        assert!(!view.row.readable() && !view.confirmed && view.notice.is_none(), "{case}");
+        assert_eq!((view.row.unwrap(), view.row.unwrap().words()), (RecapRow::Unreached, words::RECAP_ROW_UNREACHED), "{case}: {view:?}");
+        assert!(!view.row.unwrap().readable() && !view.confirmed && view.notice.is_none(), "{case}");
         // Re-asked the next time the row comes into view (15 s after the last ask): the
         // notice's state, or the server's own check first if its yes went with the answer.
         let out = rig.after(RECAP_WANTED_MS, wanted());
@@ -915,7 +915,7 @@ fn an_unusable_answer_leaves_the_rows_state_as_it_was() {
         let ask = check(&rig.after(0, wanted()));
         rig.after(300, answered(ask, notice_for(ev::recap::NOTICE_VERSION, account(), 2)));
         let view = rig.view();
-        assert!(!view.confirmed && view.row != RecapRow::Accepted, "a later life's yes, known {known}: {view:?}");
+        assert!(!view.confirmed && view.row != Some(RecapRow::Accepted), "a later life's yes, known {known}: {view:?}");
         // And by no answer at all.
         let mut rig = offered(known);
         let before = rig.view().row;
@@ -1425,11 +1425,11 @@ fn a_reask_answered_after_sign_out_or_for_another_account_changes_nothing() {
         pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
     }
     let before = rig.view();
-    assert_eq!((before.account.account, before.row), (other_account(), RecapRow::Offered));
+    assert_eq!((before.account.account, before.row), (other_account(), Some(RecapRow::Offered)));
     rig.client.take_recap_journal();
     rig.after(500, answered(reask, notice_for(ev::recap::NOTICE_VERSION, account(), 1)));
     let after = rig.view();
-    assert_eq!((after.account.account, after.row, after.confirmed), (other_account(), RecapRow::Offered, false));
+    assert_eq!((after.account.account, after.row, after.confirmed), (other_account(), Some(RecapRow::Offered), false));
     assert!(rig.client.take_recap_journal().is_empty(), "nothing recorded for either account");
 }
 
@@ -1491,7 +1491,7 @@ fn a_reask_out_while_accept_is_pressed_never_undoes_the_press() {
     assert_eq!(row(&rig), RecapRow::Accepted);
     rig.after(300, answered(reask, recap_notice(0, 1)));
     let view = rig.view();
-    assert_eq!((view.row, view.confirmed), (RecapRow::Accepted, true), "the older reading never undoes the press");
+    assert_eq!((view.row, view.confirmed), (Some(RecapRow::Accepted), true), "the older reading never undoes the press");
 }
 
 /// Hostile order: the server unreachable while the row stays in view. Asked no faster than
@@ -1533,5 +1533,5 @@ fn accepted_on_another_device_shows_within_15_s_while_the_row_stays_in_view() {
     assert_eq!(notice_times(&went).len(), 1, "{went:?}");
     assert!(notice_times(&went)[0] <= accepted_elsewhere + RECAP_WANTED_MS);
     let view = rig.view();
-    assert_eq!((view.row, view.row.words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
+    assert_eq!((view.row.unwrap(), view.row.unwrap().words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
 }

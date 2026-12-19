@@ -2924,18 +2924,26 @@ mod recap_choice {
         use super::*;
         use nexus_core::nexus::account::NexusOrigin;
         use nexus_core::nexus::client::{
-            AnswerBody, App, Ask, Client, Do, Given, Happened, JournalDo, Kept, Look, Method, Press, Random,
-            RecapChoiceView, RecapInput, RecapJournalDo, RecapPress, Typed,
+            AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Given, Happened, How, JournalDo, Keep, Kept, Look, Method,
+            Press, Random, RecapChoiceView, RecapInput, RecapJournalDo, RecapPress, Saved, Typed,
         };
-        use nexus_core::nexus::events::recap::{self as form, RecapForm, Recording, RecordingForm, Switch};
+        use nexus_core::nexus::events::recap::{self as form, OffMarker, OnDisk, Recording, RecordingForm, Switch, SwitchedOff};
 
         const ADDRESS: &str = "nexus.example.org";
 
-        /// One device running core, and what its journals hold not yet settled.
+        /// One device running core, and what its journals hold not yet settled. What decides the
+        /// form is kept on disk in `dir`, as the apps keep it (the switch file, the off marker,
+        /// and a recap journal file of the life once one is written), so a restart reads it back.
         struct Device<'a> {
             fixture: &'a Fixture,
             client: Client,
-            switch: Option<Switch>,
+            dir: PathBuf,
+            /// What signing in left, kept for a restart.
+            saved: Option<Saved>,
+            secret: Option<DeviceKey>,
+            /// Calls reach the server; when false every call fails with no connection opened.
+            connected: bool,
+            life: u64,
             legacy: Vec<Placed>,
             recap: Vec<form::Row>,
             /// Every path core called, in order, with the choice it carried.
@@ -2960,14 +2968,58 @@ mod recap_choice {
                 let mut client = Client::default();
                 let line = 1_000_000;
                 let start = client.start_with_line_at(app, Kept::default(), line, &given()).things;
-                let mut device = Device { fixture, client, switch: None, legacy: Vec::new(), recap: Vec::new(), called: Vec::new(), next: 1, line };
+                let dir = fixture.root.join(format!("device-{}", now_ms()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut device = Device {
+                    fixture, client, dir, saved: None, secret: None, connected: true, life: 0,
+                    legacy: Vec::new(), recap: Vec::new(), called: Vec::new(), next: 1, line,
+                };
                 device.drive(start);
                 device.happen(Happened::Recap(RecapInput::Enable));
                 device.happen(Happened::Pressed(Press::SignIn {
                     address: ADDRESS.into(), email: EMAIL.into(), password: Typed::new(PASSWORD), look: Look::default(),
                 }));
                 assert!(device.client.app_session().is_some(), "signed in through core: {:?}", device.called);
+                device.life = device.client.recap_status().expect("recap recording enabled").life;
                 device
+            }
+
+            /// The app closed and started again with what it kept; `connected` says whether
+            /// its calls reach the server in the new run.
+            fn restart(&mut self, connected: bool) {
+                let app = App { version: Version::parse("0.41.0").unwrap(), kind: DeviceKind::Pc, device_name: Name::new("Test PC").unwrap() };
+                let kept = Kept { saved: self.saved.take(), device_secret: self.secret.take(), ..Kept::default() };
+                assert!(kept.saved.is_some(), "the sign-in was kept");
+                self.client = Client::default();
+                self.connected = connected;
+                self.line += 60_000;
+                let start = self.client.start_with_line_at(app, kept, self.line, &given()).things;
+                self.drive(start);
+                self.happen(Happened::Recap(RecapInput::Enable));
+            }
+
+            /// The switch file, the off marker and the recap file of the life, as on disk.
+            fn on_disk(&self) -> OnDisk {
+                let read = |name: &str| std::fs::read(self.dir.join(name)).ok();
+                let switch = read(form::SWITCH_FILE).and_then(|bytes| serde_json::from_slice::<Switch>(&bytes).ok());
+                let off = match read(form::OFF_FILE) {
+                    None => OffMarker::Absent,
+                    Some(bytes) => serde_json::from_slice::<SwitchedOff>(&bytes).map_or(OffMarker::Unreadable, OffMarker::Kept),
+                };
+                OnDisk { switch, off, recap_file_of_life: self.dir.join(format!("recap-{}.journal", self.life)).exists() }
+            }
+
+            /// Core's SwitchOn / SwitchOff, kept on disk in the order both apps keep it.
+            fn switch(&self, life: u64, on: bool) {
+                let (switch, off) = (self.dir.join(form::SWITCH_FILE), self.dir.join(form::OFF_FILE));
+                let marker = serde_json::to_vec(&serde_json::json!({ "life": life })).unwrap();
+                if on {
+                    std::fs::write(&switch, &marker).unwrap();
+                    let _ = std::fs::remove_file(&off);
+                } else {
+                    std::fs::write(&off, &marker).unwrap();
+                    let _ = std::fs::remove_file(&switch);
+                }
             }
 
             fn happen(&mut self, event: Happened) {
@@ -2991,9 +3043,15 @@ mod recap_choice {
                         match thing {
                             Do::Ask(ask) => {
                                 if !self.client.waits_for(ask.id) { continue; }
+                                if !self.connected {
+                                    next.push(Happened::Failed { ask: ask.id, failure: Failure { how: How::Connect, inside: None, permission: None } });
+                                    continue;
+                                }
                                 let (status, body) = self.call(&ask);
                                 next.push(Happened::Answered { ask: ask.id, status, body: AnswerBody::new(body) });
                             }
+                            Do::Keep(Keep::Saved(saved)) => self.saved = Some(saved),
+                            Do::Keep(Keep::DeviceSecret(secret)) => self.secret = Some(secret),
                             Do::Journal(JournalDo::ReadEvents { read, account, life, from_sequence, .. }) => {
                                 let events = self.legacy.iter().filter(|row| row.sequence() >= from_sequence).cloned().collect();
                                 next.push(Happened::EventsRead { read, account, life, events });
@@ -3013,6 +3071,8 @@ mod recap_choice {
                             RecapJournalDo::Taken { ids, .. } | RecapJournalDo::Refused { ids, .. } => {
                                 self.recap.retain(|row| !ids.contains(&row.id()));
                             }
+                            RecapJournalDo::SwitchOn { life, .. } => self.switch(life, true),
+                            RecapJournalDo::SwitchOff { life, .. } => self.switch(life, false),
                             _ => {}
                         }
                     }
@@ -3045,6 +3105,11 @@ mod recap_choice {
                 response(socket)
             }
 
+            /// Whether core's status says the recap form (the server's last yes in this run).
+            fn recorded(&self) -> bool {
+                self.client.recap_status().is_some_and(|status| status.confirmed)
+            }
+
             fn view(&self) -> RecapChoiceView {
                 self.client.recap_choice().expect("a server that takes choices")
             }
@@ -3071,15 +3136,19 @@ mod recap_choice {
             fn record(&mut self) -> (u64, bool) {
                 let n = self.next;
                 self.next += 1;
-                let status = self.client.recap_status().expect("recap recording enabled");
-                let state = self.client.recap_choice().map_or(RecapForm::AsKept, |view| view.form);
-                let decided = form::recording_form_now(status.life, self.switch, status.confirmed, state);
-                if decided.remove_switch { self.switch = None; }
-                let in_recap = match decided.form {
+                // With no connection there is no status: nothing is confirmed.
+                let confirmed = self.client.recap_status().is_some_and(|status| status.confirmed);
+                let in_recap = match form::recap_form(self.life, self.on_disk(), confirmed) {
                     RecordingForm::Legacy => false,
-                    RecordingForm::InstallSwitch(switch) => { self.switch = Some(switch); true }
+                    RecordingForm::InstallSwitch(switch) => {
+                        std::fs::write(self.dir.join(form::SWITCH_FILE), serde_json::to_vec(&switch).unwrap()).unwrap();
+                        true
+                    }
                     RecordingForm::Recap => true,
                 };
+                if in_recap {
+                    std::fs::write(self.dir.join(format!("recap-{}.journal", self.life)), b"").unwrap();
+                }
                 let placed = start(n, now_ms(), 0);
                 if in_recap {
                     self.recap.push(form::Row::read(&placed.line().unwrap()).unwrap());
@@ -3123,14 +3192,14 @@ mod recap_choice {
             let fixture = server("a2-core-ok");
             let mut device = Device::signed_in(&fixture);
             let view = device.view();
-            assert_eq!((view.recording, view.notice_wanted, view.form), (Some(Recording::NotTold), true, RecapForm::Old));
+            assert_eq!((view.recording, view.notice_wanted, device.recorded()), (Some(Recording::NotTold), true, false));
             assert!(!device.called.iter().any(|(path, _)| path.ends_with("/recap/notice")), "the old notice is not read");
             let (before, in_recap) = device.play();
             assert!(!in_recap, "nothing in the recap form before OK");
             device.press(RecapPress::Ok);
             assert_eq!(device.chosen(), ["shown"]);
             let view = device.view();
-            assert_eq!((view.recording, view.notice_wanted, view.form, view.line), (Some(Recording::On), false, RecapForm::Recap, None));
+            assert_eq!((view.recording, view.notice_wanted, device.recorded(), view.line), (Some(Recording::On), false, true, None));
             let (after, in_recap) = device.play();
             assert!(in_recap, "a play after OK goes in the recap form");
             assert!(device.all_settled(), "both plays taken");
@@ -3149,10 +3218,10 @@ mod recap_choice {
             device.press(RecapPress::SwitchOff);
             assert_eq!(device.chosen(), ["off"]);
             let view = device.view();
-            assert_eq!((view.recording, view.notice_wanted, view.switch_on, view.form, view.comparisons),
-                (Some(Recording::Off), false, Some(false), RecapForm::Old, None));
+            assert_eq!((view.recording, view.notice_wanted, view.switch_on, device.recorded(), view.comparisons),
+                (Some(Recording::Off), false, Some(false), false, None));
             let (n, in_recap) = device.play();
-            assert!(!in_recap && device.switch.is_none());
+            assert!(!in_recap && device.on_disk().switch.is_none());
             assert!(device.all_settled());
             assert_eq!((stored(&fixture, n).0, stored(&fixture, n).1), (false, false), "the old form only");
             assert_eq!(count(&fixture, "listening_events"), 1);
@@ -3166,15 +3235,15 @@ mod recap_choice {
             let mut device = Device::signed_in(&fixture);
             device.press(RecapPress::Ok);
             let (first, in_recap) = device.play();
-            assert!(in_recap && device.switch.is_some());
+            assert!(in_recap && device.on_disk().switch.is_some());
             device.press(RecapPress::SwitchOff);
             assert_eq!(device.view().switch_on, Some(false));
             let (second, in_recap) = device.play();
-            assert!(!in_recap && device.switch.is_none(), "off: the old form, the switch removed");
+            assert!(!in_recap && device.on_disk().switch.is_none(), "off: the old form, the switch removed");
             device.press(RecapPress::SwitchOn);
             assert_eq!((device.view().switch_on, device.view().recording), (Some(true), Some(Recording::On)));
             let (third, in_recap) = device.play();
-            assert!(in_recap && device.switch.is_some());
+            assert!(in_recap && device.on_disk().switch.is_some());
             assert_eq!(device.chosen(), ["shown", "off", "on"]);
             assert!(device.all_settled(), "nothing left to send");
             assert_eq!((stored(&fixture, first).0, stored(&fixture, second).0, stored(&fixture, third).0), (true, false, true));
@@ -3199,7 +3268,7 @@ mod recap_choice {
             assert_eq!((stored(&fixture, inside).0, stored(&fixture, inside).1), (false, false), "stored short, as the old form");
             assert!(stored(&fixture, before).0);
             device.after(20_000, Happened::Recap(RecapInput::Wanted));
-            assert_eq!((device.view().switch_on, device.view().form), (Some(false), RecapForm::Old), "learnt at the next read");
+            assert_eq!((device.view().switch_on, device.recorded()), (Some(false), false), "learnt at the next read");
         }
 
         /// Switched off with a play of the recap form still waiting (recorded while on, not yet
@@ -3213,13 +3282,50 @@ mod recap_choice {
             let (waiting, in_recap) = device.record();
             assert!(in_recap);
             device.press(RecapPress::SwitchOff);
-            assert_eq!(device.view().form, RecapForm::Old);
+            assert_eq!(device.recorded(), false);
             device.tell_waiting();
             assert!(device.all_settled(), "sent while off, nothing left");
             assert!(stored(&fixture, waiting).0, "recorded while on: kept whole");
             let (after, in_recap) = device.play();
             assert!(!in_recap && device.all_settled());
             assert!(!stored(&fixture, after).0);
+        }
+
+        /// Round 2, must fix 1, against the real server with the switch kept on disk: on, a
+        /// play, then switched off with no play after it. The next run has no connection: its
+        /// play goes in the old form (the off marker wins over the recap file of the life on
+        /// disk). Connected again, the state is read and nothing of the recap form is sent for
+        /// it; it is kept in the old form only.
+        #[test]
+        fn core_switched_off_then_a_new_run_with_no_connection_records_the_old_form() {
+            let fixture = server("a2-core-restart");
+            let mut device = Device::signed_in(&fixture);
+            device.press(RecapPress::Ok);
+            let (first, in_recap) = device.play();
+            assert!(in_recap && device.on_disk().switch.is_some());
+            device.press(RecapPress::SwitchOff);
+            assert_eq!(device.view().switch_on, Some(false));
+            let disk = device.on_disk();
+            assert_eq!((disk.switch, disk.off, disk.recap_file_of_life), (None, OffMarker::Kept(SwitchedOff { life: device.life }), true),
+                "kept on disk at the answer, before any play");
+            device.restart(false);
+            assert!(device.client.recap_status().is_none_or(|status| !status.confirmed));
+            let (offline, in_recap) = device.record();
+            assert!(!in_recap, "no connection: the old form, as the disk says");
+            // Connected again: the app reports the change, and core checks the server again on
+            // its own schedule.
+            device.connected = true;
+            device.after(1_000, Happened::TransportChanged);
+            for _ in 0..20 {
+                if device.client.recap_choice().is_some_and(|view| view.recording.is_some()) { break; }
+                device.after(30_000, Happened::Wake);
+            }
+            assert_eq!(device.view().recording, Some(Recording::Off), "read again once connected: {:?}", device.called);
+            device.tell_waiting();
+            assert!(device.all_settled(), "nothing left to send");
+            assert!(stored(&fixture, first).0, "the play while on: kept whole");
+            assert_eq!((stored(&fixture, offline).0, stored(&fixture, offline).1), (false, false), "the play with no connection: the old form only");
+            assert_eq!(device.chosen(), ["shown", "off"], "nothing chosen by itself");
         }
 
         /// A server without the choice capability: core sends it nothing new, offers the old

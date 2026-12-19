@@ -1757,7 +1757,7 @@ fn show_recap(status: Option<RecapStatus>) {
         let app = ctl.ui.global::<ui::App>();
         let settings = ctl.ui.global::<ui::Settings>();
         settings.set_listening_history_full(status.as_ref().is_some_and(|status| status.account_full));
-        let row = status.as_ref().map(RecapStatus::row);
+        let row = status.as_ref().and_then(RecapStatus::row);
         RECAP_ROW.set(row);
         let shown = recap_row_shown(row);
         settings.set_recap_row(shown.words.into());
@@ -2448,7 +2448,7 @@ mod tests {
         let source = include_str!("signin.rs");
         let show = &source[source.find("fn show_recap(").unwrap()..];
         let show = &show[..show.find("\n}\n").unwrap()];
-        assert!(show.contains("let row = status.as_ref().map(RecapStatus::row);"));
+        assert!(show.contains("let row = status.as_ref().and_then(RecapStatus::row);"));
         assert!(show.contains("listening.set_recap_accepted(shown.accepted.into());"));
         assert!(show.contains("if shown.accepted.is_empty() && listening.get_page() == \"recap\" {"));
         assert!(!show.contains("set_recording_notice"), "the older notice keeps its own text");

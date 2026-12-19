@@ -714,7 +714,11 @@ impl Writer {
         }
         let mut current = self.current.take().ok_or_else(|| invalid(()))?;
         let result = (|| {
-            current.recap.choose(scope.life, true)?;
+            // A2: switched off (the off marker of the life): not recorded, and not retried.
+            if !current.recap.choose(scope.life, true)? {
+                action.parts.clear();
+                return Ok(());
+            }
             if action.claim_before_writing {
                 let id = action.parts[0].0;
                 if !current.recap.claim_action(scope.life, id)? {
@@ -820,6 +824,7 @@ impl Writer {
             pending: current.files.iter().map(|file| file.pending).sum(),
             from: current.first_waiting.iter().find_map(|first| *first).unwrap_or_default(),
             recap: false,
+            switched: false,
         })
     }
 
@@ -866,6 +871,16 @@ impl Writer {
                     && current.scope.account.backend == backend
                 {
                     current.recap = recap_lane::Lane::scan(&self.root, current.scope, false)?.0;
+                }
+            }
+            Update::RecapSwitch(scope, on) => {
+                // Core tells only the current life; a late one for an older life is not kept.
+                let directory = JournalDirectory::new(&self.root, scope.account);
+                if read_json::<u64>(&directory.life())?.is_some_and(|life| life > scope.life) { return Ok(()); }
+                if let Some(current) = self.current.as_mut().filter(|current| current.scope == scope) {
+                    current.recap.switch(scope.life, on)?;
+                } else {
+                    recap_lane::Lane::scan(&self.root, scope, false)?.0.switch(scope.life, on)?;
                 }
             }
             Update::ResendAll(backend) => {
@@ -1011,11 +1026,28 @@ struct QueuedChange {
     retry: Retry,
 }
 
+/// What the window is told is waiting for `visible`: the old journal's rows, then the recap
+/// journal's while it records this life.
+fn waiting_for(writer: &Writer, visible: Option<Scope>) -> Vec<Waiting> {
+    let mut found = Vec::new();
+    if let Some(legacy) = writer.waiting().filter(|waiting| Some(waiting.scope) == visible) {
+        let scope = legacy.scope;
+        found.push(legacy);
+        // Rows recorded while on still go after an off (A2): offered, not as switched.
+        if let Some(recap) = writer.current.as_ref().map(|current| current.recap.waiting(scope))
+            && (recap.switched || recap.pending > 0)
+        {
+            found.push(recap);
+        }
+    }
+    found
+}
+
 fn changes_overlap(first: &Update, second: &Update) -> bool {
     fn target(update: &Update) -> Option<([u8; 16], Option<u64>)> {
         match *update {
             Update::Settle(scope, ..) | Update::LifeMoved(scope)
-            | Update::RecapSettle(scope, ..) | Update::RecapLifeMoved(scope) =>
+            | Update::RecapSettle(scope, ..) | Update::RecapLifeMoved(scope) | Update::RecapSwitch(scope, _) =>
                 Some((scope.account.backend, Some(scope.account.number))),
             Update::ResendAll(backend) | Update::RecapResendAll(backend) => Some((backend, None)),
             Update::ScopeChanged(_) => None,
@@ -1220,15 +1252,7 @@ pub(super) fn run(
                 }
                 if let Ok(mut waiting) = current_waiting.lock() {
                     waiting.clear();
-                    if let Some(legacy) = writer.waiting().filter(|waiting| Some(waiting.scope) == visible) {
-                        let scope = legacy.scope;
-                        waiting.push_back(legacy);
-                        if let Some(current) = &writer.current
-                            && current.recap.switched(scope.life)
-                        {
-                            waiting.push_back(current.recap.waiting(scope));
-                        }
-                    }
+                    waiting.extend(waiting_for(writer, visible));
                 }
                 last_notice = Some(Instant::now());
             }
@@ -1910,6 +1934,125 @@ mod tests {
             assert_eq!(read(&root, scope, 1, 100, 1 << 20).len(), 2, "recorded the old way (locked: {unreadable})");
             assert!(recap_rows(&root, scope).is_empty(), "never the new form unconfirmed");
         }
+    }
+
+    /// A2 (round 2, must fix 1): core's SwitchOff is kept on disk at once (the off marker
+    /// written, then the switch removed). From then on nothing of the life goes in the recap
+    /// form: not an observation made before the off reached the writer, not a stale yes, and
+    /// not a later start, although a recap file of the life is still on disk. Only SwitchOn
+    /// lifts it.
+    #[test]
+    fn a_switch_off_is_kept_and_no_later_start_records_the_recap_form() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(46, 1, 1);
+        let dir = recap_lane::directory(&root, scope.account).0;
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(1))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "on: the recap form");
+        writer.update(&Update::RecapSwitch(scope, false)).unwrap();
+        assert!(!dir.join("switch.json").exists(), "the switch removed at the answer");
+        let off = serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("off.json")).unwrap()).unwrap();
+        assert_eq!(off["life"], 1, "the off marker kept for this life");
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        assert!(!dir.join("switch.json").exists(), "a stale yes does not put it back");
+        let mut like = ActionRows { at: now_ms(), local: Default::default(), claim_before_writing: false,
+            parts: VecDeque::from([(EventId::from_bytes([46; 16]), serde_json::json!({"kind":"like","target_kind":"song","target_id":"late"}))]),
+        };
+        writer.write_action(scope, &mut like).unwrap();
+        assert!(like.parts.is_empty(), "a like queued while on is not kept for a retry");
+        assert_eq!(recap_rows(&root, scope).len(), 1, "nothing more in the recap form, likes included");
+        drop(writer);
+        assert!(!recap_lane::has_switch(&root, scope), "the next start is told: not switched");
+        let mut next = Writer::open(root.clone()).unwrap();
+        next.handle(Message::Event(scope, recap_start(3))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "a later start: the old form, the recap file of the life notwithstanding");
+        let starts = read(&root, scope, 1, 100, 1 << 20).into_iter()
+            .filter(|row| matches!(row.record().kind(), Kind::Start { .. })).count();
+        assert_eq!(starts, 2, "both plays after the off kept the old way (beside the stop recovered for the first)");
+        next.update(&Update::RecapSwitch(scope, true)).unwrap();
+        assert!(dir.join("switch.json").exists() && !dir.join("off.json").exists(), "SwitchOn: the switch, then the marker gone");
+        next.handle(Message::Event(scope, recap_start(4))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 2, "on again: the recap form");
+    }
+
+    /// A2: a crash between writing the off marker and removing the switch leaves both: off
+    /// wins. An off marker that cannot be read counts as there (records less).
+    #[test]
+    fn a_crash_between_the_off_marker_and_the_switch_comes_out_off() {
+        for marker in [&b"{\"life\":1}"[..], b"{\"li"] {
+            let folder = Folder::new();
+            let root = folder.0.join("listening-journal");
+            let scope = scope(47, 1, 1);
+            let dir = recap_lane::directory(&root, scope.account).0;
+            let mut writer = Writer::open(root.clone()).unwrap();
+            writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+            writer.handle(Message::Event(scope, recap_start(1))).unwrap();
+            drop(writer);
+            fs::write(dir.join("off.json"), marker).unwrap();
+            assert!(dir.join("switch.json").exists());
+            assert!(!recap_lane::has_switch(&root, scope));
+            let mut next = Writer::open(root.clone()).unwrap();
+            next.handle(Message::Event(scope, recap_start(2))).unwrap();
+            assert_eq!(recap_rows(&root, scope).len(), 1, "the old form: {:?}", String::from_utf8_lossy(marker));
+        }
+    }
+
+    /// A2 (ruling 5): rows recorded while on still go after an off: the window is told they
+    /// wait, without being told the life records in the recap form.
+    #[test]
+    fn rows_recorded_while_on_are_still_offered_after_an_off() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(48, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::Event(scope, open(1))).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        let switched = |found: &[Waiting]| found.iter().map(|waiting| (waiting.recap, waiting.pending, waiting.switched)).collect::<Vec<_>>();
+        assert_eq!(switched(&waiting_for(&writer, Some(scope))), [(false, 1, false), (true, 1, true)]);
+        writer.update(&Update::RecapSwitch(scope, false)).unwrap();
+        assert_eq!(switched(&waiting_for(&writer, Some(scope))), [(false, 1, false), (true, 1, false)],
+            "still offered, and not as switched");
+    }
+
+    /// The recap rows a send would read now, as the reader reads them for core.
+    fn recap_read(root: &Path, scope: Scope) -> Vec<events::recap::Row> {
+        let (send, receive) = mpsc::channel();
+        crate::journal::reader::ReadJob::Recap(crate::journal::reader::RecapRead {
+            scope, from: 0, max_events: 500, max_bytes: 1 << 20,
+            answered: Box::new(move |rows| { let _ = send.send(rows); }),
+        }).run(root);
+        receive.recv().unwrap()
+    }
+
+    /// A2 (the lead's 20:26 check): recap rows journalled while on, the off marker written,
+    /// then the rows sent and answered (one taken, one refused): each is settled once, by id,
+    /// whatever the marker says, and nothing is read or offered again, nor after a restart.
+    #[test]
+    fn rows_sent_after_an_off_are_settled_once_and_never_sent_again() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(49, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::Event(scope, open(1))).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        writer.handle(Message::Event(scope, recap_start(3))).unwrap();
+        writer.update(&Update::RecapSwitch(scope, false)).unwrap();
+        let rows = recap_read(&root, scope);
+        assert_eq!(rows.len(), 2, "recorded while on: still sent after the off");
+        writer.update(&Update::RecapSettle(scope, vec![rows[0].id()], Settlement::Taken(now_ms()))).unwrap();
+        writer.update(&Update::RecapSettle(scope, vec![rows[1].id()], Settlement::Refused(now_ms()))).unwrap();
+        assert!(recap_read(&root, scope).is_empty(), "both settled: nothing to send again");
+        assert!(!waiting_for(&writer, Some(scope)).iter().any(|waiting| waiting.recap), "nothing offered");
+        drop(writer);
+        let mut next = Writer::open(root.clone()).unwrap();
+        assert!(next.activate_current_life(scope).unwrap());
+        assert!(recap_read(&root, scope).is_empty(), "after a restart too");
+        assert!(!waiting_for(&next, Some(scope)).iter().any(|waiting| waiting.recap), "nothing offered after a restart");
     }
 
     #[test]

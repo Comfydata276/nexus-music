@@ -3,7 +3,7 @@
 
 use super::machine::hidden;
 use super::*;
-use crate::nexus::events::recap::{self, Choice, NoticeRequest, NoticeStatus, RecapChoice, RecapForm, RecapState, Recording, ResultOfUpload, Row, Upload};
+use crate::nexus::events::recap::{self, Choice, NoticeRequest, NoticeStatus, RecapChoice, RecapState, Recording, ResultOfUpload, Row, Upload};
 
 #[derive(Debug)]
 pub enum RecapInput {
@@ -71,8 +71,6 @@ pub struct RecapChoiceView {
     pub life: u64,
     /// The state the server last answered, in this run; `None` until it answers.
     pub recording: Option<Recording>,
-    /// For the journal of this life: [`recap::recording_form_now`].
-    pub form: RecapForm,
     /// The one-time notice is to be on screen.
     pub notice_wanted: bool,
     /// A press's call is out: the notice's buttons and both switches take no press, and show
@@ -135,6 +133,16 @@ pub enum RecapJournalDo {
     LifeMoved { account: JournalAccount, life: u64, after: usize },
     /// Apply after this many ordinary effects, before persisting the session ending.
     ResendAll { #[serde(serialize_with = "hex_id")] backend_id: BackendId, after: usize },
+    /// A2: the server answered `accepted` or `on` for this life: write the switch file
+    /// ([`recap::SWITCH_FILE`], `{"life": life}`), then remove the off marker
+    /// ([`recap::OFF_FILE`]). Plays from then on go in the recap form.
+    SwitchOn { account: JournalAccount, life: u64 },
+    /// A2: the server answered `off` or `not_told` for this life, or a Switch off is going to
+    /// it: write the off marker ([`recap::OFF_FILE`], `{"life": life}`), then remove the switch
+    /// file. From then on, this run and every later start, plays of this life go in the old
+    /// form until a [`RecapJournalDo::SwitchOn`]. Rows already in the recap journal are still
+    /// sent (core reads them).
+    SwitchOff { account: JournalAccount, life: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -157,9 +165,13 @@ pub struct RecapStatus {
     /// [`words::RECAP_STRANGER`], [`words::RECAP_TOO_OLD`], [`words::RECAP_NOT_SENT`]);
     /// `None` for nothing.
     pub words: Option<&'static str>,
-    /// What the one Settings row leading to the notice says (C54).
-    pub row: RecapRow,
-    /// Its words, [`RecapRow::words`], for an app that shows core's own.
+    /// What the one Settings row leading to the notice says (C54). A2: absent at a server
+    /// that takes choices (the row is not drawn there: [`Client::recap_choice`] is).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<RecapRow>,
+    /// Its words, [`RecapRow::words`], for an app that shows core's own; empty when `row` is
+    /// absent.
+    #[serde(skip_serializing_if = "str::is_empty")]
     pub row_words: &'static str,
 }
 
@@ -211,7 +223,7 @@ impl RecapRow {
 }
 
 impl RecapStatus {
-    pub fn row(&self) -> RecapRow {
+    pub fn row(&self) -> Option<RecapRow> {
         self.row
     }
 }
@@ -329,8 +341,15 @@ pub(super) struct RecapSending {
     pressed: Option<(AppScope, Choice)>,
     /// A2: moved on by every press that ends: a read asked before it is not taken (asked again).
     choice_serial: u64,
-    /// A2: the last press for this session was not saved: its line shows until the next press.
+    /// A2: the last press for this session was not saved: its line shows until the next press
+    /// or the next read answered.
     not_saved: Option<AppScope>,
+    /// A2: a press for this session ended without its answer (cut, timed out, unreadable,
+    /// dropped): it may have been done, so the view stays working until a read answers.
+    confirming: Option<(AppScope, Choice)>,
+    /// A2: what the journal was last told for this session, in this run: `true` after
+    /// [`RecapJournalDo::SwitchOn`], `false` after [`RecapJournalDo::SwitchOff`].
+    said: Option<(AppScope, bool)>,
     /// A2: the notice was closed in this run without OK or Switch off.
     put_off: Option<AppScope>,
 }
@@ -427,6 +446,21 @@ impl Client {
     }
 
     pub fn recap_status(&self) -> Option<RecapStatus> {
+        let mut status = self.recap_status_all()?;
+        // A2: the old row is not drawn at a server that takes choices: the view is.
+        if self.live.as_ref().is_some_and(|live| live.recap.choosing) {
+            status.row = None;
+            status.row_words = "";
+        }
+        Some(status)
+    }
+
+    /// The old Settings row's state, also where no row is drawn (A2: the view's not-known line).
+    fn recap_row(&self) -> RecapRow {
+        self.recap_status_all().and_then(|status| status.row).unwrap_or(RecapRow::Unreached)
+    }
+
+    pub(super) fn recap_status_all(&self) -> Option<RecapStatus> {
         let live = self.live.as_ref().filter(|live| live.recap.enabled)?;
         let scope = self.app_session()?.scope;
         let origin = self.active_origin()?;
@@ -472,7 +506,7 @@ impl Client {
             account_full: current.is_some_and(|status| status.account_full),
             unreachable: notice.is_some() && unreachable,
             words: notice.and_then(|_| if accepting { Some(words::RECAP_ACCEPTING) } else { unsent.map(Unsent::words) }),
-            row,
+            row: Some(row),
             row_words: row.words(),
         })
     }
@@ -583,7 +617,7 @@ impl Client {
         }
         self.expire_ungranted_accept();
         self.settle_accept_out();
-        self.settle_press_out();
+        self.settle_press_out(out);
         self.keep_held_accept(out);
         self.reask_in_view(out);
         let Some((scope, epoch)) = self.recap_authority() else { return; };
@@ -1063,6 +1097,7 @@ impl Client {
                         state.recording = Recording::NotTold;
                     }
                     live.recap.checked = None;
+                    tell_journal(live, scope, false);
                 }
             }
             ResultOfUpload::AccountFull | ResultOfUpload::DataFull => {
@@ -1120,17 +1155,14 @@ impl Client {
             account: status.account,
             life: status.life,
             recording,
-            form: match recording {
-                None => RecapForm::AsKept,
-                Some(Recording::Accepted | Recording::On) => RecapForm::Recap,
-                Some(Recording::Off | Recording::NotTold) => RecapForm::Old,
-            },
             notice_wanted: recording == Some(Recording::NotTold) && live.recap.put_off != Some(scope),
-            working: live.recap.pressed.is_some_and(|(owner, _)| owner == scope),
+            working: live.recap.pressed.is_some_and(|(owner, _)| owner == scope)
+                || live.recap.confirming.is_some_and(|(owner, _)| owner == scope),
             switch_on: recording.map(|_| recorded),
             comparisons: recorded.then_some(in_comparisons),
-            line: (live.recap.not_saved == Some(scope)).then_some(words::RECAP_NOT_SAVED),
-            unknown_line: recording.is_none().then_some(match status.row {
+            line: (live.recap.not_saved == Some(scope))
+                .then_some(if live.offline { words::RECAP_STATE_OFFLINE } else { words::RECAP_NOT_SAVED }),
+            unknown_line: recording.is_none().then_some(match self.recap_row() {
                 RecapRow::Checking => words::RECAP_STATE_CHECKING,
                 RecapRow::Offline => words::RECAP_STATE_OFFLINE,
                 row => row.words(),
@@ -1146,13 +1178,14 @@ impl Client {
     fn recap_press(&mut self, press: RecapPress, out: &mut Vec<Do>) {
         let Some(view) = self.recap_choice() else { return; };
         let Some(scope) = self.app_session().map(|session| session.scope) else { return; };
-        if view.working { return; }
+        // Closed also while a press is out: the notice stays put off for this run.
         if press == RecapPress::Closed {
             if view.notice_wanted && let Some(live) = self.live.as_mut() {
                 live.recap.put_off = Some(scope);
             }
             return;
         }
+        if view.working { return; }
         let Some(recording) = view.recording else { return; };
         let choice = match (press, recording) {
             (RecapPress::Ok, Recording::NotTold) => Choice::Shown,
@@ -1165,7 +1198,14 @@ impl Client {
         if let Some(live) = self.live.as_mut() {
             live.recap.not_saved = None;
         }
-        if self.ask_recap_choice(scope, choice, out) { return; }
+        if self.ask_recap_choice(scope, choice, out) {
+            // A switch-off is kept by the journal as it goes: a crash before its answer comes
+            // back leaves the old form (the answer, or the next read, says on if it was not done).
+            if choice == Choice::Off && let Some(live) = self.live.as_mut() {
+                tell_journal(live, scope, false);
+            }
+            return;
+        }
         if let Some(live) = self.live.as_mut() {
             live.recap.not_saved = Some(scope);
         }
@@ -1194,18 +1234,43 @@ impl Client {
     }
 
     /// A2: a press whose call is no longer out and was not answered here (failed, cut, dropped
-    /// at Offline or a change of session, refused its write) ends not saved: the line says so,
-    /// and the state is read again, since a call that went may have been done.
-    fn settle_press_out(&mut self) {
+    /// at Offline or a change of session, refused its write) may have been done: the view stays
+    /// working and the state is read again; the read's answer says whether it was saved. With
+    /// no read to be had (the server's yes not held), the state is not known.
+    fn settle_press_out(&mut self, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return; };
-        let Some((scope, choice)) = live.recap.pressed else { return; };
-        let out = live.waiting(|purpose| matches!(purpose, Purpose::RecapChoice { scope: asked, choice: Some(asked_for), .. }
-            if *asked == scope && *asked_for == choice));
-        if !out {
+        if let Some((scope, choice)) = live.recap.pressed {
+            let still_out = live.waiting(|purpose| matches!(purpose, Purpose::RecapChoice { scope: asked, choice: Some(asked_for), .. }
+                if *asked == scope && *asked_for == choice));
+            if !still_out {
+                live.recap.pressed = None;
+                live.recap.confirming = Some((scope, choice));
+                live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
+                live.recap.checked = None;
+            }
+        }
+        let Some((scope, _)) = live.recap.confirming else { return; };
+        // With the server's yes held, the read goes in this same step.
+        if self.recap_authority().is_some_and(|(current, _)| current == scope) { return; }
+        // A cut call took the server's yes: its check is asked, as a person waits (C32), and the
+        // read follows it. With neither out, whether the press was done is not known.
+        self.person_waiting(out);
+        let checking = self.recheck_in_flight();
+        let Some(live) = self.live.as_mut() else { return; };
+        let reading = live.waiting(|purpose| matches!(purpose, Purpose::RecapChoice { scope: asked, .. } if *asked == scope));
+        if !checking && !reading {
+            not_known_after_a_press(live, scope);
+        }
+    }
+
+    /// A2: a press whose call never reached the server (no connection was opened, or it could
+    /// not be made secure): nothing has changed, and the line says so at once.
+    pub(super) fn recap_press_not_sent(&mut self, scope: AppScope, choice: Choice) {
+        let Some(live) = self.live.as_mut() else { return; };
+        if live.recap.pressed == Some((scope, choice)) {
             live.recap.pressed = None;
             live.recap.not_saved = Some(scope);
             live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
-            live.recap.checked = None;
         }
     }
 
@@ -1242,22 +1307,31 @@ impl Client {
         };
         let Some(state) = state.filter(|_| !stale) else {
             if pressed {
-                live.recap.not_saved = Some(scope);
+                // It may have been done: read again before saying anything.
+                live.recap.confirming = choice.map(|choice| (scope, choice));
+            } else if !stale && live.recap.confirming.is_some_and(|(owner, _)| owner == scope) {
+                not_known_after_a_press(live, scope);
             }
             if pressed || stale {
                 live.recap.checked = None;
             }
             return;
         };
-        if pressed {
-            live.recap.not_saved = None;
-        }
+        // The line shows the last press's outcome until a read shows the state: after a press
+        // whose answer was lost, only if this read shows it was not done.
+        let confirmed = live.recap.confirming.take_if(|(owner, _)| *owner == scope);
+        live.recap.not_saved = match confirmed {
+            Some((_, asked)) if choice.is_none() && !done(asked, &state) => Some(scope),
+            _ => None,
+        };
         live.recap.status = Some((scope, NoticeStatus { version: state.version, account_full: state.account_full }));
         live.recap.held = false;
         live.recap.storage_held = false;
         live.recap.retry_at = None;
         let accepted = state.version >= recap::NOTICE_VERSION;
+        let records = matches!(state.recording, Recording::Accepted | Recording::On);
         live.recap.choice = Some((scope, state));
+        tell_journal(live, scope, records);
         if accepted {
             accepted_covers_notice(live, out);
         }
@@ -1292,6 +1366,36 @@ fn accepted_covers_notice(live: &mut Live, out: &mut Vec<Do>) {
             live.notice_seen.push(seen);
         }
         out.push(Do::Keep(Keep::Saved(saved.copy())));
+    }
+}
+
+/// A2: tells the journal of `scope` to record in the recap form from now on (`on`) or not,
+/// once per change in this run (each run tells it at its first answer).
+fn tell_journal(live: &mut Live, scope: AppScope, on: bool) {
+    if live.recap.said == Some((scope, on)) { return; }
+    live.recap.said = Some((scope, on));
+    let (account, life) = (JournalAccount { backend_id: scope.backend, account: scope.account }, scope.life);
+    live.recap.effects.push(if on { RecapJournalDo::SwitchOn { account, life } } else { RecapJournalDo::SwitchOff { account, life } });
+}
+
+/// A2: whether `state` shows `choice` done.
+fn done(choice: Choice, state: &RecapState) -> bool {
+    match choice {
+        Choice::Shown => matches!(state.recording, Recording::Accepted | Recording::On),
+        Choice::On => state.recording == Recording::On,
+        Choice::Off => state.recording == Recording::Off,
+        Choice::LeaveComparisons => !state.in_comparisons,
+        Choice::RejoinComparisons => state.in_comparisons,
+    }
+}
+
+/// A2: a press whose answer was lost and whose state could not be read: whether it was done
+/// is not known, so the state is not known (never "nothing has changed").
+fn not_known_after_a_press(live: &mut Live, scope: AppScope) {
+    live.recap.confirming = None;
+    live.recap.not_saved = None;
+    if live.recap.choice.as_ref().is_some_and(|(owner, _)| *owner == scope) {
+        live.recap.choice = None;
     }
 }
 

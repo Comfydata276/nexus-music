@@ -663,37 +663,69 @@ pub fn recording_form(life: u64, kept: Option<Switch>, confirmed: bool) -> Recor
     }
 }
 
-/// A2: what the account's last answered state means for the journal of this life, from
-/// [`crate::nexus::client::RecapChoiceView::form`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecapForm {
-    /// Nothing answered this run, or a server without [`CHOICE_CAPABILITY`]: as before A2, the
-    /// kept switch and the server's confirmation decide ([`recording_form`]).
-    AsKept,
-    /// The server answered `accepted` or `on`.
-    Recap,
-    /// The server answered `off` or `not_told`: the old form, and the kept switch of this life
-    /// is removed, so that the next start records the old way too until the server says on.
-    Old,
+/// A2: the switch file's name in the recap journal directory of one account.
+pub const SWITCH_FILE: &str = "switch.json";
+
+/// A2: the off marker's name, beside [`SWITCH_FILE`].
+pub const OFF_FILE: &str = "off.json";
+
+/// A2: the off marker, kept beside the switch file in the recap journal directory of one
+/// account (`off.json`, `{"life": n}`): the server answered `off` or `not_told` for this life.
+/// While it is there for a life, nothing of that life is recorded in the recap form, whatever
+/// the switch file, the recap files on disk or a confirmation say; only
+/// [`crate::nexus::client::RecapJournalDo::SwitchOn`] lifts it. A marker that cannot be read
+/// counts as there (records less): [`OffMarker::Unreadable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchedOff {
+    pub life: u64,
 }
 
-/// What the journal does with the next play under [`recording_form_now`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FormNow {
-    pub form: RecordingForm,
-    /// Remove the kept switch file of this life before recording (A2: switched off).
-    pub remove_switch: bool,
+/// A2: the off marker as a journal read it (`off.json` beside the switch file).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OffMarker {
+    /// No marker.
+    #[default]
+    Absent,
+    /// The marker, for its life.
+    Kept(SwitchedOff),
+    /// There and not readable: counts as off for every life (records less); the next
+    /// [`crate::nexus::client::RecapJournalDo::SwitchOn`] rewrites the files.
+    Unreadable,
 }
 
-/// A2: [`recording_form`] under the account's last answered state. Only the server's answer
-/// starts the recap form; `off` and `not_told` end it, kept switch or not.
-pub fn recording_form_now(life: u64, kept: Option<Switch>, confirmed: bool, state: RecapForm) -> FormNow {
-    match state {
-        RecapForm::AsKept => FormNow { form: recording_form(life, kept, confirmed), remove_switch: false },
-        RecapForm::Recap => FormNow { form: recording_form(life, kept, true), remove_switch: false },
-        RecapForm::Old => FormNow { form: RecordingForm::Legacy, remove_switch: kept.is_some_and(|switch| switch.life == life) },
+/// A2: what one account's recap journal directory holds that decides the form, as a journal
+/// reads it at its start (and keeps it up to date as it writes): both apps' writers hand this
+/// to [`recap_form`] and decide nothing themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OnDisk {
+    /// The switch file ([`SWITCH_FILE`]); `None` when absent or not readable (C53: not
+    /// switched).
+    pub switch: Option<Switch>,
+    /// The off marker ([`OFF_FILE`]).
+    pub off: OffMarker,
+    /// A recap journal file whose header names the life asked about is on disk (one is
+    /// written only after the switch was installed for that life).
+    pub recap_file_of_life: bool,
+}
+
+/// A2: the one decision both journals make for a play of `life`, from what is on disk and
+/// core's confirmation ([`crate::nexus::client::RecapStatus::confirmed`]): the off marker of
+/// this life (or one that cannot be read) is the old form whatever else says; otherwise as
+/// before A2: switched (the switch file of this life, or a recap file of the life) is the
+/// recap form, a confirmation installs the switch, and nothing else is the old form.
+pub fn recap_form(life: u64, disk: OnDisk, confirmed: bool) -> RecordingForm {
+    let off = match disk.off {
+        OffMarker::Absent => false,
+        OffMarker::Kept(marker) => marker.life == life,
+        OffMarker::Unreadable => true,
+    };
+    if off {
+        return RecordingForm::Legacy;
     }
+    if disk.recap_file_of_life {
+        return RecordingForm::Recap;
+    }
+    recording_form(life, disk.switch, confirmed)
 }
 
 /// Append without crossing the segment size or reusing a torn or older-life file.

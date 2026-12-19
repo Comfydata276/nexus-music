@@ -144,10 +144,10 @@ fn it_waits_until_it_is_known_whether_the_recap_notice_comes_first() {
     let out = rig.reply(ask_to(&start, proto::HELLO).id, hello_from(backend(), &HAS));
     let recap = ask_to(&out, ev::recap::NOTICE_PATH).id;
     rig.reply(look(&out), now_is(History::Held));
-    assert_eq!(rig.client.recap_status().unwrap().row(), RecapRow::Checking);
+    assert_eq!(rig.client.recap_status().unwrap().row(), Some(RecapRow::Checking));
     assert!(!status(&rig).ask);
     rig.reply(recap, recap_notice(0, 1));
-    assert_eq!(rig.client.recap_status().unwrap().row(), RecapRow::Offered);
+    assert_eq!(rig.client.recap_status().unwrap().row(), Some(RecapRow::Offered));
     assert!(status(&rig).ask);
 }
 

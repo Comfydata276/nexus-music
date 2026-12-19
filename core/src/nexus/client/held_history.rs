@@ -149,7 +149,7 @@ impl Client {
     pub fn held_status(&self) -> Option<HeldStatus> {
         let live = self.live.as_ref()?;
         let scope = self.app_session()?.scope;
-        let recap_first = || self.recap_status().is_some_and(|recap| recap.row() == RecapRow::Checking);
+        let recap_first = || self.recap_status_all().is_some_and(|recap| recap.row() == Some(RecapRow::Checking));
         live.held.held(scope).then(|| HeldStatus {
             account: JournalAccount { backend_id: scope.backend, account: scope.account },
             ask: !live.offline && !recap_first() && !live.held.later.is_some_and(|later| later.same_session(scope)),

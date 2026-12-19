@@ -3,7 +3,7 @@
 //! person's presses; a server without the choice capability is sent exactly what it was before.
 
 use super::*;
-use ev::recap::{RecapForm, RecapState, Recording};
+use ev::recap::{OffMarker, OnDisk, RecapState, RecordingForm, Recording, Switch, SwitchedOff};
 
 fn choice_hello() -> (u16, Vec<u8>) {
     hello_from(backend(), &[proto::HAS_ACCOUNTS, ev::recap::CAPABILITY, ev::recap::NOTICE_CAPABILITY, ev::recap::CHOICE_CAPABILITY])
@@ -38,8 +38,20 @@ fn sent(out: &[Do]) -> (u64, String) {
     (*id, choice.clone())
 }
 
+/// As the apps drive core: on the line's clock, `ms` after the last.
+fn later(rig: &mut Rig, ms: u64, event: Happened) -> Vec<Do> {
+    rig.now = rig.now.max(rig.client.line_clock()) + ms;
+    rig.happen_lined(event)
+}
+
 fn press(press: RecapPress) -> Happened {
     Happened::Recap(RecapInput::Choose(press))
+}
+
+/// Whether core's status says the recap form (what the Windows app records by in this run,
+/// beside the journal's own files).
+fn recorded(rig: &Rig) -> bool {
+    rig.client.recap_status().expect("recap recording enabled").confirmed
 }
 
 impl Rig {
@@ -49,6 +61,13 @@ impl Rig {
 
     fn recap_effects(&mut self) -> Vec<RecapJournalDo> {
         self.client.take_recap_journal()
+    }
+
+    /// The journal effects about rows (reads and outcomes): the switch's left out.
+    fn row_effects(&mut self) -> Vec<RecapJournalDo> {
+        let mut effects = self.recap_effects();
+        effects.retain(|effect| !matches!(effect, RecapJournalDo::SwitchOn { .. } | RecapJournalDo::SwitchOff { .. }));
+        effects
     }
 }
 
@@ -128,14 +147,14 @@ fn a_server_without_choices_is_sent_nothing_new() {
 fn the_state_is_read_at_a_start_and_shown_as_the_server_answered() {
     let (mut rig, read) = choosing();
     let view = rig.choice();
-    assert_eq!((view.recording, view.form, view.switch_on, view.comparisons, view.notice_wanted),
-        (None, RecapForm::AsKept, None, None, false));
+    assert_eq!((view.recording, recorded(&rig), view.switch_on, view.comparisons, view.notice_wanted),
+        (None, false, None, None, false));
     assert_eq!(view.unknown_line, Some(words::RECAP_STATE_CHECKING), "beside a switch, not a notice's words");
     assert!(!rig.client.recap_status().unwrap().confirmed);
     rig.reply(read, state_in(Recording::On, false, 1));
     let view = rig.choice();
-    assert_eq!((view.recording, view.form, view.switch_on, view.comparisons, view.notice_wanted, view.unknown_line),
-        (Some(Recording::On), RecapForm::Recap, Some(true), Some(false), false, None));
+    assert_eq!((view.recording, recorded(&rig), view.switch_on, view.comparisons, view.notice_wanted, view.unknown_line),
+        (Some(Recording::On), true, Some(true), Some(false), false, None));
     assert_eq!(view.words, RecapWords::WORDS);
     assert!(rig.client.recap_status().unwrap().confirmed, "on is recorded in the recap form");
     assert_eq!(rig.client.recap_status().unwrap().notice, None, "never the old Accept notice");
@@ -168,7 +187,7 @@ fn the_state_is_read_after_a_sign_in_and_again_while_settings_shows_it() {
     rig.now += 100;
     rig.happen_lined(answered_with(read, state(Recording::Off)));
     let view = rig.choice();
-    assert_eq!((view.recording, view.switch_on, view.form), (Some(Recording::Off), Some(false), RecapForm::Old));
+    assert_eq!((view.recording, view.switch_on, recorded(&rig)), (Some(Recording::Off), Some(false), false));
     rig.now += 1_000;
     let out = rig.happen_lined(Happened::Recap(RecapInput::Wanted));
     assert!(choices(&out).is_empty(), "not again within 15 s");
@@ -185,7 +204,7 @@ fn an_answer_for_another_life_is_not_taken() {
     let (mut rig, read) = choosing();
     rig.reply(read, state_in(Recording::On, true, 2));
     assert_eq!(rig.choice().recording, None, "another life's state is not this one's");
-    assert_eq!(rig.choice().form, RecapForm::AsKept);
+    assert_eq!(recorded(&rig), false);
 }
 
 /// The lead's note of 19 Dec: a call the device refuses before any byte leaves (an app's own
@@ -197,42 +216,152 @@ fn a_call_refused_on_the_device_is_a_failure_not_an_old_server() {
     let (mut rig, read) = choosing();
     rig.fail(read, How::Connect);
     let view = rig.client.recap_choice().expect("still a server that takes choices");
-    assert_eq!((view.recording, view.switch_on, view.form, view.notice_wanted), (None, None, RecapForm::AsKept, false));
+    assert_eq!((view.recording, view.switch_on, recorded(&rig), view.notice_wanted), (None, None, false, false));
     assert_eq!(view.unknown_line, Some(words::RECAP_ROW_UNREACHED));
 
     let mut rig = answered(Recording::On);
     let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
     rig.fail(off, How::Connect);
     let view = rig.choice();
-    assert_eq!((view.switch_on, view.form, view.working, view.line), (Some(true), RecapForm::Recap, false, Some(words::RECAP_NOT_SAVED)));
+    assert_eq!((view.switch_on, recorded(&rig), view.working, view.line), (Some(true), true, false, Some(words::RECAP_NOT_SAVED)));
 }
 
 // ---------------------------------------------------------------------------------------
 // 3. What is recorded
 // ---------------------------------------------------------------------------------------
 
-/// Point 3: the recap form only on the server's `accepted` or `on`; `off` and `not_told` are
-/// the old form, with the kept switch of this life removed.
+/// What both apps' journals keep for one account across runs: the switch file, the off
+/// marker and whether a recap file of the life is on disk, as core's journal effects and the
+/// plays leave them (effects applied in order, as the apps apply them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Disk(OnDisk);
+
+impl Disk {
+    /// This run's journal effects so far, applied; the switch's ones returned as (on, life).
+    fn apply(&mut self, rig: &mut Rig) -> Vec<(bool, u64)> {
+        let mut said = Vec::new();
+        for effect in rig.recap_effects() {
+            match effect {
+                RecapJournalDo::SwitchOn { life, .. } => {
+                    self.0.switch = Some(Switch { life });
+                    self.0.off = OffMarker::Absent;
+                    said.push((true, life));
+                }
+                RecapJournalDo::SwitchOff { life, .. } => {
+                    self.0.off = OffMarker::Kept(SwitchedOff { life });
+                    self.0.switch = None;
+                    said.push((false, life));
+                }
+                _ => {}
+            }
+        }
+        said
+    }
+
+    /// Whether a play of life 1 goes in the recap form now, as both journals decide it (with
+    /// no status, as at a start with no connection, nothing is confirmed); a recap play leaves
+    /// a recap file of the life on disk.
+    fn play(&mut self, rig: &Rig) -> bool {
+        let confirmed = rig.client.recap_status().is_some_and(|status| status.confirmed);
+        let recap = match ev::recap::recap_form(1, self.0, confirmed) {
+            RecordingForm::Legacy => false,
+            RecordingForm::InstallSwitch(switch) => {
+                self.0.switch = Some(switch);
+                true
+            }
+            RecordingForm::Recap => true,
+        };
+        self.0.recap_file_of_life |= recap;
+        recap
+    }
+}
+
+/// Point 3 (round 2, must fix 1): the journal is told at the server's answer, not at the next
+/// play: `accepted` and `on` switch it on, `off` and `not_told` switch it off, from a kept
+/// switch (the last known state at this start); the recap form only on `accepted` or `on`.
 #[test]
 fn only_accepted_or_on_records_the_recap_form() {
-    for (recording, form, confirmed) in [
-        (Recording::Accepted, RecapForm::Recap, true),
-        (Recording::On, RecapForm::Recap, true),
-        (Recording::Off, RecapForm::Old, false),
-        (Recording::NotTold, RecapForm::Old, false),
+    for (recording, on) in [
+        (Recording::Accepted, true),
+        (Recording::On, true),
+        (Recording::Off, false),
+        (Recording::NotTold, false),
     ] {
-        let rig = answered(recording);
-        assert_eq!(rig.choice().form, form, "{recording:?}");
-        assert_eq!(rig.client.recap_status().unwrap().confirmed, confirmed, "{recording:?}");
+        let mut disk = Disk(OnDisk { switch: Some(Switch { life: 1 }), ..OnDisk::default() });
+        let mut rig = answered(recording);
+        assert_eq!(disk.apply(&mut rig), [(on, 1)], "told at the answer: {recording:?}");
+        assert_eq!(rig.client.recap_status().unwrap().confirmed, on, "{recording:?}");
+        assert_eq!(disk.play(&rig), on, "{recording:?}");
+        assert_eq!(disk.0.switch.is_some(), on, "{recording:?}: the kept switch");
+        let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+        rig.reply(read, state(recording));
+        assert!(disk.apply(&mut rig).is_empty(), "{recording:?}: the same answer again tells it nothing new");
     }
-    let kept = Some(ev::recap::Switch { life: 1 });
-    let now = |kept, confirmed, state| ev::recap::recording_form_now(1, kept, confirmed, state);
-    assert_eq!(now(kept, false, RecapForm::Old), ev::recap::FormNow { form: ev::recap::RecordingForm::Legacy, remove_switch: true });
-    assert_eq!(now(None, true, RecapForm::Old), ev::recap::FormNow { form: ev::recap::RecordingForm::Legacy, remove_switch: false });
-    assert_eq!(now(Some(ev::recap::Switch { life: 0 }), false, RecapForm::Old).remove_switch, false, "another life's switch is not this one's");
-    assert_eq!(now(None, false, RecapForm::Recap).form, ev::recap::RecordingForm::InstallSwitch(ev::recap::Switch { life: 1 }));
-    assert_eq!(now(kept, false, RecapForm::AsKept).form, ev::recap::RecordingForm::Recap, "the last known state at a start");
-    assert_eq!(now(None, false, RecapForm::AsKept).form, ev::recap::RecordingForm::Legacy, "unknown records nothing in the recap form");
+    let form = ev::recap::recap_form;
+    let (kept, off) = (Some(Switch { life: 1 }), OffMarker::Kept(SwitchedOff { life: 1 }));
+    let disk = |switch, off, recap_file_of_life| OnDisk { switch, off, recap_file_of_life };
+    assert_eq!(form(1, disk(kept, OffMarker::Absent, false), false), RecordingForm::Recap, "the last known state at a start: on");
+    assert_eq!(form(1, disk(None, OffMarker::Absent, true), false), RecordingForm::Recap, "a recap file of the life is a switch, as before A2");
+    assert_eq!(form(1, disk(None, OffMarker::Absent, false), false), RecordingForm::Legacy, "unknown records nothing in the recap form");
+    assert_eq!(form(1, disk(None, off, false), false), RecordingForm::Legacy, "the last known state at a start: off");
+    assert_eq!(form(1, disk(kept, off, true), true), RecordingForm::Legacy,
+        "the marker wins over a switch left by a crash, a recap file of the life, and a stale yes");
+    assert_eq!(form(1, disk(None, off, false), true), RecordingForm::Legacy, "only SwitchOn lifts the marker");
+    assert_eq!(form(1, disk(kept, OffMarker::Unreadable, true), true), RecordingForm::Legacy, "a marker that cannot be read counts as off");
+    assert_eq!(form(2, disk(None, off, true), true), RecordingForm::Recap, "another life's marker is not this one's");
+    assert_eq!(form(2, disk(None, off, false), true), RecordingForm::InstallSwitch(Switch { life: 2 }));
+}
+
+/// Must fix 1: off answered, no play after it, a new run with no connection, a play: the old
+/// form, as the journal keeps it on disk.
+#[test]
+fn off_answered_then_a_new_run_with_no_connection_records_the_old_form() {
+    let mut disk = Disk::default();
+    let mut rig = answered(Recording::Accepted);
+    disk.apply(&mut rig);
+    assert!(disk.play(&rig), "accepted: the recap form");
+    let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+    rig.reply(read, state(Recording::Off));
+    assert_eq!(disk.apply(&mut rig), [(false, 1)], "switched off at the answer, with no play after it");
+    drop(rig);
+    // The next run: the same sign-in, and no connection all through it.
+    let mut next = Rig::new(DeviceKind::Pc);
+    next.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+    next.happen(Happened::Recap(RecapInput::Enable));
+    next.happen(Happened::Network { up: false });
+    later(&mut next, 60_000, Happened::Recap(RecapInput::Wanted));
+    assert!(disk.apply(&mut next).is_empty(), "nothing told without an answer");
+    assert!(!disk.play(&next), "the old form");
+    assert_eq!((disk.0.switch, disk.0.off), (None, OffMarker::Kept(SwitchedOff { life: 1 })));
+    assert!(disk.0.recap_file_of_life, "the recap file of the life is still on disk, and does not count");
+}
+
+/// Must fix 1: a Switch off going to the server switches the journal off as it goes (a crash
+/// while its answer is on the way leaves the old form); the server's answer then keeps it so
+/// or switches it back on. Switching on waits for the answer.
+#[test]
+fn a_switch_off_press_switches_the_journal_off_as_it_goes() {
+    for answer in [Recording::Off, Recording::On] {
+        let mut disk = Disk::default();
+        let mut rig = answered(Recording::On);
+        disk.apply(&mut rig);
+        let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+        assert_eq!(disk.apply(&mut rig), [(false, 1)], "as the press goes, before its answer");
+        assert!(!disk.play(&rig));
+        rig.reply(off, state(answer));
+        let on = answer == Recording::On;
+        assert_eq!(disk.apply(&mut rig), if on { vec![(true, 1)] } else { vec![] }, "{answer:?}");
+        assert_eq!(disk.play(&rig), on, "{answer:?}");
+    }
+    let mut disk = Disk::default();
+    let mut rig = answered(Recording::Off);
+    disk.apply(&mut rig);
+    let (on, _) = sent(&rig.happen(press(RecapPress::SwitchOn)));
+    assert!(disk.apply(&mut rig).is_empty(), "switching on waits for the answer");
+    assert!(!disk.play(&rig));
+    rig.reply(on, state(Recording::On));
+    assert_eq!(disk.apply(&mut rig), [(true, 1)]);
+    assert!(disk.play(&rig));
 }
 
 /// Point 3: a press whose answer has not come back, or never comes, starts nothing.
@@ -244,12 +373,102 @@ fn a_press_not_answered_never_starts_the_recap_form() {
     assert_eq!(choice, "on");
     let view = rig.choice();
     assert!(view.working);
-    assert_eq!((view.form, view.switch_on), (RecapForm::Old, Some(false)), "the press is not the answer");
+    assert_eq!((recorded(&rig), view.switch_on), (false, Some(false)), "the press is not the answer");
     assert!(!rig.client.recap_status().unwrap().confirmed);
-    rig.fail(on, How::Timeout);
+    let out = rig.fail(on, How::Timeout);
     let view = rig.choice();
-    assert_eq!((view.working, view.form, view.switch_on, view.line), (false, RecapForm::Old, Some(false), Some(words::RECAP_NOT_SAVED)));
+    assert_eq!((view.working, recorded(&rig), view.switch_on, view.line), (true, false, Some(false), None),
+        "it may have been done: read again, saying nothing yet");
     assert!(!rig.client.recap_status().unwrap().confirmed);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::Off));
+    let view = rig.choice();
+    assert_eq!((view.working, recorded(&rig), view.switch_on, view.line), (false, false, Some(false), Some(words::RECAP_NOT_SAVED)));
+    assert!(!rig.client.recap_status().unwrap().confirmed);
+}
+
+/// Should-know 2: a press whose answer was lost (cut, timed out) may have been done. The view
+/// stays working ("Saving…") with the switch where the server last said, a read is asked at
+/// once, and the person then sees only what the server says: the switch moved and no line if
+/// it was done, the switch where it was and "That couldn't be saved…" if not. If that read
+/// fails too, the state is not known (the not-known line), never "nothing has changed".
+#[test]
+fn a_press_whose_answer_was_lost_says_only_what_the_server_says() {
+    for (answer, line) in [(Recording::Off, None), (Recording::On, Some(words::RECAP_NOT_SAVED))] {
+        let mut rig = answered(Recording::On);
+        let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+        let out = rig.fail(off, How::Cut);
+        let view = rig.choice();
+        assert_eq!((view.working, view.switch_on, view.line), (true, Some(true), None), "{answer:?}");
+        let read = read_after_check(&mut rig, out);
+        rig.reply(read, state(answer));
+        let view = rig.choice();
+        assert_eq!((view.working, view.switch_on, view.line), (false, Some(answer == Recording::On), line), "{answer:?}");
+    }
+    let mut rig = answered(Recording::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    let out = rig.fail(off, How::Cut);
+    let check = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id).expect("the server checked again");
+    rig.fail(check, How::Connect);
+    let view = rig.choice();
+    assert_eq!((view.working, view.recording, view.switch_on, view.line), (false, None, None, None));
+    assert!(view.unknown_line.is_some());
+}
+
+/// Should-know 2: the not-saved line goes the moment a read shows the server's state.
+#[test]
+fn the_not_saved_line_goes_when_a_read_answers() {
+    let mut rig = answered(Recording::On);
+    rig.happen(Happened::Network { up: false });
+    rig.happen(press(RecapPress::SwitchOff));
+    assert_eq!(rig.choice().line, Some(words::RECAP_NOT_SAVED));
+    let out = rig.happen(Happened::Network { up: true });
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::On));
+    assert_eq!((rig.choice().line, rig.choice().switch_on), (None, Some(true)));
+}
+
+/// The server checked again (after a cut call, or coming back), its hello and the device list
+/// answered as at a start, until the state's read is asked: that read.
+fn read_after_check(rig: &mut Rig, mut out: Vec<Do>) -> u64 {
+    for _ in 0..6 {
+        if let Some((read, _)) = choices(&out).into_iter().find(|(_, choice)| choice.is_none()) {
+            return read;
+        }
+        let found = asks(&out);
+        out = if let Some(hello) = found.iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+            rig.reply(hello.id, choice_hello())
+        } else if let Some(devices) = found.iter().find(|ask| ask.url.ends_with(account::LIST_DEVICES)) {
+            rig.reply(devices.id, devices_body(4, vec![this_device()]))
+        } else {
+            later(rig, 20_000, Happened::Recap(RecapInput::Wanted))
+        };
+    }
+    panic!("no read of the state after coming back: {:?}", rig.log);
+}
+
+/// Should-know 7: with Offline on, a press is not sent and says Offline mode is on.
+#[test]
+fn with_offline_on_a_press_says_offline_mode_is_on() {
+    let mut rig = answered(Recording::On);
+    later(&mut rig, 1_000, Happened::Offline(true));
+    let out = rig.happen(press(RecapPress::SwitchOff));
+    assert!(choices(&out).is_empty());
+    assert_eq!(rig.choice().line, Some(words::RECAP_STATE_OFFLINE));
+}
+
+/// Should-know 3: the old Settings row is not given at a server that takes choices, so no
+/// screen can draw it (it would say the server could not be reached); the view is drawn.
+#[test]
+fn the_old_row_is_not_given_at_a_server_that_takes_choices() {
+    let (rig, _) = choosing();
+    let status = rig.client.recap_status().unwrap();
+    assert_eq!((status.row(), status.row_words), (None, ""));
+    let json = serde_json::to_value(&status).unwrap();
+    assert!(json.get("row").is_none() && json.get("row_words").is_none(), "{json}");
+    for recording in [Recording::Accepted, Recording::On, Recording::Off, Recording::NotTold] {
+        assert_eq!(answered(recording).client.recap_status().unwrap().row(), None, "{recording:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -275,7 +494,7 @@ fn ok_on_the_notice_sends_shown_and_the_answer_settles_it() {
     assert!(choices(&out).is_empty(), "one press at a time");
     rig.reply(ok, state(Recording::On));
     let view = rig.choice();
-    assert_eq!((view.notice_wanted, view.working, view.form, view.line), (false, false, RecapForm::Recap, None));
+    assert_eq!((view.notice_wanted, view.working, recorded(&rig), view.line), (false, false, true, None));
 }
 
 /// The lead's ruling on the words (19 Dec): while the notice is wanted nothing is recorded in the
@@ -295,7 +514,7 @@ fn switch_off_on_the_notice_sends_off() {
     assert_eq!(choice, "off");
     rig.reply(off, state(Recording::Off));
     let view = rig.choice();
-    assert_eq!((view.notice_wanted, view.form, view.switch_on), (false, RecapForm::Old, Some(false)));
+    assert_eq!((view.notice_wanted, recorded(&rig), view.switch_on), (false, false, Some(false)));
 }
 
 /// Point 4: closing it settles nothing: nothing is sent, it is not wanted again in this run,
@@ -306,7 +525,7 @@ fn closing_the_notice_settles_nothing_and_it_is_wanted_next_run() {
     let out = rig.happen(press(RecapPress::Closed));
     assert!(asks(&out).is_empty());
     let view = rig.choice();
-    assert_eq!((view.notice_wanted, view.recording, view.form), (false, Some(Recording::NotTold), RecapForm::Old));
+    assert_eq!((view.notice_wanted, view.recording, recorded(&rig)), (false, Some(Recording::NotTold), false));
     let next_run = answered(Recording::NotTold);
     assert!(next_run.choice().notice_wanted);
 }
@@ -317,10 +536,29 @@ fn closing_the_notice_settles_nothing_and_it_is_wanted_next_run() {
 fn a_failed_ok_changes_nothing_and_says_so() {
     let mut rig = answered(Recording::NotTold);
     let (ok, _) = sent(&rig.happen(press(RecapPress::Ok)));
-    rig.reply(ok, refused(Refusal::NotAllowed(NotAllowed::Denied)));
+    let out = rig.reply(ok, refused(Refusal::NotAllowed(NotAllowed::Denied)));
     let view = rig.choice();
-    assert_eq!((view.notice_wanted, view.working, view.recording, view.form, view.line),
-        (true, false, Some(Recording::NotTold), RecapForm::Old, Some(words::RECAP_NOT_SAVED)));
+    assert_eq!((view.notice_wanted, view.working, view.line), (true, true, None), "read before saying anything");
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::NotTold));
+    let view = rig.choice();
+    assert_eq!((view.notice_wanted, view.working, view.recording, recorded(&rig), view.line),
+        (true, false, Some(Recording::NotTold), false, Some(words::RECAP_NOT_SAVED)));
+}
+
+/// Should-know 6: the notice closed while OK is saving stays put off for this run, also when
+/// OK was not saved (its line then goes under the switch).
+#[test]
+fn closing_the_notice_while_ok_is_saving_puts_it_off_for_this_run() {
+    let mut rig = answered(Recording::NotTold);
+    let (ok, _) = sent(&rig.happen(press(RecapPress::Ok)));
+    rig.happen(press(RecapPress::Closed));
+    let out = rig.fail(ok, How::Cut);
+    assert!(!rig.choice().notice_wanted, "closed while saving: put off");
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::NotTold));
+    let view = rig.choice();
+    assert_eq!((view.notice_wanted, view.line), (false, Some(words::RECAP_NOT_SAVED)));
 }
 
 /// Point 4: never `shown` for an `accepted` account (nor for `on` or `off`): OK sends nothing.
@@ -351,8 +589,8 @@ fn a_press_with_no_connection_fails_at_once() {
 // 5. The switch
 // ---------------------------------------------------------------------------------------
 
-/// Point 5: in every state, incl. `accepted`; the view shows the answer, and a failure puts
-/// the switch back as the server last said, with the line.
+/// Point 5: in every state, incl. `accepted`; the view shows the answer, and a press that
+/// never reached the server puts the switch back as the server last said, with the line.
 #[test]
 fn the_switch_sends_off_and_on_and_shows_only_the_answer() {
     let mut rig = answered(Recording::Accepted);
@@ -361,15 +599,15 @@ fn the_switch_sends_off_and_on_and_shows_only_the_answer() {
     assert_eq!(choice, "off");
     assert_eq!(rig.choice().switch_on, Some(true), "not the press");
     rig.reply(off, state(Recording::Off));
-    assert_eq!((rig.choice().switch_on, rig.choice().form), (Some(false), RecapForm::Old));
+    assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(false), false));
     let out = rig.happen(press(RecapPress::SwitchOff));
     assert!(choices(&out).is_empty(), "already off");
 
     let (on, choice) = sent(&rig.happen(press(RecapPress::SwitchOn)));
     assert_eq!(choice, "on");
-    rig.fail(on, How::Timeout);
+    rig.fail(on, How::Connect);
     let view = rig.choice();
-    assert_eq!((view.switch_on, view.line), (Some(false), Some(words::RECAP_NOT_SAVED)), "put back, with the line");
+    assert_eq!((view.switch_on, view.line, view.working), (Some(false), Some(words::RECAP_NOT_SAVED), false), "put back, with the line");
 
     // The next press clears the line; its answer is what shows.
     rig.confirm = false;
@@ -383,7 +621,7 @@ fn the_switch_sends_off_and_on_and_shows_only_the_answer() {
     let (on, _) = sent(&rig.happen(press(RecapPress::SwitchOn)));
     assert_eq!(rig.choice().line, None);
     rig.reply(on, state(Recording::On));
-    assert_eq!((rig.choice().switch_on, rig.choice().form), (Some(true), RecapForm::Recap));
+    assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(true), true));
 }
 
 /// Point 5: a read asked before a press is answered after it is not taken (it would show the
@@ -396,7 +634,7 @@ fn a_read_answered_after_a_press_does_not_undo_it() {
     let (off, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOff)));
     rig.happen_lined(answered_with(off, state(Recording::Off)));
     let out = rig.happen_lined(answered_with(read, state(Recording::On)));
-    assert_eq!((rig.choice().switch_on, rig.choice().form), (Some(false), RecapForm::Old), "the older read is not taken");
+    assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(false), false), "the older read is not taken");
     let again = read_of(&out);
     rig.happen_lined(answered_with(again, state(Recording::Off)));
     assert_eq!(rig.choice().switch_on, Some(false));
@@ -410,7 +648,7 @@ fn switching_on_from_not_told_settles_the_notice() {
     assert_eq!(choice, "on");
     rig.reply(on, state(Recording::On));
     let view = rig.choice();
-    assert_eq!((view.notice_wanted, view.switch_on, view.form), (false, Some(true), RecapForm::Recap));
+    assert_eq!((view.notice_wanted, view.switch_on, recorded(&rig)), (false, Some(true), true));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -453,7 +691,7 @@ fn comparisons_follow_the_answer_and_show_only_while_recording() {
 fn row(n: u64, kind: &str) -> ev::recap::Row {
     let id = event_id(n).to_hex();
     let line = match kind {
-        "play" => format!(r#"{{"id":"{id}","at_ms":{},"sequence":{n},"event":{{"kind":"search","words":"w","found":1,"where":"library"}}}}"#, START_MS + n),
+        "search" => format!(r#"{{"id":"{id}","at_ms":{},"sequence":{n},"event":{{"kind":"search","words":"w","found":1,"where":"library"}}}}"#, START_MS + n),
         _ => format!(r#"{{"id":"{id}","at_ms":{},"sequence":{n},"event":{{"kind":"future","fact":"x"}}}}"#, START_MS + n),
     };
     ev::recap::Row::read(line.as_bytes()).unwrap()
@@ -468,7 +706,7 @@ fn upload_answer(answers: &[(u64, ev::Outcome)]) -> (u16, Vec<u8>) {
 fn upload(rig: &mut Rig, rows: Vec<ev::recap::Row>, from_sequence: u64) -> u64 {
     rig.waiting(1, 0, 1);
     rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 1, pending: rows.len() as u64, from_sequence }));
-    let effects = rig.recap_effects();
+    let effects = rig.row_effects();
     let [RecapJournalDo::Read { read, .. }] = effects.as_slice() else { panic!("one read of the recap journal: {effects:?}") };
     let out = rig.happen(Happened::Recap(RecapInput::Read { read: *read, account: ours(), life: 1, rows }));
     ask_to(&out, ev::recap::PATH).id
@@ -480,11 +718,11 @@ fn upload(rig: &mut Rig, rows: Vec<ev::recap::Row>, from_sequence: u64) -> u64 {
 #[test]
 fn an_off_account_uploads_what_is_waiting_and_ends_with_nothing_left() {
     let mut rig = answered(Recording::Off);
-    let rows = vec![row(1, "play"), row(2, "action"), row(3, "play"), row(4, "action"), row(5, "play")];
+    let rows = vec![row(1, "search"), row(2, "action"), row(3, "search"), row(4, "action"), row(5, "search")];
     let ask = upload(&mut rig, rows, 1);
     rig.reply(ask, upload_answer(&[(1, ev::Outcome::Taken), (2, ev::Outcome::Taken), (3, ev::Outcome::Taken),
         (4, ev::Outcome::Refused), (5, ev::Outcome::Taken)]));
-    let effects = rig.recap_effects();
+    let effects = rig.row_effects();
     let taken: Vec<_> = effects.iter().filter_map(|effect| match effect { RecapJournalDo::Taken { ids, .. } => Some(ids.clone()), _ => None }).collect();
     let refused: Vec<_> = effects.iter().filter_map(|effect| match effect { RecapJournalDo::Refused { ids, .. } => Some(ids.clone()), _ => None }).collect();
     assert_eq!(taken, vec![vec![event_id(1), event_id(2), event_id(3), event_id(5)]]);
@@ -492,7 +730,7 @@ fn an_off_account_uploads_what_is_waiting_and_ends_with_nothing_left() {
     // The journal has settled them all: the next read finds nothing, and nothing more is
     // read or sent, however long it waits.
     rig.happen(Happened::Wake);
-    for effect in rig.recap_effects() {
+    for effect in rig.row_effects() {
         let RecapJournalDo::Read { read, .. } = effect else { panic!("only a read: {effect:?}") };
         let out = rig.happen(Happened::Recap(RecapInput::Read { read, account: ours(), life: 1, rows: vec![] }));
         assert_eq!(asks_to(&out, ev::recap::PATH), 0);
@@ -501,7 +739,7 @@ fn an_off_account_uploads_what_is_waiting_and_ends_with_nothing_left() {
         rig.now += 60_000;
         let out = rig.happen_lined(Happened::Wake);
         assert_eq!(asks_to(&out, ev::recap::PATH), 0);
-        assert!(rig.recap_effects().is_empty(), "no loop");
+        assert!(rig.row_effects().is_empty(), "no loop");
     }
 }
 
@@ -523,22 +761,22 @@ fn rows_held_by_an_older_version_go_once_the_state_is_known() {
         // Held from before the update: waiting in the recap journal at the start.
         rig.waiting(1, 0, 1);
         rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 1, pending: 2, from_sequence: 1 }));
-        assert!(rig.recap_effects().is_empty(), "{first:?}: nothing read while the state is not known");
+        assert!(rig.row_effects().is_empty(), "{first:?}: nothing read while the state is not known");
         rig.reply(read, state(first));
         if let Some((press_it, answer)) = then {
             rig.happen(Happened::Wake);
-            assert!(rig.recap_effects().is_empty(), "{first:?}: held until OK or Switch off is answered");
+            assert!(rig.row_effects().is_empty(), "{first:?}: held until OK or Switch off is answered");
             let (pressed, _) = sent(&rig.happen(press(press_it)));
             rig.reply(pressed, state(answer));
         }
         rig.happen(Happened::Wake);
-        let effects = rig.recap_effects();
+        let effects = rig.row_effects();
         let [RecapJournalDo::Read { read, .. }] = effects.as_slice() else { panic!("{first:?} {then:?}: the held rows are read: {effects:?}") };
-        let out = rig.happen(Happened::Recap(RecapInput::Read { read: *read, account: ours(), life: 1, rows: vec![row(1, "play"), row(2, "action")] }));
+        let out = rig.happen(Happened::Recap(RecapInput::Read { read: *read, account: ours(), life: 1, rows: vec![row(1, "search"), row(2, "action")] }));
         let upload = ask_to(&out, ev::recap::PATH).id;
         let second = if matches!(first, Recording::Off) || matches!(then, Some((_, Recording::Off))) { ev::Outcome::Refused } else { ev::Outcome::Taken };
         rig.reply(upload, upload_answer(&[(1, ev::Outcome::Taken), (2, second)]));
-        let settled: Vec<EventId> = rig.recap_effects().into_iter().flat_map(|effect| match effect {
+        let settled: Vec<EventId> = rig.row_effects().into_iter().flat_map(|effect| match effect {
             RecapJournalDo::Taken { ids, .. } | RecapJournalDo::Refused { ids, .. } => ids,
             _ => Vec::new(),
         }).collect();
@@ -553,11 +791,11 @@ fn not_told_holds_uploads_until_the_notice_is_answered() {
     let mut rig = answered(Recording::NotTold);
     rig.waiting(1, 0, 1);
     rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 1, pending: 1, from_sequence: 1 }));
-    assert!(rig.recap_effects().is_empty(), "held while not told");
+    assert!(rig.row_effects().is_empty(), "held while not told");
     let (ok, _) = sent(&rig.happen(press(RecapPress::Ok)));
     rig.reply(ok, state(Recording::On));
     rig.happen(Happened::Wake);
-    let effects = rig.recap_effects();
+    let effects = rig.row_effects();
     assert!(matches!(effects.as_slice(), [RecapJournalDo::Read { .. }]), "the rows go after OK: {effects:?}");
 }
 
@@ -566,10 +804,12 @@ fn not_told_holds_uploads_until_the_notice_is_answered() {
 #[test]
 fn notice_needed_on_an_upload_is_not_told_and_the_state_is_read_again() {
     let mut rig = answered(Recording::On);
-    let ask = upload(&mut rig, vec![row(1, "play")], 1);
+    let ask = upload(&mut rig, vec![row(1, "search")], 1);
     let out = rig.reply(ask, done(ev::recap::ResultOfUpload::NoticeNeeded { version: 4 }, receipt(4)));
     let view = rig.choice();
-    assert_eq!((view.form, view.recording), (RecapForm::Old, Some(Recording::NotTold)));
+    assert_eq!((recorded(&rig), view.recording), (false, Some(Recording::NotTold)));
+    let effects = rig.recap_effects();
+    assert!(effects.iter().any(|effect| matches!(effect, RecapJournalDo::SwitchOff { life: 1, .. })), "the journal switched off at once: {effects:?}");
     let read = match choices(&out).as_slice() {
         [(id, None)] => *id,
         _ => read_of(&rig.happen(Happened::Wake)),
@@ -587,14 +827,14 @@ fn notice_needed_on_an_upload_is_not_told_and_the_state_is_read_again() {
 #[test]
 fn a_refused_row_reads_the_state_again() {
     let mut rig = answered(Recording::On);
-    let ask = upload(&mut rig, vec![row(1, "play"), row(2, "action")], 1);
+    let ask = upload(&mut rig, vec![row(1, "search"), row(2, "action")], 1);
     let out = rig.reply(ask, upload_answer(&[(1, ev::Outcome::Taken), (2, ev::Outcome::Refused)]));
     let read = match choices(&out).as_slice() {
         [(id, None)] => *id,
         _ => read_of(&rig.happen(Happened::Wake)),
     };
     rig.reply(read, state(Recording::Off));
-    assert_eq!((rig.choice().form, rig.choice().switch_on), (RecapForm::Old, Some(false)));
+    assert_eq!((recorded(&rig), rig.choice().switch_on), (false, Some(false)));
 }
 
 /// Point 8: a new epoch (the connection changed, the server checked again) reads the state.
@@ -606,7 +846,7 @@ fn a_new_check_of_the_server_reads_the_state_again() {
     let out = rig.reply(hello, choice_hello());
     let read = read_of(&out);
     rig.reply(read, state(Recording::Off));
-    assert_eq!(rig.choice().form, RecapForm::Old);
+    assert_eq!(recorded(&rig), false);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -620,6 +860,9 @@ fn the_phone_reads_the_same_view() {
     let view = serde_json::to_value(rig.choice()).unwrap();
     assert_eq!(view["recording"], "not_told");
     assert_eq!(view["notice_wanted"], true);
-    assert_eq!(view["form"], "old");
+    assert!(view.get("form").is_none(), "the journal is told by effects, not by a form to decide");
     assert_eq!(view["words"]["title"], words::RECAP_ONCE_TITLE);
+    let effects = serde_json::to_value([RecapJournalDo::SwitchOn { account: ours(), life: 1 }, RecapJournalDo::SwitchOff { account: ours(), life: 1 }]).unwrap();
+    assert_eq!((effects[0]["switch_on"]["life"].as_u64(), effects[1]["switch_off"]["life"].as_u64()), (Some(1), Some(1)), "{effects}");
+    assert_eq!(effects[1]["switch_off"]["account"], serde_json::to_value(ours()).unwrap());
 }

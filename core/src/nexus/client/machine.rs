@@ -977,7 +977,9 @@ impl Client {
             return;
         }
         if flight.epoch == self.epoch(&flight.origin) {
-            self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
+            // A2: a press whose write was handed out may have reached the server.
+            let how = if flight.granted && matches!(flight.what, Purpose::RecapChoice { choice: Some(_), .. }) { How::Cut } else { How::Connect };
+            self.failed_purpose(flight.what, Failure { how, inside: None, permission: None }, given);
         } else {
             self.stale_transport(flight, out);
         }
@@ -2080,6 +2082,12 @@ impl Client {
             }
             // The note stays kept, and is told later.
             Purpose::Tell { .. } => {}
+            // A2: a press that never reached the server changed nothing (one that may have is
+            // read again: `settle_press_out`).
+            Purpose::RecapChoice { scope, choice: Some(choice), .. } if !matches!(failure.how, How::Timeout | How::Cut) => {
+                self.recap_press_not_sent(scope, choice);
+                self.unreached(given);
+            }
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
             Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapChoice { .. } | Purpose::RecapEvents { .. }

@@ -144,6 +144,9 @@ thread_local! {
     static SCOPE: Cell<Option<Scope>> = const { Cell::new(None) };
     static RECAP_CONFIRMED: Cell<Option<Scope>> = const { Cell::new(None) };
     static RECAP_SWITCHED: Cell<Option<Scope>> = const { Cell::new(None) };
+    /// A2: core's SwitchOff for this scope in this run, until its SwitchOn: nothing in the
+    /// recap form, whatever a kept switch, a waiting report or a status taken meanwhile says.
+    static RECAP_OFF: Cell<Option<Scope>> = const { Cell::new(None) };
     static PLAY: RefCell<Play> = const { RefCell::new(Play::new()) };
     static SEARCH: RefCell<Vec<Search>> = const { RefCell::new(Vec::new()) };
 }
@@ -217,6 +220,7 @@ fn change_scope(scope: Option<Scope>, why: Stopped, kept_recap: bool) {
     SCOPE.set(scope);
     RECAP_CONFIRMED.set(None);
     RECAP_SWITCHED.set(scope.filter(|_| kept_recap));
+    RECAP_OFF.set(None);
     if let Some(service) = SERVICE.get() {
         service.change(reader::ChangeRequest {
             update: reader::Update::ScopeChanged(scope), finished: None,
@@ -320,6 +324,15 @@ pub(crate) fn handle_recap(command: RecapJournalDo, happened: impl FnOnce(Happen
             Update::RecapSettle(Scope::new(account, life), ids, Settlement::Taken(at_ms)),
         RecapJournalDo::Refused { account, life, ids } =>
             Update::RecapSettle(Scope::new(account, life), ids, Settlement::Refused(now_ms())),
+        RecapJournalDo::SwitchOn { account, life } => {
+            let scope = Scope::new(account, life);
+            if RECAP_OFF.get() == Some(scope) { RECAP_OFF.set(None); }
+            Update::RecapSwitch(scope, true)
+        }
+        RecapJournalDo::SwitchOff { account, life } => {
+            RECAP_OFF.set(Some(Scope::new(account, life)));
+            Update::RecapSwitch(Scope::new(account, life), false)
+        }
     };
     let (finished, receipt) = mpsc::channel();
     if let Some(service) = SERVICE.get() {
@@ -336,7 +349,7 @@ pub(crate) fn take_waiting() -> Option<Happened> {
         if waiting.scope != scope { continue; }
         let (account, life, pending, from_sequence) = (scope.owner()?, scope.life, waiting.pending, waiting.from);
         if waiting.recap {
-            RECAP_SWITCHED.set(Some(scope));
+            if waiting.switched { RECAP_SWITCHED.set(Some(scope)); }
             return Some(Happened::Recap(RecapInput::Waiting { account, life, pending, from_sequence }));
         }
         return Some(Happened::EventsWaiting { account, life, pending, from_sequence });
@@ -355,7 +368,7 @@ pub(crate) fn recap_confirmed(status: Option<&RecapStatus>) {
 
 pub(crate) fn recording_recap() -> bool {
     let Some(scope) = SCOPE.get() else { return false };
-    RECAP_CONFIRMED.get() == Some(scope) || RECAP_SWITCHED.get() == Some(scope)
+    RECAP_OFF.get() != Some(scope) && (RECAP_CONFIRMED.get() == Some(scope) || RECAP_SWITCHED.get() == Some(scope))
 }
 
 pub(crate) fn finish() {
@@ -964,7 +977,7 @@ pub(crate) mod tests {
             let status = RecapStatus {
                 account: self.scope.owner().unwrap(), life: self.scope.life, confirmed,
                 notice: None, accepting: !confirmed, account_full: false, unreachable: false, words: None,
-                row: if confirmed { nexus_core::nexus::client::RecapRow::Accepted } else { nexus_core::nexus::client::RecapRow::Checking },
+                row: Some(if confirmed { nexus_core::nexus::client::RecapRow::Accepted } else { nexus_core::nexus::client::RecapRow::Checking }),
                 row_words: "",
             };
             recap_confirmed(Some(&status));
@@ -1127,6 +1140,27 @@ pub(crate) mod tests {
         assert!(!recording_recap());
         assert_eq!((RECAP_CONFIRMED.get(), RECAP_SWITCHED.get()), (None, None));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A2 (round 2, must fix 1): core's SwitchOff ends this run's recap form in the window at
+    /// once, the kept switch the run started with included, and a status taken meanwhile does
+    /// not undo it; only core's SwitchOn (the server's yes) does.
+    #[test]
+    fn a_switch_off_ends_the_recap_form_in_this_run_at_once() {
+        let probe = JournalProbe::new(1);
+        let (account, life) = (probe.scope.owner().unwrap(), probe.scope.life);
+        change_scope(Some(probe.scope), Stopped::Stopped, true);
+        assert!(recording_recap(), "the kept switch: the last known state");
+        let _ = handle_recap(RecapJournalDo::SwitchOff { account, life }, |_| {});
+        assert!(!recording_recap(), "off at the answer");
+        assert!(ActionTime::now().is_none(), "nothing more in the recap form, likes included");
+        probe.confirm(true);
+        assert!(!recording_recap(), "a status taken meanwhile does not undo the off");
+        let _ = handle_recap(RecapJournalDo::SwitchOn { account, life }, |_| {});
+        assert!(recording_recap(), "the server's yes");
+        let _ = handle_recap(RecapJournalDo::SwitchOff { account, life }, |_| {});
+        assert!(!recording_recap());
+        change_scope(None, Stopped::Stopped, false);
     }
 
     #[test]

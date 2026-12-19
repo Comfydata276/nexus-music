@@ -109,7 +109,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
     let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, nexus_core::nexus::events::lookback::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
-        recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS, nexus_core::nexus::lyrics::PATH].contains(&path)
+        recap::PATH, recap::NOTICE_PATH, recap::CHOICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS, nexus_core::nexus::lyrics::PATH].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
             line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path)
@@ -680,6 +680,19 @@ mod tests {
         assert!(!allowed(true, &url, Some(&session)));
         assert!(!allowed(false, &format!("{url}?q=a"), Some(&session)));
         assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)));
+    }
+
+    /// A2: the recap choice call leaves the device: `send` refuses locally only what
+    /// `allowed` refuses, so every recap path core asks is admitted, with a session only.
+    #[test]
+    fn the_recap_choice_call_is_admitted_with_a_session() {
+        let session = account::Session::from_bytes([7; account::SECRET_BYTES]).authorization();
+        for path in [recap::PATH, recap::NOTICE_PATH, recap::CHOICE_PATH] {
+            let url = format!("https://nexus.example.org{path}");
+            assert!(allowed(false, &url, Some(&session)), "{path}");
+            assert!(!allowed(false, &url, None), "{path}");
+            assert!(!allowed(true, &url, Some(&session)), "{path}");
+        }
     }
 
     /// A session only in its own form, and never with `hello` or a sign-in.

@@ -1,6 +1,6 @@
 //! The format-2 files are outside the directory the shipped writer scans.
 use super::*;
-use events::recap::{self, JournalSegment, RecordingForm, Row, Switch};
+use events::recap::{self, JournalSegment, OffMarker, OnDisk, RecordingForm, Row, Switch, SwitchedOff};
 
 pub(super) fn root_at(legacy: &Path) -> PathBuf {
     legacy.with_file_name(recap::JOURNAL_DIRECTORY)
@@ -15,9 +15,24 @@ pub(in crate::journal) fn claims(root: &Path, scope: Scope) -> PathBuf {
     directory(root, scope.account).0.join("action-claims").join(scope.life.to_string())
 }
 
+/// Whether a start of `scope` records in the recap form by what is kept (the window's first
+/// turn): the switch file of the life and no off marker for it (core's [`recap::recap_form`]).
 pub(in crate::journal) fn has_switch(legacy: &Path, scope: Scope) -> bool {
     let dir = directory(legacy, scope.account);
-    read_json::<Switch>(&dir.0.join("switch.json")).ok().flatten().is_some_and(|marker| marker.life == scope.life)
+    let disk = OnDisk { recap_file_of_life: false, ..kept_files(&dir) };
+    recap::recap_form(scope.life, disk, false) == RecordingForm::Recap
+}
+
+/// The switch file and the off marker as read. Unreadable or locked: no switch (C53), and an
+/// off marker that counts (A2): both record less.
+fn kept_files(dir: &JournalDirectory) -> OnDisk {
+    let switch = read_json::<Switch>(&dir.0.join(recap::SWITCH_FILE)).ok().flatten();
+    let off = match read_json::<SwitchedOff>(&dir.0.join(recap::OFF_FILE)) {
+        Ok(None) => OffMarker::Absent,
+        Ok(Some(marker)) => OffMarker::Kept(marker),
+        Err(_) => OffMarker::Unreadable,
+    };
+    OnDisk { switch, off, recap_file_of_life: false }
 }
 
 pub(in crate::journal) fn read(dir: &JournalDirectory, number: u64) -> io::Result<(usize, Option<recap::JournalFile>)> {
@@ -51,7 +66,8 @@ pub(super) fn high_water(legacy: &Path) -> io::Result<u64> {
 
 pub(super) struct Lane {
     dir: JournalDirectory,
-    switched: Option<Switch>,
+    /// What decides the form, as on disk (A2: core's [`recap::recap_form`] decides from it).
+    disk: OnDisk,
     files: Vec<Segment>,
     append_to: Option<u64>,
     actions: HashSet<EventId>,
@@ -79,7 +95,7 @@ impl Lane {
         }
         // Unreadable or locked counts as not switched (C53): plays go the old way, never the
         // new form on a life nobody confirmed, and the next confirmed status rewrites it.
-        let mut switched: Option<Switch> = read_json(&dir.0.join("switch.json")).ok().flatten();
+        let mut disk = kept_files(&dir);
         let mut files = Vec::new();
         let mut rows = Vec::new();
         let mut continuation = dir.read_continuation().filter(|kept| kept.life == scope.life)
@@ -94,7 +110,7 @@ impl Lane {
                 continue;
             };
             if file.life == scope.life {
-                switched = Some(Switch { life: scope.life });
+                disk.recap_file_of_life = true;
             }
             if file.skipped_lines != 0 {
                 let mut repaired = recap::journal_header(file.life).map_err(invalid)?;
@@ -121,24 +137,46 @@ impl Lane {
             }
             files.push(segment);
         }
-        Ok((Self { dir, switched, files, append_to: None, actions, continuation, latest_start_at }, rows))
+        Ok((Self { dir, disk, files, append_to: None, actions, continuation, latest_start_at }, rows))
     }
 
     pub(super) fn switched(&self, life: u64) -> bool {
-        recap::recording_form(life, self.switched, false) == RecordingForm::Recap
+        recap::recap_form(life, self.disk, false) == RecordingForm::Recap
     }
 
+    /// Whether a row of `life` goes in the recap form now (installing the switch on the
+    /// server's confirmed yes). Never while the off marker of the life is kept (A2).
     pub(super) fn choose(&mut self, life: u64, confirmed: bool) -> io::Result<bool> {
-        match recap::recording_form(life, self.switched, confirmed) {
+        match recap::recap_form(life, self.disk, confirmed) {
             RecordingForm::Legacy => Ok(false),
             RecordingForm::Recap => Ok(true),
             RecordingForm::InstallSwitch(marker) => {
                 fs::create_dir_all(&self.dir.0)?;
-                write_json(&self.dir.0.join("switch.json"), &marker)?;
-                self.switched = Some(marker);
+                write_json(&self.dir.0.join(recap::SWITCH_FILE), &marker)?;
+                self.disk.switch = Some(marker);
                 Ok(true)
             }
         }
+    }
+
+    /// A2: core's `SwitchOn` (`on`) or `SwitchOff` for `life`, kept on disk before anything
+    /// else is recorded. Off: the marker written first, then the switch removed; on: the switch
+    /// written first, then the marker removed. A crash between leaves both, which reads as off.
+    pub(super) fn switch(&mut self, life: u64, on: bool) -> io::Result<()> {
+        fs::create_dir_all(&self.dir.0)?;
+        let (switch, off) = (self.dir.0.join(recap::SWITCH_FILE), self.dir.0.join(recap::OFF_FILE));
+        if on {
+            write_json(&switch, &Switch { life })?;
+            self.disk.switch = Some(Switch { life });
+            remove(&off)?;
+            self.disk.off = OffMarker::Absent;
+        } else {
+            write_json(&off, &SwitchedOff { life })?;
+            self.disk.off = OffMarker::Kept(SwitchedOff { life });
+            remove(&switch)?;
+            self.disk.switch = None;
+        }
+        Ok(())
     }
 
     pub(super) fn append(&mut self, life: u64, row: &Row) -> io::Result<bool> {
@@ -155,6 +193,7 @@ impl Lane {
                 number, oldest_at_ms: row.at_ms(), first_waiting: Some(number),
                 file: KeptFile { life, bytes: append.bytes.len() as u64, events: 1, pending: 1, final_at_ms: None },
             });
+            self.disk.recap_file_of_life = true;
             self.append_to = Some(number);
         } else if let Some(segment) = tail {
             if !append_flushed(&self.dir.journal(segment.number), &append.bytes, segment.file.bytes)? {
@@ -206,6 +245,7 @@ impl Lane {
             from: self.files.iter().filter(|file| file.file.life == scope.life)
                 .find_map(|file| file.first_waiting).unwrap_or(0),
             recap: true,
+            switched: self.switched(scope.life),
         }
     }
 

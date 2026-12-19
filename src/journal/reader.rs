@@ -113,6 +113,8 @@ pub(super) enum Update {
     RecapSettle(Scope, Vec<EventId>, Settlement),
     RecapLifeMoved(Scope),
     RecapResendAll([u8; 16]),
+    /// A2: core's `SwitchOn` (`true`) or `SwitchOff` (`false`) for this account and life.
+    RecapSwitch(Scope, bool),
 }
 
 pub(super) struct ChangeRequest {
@@ -126,4 +128,7 @@ pub(super) struct Waiting {
     pub(super) pending: u64,
     pub(super) from: u64,
     pub(super) recap: bool,
+    /// The recap journal records this life (its switch, or a recap file of the life, and no
+    /// off marker): the window records in the recap form by it until core says otherwise.
+    pub(super) switched: bool,
 }

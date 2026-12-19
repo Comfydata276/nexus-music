@@ -4410,14 +4410,14 @@ fn recap_notice_is_queried_after_a_fresh_password_sign_in() {
 fn the_recap_row_says_checking_offered_or_accepted_from_cores_state_alone() {
     let (mut rig, notice) = recap_client();
     let status = rig.client.recap_status().expect("offered by this server");
-    assert_eq!(status.row(), RecapRow::Checking);
-    assert_eq!(status.row().words(), "Checking for a recording notice…");
+    assert_eq!(status.row(), Some(RecapRow::Checking));
+    assert_eq!(status.row().unwrap().words(), "Checking for a recording notice…");
     rig.reply(notice, recap_notice(0, 1));
     let status = rig.client.recap_status().unwrap();
-    assert_eq!(status.row(), RecapRow::Offered);
-    assert_eq!(status.row().words(), "New recording notice. Read it when you are ready.");
+    assert_eq!(status.row(), Some(RecapRow::Offered));
+    assert_eq!(status.row().unwrap().words(), "New recording notice. Read it when you are ready.");
     rig.happen(Happened::Recap(RecapInput::Later));
-    assert_eq!(rig.client.recap_status().unwrap().row(), RecapRow::Offered, "Later is not a yes");
+    assert_eq!(rig.client.recap_status().unwrap().row(), Some(RecapRow::Offered), "Later is not a yes");
 }
 
 #[test]
@@ -4426,8 +4426,8 @@ fn the_recap_row_says_accepted_only_on_the_servers_yes() {
     rig.reply(notice, recap_notice(4, 1));
     let status = rig.client.recap_status().unwrap();
     assert!(status.confirmed && status.notice.is_none());
-    assert_eq!(status.row(), RecapRow::Accepted);
-    assert_eq!(status.row().words(), "Yearly recap recording accepted.");
+    assert_eq!(status.row(), Some(RecapRow::Accepted));
+    assert_eq!(status.row().unwrap().words(), "Yearly recap recording accepted.");
 }
 
 #[test]
