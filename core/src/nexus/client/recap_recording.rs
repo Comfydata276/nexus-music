@@ -1345,7 +1345,11 @@ impl Client {
             _ => None,
         };
         let (state, newer) = if stale { (None, state) } else { (state, None) };
-        if let Some(newer) = newer && live.recap.pressed.is_some_and(|(owner, _)| owner == scope) {
+        // Kept only if asked just before the press that is out (one step behind: no press ended
+        // since it was asked; none is asked while a press is out): never older than an answered write.
+        if let Some(newer) = newer && live.recap.pressed.is_some_and(|(owner, _)| owner == scope)
+            && serial.wrapping_add(1) == live.recap.choice_serial
+        {
             live.recap.kept = Some((scope, newer));
         }
         if choice.is_some() {

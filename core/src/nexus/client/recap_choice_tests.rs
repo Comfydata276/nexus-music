@@ -779,6 +779,38 @@ fn a_press_whose_answer_was_lost_ends_what_was_kept() {
     assert_eq!(rig.choice().switch_on, Some(false), "the confirming read, not the On kept before the lost press");
 }
 
+/// The lead's read of e81e4309: a slow read asked before an answered Switch off and answered
+/// while a second press is out is older than that answered write: it is never kept, and the
+/// second press that never leaves falls back to the answered Off.
+#[test]
+fn a_read_older_than_an_answered_press_is_not_kept_for_the_next() {
+    // (The comparisons switch is not given while off, so the second press here is Switch on.)
+    for second in [RecapPress::SwitchOn] {
+        let mut disk = Disk::default();
+        let mut rig = answered(Recording::On);
+        disk.apply(&mut rig);
+        let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+        let (off, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOff)));
+        rig.happen_lined(answered_with(off, state_in(Recording::Off, true, 1)));
+        assert_eq!(rig.choice().comparisons, None, "no comparisons switch while off");
+        let (pressed, _) = sent(&rig.happen_lined(press(second)));
+        rig.happen_lined(answered_with(read, state(Recording::On)));
+        disk.apply(&mut rig);
+        rig.fail(pressed, How::Connect);
+        assert!(disk.apply(&mut rig).iter().all(|(on, _)| !on), "{second:?}: nothing switches it on");
+        assert_eq!(rig.choice().switch_on, Some(false), "{second:?}: the answered Off");
+        assert!(!disk.play(&rig), "{second:?}: the old form");
+        drop(rig);
+        let mut next = Rig::new(DeviceKind::Pc);
+        next.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+        next.happen(Happened::Recap(RecapInput::Enable));
+        next.happen(Happened::Network { up: false });
+        later(&mut next, 60_000, Happened::Recap(RecapInput::Wanted));
+        disk.apply(&mut next);
+        assert!(!disk.play(&next), "{second:?}: a new run with no connection: the old form");
+    }
+}
+
 /// Point 5: switching on from `not_told` is a real press and settles the notice.
 #[test]
 fn switching_on_from_not_told_settles_the_notice() {
