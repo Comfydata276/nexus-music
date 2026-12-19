@@ -13,6 +13,7 @@ pub(crate) struct Probe {
     loading: mpsc::Sender<(usize, Vec<(String, usize)>)>,
     pub blanks: mpsc::Receiver<(usize, Vec<(String, usize)>)>,
     pub displayed: bool,
+    pub initial_first: Option<u64>,
     pub day: u32,
     period: usize,
     previous: Arc<Mutex<Option<reads::Paint>>>,
@@ -22,7 +23,7 @@ impl Probe {
     pub fn new() -> Self {
         let (send, paints) = mpsc::channel();
         let (loading, blanks) = mpsc::channel();
-        Self { loading, blanks, window: reads::Window::default(), send, paints, displayed: false, day: 9, period: 0, previous: Arc::default() }
+        Self { initial_first: None, loading, blanks, window: reads::Window::default(), send, paints, displayed: false, day: 9, period: 0, previous: Arc::default() }
     }
 
     pub fn open(&mut self, period: usize) {
@@ -32,7 +33,10 @@ impl Probe {
         let loading = self.loading.clone();
         let previous = Arc::downgrade(&self.previous);
         let access = crate::nexus::with_stats_access(|access| access.unwrap());
-        self.window.open(period, access, Vec::new(), Arc::new(move || now), move |paint| {
+        if let Some(paint) = self.previous.lock().unwrap().as_ref().filter(|paint| paint.current()) {
+            self.window.remember(paint);
+        }
+        self.initial_first = self.window.open(period, access, Vec::new(), Arc::new(move || now), move |paint| {
             if !paint.current() { return; }
             if paint.page.stats.is_empty() {
                 let _ = loading.send((paint.period, paint.page.filters));
@@ -43,6 +47,10 @@ impl Probe {
                 let _ = send.send(shown);
             }
         });
+    }
+
+    pub fn notice(&self) -> String {
+        self.previous.lock().unwrap().as_ref().unwrap().page.notice.clone()
     }
 
     pub fn counts(&self) -> (usize, u64) { self.window.counts() }

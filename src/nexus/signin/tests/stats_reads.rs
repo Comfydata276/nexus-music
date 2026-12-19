@@ -22,10 +22,13 @@ fn grant(ask: &Ask) -> Option<Box<dyn FnOnce()>> {
 
 fn summary(rig: &CallsRig, who: core::AppScope) {
     let ask = next(rig, events::STATS_PATH);
-    let wire = grant(&ask).expect("summary granted");
+    grant(&ask).expect("summary granted")();
+    answer_summary(ask, who);
+}
+
+fn answer_summary(ask: Ask, who: core::AppScope) {
     let data = events::StatsPage { starts: 1, recent: vec![], next: None, account_revision: None };
     let body = account::encode(&account::Reply::Done { result: data, receipt: receipt(who) }).unwrap();
-    wire();
     respond(ask, 200, body.bytes());
 }
 
@@ -201,6 +204,7 @@ fn hidden_today_rekeys_before_restore_without_a_tick() {
         page.hide();
         page.day += 1;
         page.restore();
+        assert_eq!(page.initial_first, None, "hide dropped the year hint");
         assert!(!page.displayed, "restore must clear yesterday before exposure");
         complete(rig, page, who, 0, false);
     });
@@ -322,6 +326,7 @@ fn all_time_keeps_the_years_while_the_next_summary_is_held() {
         complete(rig, page, who, 0, false);
         assert_eq!(page.blanks.recv_timeout(Duration::from_secs(5)).unwrap().0, 0);
         open(page, stats::ALL);
+        assert_eq!(page.initial_first, Some(1_593_561_600_000), "synchronous loading page");
         let (period, filters) = page.blanks.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(period, stats::ALL);
         assert!(filters.iter().any(|(_, code)| *code == 2020), "first year missing from {filters:?}");
@@ -336,11 +341,20 @@ fn three_unchanged_ticks_skip_projection_but_candidates_and_recovery_paint() {
         open(page, 0);
         complete(rig, page, who, 0, false);
         let baseline = page.counts().1;
-        for _ in 0..3 {
+        for tick in 1..=3 {
             page.tick();
-            summary(rig, who);
-            deliver(rig);
-            assert_eq!(page.counts().1, baseline, "unchanged healthy mark");
+            if tick == 2 {
+                // The driver's result may beat the transport's cleanup.
+                let ask = next(rig, events::STATS_PATH);
+                let wire = grant(&ask).unwrap();
+                answer_summary(ask, who);
+                deliver(rig);
+                wire();
+            } else {
+                summary(rig, who);
+                deliver(rig);
+            }
+            assert_eq!(page.counts().1, baseline, "unchanged healthy mark on tick {tick}");
         }
         assert!(page.paints.try_recv().is_err());
         page.candidates_changed();
@@ -357,9 +371,11 @@ fn three_unchanged_ticks_skip_projection_but_candidates_and_recovery_paint() {
         respond(ask, refusal.status(), account::encode(&refusal).unwrap().bytes());
         deliver(rig);
         assert_eq!(painted(), baseline + 2, "error on retained data");
+        assert!(!page.notice().is_empty());
         page.tick();
         summary(rig, who);
         deliver(rig);
         assert_eq!(painted(), baseline + 3, "same mark clears the error");
+        assert!(page.notice().is_empty());
     });
 }

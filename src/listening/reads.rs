@@ -4,7 +4,8 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
-use nexus_core::nexus::events::{stats, read_queue::{Access, Call, Effects, ReadQueue, Status, Version, Want}};
+use nexus_core::nexus::client::AppScope;
+use nexus_core::nexus::events::{STATS_PATH, stats, read_queue::{Access, Call, Effects, ReadQueue, Status, Version, Want}};
 use nexus_core::nexus::requests::TransportError;
 use crate::app_nexus_calls::{self as calls, JournalAccount, StatsResult};
 use crate::local_time::Here;
@@ -35,6 +36,7 @@ fn account(access: Access) -> JournalAccount {
 
 struct Screen {
     period: usize,
+    first: Option<(AppScope, u64)>,
     account: JournalAccount,
     active: AtomicBool,
     paint: AtomicU64,
@@ -86,6 +88,8 @@ struct Owner {
 #[derive(Default)]
 pub(super) struct Window {
     owners: Vec<Weak<Owner>>,
+    // Only the year hint from an accepted paint survives a chip change.
+    first: Option<(AppScope, u64)>,
     current: Option<(Arc<Owner>, Arc<Screen>)>,
 }
 
@@ -94,12 +98,16 @@ impl Window {
         self.current.as_ref().is_some_and(|(_, screen)| screen.active.load(SeqCst))
     }
 
+    pub fn remember(&mut self, paint: &Paint) {
+        self.first = paint.displayed.as_ref().map(|read| read.key.scope()).zip(paint.first_ms);
+    }
+
     pub fn invalidate(&self) {
         if let Some((_, screen)) = &self.current { screen.active.store(false, SeqCst); }
     }
 
     pub fn open(&mut self, period: usize, access: Access, playlists: Vec<Playlist>, clock: Clock,
-        deliver: impl Fn(Paint) + Send + Sync + 'static) {
+        deliver: impl Fn(Paint) + Send + Sync + 'static) -> Option<u64> {
         let key = account(access);
         let takeover = self.current.as_ref().is_none_or(|(owner, _)| owner.account != key);
         if takeover {
@@ -114,7 +122,9 @@ impl Window {
             self.owners.push(Arc::downgrade(&owner));
             owner
         });
+        self.first = self.first.filter(|(scope, _)| *scope == access.session.scope);
         let screen = Arc::new(Screen {
+            first: self.first,
             account: key, period, active: AtomicBool::new(true), paint: AtomicU64::new(0),
             #[cfg(test)]
             projections: AtomicU64::new(0),
@@ -130,9 +140,11 @@ impl Window {
             let next = state.queue.generation() + 1;
             if takeover { state.queue.restore(next, fresh) } else { state.queue.select(next, fresh) }
         }));
+        self.first.map(|(_, ms)| ms)
     }
 
     pub fn close(&mut self, hide: bool) {
+        self.first = None;
         let Some((owner, screen)) = self.current.take() else { return };
         screen.active.store(false, SeqCst);
         enqueue(move || owner.step(|state, _| {
@@ -189,6 +201,7 @@ pub(super) struct Paint {
     revision: u64,
     candidates: u64,
     pub displayed: Option<super::Displayed>,
+    first_ms: Option<u64>,
     pub period: usize,
     pub page: crate::pages::PageData,
     library: Option<u64>,
@@ -268,11 +281,14 @@ impl Owner {
                     let displayed = key.map(|key| super::Displayed::new(key, now.date_naive(), data));
                     let input = displayed.as_ref().and_then(super::Displayed::input);
                     let period = screen.period;
-                    let first = input.as_ref().and_then(|input| input.data.first_ms());
+                    let first_ms = match &input {
+                        Some(input) => input.data.first_ms(),
+                        None => screen.first.filter(|(scope, _)| Some(*scope) == key.map(Want::scope)).map(|(_, ms)| ms),
+                    };
                     #[cfg(test)]
                     screen.projections.fetch_add(1, SeqCst);
-                    let page = crate::pages::stats_page(period, first, words, input, &playlists);
-                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, period, page, library };
+                    let page = crate::pages::stats_page(period, first_ms, words, input, &playlists);
+                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, first_ms, period, page, library };
                     if paint.current() { (screen.deliver)(paint); }
                 });
             }
@@ -283,7 +299,7 @@ impl Owner {
             let attempt = Attempt {
                 #[cfg(test)]
                 finished: Arc::default(),
-                owner: self.clone(), call, granted_ask: Arc::default(), withdrawn: Arc::default(),
+                owner: self.clone(), call, summary: false, granted_ask: Arc::default(), withdrawn: Arc::default(),
             };
             enqueue(move || { std::thread::spawn(move || attempt.run()); });
         }
@@ -299,6 +315,7 @@ impl Owner {
 pub(crate) struct Attempt {
     owner: Arc<Owner>,
     call: Call,
+    summary: bool,
     granted_ask: Arc<OnceLock<u64>>,
     #[cfg(test)]
     finished: Arc<OnceLock<mpsc::Sender<()>>>,
@@ -327,17 +344,36 @@ impl Attempt {
         permission.allowed
     }
 
-    pub fn ended(&self, ask: u64) {
-        if self.granted_ask.get() != Some(&ask) { return; }
+    // Either terminal can settle the call. Only a summary that goes
+    // Ready → Ready has validated the previous data without changing it.
+    // Keep its paint ticket alive, even if the UI hasn't applied it yet.
+    // Candidate changes issue their own Show independently of settlement.
+    fn finish(&self, settle: impl FnOnce(&mut ReadQueue, Option<Want>) -> Effects) {
         self.owner.step(|state, access| {
+            let ready = self.summary && matches!(state.queue.view(state.version), Some((Status::Ready, _)));
             let fresh = state.fresh(access);
-            state.queue.transport_ended(self.call, fresh, elapsed())
+            let mut effects = settle(&mut state.queue, fresh);
+            if ready && let Some(version) = effects.show
+                && version.generation == state.version.generation
+                && matches!(state.queue.view(version), Some((Status::Ready, _))) {
+                state.version = version;
+                effects.show = None;
+            }
+            effects
         });
     }
 
-    fn run(self) {
+    pub fn ended(&self, ask: u64) {
+        if self.granted_ask.get() != Some(&ask) { return; }
+        self.finish(|queue, fresh| queue.transport_ended(self.call, fresh, elapsed()));
+    }
+
+    fn run(mut self) {
         let result = match self.call.post() {
-            Ok((path, body, _)) => calls::post_stats(self.call.scope(), path, body.bytes(), self.clone()),
+            Ok((path, body, _)) => {
+                self.summary = path == STATS_PATH;
+                calls::post_stats(self.call.scope(), path, body.bytes(), self.clone())
+            }
             Err(_) => StatsResult::Reply(Err(TransportError::Stopped)),
         };
         let completed = match result {
@@ -345,12 +381,9 @@ impl Attempt {
             StatsResult::Reply(reply) => Some(self.call.decode(reply.as_ref()
                 .map(|reply| (reply.status, reply.body.as_slice())).map_err(|err| *err))),
         };
-        self.owner.step(|state, access| {
-            let fresh = state.fresh(access);
-            match completed {
-                Some(result) => state.queue.driver_done(result, fresh, elapsed()),
-                None => state.queue.no_room(self.call, fresh, elapsed()),
-            }
+        self.finish(|queue, fresh| match completed {
+            Some(result) => queue.driver_done(result, fresh, elapsed()),
+            None => queue.no_room(self.call, fresh, elapsed()),
         });
 
         #[cfg(test)]

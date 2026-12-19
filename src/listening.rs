@@ -276,19 +276,20 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
                 READS.with_borrow(|window| window.check(refresh));
                 return;
             }
-            READS.with_borrow_mut(|window| {
+            let first = READS.with_borrow_mut(|window| {
                 window.open(period, a, ctl.playlists.borrow().clone(), Arc::new(crate::local_time::now), |mut paint| {
                     post(move |ctl| {
                         if ctl.current_route() != Some(Route::Stats(paint.period))
                             || !ctl.requests_window_visible() || !paint.current() { return; }
                         let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+                        READS.with_borrow_mut(|window| window.remember(&paint));
                         DISPLAYED.with_borrow_mut(|slot| Displayed::install(slot, paint.displayed, &mut paint.page));
                         ctl.apply_page(paint.page, scroll);
                     });
-                });
+                })
             });
             DISPLAYED.set(None);
-            ctl.render_stats(period, scroll, None, stats::CHECKING, None);
+            ctl.render_stats(period, scroll, first, stats::CHECKING, None);
             arm_midnight();
             return;
         }
@@ -298,6 +299,10 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
 }
 
 fn arm_midnight() {
+    if !READS.with_borrow(reads::Window::subscribed) {
+        MIDNIGHT.with(slint::Timer::stop);
+        return;
+    }
     let now = crate::local_time::now();
     let tomorrow = stats::span(0, &now).before_ms;
     let delay = tomorrow.saturating_sub(now.timestamp_millis().max(0) as u64).max(1);
@@ -362,6 +367,7 @@ pub(crate) fn visibility_changed(ctl: &Rc<Controller>) {
 /// the new page. Withdraw the old route at the press, ahead of that work.
 pub(crate) fn changing_route() {
     READS.with_borrow(reads::Window::invalidate);
+    MIDNIGHT.with(slint::Timer::stop);
 }
 
 pub(crate) fn leave() {
