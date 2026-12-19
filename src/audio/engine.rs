@@ -1364,6 +1364,20 @@ fn run_resampler(rs: &mut ResamplerState, out: &mut Vec<f32>) {
     rs.input.drain(..consumed.min(rs.input.len()));
 }
 
+/// What a person is told when a song could not be opened (P2). When fetching it is what went
+/// wrong, the connection's own words, as when that happens later in a song ("The connection to
+/// the server went quiet.", "The connection dropped: …", "The station's stream went quiet."):
+/// the decoder finds no format in a stream that stopped coming ("no suitable format reader
+/// found") only because it was given nothing more. Only a file that came and could not be read
+/// is said to be one.
+fn open_failure_words(network: bool, fetched: Option<String>, probe: &SymError) -> String {
+    match (network, fetched) {
+        (true, Some(words)) => words,
+        (true, None) => "Lost the connection to the server.".into(),
+        (false, _) => format!("This file couldn't be read: {probe}"),
+    }
+}
+
 fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
     let fail = |message: String, unsupported: bool, shape| OpenError { message, unsupported, network: false, silent: false, shape };
     let (source, download): (Box<dyn symphonia::core::io::MediaSource>, Option<Download>) = match &request.local {
@@ -1421,7 +1435,8 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
             let silent = download.as_ref().is_some_and(|download| download.went_silent());
             let unsupported = matches!(e, SymError::Unsupported(_)) && !network;
             let shape = if network { FaultShape::Connection } else { FaultShape::Decode };
-            OpenError { message: format!("This file couldn't be read: {e}"), unsupported, network, silent, shape }
+            let fetched = download.as_ref().and_then(Download::failure);
+            OpenError { message: open_failure_words(network, fetched, &e), unsupported, network, silent, shape }
         })?;
     if let Some(download) = &download {
         download.allow_seeking();

@@ -110,6 +110,10 @@ struct State {
     /// How much had arrived when the try was ended for going quiet. If the same connection
     /// then brings more and closes cleanly, the song arrived after all.
     ended_at: Option<u64>,
+    /// What a read that gave up by itself said (a station gone quiet, a far-off part given up
+    /// on), which is not the download's own `error`: so a song that could not be opened is said
+    /// in those words, not the decoder's (P2).
+    said: Option<String>,
     /// For a live stream: the stretch of it currently held in memory, and where in the
     /// stream that stretch begins. (A live stream never ends, so it can't go in a file.)
     held: VecDeque<u8>,
@@ -238,6 +242,7 @@ impl Download {
                 restarts: 0,
                 brought: false,
                 ended_at: None,
+                said: None,
                 held: VecDeque::new(),
                 held_from: 0,
             }),
@@ -279,6 +284,13 @@ impl Download {
     /// Whether the try ended because its connection went silent (see `Shared::silent`).
     pub fn went_silent(&self) -> bool {
         self.shared.silent.load(Ordering::Relaxed)
+    }
+
+    /// What went wrong fetching this track, in the words a person is told (P2): what a read
+    /// that gave up by itself said, else the download's own error. None if nothing did.
+    pub fn failure(&self) -> Option<String> {
+        let state = self.shared.state.lock().unwrap();
+        state.said.clone().or_else(|| state.error.clone())
     }
 
     /// Makes the source report itself unseekable until `allow_seeking` is called.
@@ -623,6 +635,7 @@ impl SourceReader {
             side.dropped.store(true, Ordering::Relaxed);
             reader.side = None;
             reader.shared.trouble.store(true, Ordering::Relaxed);
+            reader.shared.state.lock().unwrap().said = Some(reason.clone());
             Err(io::Error::other(reason))
         };
         loop {
@@ -727,7 +740,9 @@ impl Read for SourceReader {
                 // A station that has sent nothing since it answered: as good as dropped (PD1e).
                 if since.elapsed() > if state.brought { STALL_GIVE_UP } else { STALL_RESTART } {
                     self.shared.trouble.store(true, Ordering::Relaxed);
-                    return Err(io::Error::other("The station's stream went quiet."));
+                    let words = "The station's stream went quiet.";
+                    state.said = Some(words.into());
+                    return Err(io::Error::other(words));
                 }
             }
         }
