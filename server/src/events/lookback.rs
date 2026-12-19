@@ -299,7 +299,7 @@ pub fn read_db(
     // Pass 1: page candidate Starts using existing `listening_recent` index (no 32,000 cap).
     let mut start_stmt = db
         .prepare(
-            "SELECT at_ms, row_id, device, line, raw_event, received_ms
+            "SELECT at_ms, row_id, device, CASE WHEN raw_event IS NULL THEN line ELSE '' END, raw_event, received_ms
              FROM listening_events
              WHERE account = ?1 AND is_start = 1 AND at_ms >= ?2 AND at_ms < ?3
                AND (at_ms < ?4 OR (at_ms = ?4 AND row_id < ?5))
@@ -353,7 +353,7 @@ pub fn read_db(
 
         let mut follow_stmt = db
             .prepare(
-                "SELECT event_id, device, line, raw_event, received_ms
+                "SELECT event_id, device, CASE WHEN raw_event IS NULL THEN line ELSE '' END, raw_event, received_ms
                  FROM listening_events
                  WHERE account = ?1 AND event_id > ?2 AND is_start = 0 AND at_ms >= ?3
                  ORDER BY event_id ASC

@@ -563,3 +563,196 @@ fn pre_switch_period_uses_accounts_most_recorded_zone_from_later_months() {
     assert_eq!(res.estimated_offset_min, Some(600));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn proc_mem_kib(field: &str) -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else { return 0 };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            if let Some(val) = rest.split_whitespace().next() {
+                return val.parse().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+fn build_synthetic_year_db(name: &str, accounts_count: u64, total_plays: u64) -> (PathBuf, Vec<u64>, u64) {
+    let root = std::env::temp_dir().join(format!("nexus-lb-bench-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let (mut keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), now)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut accounts = Vec::new();
+    for a in 0..accounts_count {
+        let (_code, print) = nexus_music_server::accounts::setup::make_code(
+            &nexus_music_server::accounts::setup::CodeKey::of(&keeper),
+        )
+        .unwrap();
+        let email = format!("bench-{a}@example.org");
+        let num = keeper
+            .make_account(&email, "Bench User", a == 0, First::Code(&print, now + 600_000), now)
+            .unwrap();
+        accounts.push(num);
+    }
+    keeper.close();
+
+    let db_path = root.join("data").join("nexus.db");
+    let mut db = data::connect(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA synchronous = OFF; PRAGMA journal_mode = WAL;").unwrap();
+
+    // 2026-01-01 00:00:00 +10:00 == 2025-12-31T14:00:00Z
+    let year_start_ms: u64 = 1_767_189_600_000;
+    let year_span_ms: u64 = 365 * 86_400_000;
+    let step_ms = year_span_ms / total_plays.max(1);
+
+    let mut total_rows = 0u64;
+    {
+        let tx = db.transaction().unwrap();
+        let mut ins = tx
+            .prepare(
+                "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, raw_event, received_ms)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .unwrap();
+        let mut next_id = 1u64;
+        for i in 0..total_plays {
+            let acc = accounts[(i % accounts_count) as usize] as i64;
+            let at = year_start_ms + i * step_ms;
+            let start_id = eid(next_id);
+            next_id += 1;
+            let stop_id = eid(next_id);
+            next_id += 1;
+            let song_n = i % 1_500;
+            let art_n = i % 250;
+            let alb_n = i % 400;
+            let pl_n = i % 30;
+            let start_hex = start_id.to_hex();
+            let stop_hex = stop_id.to_hex();
+
+            let start_line = format!(
+                r#"{{"id":"{start_hex}","at_ms":{at},"event":{{"kind":"start","song_id":"song-{song_n}","title":"Synthetic Track Number {song_n}","artist":"Synthetic Artist {art_n} feat. Guest {pl_n}","album":"Synthetic Album {alb_n}","genres":["Indie Folk","Acoustic"],"from":{{"kind":"playlist","id":"pl-{pl_n}"}},"began":"pressed_here","sound":"streamed","position_ms":0}},"sequence":{}}}"#,
+                i * 4 + 1
+            );
+            let start_raw = format!(
+                r#"{{"id":"{start_hex}","at_ms":{at},"sequence":{},"local":{{"offset_min":600,"zone":"Australia/Brisbane"}},"event":{{"kind":"start","song_id":"song-{song_n}","title":"Synthetic Track Number {song_n}","artist":"Synthetic Artist {art_n} feat. Guest {pl_n}","album":"Synthetic Album {alb_n}","genres":["Indie Folk","Acoustic"],"from":{{"kind":"playlist","id":"pl-{pl_n}","name":"Synthetic Playlist Label {pl_n}"}},"began":"pressed_here","sound":"streamed","position_ms":0,"artists":[{{"id":"art-{art_n}","name":"Synthetic Artist {art_n}","mbid":"11111111-2222-3333-4444-555555555555"}},{{"id":"guest-{pl_n}","name":"Guest {pl_n}","mbid":"22222222-3333-4444-5555-666666666666"}}],"album_artists":[{{"id":"art-{art_n}","name":"Synthetic Artist {art_n}","mbid":"11111111-2222-3333-4444-555555555555"}}],"album_id":"alb-{alb_n}","release_year":2024,"track_length_ms":210000,"track_number":3,"disc_number":1,"recording_mbid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","album_mbid":"99999999-8888-7777-6666-555555555555","car_connected":false,"offline_mode":false,"shuffle":true,"repeat":"off"}}}}"#,
+                i * 4 + 1
+            );
+            ins.execute(params![acc, start_hex, at as i64, 1i64, start_line, start_raw, (at + 1000) as i64])
+                .unwrap();
+            total_rows += 1;
+
+            let heard: u32 = if i % 10 == 0 { 15_000 } else { 180_000 };
+            let why = if i % 10 == 0 { "next" } else { "finished" };
+            let stop_at = at + u64::from(heard);
+            let stop_line = format!(
+                r#"{{"id":"{stop_hex}","at_ms":{stop_at},"event":{{"kind":"stop","start":"{start_hex}","position_ms":{heard},"duration_ms":210000,"heard_ms":{heard},"why":{{"kind":"{why}"}}}},"sequence":{}}}"#,
+                i * 4 + 4
+            );
+            let stop_raw = format!(
+                r#"{{"id":"{stop_hex}","at_ms":{stop_at},"sequence":{},"local":{{"offset_min":600,"zone":"Australia/Brisbane"}},"event":{{"kind":"stop","start":"{start_hex}","position_ms":{heard},"duration_ms":210000,"heard_ms":{heard},"why":{{"kind":"{why}"}}}}}}"#,
+                i * 4 + 4
+            );
+            ins.execute(params![acc, stop_hex, stop_at as i64, 0i64, stop_line, stop_raw, (stop_at + 1000) as i64])
+                .unwrap();
+            total_rows += 1;
+
+            if i % 4 == 0 {
+                let pause_id = eid(next_id);
+                next_id += 1;
+                let resume_id = eid(next_id);
+                next_id += 1;
+                let pause_hex = pause_id.to_hex();
+                let resume_hex = resume_id.to_hex();
+                let p_at = at + 30_000;
+                let r_at = at + 40_000;
+                let p_line = format!(
+                    r#"{{"id":"{pause_hex}","at_ms":{p_at},"event":{{"kind":"pause","start":"{start_hex}","position_ms":30000}},"sequence":{}}}"#,
+                    i * 4 + 2
+                );
+                let r_line = format!(
+                    r#"{{"id":"{resume_hex}","at_ms":{r_at},"event":{{"kind":"resume","start":"{start_hex}","position_ms":30000}},"sequence":{}}}"#,
+                    i * 4 + 3
+                );
+                ins.execute(params![acc, pause_hex, p_at as i64, 0i64, p_line, p_line, (p_at + 1000) as i64])
+                    .unwrap();
+                ins.execute(params![acc, resume_hex, r_at as i64, 0i64, r_line, r_line, (r_at + 1000) as i64])
+                    .unwrap();
+                total_rows += 2;
+            }
+        }
+        drop(ins);
+        tx.commit().unwrap();
+    }
+    drop(db);
+    (root, accounts, total_rows)
+}
+
+#[test]
+#[ignore = "synthetic year performance and memory measurement (run explicitly in --release)"]
+fn synthetic_year_size_fixture_benchmark() {
+    for (label, accounts_count) in [("5-person-fixture (21,900 plays/account, 109,500 total)", 5u64), ("1-person-heavy (109,500 plays in one account)", 1u64)] {
+        let t_build = Instant::now();
+        let (root, accounts, total_rows) = build_synthetic_year_db(
+            if accounts_count == 5 { "5acc" } else { "1acc" },
+            accounts_count,
+            109_500,
+        );
+        let db_path = root.join("data").join("nexus.db");
+        let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "\n=== {label} ===\nDB built in {:.2}s: {total_rows} rows, {:.1} MiB on disk",
+            t_build.elapsed().as_secs_f64(),
+            db_bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        let periods: [(&str, Option<LocalDate>, Option<LocalDate>); 5] = [
+            ("Today (1d)", LocalDate::from_ymd(2026, 12, 31), LocalDate::from_ymd(2026, 12, 31)),
+            ("This week (7d)", LocalDate::from_ymd(2026, 12, 25), LocalDate::from_ymd(2026, 12, 31)),
+            ("This month (31d)", LocalDate::from_ymd(2026, 12, 1), LocalDate::from_ymd(2026, 12, 31)),
+            ("A year (365d)", LocalDate::from_ymd(2026, 1, 1), LocalDate::from_ymd(2026, 12, 31)),
+            ("Everything", None, None),
+        ];
+
+        let target_account = accounts[0];
+        for (name, from_date, through_date) in periods {
+            let mut db = data::connect(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .unwrap();
+            let rss_before = proc_mem_kib("VmRSS:");
+            let t0 = Instant::now();
+            let tx = db.transaction().unwrap();
+            let res = nexus_music_server::events::lookback::read_db(
+                &tx,
+                target_account,
+                Query { from_date, through_date, rule: CountRule::Heard30s, fallback_offset_min: 600 },
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let rss_after = proc_mem_kib("VmRSS:");
+            let hwm = proc_mem_kib("VmHWM:");
+            let answer_bytes = serde_json::to_vec(&res).map(|v| v.len()).unwrap_or(0);
+            println!(
+                "  {name:<18} | starts={:<6} plays={:<6} | {:>8.1} ms | VmRSS {:>5.1}->{:>5.1} MiB | VmHWM {:>5.1} MiB | answer={:.1} KiB",
+                res.starts,
+                res.plays,
+                elapsed_ms,
+                rss_before as f64 / 1024.0,
+                rss_after as f64 / 1024.0,
+                hwm as f64 / 1024.0,
+                answer_bytes as f64 / 1024.0,
+            );
+            drop(tx);
+            drop(db);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

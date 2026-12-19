@@ -413,10 +413,10 @@ struct SeekEntry {
 #[derive(Default)]
 struct PlayBucket {
     start: Option<StartData>,
-    stops: BTreeMap<EventId, StopEntry>,
-    pauses: BTreeMap<EventId, ()>,
-    resumes: BTreeMap<EventId, ()>,
-    seeks: BTreeMap<EventId, SeekEntry>,
+    stops: Vec<StopEntry>,
+    pauses: u32,
+    resumes: u32,
+    seeks: Vec<SeekEntry>,
 }
 
 enum PlayEventKind {
@@ -497,14 +497,17 @@ impl PlayReader {
             }
         }
         let key = (row.device, event.id);
-        if let Some(existing) = self.seen.get(&key) {
+        let upgraded = if let Some(existing) = self.seen.get(&key) {
             if existing.form >= event.form
                 || existing.target_start != target_start
                 || existing.tag != tag
             {
                 return RowOutcome::Duplicate;
             }
-        }
+            true
+        } else {
+            false
+        };
         self.seen.insert(
             key,
             SeenEvent { form: event.form, target_start, tag },
@@ -518,16 +521,28 @@ impl PlayReader {
                 bucket.start = Some(*start);
             }
             PlayEventKind::Stop { entry, .. } => {
-                bucket.stops.insert(entry.id, entry);
+                if let Some(slot) = bucket.stops.iter_mut().find(|s| s.id == entry.id) {
+                    *slot = entry;
+                } else {
+                    bucket.stops.push(entry);
+                }
             }
             PlayEventKind::Pause { .. } => {
-                bucket.pauses.insert(event.id, ());
+                if !upgraded {
+                    bucket.pauses = bucket.pauses.saturating_add(1);
+                }
             }
             PlayEventKind::Resume { .. } => {
-                bucket.resumes.insert(event.id, ());
+                if !upgraded {
+                    bucket.resumes = bucket.resumes.saturating_add(1);
+                }
             }
             PlayEventKind::Seek { entry, .. } => {
-                bucket.seeks.insert(entry.id, entry);
+                if let Some(slot) = bucket.seeks.iter_mut().find(|s| s.id == entry.id) {
+                    *slot = entry;
+                } else {
+                    bucket.seeks.push(entry);
+                }
             }
         }
         RowOutcome::Accepted
@@ -536,13 +551,14 @@ impl PlayReader {
     /// Finish reading and produce one [`Play`] per Start, sorted deterministically by
     /// `(started_at_ms, device, sequence, id)`.
     pub fn finish(self) -> Vec<Play> {
-        let mut plays = Vec::new();
-        for ((device, _), bucket) in self.buckets {
+        drop(self.seen);
+        let mut plays = Vec::with_capacity(self.starts);
+        for ((device, _), mut bucket) in self.buckets {
             let Some(start) = bucket.start else { continue };
-            let end = merge_stops(bucket.stops.into_values().collect());
-            let mut seek_entries: Vec<SeekEntry> = bucket.seeks.into_values().collect();
-            seek_entries.sort_by_key(|seek| (seek.at_ms, seek.sequence, seek.id));
-            let seeks = seek_entries
+            let end = merge_stops(bucket.stops);
+            bucket.seeks.sort_by_key(|seek| (seek.at_ms, seek.sequence, seek.id));
+            let seeks = bucket
+                .seeks
                 .into_iter()
                 .map(|seek| Seek {
                     at_ms: seek.at_ms,
@@ -591,8 +607,8 @@ impl PlayReader {
                 ended_at_ms: end.ended_at_ms,
                 ended_local: end.ended_local,
                 stop_count: end.stop_count,
-                pauses: u32::try_from(bucket.pauses.len()).unwrap_or(u32::MAX),
-                resumes: u32::try_from(bucket.resumes.len()).unwrap_or(u32::MAX),
+                pauses: bucket.pauses,
+                resumes: bucket.resumes,
                 seeks,
             });
         }
