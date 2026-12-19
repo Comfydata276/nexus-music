@@ -35,7 +35,7 @@ pub const RECAP_ROW_UNREACHED: &str = "Couldn't reach your Nexus server.";
 pub const RECAP_ONCE_TITLE: &str = "Your yearly recap";
 pub const RECAP_ONCE_BODY: &str = concat!(
     "Nexus Music keeps a detailed record of what you play (which songs, when, for how long and on which device) ",
-    "so it can make you a yearly recap. This is switched on for your account. Later, recaps will be able to show ",
+    "so it can make you a yearly recap. It starts when you press OK. Press Switch off to leave it off. Later, recaps will be able to show ",
     "how your listening compares with other people on this server, by name; you can leave comparisons in Settings, ",
     "About. You can switch this off at any time in Settings, About. Switching off keeps what was already recorded ",
     "until you use Delete my listening data.",

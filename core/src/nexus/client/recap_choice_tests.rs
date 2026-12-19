@@ -278,6 +278,15 @@ fn ok_on_the_notice_sends_shown_and_the_answer_settles_it() {
     assert_eq!((view.notice_wanted, view.working, view.form, view.line), (false, false, RecapForm::Recap, None));
 }
 
+/// The lead's ruling on the words (19 Dec): while the notice is wanted nothing is recorded in the
+/// recap form, so it must not say recording is on; it says it starts at OK.
+#[test]
+fn the_notice_says_recording_starts_when_ok_is_pressed() {
+    let body = answered(Recording::NotTold).choice().words.body;
+    assert!(!body.contains("This is switched on for your account."), "not true until OK");
+    assert!(body.contains("so it can make you a yearly recap. It starts when you press OK. Press Switch off to leave it off. Later, recaps"), "{body}");
+}
+
 /// Point 4: Switch off on the notice sends `off`, and the answer settles it with the old form.
 #[test]
 fn switch_off_on_the_notice_sends_off() {
