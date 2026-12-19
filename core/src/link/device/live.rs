@@ -1032,6 +1032,9 @@ struct Pull {
     wait_until: Option<u64>,
     /// The host was paused: one-host mode loads it paused and holds (4.7).
     paused: bool,
+    /// The list the giver's own state named for the queue handed (MARK 2), as its list mark
+    /// showed it here; `None` when it named none, or none for this queue.
+    list: Option<SourceList>,
 }
 
 impl Pull {
@@ -4479,11 +4482,15 @@ impl LiveDevice {
         // One-host mode: a host that means to play (buffering, or a stall) is given as playing.
         let paused = !state.intends.filter(|_| self.one_host_mode()).unwrap_or(state.playing);
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
+        // MARK 2: nothing on the wire names the list; the giver's own facts for this very
+        // queue do, if it served them.
+        let list = self.peer(id.peer).and_then(|peer| peer.observed_player_facts(source, turn.now_ms).list)
+            .filter(SourceList::valid);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
         // One-host mode times the take, and its deadline, from the press (review MUST 6); the
         // send time stays the evidence's age. Steer mode is as it was.
         let pressed_ms = if self.one_host_mode() { took_ms } else { pressed_ms };
-        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, wait_until, continuing, paused });
+        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, wait_until, continuing, paused, list });
     }
 
     pub fn finish_pull(&mut self, id: AskId, library: &dyn Library, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -4536,7 +4543,7 @@ impl LiveDevice {
         let adopt = Adopt {
             songs: pull.handed.songs.clone(), index: 0, queued: pull.handed.queued,
             position: pull.handed.position, context: pull.handed.context.clone(),
-            list: None,
+            list: pull.list.clone(),
         };
         let command = if self.one_host_mode() && pull.paused { Command::AdoptPaused(adopt) } else { Command::Adopt(adopt) };
         turn.player.carry_out(&command, &Ready::Queue(songs, begin), Who::Here);

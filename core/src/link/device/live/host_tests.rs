@@ -3968,3 +3968,80 @@ fn c62_two_quick_presses_of_this_computer_then_beaten_say_it_once() {
     let after = pc_node.turn(at + 6_000, |device, turn| device.poll(None, turn));
     assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{after:?}");
 }
+
+/// MARK 2: "This computer" pressed with the phone the host, carried to the end (the Full look
+/// the take waits for, the queue asked for and loaded), with the phone's player naming `list`.
+/// What the phone sends is as before: no list in its queue. Returns the list the PC's take
+/// carried out with.
+fn mark2_taken_list(list: Option<SourceList>) -> Option<SourceList> {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    host.device.enable_applied_list();
+    pc_node.device.enable_applied_list();
+    host.player.applied_source = list;
+    let act = host.host_here();
+    pc_node.word(Some((host.me(), act)), 0);
+    assert!(pc_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn)).is_empty());
+    let peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let LiveEffect::Send { peer: look, .. } = pc_node.turn(NOW, |device, turn|
+        device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).unwrap() else { unreachable!() };
+    let mut full = host.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+    let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+    let mut asked = pc_node.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+    let LiveEffect::Send { peer: ask, .. } = take_send(&mut asked) else { unreachable!() };
+    let mut answer = host.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, ask.forward(&pc())), turn));
+    let LiveEffect::Send { peer: answer, .. } = take_send(&mut answer) else { unreachable!() };
+    let sent = String::from_utf8_lossy(answer.payload.bytes()).into_owned();
+    assert!(sent.contains(r#""queue""#) && !sent.contains(r#""list""#), "the queue handed over is as before: {sent}");
+    let loading = pc_node.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, answer.forward(&phone())), turn));
+    let id = loading.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("the queue is loading");
+    pc_node.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    assert!(host.player.applies.is_empty(), "the phone carried nothing out");
+    match pc_node.player.applies.last() {
+        Some((Command::Adopt(adopt) | Command::AdoptPaused(adopt), Who::Here)) => adopt.list.clone(),
+        other => panic!("the take did not load: {other:?}"),
+    }
+}
+
+/// MARK 2: taken from a host whose state names a list (an album, a playlist, Songs,
+/// Downloads), the queue here is that list's, as the list mark showed it while following.
+#[test]
+fn mark2_a_take_from_a_host_carries_the_list_its_state_names() {
+    for list in [SourceList::Album { id: "evening".into() }, SourceList::Playlist { id: "twice".into() },
+        SourceList::Songs, SourceList::Downloads]
+    {
+        assert_eq!(mark2_taken_list(Some(list.clone())), Some(list));
+    }
+}
+
+/// MARK 2: a host whose state names no list gives none, as today.
+#[test]
+fn mark2_a_take_from_a_host_naming_no_list_carries_none() {
+    assert_eq!(mark2_taken_list(None), None);
+}
+
+/// MARK 2: the hand-over the other way (the host gives its music with `give`) is unchanged:
+/// the adopt it sends names no list, though its own player names one.
+#[test]
+fn mark2_a_give_still_names_no_list() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    a.device.enable_applied_list();
+    b.device.enable_applied_list();
+    a.player.applied_source = Some(SourceList::Album { id: "evening".into() });
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut a, &mut b, 130);
+    let b_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let give = a.turn(NOW, |device, turn| device.give(b_peer, nonce(131), turn)).expect("an adopt is sent");
+    let LiveEffect::Send { peer: asked, .. } = &give else { unreachable!() };
+    let sent = String::from_utf8_lossy(asked.payload.bytes()).into_owned();
+    assert!(sent.contains(r#""adopt""#) && !sent.contains(r#""list""#), "{sent}");
+    let (id, _) = work(&b.receive(&pc(), give));
+    b.finish(id);
+    assert!(matches!(b.player.applies.last(), Some((Command::Adopt(adopt) | Command::AdoptPaused(adopt), _)) if adopt.list.is_none()),
+        "{:?}", b.player.applies);
+}

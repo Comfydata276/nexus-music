@@ -398,3 +398,19 @@ fn ph1_the_left_device_can_still_be_started_there() {
     assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Work { command: Command::Play | Command::Start, .. })), "{effects:?}");
     assert!(!phone_node.device.take_under_way(), "a start there, not a take");
 }
+
+/// MARK 2 under PH1's rule: music left here is taken with no list, as today, even when the
+/// left device's player names one. Nobody is followed then, and the list is offered only to
+/// the host followed (a look to any other device offers nothing), so the left device's list
+/// is never heard here; asking for it would change what is sent.
+#[test]
+fn mark2_left_music_is_taken_with_no_list() {
+    let (mut pc_node, mut phone_node) = left_by_a_restart(&pc(), &phone());
+    pc_node.device.enable_applied_list();
+    phone_node.device.enable_applied_list();
+    phone_node.player.applied_source = Some(SourceList::Album { id: "evening".into() });
+    take(&mut pc_node, &mut phone_node, &pc(), &phone());
+    assert!(matches!(pc_node.player.applies.last(), Some((Command::AdoptPaused(adopt), Who::Here)) if adopt.list.is_none()),
+        "{:?}", pc_node.player.applies);
+    untouched(&mut phone_node);
+}
