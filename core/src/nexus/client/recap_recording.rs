@@ -231,6 +231,9 @@ impl RecapStatus {
 /// C54 closing round: the least time between two asks a [`RecapInput::Wanted`] starts.
 pub const RECAP_WANTED_MS: u64 = 15_000;
 
+/// A2: after an upload batch the state is read again at most this often (the lead's 21:45).
+pub const RECAP_UPLOAD_READ_MS: u64 = 60_000;
+
 /// C53: the longest an Accept is held from its press. Not sent by then, it is dropped and the
 /// dialog says the server could not be reached.
 pub const RECAP_HOLD_MS: u64 = 60_000;
@@ -1133,6 +1136,8 @@ impl Client {
                 }
                 live.recap.retry_at = None;
                 live.recap.next = Some(batch.next());
+                let account = JournalAccount { backend_id: scope.backend, account: scope.account };
+                self.read_again_after_upload(account, scope.life);
             }
             ResultOfUpload::Events { .. } => {}
         }
@@ -1264,14 +1269,34 @@ impl Client {
     }
 
     /// A2: a press whose call never reached the server (no connection was opened, or it could
-    /// not be made secure): nothing has changed, and the line says so at once.
+    /// not be made secure): nothing has changed, and the line says so at once. A Switch off
+    /// told the journal off as it went: the journal is told the server's last answer again,
+    /// and the state is read again (R-A2C round 2, should-know 1).
     pub(super) fn recap_press_not_sent(&mut self, scope: AppScope, choice: Choice) {
         let Some(live) = self.live.as_mut() else { return; };
         if live.recap.pressed == Some((scope, choice)) {
             live.recap.pressed = None;
             live.recap.not_saved = Some(scope);
             live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
+            let on = recap_records(live, scope);
+            tell_journal(live, scope, on);
+            live.recap.checked = None;
         }
+    }
+
+    /// A2: after an upload batch the server answered, the state is read again, so a device
+    /// behind another device's Switch on or off learns it within one batch (the lead's 21:45,
+    /// R-A2C round 2 should-know 2): only at a server that takes choices, for this session's
+    /// journal, at most once in [`RECAP_UPLOAD_READ_MS`] and so never within 15 s of the last
+    /// ask of the state.
+    pub(super) fn read_again_after_upload(&mut self, account: JournalAccount, life: u64) {
+        let now = self.line_clock();
+        let Some(scope) = self.app_session().map(|session| session.scope) else { return; };
+        if (JournalAccount { backend_id: scope.backend, account: scope.account }, scope.life) != (account, life) { return; }
+        let Some(live) = self.live.as_mut() else { return; };
+        if !live.recap.enabled || !live.recap.choosing { return; }
+        if live.recap.asked_at.is_some_and(|at| now < at.saturating_add(RECAP_UPLOAD_READ_MS)) { return; }
+        live.recap.checked = None;
     }
 
     /// A2: rows of the recap journal go while the server's last answer is `accepted`, `on` or

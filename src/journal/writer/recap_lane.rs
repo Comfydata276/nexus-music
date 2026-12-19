@@ -162,19 +162,23 @@ impl Lane {
     /// A2: core's `SwitchOn` (`on`) or `SwitchOff` for `life`, kept on disk before anything
     /// else is recorded. Off: the marker written first, then the switch removed; on: the switch
     /// written first, then the marker removed. A crash between leaves both, which reads as off.
+    /// An off holds in memory from the start, so a marker that cannot be written still means
+    /// the old form for the rest of this run (the write is tried again); an on holds only once
+    /// both are done.
     pub(super) fn switch(&mut self, life: u64, on: bool) -> io::Result<()> {
-        fs::create_dir_all(&self.dir.0)?;
         let (switch, off) = (self.dir.0.join(recap::SWITCH_FILE), self.dir.0.join(recap::OFF_FILE));
         if on {
+            fs::create_dir_all(&self.dir.0)?;
             write_json(&switch, &Switch { life })?;
-            self.disk.switch = Some(Switch { life });
             remove(&off)?;
+            self.disk.switch = Some(Switch { life });
             self.disk.off = OffMarker::Absent;
         } else {
-            write_json(&off, &SwitchedOff { life })?;
             self.disk.off = OffMarker::Kept(SwitchedOff { life });
-            remove(&switch)?;
             self.disk.switch = None;
+            fs::create_dir_all(&self.dir.0)?;
+            write_json(&off, &SwitchedOff { life })?;
+            remove(&switch)?;
         }
         Ok(())
     }

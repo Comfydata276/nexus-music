@@ -2000,6 +2000,35 @@ mod tests {
         }
     }
 
+    /// The lead's 21:45 (R-A2C round 2, should-know 4): an off marker that cannot be written
+    /// still means the old form for the rest of this run, kept in memory; the write is tried
+    /// again, and a later start reads what got to disk.
+    #[test]
+    fn an_off_marker_that_cannot_be_written_is_the_old_form_for_this_run() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(49, 1, 1);
+        let dir = recap_lane::directory(&root, scope.account).0;
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(1))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "on: the recap form");
+        // Nothing can be written where the marker goes.
+        fs::create_dir_all(dir.join("off.json").join("in-the-way")).unwrap();
+        assert!(writer.update(&Update::RecapSwitch(scope, false)).is_err(), "the marker could not be written");
+        assert!(dir.join("switch.json").exists(), "the switch is not removed without the marker");
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        writer.handle(Message::Event(scope, recap_start(3))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "the old form for the rest of the run, a stale yes included");
+        // The way cleared: the retry keeps it.
+        fs::remove_dir_all(dir.join("off.json")).unwrap();
+        writer.update(&Update::RecapSwitch(scope, false)).unwrap();
+        assert!(dir.join("off.json").is_file() && !dir.join("switch.json").exists());
+        drop(writer);
+        assert!(!recap_lane::has_switch(&root, scope));
+    }
+
     /// A2 (ruling 5): rows recorded while on still go after an off: the window is told they
     /// wait, without being told the life records in the recap form.
     #[test]

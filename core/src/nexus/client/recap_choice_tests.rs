@@ -837,6 +837,130 @@ fn a_refused_row_reads_the_state_again() {
     assert_eq!((recorded(&rig), rig.choice().switch_on), (false, Some(false)));
 }
 
+/// The lead's 21:45 (R-A2C round 2, should-know 1): a Switch off that never left the device
+/// (no connection could be opened) puts the journal back to the server's last answer at once,
+/// and the state is read again: the next play is in the recap form, not the old one for hours.
+#[test]
+fn a_switch_off_that_never_left_puts_the_journal_back_and_reads_again() {
+    let mut disk = Disk::default();
+    let mut rig = answered(Recording::On);
+    disk.apply(&mut rig);
+    assert!(disk.play(&rig));
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    assert_eq!(disk.apply(&mut rig), [(false, 1)], "off as the press goes");
+    let out = rig.fail(off, How::Connect);
+    assert_eq!(rig.choice().line, Some(words::RECAP_NOT_SAVED));
+    assert_eq!(disk.apply(&mut rig), [(true, 1)], "the journal on again at once, as the server last said");
+    assert!(disk.play(&rig), "the next play is in the recap form");
+    assert!(choices(&out).is_empty(), "nothing more sent with no connection");
+    // The connection back (the server checked again): the state is read, with nothing in view.
+    let out = rig.happen(Happened::TransportChanged);
+    let read = read_by_itself(&mut rig, out).expect("the state read again, with nothing else asking");
+    rig.reply(read, state(Recording::On));
+    assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(true), true));
+    assert!(disk.apply(&mut rig).is_empty(), "told once");
+}
+
+/// The state's read core asks by itself (nothing in view): the server's check answered as at a
+/// start if it is asked, the app's minute tick and wakes passing, for up to five minutes.
+fn read_by_itself(rig: &mut Rig, mut out: Vec<Do>) -> Option<u64> {
+    for _ in 0..10 {
+        if let Some((read, _)) = choices(&out).into_iter().find(|(_, choice)| choice.is_none()) {
+            return Some(read);
+        }
+        let found = asks(&out);
+        out = if let Some(hello) = found.iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+            rig.reply(hello.id, choice_hello())
+        } else if let Some(devices) = found.iter().find(|ask| ask.url.ends_with(account::LIST_DEVICES)) {
+            rig.reply(devices.id, devices_body(4, vec![this_device()]))
+        } else {
+            let mut out = later(rig, 30_000, Happened::Wake);
+            out.extend(later(rig, 30_000, Happened::Tick));
+            out
+        };
+    }
+    None
+}
+
+/// A legacy batch of this device's own plays, sent and answered Taken; the round's next read
+/// of the play log finds nothing more.
+fn legacy_upload(rig: &mut Rig, n: u64) -> Vec<Do> {
+    let batch = rig.send(vec![placed(n)]);
+    let mut out = rig.reply(batch, batch_done(&[(n, ev::Outcome::Taken)], 1));
+    if let Some((read, _, life)) = read_asked(&out) {
+        out.extend(rig.events_read(read, life, Vec::new()));
+    }
+    out
+}
+
+/// The read of the state an upload's answer asks for, now or at the next step.
+fn read_after_upload(rig: &mut Rig, out: &[Do]) -> Option<u64> {
+    match choices(out).as_slice() {
+        [(id, None)] => Some(*id),
+        [] => {
+            let found = choices(&later(rig, 100, Happened::Wake));
+            match found.as_slice() { [(id, None)] => Some(*id), [] => None, other => panic!("{other:?}") }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The lead's 21:45 (R-A2C round 2, should-know 2): a device behind another device's Switch
+/// on (or off) learns it within one upload batch, not at its next start: each batch the server
+/// answers reads the state again, at most once a minute and never within 15 s of the last ask,
+/// and only at a server that takes choices.
+#[test]
+fn a_device_behind_another_devices_switch_learns_it_within_one_upload() {
+    // Switched on elsewhere: this device records the old form, and its old-form batch reads.
+    let mut rig = answered(Recording::Off);
+    later(&mut rig, 60_000, Happened::Wake);
+    let out = legacy_upload(&mut rig, 1);
+    let read = read_after_upload(&mut rig, &out).expect("the state read after the batch");
+    rig.reply(read, state(Recording::On));
+    assert!(recorded(&rig), "on, as the other device switched it");
+    // Within the minute, another batch reads nothing.
+    later(&mut rig, 20_000, Happened::Wake);
+    let out = legacy_upload(&mut rig, 2);
+    assert_eq!(read_after_upload(&mut rig, &out), None, "at most one such read a minute");
+    // Switched off elsewhere: its recap batch, a minute on, reads.
+    later(&mut rig, 60_000, Happened::Wake);
+    let ask = upload(&mut rig, vec![row(1, "search")], 1);
+    let out = rig.reply(ask, upload_answer(&[(1, ev::Outcome::Taken)]));
+    let read = read_after_upload(&mut rig, &out).expect("the state read after the recap batch");
+    rig.reply(read, state(Recording::Off));
+    assert!(!recorded(&rig), "off, as the other device switched it");
+
+    // Within 15 s of a read asked for Settings, nothing more.
+    let mut rig = answered(Recording::On);
+    later(&mut rig, 60_000, Happened::Wake);
+    let out = later(&mut rig, 0, Happened::Recap(RecapInput::Wanted));
+    rig.reply(read_of(&out), state(Recording::On));
+    rig.happen(Happened::Recap(RecapInput::Unwanted));
+    later(&mut rig, 5_000, Happened::Wake);
+    let out = legacy_upload(&mut rig, 3);
+    assert_eq!(read_after_upload(&mut rig, &out), None, "none within 15 s of the last read");
+}
+
+/// Should-know 2, at a server without choices: an upload reads nothing new.
+#[test]
+fn an_upload_at_a_server_without_choices_reads_nothing_new() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.client.advance_line_clock(rig.now);
+    let start = rig.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+    rig.happen(Happened::Recap(RecapInput::Enable));
+    let out = rig.reply(ask_to(&start, proto::HELLO).id, recap_hello());
+    if let Some(devices) = asks(&out).iter().find(|ask| ask.url.ends_with(account::LIST_DEVICES)).map(|ask| ask.id) {
+        rig.reply(devices, devices_body(4, vec![this_device()]));
+    }
+    rig.reply(ask_to(&out, ev::recap::NOTICE_PATH).id, recap_notice(4, 1));
+    rig.confirm = false;
+    later(&mut rig, 120_000, Happened::Wake);
+    let out = legacy_upload(&mut rig, 1);
+    let more = later(&mut rig, 100, Happened::Wake);
+    assert_eq!(asks_to(&out, ev::recap::NOTICE_PATH) + asks_to(&more, ev::recap::NOTICE_PATH), 0, "no read of the notice");
+    assert!(choices(&out).is_empty() && choices(&more).is_empty());
+}
+
 /// Point 8: a new epoch (the connection changed, the server checked again) reads the state.
 #[test]
 fn a_new_check_of_the_server_reads_the_state_again() {

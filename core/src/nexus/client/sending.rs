@@ -403,6 +403,8 @@ impl Client {
             // Nothing taken and nothing refused: the backend is full (13.4). Wait.
             return self.hold(scope, None, given);
         }
+        // A2: a device behind another device's switch learns it within one batch.
+        self.read_again_after_upload(account, life);
         if let Some(live) = self.live.as_mut()
             && live.recap.enabled && !live.sending.rewound
             && let Some(from) = deferred
