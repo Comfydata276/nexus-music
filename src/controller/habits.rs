@@ -6,6 +6,19 @@ use super::Controller;
 use crate::ui;
 
 impl Controller {
+    #[cfg(test)]
+    pub(crate) fn open_stats_fixture(&self, period: usize) {
+        let route = super::Route::Stats(period);
+        let app = self.ui.global::<ui::App>();
+        app.set_signed_in(true);
+        app.set_route(route.key().into());
+        app.set_page(route.page());
+        self.ui.global::<ui::View>().set_tracks(self.tracks_model.clone().into());
+        let mut nav = self.nav.borrow_mut();
+        nav.history = vec![super::HistoryEntry { route, scroll: 0.0 }];
+        nav.index = 0;
+    }
+
     // A month button changes the charts in place, keeping scroll, focus and library rows.
     pub(crate) fn replace_stats_charts(&self, charts: Vec<HabitChart>) {
         self.draw_stats_charts(&charts);
