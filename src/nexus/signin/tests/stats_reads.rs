@@ -29,9 +29,27 @@ fn summary(rig: &CallsRig, who: core::AppScope) {
     respond(ask, 200, body.bytes());
 }
 
+// Stop at a machine batch. No quiet interval stands in for the next
+// caller, the end of a transport or completion of the ordered worker.
+fn batch(rig: &CallsRig) -> (Vec<Ask>, Vec<(u64, core::AppResult)>) {
+    loop {
+        let job = rig.jobs.recv_timeout(Duration::from_secs(10)).expect("session effect");
+        let Job::Batch(batch) = job else { continue };
+        let (mut asks, mut results) = (Vec::new(), Vec::new());
+        for thing in batch.dos {
+            match thing {
+                Do::Ask(ask) if ask.app_request.is_some() => asks.push(ask),
+                Do::AppResult { request, result } => results.push((request, result)),
+                _ => {}
+            }
+        }
+        if !asks.is_empty() || !results.is_empty() { return (asks, results); }
+    }
+}
+
 fn next(rig: &CallsRig, path: &str) -> Ask {
     loop {
-        let (asks, results) = rig.take_next();
+        let (asks, results) = batch(rig);
         CallsRig::deliver(&results);
         let mut app = asks.into_iter().filter(|a| a.app_request.is_some());
         if let Some(ask) = app.next() {
@@ -69,6 +87,7 @@ fn success(ask: Ask, who: core::AppScope) {
     let q = query(&ask);
     let mut data = lookback::tally(&[], q, None, 0, None);
     let date = q.through_date.unwrap_or_else(|| lookback::LocalDate::from_ymd(2026, 12, 9).unwrap());
+    data.first_ms = Some(1_593_561_600_000); // July 2020 in every local zone
     data.starts = 1;
     data.plays = 1;
     data.heard_ms = 30_000;
@@ -86,10 +105,14 @@ fn success(ask: Ask, who: core::AppScope) {
 }
 
 fn deliver(rig: &CallsRig) {
-    let (asks, results) = rig.take_next();
+    let (asks, results) = batch(rig);
     assert!(asks.iter().all(|ask| ask.app_request.is_none()), "a second request before settlement");
     assert_eq!(results.len(), 1);
+    let done = app_calls::stats_attempt(results[0].0).map(|attempt| attempt.watch_retirement());
     CallsRig::deliver(&results);
+    if let Some(done) = done {
+        done.recv_timeout(Duration::from_secs(10)).expect("driver retired in the queue");
+    }
 }
 
 fn complete(rig: &CallsRig, page: &mut Probe, who: core::AppScope, period: usize, busy: bool) {
@@ -98,7 +121,10 @@ fn complete(rig: &CallsRig, page: &mut Probe, who: core::AppScope, period: usize
         let mut ask = next(rig, lookback::PATH);
         let q = query(&ask);
         assert_eq!(q.rule, rule);
-        assert_eq!(q.from_date, lookback::LocalDate::from_ymd(2026, 12, if period == 0 { page.day } else { 1 }));
+        let from = if period == stats::ALL { None } else {
+            lookback::LocalDate::from_ymd(2026, 12, if period == 0 { page.day } else { 1 })
+        };
+        assert_eq!(q.from_date, from);
         if busy {
             grant(&ask).expect("first try")();
             let refusal = account::Reply::<lookback::Lookback>::Refused(account::Refusal::Busy { retry_after_seconds: None });
@@ -108,12 +134,13 @@ fn complete(rig: &CallsRig, page: &mut Probe, who: core::AppScope, period: usize
         }
         grant(&ask).expect("current chip")();
         success(ask, who);
+        let before = page.counts().0;
         deliver(rig);
         assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (period, 6, rule == Heard30s));
+        assert_eq!(page.counts().0, before + usize::from(rule == AllStarts), "only the first-song read follows");
     }
     page.displayed = true;
     assert!(page.paints.try_recv().is_err());
-    assert!(rig.take().0.iter().all(|a| a.app_request.is_none()));
 }
 
 fn run(name: &str, legacy: bool, test: impl FnOnce(&CallsRig, &mut Probe, core::AppScope)) {
@@ -157,8 +184,9 @@ fn chip_a_on_wire_drains_before_c_without_overview_or_stale_paint() {
         let wire = grant(&a).expect("A already on the wire");
         open(page, 1);
         open(page, 2);
-        std::thread::sleep(Duration::from_millis(1_200));
-        assert!(rig.take().0.iter().all(|a| a.app_request.is_none()), "nothing competes with A");
+        // Hold A until the worker has actually selected C. Even a prepared
+        // but unscheduled competing caller would increment this count.
+        assert_eq!(page.counts().0, 2, "only A's summary and first request before release");
         wire();
         success(a, who);
         complete(rig, page, who, 2, false);
@@ -196,11 +224,20 @@ fn sign_out_while_granted_never_paints_or_restarts() {
         let wire = grant(&a).unwrap();
         tell(Happened::Pressed(Press::SignOut));
         deliver(rig);
+        assert_eq!(page.counts().0, 2);
         page.leave();
         wire();
         success(a, who);
-        let (asks, results) = rig.take();
-        assert!(asks.iter().all(|a| a.app_request.is_none()) && results.is_empty());
+        // Both terminals have run. The late answer must not give the
+        // machine any new app work, even if it also produced unrelated jobs.
+        for job in rig.jobs.try_iter() {
+            if let Job::Batch(batch) = job {
+                for thing in batch.dos {
+                    assert!(!matches!(thing, Do::AppResult { .. }));
+                    if let Do::Ask(ask) = thing { assert!(ask.app_request.is_none()); }
+                }
+            }
+        }
         assert!(page.paints.try_recv().is_err());
         assert_eq!(machine().client.app_call_result(request), None, "AppTaken survives sign-out");
     });
@@ -218,7 +255,7 @@ fn overview_only_server_never_receives_lookback() {
         respond(ask, 200, body.bytes());
         deliver(rig);
         assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (0, 4, false));
-        assert!(rig.take().0.iter().all(|a| a.app_request.is_none()));
+        assert_eq!(page.counts().0, 2, "no look-back or extra read");
     });
 }
 
@@ -227,12 +264,15 @@ fn local_no_room_after_summary_retries_lookback_instead_of_overview() {
     run("stats-room", false, |rig, page, who| {
         open(page, 2);
         summary(rig, who);
-        let (asks, summary_result) = rig.take_next();
+        let (asks, summary_result) = batch(rig);
         assert!(asks.iter().all(|a| a.app_request.is_none()));
         // Fill every place before handing on the checked summary.
-        let mut others: Vec<_> = (0..4).map(|_| rig.call()).collect();
+        let mut others: Vec<_> = (0..4).map(|_| {
+            let caller = CallsRig::caller();
+            (caller, next(rig, events::STATS_PATH))
+        }).collect();
         CallsRig::deliver(&summary_result);
-        let (asks, full) = rig.take_next();
+        let (asks, full) = batch(rig);
         assert!(asks.iter().all(|a| a.app_request.is_none()));
         assert!(matches!(full[..], [(_, core::AppResult::NoRoom)]));
         let (result, occupied) = others.pop().unwrap();
@@ -268,9 +308,58 @@ fn only_the_granted_asks_cleanup_releases_the_slot() {
         attempt.ended(ask.id.wrapping_sub(1));
         success(ask, who);
         deliver(rig);
-        assert!(rig.take().0.iter().all(|a| a.app_request.is_none()));
+        assert_eq!(page.counts().0, 2, "the real driver end still waits for A's wire");
         assert!(page.paints.try_recv().is_err());
         wire();
         complete(rig, page, who, 2, false);
+    });
+}
+
+#[test]
+fn all_time_keeps_the_years_while_the_next_summary_is_held() {
+    run("stats-years", false, |rig, page, who| {
+        open(page, 0);
+        complete(rig, page, who, 0, false);
+        assert_eq!(page.blanks.recv_timeout(Duration::from_secs(5)).unwrap().0, 0);
+        open(page, stats::ALL);
+        let (period, filters) = page.blanks.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(period, stats::ALL);
+        assert!(filters.iter().any(|(_, code)| *code == 2020), "first year missing from {filters:?}");
+        assert!(filters.iter().any(|(_, code)| *code == 2021));
+        complete(rig, page, who, stats::ALL, false);
+    });
+}
+
+#[test]
+fn three_unchanged_ticks_skip_projection_but_candidates_and_recovery_paint() {
+    run("stats-ticks", false, |rig, page, who| {
+        open(page, 0);
+        complete(rig, page, who, 0, false);
+        let baseline = page.counts().1;
+        for _ in 0..3 {
+            page.tick();
+            summary(rig, who);
+            deliver(rig);
+            assert_eq!(page.counts().1, baseline, "unchanged healthy mark");
+        }
+        assert!(page.paints.try_recv().is_err());
+        page.candidates_changed();
+        let painted = || {
+            assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (0, 6, true));
+            page.counts().1
+        };
+        assert_eq!(painted(), baseline + 1);
+
+        page.tick();
+        let ask = next(rig, events::STATS_PATH);
+        grant(&ask).unwrap()();
+        let refusal = account::Reply::<events::StatsPage>::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        respond(ask, refusal.status(), account::encode(&refusal).unwrap().bytes());
+        deliver(rig);
+        assert_eq!(painted(), baseline + 2, "error on retained data");
+        page.tick();
+        summary(rig, who);
+        deliver(rig);
+        assert_eq!(painted(), baseline + 3, "same mark clears the error");
     });
 }

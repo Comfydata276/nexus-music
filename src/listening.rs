@@ -553,6 +553,14 @@ mod tests {
 
     use nexus_core::nexus::events::read_queue::{Access, Call, Data, Effects, Page, ReadQueue, Status, Want};
 
+    #[test]
+    fn a_clock_notification_cannot_rearm_midnight_without_a_subscription() {
+        let _event_loop = crate::controller::test_loop::take();
+        leave(); // held, signed out and offline all leave before showing their message
+        arm_midnight();
+        assert!(!MIDNIGHT.with(slint::Timer::running));
+    }
+
     fn want(who: Context, period: usize, lookback: bool) -> Option<Want> {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T09:00:00+10:00").unwrap();
         Access {

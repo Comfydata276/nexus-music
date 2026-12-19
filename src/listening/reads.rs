@@ -38,6 +38,8 @@ struct Screen {
     account: JournalAccount,
     active: AtomicBool,
     paint: AtomicU64,
+    #[cfg(test)]
+    projections: AtomicU64,
     candidates: AtomicU64,
     clock: Clock,
     deliver: Arc<dyn Fn(Paint) + Send + Sync>,
@@ -61,6 +63,8 @@ impl Screen {
 #[derive(Default)]
 struct State {
     queue: ReadQueue,
+    #[cfg(test)]
+    prepared: usize,
     screen: Option<Arc<Screen>>,
     version: Version,
     candidates: u64,
@@ -112,6 +116,8 @@ impl Window {
         });
         let screen = Arc::new(Screen {
             account: key, period, active: AtomicBool::new(true), paint: AtomicU64::new(0),
+            #[cfg(test)]
+            projections: AtomicU64::new(0),
             candidates: AtomicU64::new(0), clock, deliver: Arc::new(deliver),
         });
         self.current = Some((owner.clone(), screen.clone()));
@@ -263,6 +269,8 @@ impl Owner {
                     let input = displayed.as_ref().and_then(super::Displayed::input);
                     let period = screen.period;
                     let first = input.as_ref().and_then(|input| input.data.first_ms());
+                    #[cfg(test)]
+                    screen.projections.fetch_add(1, SeqCst);
                     let page = crate::pages::stats_page(period, first, words, input, &playlists);
                     let paint = Paint { screen: screen.clone(), revision, candidates, displayed, period, page, library };
                     if paint.current() { (screen.deliver)(paint); }
@@ -270,7 +278,11 @@ impl Owner {
             }
         }
         if let Some(call) = effects.prepare {
+            #[cfg(test)]
+            { state.prepared += 1; }
             let attempt = Attempt {
+                #[cfg(test)]
+                finished: Arc::default(),
                 owner: self.clone(), call, granted_ask: Arc::default(), withdrawn: Arc::default(),
             };
             enqueue(move || { std::thread::spawn(move || attempt.run()); });
@@ -288,6 +300,8 @@ pub(crate) struct Attempt {
     owner: Arc<Owner>,
     call: Call,
     granted_ask: Arc<OnceLock<u64>>,
+    #[cfg(test)]
+    finished: Arc<OnceLock<mpsc::Sender<()>>>,
     withdrawn: Arc<AtomicBool>,
 }
 
@@ -338,5 +352,30 @@ impl Attempt {
                 None => state.queue.no_room(self.call, fresh, elapsed()),
             }
         });
+
+        #[cfg(test)]
+        if let Some(sender) = self.finished.get() { let _ = sender.send(()); }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_retirement(&self) -> mpsc::Receiver<()> {
+        let (sender, done) = mpsc::channel();
+        self.finished.set(sender).unwrap();
+        done
+    }
+}
+
+#[cfg(test)]
+impl Window {
+    // Await the actual selection and all projection jobs submitted before
+    // this fence. Count Prepare at its source, even before a caller starts.
+    pub(super) fn counts(&self) -> (usize, u64) {
+        let (sender, done) = mpsc::channel();
+        enqueue(move || { let _ = sender.send(()); });
+        done.recv_timeout(Duration::from_secs(10)).expect("ordered stats worker");
+        let (owner, current) = self.current.as_ref().unwrap();
+        let state = owner.state.lock().unwrap();
+        assert!(Arc::ptr_eq(state.screen.as_ref().unwrap(), current), "newest chip selected");
+        (state.prepared, current.projections.load(SeqCst))
     }
 }
