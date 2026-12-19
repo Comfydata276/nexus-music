@@ -342,6 +342,10 @@ pub(super) struct RecapSending {
     choice: Option<(AppScope, RecapState)>,
     /// A2: the press whose call is out, for this session.
     pressed: Option<(AppScope, Choice)>,
+    /// A2: a read's answer that came while a press was out: not taken over the press, but the
+    /// newest thing the server said, so it is what a press that never left falls back to
+    /// (R-A2W round 2). Gone when the press is answered or ends any other way.
+    kept: Option<(AppScope, RecapState)>,
     /// A2: moved on by every press that ends: a read asked before it is not taken (asked again).
     choice_serial: u64,
     /// A2: the last press for this session was not saved: its line shows until the next press
@@ -1251,6 +1255,8 @@ impl Client {
                 if *asked == scope && *asked_for == choice));
             if !still_out {
                 live.recap.pressed = None;
+                // It may have been done: what was kept from before is not newer than it.
+                live.recap.kept = None;
                 live.recap.confirming = Some((scope, choice));
                 live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
                 live.recap.checked = None;
@@ -1280,6 +1286,10 @@ impl Client {
             live.recap.pressed = None;
             live.recap.not_saved = Some(scope);
             live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
+            // An answer that came while it was out is newer than the last one taken.
+            if let Some(kept) = live.recap.kept.take().filter(|(owner, _)| *owner == scope) {
+                live.recap.choice = Some(kept);
+            }
             let on = recap_records(live, scope);
             tell_journal(live, scope, on);
             live.recap.checked = None;
@@ -1334,7 +1344,14 @@ impl Client {
             Some(Outcome::Done(state, seen)) if current && (seen.restore, seen.life) == (scope.restore, scope.life) => Some(state),
             _ => None,
         };
-        let Some(state) = state.filter(|_| !stale) else {
+        let (state, newer) = if stale { (None, state) } else { (state, None) };
+        if let Some(newer) = newer && live.recap.pressed.is_some_and(|(owner, _)| owner == scope) {
+            live.recap.kept = Some((scope, newer));
+        }
+        if choice.is_some() {
+            live.recap.kept = None;
+        }
+        let Some(state) = state else {
             if pressed {
                 // It may have been done: read again before saying anything.
                 live.recap.confirming = choice.map(|choice| (scope, choice));

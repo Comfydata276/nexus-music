@@ -684,6 +684,101 @@ fn a_read_that_saw_on_never_undoes_a_switch_off_that_is_out() {
     assert_eq!((disk.0.switch, disk.0.off), (None, OffMarker::Kept(SwitchedOff { life: 1 })));
 }
 
+/// The R-A2W round-2 rig: answered `On`, a read asked (About), then `press` while it is out,
+/// the read answered with `answer` while the press is out; the journal's switches applied.
+fn read_answered_while_a_press_is_out(press_of: RecapPress, answer: (u16, Vec<u8>)) -> (Rig, Disk, u64) {
+    let mut disk = Disk::default();
+    let mut rig = answered(Recording::On);
+    disk.apply(&mut rig);
+    let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+    let (pressed, _) = sent(&rig.happen_lined(press(press_of)));
+    rig.happen_lined(answered_with(read, answer));
+    (rig, disk, pressed)
+}
+
+/// The R-A2W round-2 must fix: the person switched off on another device; here a read of
+/// About saw that Off while this device's own press was out, and the press never left (no
+/// connection): the Off is the newest thing the server said and is what shows and records,
+/// also after a new run with no connection. Never the older On.
+#[test]
+fn an_off_read_while_a_press_is_out_holds_when_the_press_never_leaves() {
+    for press_of in [RecapPress::SwitchOff, RecapPress::LeaveComparisons] {
+        let (mut rig, mut disk, pressed) = read_answered_while_a_press_is_out(press_of, state(Recording::Off));
+        disk.apply(&mut rig);
+        rig.fail(pressed, How::Connect);
+        assert!(disk.apply(&mut rig).iter().all(|(on, _)| !on), "{press_of:?}: nothing switches it on");
+        let view = rig.choice();
+        assert_eq!((view.switch_on, view.working, view.line), (Some(false), false, Some(words::RECAP_NOT_SAVED)), "{press_of:?}");
+        assert!(!disk.play(&rig), "{press_of:?}: the old form");
+        drop(rig);
+        let mut next = Rig::new(DeviceKind::Pc);
+        next.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+        next.happen(Happened::Recap(RecapInput::Enable));
+        next.happen(Happened::Network { up: false });
+        later(&mut next, 60_000, Happened::Recap(RecapInput::Wanted));
+        disk.apply(&mut next);
+        assert!(!disk.play(&next), "{press_of:?}: a new run with no connection: the old form");
+    }
+}
+
+/// The reverse, as before: a read that saw On while a Switch off was out, the press never
+/// left: On again (the server's newest answer), the journal on.
+#[test]
+fn an_on_read_while_a_switch_off_is_out_is_on_again_when_it_never_leaves() {
+    let (mut rig, mut disk, pressed) = read_answered_while_a_press_is_out(RecapPress::SwitchOff, state(Recording::On));
+    assert_eq!(disk.apply(&mut rig), [(false, 1)], "off as the press went; the read not taken over it");
+    rig.fail(pressed, How::Connect);
+    assert_eq!(disk.apply(&mut rig), [(true, 1)]);
+    assert_eq!(rig.choice().switch_on, Some(true));
+    assert!(disk.play(&rig));
+}
+
+/// Two reads around two presses: a kept answer never outlives a press that was answered (a
+/// newer write), and the next press that never leaves falls back to that write's answer.
+#[test]
+fn a_kept_answer_never_outlives_an_answered_press() {
+    let (mut rig, mut disk, off) = read_answered_while_a_press_is_out(RecapPress::SwitchOff, state(Recording::On));
+    let out = rig.happen_lined(answered_with(off, state(Recording::Off)));
+    assert_eq!(rig.choice().switch_on, Some(false), "the press's answer");
+    // The read asked again after the one not taken: it says Off too.
+    let read = if choices(&out).is_empty() { read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted))) } else { read_of(&out) };
+    rig.happen_lined(answered_with(read, state(Recording::Off)));
+    let (on, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOn)));
+    disk.apply(&mut rig);
+    rig.fail(on, How::Connect);
+    assert_eq!(rig.choice().switch_on, Some(false), "the answered Off, not the On kept before it");
+    assert!(disk.apply(&mut rig).iter().all(|(on, _)| !on));
+    assert!(!disk.play(&rig));
+}
+
+/// A read asked before a press and answered after the press was answered is never kept: the
+/// next press that never leaves falls back to the press's answer.
+#[test]
+fn a_read_answered_after_its_press_was_answered_is_never_kept() {
+    let mut rig = answered(Recording::On);
+    let read = read_of(&later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted)));
+    let (off, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOff)));
+    rig.happen_lined(answered_with(off, state(Recording::Off)));
+    rig.happen_lined(answered_with(read, state(Recording::On)));
+    let (on, _) = sent(&rig.happen_lined(press(RecapPress::SwitchOn)));
+    rig.fail(on, How::Connect);
+    assert_eq!(rig.choice().switch_on, Some(false), "the answered Off, not the older read's On");
+}
+
+/// A press whose answer was lost ends what was kept before it (it may have been done): its
+/// confirming read decides, and a later press that never leaves falls back to that read.
+#[test]
+fn a_press_whose_answer_was_lost_ends_what_was_kept() {
+    let (mut rig, _, off) = read_answered_while_a_press_is_out(RecapPress::SwitchOff, state(Recording::On));
+    let out = rig.fail(off, How::Cut);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::Off));
+    assert_eq!(rig.choice().switch_on, Some(false), "it was done");
+    let (on, _) = sent(&rig.happen(press(RecapPress::SwitchOn)));
+    rig.fail(on, How::Connect);
+    assert_eq!(rig.choice().switch_on, Some(false), "the confirming read, not the On kept before the lost press");
+}
+
 /// Point 5: switching on from `not_told` is a real press and settles the notice.
 #[test]
 fn switching_on_from_not_told_settles_the_notice() {
