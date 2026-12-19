@@ -789,4 +789,20 @@ mod tests {
         assert!(!progress_saves(true, true, false, true), "put back quietly");
         assert!(!progress_saves(true, true, true, false));
     }
+
+    /// LEFT-PLACE B, the reader's fix: the mark that this PC's last save has gone out (which
+    /// holds back every later save) goes when the shared queue ends (signed out, sharing
+    /// switched off), so a queue shared again afterwards is saved as usual.
+    #[test]
+    fn the_last_save_mark_goes_with_the_shared_queue() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-left-mark")));
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
+        *ctl.sharing.player.last.borrow_mut() = Some(Arc::new(AtomicBool::new(true)));
+        ctl.end_shared_queue();
+        assert!(ctl.sharing.player.last.borrow().is_none(), "a later save is not held back");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
