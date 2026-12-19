@@ -3,7 +3,7 @@
 
 use super::machine::hidden;
 use super::*;
-use crate::nexus::events::recap::{self, NoticeRequest, NoticeStatus, ResultOfUpload, Row, Upload};
+use crate::nexus::events::recap::{self, Choice, NoticeRequest, NoticeStatus, RecapChoice, RecapForm, RecapState, Recording, ResultOfUpload, Row, Upload};
 
 #[derive(Debug)]
 pub enum RecapInput {
@@ -39,6 +39,90 @@ pub enum RecapInput {
     Unwanted,
     Waiting { account: JournalAccount, life: u64, pending: u64, from_sequence: u64 },
     Read { read: u64, account: JournalAccount, life: u64, rows: Vec<Row> },
+    /// A2: a press on the one-time notice or on a switch in Settings, About
+    /// ([`Client::recap_choice`]). Only a server with the choice capability is sent anything.
+    Choose(RecapPress),
+}
+
+/// A2: the one input for recap recording, from either app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecapPress {
+    /// OK on the one-time notice: sends `shown`, only while the account is `not_told`.
+    Ok,
+    /// Switch off, on the notice or the recording switch: sends `off`.
+    SwitchOff,
+    /// The recording switch turned on: sends `on`, from `off` or `not_told`.
+    SwitchOn,
+    /// The comparisons switch, while recording is `accepted` or `on`.
+    LeaveComparisons,
+    RejoinComparisons,
+    /// The notice closed without OK or Switch off (the window closed, Escape, a click outside):
+    /// nothing is sent, it is not wanted again in this run, and it is wanted on the next.
+    Closed,
+}
+
+/// A2: what both apps show about recap recording, all from the server's last answer for this
+/// account and life, never from a press. `None` from [`Client::recap_choice`] when the server
+/// has no choice capability (the apps show what they showed before A2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecapChoiceView {
+    pub account: JournalAccount,
+    pub life: u64,
+    /// The state the server last answered, in this run; `None` until it answers.
+    pub recording: Option<Recording>,
+    /// For the journal of this life: [`recap::recording_form_now`].
+    pub form: RecapForm,
+    /// The one-time notice is to be on screen.
+    pub notice_wanted: bool,
+    /// A press's call is out: the notice's buttons and both switches take no press, and show
+    /// [`RecapWords::saving`].
+    pub working: bool,
+    /// The recording switch: `Some(on)`, or `None` while not known (shown with
+    /// [`RecapChoiceView::unknown_line`] and takes no press).
+    pub switch_on: Option<bool>,
+    /// The comparisons switch: shown only while `Some(in)` (recording `accepted` or `on`).
+    pub comparisons: Option<bool>,
+    /// After a press that was not saved: the line to show, until the next press.
+    pub line: Option<&'static str>,
+    /// While the state is not known: why, under the recording switch.
+    pub unknown_line: Option<&'static str>,
+    pub words: RecapWords,
+}
+
+/// A2: the words of the notice and the two Settings rows, the same in both apps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RecapWords {
+    pub title: &'static str,
+    pub body: &'static str,
+    pub ok: &'static str,
+    pub switch_off: &'static str,
+    pub read: &'static str,
+    /// What "Read what is recorded" opens: the existing text of what is recorded.
+    pub recorded: &'static str,
+    pub recording_row: &'static str,
+    pub on: &'static str,
+    pub off: &'static str,
+    pub recording_line: &'static str,
+    pub comparisons_row: &'static str,
+    pub saving: &'static str,
+}
+
+impl RecapWords {
+    pub const WORDS: Self = Self {
+        title: words::RECAP_ONCE_TITLE,
+        body: words::RECAP_ONCE_BODY,
+        ok: words::RECAP_ONCE_OK,
+        switch_off: words::RECAP_ONCE_SWITCH_OFF,
+        read: words::RECAP_ONCE_READ,
+        recorded: account::Notice::RECAP_TEXT,
+        recording_row: words::RECAP_RECORDING_ROW,
+        on: words::RECAP_RECORDING_ON,
+        off: words::RECAP_RECORDING_OFF,
+        recording_line: words::RECAP_RECORDING_LINE,
+        comparisons_row: words::RECAP_COMPARISONS_ROW,
+        saving: words::RECAP_SAVING,
+    };
 }
 
 #[derive(Debug, Serialize)]
@@ -236,6 +320,19 @@ pub(super) struct RecapSending {
     blocked_read: Option<BlockedRead>,
     retry_at: Option<u64>,
     effects: Vec<RecapJournalDo>,
+    /// A2: the offer's server takes choices ([`recap::CHOICE_CAPABILITY`]): the state is read
+    /// with the choice call, and only then is anything new sent.
+    choosing: bool,
+    /// A2: the state the server last answered for this session, in this run.
+    choice: Option<(AppScope, RecapState)>,
+    /// A2: the press whose call is out, for this session.
+    pressed: Option<(AppScope, Choice)>,
+    /// A2: moved on by every press that ends: a read asked before it is not taken (asked again).
+    choice_serial: u64,
+    /// A2: the last press for this session was not saved: its line shows until the next press.
+    not_saved: Option<AppScope>,
+    /// A2: the notice was closed in this run without OK or Switch off.
+    put_off: Option<AppScope>,
 }
 
 // Only a change that could make another read useful releases a failed attempt.
@@ -260,7 +357,8 @@ impl RecapSending {
         let effects = std::mem::take(&mut self.effects);
         let off_screen = self.off_screen;
         let in_view = self.in_view;
-        *self = Self { offer, enabled, effects, off_screen, in_view, ..Self::default() };
+        let choosing = self.choosing;
+        *self = Self { offer, enabled, effects, off_screen, in_view, choosing, ..Self::default() };
     }
 
     /// Offline turned on: as [`Self::pause`], and an Accept held or out ends saying Offline
@@ -335,13 +433,16 @@ impl Client {
         let (at, backend, _) = live.recap.offer.as_ref()?;
         if at != origin || *backend != scope.backend { return None; }
         let current = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map(|(_, status)| status);
-        let notice = current.filter(|status| status.version < recap::NOTICE_VERSION).map(|_| account::Notice::RECAP_TEXT);
+        // A2: a server that takes choices is never offered the old Accept notice.
+        let choosing = live.recap.choosing;
+        let notice = current.filter(|status| !choosing && status.version < recap::NOTICE_VERSION).map(|_| account::Notice::RECAP_TEXT);
         let accepting = live.recap.accept_held.is_some_and(|held| held.scope == scope)
             || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope));
         let unsent = live.recap.unreached.filter(|(owner, _)| !accepting && *owner == scope).map(|(_, why)| why);
         let unreachable = unsent.is_some();
-        let confirmed = current.is_some_and(|status| status.version >= recap::NOTICE_VERSION);
-        let asking = live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, .. } if *asked == scope));
+        // A2: the recap form only on the server's `accepted` or `on`.
+        let confirmed = if choosing { recap_records(live, scope) } else { current.is_some_and(|status| status.version >= recap::NOTICE_VERSION) };
+        let asking = live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, .. } | Purpose::RecapChoice { scope: asked, .. } if *asked == scope));
         let authority = self.recap_authority();
         // The server's own check out for this session's address: the ask follows its answer.
         let verifying = authority.is_none()
@@ -384,6 +485,7 @@ impl Client {
             && hello.does(recap::CAPABILITY) && hello.does(recap::NOTICE_CAPABILITY);
         if supported {
             live.recap.offer = Some((origin.to_owned(), hello.id, epoch));
+            live.recap.choosing = hello.does(recap::CHOICE_CAPABILITY);
         } else if live.recap.offer.as_ref().is_some_and(|(at, _, _)| at == origin) {
             live.recap.offer = None;
             live.recap.pause();
@@ -439,7 +541,7 @@ impl Client {
             _ if !live.recap.enabled => {}
             RecapInput::Refresh => live.recap.checked = None,
             RecapInput::Wanted => {
-                let asking = live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }));
+                let asking = recap_asking(live);
                 let paced = live.recap.asked_at.is_some_and(|at| now < at.saturating_add(RECAP_WANTED_MS));
                 if askable && !asking && !paced {
                     live.recap.checked = None;
@@ -471,6 +573,7 @@ impl Client {
                 }
             }
             RecapInput::Read { read, account, life, rows } => self.recap_read(read, account, life, rows, out),
+            RecapInput::Choose(press) => self.recap_press(press, out),
         }
     }
 
@@ -480,9 +583,11 @@ impl Client {
         }
         self.expire_ungranted_accept();
         self.settle_accept_out();
+        self.settle_press_out();
         self.keep_held_accept(out);
         self.reask_in_view(out);
         let Some((scope, epoch)) = self.recap_authority() else { return; };
+        let uploads = self.recap_uploads(scope);
         let Some(live) = self.live.as_mut() else { return; };
         if live.recap.retry_at.is_some_and(|at| given.now_ms >= at) {
             live.recap.retry_at = None;
@@ -505,7 +610,8 @@ impl Client {
         let state = &live.recap;
         if !legacy_ready || live.flight.len() >= FLIGHT_MAX || live.waiting(|purpose| matches!(purpose, Purpose::Events { .. } | Purpose::RecapEvents { .. }))
             || state.held || state.reading.is_some()
-            || state.status.as_ref().is_none_or(|(for_scope, status)| *for_scope != scope || status.version < recap::NOTICE_VERSION)
+            || (state.choosing && !uploads)
+            || (!state.choosing && state.status.as_ref().is_none_or(|(for_scope, status)| *for_scope != scope || status.version < recap::NOTICE_VERSION))
         {
             return;
         }
@@ -725,7 +831,7 @@ impl Client {
         if !recap.in_view || !recap.enabled || recap.offer.is_none() || self.app_session().is_none()
             || live.offline || self.line_network_down || live.stranger || live.too_old.is_some()
             || recap.accept_held.is_some() || recap.accept_out.is_some()
-            || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))
+            || recap_asking(live)
         {
             return None;
         }
@@ -798,13 +904,22 @@ impl Client {
     fn ask_recap_notice(&mut self, press: Option<HeldAccept>, out: &mut Vec<Do>) -> bool {
         let accept = press.is_some();
         let Some((scope, epoch)) = self.recap_authority() else { return false; };
-        if self.live.as_ref().is_some_and(|live| live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))) {
+        if self.live.as_ref().is_some_and(recap_asking) {
             return false;
         }
         let (Some(session), Some(head)) = (self.session(), self.head()) else { return false; };
-        let request = NoticeRequest { head, version: accept.then_some(recap::NOTICE_VERSION) };
-        let Some(body) = hidden(account::encode(&request)) else { return false; };
-        let asked = self.ask(Purpose::RecapNotice { scope, accept }, recap::NOTICE_PATH, Some(&session), Some(body), out);
+        let Some(live) = self.live.as_ref() else { return false; };
+        // A2: a server that takes choices is read with the choice call, and nothing else.
+        let asked = if live.recap.choosing {
+            if accept { return false; }
+            let serial = live.recap.choice_serial;
+            let Some(body) = hidden(account::encode(&RecapChoice { head, choice: None })) else { return false; };
+            self.ask(Purpose::RecapChoice { scope, choice: None, serial }, recap::CHOICE_PATH, Some(&session), Some(body), out)
+        } else {
+            let request = NoticeRequest { head, version: accept.then_some(recap::NOTICE_VERSION) };
+            let Some(body) = hidden(account::encode(&request)) else { return false; };
+            self.ask(Purpose::RecapNotice { scope, accept }, recap::NOTICE_PATH, Some(&session), Some(body), out)
+        };
         let now = self.line_clock();
         if asked && let Some(live) = &mut self.live {
             live.recap.checked = Some((scope, epoch));
@@ -842,7 +957,7 @@ impl Client {
             return;
         }
         let Some((scope, _)) = authority else { return; };
-        if !self.recap_status().is_some_and(|status| status.confirmed) { return; }
+        if !self.recap_uploads(scope) { return; }
         let (Some(session), Some(head)) = (self.session(), self.head()) else { return; };
         let Ok(batch) = Upload::prefix(head, life, &rows) else { return; };
         let Some(body) = batch.write().ok().and_then(|body| hidden(Ok(body))) else { return; };
@@ -892,17 +1007,8 @@ impl Client {
         live.recap.held = false;
         live.recap.storage_held = false;
         live.recap.retry_at = None;
-        if accepted && let Some(saved) = live.saved.as_mut() {
-            // Version 4 covers the older terms. Legacy adapters still receive
-            // their own version and data when opening the same folder.
-            if saved.notice.take().is_some() {
-                if let Some(seen) = saved.recording_notice_acknowledged()
-                    && !live.notice_seen.contains(&seen)
-                {
-                    live.notice_seen.push(seen);
-                }
-                out.push(Do::Keep(Keep::Saved(saved.copy())));
-            }
+        if accepted {
+            accepted_covers_notice(live, out);
         }
         if accepted {
             return NoticeEnd::Yes;
@@ -950,6 +1056,14 @@ impl Client {
                 live.recap.status = Some((scope, NoticeStatus { version: 0, account_full: false }));
                 live.recap.next = None;
                 live.recap.retry_at = None;
+                // A2: the server's own word that the account is not told (another device's
+                // state ahead of this one's): the old form at once, and the state read again.
+                if live.recap.choosing {
+                    if let Some((owner, state)) = live.recap.choice.as_mut() && *owner == scope {
+                        state.recording = Recording::NotTold;
+                    }
+                    live.recap.checked = None;
+                }
             }
             ResultOfUpload::AccountFull | ResultOfUpload::DataFull => {
                 if matches!(result, ResultOfUpload::AccountFull)
@@ -979,11 +1093,169 @@ impl Client {
                 }
                 if !refused.is_empty() {
                     live.recap.effects.push(RecapJournalDo::Refused { account, life: scope.life, ids: refused });
+                    // A2: a row refused may be another device's switch-off: read the state again.
+                    if live.recap.choosing { live.recap.checked = None; }
                 }
                 live.recap.retry_at = None;
                 live.recap.next = Some(batch.next());
             }
             ResultOfUpload::Events { .. } => {}
+        }
+    }
+}
+
+/// A2: the choice call, its view and its presses.
+impl Client {
+    /// A2: what both apps show about recap recording; `None` unless the server takes choices
+    /// (and recap recording is enabled, someone is signed in, and the server is the session's).
+    pub fn recap_choice(&self) -> Option<RecapChoiceView> {
+        let status = self.recap_status()?;
+        let live = self.live.as_ref()?;
+        if !live.recap.choosing { return None; }
+        let scope = self.app_session()?.scope;
+        let recording = live.recap.choice.as_ref().filter(|(owner, _)| *owner == scope).map(|(_, state)| state.recording);
+        let in_comparisons = live.recap.choice.as_ref().filter(|(owner, _)| *owner == scope).is_some_and(|(_, state)| state.in_comparisons);
+        let recorded = matches!(recording, Some(Recording::Accepted | Recording::On));
+        Some(RecapChoiceView {
+            account: status.account,
+            life: status.life,
+            recording,
+            form: match recording {
+                None => RecapForm::AsKept,
+                Some(Recording::Accepted | Recording::On) => RecapForm::Recap,
+                Some(Recording::Off | Recording::NotTold) => RecapForm::Old,
+            },
+            notice_wanted: recording == Some(Recording::NotTold) && live.recap.put_off != Some(scope),
+            working: live.recap.pressed.is_some_and(|(owner, _)| owner == scope),
+            switch_on: recording.map(|_| recorded),
+            comparisons: recorded.then_some(in_comparisons),
+            line: (live.recap.not_saved == Some(scope)).then_some(words::RECAP_NOT_SAVED),
+            unknown_line: recording.is_none().then_some(status.row_words),
+            words: RecapWords::WORDS,
+        })
+    }
+
+    /// A2: a press is sent only to a server that takes choices, only from a state the server
+    /// answered, one at a time, and only for what it can change: OK only while `not_told`
+    /// (never `shown` for an `accepted` account). With nothing to send it to now, it is not
+    /// held: the line says it was not saved.
+    fn recap_press(&mut self, press: RecapPress, out: &mut Vec<Do>) {
+        let Some(view) = self.recap_choice() else { return; };
+        let Some(scope) = self.app_session().map(|session| session.scope) else { return; };
+        if view.working { return; }
+        if press == RecapPress::Closed {
+            if view.notice_wanted && let Some(live) = self.live.as_mut() {
+                live.recap.put_off = Some(scope);
+            }
+            return;
+        }
+        let Some(recording) = view.recording else { return; };
+        let choice = match (press, recording) {
+            (RecapPress::Ok, Recording::NotTold) => Choice::Shown,
+            (RecapPress::SwitchOff, Recording::Accepted | Recording::On | Recording::NotTold) => Choice::Off,
+            (RecapPress::SwitchOn, Recording::Off | Recording::NotTold) => Choice::On,
+            (RecapPress::LeaveComparisons, _) if view.comparisons == Some(true) => Choice::LeaveComparisons,
+            (RecapPress::RejoinComparisons, _) if view.comparisons == Some(false) => Choice::RejoinComparisons,
+            _ => return,
+        };
+        if let Some(live) = self.live.as_mut() {
+            live.recap.not_saved = None;
+        }
+        if self.ask_recap_choice(scope, choice, out) { return; }
+        if let Some(live) = self.live.as_mut() {
+            live.recap.not_saved = Some(scope);
+        }
+        // The server's yes not held now (a cut call): its check is asked, as a person waits
+        // (C32); the state is read again when it answers. The press itself is not held.
+        if self.recap_authority().is_none() {
+            self.person_waiting(out);
+        }
+    }
+
+    fn ask_recap_choice(&mut self, scope: AppScope, choice: Choice, out: &mut Vec<Do>) -> bool {
+        if self.recap_authority().is_none_or(|(current, _)| current != scope) { return false; }
+        let (Some(session), Some(head)) = (self.session(), self.head()) else { return false; };
+        let Some(serial) = self.live.as_ref().map(|live| live.recap.choice_serial) else { return false; };
+        let Some(body) = hidden(account::encode(&RecapChoice { head, choice: Some(choice) })) else { return false; };
+        let asked = self.ask(Purpose::RecapChoice { scope, choice: Some(choice), serial }, recap::CHOICE_PATH, Some(&session), Some(body), out);
+        if asked && let Some(live) = self.live.as_mut() {
+            live.recap.pressed = Some((scope, choice));
+        }
+        asked
+    }
+
+    /// A2: the press for `scope` is still the one out (for `waits_for`).
+    pub(super) fn recap_press_live(&self, scope: AppScope, choice: Choice) -> bool {
+        self.live.as_ref().is_some_and(|live| live.recap.pressed == Some((scope, choice)))
+    }
+
+    /// A2: a press whose call is no longer out and was not answered here (failed, cut, dropped
+    /// at Offline or a change of session, refused its write) ends not saved: the line says so,
+    /// and the state is read again, since a call that went may have been done.
+    fn settle_press_out(&mut self) {
+        let Some(live) = self.live.as_mut() else { return; };
+        let Some((scope, choice)) = live.recap.pressed else { return; };
+        let out = live.waiting(|purpose| matches!(purpose, Purpose::RecapChoice { scope: asked, choice: Some(asked_for), .. }
+            if *asked == scope && *asked_for == choice));
+        if !out {
+            live.recap.pressed = None;
+            live.recap.not_saved = Some(scope);
+            live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
+            live.recap.checked = None;
+        }
+    }
+
+    /// A2: rows of the recap journal go while the server's last answer is `accepted`, `on` or
+    /// `off` (rows from before the off window are the server's to take; it strips or refuses
+    /// the rest). Without choices, as before: only on the server's yes.
+    pub(super) fn recap_uploads(&self, scope: AppScope) -> bool {
+        let Some(live) = self.live.as_ref() else { return false; };
+        if !live.recap.choosing {
+            return self.recap_status().is_some_and(|status| status.confirmed);
+        }
+        live.recap.choice.as_ref().is_some_and(|(owner, state)| *owner == scope
+            && matches!(state.recording, Recording::Accepted | Recording::On | Recording::Off))
+    }
+
+    /// A2: the state, read or after a press. Taken only for this session's account and life,
+    /// and a read only if no press ended since it was asked (it is asked again instead).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn answered_recap_choice(&mut self, scope: AppScope, choice: Option<Choice>, serial: u64, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let pressed = choice.is_some() && self.live.as_mut()
+            .and_then(|live| live.recap.pressed.take_if(|pressed| Some(*pressed) == choice.map(|choice| (scope, choice))))
+            .is_some();
+        let reply = outcome(account::read_reply::<RecapState>(status, body));
+        let answer = self.common(reply, from, given, out);
+        let current = from.current && self.recap_authority().is_some_and(|(current, _)| current == scope);
+        let Some(live) = self.live.as_mut() else { return; };
+        let stale = choice.is_none() && serial != live.recap.choice_serial;
+        if choice.is_some() {
+            live.recap.choice_serial = live.recap.choice_serial.wrapping_add(1);
+        }
+        let state = match answer {
+            Some(Outcome::Done(state, seen)) if current && (seen.restore, seen.life) == (scope.restore, scope.life) => Some(state),
+            _ => None,
+        };
+        let Some(state) = state.filter(|_| !stale) else {
+            if pressed {
+                live.recap.not_saved = Some(scope);
+            }
+            if pressed || stale {
+                live.recap.checked = None;
+            }
+            return;
+        };
+        if pressed {
+            live.recap.not_saved = None;
+        }
+        live.recap.status = Some((scope, NoticeStatus { version: state.version, account_full: state.account_full }));
+        live.recap.held = false;
+        live.recap.storage_held = false;
+        live.recap.retry_at = None;
+        let accepted = state.version >= recap::NOTICE_VERSION;
+        live.recap.choice = Some((scope, state));
+        if accepted {
+            accepted_covers_notice(live, out);
         }
     }
 }
@@ -1002,6 +1274,31 @@ impl Client {
     pub(super) fn recap_holding_for_test(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.recap.accept_held.is_some())
     }
+}
+
+/// Version 4 covers the older terms. Legacy adapters still receive their own version and data
+/// when opening the same folder.
+fn accepted_covers_notice(live: &mut Live, out: &mut Vec<Do>) {
+    if let Some(saved) = live.saved.as_mut()
+        && saved.notice.take().is_some()
+    {
+        if let Some(seen) = saved.recording_notice_acknowledged()
+            && !live.notice_seen.contains(&seen)
+        {
+            live.notice_seen.push(seen);
+        }
+        out.push(Do::Keep(Keep::Saved(saved.copy())));
+    }
+}
+
+/// A read of the notice's status or of the recap state is out.
+fn recap_asking(live: &Live) -> bool {
+    live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. } | Purpose::RecapChoice { .. }))
+}
+
+/// A2: the server's last answer for `scope` is `accepted` or `on`.
+fn recap_records(live: &Live, scope: AppScope) -> bool {
+    live.recap.choice.as_ref().is_some_and(|(owner, state)| *owner == scope && matches!(state.recording, Recording::Accepted | Recording::On))
 }
 
 /// C61 (K4): every Accept not yet written is dropped (held, or handed to the app and not granted

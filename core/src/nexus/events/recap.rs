@@ -663,6 +663,39 @@ pub fn recording_form(life: u64, kept: Option<Switch>, confirmed: bool) -> Recor
     }
 }
 
+/// A2: what the account's last answered state means for the journal of this life, from
+/// [`crate::nexus::client::RecapChoiceView::form`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecapForm {
+    /// Nothing answered this run, or a server without [`CHOICE_CAPABILITY`]: as before A2, the
+    /// kept switch and the server's confirmation decide ([`recording_form`]).
+    AsKept,
+    /// The server answered `accepted` or `on`.
+    Recap,
+    /// The server answered `off` or `not_told`: the old form, and the kept switch of this life
+    /// is removed, so that the next start records the old way too until the server says on.
+    Old,
+}
+
+/// What the journal does with the next play under [`recording_form_now`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormNow {
+    pub form: RecordingForm,
+    /// Remove the kept switch file of this life before recording (A2: switched off).
+    pub remove_switch: bool,
+}
+
+/// A2: [`recording_form`] under the account's last answered state. Only the server's answer
+/// starts the recap form; `off` and `not_told` end it, kept switch or not.
+pub fn recording_form_now(life: u64, kept: Option<Switch>, confirmed: bool, state: RecapForm) -> FormNow {
+    match state {
+        RecapForm::AsKept => FormNow { form: recording_form(life, kept, confirmed), remove_switch: false },
+        RecapForm::Recap => FormNow { form: recording_form(life, kept, true), remove_switch: false },
+        RecapForm::Old => FormNow { form: RecordingForm::Legacy, remove_switch: kept.is_some_and(|switch| switch.life == life) },
+    }
+}
+
 /// Append without crossing the segment size or reusing a torn or older-life file.
 /// Tail must be from a recap segment whose header the adapter has read.
 pub fn append_journal(life: u64, tail: Option<FileTail>, row: &Row) -> Result<Append, Wrong> {

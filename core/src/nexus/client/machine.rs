@@ -1304,6 +1304,7 @@ impl Client {
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
             Purpose::RecapNotice { scope, accept } => self.answered_recap_notice(scope, accept, status, bytes, from, given, out),
+            Purpose::RecapChoice { scope, choice, serial } => self.answered_recap_choice(scope, choice, serial, status, bytes, from, given, out),
             Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
             Purpose::HeldHistory { scope, said, .. } => self.answered_held(scope, said, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
@@ -2081,7 +2082,7 @@ impl Client {
             Purpose::Tell { .. } => {}
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
-            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
+            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapChoice { .. } | Purpose::RecapEvents { .. }
             | Purpose::HeldHistory { said: Some(_), .. } => self.unreached(given),
             Purpose::HeldHistory { said: None, .. } => {
                 self.unreached(given);
@@ -2147,7 +2148,7 @@ impl Client {
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
                 Purpose::Verify { .. } => live.flight.push(flight),
                 // A read for a reconciliation not written: the reconciliation ends not known.
-                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. }
+                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapChoice { .. } | Purpose::RecapEvents { .. }
                 | Purpose::HeldHistory { .. } | Purpose::Reconcile { .. } => {}
             }
         }

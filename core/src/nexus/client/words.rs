@@ -31,6 +31,32 @@ pub const RECAP_ROW_OFFLINE: &str = "Offline mode is on. Turn it off to check fo
 /// core could use; it asks again the next time it comes into view (C54 closing round).
 pub const RECAP_ROW_UNREACHED: &str = "Couldn't reach your Nexus server.";
 
+/// A2: the one-time notice about yearly recap recording, on by default.
+pub const RECAP_ONCE_TITLE: &str = "Your yearly recap";
+pub const RECAP_ONCE_BODY: &str = concat!(
+    "Nexus Music keeps a detailed record of what you play (which songs, when, for how long and on which device) ",
+    "so it can make you a yearly recap. This is switched on for your account. Later, recaps will be able to show ",
+    "how your listening compares with other people on this server, by name; you can leave comparisons in Settings, ",
+    "About. You can switch this off at any time in Settings, About. Switching off keeps what was already recorded ",
+    "until you use Delete my listening data.",
+);
+/// Its buttons. OK and Switch off settle it; Read what is recorded opens the existing text of
+/// what is recorded and settles nothing.
+pub const RECAP_ONCE_OK: &str = "OK";
+pub const RECAP_ONCE_SWITCH_OFF: &str = "Switch off";
+pub const RECAP_ONCE_READ: &str = "Read what is recorded";
+/// A2: Settings, About: the recording switch, its two positions, and the line under it.
+pub const RECAP_RECORDING_ROW: &str = "Yearly recap recording";
+pub const RECAP_RECORDING_ON: &str = "On";
+pub const RECAP_RECORDING_OFF: &str = "Off";
+pub const RECAP_RECORDING_LINE: &str = "Off stops the detailed record for your yearly recap. Your plays still count in Your stats, and what was already recorded is kept until you use Delete my listening data.";
+/// A2: Settings, About: the comparisons switch, shown only while recording is on.
+pub const RECAP_COMPARISONS_ROW: &str = "Include me in comparisons";
+/// A2: while a press's call is out.
+pub const RECAP_SAVING: &str = "Saving…";
+/// A2: a press whose call failed (no connection, a refusal, no answer): nothing changed.
+pub const RECAP_NOT_SAVED: &str = "That couldn't be saved, so nothing has changed. Try again when your Nexus server can be reached.";
+
 /// H1: the question about a listening history the server holds, in the owner's words.
 pub const HELD_TITLE: &str = "Your deleted listening history is back";
 pub const HELD_QUESTION: &str = "Your server was put back to an older copy, which has listening history you had deleted. Keep it, or delete it again?";

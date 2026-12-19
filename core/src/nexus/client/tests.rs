@@ -4115,6 +4115,9 @@ mod recap_accept_tests;
 #[path = "held_history_tests.rs"]
 mod held_history_tests;
 
+#[path = "recap_choice_tests.rs"]
+mod recap_choice_tests;
+
 fn recap_hello() -> (u16, Vec<u8>) {
     hello_from(backend(), &[proto::HAS_ACCOUNTS, ev::recap::CAPABILITY, ev::recap::NOTICE_CAPABILITY])
 }

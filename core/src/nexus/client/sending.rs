@@ -435,7 +435,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         live.retain_flights(out, |flight| match &flight.what {
             Purpose::Events { batch, .. } => batch.life() >= life,
-            Purpose::RecapNotice { scope, .. } | Purpose::RecapEvents { scope, .. } => scope.life >= life,
+            Purpose::RecapNotice { scope, .. } | Purpose::RecapChoice { scope, .. } | Purpose::RecapEvents { scope, .. } => scope.life >= life,
             // C61: a delete already written is not retired by the life it moved (often told by
             // another call's answer first, the server having done it): its own answer, or the
             // reconciliation if that is lost, ends it, and says it was done.

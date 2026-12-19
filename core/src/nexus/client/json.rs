@@ -461,6 +461,9 @@ enum EventIn {
     RecapShown {},
     RecapWaiting { account: AccountIn, life: u64, pending: u64, from_sequence: u64 },
     RecapRead { read: u64, account: AccountIn, life: u64, rows: Vec<Box<RawValue>> },
+    /// A2: `{"recap_choose":{"press":"ok"}}` (`ok`, `switch_off`, `switch_on`,
+    /// `leave_comparisons`, `rejoin_comparisons`, `closed`).
+    RecapChoose { press: RecapPress },
 }
 
 #[derive(Deserialize)]
@@ -710,6 +713,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::HeldLater {} => Happened::Held(HeldInput::Later),
         EventIn::HeldOpen {} => Happened::Held(HeldInput::Open),
         EventIn::HeldTurned {} => Happened::Held(HeldInput::Turned),
+        EventIn::RecapChoose { press } => Happened::Recap(RecapInput::Choose(press)),
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
         EventIn::RecapWanted {} => Happened::Recap(RecapInput::Wanted),
@@ -757,6 +761,9 @@ struct Out<'a> {
     recap_status: Option<RecapStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     recap_journal: Vec<RecapJournalDo>,
+    /// A2: only from a server with the choice capability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recap_choice: Option<RecapChoiceView>,
     /// H1: only while the server holds the account's history.
     #[serde(skip_serializing_if = "Option::is_none")]
     held_status: Option<HeldStatus>,
@@ -837,7 +844,7 @@ impl Client {
                 };
                 return serde_json::to_vec(&Out {
                     generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
-                    is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None, recap_status: None, recap_journal: Vec::new(),
+                    is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None, recap_status: None, recap_journal: Vec::new(), recap_choice: None,
                     held_status: None, held_said: None,
                 }).unwrap_or_else(|_| error());
             }
@@ -856,7 +863,7 @@ impl Client {
             generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
             live_supported: self.line_supported().then_some(true), is_signing_in: Some(self.is_signing_in()),
             sign_in_is_error, recording_notice_acknowledged,
-            recap_status: self.recap_status(), recap_journal: self.take_recap_journal(),
+            recap_status: self.recap_status(), recap_journal: self.take_recap_journal(), recap_choice: self.recap_choice(),
             held_status: self.held_status(), held_said: self.take_held_said(),
         }).unwrap_or_else(|_| error())
     }
@@ -865,6 +872,19 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A2: each press of the phone reaches core as the Windows one does.
+    #[test]
+    fn recap_presses_reach_core() {
+        for (text, want) in [("ok", RecapPress::Ok), ("switch_off", RecapPress::SwitchOff), ("switch_on", RecapPress::SwitchOn),
+            ("leave_comparisons", RecapPress::LeaveComparisons), ("rejoin_comparisons", RecapPress::RejoinComparisons), ("closed", RecapPress::Closed)]
+        {
+            let input = serde_json::from_str::<EventIn>(&format!(r#"{{"recap_choose":{{"press":"{text}"}}}}"#)).unwrap();
+            assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Choose(press))) if press == want), "{text}");
+        }
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_choose":{"press":"accept"}}"#);
+        assert!(input.is_err(), "an unknown press is not taken");
+    }
 
     /// C53: the phone's Later reaches core as the Windows one does.
     #[test]

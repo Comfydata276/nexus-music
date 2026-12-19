@@ -165,7 +165,7 @@ pub use reconcile::{RECONCILE_GAP_MS, RECONCILE_MS};
 mod held_history;
 pub use held_history::{HELD_LOOK_MS, HeldInput, HeldStatus};
 mod recap_recording;
-pub use recap_recording::{RecapInput, RecapJournalDo, RecapRow, RecapStatus};
+pub use recap_recording::{RecapChoiceView, RecapInput, RecapJournalDo, RecapPress, RecapRow, RecapStatus, RecapWords};
 pub mod words;
 
 #[cfg(test)]
@@ -1346,6 +1346,8 @@ enum Purpose {
     /// A batch of the journal's events, for this account (13.3).
     Events { account: JournalAccount, batch: events::Batch },
     RecapNotice { scope: AppScope, accept: bool },
+    /// A2: the account's recap state (`choice: None`), or the person's press.
+    RecapChoice { scope: AppScope, choice: Option<events::recap::Choice>, serial: u64 },
     /// H1: what a held history is now (`said`: none), or the person's answer to it. When
     /// `within_ms` is set, this look is settling a written answer whose reply was lost, cut to
     /// what is left of reconciliation's one limit.
@@ -1368,6 +1370,8 @@ impl Purpose {
             }
             (Purpose::Verify { origin }, Purpose::Verify { origin: other }) => origin == other,
             (Purpose::App { request, .. }, Purpose::App { request: other, .. }) => request == other,
+            // A2: a press goes beside a read of the state; one press at a time.
+            (Purpose::RecapChoice { choice, .. }, Purpose::RecapChoice { choice: other, .. }) => choice.is_some() == other.is_some(),
             // One force out at a time for each row, not one for all rows: a second row's is
             // asked, not called unreachable (C36).
             (Purpose::ForceOut { device, .. }, Purpose::ForceOut { device: other, .. }) => device == other,
@@ -1660,9 +1664,12 @@ impl Client {
             Purpose::RecapNotice { scope, accept: true } => self.recap_authority().is_some_and(|(current, _)| current == scope)
                 && self.accept_press_live(scope),
             Purpose::RecapNotice { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope),
+            // A2: a press only while it is the one out for this session.
+            Purpose::RecapChoice { scope, choice, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope)
+                && choice.is_none_or(|choice| self.recap_press_live(scope, choice)),
             Purpose::HeldHistory { scope, .. } => self.app_session().is_some_and(|session| session.scope == scope),
             Purpose::RecapEvents { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope)
-                && self.recap_status().is_some_and(|status| status.confirmed),
+                && self.recap_uploads(scope),
             _ => true,
         }
     }
