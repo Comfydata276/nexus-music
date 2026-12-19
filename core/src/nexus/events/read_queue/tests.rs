@@ -623,3 +623,51 @@ fn reversed_timer_handoffs_cannot_displace_current_wait() {
     assert_eq!(retry.generation, 2);
     assert!(!q.installable(new));
 }
+
+fn visible_takeover(outstanding: bool) {
+    let mut q = ReadQueue::default();
+    let start = prepared(q.select(1, stats_want(0)));
+    let heard = prepared(figures(&mut q, start));
+    let painted = answer(&mut q, heard, one(CountRule::Heard30s)).show.unwrap();
+    let old = outstanding.then(|| {
+        let call = prepared(q.refresh(1, true));
+        assert!(q.claim(call, stats_want(0)).allowed);
+        call
+    });
+
+    let _ = q.hide(2);
+    let _ = q.select(3, None); // dispose the source, resume on another page
+    assert!(q.boundary(3, tomorrow()).show.is_none());
+    assert!(q.select(1, stats_want(0)).show.is_none());
+    let opened = q.select(4, tomorrow()); // new visible source, same retained owner
+    assert!(opened.show.is_some(), "visible takeover must publish Loading");
+    let loading = opened.show.unwrap();
+    assert!(matches!(q.view(loading), Some((Status::Loading, None))));
+    assert!(q.view(painted).is_none());
+    let next = if let Some(call) = old {
+        assert!(opened.prepare.is_none());
+        let retired = q.driver_done(stopped(call), None, 10);
+        assert!(retired.show.is_none() && retired.prepare.is_none());
+        let drained = q.transport_ended(call, None, 20);
+        assert!(drained.show.is_none());
+        assert!(q.driver_done(stopped(call), None, 21).prepare.is_none());
+        assert!(q.transport_ended(call, None, 22).prepare.is_none());
+        prepared(drained)
+    } else {
+        prepared(opened)
+    };
+    assert_eq!(next.generation, 4);
+    assert_eq!(next.post().unwrap().0, events::STATS_PATH);
+    assert!(q.view(loading).is_some());
+    assert_eq!(q.selected(), tomorrow());
+}
+
+#[test]
+fn visible_takeover_of_hidden_draining_owner() {
+    visible_takeover(true);
+}
+
+#[test]
+fn visible_takeover_of_hidden_idle_owner() {
+    visible_takeover(false);
+}
