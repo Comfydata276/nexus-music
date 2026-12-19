@@ -403,21 +403,55 @@ fn fetch_overview(context: Context, span: stats::Span) -> lookback::FetchReply {
     }
 }
 
+fn log_lookback_failure(rule: lookback::CountRule, reason: &str) {
+    let kind = match rule {
+        lookback::CountRule::AllStarts => "all_starts",
+        lookback::CountRule::Heard30s => "heard_30s",
+    };
+    let line = format!(
+        "{} stats lookback ({kind}) failed: {reason}\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    eprint!("{line}");
+    let path = crate::config::Paths::new().crash_log.with_file_name("stats-lookback.log");
+    if path.metadata().is_ok_and(|meta| meta.len() >= 32 * 1024) {
+        return;
+    }
+    if path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()) {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+            let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+        }
+    }
+}
+
 fn fetch_lookback(context: Context, query: lookback::Query) -> lookback::FetchReply {
     let Ok(ask) = lookback::write_request(context.head(), query) else {
+        log_lookback_failure(query.rule, "request encode");
         return lookback::FetchReply::Unavailable;
     };
-    let Ok(answer) = calls::post(context, lookback::PATH, ask.bytes()) else {
-        return lookback::FetchReply::Unreachable;
+    let answer = match calls::post(context, lookback::PATH, ask.bytes()) {
+        Ok(answer) => answer,
+        Err(error) => {
+            log_lookback_failure(query.rule, &format!("transport {error:?}"));
+            return lookback::FetchReply::Unreachable;
+        }
     };
     let Ok(reply) = lookback::read_reply(answer.status, &answer.body) else {
+        log_lookback_failure(query.rule, &format!("unreadable reply (status {})", answer.status));
         return lookback::FetchReply::Unavailable;
     };
     match reply {
         Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => {
             lookback::FetchReply::Lookback(Box::new(result))
         }
-        _ => lookback::FetchReply::Unavailable,
+        Reply::Done { .. } => {
+            log_lookback_failure(query.rule, "receipt scope mismatch");
+            lookback::FetchReply::Unavailable
+        }
+        _ => {
+            log_lookback_failure(query.rule, &format!("refused (status {})", answer.status));
+            lookback::FetchReply::Unavailable
+        }
     }
 }
 

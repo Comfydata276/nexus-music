@@ -108,7 +108,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     let path = address.path();
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
-    let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
+    let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, nexus_core::nexus::events::lookback::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
         recap::PATH, recap::NOTICE_PATH, held::PATH, nexus_core::nexus::requests::REQUESTS, nexus_core::nexus::lyrics::PATH].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
@@ -746,6 +746,23 @@ mod tests {
             assert!(!allowed(true, &url, Some(&session)));
             assert!(!allowed(false, &format!("{url}?other=1"), Some(&session)));
         }
+    }
+
+    #[test]
+    fn lookback_post_requires_a_bearer_and_the_exact_https_path() {
+        use nexus_core::nexus::events::lookback::{self, CountRule, FetchMachine, FetchStep, Query};
+        let session = account::Session::from_bytes([23; 32]).authorization();
+        let (_, step) = FetchMachine::start(
+            true,
+            Query { from_date: None, through_date: None, rule: CountRule::AllStarts, fallback_offset_min: 600 },
+        );
+        assert!(matches!(step, FetchStep::AskLookback(_)));
+        let url = format!("https://nexus.example.org{}", lookback::PATH);
+        assert!(allowed(false, &url, Some(&session)), "transport allow-list must permit {}", lookback::PATH);
+        assert!(lookback::REPLY_BYTES <= account::BODY_MAX_BYTES);
+        assert!(!allowed(false, &url, None));
+        assert!(!allowed(true, &url, Some(&session)));
+        assert!(!allowed(false, &format!("{url}?other=1"), Some(&session)));
     }
 
 }
