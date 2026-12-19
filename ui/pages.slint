@@ -1292,6 +1292,15 @@ export component StackPage inherits Rectangle {
 
             for chart in View.stats-habits: HabitPanel {
                 chart: chart;
+                panel-overlap: root.panel-overlap;
+                keys-gained => {
+                    App.keys-in-queue = false;
+                    if self.absolute-position.y < scroll.absolute-position.y {
+                        scroll.content-y += scroll.absolute-position.y - self.absolute-position.y + 8px;
+                    } else if self.absolute-position.y + self.height > scroll.absolute-position.y + scroll.visible-height {
+                        scroll.content-y -= self.absolute-position.y + self.height - scroll.absolute-position.y - scroll.visible-height + 8px;
+                    }
+                }
             }
             if View.stats-habits-note != "": HorizontalLayout {
                 padding-left: Theme.page-pad;

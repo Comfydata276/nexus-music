@@ -275,6 +275,7 @@ export component LinkText inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> keyboard;
     callback clicked;
+    callback keys-gained();
     callback keyboard-clicked();
     keyboard-clicked => { root.clicked(); }
 
@@ -306,6 +307,7 @@ export component LinkText inherits Rectangle {
 
     keys := FocusScope {
         enabled: root.enabled && root.keyboard;
+        focus-gained(reason) => { root.keys-gained(); }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.keyboard-clicked();

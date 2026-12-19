@@ -5,9 +5,14 @@ import { LinkText } from "widgets.slint";
 
 export component HabitPanel inherits Rectangle {
     in property <HabitChart> chart;
+    in property <length> panel-overlap;
+    callback keys-gained();
     property <length> room: self.width - 2 * Theme.page-pad;
     property <length> slot: self.room / max(1, self.chart.bars.length);
-    property <length> top: self.chart.dates == "" ? 36px : 62px;
+    property <bool> has-links: self.chart.previous-label != "" || self.chart.next-label != "";
+    // At the minimum width the queue covers the right end of the date row.
+    property <bool> stack-links: self.has-links && self.panel-overlap > 0px;
+    property <length> top: self.chart.dates == "" ? 36px : self.stack-links ? 86px : 62px;
     property <int> hovered: pointer-area.has-hover && self.slot > 0px
         ? floor(pointer-area.mouse-x / self.slot) : -1;
     height: self.top + 96px;
@@ -40,29 +45,35 @@ export component HabitPanel inherits Rectangle {
         }
     }
 
-    if root.chart.dates != "": HorizontalLayout {
+    if root.chart.dates != "": Text {
         x: Theme.page-pad;
         y: 29px;
-        width: root.room;
+        width: root.room - root.panel-overlap;
+        height: 20px;
+        text: root.chart.dates;
+        color: Theme.muted;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+    if root.has-links: HorizontalLayout {
+        x: Theme.page-pad;
+        y: root.stack-links ? 53px : 29px;
+        width: root.room - root.panel-overlap;
         height: 20px;
         spacing: 18px;
-        Text {
-            text: root.chart.dates;
-            color: Theme.muted;
-            font-size: 13px;
-            horizontal-stretch: 1;
-            vertical-alignment: center;
-        }
+        alignment: root.stack-links ? start : end;
         if root.chart.previous-label != "": LinkText {
             text: root.chart.previous-label;
             ink: Theme.accent-bright;
             keyboard: true;
+            keys-gained => { root.keys-gained(); }
             clicked => { View.stats-month(root.chart.previous-token); }
         }
         if root.chart.next-label != "": LinkText {
             text: root.chart.next-label;
             ink: Theme.accent-bright;
             keyboard: true;
+            keys-gained => { root.keys-gained(); }
             clicked => { View.stats-month(root.chart.next-token); }
         }
     }
