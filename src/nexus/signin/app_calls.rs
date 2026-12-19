@@ -4,14 +4,15 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Happened, Typed, app_room_wait_ms};
+use nexus_core::nexus::client::{AppResult, AppSession, Happened, Typed, app_room_wait_ms};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 use zeroize::Zeroizing;
 
 use super::{NOT_KEPT, OFFLINE, QUITTING, machine, tell, view};
 use crate::nexus::clock::Observation;
 
-use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
+use crate::app_nexus_calls::{self, Context, Driver, StatsResult, TimedReply};
+use crate::listening::reads::Attempt;
 
 static PUBLISHED: Mutex<(Option<AppSession>, bool)> = Mutex::new((None, false));
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -56,6 +57,7 @@ impl Lookup {
 }
 
 struct Pending {
+    stats: Option<Attempt>,
     lookup: Option<Lookup>,
     context: Context,
     sharing: Option<Arc<AtomicBool>>,
@@ -70,7 +72,7 @@ struct CheckedAnswer {
 }
 
 pub(super) fn attach() {
-    app_nexus_calls::attach(Driver { context, post, session });
+    app_nexus_calls::attach(Driver { context, post, post_stats, session });
 }
 
 /// C61 (K7, L2): the session core has signed in now (its life may have moved, and Offline or
@@ -96,6 +98,17 @@ fn context() -> Option<Context> {
     Some(Context::from(AppSession { offline: live.offline || OFFLINE.load(Ordering::SeqCst), ..live }))
 }
 
+// A fresh live scope can outrun its keep. As on the ordinary app path,
+// do not start reads for an identity until the worker has published it.
+pub(super) fn published(session: AppSession) -> bool {
+    PUBLISHED.lock().is_ok_and(|kept| kept.0.is_some_and(|app| app.scope == session.scope))
+}
+
+#[cfg(test)]
+pub(super) fn publish_for_stats_test(session: Option<AppSession>) {
+    PUBLISHED.lock().unwrap().0 = session;
+}
+
 // Publish after the worker has applied the session's keep and journal effects. Compare
 // with the persisted view because the reducer may already have taken another step.
 pub(super) fn publish() {
@@ -111,6 +124,11 @@ pub(super) fn publish() {
             && saved.get("restore").and_then(|restore| restore.as_u64()) == Some(scope.restore)
     });
     let supported = state.is_some() && machine.client.line_supported();
+    // A new hello can change the feature set without moving AppSession.
+    static STATS: AtomicU64 = AtomicU64::new(0);
+    let capabilities = u64::from(machine.client.stats_overview_supported())
+        | (u64::from(machine.client.stats_lookback_supported()) << 1);
+    let stats_changed = STATS.swap(capabilities, Ordering::AcqRel) != capabilities;
     let lyrics = state.is_some() && machine.client.lyrics_search_supported();
     let previously = LYRICS.swap(lyrics, Ordering::AcqRel);
     drop(machine);
@@ -125,6 +143,7 @@ pub(super) fn publish() {
     }
     let draws = republish.draws();
     if draws == Draws::default() {
+        if stats_changed { crate::listening::session_changed(); }
         return;
     }
     crate::listening::session_changed();
@@ -213,11 +232,41 @@ fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {
     PENDING.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-pub(super) fn waiting(request: u64, sharing_allowed: impl FnOnce(AppScope) -> bool) -> bool {
-    pending().get(&request).is_some_and(|task| {
-        task.lookup.as_ref().is_none_or(|lookup| !lookup.stopped())
-            && (task.sharing.is_none() || (permitted(task.sharing.as_ref()) && sharing_allowed(task.context.scope())))
-    })
+pub(super) fn stats_attempt(request: u64) -> Option<Attempt> {
+    pending().get(&request)?.stats.clone()
+}
+
+pub(crate) fn revoke_stats(matches: impl Fn(&Attempt) -> bool) {
+    let request = pending().iter().find_map(|(request, task)| {
+        let stats = task.stats.as_ref().filter(|stats| matches(stats))?;
+        stats.withdraw();
+        Some(*request)
+    });
+    // Never tell the machine while holding PENDING.
+    if let Some(request) = request { tell(Happened::AppCancelled { request }); }
+}
+
+impl Pending {
+    fn waiting(&self, client: &super::Client) -> bool {
+        self.lookup.as_ref().is_none_or(|lookup| !lookup.stopped())
+            && (self.sharing.is_none() || (permitted(self.sharing.as_ref())
+                && client.app_session().is_some_and(|session| session.scope == self.context.scope())
+                && client.line_supported()))
+            && self.stats.as_ref().is_none_or(|attempt| attempt.permit(super::stats_access(client), None))
+    }
+}
+
+pub(super) fn waiting(request: u64, client: &super::Client) -> bool {
+    pending().get(&request).is_some_and(|task| task.waiting(client))
+}
+
+// MACHINE → PENDING → stats owner. Pending cannot disappear between the
+// final registration check and the claim. Drop both inner locks before write.
+pub(super) fn grant(request: u64, client: &mut super::Client, ask: u64, now: u64) -> bool {
+    let pending = pending();
+    let Some(task) = pending.get(&request) else { return false };
+    task.waiting(client) && client.grant_ask(ask, now)
+        && task.stats.as_ref().is_none_or(|attempt| attempt.permit(super::stats_access(client), Some(ask)))
 }
 
 fn permitted(sharing: Option<&Arc<AtomicBool>>) -> bool {
@@ -260,7 +309,7 @@ pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Ar
     let waits = || app_nexus_calls::WAITS.with_borrow(|waits| waits.as_ref().is_none_or(|waits| waits()));
     loop {
         let mut no_room = false;
-        let answer = post_once(context, path, body, sharing.clone(), &mut no_room, None);
+        let answer = post_once(context, path, body, sharing.clone(), &mut no_room, None, None);
         let wait = (no_room && waits()).then(|| app_room_wait_ms(began.elapsed().as_millis() as u64)).flatten();
         let Some(wait) = wait else { app_nexus_calls::UNSENT.set(no_room); return answer };
         std::thread::sleep(Duration::from_millis(wait));
@@ -279,22 +328,40 @@ pub(crate) fn lookup_lyrics(
         return None;
     }
     let body = account::encode(&lyrics::Request { head: who.head(), words }).ok()?;
-    let answer = post_once(who, lyrics::PATH, body.bytes(), None, &mut false, Some(lookup.clone())).ok()?.reply;
+    let answer = post_once(who, lyrics::PATH, body.bytes(), None, &mut false, Some(lookup.clone()), None).ok()?.reply;
     (answer.status == 200 && !lookup.stopped()).then(|| account::read(&answer.body).ok()).flatten()
 }
 
-fn post_once(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>, no_room: &mut bool, lookup: Option<Lookup>) -> Result<TimedReply, TransportError> {
+pub(crate) fn post_stats(context: Context, path: &str, body: &[u8], attempt: Attempt) -> StatsResult {
+    let mut no_room = false;
+    let reply = post_once(context, path, body, None, &mut no_room, None, Some(attempt));
+    if no_room { StatsResult::NoRoom } else { StatsResult::Reply(reply.map(|answer| answer.reply)) }
+}
+
+fn post_once(
+    context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>,
+    no_room: &mut bool, lookup: Option<Lookup>, stats: Option<Attempt>,
+) -> Result<TimedReply, TransportError> {
     if !permitted(sharing.as_ref()) {
         return Err(TransportError::Stopped);
     }
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let text = std::str::from_utf8(body).map_err(|_| TransportError::Unreachable)?;
     let (done, result) = mpsc::channel();
-    pending().insert(request, Pending { context, done, answer: None, sharing, lookup: lookup.clone() });
+    pending().insert(request, Pending { context, done, answer: None, sharing, lookup: lookup.clone(), stats: stats.clone() });
+    if let Some(attempt) = &stats
+        && !super::with_stats_access(|access| attempt.permit(access, None)) {
+        pending().remove(&request);
+        return Err(TransportError::Stopped);
+    }
     if !super::tell_taken(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) }) {
         // No machine took the call (stopped, or the app ending): core never had it.
         pending().remove(&request);
         return Err(TransportError::Stopped);
+    }
+    // A revoke can race admission before core even knows this request.
+    if stats.as_ref().is_some_and(Attempt::withdrawn) {
+        tell(Happened::AppCancelled { request });
     }
     // Includes the effect queue, W7's initial delay, the child process deadline and the
     // writer's confirmation of a life move. This worker never retries an expired ask.
@@ -353,7 +420,7 @@ fn given_up(request: u64, result: &mpsc::Receiver<Result<CheckedAnswer, Transpor
 #[cfg(test)]
 mod republish_tests {
     use super::*;
-    use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+    use nexus_core::nexus::{account::{AccountId, SessionId}, client::AppScope, proto::BackendId};
 
     fn session(verified: bool, checking: bool) -> AppSession {
         AppSession {

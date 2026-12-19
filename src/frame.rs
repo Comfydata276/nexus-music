@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOP, HTTOPLEFT, HTTOPRIGHT, IsIconic, IsWindowVisible, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, RegisterWindowMessageW, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_ACTIVATE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_SHOWWINDOW, WM_SIZE,
+    SIZE_MINIMIZED, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMECHANGE,
 };
 
 /// Where things are in the top bar, in the interface's own units.
@@ -134,6 +135,15 @@ unsafe extern "system" fn on_message(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    // System menu, taskbar and keyboard paths bypass the Slint buttons.
+    // Clear on hide. Re-check visibility after Windows has applied the change.
+    if (message == WM_SIZE && wparam.0 as u32 == SIZE_MINIMIZED) || (message == WM_SHOWWINDOW && wparam.0 == 0) {
+        crate::controller::with(crate::listening::hide);
+    } else if matches!(message, WM_SHOWWINDOW | WM_SIZE) {
+        crate::controller::post(crate::listening::visibility_changed);
+    } else if matches!(message, WM_TIMECHANGE | WM_SETTINGCHANGE | WM_POWERBROADCAST) {
+        crate::controller::post(crate::listening::calendar_changed);
+    }
     if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 {
         if crate::nexus::shared_state_enabled() {
             crate::controller::post(|ctl| ctl.refresh_shared());

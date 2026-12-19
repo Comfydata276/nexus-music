@@ -1598,6 +1598,7 @@ impl Controller {
                 app.invoke_recap_hidden();
                 // A2: the one-time notice, taken away without a press.
                 ctl.recap_choice_gone_with_the_window();
+                crate::listening::hide(ctl);
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
@@ -1701,6 +1702,7 @@ impl Controller {
         self.sync_mini();
         // The colours of its title bar can only be set once it's on screen.
         self.apply_theme();
+        crate::listening::hide(self);
         self.ui.window().set_minimized(true);
     }
 
@@ -1871,6 +1873,7 @@ impl Controller {
         #[cfg(windows)]
         self.watch_once();
         let was_visible = self.requests_window_visible();
+        if !was_visible { crate::listening::restore(self); }
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
         // Back from the tray: the recap dialog, if drawn, is on screen again (C53).
@@ -2940,6 +2943,7 @@ impl Controller {
     pub fn tick_requests(self: &Rc<Self>) {
         let visible = self.requests_window_visible();
         let was_visible = self.requests_was_visible.replace(visible);
+        if visible != was_visible { crate::listening::visibility_changed(self); }
         if !visible {
             self.requests_ticks.set(0);
             self.requests_check_ticks.set(0);
@@ -3361,6 +3365,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        crate::listening::leave();
         self.clear_lyrics();
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);
@@ -3555,6 +3560,9 @@ impl Controller {
 
     /// Navigates, drawing `hint` straight away if the page itself isn't cached yet.
     pub fn navigate_with(self: &Rc<Self>, route: Route, hint: Option<PageData>) {
+        if matches!(self.current_route(), Some(Route::Stats(period)) if route != Route::Stats(period)) {
+            crate::listening::changing_route();
+        }
         self.person_waits();
         {
             let mut nav = self.nav.borrow_mut();
@@ -3597,6 +3605,7 @@ impl Controller {
             let entry = &nav.history[nav.index];
             (entry.route.clone(), entry.scroll)
         };
+        crate::listening::changing_route();
         self.person_waits();
         self.show(route, scroll, false, None);
     }
@@ -3817,7 +3826,7 @@ impl Controller {
         }
         match route {
             Route::Stats(period) => {
-                crate::listening::show(self, period, scroll, false);
+                crate::listening::show(self, period, scroll, force);
                 return;
             }
             // (Kept while unverified, with no connection: drawn at once with its words, C34.)
@@ -5269,6 +5278,8 @@ impl Controller {
         let app = self.ui.global::<ui::App>();
         if app.get_playlists().iter().ne(rows.iter().cloned()) {
             app.set_playlists(ModelRc::new(VecModel::from(rows)));
+            drop(playlists);
+            crate::listening::candidates_changed(self);
         }
     }
 
@@ -5473,7 +5484,10 @@ impl Controller {
             });
         });
         app.on_window_minimize(|| {
-            with(|ctl| ctl.ui.window().set_minimized(true));
+            with(|ctl| {
+                crate::listening::hide(ctl);
+                ctl.ui.window().set_minimized(true);
+            });
         });
         app.on_window_maximize(|| {
             with(|ctl| {

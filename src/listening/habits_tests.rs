@@ -1,6 +1,7 @@
 use super::*;
 use crate::pages::{PageData, stats_page};
-use lookback::{CountRule, LocalDate, StatsData};
+use events::read_queue::{Access, Call, ReadQueue, Status};
+use lookback::StatsData;
 
 fn starts() -> Vec<events::plays::Play> {
     use chrono::{FixedOffset, TimeZone};
@@ -21,27 +22,32 @@ fn starts() -> Vec<events::plays::Play> {
     plays
 }
 
-fn read_for(period: usize) -> Read {
-    let today = LocalDate::from_ymd(2026, 12, 20).unwrap();
-    let query = lookback::Query {
-        from_date: None, through_date: None, rule: CountRule::AllStarts, fallback_offset_min: 600,
-    };
-    let mut read = Read::new(ReadKey {
-        context: tests::context(), period, span: stats::span(period, &crate::local_time::now()),
-        today: Some(today), lookback_query: Some(query),
-    });
-    let result = lookback::tally(&starts(), query, None, 0, None);
-    read.received(Ok(Some(StatsData::Lookback { answer: Box::new(result), first_heard: None })));
-    read
+fn access(context: Context, lookback: bool) -> Access {
+    Access {
+        session: nexus_core::nexus::client::AppSession {
+            scope: context.scope(), verified: true, offline: false, checking: false,
+        },
+        overview: true, lookback, held: false,
+    }
 }
 
-fn page(read: &Read) -> PageData {
-    stats_page(read.key.period, None, read.status, read.input(), &[])
+fn read_for(period: usize) -> Displayed {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T09:00:00+10:00").unwrap();
+    let key = access(tests::context(), true).stats(period, &now, stats::span(period, &now)).unwrap();
+    let Page::Stats { query: Some(query), .. } = key.page() else { panic!("look-back") };
+    let result = lookback::tally(&starts(), query, None, 0, None);
+    let data = StatsData::Lookback { answer: Box::new(result), first_heard: None };
+    Displayed::new(key, now.date_naive(), Some(Data::Stats(data)))
+}
+
+fn page(read: &Displayed) -> PageData {
+    let Page::Stats { period, .. } = read.key.page() else { panic!("stats") };
+    stats_page(period, None, "", read.input(), &[])
 }
 
 #[test]
 fn stats_habits_follow_read() {
-    let mut read = read_for(stats::ALL);
+    let read = read_for(stats::ALL);
     let initial = page(&read);
     assert_eq!(initial.stats_habits.len(), 3);
     assert_eq!(initial.stats_habits_note, "Some listening times are estimates.");
@@ -54,7 +60,8 @@ fn stats_habits_follow_read() {
 
     // Run the actual Windows read, paging after all_starts before heard_30s.
     let key = read.key;
-    let ctx = key.context;
+    let ctx = tests::context();
+    let day = read.today.unwrap().date();
     let receipt = || account::Receipt {
         stamp: Stamp {
             backend: ctx.backend, account: ctx.account, restore: ctx.restore, life: ctx.life,
@@ -64,64 +71,75 @@ fn stats_habits_follow_read() {
     };
     let plays = starts();
     let mut paths = Vec::new();
-    let mut transport = |_: Context, path: &str, body: &[u8]| {
+    let mut transport = |queue: &mut ReadQueue, call: Call| {
+        let (path, body, _) = call.post().unwrap();
         paths.push(path.to_string());
         let bytes = if path == events::STATS_PATH {
             let result = StatsPage { starts: 3, recent: Vec::new(), next: None, account_revision: None };
             account::encode(&Reply::Done { result, receipt: receipt() }).unwrap().bytes().to_vec()
         } else {
             assert_eq!(path, lookback::PATH);
-            let request: lookback::Request = account::read(body).unwrap();
+            let request: lookback::Request = account::read(body.bytes()).unwrap();
             let result = lookback::tally(&plays, request.query, Some(plays[0].started_at_ms), 0, None);
             account::encode(&Reply::Done { result, receipt: receipt() }).unwrap().bytes().to_vec()
         };
-        Ok(TransportReply { status: 200, body: bytes })
+        tests::checked(queue, call, Ok(TransportReply { status: 200, body: bytes }))
     };
-    let id = read.tracker.begin();
-    read.in_flight = Some(id);
-    let mut tracker = read.tracker.clone();
-    let (done, failed) = fetch_with(key, &mut tracker, || true, &mut transport, |early| {
-        read.received_with(Ok(Some(early)), true);
-        assert!(page(&read).stats_first_title.is_empty());
-        let paged = read.browse_month(previous.clone());
-        assert_eq!(paged[0].range, "1–30 Nov 2026");
-        assert_eq!(paged[0].bars[0].height, 32);
-        assert_eq!(paged[1..], initial.stats_habits[1..]);
-        assert_eq!(read.in_flight, Some(id));
-        assert!(!read.again);
-    }, |_| panic!("no busy reply"), |_, _| panic!("unexpected failure")).unwrap().unwrap();
-    assert!(!failed);
-    read.received_with(Ok(Some(done)), failed);
-    let completed = page(&read);
+    let mut queue = ReadQueue::default();
+    let start = queue.select(1, Some(key)).prepare.unwrap();
+    let all = transport(&mut queue, start).prepare.unwrap();
+    let partial = transport(&mut queue, all);
+    let (status, early) = queue.view(partial.show.unwrap()).unwrap();
+    assert_eq!(status, Status::Partial);
+    let mut read = Displayed::new(key, day, early.cloned());
+    assert!(page(&read).stats_first_title.is_empty());
+    let paged = read.browse_month(previous);
+    assert_eq!(paged[0].range, "1–30 Nov 2026");
+    assert_eq!(paged[0].bars[0].height, 32);
+    assert_eq!(paged[1..], initial.stats_habits[1..]);
+    let done = transport(&mut queue, partial.prepare.unwrap());
+    assert!(done.prepare.is_none() && done.wait.is_none(), "paging scheduled another request");
+    let (status, data) = queue.view(done.show.unwrap()).unwrap();
+    assert_eq!(status, Status::Ready);
+    let next = Displayed::new(key, day, data.cloned());
+    let mut completed = page(&next);
+    let mut slot = Some(read);
+    Displayed::install(&mut slot, Some(next), &mut completed);
+    let mut read = slot.unwrap();
     assert_eq!(completed.stats_first_title, "Lantern");
     assert_eq!(completed.stats_first_time, ", Sun 1 Nov 2026, about 1:01 am");
     assert_eq!(completed.stats_habits[0].range, "1–30 Nov 2026");
     assert_eq!(completed.stats_habits[1..], initial.stats_habits[1..]);
-    read.in_flight = None;
-    assert!(fetch_with(key, &mut tracker, || true, &mut transport, |_| panic!("unchanged"),
-        |_| panic!("unexpected wait"), |_, _| panic!("unexpected failure")).unwrap().is_none());
+    let tick = queue.refresh(1, false).prepare.unwrap();
+    let unchanged = transport(&mut queue, tick);
+    assert!(unchanged.prepare.is_none() && unchanged.wait.is_none());
     assert_eq!(paths, [events::STATS_PATH, lookback::PATH, lookback::PATH, events::STATS_PATH]);
-    assert!(!read.received(Ok(None)));
+    assert!(matches!(queue.view(unchanged.show.unwrap()), Some((Status::Ready, Some(_)))));
     assert_eq!(page(&read).stats_habits, completed.stats_habits);
     assert_eq!(read.browse_month(completed.stats_habits[0].next.as_ref().unwrap().token.clone()), initial.stats_habits);
 
     // Chip A → B → A: the original A reply must leave the second A alone.
     for current in [ctx, Context { life: ctx.life + 1, ..ctx },
         Context { account: account::AccountId::new(3).unwrap(), ..ctx }] {
-        let mut next = Read::new(key);
-        next.in_flight = Some(id + 2);
-        let mut slot = Some(next);
-        assert_eq!(reply_target(&mut slot, key, id, Some(current), key.today), ReplyTarget::Superseded);
-        assert_eq!(slot.as_ref().unwrap().in_flight, Some(id + 2));
+        let mut queue = ReadQueue::default();
+        let old = queue.select(1, Some(key));
+        let other = read_for(0).key;
+        let _ = queue.select(2, Some(other));
+        let new = queue.select(3, Some(key));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-20T09:00:00+10:00").unwrap();
+        let live = access(current, true).stats(stats::ALL, &now, stats::span(stats::ALL, &now));
+        let _ = queue.boundary(1, live);
+        assert!(queue.view(old.show.unwrap()).is_none());
+        assert!(queue.view(new.show.unwrap()).is_some());
         if current != ctx {
-            assert_eq!(reply_target(&mut slot, key, id + 2, Some(current), key.today), ReplyTarget::Restart);
-            assert!(slot.is_none());
+            let _ = queue.boundary(3, live);
+            assert!(queue.view(new.show.unwrap()).is_none());
         }
     }
-    let fresh = Read::new(ReadKey { period: 0, ..read.key });
+    let fresh = Displayed::new(read_for(0).key, day, None);
     assert!(fresh.month.is_none());
     assert!(page(&fresh).stats_habits.is_empty());
-    read.received(Ok(Some(StatsData::Overview(stats::Overview { starts: 1, partial: true, ..Default::default() }))));
+    read.data = Some(StatsData::Overview(stats::Overview { starts: 1, partial: true, ..Default::default() }));
     let fallback = page(&read);
     assert_eq!(fallback.stats.len(), 4);
     assert_eq!(fallback.notice, stats::partial());
@@ -135,8 +153,8 @@ fn stats_habits_follow_read() {
 #[test]
 fn empty_lookback_keeps_the_unreadable_warning() {
     let mut read = read_for(stats::ALL);
-    let empty = lookback::tally(&[], read.key.lookback_query.unwrap(), None, 1, None);
-    read.received(Ok(Some(StatsData::Lookback { answer: Box::new(empty), first_heard: None })));
+    let empty = lookback::tally(&[], read.input().unwrap().calendar.unwrap().query, None, 1, None);
+    read.data = Some(StatsData::Lookback { answer: Box::new(empty), first_heard: None });
     let blank = page(&read);
     assert_eq!(blank.stats_habits_note, "Some records couldn’t be read. These figures may be incomplete.");
     assert_eq!(blank.empty, stats::empty(stats::ALL));
@@ -157,10 +175,10 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
     ctl.open_stats_fixture(stats::ALL);
     install(&ctl.ui);
     let read = read_for(stats::ALL);
-    let context = read.key.context;
+    let context = tests::context();
     calls::TEST_LYRICS.set(Some((context, false)));
-    read.render(&ctl, 0.);
-    READ.with_borrow_mut(|slot| *slot = Some(read));
+    ctl.apply_page(page(&read), 0.);
+    DISPLAYED.set(Some(read));
     let view = ctl.ui.global::<ui::View>();
     let settle = || {
         for _ in 0..3 {
@@ -192,10 +210,7 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
         settle();
         assert_eq!(view.get_scroll_y(), scroll);
-        READ.with_borrow(|slot| {
-            let read = slot.as_ref().unwrap();
-            assert!(read.in_flight.is_none() && !read.again, "month navigation started a request");
-        });
+        assert!(!READS.with_borrow(reads::Window::subscribed), "month navigation started a read");
     };
     let charts = view.get_stats_habits();
     assert_eq!(charts.row_count(), 3);
@@ -217,7 +232,7 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
     calls::TEST_LYRICS.set(Some((context, false)));
     assert_eq!(charts.row_data(0).unwrap().dates, december.dates);
     click_link();
-    READ.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().month.as_deref(), Some("2026-11")));
+    DISPLAYED.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().month.as_deref(), Some("2026-11")));
     let november = charts.row_data(0).unwrap();
     assert_eq!(november.dates, "1–30 Nov 2026");
     let first = november.bars.row_data(0).unwrap();
@@ -228,7 +243,7 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
     assert_eq!(charts.row_data(1).unwrap().bars.row_data(1).unwrap().caption, hours);
     assert_eq!(view.get_tracks().row_count(), tracks);
     click_link();
-    READ.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().month.as_deref(), Some("2026-12")));
+    DISPLAYED.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().month.as_deref(), Some("2026-12")));
     assert_eq!(charts.row_data(0).unwrap().dates, december.dates);
     assert_eq!(view.get_tracks().row_count(), tracks);
     ctl.apply_page(PageData::default(), 0.);
@@ -247,27 +262,28 @@ fn midnight_retires_only_the_read_that_crossed_the_boundary() {
     let before = zone.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
     let after = zone.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
     let session = tests::context();
-    tests::TEST_LOOKBACK_SUPPORTED.set(Some(true));
+    let key_at = |period, now: chrono::DateTime<FixedOffset>, lookback| {
+        access(session, lookback).stats(period, &now, stats::span(period, &now)).unwrap()
+    };
     for period in [0, 1, 2, stats::ALL, 4, 5, 6, 2025, 2026] {
-        let old = key_at(session, period, before);
-        let new = key_at(session, period, after);
-        assert_ne!(old.today, new.today);
-        let mut prior = Read::new(old);
-        prior.in_flight = Some(17);
-        prior.month = Some("2026-11".into());
-        let mut slot = Some(prior);
-        assert_eq!(reply_target(&mut slot, old, 17, Some(session), old.today), ReplyTarget::Apply);
-        assert_eq!(reply_target(&mut slot, old, 17, Some(session), new.today), ReplyTarget::Restart,
-            "yesterday's reply would paint after midnight on chip {period}");
-        assert!(slot.is_none());
-        let mut fresh = Read::new(new);
-        fresh.in_flight = Some(18);
-        slot = Some(fresh);
-        assert_eq!(reply_target(&mut slot, old, 17, Some(session), new.today), ReplyTarget::Superseded);
-        assert_eq!(reply_target(&mut slot, new, 18, Some(session), new.today), ReplyTarget::Apply);
-        assert!(slot.as_ref().unwrap().month.is_none());
+        let old = key_at(period, before, true);
+        let new = key_at(period, after, true);
+        assert_ne!(old, new);
+        let mut queue = ReadQueue::default();
+        let prior = queue.select(17, Some(old));
+        assert!(queue.view(prior.show.unwrap()).is_some());
+        let fresh = queue.boundary(17, Some(new));
+        assert!(queue.view(prior.show.unwrap()).is_none(), "yesterday's reply on chip {period}");
+        let _ = queue.boundary(17, Some(old));
+        assert!(matches!(queue.view(fresh.show.unwrap()), Some((Status::Loading, None))));
+        assert_eq!(queue.selected(), Some(new));
+        let mut read = Displayed::new(old, before.date_naive(), None);
+        read.month = Some("2026-11".into());
+        let mut slot = Some(read);
+        let next = Displayed::new(new, after.date_naive(), None);
+        Displayed::install(&mut slot, Some(next), &mut PageData::default());
+        assert!(slot.unwrap().month.is_none());
     }
-    tests::TEST_LOOKBACK_SUPPORTED.set(Some(false));
-    assert!(key_at(session, stats::ALL, before) == key_at(session, stats::ALL, after));
-    tests::TEST_LOOKBACK_SUPPORTED.set(None);
+    // LBQ keys include the day even for legacy servers. Their All time request stays identical.
+    assert_eq!(key_at(stats::ALL, before, false).page(), key_at(stats::ALL, after, false).page());
 }

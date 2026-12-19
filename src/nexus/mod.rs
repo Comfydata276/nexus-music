@@ -36,7 +36,9 @@ pub(crate) fn post_call_allowed(url: &str, authorization: Option<&str>) -> bool 
 pub(crate) mod clock;
 mod live;
 mod signin;
-pub(crate) use signin::{lyrics_enabled, lookup_lyrics, stats_lookback_supported, stats_overview_supported};
+pub(crate) use signin::{lyrics_enabled, lookup_lyrics, revoke_stats, with_stats_access};
+#[cfg(test)]
+pub(crate) use signin::post_stats;
 pub(crate) use signin::carried_over_to;
 pub(crate) use signin::{MUSIC_NOTICE_OWED, check_music_now, hold_connect_rows};
 #[cfg(test)]

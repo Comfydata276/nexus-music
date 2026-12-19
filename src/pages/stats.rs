@@ -13,7 +13,11 @@ use crate::search::Library;
 use crate::subsonic::Playlist;
 
 pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
-    let filters = if period >= stats::ALL { stats::filters(first, &crate::local_time::now()) } else { Vec::new() };
+    let mut filters = if period >= stats::ALL { stats::filters(first, &crate::local_time::now()) } else { Vec::new() };
+    // The year can be selected before this range has supplied first_ms.
+    if (1000..=9999).contains(&period) && !filters.iter().any(|(_, code)| *code == period) {
+        filters.push((period.to_string(), period));
+    }
     let filter = filters.iter().position(|(_, code)| *code == period).unwrap_or(0);
     PageData { title: stats::TITLE.into(), filters, filter, local: true, ..Default::default() }
 }

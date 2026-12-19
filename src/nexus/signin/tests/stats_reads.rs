@@ -5,15 +5,19 @@ use crate::listening::queue_probe::Probe;
 use nexus_core::nexus::events::{self, lookback::{self, CountRule::*}, stats};
 
 fn open(page: &mut Probe, period: usize) {
-    let who = app_nexus_calls::Context::from(machine().client.app_session().unwrap());
-    page.open(who, period, |who, path, body| app_calls::post(who, path, body, None).map(|r| r.reply));
+    page.open(period);
 }
 
 fn grant(ask: &Ask) -> Option<Box<dyn FnOnce()>> {
+    let stats = ask.app_request.and_then(app_calls::stats_attempt);
+    let id = ask.id;
     let mut wrote = false;
     let allowed = grant_then(ask.id, ask.app_request, &ask.url, &mut || wrote = true);
     assert_eq!(wrote, allowed);
-    allowed.then(|| Box::new(|| {}) as Box<dyn FnOnce()>)
+    allowed.then(|| {
+        let attempt = stats.expect("Pending retained the stats attempt");
+        Box::new(move || attempt.ended(id)) as Box<dyn FnOnce()>
+    })
 }
 
 fn summary(rig: &CallsRig, who: core::AppScope) {
@@ -33,6 +37,7 @@ fn next(rig: &CallsRig, path: &str) -> Ask {
         if let Some(ask) = app.next() {
             assert!(app.next().is_none(), "overlapping reads");
             assert_eq!(ask.url, format!("{ORIGIN}{path}"), "unexpected extra step or fallback");
+            assert!(registered(ask.id, ask.app_request), "driver registration before permission");
             assert!(call::allowed(false, &ask.url, ask.authorization.as_ref().map(|a| a.expose())));
             return ask;
         }
@@ -116,10 +121,13 @@ fn run(name: &str, legacy: bool, test: impl FnOnce(&CallsRig, &mut Probe, core::
     let mut features = vec![proto::HAS_ACCOUNTS, stats::CAPABILITY];
     if !legacy { features.push(lookback::CAPABILITY); }
     let rig = CallsRig::offering(&features);
-    let who = machine().client.app_session().unwrap().scope;
+    let session = machine().client.app_session().unwrap();
+    app_calls::publish_for_stats_test(Some(session));
+    let who = session.scope;
     let mut page = Probe::new();
     test(&rig, &mut page, who);
     page.leave();
+    app_calls::publish_for_stats_test(None);
     *WORKER.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -211,5 +219,58 @@ fn overview_only_server_never_receives_lookback() {
         deliver(rig);
         assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (0, 4, false));
         assert!(rig.take().0.iter().all(|a| a.app_request.is_none()));
+    });
+}
+
+#[test]
+fn local_no_room_after_summary_retries_lookback_instead_of_overview() {
+    run("stats-room", false, |rig, page, who| {
+        open(page, 2);
+        summary(rig, who);
+        let (asks, summary_result) = rig.take_next();
+        assert!(asks.iter().all(|a| a.app_request.is_none()));
+        // Fill every place before handing on the checked summary.
+        let mut others: Vec<_> = (0..4).map(|_| rig.call()).collect();
+        CallsRig::deliver(&summary_result);
+        let (asks, full) = rig.take_next();
+        assert!(asks.iter().all(|a| a.app_request.is_none()));
+        assert!(matches!(full[..], [(_, core::AppResult::NoRoom)]));
+        let (result, occupied) = others.pop().unwrap();
+        tell(Happened::AppCancelled { request: occupied.app_request.unwrap() });
+        deliver(rig);
+        assert!(result.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+        CallsRig::deliver(&full);
+        for rule in [AllStarts, Heard30s] {
+            let ask = next(rig, lookback::PATH);
+            assert_ne!(ask.app_request, Some(full[0].0), "new driver request on readmission");
+            assert_eq!(query(&ask).rule, rule);
+            grant(&ask).unwrap()();
+            success(ask, who);
+            deliver(rig);
+            assert_eq!(page.paints.recv_timeout(Duration::from_secs(5)).unwrap(), (2, 6, rule == Heard30s));
+        }
+        CallsRig::end(others);
+    });
+}
+
+#[test]
+fn only_the_granted_asks_cleanup_releases_the_slot() {
+    run("stats-wire", false, |rig, page, who| {
+        open(page, stats::ALL);
+        summary(rig, who);
+        let ask = next(rig, lookback::PATH);
+        let attempt = app_calls::stats_attempt(ask.app_request.unwrap()).unwrap();
+        let wire = grant(&ask).unwrap();
+        open(page, 2);
+        // Model late cleanup from a denied ask of this same driver request.
+        // Even the actual driver's result cannot free the slot until its own
+        // granted transport ends.
+        attempt.ended(ask.id.wrapping_sub(1));
+        success(ask, who);
+        deliver(rig);
+        assert!(rig.take().0.iter().all(|a| a.app_request.is_none()));
+        assert!(page.paints.try_recv().is_err());
+        wire();
+        complete(rig, page, who, 2, false);
     });
 }

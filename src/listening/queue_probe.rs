@@ -1,48 +1,48 @@
-//! Test harness for the existing worker-per-chip dispatch. Instead of posting
-//! into Slint, return the period, figure count and first-song presence.
+//! Same Window, ordered worker, timer jobs, driver and projection as Slint.
+// Only the local clock and destination of the projected page are supplied.
 use super::*;
-use std::sync::{Arc, mpsc};
+use chrono::TimeZone;
+use std::sync::{Mutex, mpsc};
 
 type Paint = (usize, usize, bool);
 
 pub(crate) struct Probe {
-    next: Arc<AtomicU64>,
+    window: reads::Window,
     send: mpsc::Sender<Paint>,
     pub paints: mpsc::Receiver<Paint>,
     pub displayed: bool,
     pub day: u32,
+    period: usize,
+    previous: Arc<Mutex<Option<reads::Paint>>>,
 }
 
 impl Probe {
     pub fn new() -> Self {
         let (send, paints) = mpsc::channel();
-        Self { next: Arc::default(), send, paints, displayed: false, day: 9 }
+        Self { window: reads::Window::default(), send, paints, displayed: false, day: 9, period: 0, previous: Arc::default() }
     }
 
-    pub fn open(&mut self, who: Context, period: usize, post: fn(Context, &str, &[u8]) -> Result<TransportReply, TransportError>) {
-        let generation = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let active = self.next.clone();
+    pub fn open(&mut self, period: usize) {
+        self.period = period;
+        let now = crate::local_time::Here.with_ymd_and_hms(2026, 12, self.day, 9, 0, 0).earliest().unwrap();
         let send = self.send.clone();
-        let now = chrono::DateTime::parse_from_rfc3339(&format!("2026-12-{:02}T09:00:00+10:00", self.day)).unwrap();
-        let key = ReadKey {
-            context: who, period, span: stats::span(period, &now),
-            lookback_query: lookback_supported().then(|| lookback::query_for_period(period, &now, lookback::CountRule::AllStarts)),
-        };
-        std::thread::spawn(move || {
-            let current = || active.load(Ordering::SeqCst) == generation;
-            let paint = |data: lookback::StatsData| {
-                let page = crate::pages::stats_page(period, data.first_ms(), "", Some(&data), &[]);
-                if current() {
-                    let _ = send.send((period, page.stats.len(), !page.stats_note.is_empty()));
-                }
-            };
-            let result = fetch_with(key, &mut Default::default(), current, post, paint,
-                |ms| { std::thread::sleep(Duration::from_millis(ms)); current() }, |_, _| {});
-            if let Ok(Some((data, _))) = result { paint(data); }
+        let previous = Arc::downgrade(&self.previous);
+        let access = crate::nexus::with_stats_access(|access| access.unwrap());
+        self.window.open(period, access, Vec::new(), Arc::new(move || now), move |paint| {
+            if paint.current() && !paint.page.stats.is_empty() {
+                let shown = (paint.period, paint.page.stats.len(), !paint.page.stats_note.is_empty());
+                let Some(previous) = previous.upgrade() else { return };
+                *previous.lock().unwrap() = Some(paint);
+                let _ = send.send(shown);
+            }
         });
     }
 
-    pub fn hide(&mut self) {} // Hidden ticks skip. The previous model survives.
-    pub fn restore(&mut self) {} // show_window exposes it before the next tick.
-    pub fn leave(&mut self) { self.next.fetch_add(1, Ordering::SeqCst); }
+    pub fn hide(&mut self) {
+        self.window.close(true);
+        self.displayed = self.previous.lock().unwrap().as_ref().unwrap().current();
+    }
+
+    pub fn restore(&mut self) { self.open(self.period); }
+    pub fn leave(&mut self) { self.window.close(false); }
 }

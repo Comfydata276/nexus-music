@@ -58,6 +58,7 @@ pub(crate) struct TimedReply {
 
 pub(crate) struct Driver {
     pub context: fn() -> Option<Context>,
+    pub post_stats: fn(Context, &str, &[u8], crate::listening::reads::Attempt) -> StatsResult,
     pub post: fn(Context, &str, &[u8], Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError>,
     /// C61 (K7, L2): the session core has signed in now, read from core itself: never "signed
     /// out" while a life just moved is still being kept and the published session lags.
@@ -122,6 +123,25 @@ pub(crate) fn post_timed(
         return Err(TransportError::Stopped);
     }
     (driver.post)(context, path, body, sharing)
+}
+
+/// Stats owns its local-room budget. Keep NoRoom distinct until the
+/// queue has seen it, using the exact scope that prepared this attempt.
+pub(crate) enum StatsResult {
+    NoRoom,
+    Reply(Result<TransportReply, TransportError>),
+}
+
+pub(crate) fn post_stats(
+    scope: AppScope, path: &str, body: &[u8], attempt: crate::listening::reads::Attempt,
+) -> StatsResult {
+    let context = Context::from(AppSession { scope, verified: true, offline: false, checking: false });
+    // CallsRig starts the real machine without replacing a process-wide
+    // driver that belongs to another window test.
+    #[cfg(test)]
+    if DRIVER.get().is_none() { return crate::nexus::post_stats(context, path, body, attempt); }
+    let Some(driver) = DRIVER.get() else { return StatsResult::Reply(Err(TransportError::Stopped)) };
+    (driver.post_stats)(context, path, body, attempt)
 }
 
 pub(crate) fn new_id() -> Result<RequestId, TransportError> {

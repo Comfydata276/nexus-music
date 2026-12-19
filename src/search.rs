@@ -315,6 +315,7 @@ pub fn set_current(index: Option<Index>) {
     if crate::nexus::lyrics_enabled() {
         crate::controller::post(|ctl| ctl.discard_stale_lyrics());
     }
+    crate::controller::post(|ctl| crate::listening::candidates_changed(ctl));
     crate::jam::indexed(numbered().map(|(number, _)| number));
 }
 

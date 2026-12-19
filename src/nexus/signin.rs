@@ -58,7 +58,10 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
-pub(crate) use app_calls::{lyrics_enabled, lookup_lyrics};
+pub(crate) use app_calls::{lyrics_enabled, lookup_lyrics, revoke_stats};
+use nexus_core::nexus::events::read_queue::Access;
+#[cfg(test)]
+pub(crate) use app_calls::post_stats;
 pub(super) mod held;
 mod boundaries;
 
@@ -220,12 +223,22 @@ pub(super) fn sharing_line_place(scope: core::AppScope) -> Option<nexus_core::ne
     machine().client.line_place(scope, live::now_ms())
 }
 
-pub(crate) fn stats_overview_supported() -> bool {
-    machine().client.stats_overview_supported()
+// At grant the live machine can be ahead of the published window context.
+// Never re-enter MACHINE through calls::current while holding it.
+fn stats_access(client: &Client) -> Option<Access> {
+    if QUITTING.load(Ordering::SeqCst) || NOT_KEPT.load(Ordering::SeqCst) { return None; }
+    let mut session = client.app_session()?;
+    if !app_calls::published(session) { return None; }
+    session.offline |= OFFLINE.load(Ordering::SeqCst);
+    Some(Access {
+        session, held: client.held_status().is_some(),
+        overview: client.stats_overview_supported(), lookback: client.stats_lookback_supported(),
+    })
 }
 
-pub(crate) fn stats_lookback_supported() -> bool {
-    machine().client.stats_lookback_supported()
+pub(crate) fn with_stats_access<T>(check: impl FnOnce(Option<Access>) -> T) -> T {
+    let machine = machine();
+    check(stats_access(&machine.client))
 }
 
 pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
@@ -2125,7 +2138,7 @@ fn dispatch(ask: Ask) {
         }
         if !registered(id, app_request) {
             note(format_args!("ask {id} dropped unsent"));
-            tell(Happened::AskCancelled { ask: id });
+            cancel_ask(id, app_request);
             return;
         }
         if url.ends_with(proto::HELLO) {
@@ -2147,8 +2160,12 @@ fn dispatch(ask: Ask) {
                 tell(Happened::ResponseHead { ask: id, backend });
             }
         };
+        // The session may retire Pending before the child process ends.
+        // Only this ask's own grant can give its cleanup terminal authority.
+        let stats = app_request.and_then(app_calls::stats_attempt);
         let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
+        if let Some(stats) = stats { stats.ended(id); }
         drop(ask);
         ask_ended(id, app_request, url, answer, sent, received);
     });
@@ -2163,10 +2180,7 @@ fn registered(id: u64, app_request: Option<u64>) -> bool {
     let machine = machine();
     !QUITTING.load(Ordering::SeqCst)
         && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
-            && app_calls::waiting(request, |scope| {
-                machine.client.app_session().is_some_and(|session| session.scope == scope)
-                    && machine.client.line_supported()
-            }))
+            && app_calls::waiting(request, &machine.client))
         && machine.client.knows_ask(id)
 }
 
@@ -2189,15 +2203,25 @@ fn grant_then(id: u64, app_request: Option<u64>, url: &str, write: &mut dyn FnMu
     let now = live::now_ms();
     sample_boundaries(&mut machine, now);
     let allowed = !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
-        && app_request.is_none_or(|request| app_calls::waiting(request, |scope| {
-            machine.client.app_session().is_some_and(|session| session.scope == scope)
-                && machine.client.line_supported()
-        }))
-        && machine.client.grant_ask(id, now);
+        && match app_request {
+            Some(request) => app_calls::grant(request, &mut machine.client, id, now),
+            None => machine.client.grant_ask(id, now),
+        };
     if allowed {
         write();
     }
     allowed
+}
+
+// A local stats withdrawal must retire the app request first. A bare
+// AskCancelled would make core count the local decision as a network failure.
+// A regular epoch denial stays with core, which can re-hold the same request.
+fn cancel_ask(id: u64, request: Option<u64>) {
+    if let Some(request) = request
+        && app_calls::stats_attempt(request).is_some_and(|attempt| attempt.withdrawn()) {
+        tell(Happened::AppCancelled { request });
+    }
+    tell(Happened::AskCancelled { ask: id });
 }
 
 /// What the ask thread does with how its ask ended: tells core, and nothing more (L1). **It
@@ -2209,7 +2233,7 @@ fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answe
         Ok(call::Reply { status, body, server_ms, backend }) => {
             if !ask_active(id, app_request, &url) {
                 note(format_args!("ask {id} answer dropped"));
-                tell(Happened::AskCancelled { ask: id });
+                cancel_ask(id, app_request);
                 return;
             }
             if let Some(request) = app_request {
@@ -2235,7 +2259,7 @@ fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answe
             note(format_args!("ask {id} refused at the send"));
             // C61, L1: core held the call again for its check, or settles it in this step
             // (its re-holds spent, or refused for good): never ended here.
-            tell(Happened::AskCancelled { ask: id });
+            cancel_ask(id, app_request);
         }
         Err(call::Unsent::Failed(how)) => {
             if registered(id, app_request) {
@@ -2244,7 +2268,7 @@ fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answe
                     window_now(move || super::observed_check(&url, None));
                 }
             } else {
-                tell(Happened::AskCancelled { ask: id });
+                cancel_ask(id, app_request);
             }
         }
     }

@@ -30,7 +30,7 @@ pub(crate) fn stats_page(
         let index = crate::search::current();
         let mut page = stats::project(period, input.data, index.as_deref().map(|index| &index.library), playlists, input.calendar);
         if !status.is_empty() {
-            page.notice = status.into();
+            page.notice = if page.notice.is_empty() { status.into() } else { format!("{status} {}", page.notice) };
         }
         return page;
     }

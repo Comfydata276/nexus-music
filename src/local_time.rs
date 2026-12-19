@@ -38,7 +38,11 @@ fn find(at: At, name: bool) -> Option<Found> {
     )) {
         return found;
     }
-    warn_if_missing(platform::find(at, name), &WARNED, log_fallback)
+    warn_if_missing(platform::find(at, name), &WARNED, || {
+        // Calendar sampling also runs at the write grant under the session
+        // lock. The one fallback diagnostic must not do file I/O there.
+        let _ = std::thread::Builder::new().name("local-time-log".into()).spawn(log_fallback);
+    })
 }
 
 fn warn_if_missing(found: Option<Found>, warned: &Once, report: impl FnOnce()) -> Option<Found> {
