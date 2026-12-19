@@ -4045,3 +4045,29 @@ fn mark2_a_give_still_names_no_list() {
     assert!(matches!(b.player.applies.last(), Some((Command::Adopt(adopt) | Command::AdoptPaused(adopt), _)) if adopt.list.is_none()),
         "{:?}", b.player.applies);
 }
+
+/// MARK-L: a host playing from Liked songs or an artist's "All songs" names that list to its
+/// follower; a start from the follower names it to the host; a take carries it.
+#[test]
+fn markl_liked_and_artist_songs_go_between_devices() {
+    for key in ["liked", "artist-songs:marrow"] {
+        let list = SourceList::from_route_key(key).unwrap_or_else(|| panic!("{key} is named"));
+        let (mut host, mut follower, id, _) = follower_with_host();
+        host.device.enable_applied_list();
+        follower.device.enable_applied_list();
+        host.player.applied_source = Some(list.clone());
+        let look = follower.turn(NOW, |device, turn| device.ask(id, LiveAsk::Look(Want::Full), nonce(92), turn)).unwrap();
+        let full = host.receive(&phone(), look).remove(0);
+        follower.receive(&pc(), full);
+        let against = follower.device.view(NOW, &|_, _| true).unwrap().against;
+        assert_eq!(follower.device.remote_player_facts(id, against, NOW, &|_, _| true).list, Some(list.clone()), "{key}: the host's list");
+        let start = follower.turn(NOW + 1, |device, turn|
+            device.play_from(&["hill".into(), "bay".into()], 0, "Evening", Some(list.clone()), nonce(93), turn)).unwrap();
+        let work_effects = host.receive_at(&phone(), start.into_iter().next().unwrap(), NOW + 2);
+        let (ask, _) = work(&work_effects);
+        let done = host.turn(NOW + 3, |device, turn| device.finish(ask, &LibraryHere, &[], turn));
+        assert_eq!(answer(&done), Some(LiveAnswer::Done));
+        assert_eq!(host.player.applied_source, Some(list.clone()), "{key}: a start names it");
+        assert_eq!(mark2_taken_list(Some(list.clone())), Some(list), "{key}: a take carries it");
+    }
+}

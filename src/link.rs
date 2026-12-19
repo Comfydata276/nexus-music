@@ -2395,7 +2395,9 @@ fn remote_source_known(list: &SourceList, songs: &[Song], start: usize, playlist
     match list {
         SourceList::Album { id } => songs.get(start).is_some_and(|song| song.album_id == *id),
         SourceList::Playlist { id } => playlists.iter().any(|playlist| playlist.id == *id),
-        SourceList::Songs | SourceList::Downloads => true,
+        SourceList::ArtistSongs { id } => songs.get(start).is_some_and(|song| song.artist_id == *id
+            || song.artists.iter().chain(&song.album_artists).any(|credit| credit.id == *id)),
+        SourceList::Songs | SourceList::Downloads | SourceList::Liked => true,
     }
 }
 
@@ -2595,6 +2597,27 @@ mod tests {
         assert!(!remote_source_known(&SourceList::Album { id: "other".into() }, &songs, 0, &playlists));
         assert!(remote_source_known(&SourceList::Playlist { id: "here".into() }, &songs, 0, &playlists));
         assert!(!remote_source_known(&SourceList::Playlist { id: "away".into() }, &songs, 0, &playlists));
+    }
+
+    /// MARK-L: Liked songs is always this account's; an artist's "All songs" is known when the
+    /// song to start with is credited to that artist.
+    #[test]
+    fn markl_liked_and_an_artists_songs_are_checked_against_the_starting_song() {
+        use nexus_core::model::Credit;
+        let credit = |id: &str| Credit { id: id.into(), name: String::new(), music_brainz_id: String::new() };
+        let songs = [
+            Song { artist_id: "marrow".into(), ..Default::default() },
+            Song { artist_id: "lead".into(), artists: vec![credit("lead"), credit("guest")], ..Default::default() },
+            Song { artist_id: "lead".into(), album_artists: vec![credit("various")], ..Default::default() },
+        ];
+        let known = |key: &str, start| SourceList::from_route_key(key)
+            .is_some_and(|list| remote_source_known(&list, &songs, start, &[]));
+        assert!(known("liked", 0));
+        assert!(known("artist-songs:marrow", 0));
+        assert!(known("artist-songs:guest", 1), "a guest credit");
+        assert!(known("artist-songs:various", 2), "the album's artist");
+        assert!(!known("artist-songs:other", 0));
+        assert!(!known("artist-songs:marrow", 3), "no song to start with");
     }
 
     #[test]

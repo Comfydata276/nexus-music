@@ -70,6 +70,10 @@ pub enum SourceList {
     Playlist { id: String },
     Downloads,
     Songs,
+    /// The account's Liked songs (MARK-L).
+    Liked,
+    /// An artist's "All songs" (MARK-L).
+    ArtistSongs { id: String },
 }
 
 impl SourceList {
@@ -77,9 +81,11 @@ impl SourceList {
         match key {
             "downloads" => Some(Self::Downloads),
             "songs" => Some(Self::Songs),
+            "liked" => Some(Self::Liked),
             _ => match key.split_once(':')? {
                 ("album", id) if id_ok(id) => Some(Self::Album { id: id.into() }),
                 ("playlist", id) if id_ok(id) => Some(Self::Playlist { id: id.into() }),
+                ("artist-songs", id) if id_ok(id) => Some(Self::ArtistSongs { id: id.into() }),
                 _ => None,
             },
         }
@@ -91,13 +97,15 @@ impl SourceList {
             Self::Playlist { id } => format!("playlist:{id}"),
             Self::Downloads => "downloads".into(),
             Self::Songs => "songs".into(),
+            Self::Liked => "liked".into(),
+            Self::ArtistSongs { id } => format!("artist-songs:{id}"),
         }
     }
 
     pub(super) fn valid(&self) -> bool {
         match self {
-            Self::Album { id } | Self::Playlist { id } => id_ok(id),
-            Self::Downloads | Self::Songs => true,
+            Self::Album { id } | Self::Playlist { id } | Self::ArtistSongs { id } => id_ok(id),
+            Self::Downloads | Self::Songs | Self::Liked => true,
         }
     }
 
@@ -108,6 +116,8 @@ impl SourceList {
             "playlist" => Some(Self::Playlist { id: id(fields, "id")? }),
             "downloads" if !fields.contains_key("id") => Some(Self::Downloads),
             "songs" if !fields.contains_key("id") => Some(Self::Songs),
+            "liked" if !fields.contains_key("id") => Some(Self::Liked),
+            "artist_songs" => Some(Self::ArtistSongs { id: id(fields, "id")? }),
             _ => None,
         }
     }
@@ -433,6 +443,22 @@ impl<'de> serde::Deserialize<'de> for Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MARK-L: Liked songs and an artist's "All songs" are lists a host can name, by the page's
+    /// key and on the wire, and read back.
+    #[test]
+    fn markl_liked_and_an_artists_songs_are_named() {
+        for (key, wire) in [("liked", r#"{"kind":"liked"}"#), ("artist-songs:marrow", r#"{"id":"marrow","kind":"artist_songs"}"#)] {
+            let list = SourceList::from_route_key(key).unwrap_or_else(|| panic!("{key} is named"));
+            assert_eq!(list.route_key(), key);
+            assert!(list.valid());
+            assert_eq!(serde_json::to_value(&list).unwrap(), serde_json::from_str::<Value>(wire).unwrap());
+            assert_eq!(SourceList::read(&serde_json::from_str(wire).unwrap()), Some(list));
+        }
+        assert_eq!(SourceList::from_route_key("artist-songs:"), None, "an artist needs its id");
+        assert_eq!(SourceList::read(&serde_json::json!({"kind": "liked", "id": "x"})), None, "Liked songs has no id");
+        assert_eq!(SourceList::read(&serde_json::json!({"kind": "artist_songs"})), None);
+    }
 
     fn every() -> Vec<Command> {
         vec![
