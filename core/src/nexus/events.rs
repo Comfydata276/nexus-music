@@ -19,6 +19,7 @@ pub mod habits;
 pub mod held;
 pub mod lookback;
 pub mod plays;
+pub mod read_queue;
 pub mod recap;
 pub mod stats;
 
