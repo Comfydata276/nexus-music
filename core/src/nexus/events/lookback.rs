@@ -932,8 +932,9 @@ impl Lookback {
     }
 }
 
-/// Structured parts of the first-song line so an app can elide a long title while keeping
-/// the lead-in, artist, and time intact (and still read the assembled `text` sentence).
+/// Ready-to-place runs of the first-song line so an app can elide only `title` while keeping
+/// the lead-in, artist, and time intact — without adding any separators or " by " glue.
+/// Concatenating `lead + title + artist + time` equals `text`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FirstSongLine {
     pub lead: String,
@@ -943,9 +944,10 @@ pub struct FirstSongLine {
     pub text: String,
 }
 
-/// Build the first-song line in parts, inserting "about" before the time when `local_estimated`.
+/// Build the first-song line as ready-to-place runs, inserting "about" before the time when
+/// `local_estimated`. Neither Windows nor the phone needs to add colons, commas, or " by ".
 pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
-    let lead = match period {
+    let lead_words = match period {
         0 => "First song today".to_owned(),
         1 => "First song this week".to_owned(),
         2 => "First song this month".to_owned(),
@@ -956,7 +958,7 @@ pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
         1000..=9999 => format!("First song in {period}"),
         _ => "First song in this period".to_owned(),
     };
-    let (title, artist) = match (first.title.is_empty(), first.artist.is_empty()) {
+    let (title, artist_raw) = match (first.title.is_empty(), first.artist.is_empty()) {
         (false, false) => (first.title.clone(), first.artist.clone()),
         (false, true) => (first.title.clone(), String::new()),
         (true, false) => (first.artist.clone(), String::new()),
@@ -973,7 +975,7 @@ pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
     } else {
         format!("{h12}:{:02} {meridiem}", first.local_minute)
     };
-    let time = if period == 0 {
+    let time_words = if period == 0 {
         clock
     } else {
         let date = first.local_date.date();
@@ -1007,11 +1009,10 @@ pub fn first_song_parts(period: usize, first: &FirstPlay) -> FirstSongLine {
             format!("{weekday} {} {month}, {clock}", date.day())
         }
     };
-    let text = if artist.is_empty() {
-        format!("{lead}: {title}, {time}")
-    } else {
-        format!("{lead}: {title} by {artist}, {time}")
-    };
+    let lead = format!("{lead_words}: ");
+    let artist = if artist_raw.is_empty() { String::new() } else { format!(" by {artist_raw}") };
+    let time = format!(", {time_words}");
+    let text = format!("{lead}{title}{artist}{time}");
     FirstSongLine { lead, title, artist, time, text }
 }
 
@@ -1182,15 +1183,16 @@ fn build_sections<'a>(
     let playlists: Vec<StatsRow> = playlists_in
         .map(|(key, copied_name, count)| {
             let live = candidates.playlists.iter().find(|p| p.id == key);
-            let title = live.map_or_else(
+            let live_name = live.map(|p| p.name).filter(|name| !name.trim().is_empty());
+            let title = live_name.map_or_else(
                 || {
-                    if copied_name.is_empty() {
+                    if copied_name.trim().is_empty() {
                         super::stats::UNNAMED_PLAYLIST.to_owned()
                     } else {
                         copied_name.to_owned()
                     }
                 },
-                |p| p.name.to_owned(),
+                str::to_owned,
             );
             let count_label = super::stats::starts(count);
             StatsRow {
@@ -1329,6 +1331,23 @@ impl StatsData {
             Self::Lookback { answer, .. } => answer.first_ms,
         }
     }
+
+    /// Combine a newly arrived `incoming` payload with the page's `previous` payload for the
+    /// same period key. When `preserve_first_heard` is true (intermediate 6-figure paint while
+    /// `heard_30s` is still in flight, or after `heard_30s` failed), an already-shown
+    /// `first_heard` line is preserved on non-empty look-back answers instead of being wiped.
+    pub fn merge_refresh(previous: Option<&Self>, incoming: Self, preserve_first_heard: bool) -> Self {
+        if !preserve_first_heard {
+            return incoming;
+        }
+        match (previous, incoming) {
+            (
+                Some(Self::Lookback { first_heard: Some(prior), .. }),
+                Self::Lookback { answer, first_heard: None },
+            ) if answer.starts > 0 => Self::Lookback { answer, first_heard: Some(prior.clone()) },
+            (_, incoming) => incoming,
+        }
+    }
 }
 
 /// What HTTP call to make next when refreshing "Your stats" for one period.
@@ -1354,7 +1373,12 @@ pub enum FetchReply {
 pub enum FetchDecision {
     Next(FetchStep),
     PublishAndNext { data: StatsData, next: FetchStep },
-    Done(Result<StatsData, &'static str>),
+    Done {
+        result: Result<StatsData, &'static str>,
+        /// True when `heard_30s` failed (not a true empty answer): keep the 6 figures and any
+        /// already-shown first-song line, and retry on the next visible tick.
+        first_heard_failed: bool,
+    },
 }
 
 const BUSY_RETRY_MIN_MS: u64 = 250;
@@ -1481,8 +1505,14 @@ impl StatsReadTracker {
         true
     }
 
-    pub fn note_finished(&mut self, lookback_expected: bool, result: &Result<StatsData, &'static str>) {
-        self.fell_back_from_lookback = lookback_expected && !matches!(result, Ok(StatsData::Lookback { .. }));
+    pub fn note_finished(
+        &mut self,
+        lookback_expected: bool,
+        result: &Result<StatsData, &'static str>,
+        first_heard_failed: bool,
+    ) {
+        self.fell_back_from_lookback = lookback_expected
+            && (first_heard_failed || !matches!(result, Ok(StatsData::Lookback { .. })));
     }
 
     pub fn reset_for_new_key(&mut self) {
@@ -1523,16 +1553,28 @@ impl FetchMachine {
         let current = std::mem::replace(&mut self.state, FetchState::WaitingOverview);
         match current {
             FetchState::WaitingOverview => match reply {
-                FetchReply::Overview(overview) => FetchDecision::Done(Ok(StatsData::Overview(overview))),
-                FetchReply::Unreachable => FetchDecision::Done(Err(super::stats::UNREACHABLE)),
+                FetchReply::Overview(overview) => FetchDecision::Done {
+                    result: Ok(StatsData::Overview(overview)),
+                    first_heard_failed: false,
+                },
+                FetchReply::Unreachable => FetchDecision::Done {
+                    result: Err(super::stats::UNREACHABLE),
+                    first_heard_failed: false,
+                },
                 FetchReply::Unavailable | FetchReply::Busy { .. } | FetchReply::Lookback(_) => {
-                    FetchDecision::Done(Err(super::stats::UNAVAILABLE))
+                    FetchDecision::Done {
+                        result: Err(super::stats::UNAVAILABLE),
+                        first_heard_failed: false,
+                    }
                 }
             },
             FetchState::WaitingAllStarts { retried_busy } => match reply {
                 FetchReply::Lookback(answer) => {
                     if answer.starts == 0 {
-                        FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard: None }))
+                        FetchDecision::Done {
+                            result: Ok(StatsData::Lookback { answer, first_heard: None }),
+                            first_heard_failed: false,
+                        }
                     } else {
                         let base = self.base_query.expect("lookback query present");
                         let next_query = Query { rule: CountRule::Heard30s, ..base };
@@ -1558,10 +1600,13 @@ impl FetchMachine {
                 }
             },
             FetchState::WaitingFirstHeard { answer, retried_busy } => match reply {
-                FetchReply::Lookback(heard) => FetchDecision::Done(Ok(StatsData::Lookback {
-                    answer,
-                    first_heard: heard.first_play,
-                })),
+                FetchReply::Lookback(heard) => FetchDecision::Done {
+                    result: Ok(StatsData::Lookback {
+                        answer,
+                        first_heard: heard.first_play,
+                    }),
+                    first_heard_failed: false,
+                },
                 FetchReply::Busy { retry_after_ms } if !retried_busy => {
                     let query = Query { rule: CountRule::Heard30s, ..self.base_query.expect("lookback query present") };
                     self.state = FetchState::WaitingFirstHeard { answer, retried_busy: true };
@@ -1571,7 +1616,10 @@ impl FetchMachine {
                     })
                 }
                 FetchReply::Unavailable | FetchReply::Unreachable | FetchReply::Busy { .. } | FetchReply::Overview(_) => {
-                    FetchDecision::Done(Ok(StatsData::Lookback { answer, first_heard: None }))
+                    FetchDecision::Done {
+                        result: Ok(StatsData::Lookback { answer, first_heard: None }),
+                        first_heard_failed: true,
+                    }
                 }
             },
         }
@@ -2362,7 +2410,10 @@ mod tests {
         let overview = super::super::stats::Overview { starts: 3, ..Default::default() };
         assert_eq!(
             m.advance(FetchReply::Overview(overview.clone())),
-            FetchDecision::Done(Ok(StatsData::Overview(overview.clone())))
+            FetchDecision::Done {
+                result: Ok(StatsData::Overview(overview.clone())),
+                first_heard_failed: false,
+            }
         );
 
         // 2. New server with starts > 0: asks all_starts, then sequentially heard_30s.
@@ -2391,10 +2442,13 @@ mod tests {
         lb_heard.first_play = Some(first.clone());
         assert_eq!(
             m.advance(FetchReply::Lookback(Box::new(lb_heard))),
-            FetchDecision::Done(Ok(StatsData::Lookback {
-                answer: Box::new(lb_all.clone()),
-                first_heard: Some(first),
-            }))
+            FetchDecision::Done {
+                result: Ok(StatsData::Lookback {
+                    answer: Box::new(lb_all.clone()),
+                    first_heard: Some(first),
+                }),
+                first_heard_failed: false,
+            }
         );
 
         // 3. New server with starts == 0: finishes immediately without asking heard_30s.
@@ -2402,13 +2456,16 @@ mod tests {
         let lb_empty = tally(&[], base, None, 0, None);
         assert_eq!(
             m.advance(FetchReply::Lookback(Box::new(lb_empty.clone()))),
-            FetchDecision::Done(Ok(StatsData::Lookback {
-                answer: Box::new(lb_empty),
-                first_heard: None,
-            }))
+            FetchDecision::Done {
+                result: Ok(StatsData::Lookback {
+                    answer: Box::new(lb_empty),
+                    first_heard: None,
+                }),
+                first_heard_failed: false,
+            }
         );
 
-        // 4. New server where heard_30s fails: still returns all 6 figures cleanly without first_heard.
+        // 4. New server where heard_30s fails: still returns all 6 figures cleanly with first_heard_failed: true.
         let (mut m, _) = FetchMachine::start(Some(base));
         let next_step = match m.advance(FetchReply::Lookback(Box::new(lb_all.clone()))) {
             FetchDecision::Next(s) | FetchDecision::PublishAndNext { next: s, .. } => s,
@@ -2417,10 +2474,13 @@ mod tests {
         assert_eq!(next_step, FetchStep::AskLookback(Query { rule: CountRule::Heard30s, ..base }));
         assert_eq!(
             m.advance(FetchReply::Unreachable),
-            FetchDecision::Done(Ok(StatsData::Lookback {
-                answer: Box::new(lb_all),
-                first_heard: None,
-            }))
+            FetchDecision::Done {
+                result: Ok(StatsData::Lookback {
+                    answer: Box::new(lb_all),
+                    first_heard: None,
+                }),
+                first_heard_failed: true,
+            }
         );
 
         // 5. New server where all_starts fails: falls back once to overview; if overview answers,
@@ -2429,14 +2489,20 @@ mod tests {
         assert_eq!(m.advance(FetchReply::Unavailable), FetchDecision::Next(FetchStep::AskOverview));
         assert_eq!(
             m.advance(FetchReply::Overview(overview.clone())),
-            FetchDecision::Done(Ok(StatsData::Overview(overview)))
+            FetchDecision::Done {
+                result: Ok(StatsData::Overview(overview)),
+                first_heard_failed: false,
+            }
         );
 
         let (mut m, _) = FetchMachine::start(Some(base));
         assert_eq!(m.advance(FetchReply::Unreachable), FetchDecision::Next(FetchStep::AskOverview));
         assert_eq!(
             m.advance(FetchReply::Unreachable),
-            FetchDecision::Done(Err(super::super::stats::UNREACHABLE))
+            FetchDecision::Done {
+                result: Err(super::super::stats::UNREACHABLE),
+                first_heard_failed: false,
+            }
         );
     }
 
@@ -2477,7 +2543,10 @@ mod tests {
         );
         assert_eq!(
             m.advance(FetchReply::Busy { retry_after_ms: 500 }),
-            FetchDecision::Done(Ok(StatsData::Lookback { answer: Box::new(lb_all), first_heard: None }))
+            FetchDecision::Done {
+                result: Ok(StatsData::Lookback { answer: Box::new(lb_all), first_heard: None }),
+                first_heard_failed: true,
+            }
         );
 
         // Busy twice on all_starts -> falls back to overview.
@@ -2567,17 +2636,54 @@ mod tests {
 
         // After falling back to Overview on a lookback-capable server, next tick MUST fetch even at change 10.
         let ov = Ok(StatsData::Overview(super::super::stats::Overview::default()));
-        tracker.note_finished(true, &ov);
+        tracker.note_finished(true, &ov, false);
         assert!(tracker.should_fetch(10));
 
-        // Once lookback succeeds, same change skips fetch again.
-        let lb = Ok(StatsData::Lookback {
-            answer: Box::new(tally(&[], query_all(CountRule::AllStarts, 600), None, 0, None)),
-            first_heard: None,
-        });
-        tracker.note_finished(true, &lb);
+        // After heard_30s fails (first_heard_failed = true), next tick MUST retry even at the same change 10.
+        let mut lb_nonempty = tally(&[], query_all(CountRule::AllStarts, 600), None, 0, None);
+        lb_nonempty.starts = 2;
+        let lb_missing = Ok(StatsData::Lookback { answer: Box::new(lb_nonempty.clone()), first_heard: None });
+        tracker.note_finished(true, &lb_missing, true);
+        assert!(tracker.should_fetch(10), "failed heard_30s must retry at fixed change mark");
+
+        // Preserving an already-shown first_heard during intermediate publish or failed heard_30s,
+        // while replacing it cleanly when heard_30s succeeds (including true empty).
+        let known_first = FirstPlay {
+            song_id: "s-1".into(),
+            title: "Lantern".into(),
+            artist: "Pine".into(),
+            album: "Coast".into(),
+            started_at_ms: 1_796_074_920_000,
+            local_date: LocalDate::from_ymd(2026, 12, 1).unwrap(),
+            local_hour: 7,
+            local_minute: 42,
+            local_estimated: false,
+        };
+        let shown = StatsData::Lookback { answer: Box::new(lb_nonempty.clone()), first_heard: Some(known_first.clone()) };
+        let preserved = StatsData::merge_refresh(
+            Some(&shown),
+            StatsData::Lookback { answer: Box::new(lb_nonempty.clone()), first_heard: None },
+            true,
+        );
+        assert!(matches!(preserved, StatsData::Lookback { first_heard: Some(ref f), .. } if f.title == "Lantern"));
+        let cleared_true_empty = StatsData::merge_refresh(
+            Some(&shown),
+            StatsData::Lookback { answer: Box::new(lb_nonempty.clone()), first_heard: None },
+            false,
+        );
+        assert!(matches!(cleared_true_empty, StatsData::Lookback { first_heard: None, .. }));
+
+        // Once heard_30s succeeds (either recovering a known song or returning a true empty answer),
+        // same change skips fetch again.
+        let lb_recovered = Ok(StatsData::Lookback { answer: Box::new(lb_nonempty.clone()), first_heard: Some(known_first) });
+        tracker.note_finished(true, &lb_recovered, false);
         assert!(!tracker.should_fetch(10));
+
+        // True empty (first_heard_failed = false) also does NOT retry at the same change.
         assert!(tracker.should_fetch(11));
+        tracker.note_finished(true, &lb_missing, false);
+        assert!(!tracker.should_fetch(11), "true empty heard_30s must not retry at fixed change mark");
+        assert!(tracker.should_fetch(12));
 
         tracker.cancel();
         assert!(!tracker.is_current(second));
@@ -2597,23 +2703,35 @@ mod tests {
             local_estimated: false,
         };
         let parts = first_song_parts(2, &exact);
-        assert_eq!(parts.lead, "First song this month");
+        assert_eq!(parts.lead, "First song this month: ");
         assert_eq!(parts.title, "Lantern");
-        assert_eq!(parts.artist, "Pine");
-        assert_eq!(parts.time, "Tue 1 Dec, 7:42 am");
+        assert_eq!(parts.artist, " by Pine");
+        assert_eq!(parts.time, ", Tue 1 Dec, 7:42 am");
         assert_eq!(parts.text, "First song this month: Lantern by Pine, Tue 1 Dec, 7:42 am");
+        assert_eq!(format!("{}{}{}{}", parts.lead, parts.title, parts.artist, parts.time), parts.text);
+
+        // Without an artist, `artist` run is empty and concatenation still equals `text` cleanly.
+        let no_artist = FirstPlay { artist: String::new(), ..exact.clone() };
+        let p_no_artist = first_song_parts(0, &no_artist);
+        assert_eq!(p_no_artist.lead, "First song today: ");
+        assert_eq!(p_no_artist.title, "Lantern");
+        assert_eq!(p_no_artist.artist, "");
+        assert_eq!(p_no_artist.time, ", 7:42 am");
+        assert_eq!(p_no_artist.text, "First song today: Lantern, 7:42 am");
+        assert_eq!(format!("{}{}{}{}", p_no_artist.lead, p_no_artist.title, p_no_artist.artist, p_no_artist.time), p_no_artist.text);
 
         let est = FirstPlay { local_estimated: true, ..exact };
         let p0 = first_song_parts(0, &est);
-        assert_eq!(p0.time, "about 7:42 am");
+        assert_eq!(p0.time, ", about 7:42 am");
         assert_eq!(p0.text, "First song today: Lantern by Pine, about 7:42 am");
+        assert_eq!(format!("{}{}{}{}", p0.lead, p0.title, p0.artist, p0.time), p0.text);
 
         let p2 = first_song_parts(2, &est);
-        assert_eq!(p2.time, "Tue 1 Dec, about 7:42 am");
+        assert_eq!(p2.time, ", Tue 1 Dec, about 7:42 am");
         assert_eq!(p2.text, "First song this month: Lantern by Pine, Tue 1 Dec, about 7:42 am");
 
         let pall = first_song_parts(super::super::stats::ALL, &est);
-        assert_eq!(pall.time, "Tue 1 Dec 2026, about 7:42 am");
+        assert_eq!(pall.time, ", Tue 1 Dec 2026, about 7:42 am");
         assert_eq!(pall.text, "First song recorded: Lantern by Pine, Tue 1 Dec 2026, about 7:42 am");
     }
 
@@ -2642,6 +2760,7 @@ mod tests {
         ];
         lb.playlists = vec![
             Rank { key: "pl-live".into(), name: "Old Label".into(), detail: String::new(), album: String::new(), plays: 2, heard_ms: 120_000 },
+            Rank { key: "pl-live-empty".into(), name: "Copied Mix".into(), detail: String::new(), album: String::new(), plays: 2, heard_ms: 120_000 },
             Rank { key: "pl-deleted".into(), name: "Late Night Mix".into(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
             Rank { key: "pl-unnamed".into(), name: String::new(), detail: String::new(), album: String::new(), plays: 1, heard_ms: 60_000 },
         ];
@@ -2665,13 +2784,16 @@ mod tests {
             ArtistCandidate { id: "art-cedar", name: "Cedar" },
         ];
         let albums = [AlbumCandidate { id: "alb-coast", title: "Coast", artist: "Pine" }];
-        let playlists = [PlaylistCandidate { id: "pl-live", name: "Renamed Live Playlist" }];
+        let playlists = [
+            PlaylistCandidate { id: "pl-live", name: "Renamed Live Playlist" },
+            PlaylistCandidate { id: "pl-live-empty", name: "   " },
+        ];
         let candidates = LibraryCandidates { artists: &artists, albums: &albums, playlists: &playlists };
 
         let view = project_stats(2, &StatsData::Lookback { answer: Box::new(lb), first_heard: Some(first) }, &candidates);
         assert_eq!(view.figures.len(), 6);
         assert_eq!(view.about, super::super::stats::ABOUT_WITH_FIRST_SONG);
-        assert_eq!(view.first_song.as_ref().unwrap().time, "Tue 1 Dec, about 7:42 am");
+        assert_eq!(view.first_song.as_ref().unwrap().time, ", Tue 1 Dec, about 7:42 am");
         let kinds: Vec<_> = view.sections.iter().map(|s| s.kind).collect();
         assert_eq!(kinds, vec![
             StatsSectionKind::Artists,
@@ -2692,10 +2814,12 @@ mod tests {
         assert_eq!(view.sections[2].rows[0].open_id.as_deref(), Some("alb-coast"));
         assert_eq!(view.sections[2].rows[0].subtitle, "3 starts • Pine");
         assert_eq!(view.sections[2].rows[1].subtitle, "1 start");
-        // Playlists: live name (with open_id), copied name (no open_id), unavailable (no open_id).
+        // Playlists: live name (with open_id), empty live name falls back to copied name (with open_id),
+        // deleted copied name (no open_id), unavailable (no open_id).
         assert_eq!((view.sections[3].rows[0].title.as_str(), view.sections[3].rows[0].open_id.as_deref()), ("Renamed Live Playlist", Some("pl-live")));
-        assert_eq!((view.sections[3].rows[1].title.as_str(), view.sections[3].rows[1].open_id.as_deref()), ("Late Night Mix", None));
-        assert_eq!((view.sections[3].rows[2].title.as_str(), view.sections[3].rows[2].open_id.as_deref()), (super::super::stats::UNNAMED_PLAYLIST, None));
+        assert_eq!((view.sections[3].rows[1].title.as_str(), view.sections[3].rows[1].open_id.as_deref()), ("Copied Mix", Some("pl-live-empty")));
+        assert_eq!((view.sections[3].rows[2].title.as_str(), view.sections[3].rows[2].open_id.as_deref()), ("Late Night Mix", None));
+        assert_eq!((view.sections[3].rows[3].title.as_str(), view.sections[3].rows[3].open_id.as_deref()), (super::super::stats::UNNAMED_PLAYLIST, None));
         // Genres: open by name.
         assert_eq!(view.sections[4].rows[0].open_id.as_deref(), Some("Indie Folk"));
 

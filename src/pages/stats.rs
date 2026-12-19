@@ -128,13 +128,7 @@ pub(in crate::pages) fn project(period: usize, data: &StatsData, library: Option
 
     let (stats_note, stats_first_lead, stats_first_title, stats_first_artist, stats_first_time) =
         match view.first_song {
-            Some(first) => (
-                first.text,
-                format!("{}: ", first.lead),
-                first.title,
-                if first.artist.is_empty() { String::new() } else { format!(" by {}", first.artist) },
-                format!(", {}", first.time),
-            ),
+            Some(first) => (first.text, first.lead, first.title, first.artist, first.time),
             None => (String::new(), String::new(), String::new(), String::new(), String::new()),
         };
 
@@ -274,6 +268,10 @@ mod tests {
         assert_eq!(page.stats[4], ("2".into(), "albums".into()));
         assert_eq!(page.stats[5], ("2".into(), "playlists".into()));
         assert_eq!(page.stats_note, "First song this month: Lantern by Pine, Tue 1 Dec, 7:42 am");
+        assert_eq!(page.stats_first_lead, "First song this month: ");
+        assert_eq!(page.stats_first_title, "Lantern");
+        assert_eq!(page.stats_first_artist, " by Pine");
+        assert_eq!(page.stats_first_time, ", Tue 1 Dec, 7:42 am");
         assert_eq!(page.lead[0].cards[0].id, "art-pine");
         assert_eq!(page.lead[0].cards[0].cover, "cov-pine");
         let albums_shelf = page.shelves.iter().find(|s| s.title == stats::TOP_ALBUMS_TITLE).unwrap();

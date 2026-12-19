@@ -896,3 +896,151 @@ fn removing_an_account_with_or_without_navidrome_evicts_its_lookback_cache_immed
         "NavidromeChange::Remove must evict the removed account's cached look-back answers at once"
     );
 }
+
+#[test]
+fn held_history_erase_evicts_lookback_cache_immediately() {
+    use nexus_core::nexus::account::{
+        DeleteListeningData, DeleteListeningDataTarget, GrantChange, GrantIssued, GrantRequest,
+        Password, Reply as AccountReply,
+    };
+    use nexus_core::nexus::events::{
+        self, Batch, Began, EventId, Kind, PlayedFrom, Record, Sound,
+        held::{self, Answer as HeldAnswer},
+        lookback::{self, CountRule, Query},
+    };
+    let password = "a good password for held cache eviction";
+    let (mut bench, made) = Bench::new("held-evict-lookback", &[("held@example.test", true)]);
+    let user = bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, password), 1));
+    let app = crate::events::router(
+        Router::new(),
+        bench.accounts.clone(),
+        None,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        None,
+    );
+    fn post_events(
+        rt: &tokio::runtime::Runtime,
+        app: &Router,
+        session: &Session,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> (u16, Vec<u8>) {
+        let auth = session.authorization();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", auth.as_str())
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(bytes))
+            .unwrap();
+        rt.block_on(async {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec();
+            (status, body)
+        })
+    }
+
+    // 1. Record one play and take a nightly copy before deleting history.
+    let play = Record::new(
+        EventId::from_bytes([9; 16]),
+        bench::START + 1_000,
+        Kind::Start {
+            song_id: "s-held".into(),
+            title: "Held Song".into(),
+            artist: "Held Artist".into(),
+            album: "Held Album".into(),
+            genres: Vec::new(),
+            from: PlayedFrom::Queue,
+            began: Began::PressedHere,
+            sound: Sound::Streamed,
+            position_ms: 0,
+        },
+    )
+    .unwrap()
+    .place(1)
+    .unwrap();
+    let batch = Batch::prefix(bench::head(user.restore), 0, &[play], events::BATCH_BYTES).unwrap();
+    let (st, _) = post_events(&bench.runtime, &app, &user.session, events::SEND_PATH, batch.write().unwrap().bytes().to_vec());
+    assert_eq!(st, 200);
+    let copy = crate::store::copies::nightly(&bench.root().join("data"), bench::START + 5_000).unwrap();
+
+    // 2. Delete listening history (moves apart's life forward).
+    let req_id = RequestId::new(1).unwrap();
+    let grant_ask = account::encode(&GrantRequest {
+        head: bench::head(user.restore),
+        change: GrantChange::DeleteListeningData {
+            account: user.person.id,
+            target_revision: user.person.revision,
+            request_id: req_id,
+        },
+        password: Password::presented(password).unwrap(),
+    })
+    .unwrap();
+    let (st, body) = post_events(&bench.runtime, &app, &user.session, account::GRANT, grant_ask.bytes().to_vec());
+    let AccountReply::Done { result: GrantIssued { grant }, .. } =
+        account::read_reply::<GrantIssued>(st, &body).unwrap()
+    else {
+        panic!("grant failed: status {st}");
+    };
+    let del_ask = account::encode(&DeleteListeningData {
+        head: bench::head(user.restore),
+        request_id: req_id,
+        change: DeleteListeningDataTarget {
+            account: user.person.id,
+            target_revision: user.person.revision,
+        },
+        grant,
+    })
+    .unwrap();
+    let (st, _) = post_events(&bench.runtime, &app, &user.session, account::DELETE_LISTENING_DATA, del_ask.bytes().to_vec());
+    assert_eq!(st, 200);
+
+    // 3. Populate a real look-back cache entry on this Admission before putting the copy back.
+    let q = Query { from_date: None, through_date: None, rule: CountRule::AllStarts, fallback_offset_min: 600 };
+    let lb_ask = lookback::write_request(bench::head(user.restore), q).unwrap();
+    let (st, _) = post_events(&bench.runtime, &app, &user.session, lookback::PATH, lb_ask.bytes().to_vec());
+    assert_eq!(st, 200);
+    assert_eq!(bench.accounts.admission.lookback_cached_for(made[0].number), 1);
+
+    // 4. Put the older copy back and reopen Desk on the SAME Admission (history is now Held,
+    //    and the cached entry from step 3 is still present in Admission).
+    drop(app);
+    crate::store::keeper::put_back(
+        &bench.root().join("state"),
+        &bench.root().join("data"),
+        &copy.path,
+        bench::START + 180_000,
+    )
+    .unwrap();
+    bench.set(bench::START + 180_000);
+    bench.restart_music("http://127.0.0.1:9".into());
+    assert_eq!(bench.accounts.admission.lookback_cached_for(made[0].number), 1);
+
+    // 5. Sign in and answer DeleteAgain on POST /nexus/api/events/held -> MUST evict cache immediately!
+    let user2 = bench::signed_in(&bench.sign_in(bench::with_password(made[0].email, password), 1));
+    let app2 = crate::events::router(
+        Router::new(),
+        bench.accounts.clone(),
+        None,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        crate::settings::DATA_BUDGET_DEFAULT,
+        None,
+    );
+    let erase_ask = account::encode(&held::Request {
+        head: bench::head(user2.restore),
+        answer: Some(HeldAnswer::DeleteAgain {
+            request_id: RequestId::new(7).unwrap(),
+            password: Password::presented(password).unwrap(),
+        }),
+    })
+    .unwrap();
+    let (st, _) = post_events(&bench.runtime, &app2, &user2.session, held::PATH, erase_ask.bytes().to_vec());
+    assert_eq!(st, 200);
+    assert_eq!(
+        bench.accounts.admission.lookback_cached_for(made[0].number),
+        0,
+        "held::erase must evict the account's cached look-back answers at once"
+    );
+}

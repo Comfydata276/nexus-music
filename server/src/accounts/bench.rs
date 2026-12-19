@@ -106,6 +106,10 @@ impl Bench {
         accounts.music = super::music::MusicSide::new(accounts.music.client.clone(), address);
     }
 
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     pub fn set(&self, now: u64) {
         self.now.store(now, Ordering::SeqCst);
     }

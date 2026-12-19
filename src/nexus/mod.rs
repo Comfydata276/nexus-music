@@ -29,6 +29,10 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+#[cfg(test)]
+pub(crate) fn post_call_allowed(url: &str, authorization: Option<&str>) -> bool {
+    call::allowed(false, url, authorization)
+}
 pub(crate) mod clock;
 mod live;
 mod signin;

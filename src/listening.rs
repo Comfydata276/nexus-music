@@ -102,10 +102,23 @@ impl Read {
         }
     }
 
+    #[cfg(test)]
     fn received(&mut self, result: Result<Option<lookback::StatsData>, &'static str>) -> bool {
+        self.received_with(result, false)
+    }
+
+    fn received_with(
+        &mut self,
+        result: Result<Option<lookback::StatsData>, &'static str>,
+        preserve_first_heard: bool,
+    ) -> bool {
         match result {
             Ok(Some(data)) => {
-                self.data = Some(data);
+                self.data = Some(lookback::StatsData::merge_refresh(
+                    self.data.as_ref(),
+                    data,
+                    preserve_first_heard,
+                ));
                 self.status = "";
             }
             Err(status) => self.status = status,
@@ -196,9 +209,17 @@ fn read_is_current(key: ReadKey, current: Option<Context>) -> bool {
     current == Some(key.context) && key.context.verified && !key.context.offline
 }
 
+fn lookback_supported() -> bool {
+    #[cfg(test)]
+    if let Some(supported) = tests::TEST_LOOKBACK_SUPPORTED.get() {
+        return supported;
+    }
+    crate::nexus::stats_lookback_supported()
+}
+
 fn key(context: Context, period: usize) -> ReadKey {
     let now = crate::local_time::now();
-    let lookback_query = crate::nexus::stats_lookback_supported()
+    let lookback_query = lookback_supported()
         .then(|| lookback::query_for_period(period, &now, lookback::CountRule::AllStarts));
     ReadKey { context, period, span: stats::span(period, &now), lookback_query }
 }
@@ -351,7 +372,7 @@ fn start(key: ReadKey, after_upload: bool) {
                     let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
                     READ.with_borrow_mut(|read| {
                         let Some(read) = read.as_mut().filter(|r| r.key == key && r.in_flight == Some(read_id)) else { return };
-                        if read.received(Ok(Some(partial_data))) && visible {
+                        if read.received_with(Ok(Some(partial_data)), true) && visible {
                             read.render(ctl, scroll);
                         }
                     });
@@ -388,7 +409,12 @@ fn start(key: ReadKey, after_upload: bool) {
             let again = READ.with_borrow_mut(|read| {
                 let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(read_id)) else { return false };
                 read.tracker = tracker;
-                if read.received(result) && visible {
+                let (data, preserve_first_heard) = match result {
+                    Ok(Some((data, first_heard_failed))) => (Ok(Some(data)), first_heard_failed),
+                    Ok(None) => (Ok(None), false),
+                    Err(status) => (Err(status), false),
+                };
+                if read.received_with(data, preserve_first_heard) && visible {
                     read.render(ctl, scroll);
                 }
                 read.in_flight = None;
@@ -409,7 +435,7 @@ fn fetch_with<P, Pub, Wait, Log>(
     mut on_intermediate: Pub,
     mut wait_ms: Wait,
     mut on_failure: Log,
-) -> Result<Option<lookback::StatsData>, &'static str>
+) -> Result<Option<(lookback::StatsData, bool)>, &'static str>
 where
     P: FnMut(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
     Pub: FnMut(lookback::StatsData),
@@ -423,7 +449,8 @@ where
     let (stamp, _) = read_stats_with(context, &mut post_call).map_err(|_| stats::UNREACHABLE)?;
     check_stats_life(context, stamp.life)?;
     // Fence attempts at the revision seen before the read, including when the call fails;
-    // core's tracker retries on the next tick after a fallback even if `stamp.change` did not move.
+    // core's tracker retries on the next tick after a fallback or failed first-song call
+    // even if `stamp.change` did not move.
     if !tracker.should_fetch(stamp.change) {
         return Ok(None);
     }
@@ -461,9 +488,9 @@ where
                 on_intermediate(data);
                 step = next;
             }
-            lookback::FetchDecision::Done(result) => {
-                tracker.note_finished(key.lookback_query.is_some(), &result);
-                return result.map(Some);
+            lookback::FetchDecision::Done { result, first_heard_failed } => {
+                tracker.note_finished(key.lookback_query.is_some(), &result, first_heard_failed);
+                return result.map(|data| Some((data, first_heard_failed)));
             }
         }
     }
@@ -681,6 +708,10 @@ mod tests {
     use super::*;
     use nexus_core::nexus::proto::BackendId;
 
+    thread_local! {
+        pub(super) static TEST_LOOKBACK_SUPPORTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
     fn context() -> Context {
         Context {
             generation: 1,
@@ -830,8 +861,17 @@ mod tests {
 
     #[test]
     fn app_fetch_really_asks_lookback_supersedes_during_wait_and_retries_busy() {
-        use nexus_core::nexus::account::{Receipt, Refusal, StampTag, Wait};
+        use nexus_core::nexus::account::{Receipt, Refusal, Session, StampTag, Wait};
+        use nexus_core::nexus::proto::{self, Hello, SPEAKS, Version};
         let ctx = context();
+        let auth = Session::from_bytes([7; 32]).authorization();
+        let check_allowed = |path: &str| {
+            let url = format!("https://nexus.example.org{path}");
+            assert!(
+                crate::nexus::post_call_allowed(&url, Some(auth.as_str())),
+                "app driver allow-list must accept {path}"
+            );
+        };
         let make_receipt = |change| Receipt {
             stamp: Stamp {
                 backend: ctx.backend,
@@ -855,69 +895,74 @@ mod tests {
                 .bytes()
                 .to_vec()
         };
-        let t0 = 1_797_630_120_000; // 2026-12-19 07:42 +10:00
-        let mut facts = events::recap::StartFacts::default();
-        facts.local = events::recap::LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
-        let start_row = events::recap::Row::start(
-            &events::Record::new(
-                events::EventId::from_bytes([1; 16]),
-                t0,
-                events::Kind::Start {
-                    song_id: "s-1".into(),
-                    title: "Lantern".into(),
-                    artist: "Pine".into(),
-                    album: "Coast".into(),
-                    genres: vec!["Folk".into()],
-                    from: events::PlayedFrom::Queue,
-                    began: events::Began::PressedHere,
-                    sound: events::Sound::Streamed,
-                    position_ms: 0,
-                },
-            )
-            .unwrap()
-            .place(1)
-            .unwrap(),
-            facts,
-        )
-        .unwrap();
-        let stop_row = events::recap::Row::read(
-            &events::Record::new(
-                events::EventId::from_bytes([2; 16]),
-                t0 + 90_000,
-                events::Kind::Stop {
-                    start: events::EventId::from_bytes([1; 16]),
-                    position_ms: Some(90_000),
-                    duration_ms: Some(180_000),
-                    heard_ms: Some(90_000),
-                    why: events::Stopped::Finished,
-                },
-            )
-            .unwrap()
-            .place(2)
-            .unwrap()
-            .line()
-            .unwrap(),
-        )
-        .unwrap();
-        let mut reader = events::plays::PlayReader::new();
-        let device = account::DeviceId::new(1).unwrap();
-        reader.observe(events::plays::StoredRow::recap(device, start_row.original(), Some(t0)));
-        reader.observe(events::plays::StoredRow::recap(device, stop_row.original(), Some(t0 + 90_000)));
-        let real_plays = reader.finish();
 
-        let base_query = lookback::Query {
-            from_date: lookback::LocalDate::from_ymd(2026, 12, 19),
-            through_date: lookback::LocalDate::from_ymd(2026, 12, 19),
-            rule: lookback::CountRule::AllStarts,
-            fallback_offset_min: 600,
-        };
-        let lb_body = |rule| {
-            let q = lookback::Query { rule, ..base_query };
-            let answer = lookback::tally(&real_plays, q, Some(t0), 0, None);
-            account::encode(&Reply::Done { result: answer, receipt: make_receipt(5) })
+        // Build real plays using today's actual local time so the real `key(ctx, 0)` query matches.
+        let now = crate::local_time::now();
+        let offset_min = (now.offset().local_minus_utc() / 60) as i16;
+        let t0 = (now.timestamp_millis() as u64).saturating_sub(120_000);
+        let make_plays = |heard_ms: u32| {
+            let mut facts = events::recap::StartFacts::default();
+            facts.local = events::recap::LocalTime { offset_min: Some(offset_min), zone: None };
+            let start_row = events::recap::Row::start(
+                &events::Record::new(
+                    events::EventId::from_bytes([1; 16]),
+                    t0,
+                    events::Kind::Start {
+                        song_id: "s-1".into(),
+                        title: "Lantern".into(),
+                        artist: "Pine".into(),
+                        album: "Coast".into(),
+                        genres: vec!["Folk".into()],
+                        from: events::PlayedFrom::Queue,
+                        began: events::Began::PressedHere,
+                        sound: events::Sound::Streamed,
+                        position_ms: 0,
+                    },
+                )
                 .unwrap()
-                .bytes()
-                .to_vec()
+                .place(1)
+                .unwrap(),
+                facts,
+            )
+            .unwrap();
+            let stop_row = events::recap::Row::read(
+                &events::Record::new(
+                    events::EventId::from_bytes([2; 16]),
+                    t0 + u64::from(heard_ms),
+                    events::Kind::Stop {
+                        start: events::EventId::from_bytes([1; 16]),
+                        position_ms: Some(heard_ms),
+                        duration_ms: Some(180_000),
+                        heard_ms: Some(heard_ms),
+                        why: events::Stopped::Finished,
+                    },
+                )
+                .unwrap()
+                .place(2)
+                .unwrap()
+                .line()
+                .unwrap(),
+            )
+            .unwrap();
+            let mut reader = events::plays::PlayReader::new();
+            let device = account::DeviceId::new(1).unwrap();
+            reader.observe(events::plays::StoredRow::recap(device, start_row.original(), Some(t0)));
+            reader.observe(events::plays::StoredRow::recap(device, stop_row.original(), Some(t0 + u64::from(heard_ms))));
+            reader.finish()
+        };
+        let real_plays = make_plays(90_000);
+        let short_only_plays = make_plays(10_000);
+
+        let lb_body_from_request = |plays: &[events::plays::Play], req_bytes: &[u8], change: u64| {
+            let decoded: lookback::Request = account::read(req_bytes).expect("valid lookback request");
+            let answer = lookback::tally(plays, decoded.query, Some(t0), 0, None);
+            (
+                decoded.query,
+                account::encode(&Reply::Done { result: answer, receipt: make_receipt(change) })
+                    .unwrap()
+                    .bytes()
+                    .to_vec(),
+            )
         };
         let busy_reply = |wait: Option<Wait>| {
             let reply = Reply::<lookback::Lookback>::Refused(Refusal::Busy {
@@ -928,44 +973,69 @@ mod tests {
                 body: account::encode(&reply).unwrap().bytes().to_vec(),
             }
         };
-        let ov_body = || {
+        let ov_body = |change| {
             account::encode(&Reply::Done {
                 result: stats::Overview { starts: 1, ..Default::default() },
-                receipt: make_receipt(5),
+                receipt: make_receipt(change),
             })
             .unwrap()
             .bytes()
             .to_vec()
         };
-        let key = ReadKey {
-            context: ctx,
-            period: 0,
-            span: stats::span(0, &crate::local_time::now()),
-            lookback_query: Some(base_query),
-        };
+
+        // 0. Capability selection from real Hello drives real `key(ctx, 0)`.
+        let legacy_hello = Hello::new(
+            Version { major: 0, minor: 2, patch: 0 },
+            ctx.backend,
+            SPEAKS,
+            &[proto::HAS_ACCOUNTS, stats::CAPABILITY],
+        )
+        .unwrap();
+        TEST_LOOKBACK_SUPPORTED.set(Some(legacy_hello.does(lookback::CAPABILITY)));
+        let legacy_key = key(ctx, 0);
+        assert!(legacy_key.lookback_query.is_none(), "legacy Hello must leave lookback_query None");
+
+        let modern_hello = Hello::new(
+            Version { major: 0, minor: 2, patch: 0 },
+            ctx.backend,
+            SPEAKS,
+            &[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY],
+        )
+        .unwrap();
+        TEST_LOOKBACK_SUPPORTED.set(Some(modern_hello.does(lookback::CAPABILITY)));
+        let live_key = key(ctx, 0);
+        TEST_LOOKBACK_SUPPORTED.set(None);
+        assert!(live_key.lookback_query.is_some(), "modern Hello must populate lookback_query via key()");
 
         // 1. Busy once on all_starts -> waits once, retries, publishes 6 figures immediately,
-        //    fetches heard_30s, and does NOT log the retried busy as a failure.
+        //    fetches heard_30s (decoding every outgoing request and checking allow-list),
+        //    and does NOT log the retried busy as a failure.
         let mut tracker = lookback::StatsReadTracker::default();
         let mut paths = Vec::new();
+        let mut rules = Vec::new();
         let mut waits = Vec::new();
         let mut intermediates = Vec::new();
         let mut failures = Vec::new();
         let mut lb_calls = 0usize;
         let out = fetch_with(
-            key,
+            live_key,
             &mut tracker,
             || true,
-            |_, path, _| {
+            |_, path, body| {
+                check_allowed(path);
                 paths.push(path.to_owned());
                 if path == events::STATS_PATH {
                     Ok(TransportReply { status: 200, body: stats_body(5) })
                 } else if path == lookback::PATH {
+                    let decoded: lookback::Request = account::read(body).expect("valid lookback request");
+                    rules.push(decoded.query.rule);
                     lb_calls += 1;
                     match lb_calls {
                         1 => Ok(busy_reply(Wait::new(1))),
-                        2 => Ok(TransportReply { status: 200, body: lb_body(lookback::CountRule::AllStarts) }),
-                        _ => Ok(TransportReply { status: 200, body: lb_body(lookback::CountRule::Heard30s) }),
+                        _ => {
+                            let (_, bytes) = lb_body_from_request(&real_plays, body, 5);
+                            Ok(TransportReply { status: 200, body: bytes })
+                        }
                     }
                 } else {
                     panic!("unexpected path {path}");
@@ -979,20 +1049,31 @@ mod tests {
             |rule, reason| failures.push((rule, reason.to_owned())),
         );
         assert_eq!(paths, vec![events::STATS_PATH, lookback::PATH, lookback::PATH, lookback::PATH]);
+        assert_eq!(
+            rules,
+            vec![lookback::CountRule::AllStarts, lookback::CountRule::AllStarts, lookback::CountRule::Heard30s]
+        );
         assert_eq!(waits, vec![1_000]);
         assert_eq!(intermediates.len(), 1, "6 figures published before heard_30s finishes");
         assert!(failures.is_empty(), "a retried busy that succeeds must not be logged as a failure");
-        assert!(matches!(out, Ok(Some(lookback::StatsData::Lookback { first_heard: Some(_), .. }))));
+        assert!(matches!(
+            out,
+            Ok(Some((lookback::StatsData::Lookback { first_heard: Some(ref f), .. }, false))) if f.title == "Lantern"
+        ));
 
-        // 2. Superseded during busy wait -> NO retry call leaves after the wait, nothing logged.
-        let mut tracker2 = lookback::StatsReadTracker::default();
+        // 2. Real generation superseding during busy wait (gen1 superseded by gen2) -> NO retry call leaves.
+        let active_gen = std::cell::Cell::new(0u64);
+        let mut gen_tracker = lookback::StatsReadTracker::default();
+        let gen1 = gen_tracker.begin();
+        active_gen.set(gen1);
         let mut paths2 = Vec::new();
         let mut failures2 = Vec::new();
         let out2 = fetch_with(
-            key,
-            &mut tracker2,
-            || true,
+            live_key,
+            &mut gen_tracker,
+            || active_gen.get() == gen1,
             |_, path, _| {
+                check_allowed(path);
                 paths2.push(path.to_owned());
                 if path == events::STATS_PATH {
                     Ok(TransportReply { status: 200, body: stats_body(5) })
@@ -1001,29 +1082,34 @@ mod tests {
                 }
             },
             |_| {},
-            |_| false, // superseded during wait!
+            |_| {
+                // Newer chip supersedes gen1 mid-wait!
+                active_gen.set(gen1 + 1);
+                active_gen.get() == gen1
+            },
             |rule, reason| failures2.push((rule, reason.to_owned())),
         );
         assert_eq!(paths2, vec![events::STATS_PATH, lookback::PATH]);
         assert!(failures2.is_empty());
         assert!(matches!(out2, Ok(None)));
 
-        // 3. Busy twice -> logs once, falls back to overview, AND tracker retries on next tick even at same change=5.
+        // 3. Busy twice on all_starts -> logs once, falls back to overview, retries next tick at same change=5.
         let mut tracker3 = lookback::StatsReadTracker::default();
         let mut paths3 = Vec::new();
         let mut failures3 = Vec::new();
         let out3 = fetch_with(
-            key,
+            live_key,
             &mut tracker3,
             || true,
             |_, path, _| {
+                check_allowed(path);
                 paths3.push(path.to_owned());
                 if path == events::STATS_PATH {
                     Ok(TransportReply { status: 200, body: stats_body(5) })
                 } else if path == lookback::PATH {
                     Ok(busy_reply(None))
                 } else {
-                    Ok(TransportReply { status: 200, body: ov_body() })
+                    Ok(TransportReply { status: 200, body: ov_body(5) })
                 }
             },
             |_| {},
@@ -1032,7 +1118,131 @@ mod tests {
         );
         assert_eq!(paths3, vec![events::STATS_PATH, lookback::PATH, lookback::PATH, stats::PATH]);
         assert_eq!(failures3, vec![(lookback::CountRule::AllStarts, "busy (status 429)".to_owned())]);
-        assert!(matches!(out3, Ok(Some(lookback::StatsData::Overview(_)))));
+        assert!(matches!(out3, Ok(Some((lookback::StatsData::Overview(_), false)))));
         assert!(tracker3.should_fetch(5), "after fallback, next 20 s tick must retry even without change advancing");
+
+        // 4. Fix A: heard_30s fails at fixed change=5 -> keeps 6 figures, retries on next tick at SAME change=5,
+        //    recovers "Lantern", preserves "Lantern" across a later failed refresh, and does NOT retry true empty.
+        let mut read = Read::new(live_key);
+        let mut call_num = 0usize;
+        let mut t_a = read.tracker.clone();
+        let first_pass = fetch_with(
+            live_key,
+            &mut t_a,
+            || true,
+            |_, path, body| {
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(5) })
+                } else {
+                    call_num += 1;
+                    if call_num == 1 {
+                        let (_, bytes) = lb_body_from_request(&real_plays, body, 5);
+                        Ok(TransportReply { status: 200, body: bytes })
+                    } else {
+                        Ok(busy_reply(None)) // heard_30s fails twice
+                    }
+                }
+            },
+            |partial| { read.received_with(Ok(Some(partial)), true); },
+            |_| true,
+            |_, _| {},
+        );
+        read.tracker = t_a;
+        let Ok(Some((data, failed))) = first_pass else { panic!("expected 6-figure lookback with failed heard_30s") };
+        assert!(failed, "failed heard_30s must be marked incomplete");
+        read.received_with(Ok(Some(data)), failed);
+        assert!(matches!(read.data, Some(lookback::StatsData::Lookback { first_heard: None, .. })));
+
+        // Next 20 s tick at the SAME change=5 MUST re-fetch and recover "Lantern"!
+        let mut t_b = read.tracker.clone();
+        let second_pass = fetch_with(
+            live_key,
+            &mut t_b,
+            || true,
+            |_, path, body| {
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(5) })
+                } else {
+                    let (_, bytes) = lb_body_from_request(&real_plays, body, 5);
+                    Ok(TransportReply { status: 200, body: bytes })
+                }
+            },
+            |partial| { read.received_with(Ok(Some(partial)), true); },
+            |_| true,
+            |_, _| {},
+        );
+        read.tracker = t_b;
+        let Ok(Some((data, failed))) = second_pass else { panic!("expected recovery at fixed change=5") };
+        assert!(!failed);
+        read.received_with(Ok(Some(data)), failed);
+        assert!(matches!(
+            read.data,
+            Some(lookback::StatsData::Lookback { first_heard: Some(ref f), .. }) if f.title == "Lantern"
+        ));
+        assert!(!read.tracker.should_fetch(5), "recovered lookback must not re-fetch at same change=5");
+
+        // Later refresh at change=6 where heard_30s fails: MUST NOT wipe the already-shown "Lantern"!
+        let mut c6 = 0usize;
+        let mut t_c = read.tracker.clone();
+        let refresh_fail = fetch_with(
+            live_key,
+            &mut t_c,
+            || true,
+            |_, path, body| {
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(6) })
+                } else {
+                    c6 += 1;
+                    if c6 == 1 {
+                        let (_, bytes) = lb_body_from_request(&real_plays, body, 6);
+                        Ok(TransportReply { status: 200, body: bytes })
+                    } else {
+                        Err(TransportError::Unreachable)
+                    }
+                }
+            },
+            |partial| {
+                read.received_with(Ok(Some(partial)), true);
+                assert!(
+                    matches!(read.data, Some(lookback::StatsData::Lookback { first_heard: Some(ref f), .. }) if f.title == "Lantern"),
+                    "intermediate 6-figure paint must preserve already-shown first-song line"
+                );
+            },
+            |_| true,
+            |_, _| {},
+        );
+        read.tracker = t_c;
+        let Ok(Some((data, failed))) = refresh_fail else { panic!("expected partial lookback on change=6") };
+        assert!(failed);
+        read.received_with(Ok(Some(data)), failed);
+        assert!(
+            matches!(read.data, Some(lookback::StatsData::Lookback { first_heard: Some(ref f), .. }) if f.title == "Lantern"),
+            "failed heard_30s refresh must keep already-shown first-song line"
+        );
+
+        // True empty heard_30s at change=7 (all starts < 30s): clears first_heard and does NOT retry at change=7.
+        let mut t_d = read.tracker.clone();
+        let true_empty = fetch_with(
+            live_key,
+            &mut t_d,
+            || true,
+            |_, path, body| {
+                if path == events::STATS_PATH {
+                    Ok(TransportReply { status: 200, body: stats_body(7) })
+                } else {
+                    let (_, bytes) = lb_body_from_request(&short_only_plays, body, 7);
+                    Ok(TransportReply { status: 200, body: bytes })
+                }
+            },
+            |partial| { read.received_with(Ok(Some(partial)), true); },
+            |_| true,
+            |_, _| {},
+        );
+        read.tracker = t_d;
+        let Ok(Some((data, failed))) = true_empty else { panic!("expected true empty lookback at change=7") };
+        assert!(!failed, "successful empty heard_30s is not a failure");
+        read.received_with(Ok(Some(data)), failed);
+        assert!(matches!(read.data, Some(lookback::StatsData::Lookback { first_heard: None, .. })));
+        assert!(!read.tracker.should_fetch(7), "true empty heard_30s must not retry at fixed change=7");
     }
 }
