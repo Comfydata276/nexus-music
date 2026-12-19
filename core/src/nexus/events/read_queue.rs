@@ -310,11 +310,16 @@ impl ReadQueue {
         self.select(generation + 1, same_owner)
     }
 
-    /// Use increasing generations starting at one, including for leave/reset
-    /// (None). Do this at selection time, before queuing any worker.
+    /// Only the attached visible source can select Some. A newer visible
+    /// source can inherit a hidden owner after the old source was disposed.
+    /// Workers use boundary, which cannot revive a cleared selection.
+    /// Use increasing generations starting at one, including for leave/reset.
     pub fn select(&mut self, generation: u64, want: Option<Want>) -> Effects {
-        if generation <= self.version.generation || (self.hidden && want.is_some()) {
+        if generation <= self.version.generation {
             return Effects::default();
+        }
+        if self.hidden && want.is_some() {
+            self.hidden = false;
         }
         let mut out = Effects::default();
         if let Some(old) = &mut self.flight {
