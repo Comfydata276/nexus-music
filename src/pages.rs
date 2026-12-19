@@ -198,7 +198,7 @@ pub struct PageData {
     pub meta: String,
     /// Figures across the top of the page: each a number and what it counts.
     pub stats: Vec<(String, String)>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stats_note: String,
     pub about: String,
     pub cover: String,
