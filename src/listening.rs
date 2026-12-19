@@ -280,7 +280,7 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
                 window.open(period, a, ctl.playlists.borrow().clone(), Arc::new(crate::local_time::now), |mut paint| {
                     post(move |ctl| {
                         if ctl.current_route() != Some(Route::Stats(paint.period))
-                            || !ctl.requests_window_visible() || !paint.current() { return; }
+                            || !ctl.requests_window_visible() || !paint.accept() { return; }
                         let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
                         READS.with_borrow_mut(|window| window.remember(&paint));
                         DISPLAYED.with_borrow_mut(|slot| Displayed::install(slot, paint.displayed, &mut paint.page));
@@ -322,6 +322,7 @@ pub(crate) fn calendar_changed(ctl: &Rc<Controller>) {
             let span = stats::span(period, &now);
             let fresh = crate::nexus::with_stats_access(|access| access?.stats(period, &now, span));
             if fresh != Some(key) {
+                READS.with_borrow(reads::Window::blanked);
                 DISPLAYED.set(None);
                 ctl.render_stats(period, ctl.ui.global::<ui::View>().get_scroll_y(), None, stats::CHECKING, None);
             }

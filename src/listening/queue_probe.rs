@@ -56,8 +56,8 @@ impl Probe {
         let reject = self.reject.clone();
         self.initial_first = self.window.open(period, access, Vec::new(), clock, move |paint| {
             let accepted = if reject.swap(false, SeqCst) {
-                with_other_offset(|| paint.current())
-            } else { paint.current() };
+                with_other_offset(|| paint.accept())
+            } else { paint.accept() };
             if !accepted { return; }
             if paint.page.stats.is_empty() {
                 let _ = loading.send((paint.period, paint.page.filters));
@@ -74,6 +74,7 @@ impl Probe {
         let paint = self.previous.lock().unwrap().take().unwrap();
         assert!(paint.current());
         assert!(!with_other_offset(|| paint.current()));
+        self.window.blanked();
         self.displayed = false;
         self.window.check(None);
     }

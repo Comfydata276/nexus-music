@@ -40,6 +40,8 @@ struct Screen {
     account: JournalAccount,
     active: AtomicBool,
     paint: AtomicU64,
+    // Last accepted revision, or zero after a synchronous blank.
+    accepted: AtomicU64,
     #[cfg(test)]
     projections: AtomicU64,
     candidates: AtomicU64,
@@ -48,6 +50,11 @@ struct Screen {
 }
 
 impl Screen {
+    fn showing_latest(&self) -> bool {
+        let accepted = self.accepted.load(SeqCst);
+        accepted != 0 && accepted == self.paint.load(SeqCst)
+    }
+
     fn fresh(&self, access: Option<Access>) -> Option<Want> {
         self.fresh_at(access, (self.clock)())
     }
@@ -102,6 +109,10 @@ impl Window {
         self.first = paint.displayed.as_ref().map(|read| read.key.scope()).zip(paint.first_ms);
     }
 
+    pub fn blanked(&self) {
+        if let Some((_, screen)) = &self.current { screen.accepted.store(0, SeqCst); }
+    }
+
     pub fn invalidate(&self) {
         if let Some((_, screen)) = &self.current { screen.active.store(false, SeqCst); }
     }
@@ -124,7 +135,7 @@ impl Window {
         });
         self.first = self.first.filter(|(scope, _)| *scope == access.session.scope);
         let screen = Arc::new(Screen {
-            first: self.first,
+            first: self.first, accepted: AtomicU64::new(0),
             account: key, period, active: AtomicBool::new(true), paint: AtomicU64::new(0),
             #[cfg(test)]
             projections: AtomicU64::new(0),
@@ -208,6 +219,13 @@ pub(super) struct Paint {
 }
 
 impl Paint {
+    // Only the window can acknowledge a paint, after its final freshness check.
+    pub fn accept(&self) -> bool {
+        if !self.current() { return false; }
+        self.screen.accepted.store(self.revision, SeqCst);
+        true
+    }
+
     pub fn current(&self) -> bool {
         // Sampling the machine may wait for another step that also advances
         // the publication. Read the ticket again *after* that step.
@@ -346,7 +364,7 @@ impl Attempt {
 
     // Either terminal can settle the call. Only a summary that goes
     // Ready → Ready has validated the previous data without changing it.
-    // Keep its paint ticket alive, even if the UI hasn't applied it yet.
+    // Skip only if that exact projection is still on the window.
     // Candidate changes issue their own Show independently of settlement.
     fn finish(&self, settle: impl FnOnce(&mut ReadQueue, Option<Want>) -> Effects) {
         self.owner.step(|state, access| {
@@ -355,7 +373,8 @@ impl Attempt {
             let mut effects = settle(&mut state.queue, fresh);
             if ready && let Some(version) = effects.show
                 && version.generation == state.version.generation
-                && matches!(state.queue.view(version), Some((Status::Ready, _))) {
+                && matches!(state.queue.view(version), Some((Status::Ready, _)))
+                && state.screen.as_ref().is_some_and(|screen| screen.showing_latest()) {
                 state.version = version;
                 effects.show = None;
             }
