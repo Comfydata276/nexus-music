@@ -241,6 +241,27 @@ fn read_is_current(key: ReadKey, current: Option<Context>) -> bool {
     current == Some(key.context) && key.context.verified && !key.context.offline
 }
 
+// A worker may have already posted a paint before a different chip or day won.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyTarget {
+    Apply,
+    Superseded,
+    Restart,
+}
+
+fn reply_target(
+    slot: &mut Option<Read>, key: ReadKey, id: u64, current: Option<Context>, _today: Option<lookback::LocalDate>,
+) -> ReplyTarget {
+    if !slot.as_ref().is_some_and(|read| read.key == key && read.in_flight == Some(id)) {
+        return ReplyTarget::Superseded;
+    }
+    if !read_is_current(key, current) {
+        *slot = None;
+        return ReplyTarget::Restart;
+    }
+    ReplyTarget::Apply
+}
+
 fn lookback_supported() -> bool {
     #[cfg(test)]
     if let Some(supported) = tests::TEST_LOOKBACK_SUPPORTED.get() {
@@ -250,7 +271,10 @@ fn lookback_supported() -> bool {
 }
 
 fn key(context: Context, period: usize) -> ReadKey {
-    let now = crate::local_time::now();
+    key_at(context, period, crate::local_time::now())
+}
+
+fn key_at<T: chrono::TimeZone>(context: Context, period: usize, now: chrono::DateTime<T>) -> ReadKey {
     let lookback_query = lookback_supported()
         .then(|| lookback::query_for_period(period, &now, lookback::CountRule::AllStarts));
     let today = lookback_query.and_then(|_| lookback::LocalDate::new(now.date_naive()));
@@ -1029,6 +1053,7 @@ mod tests {
         .unwrap();
         TEST_LOOKBACK_SUPPORTED.set(Some(legacy_hello.does(lookback::CAPABILITY)));
         let legacy_key = key(ctx, stats::ALL);
+        assert_eq!(legacy_key.today, None);
         assert!(legacy_key.lookback_query.is_none(), "legacy Hello must leave lookback_query None");
 
         let modern_hello = Hello::new(
@@ -1043,6 +1068,8 @@ mod tests {
         let live_key = key(ctx, stats::ALL);
         TEST_LOOKBACK_SUPPORTED.set(None);
         let today_q = today_key.lookback_query.expect("modern Hello must populate Today lookback_query via key()");
+        assert_eq!(today_key.today, today_q.through_date);
+        assert!(live_key.today.is_some());
         assert_eq!(today_q.from_date, today_q.through_date);
         assert!(today_q.from_date.is_some());
         let all_q = live_key.lookback_query.expect("modern Hello must populate All time lookback_query via key()");

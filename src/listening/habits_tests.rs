@@ -117,3 +117,35 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn midnight_retires_only_the_read_that_crossed_the_boundary() {
+    use chrono::{FixedOffset, TimeZone};
+    let zone = FixedOffset::east_opt(10 * 3600).unwrap();
+    let before = zone.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap();
+    let after = zone.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+    let session = tests::context();
+    tests::TEST_LOOKBACK_SUPPORTED.set(Some(true));
+    for period in [0, 1, 2, stats::ALL, 4, 5, 6, 2025, 2026] {
+        let old = key_at(session, period, before);
+        let new = key_at(session, period, after);
+        assert_ne!(old.today, new.today);
+        let mut prior = Read::new(old);
+        prior.in_flight = Some(17);
+        prior.month = Some("2026-11".into());
+        let mut slot = Some(prior);
+        assert_eq!(reply_target(&mut slot, old, 17, Some(session), old.today), ReplyTarget::Apply);
+        assert_eq!(reply_target(&mut slot, old, 17, Some(session), new.today), ReplyTarget::Restart,
+            "yesterday's reply would paint after midnight on chip {period}");
+        assert!(slot.is_none());
+        let mut fresh = Read::new(new);
+        fresh.in_flight = Some(18);
+        slot = Some(fresh);
+        assert_eq!(reply_target(&mut slot, old, 17, Some(session), new.today), ReplyTarget::Superseded);
+        assert_eq!(reply_target(&mut slot, new, 18, Some(session), new.today), ReplyTarget::Apply);
+        assert!(slot.as_ref().unwrap().month.is_none());
+    }
+    tests::TEST_LOOKBACK_SUPPORTED.set(Some(false));
+    assert!(key_at(session, stats::ALL, before) == key_at(session, stats::ALL, after));
+    tests::TEST_LOOKBACK_SUPPORTED.set(None);
+}
