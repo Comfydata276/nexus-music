@@ -1898,7 +1898,7 @@ impl Controller {
         // so the phone that carries on from it starts where this PC was. The quit waits for its
         // answer within the bound it already had for the line, from now, and never past it.
         let last = self.save_shared_queue_at_leaving();
-        let until = crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS);
+        let until = self.last_save_until();
         // One-host mode: the line says `leaving` first, so followers show nobody at once
         // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
         // the app ends behind them as soon as the line has closed, bounded. Only the word is
@@ -1952,7 +1952,7 @@ impl Controller {
         // LEFT-PLACE B: the last save of the shared queue's place, waited for after the line,
         // within the same bound from here.
         let last = self.save_shared_queue_at_leaving();
-        let until = crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS);
+        let until = self.last_save_until();
         self.likes_exit();
         self.write_lists_now();
         self.save_queue();
@@ -6515,12 +6515,13 @@ mod person_waiting_tests {
             assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{name}: {order:?} at {at:?}");
         };
         let quit = body(include_str!("controller.rs"), "quit");
-        in_order("quit", &quit, &["self.save_shared_queue_at_leaving()", "LEAVE_MS", "self.link_host_leave_then(", "after_last_save("]);
+        in_order("quit", &quit, &["self.save_shared_queue_at_leaving()", "self.last_save_until()", "self.link_host_leave_then(", "after_last_save("]);
         let end = body(include_str!("controller.rs"), "end_windows_session");
-        in_order("session end", &end, &["self.link_host_leave_word();", "self.save_shared_queue_at_leaving()", "LEAVE_MS",
+        in_order("session end", &end, &["self.link_host_leave_word();", "self.save_shared_queue_at_leaving()", "self.last_save_until()",
             "self.saver.flush();", "self.link_host_leave_wait(", "self.last_save_wait(", "self.finish_quit();"]);
         assert!(body(include_str!("controller.rs"), "finish_quit").contains("crate::nexus::quitting();"));
         let player = include_str!("sync/shared/player.rs");
+        assert!(body(player, "last_save_until").contains("crate::link::LEAVE_MS"), "the bound is the line's own");
         // The quit's wait is a timer on the window's thread that ends at the bound; nothing in it
         // sleeps. The session's end may block (its handler must not return first), bounded too.
         let after = body(player, "after_last_save");

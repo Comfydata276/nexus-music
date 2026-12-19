@@ -319,6 +319,11 @@ impl Controller {
         Some(done)
     }
 
+    /// The bound of a quit's wait for its last save: the line's own (`LEAVE_MS`), from now.
+    pub(crate) fn last_save_until(&self) -> u64 {
+        crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS)
+    }
+
     /// The quit's `then` once the last save has answered, or at `until` (the quit's bound),
     /// whichever comes first; at once when there is nothing to wait for. A timer on this thread:
     /// the windows are hidden meanwhile, and nothing here sleeps.
