@@ -31,6 +31,11 @@ pub(super) struct PlayerSharing {
     settle: slint::Timer,
     sounding: slint::Timer,
     last_resolved: Cell<u64>,
+    /// The last save, asked for as this PC leaves (LEFT-PLACE B): set once its answer has come
+    /// or it was given up on. Nothing else is saved after it.
+    last: RefCell<Option<Arc<AtomicBool>>>,
+    /// The quit's wait for that answer, kept until it has run.
+    last_wait: RefCell<Option<Rc<slint::Timer>>>,
 }
 
 impl PlayerSharing {
@@ -115,14 +120,26 @@ impl Controller {
             return;
         }
         let changed = player.last_queue.replace(Some((shape, cursor))) != Some((shape, cursor));
+        if player.last.borrow().is_some() {
+            return;
+        }
         let pending = player.claim.get().pending().is_some();
-        if !progress_saves(changed, self.queue_quiet.get(), pending, false) {
+        // B2: with no choice waiting, a change is the queue moving on by itself (the next song
+        // came on): saved while this PC plays its own queue, so the server has the song playing
+        // now, not the one before it, until the next minute's save. Playing, not yet sounding, is
+        // enough here (the next song may still be coming in): the save, after the settle, says
+        // whether it sounds then.
+        let host_sounding = !pending && changed && player.generation.get().is_some()
+            && !self.link_handed_queue() && !self.link_steering() && self.playback.borrow().playing;
+        if !progress_saves(changed, self.queue_quiet.get(), pending, host_sounding) {
             return;
         }
         if let Some(permit) = player.sending.borrow_mut().take() {
             permit.store(false, Ordering::Release);
         }
-        player.dirty.set(true);
+        if pending {
+            player.dirty.set(true);
+        }
         self.settle_shared_queue();
     }
 
@@ -264,28 +281,110 @@ impl Controller {
     }
 
     pub(crate) fn save_shared_queue(self: &Rc<Self>) {
+        if self.sharing.player.last.borrow().is_some() {
+            return; // the last save, as this PC leaves, has been asked for: nothing after it
+        }
+        self.send_shared_queue(false);
+    }
+
+    /// LEFT-PLACE B: as this PC leaves (the tray's Quit, the window closed with the tray off,
+    /// the Windows session ending), one last save of the place the player is at now, under the
+    /// claim it already holds, saying it is not sounding: so a phone that carries on from it
+    /// starts where this PC was, not at the last minute's save, and never takes the turn from a
+    /// device that claimed later and plays. Only for this PC's own queue (not followed, handed
+    /// on or fenced), only when owed (`last_save_owed`), and once: asked again, the same one.
+    /// Gives what to wait on: set once its answer has come, or it was given up on.
+    pub(crate) fn save_shared_queue_at_leaving(self: &Rc<Self>) -> Option<Arc<AtomicBool>> {
+        let player = &self.sharing.player;
+        if let Some(done) = player.last.borrow().as_ref() {
+            return Some(done.clone());
+        }
+        if self.shared_enabled().is_none() || self.link_handed_queue() || self.link_steering()
+            || !last_save_owed(self.shared_sounding(), player.settle.running(), player.claim.get().pending().is_some())
+        {
+            return None;
+        }
+        // It takes the place of a save under way, of a press settling and of the minute's save.
+        player.settle.stop();
+        player.sounding.stop();
+        if let Some(permit) = player.sending.borrow_mut().take() {
+            permit.store(false, Ordering::Release);
+        }
+        let done = self.send_shared_queue(true)?;
+        *player.last.borrow_mut() = Some(done.clone());
+        crate::nexus::trace(format_args!("left-place: last save asked for"));
+        Some(done)
+    }
+
+    /// The quit's `then` once the last save has answered, or at `until` (the quit's bound),
+    /// whichever comes first; at once when there is nothing to wait for. A timer on this thread:
+    /// the windows are hidden meanwhile, and nothing here sleeps.
+    pub(crate) fn after_last_save(
+        self: &Rc<Self>, last: Option<Arc<AtomicBool>>, until: u64, then: impl FnOnce(&Rc<Controller>) + 'static,
+    ) {
+        let Some(done) = last.filter(|done| last_save_waits(done.load(Ordering::Acquire), crate::nexus::link_now_ms(), until)) else {
+            return then(self);
+        };
+        let _ = slint::ComponentHandle::hide(&self.ui);
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            let _ = slint::ComponentHandle::hide(mini);
+        }
+        let then = Cell::new(Some(then));
+        let timer = Rc::new(slint::Timer::default());
+        let me = Rc::downgrade(&timer);
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
+            if last_save_waits(done.load(Ordering::Acquire), crate::nexus::link_now_ms(), until) {
+                return;
+            }
+            if let Some(timer) = me.upgrade() {
+                timer.stop();
+            }
+            if let Some(then) = then.take() {
+                crate::nexus::trace(format_args!("left-place: last save answered {}", done.load(Ordering::Acquire)));
+                with(|ctl| then(ctl));
+            }
+        });
+        *self.sharing.player.last_wait.borrow_mut() = Some(timer);
+    }
+
+    /// The Windows session's end, which must not return before it is done: waits for the last
+    /// save's answer, or until `until` (its bound), whichever comes first.
+    #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
+    pub(crate) fn last_save_wait(&self, last: Option<Arc<AtomicBool>>, until: u64) {
+        let Some(done) = last else { return };
+        while last_save_waits(done.load(Ordering::Acquire), crate::nexus::link_now_ms(), until) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sends a save of the shared queue as the player has it now. `leaving`: the last one, as
+    /// this PC leaves (it says it is not sounding). Gives what is set once the save's answer has
+    /// come or it was given up on, if it got as far as being asked for.
+    fn send_shared_queue(self: &Rc<Self>, leaving: bool) -> Option<Arc<AtomicBool>> {
         if self.link_host_fenced_save("shared queue") || self.link_handed_queue() {
-            return;
+            return None;
         }
         let player = &self.sharing.player;
-        let Some(network) = self.sharing.network.borrow().clone() else { return };
-        let Some(clock) = self.queue_clock(network.scope()) else { return };
+        let network = self.sharing.network.borrow().clone()?;
+        let clock = self.queue_clock(network.scope())?;
         if player.sending.borrow().is_some() {
-            return;
+            return None;
         }
         if player.dirty.get() {
             self.save_queue(); // queue and claim are ahead of the reservation on Saver
         }
-        let Some(generation) = player.generation.get() else { return };
-        let Some(queue) = self.shared_queue_window() else { return };
+        let generation = player.generation.get()?;
+        let queue = self.shared_queue_window()?;
         let claim = player.claim.get();
-        let (sounding, place) = sound_to_say(false, self.shared_sounding(), crate::nexus::sharing_line_place(network.scope()));
-        let Ok(Some(capture)) = claim.capture(queue, chrono::Utc::now().timestamp(), sounding, place) else { return };
-        let Some(path) = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone()) else { return };
+        let (sounding, place) = sound_to_say(leaving, self.shared_sounding(), crate::nexus::sharing_line_place(network.scope()));
+        let Ok(Some(capture)) = claim.capture(queue, chrono::Utc::now().timestamp(), sounding, place) else { return None };
+        let path = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone())?;
         let shape = self.queue_saved.get();
         let serial = self.sharing.network_serial.get();
         let permit = Arc::new(AtomicBool::new(true));
         *player.sending.borrow_mut() = Some(permit.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let answered = Answered(done.clone());
         self.saver.transaction(move || {
             let reserved = (|| {
                 if !network.active() || !permit.load(Ordering::Acquire) {
@@ -313,7 +412,9 @@ impl Controller {
             let Some(write) = reserved else { return queue_idle(serial, permit) };
             let capture = write.payload.clone();
             HTTP.writes.spawn(move || {
-                let Some((answer, clock)) = network.save_queue(write, Some(clock.into()), permit.clone()) else {
+                let sent = network.save_queue(write, Some(clock.into()), permit.clone());
+                drop(answered);
+                let Some((answer, clock)) = sent else {
                     return queue_idle(serial, permit);
                 };
                 let fresh_opportunity = matches!(
@@ -364,6 +465,7 @@ impl Controller {
                 });
             });
         });
+        Some(done)
     }
 
     fn queue_idle_matching(&self, permit: &Arc<AtomicBool>) -> bool {
@@ -556,31 +658,44 @@ impl Controller {
     }
 }
 
-/// What a save says of sound (LEFT-PLACE).
+/// What a save says of sound (LEFT-PLACE). A place goes only with sound: core refuses, as
+/// malformed, a capture that is not sounding and names a place, so a save made while paused
+/// with the line up was never sent. A save made as this PC leaves says it is not sounding (it is
+/// about to stop), so it never holds the turn against a device that plays on.
 pub(crate) fn sound_to_say(leaving: bool, sounding: bool, place: Option<PlaceId>) -> (bool, Option<PlaceId>) {
-    let _ = leaving;
-    (sounding, place)
+    let sounding = sounding && !leaving;
+    (sounding, place.filter(|_| sounding))
 }
 
-/// Whether a last save of the place is owed as this PC leaves (LEFT-PLACE B). Today: never.
-#[cfg_attr(not(test), allow(dead_code))] // LEFT-PLACE B wires it.
+/// Whether a last save of the place is owed as this PC leaves (LEFT-PLACE B): while it sounds
+/// (its place has moved on since the last save), while a press is settling (such as a seek in
+/// the last 3 s, playing or paused), or while a choice is not yet stored. A paused queue already
+/// saved owes nothing.
 pub(crate) fn last_save_owed(sounding: bool, settling: bool, pending: bool) -> bool {
-    let _ = (sounding, settling, pending);
-    false
+    sounding || settling || pending
 }
 
-/// Whether the quit still waits for the last save (LEFT-PLACE B). Today: it never waits.
-#[cfg_attr(not(test), allow(dead_code))] // LEFT-PLACE B wires it.
+/// Whether the quit still waits for the last save (LEFT-PLACE B): only while it is under way
+/// and the quit's bound (`until_ms`, `LEAVE_MS` from the quit) has not come.
 pub(crate) fn last_save_waits(done: bool, now_ms: u64, until_ms: u64) -> bool {
-    let _ = (done, now_ms, until_ms);
-    false
+    !done && now_ms < until_ms
 }
 
 /// Whether a change of the queue or its place, noticed as the queue is kept on this PC, asks
-/// for a shared save (after the settle). Today: only a choice not yet saved.
+/// for a shared save (after the settle): a choice not yet saved, as before, or (B2) the queue
+/// moving on by itself while this PC plays its own queue (`host_sounding`).
 pub(crate) fn progress_saves(changed: bool, quiet: bool, pending: bool, host_sounding: bool) -> bool {
-    let _ = host_sounding;
-    changed && !quiet && pending
+    changed && !quiet && (pending || host_sounding)
+}
+
+/// Sets its flag when dropped: the save's answer has come, or it was given up on (whichever
+/// way the save's jobs end, they let go of it).
+struct Answered(Arc<AtomicBool>);
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 fn queue_idle(serial: u64, permit: Arc<AtomicBool>) {

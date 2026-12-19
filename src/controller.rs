@@ -1894,12 +1894,17 @@ impl Controller {
     }
 
     pub fn quit(self: &Rc<Self>) {
+        // LEFT-PLACE B: one last save of the shared queue's place as it is now, asked for first,
+        // so the phone that carries on from it starts where this PC was. The quit waits for its
+        // answer within the bound it already had for the line, from now, and never past it.
+        let last = self.save_shared_queue_at_leaving();
+        let until = crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS);
         // One-host mode: the line says `leaving` first, so followers show nobody at once
         // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
         // the app ends behind them as soon as the line has closed, bounded. Only the word is
         // handed over here: the wait for the line is a timer, which can't tick before this
         // returns.
-        self.link_host_leave_then(true, Controller::finish_quit);
+        self.link_host_leave_then(true, move |ctl| ctl.after_last_save(last, until, Controller::finish_quit));
         // So what is local is on the disk before anything waits on another device or the
         // server (C57): the queue (its writer waited for), the settings and the downloads'
         // list. The end in `main` writes them once more, after the last of playback. Likes not
@@ -1944,6 +1949,10 @@ impl Controller {
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
         let waits = self.link_host_leave_word();
+        // LEFT-PLACE B: the last save of the shared queue's place, waited for after the line,
+        // within the same bound from here.
+        let last = self.save_shared_queue_at_leaving();
+        let until = crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS);
         self.likes_exit();
         self.write_lists_now();
         self.save_queue();
@@ -1953,6 +1962,7 @@ impl Controller {
         self.saver.flush();
         crate::journal::finish();
         self.link_host_leave_wait(waits);
+        self.last_save_wait(last, until);
         self.finish_quit();
         self.saver.flush();
         diagnostics::finish(self);
