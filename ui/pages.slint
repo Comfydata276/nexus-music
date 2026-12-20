@@ -1049,8 +1049,8 @@ export component StackPage inherits Rectangle {
         property <length> viewport-top: self.absolute-position.y;
         init => {
             View.search-top = self.viewport-top;
-            View.december-height = self.visible-height;
-            View.december-bottom = self.bottom;
+            View.stack-height = self.visible-height;
+            View.stack-bottom = self.bottom;
         }
         changed viewport-top => { View.search-top = self.viewport-top; }
         vertical-scrollbar-policy: always-off;
@@ -1059,12 +1059,12 @@ export component StackPage inherits Rectangle {
         scrolled => { View.december-returning = false; }
         property <length> bottom: min(0px, self.visible-height - self.content-height);
         changed bottom => {
-            View.december-bottom = self.bottom;
+            View.stack-bottom = self.bottom;
             if View.december.title != "" || (View.december-entry != "" && View.stats.length > 0) {
                 self.content-y = clamp(self.content-y, self.bottom, 0px);
             }
         }
-        changed visible-height => { View.december-height = self.visible-height; }
+        changed visible-height => { View.stack-height = self.visible-height; }
 
         VerticalLayout {
             width: scroll.visible-width;
@@ -1415,6 +1415,16 @@ export component StackPage inherits Rectangle {
             for track[index] in View.tracks: HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
+                // Use the actual row edges, even when the shelf after the songs is absent.
+                property <length> first-edge: index == 0 && App.route == "stats" ? self.y : -1px;
+                property <length> last-edge: index == View.tracks.length - 1 && App.route == "stats"
+                    ? self.y + self.height : -1px;
+                init => {
+                    if self.first-edge >= 0px { View.stats-songs-top = self.first-edge; }
+                    if self.last-edge >= 0px { View.stats-songs-bottom = self.last-edge; }
+                }
+                changed first-edge => { if self.first-edge >= 0px { View.stats-songs-top = self.first-edge; } }
+                changed last-edge => { if self.last-edge >= 0px { View.stats-songs-bottom = self.last-edge; } }
                 // The keyboard moved to this row: bring it into view.
                 property <int> reveal: View.reveal-tick;
                 changed reveal => {

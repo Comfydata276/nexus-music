@@ -409,8 +409,10 @@ export global View {
     in property <string> december-entry;
     in-out property <bool> december-returning;
     in-out property <bool> focus-december-entry;
-    in-out property <length> december-height;
-    in-out property <length> december-bottom;
+    in-out property <length> stack-height;
+    in-out property <length> stack-bottom;
+    in-out property <length> stats-songs-top;
+    in-out property <length> stats-songs-bottom;
     callback open-december();
     callback december-activate(slot: int, row: int);
     in property <[Stat]> stats;
