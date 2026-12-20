@@ -408,6 +408,7 @@ export component MainWindow inherits Window {
     property <bool> queue-held: Linked.open || self.jam-open || (App.queue-tab == 0 && (Linked.stale || (Linked.one-host && Linked.dimmed)
         || Linked.awaiting-full || Linked.partial || Linked.rows-held));
     property <bool> queue-usable: !Linked.open && !self.jam-open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
+    property <bool> december-keys: View.december-entry != "" || View.december.title != "";
     property <bool> stats-month-links: App.route == "stats" && !View.loading && View.error == ""
         && View.stats-habits.length > 0
         && (View.stats-habits[0].previous-label != "" || View.stats-habits[0].next-label != "");
@@ -668,14 +669,14 @@ export component MainWindow inherits Window {
             }
             // Tab visits both month links. F6 still switches to the queue.
             // Tab reaches the import button first. From the button it moves into the queue.
-            if event.text == Key.Tab && (App.route == "settings" || root.stats-month-links
+            if event.text == Key.Tab && (App.route == "settings" || root.december-keys || root.stats-month-links
                 || (App.route == "requests" && self.has-focus && View.server-batch-button != "" && !View.loading && View.error == "")) {
                 return reject;
             }
             // Tab or F6 moves the arrow keys between the page and the queue panel. (Back to the
             // page from an empty queue too, or from its "Recently played".)
             if (event.text == Key.Tab || event.text == Key.F6) && !event.modifiers.alt && (root.queue-usable || App.keys-in-queue) {
-                if (App.route == "requests" || root.stats-month-links) && !self.has-focus { self.focus(); }
+                if (App.route == "requests" || root.december-keys || root.stats-month-links) && !self.has-focus { self.focus(); }
                 App.keys-in-queue = !App.keys-in-queue;
                 Player.queue-cursor-pressed = false;
                 if App.keys-in-queue && Player.queue-cursor < 0 {

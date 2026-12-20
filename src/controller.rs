@@ -3642,6 +3642,8 @@ impl Controller {
         };
         crate::listening::changing_route();
         self.person_waits();
+        // Give the entry focus on the short shell. Focusing after restoring
+        // scroll would ask Slint to animate back to the top of the page.
         let returning = self.nav.borrow().returning.is_some();
         self.ui.global::<ui::View>().set_december_returning(returning);
         self.show(route, if returning { 0. } else { scroll }, false, None);
@@ -3851,7 +3853,7 @@ impl Controller {
             }
             // Leaving search: give the keyboard back to the player shortcuts. (A refresh of
             // the page on screen isn't leaving anything, and mustn't interrupt typing.)
-            if !force {
+            if !force && self.nav.borrow().returning.is_none() {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }
         }
