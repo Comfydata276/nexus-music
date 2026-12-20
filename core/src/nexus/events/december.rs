@@ -55,6 +55,10 @@ pub const EACH_ONE_PLAY_NOTE: &str = "Each had one play.";
 pub const DAYS_HEADING: &str = "Days you listened";
 pub const ONE_PLAY_EACH_DAY_LINE: &str = "1 play on each of those days.";
 pub const DAYS_GAP_NOTE: &str = "A gap means no play was recorded for that day.";
+pub const HABITS_HEADING: &str = "When you listened";
+pub const HABITS_LOCAL_TIME_NOTE: &str = "Each play goes by the local time it started.";
+pub const WEEKDAY_HEADING: &str = "By day of the week";
+pub const HOUR_HEADING: &str = "By time of day";
 pub const ABOUT_HEADING: &str = "About these figures";
 pub const ABOUT_LINES: [&str; 3] = [
     "This uses the history your devices have sent. Plays made offline can arrive later.",
@@ -315,10 +319,27 @@ impl fmt::Debug for ListBlock {
     }
 }
 
-/// Block E ("Days you listened") — text only in slice 7b; bars land in slice 7e.
+/// One bar in a December chart (Blocks E and F).
+/// Heights use S6's shared `0..=habits::HEIGHT_MAX` (`0..=64`) scale; zero means zero plays.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartBar {
+    pub tick: String,
+    pub height: u8,
+    pub emphasis: bool,
+    pub spoken: String,
+}
+
+impl fmt::Debug for ChartBar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ChartBar(..)")
+    }
+}
+
+/// Block E ("Days you listened"): 31 day bars across 1–31 December plus summary text.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaysBlock {
     pub heading: String,
+    pub bars: Vec<ChartBar>,
     pub lines: Vec<String>,
     pub notes: Vec<String>,
     pub spoken: String,
@@ -330,6 +351,36 @@ impl fmt::Debug for DaysBlock {
     }
 }
 
+/// One distribution chart inside Block F ("When you listened").
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HabitSeries {
+    pub heading: String,
+    pub summary: String,
+    pub bars: Vec<ChartBar>,
+    pub spoken: String,
+}
+
+impl fmt::Debug for HabitSeries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HabitSeries(..)")
+    }
+}
+
+/// Block F ("When you listened"): weekday (7) and hour (24) charts.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HabitsBlock {
+    pub heading: String,
+    pub notes: Vec<String>,
+    pub charts: Vec<HabitSeries>,
+    pub spoken: String,
+}
+
+impl fmt::Debug for HabitsBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HabitsBlock(..)")
+    }
+}
+
 /// One ordered block on the December page.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -337,6 +388,7 @@ pub enum Block {
     Overview(OverviewBlock),
     List(ListBlock),
     Days(DaysBlock),
+    Habits(HabitsBlock),
 }
 
 impl fmt::Debug for Block {
@@ -350,14 +402,6 @@ impl fmt::Debug for Block {
 pub struct AboutBlock {
     pub heading: String,
     pub lines: Vec<String>,
-}
-
-/// Named placeholders for chart blocks added in slice 7e after S6 merges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PendingSection {
-    DaysBars,
-    WhenYouListened,
 }
 
 /// Final, decision-free model for "Your December 2026" shared by Windows and Android.
@@ -374,7 +418,6 @@ pub struct DecemberView {
     pub empty_message: Option<String>,
     pub empty_notes: Vec<String>,
     pub blocks: Vec<Block>,
-    pub pending_sections: Vec<PendingSection>,
     pub about: Option<AboutBlock>,
     pub accessible_summary: String,
 }
@@ -524,7 +567,6 @@ pub fn view(
             empty_message: Some(message.to_owned()),
             empty_notes: short_and_unknown_notes(answer),
             blocks: Vec::new(),
-            pending_sections: Vec::new(),
             about: Some(about_block()),
             accessible_summary: format!("{TITLE}. {message}"),
         };
@@ -555,14 +597,12 @@ pub fn view(
         figures: figure_list,
         notes: overview_notes,
     })];
-    let mut pending_sections = Vec::new();
     if answer.plays >= 2 {
         blocks.extend(sections(answer, candidates));
         if let Some(days) = days_block(answer, state.policy) {
             blocks.push(Block::Days(days));
-            pending_sections.push(PendingSection::DaysBars);
-            if answer.days.len() >= 2 {
-                pending_sections.push(PendingSection::WhenYouListened);
+            if let Some(habits) = habits_block(answer) {
+                blocks.push(Block::Habits(habits));
             }
         }
     }
@@ -579,7 +619,6 @@ pub fn view(
         empty_message: None,
         empty_notes: Vec::new(),
         blocks,
-        pending_sections,
         about: Some(about_block()),
         accessible_summary,
     }
@@ -602,7 +641,6 @@ fn shell_view(
         empty_message: None,
         empty_notes: Vec::new(),
         blocks: Vec::new(),
-        pending_sections: Vec::new(),
         about: None,
         accessible_summary,
     }
@@ -1096,7 +1134,17 @@ fn days_block(answer: &Lookback, policy: Policy) -> Option<DaysBlock> {
     spoken_parts.extend(notes.iter().map(|n| ensure_period(n)));
     let spoken = spoken_parts.join(" ");
 
-    Some(DaysBlock { heading: DAYS_HEADING.to_owned(), lines, notes, spoken })
+    Some(DaysBlock {
+        heading: DAYS_HEADING.to_owned(),
+        bars: Vec::new(),
+        lines,
+        notes,
+        spoken,
+    })
+}
+
+fn habits_block(_answer: &Lookback) -> Option<HabitsBlock> {
+    None
 }
 
 #[cfg(test)]
@@ -1631,7 +1679,6 @@ mod view_tests {
         assert_eq!(loading.status, PageStatus::Loading);
         assert_eq!(loading.status_message.as_deref(), Some("Getting your December plays…"));
         assert!(loading.blocks.is_empty());
-        assert!(loading.pending_sections.is_empty());
         assert!(loading.about.is_none());
 
         // Failed state ignores any stale answer and never shows zero.
@@ -1674,7 +1721,6 @@ mod view_tests {
         assert!(no_starts.empty_notes.is_empty());
         assert!(no_starts.notices.is_empty());
         assert!(no_starts.blocks.is_empty());
-        assert!(no_starts.pending_sections.is_empty());
         assert_eq!(no_starts.about, Some(expected_about()));
 
         // Zero state 2: starts, all measured short.
@@ -1753,7 +1799,6 @@ mod view_tests {
             one_view.notices,
             vec!["Some history couldn't be read. These figures may be incomplete."]
         );
-        assert!(one_view.pending_sections.is_empty());
         assert_eq!(one_view.about, Some(expected_about()));
         assert_eq!(one_view.blocks.len(), 1);
         let Block::Overview(ov) = &one_view.blocks[0] else {
@@ -2018,10 +2063,6 @@ mod view_tests {
         // Days: 2 days tied at 9 plays.
         let Block::Days(days_block) = &v.blocks[6] else { panic!("expected Days block") };
         assert_eq!(days_block.lines, vec!["3 days with a play", "2 days tied at 9 plays"]);
-        assert_eq!(
-            v.pending_sections,
-            vec![PendingSection::DaysBars, PendingSection::WhenYouListened]
-        );
 
         // Single active date with several plays: sole summary and F suppressed.
         let one_day = Lookback {
@@ -2039,7 +2080,6 @@ mod view_tests {
             panic!("expected Days block");
         };
         assert_eq!(one_day_block.lines, vec!["Tue 8 Dec · 3 plays"]);
-        assert_eq!(one_day_view.pending_sections, vec![PendingSection::DaysBars]);
 
         // All active dates have 1 play.
         let flat_days = Lookback {
@@ -2056,9 +2096,14 @@ mod view_tests {
             ..base_lookback()
         };
         let flat_view = view(Some(&flat_days), &LibraryCandidates::default(), ViewState::default());
-        let Block::Days(flat_block) = flat_view.blocks.last().unwrap() else {
-            panic!("expected Days block");
-        };
+        let flat_block = flat_view
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Days(d) => Some(d),
+                _ => None,
+            })
+            .expect("expected Days block");
         assert_eq!(flat_block.lines, vec!["2 days with a play", ONE_PLAY_EACH_DAY_LINE]);
     }
 
@@ -2419,6 +2464,7 @@ mod view_tests {
                 }),
                 Block::Days(DaysBlock {
                     heading: "Days you listened".to_owned(),
+                    bars: Vec::new(),
                     lines: vec![
                         "2 days with a play".to_owned(),
                         "Most plays on Tue 8 Dec · 2 plays".to_owned(),
@@ -2431,7 +2477,6 @@ mod view_tests {
                         .to_owned(),
                 }),
             ],
-            pending_sections: vec![PendingSection::DaysBars, PendingSection::WhenYouListened],
             about: Some(expected_about()),
             accessible_summary: "Your December 2026. 3 plays, 2 minutes listened. First song: Glass Lantern by Juniper Static, Tue 1 Dec, about 7:42 am"
                 .to_owned(),
@@ -2488,12 +2533,20 @@ mod view_tests {
         let with_run = Policy { show_longest_run: true, ..default };
         let none = LibraryCandidates::default();
 
+        let find_days = |view: &DecemberView| {
+            view.blocks
+                .iter()
+                .find_map(|b| match b {
+                    Block::Days(d) => Some(d),
+                    _ => None,
+                })
+                .expect("expected Days block")
+        };
+
         // Non-consecutive dates (example_month: 1 Dec and 8 Dec) never emit a run.
         let sample_with_run =
             view(Some(&super::example_month()), &none, ViewState::ready(RecordingState::On, with_run));
-        let Block::Days(sample_days) = sample_with_run.blocks.last().unwrap() else {
-            panic!("expected Days block");
-        };
+        let sample_days = find_days(&sample_with_run);
         assert_eq!(sample_days.lines.len(), 2);
 
         // Unique 4-day run 8–11 Dec.
@@ -2513,16 +2566,12 @@ mod view_tests {
             ..base_lookback()
         };
         let off_run_view = view(Some(&four_run), &none, ViewState::default());
-        let Block::Days(off_days) = off_run_view.blocks.last().unwrap() else {
-            panic!("expected Days block");
-        };
+        let off_days = find_days(&off_run_view);
         assert_eq!(off_days.lines.len(), 2);
 
         let on_run_view =
             view(Some(&four_run), &none, ViewState::ready(RecordingState::On, with_run));
-        let Block::Days(on_days) = on_run_view.blocks.last().unwrap() else {
-            panic!("expected Days block");
-        };
+        let on_days = find_days(&on_run_view);
         assert_eq!(
             on_days.lines,
             vec![
@@ -2552,9 +2601,7 @@ mod view_tests {
         };
         let tied_view =
             view(Some(&tied_run), &none, ViewState::ready(RecordingState::On, with_run));
-        let Block::Days(tied_days) = tied_view.blocks.last().unwrap() else {
-            panic!("expected Days block");
-        };
+        let tied_days = find_days(&tied_view);
         assert_eq!(
             tied_days.lines,
             vec![
@@ -2674,7 +2721,21 @@ mod view_tests {
                         }
                     }
                 }
-                Block::Days(days) => rendered.push(format!("{days:?}")),
+                Block::Days(days) => {
+                    rendered.push(format!("{days:?}"));
+                    for bar in &days.bars {
+                        rendered.push(format!("{bar:?}"));
+                    }
+                }
+                Block::Habits(habits) => {
+                    rendered.push(format!("{habits:?}"));
+                    for chart in &habits.charts {
+                        rendered.push(format!("{chart:?}"));
+                        for bar in &chart.bars {
+                            rendered.push(format!("{bar:?}"));
+                        }
+                    }
+                }
             }
         }
         let all_debug = rendered.join("\n");

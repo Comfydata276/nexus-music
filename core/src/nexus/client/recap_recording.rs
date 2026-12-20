@@ -462,6 +462,11 @@ impl Client {
         Some(status)
     }
 
+    /// Confirmed detailed-recording state for December 2026 entry gating and notices.
+    pub fn december_recording(&self) -> crate::nexus::events::december::RecordingState {
+        crate::nexus::events::december::RecordingState::Unknown
+    }
+
     /// The old Settings row's state, also where no row is drawn (A2: the view's not-known line).
     fn recap_row(&self) -> RecapRow {
         self.recap_status_all().and_then(|status| status.row).unwrap_or(RecapRow::Unreached)

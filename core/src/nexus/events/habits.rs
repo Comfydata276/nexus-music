@@ -7,6 +7,13 @@ use serde::Serialize;
 use super::lookback::{CountRule, LocalDate, Lookback, Query, StatsData};
 use super::stats;
 
+/// Full bar height in shared chart steps; zero is reserved for no starts or plays.
+pub const HEIGHT_MAX: u8 = 64;
+
+pub(super) const WEEKDAY_NAMES: [&str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct Calendar<'a> {
     pub query: Query,
@@ -65,31 +72,50 @@ pub fn project(period: usize, data: &StatsData, calendar: Option<Calendar<'_>>) 
         charts.push(days);
     }
     charts.push(distribution("Song starts by hour", &answer.by_hour_plays, |hour| {
-        let start = clock(hour);
-        let label = format!("{start} to {}", clock((hour + 1) % 24));
-        (if hour % 6 == 0 { start } else { String::new() }, label)
+        let label = format!("{} to {}", clock(hour), clock((hour + 1) % 24));
+        (hour_tick(hour), label)
     }));
     if period >= 2 {
-        let names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
         charts.push(distribution("Song starts by weekday", &answer.by_weekday_plays, |index| {
-            let name = names[index];
-            (name[..3].to_owned(), name.to_owned())
+            (weekday_tick(index), WEEKDAY_NAMES[index].to_owned())
         }));
     }
     (charts, note)
 }
 
-fn clock(hour: usize) -> String {
+pub(super) fn clock(hour: usize) -> String {
     let number = (hour + 11) % 12 + 1;
     format!("{number} {}", if hour < 12 { "am" } else { "pm" })
 }
 
-fn height(count: u64, peak: u64) -> u8 {
+pub(super) fn hour_tick(hour: usize) -> String {
+    if hour % 6 == 0 { clock(hour) } else { String::new() }
+}
+
+pub(super) fn weekday_tick(index: usize) -> String {
+    WEEKDAY_NAMES[index][..3].to_owned()
+}
+
+pub(super) fn month_day_tick(day: NaiveDate, first: NaiveDate, last: NaiveDate) -> String {
+    if day == first
+        || day == last
+        || (matches!(day.day(), 8 | 15 | 22 | 29)
+            && (day - first).num_days() >= 4
+            && (last - day).num_days() >= 4)
+    {
+        day.day().to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub(super) fn height(count: u64, peak: u64) -> u8 {
     if count == 0 || peak == 0 {
         return 0;
     }
+    let scale = u128::from(HEIGHT_MAX);
     let peak = u128::from(peak);
-    ((u128::from(count) * 64 + peak / 2) / peak).clamp(1, 64) as u8
+    ((u128::from(count) * scale + peak / 2) / peak).clamp(1, scale) as u8
 }
 
 fn chart(title: &str, peak: u64) -> HabitChart {
@@ -189,12 +215,8 @@ fn daily(period: usize, answer: &Lookback, cal: Calendar<'_>) -> Option<HabitCha
         let count = days.next_if(|d| d.date.date() == day).map_or(0, |d| d.plays);
         let tick = if period == 1 {
             day.format("%a").to_string()
-        } else if day == first || day == last || (matches!(day.day(), 8 | 15 | 22 | 29)
-            && (day - first).num_days() >= 4 && (last - day).num_days() >= 4)
-        {
-            day.day().to_string()
         } else {
-            String::new()
+            month_day_tick(day, first, last)
         };
         let lead = if day == today { "Today, " } else { "" };
         result.bars.push(HabitBar {
