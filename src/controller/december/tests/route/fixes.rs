@@ -284,13 +284,15 @@ fn december_pointer_back_leaves_space_for_playback() {
         for button in [PointerEventButton::Left, PointerEventButton::Back] {
             painted(ctl, live);
             let at = last_text(win, "Back").center();
-            let position = LogicalPosition::new(at.x, at.y);
+            // Exercise the app's side-button handler in the panel margin,
+            // outside the header button's own pointer handler.
+            let position = LogicalPosition::new(if button == PointerEventButton::Back { 275. } else { at.x }, at.y);
             let window = ctl.ui.window();
             window.dispatch_event(WindowEvent::PointerMoved { position });
             window.dispatch_event(WindowEvent::PointerPressed { position, button });
             window.dispatch_event(WindowEvent::PointerReleased { position, button });
             win.settle();
-            assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+            assert_eq!(ctl.current_route(), Some(Route::Stats(2023)), "Back via {button:?}");
             let before = win.plays.get();
             win.key(" ");
             assert_eq!(win.plays.get(), before + 1, "Space after {button:?}");
