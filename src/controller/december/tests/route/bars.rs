@@ -368,12 +368,9 @@ fn shift_plot(plot: usize, offset: usize) {
             ctl.apply_page(ready_answer(reply), view.get_scroll_y());
             win.settle();
             assert_eq!(view.get_december().blocks.row_count(), expected);
-            let position = delegated(ui);
-            let reading = words(ui).contains(&labels[offset + 3]);
+            check(win, 3, &labels[offset + 3], 830.);
             win.key(Key::RightArrow);
             assert_eq!(sought.get(), 0, "shifted plot sent Right to the player");
-            assert_eq!(position, Some(3));
-            assert!(reading, "lost caption before Right");
             check(win, 4, &labels[offset + 4], 830.);
             win.key(Key::LeftArrow);
         }
@@ -415,6 +412,9 @@ fn shift_before_focused_song_uses_its_new_slot() {
             win.key(Key::Return);
             assert_eq!(activated.take(), Some((slot, 0)));
             assert_eq!(view.get_december().blocks.row_data(slot as usize).unwrap().rows, rows);
+            let focus = WindowInner::from_pub(ctl.ui.window()).focus_item.borrow().upgrade().unwrap();
+            let row = rect(&focus);
+            assert!(row.min_y() >= view.get_search_top() && row.max_y() <= 662., "rank offscreen: {row:?}");
         }
         let mut replaced = example(2);
         replaced.songs[0].key = "another".into();
