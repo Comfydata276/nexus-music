@@ -232,6 +232,19 @@ fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {
     PENDING.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+/// A caller waiting for `request`'s result, for the worker's tests: whether it was handed on
+/// within the time given.
+#[cfg(test)]
+pub(super) fn wait_for(request: u64) -> impl Fn(Duration) -> bool {
+    use nexus_core::nexus::{account::{AccountId, SessionId}, client::AppScope, proto::BackendId};
+    let scope = AppScope { generation: 1, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(7).unwrap(),
+        session: SessionId::new(3).unwrap(), restore: 0, life: 1 };
+    let context = Context::from(AppSession { scope, offline: false, verified: true, checking: false });
+    let (done, result) = mpsc::channel();
+    pending().insert(request, Pending { context, done, answer: None, sharing: None, lookup: None, stats: None });
+    move |within| result.recv_timeout(within).is_ok()
+}
+
 pub(super) fn stats_attempt(request: u64) -> Option<Attempt> {
     pending().get(&request)?.stats.clone()
 }

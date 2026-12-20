@@ -461,6 +461,12 @@ struct Batch {
     recap_choice: Option<RecapChoiceView>,
     /// H1: the question about a held history, and how it just ended.
     held: (Option<HeldStatus>, Option<&'static str>),
+    /// QUIT-HOLD: whether what the recap row or the held question show changed in this step
+    /// (`queue_batch`), or is shown for a start: only then does the list wait on the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    recap_changed: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    held_changed: bool,
     cause: Cause,
     /// The step's number: the worker is given the lists in this order (read by its test).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -470,7 +476,8 @@ struct Batch {
 #[cfg(test)]
 impl Batch {
     fn of(epoch: u64, dos: Vec<Do>, cause: Cause) -> Batch {
-        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, recap_choice: None, held: (None, None), cause, made: 0 }
+        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, recap_choice: None, held: (None, None),
+            recap_changed: false, held_changed: false, cause, made: 0 }
     }
 }
 
@@ -588,7 +595,10 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
         return;
     }
     machine.made += 1;
-    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, recap_choice, held, cause, made: machine.made }));
+    send_job(Job::Batch(Batch {
+        epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, recap_choice, held, recap_changed, held_changed, cause,
+        made: machine.made,
+    }));
 }
 
 /// Offline mode switched by the person (before anything else is done for it when it goes on,
@@ -1306,19 +1316,28 @@ fn perform_line(epoch: u64, effect: LineEffect) {
         LineEffect::Fetch { scope, fetch, kind, cursor } => {
             crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
         }
-        LineEffect::Show { status, words } if crate::link::enabled() => {
-            let notice = if status.needs_attention() { words } else { "" };
-            on_window(epoch, move || {
-                crate::controller::with(|ctl| {
-                    ctl.ui.global::<ui::Settings>().set_nexus_live(notice.into());
-                    ctl.link_account();
-                    ctl.link_host_line_status(status);
-                });
-            });
-        }
+        LineEffect::Show { status, words } if crate::link::enabled() => show_line(epoch, status, words),
         _ => {}
     }
 }
+
+/// The line's status, as Settings and one-host linking show it (on the window's thread).
+fn show_line(epoch: u64, status: core::LineStatus, words: &'static str) {
+    let notice = if status.needs_attention() { words } else { "" };
+    on_window(epoch, move || {
+        #[cfg(test)]
+        LINE_SHOWN.fetch_add(1, Ordering::SeqCst);
+        crate::controller::with(|ctl| {
+            ctl.ui.global::<ui::Settings>().set_nexus_live(notice.into());
+            ctl.link_account();
+            ctl.link_host_line_status(status);
+        });
+    });
+}
+
+/// How many times a line's status was put on the window (for the tests of QUIT-HOLD).
+#[cfg(test)]
+static LINE_SHOWN: AtomicU64 = AtomicU64::new(0);
 
 /// A keep or a forget did not hold (W7c item 2): the machine stops for the rest of this run,
 /// so that nothing it would ask or keep follows from a state that is not kept, and nothing
@@ -1424,6 +1443,8 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         let batch = Batch {
             epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, recap_choice,
             held: (machine.client.held_status(), machine.client.take_held_said()),
+            // A start shows both, as it always has.
+            recap_changed: true, held_changed: true,
             cause: Cause::Start, made: machine.made,
         };
         (batch, boot_offline)
@@ -2661,7 +2682,7 @@ mod tests {
     }
 
     // The caller holds the shared window loop or its exclusive guard.
-    fn reset_profile(name: &str) -> (std::path::PathBuf, config::Paths) {
+    pub(super) fn reset_profile(name: &str) -> (std::path::PathBuf, config::Paths) {
         *view() = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
         NOT_KEPT.store(false, Ordering::SeqCst);
         *legacy_now() = None;
@@ -3605,5 +3626,131 @@ mod tests {
         assert_eq!(CHECKED.lock().unwrap()[1..], [(5, 9, core::MusicCheckOutcome::Accepted)]);
         NOT_KEPT.store(false, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// QUIT-HOLD (the lead's ruling of 20 Dec 11:24): `nexus-effects` is one worker, taking the
+/// lists in order. On the Wine rig the window's thread froze for 2 s at a quit's hide, and the
+/// worker sat in a wait on the window for the list that showed the line `Away`, so the next
+/// list, the last save's ask, went out only after `quitting` had stopped everything. A list
+/// waits on the window only for what must be done there before anything after it (W7c MUST 2,
+/// item 11): keeps and forgets that touch it, the journal's writes, a hand-over, the sign-in
+/// screen, and a recap row or held question that changed. A line's status and an unchanged row
+/// are put on the window without waiting.
+#[cfg(test)]
+mod quit_hold_tests {
+    use super::*;
+    use crate::controller::test_loop::{self, Loop};
+
+    /// The window, parked: what the worker posts to it waits in `window.jobs` until the test
+    /// runs it, as a window thread frozen at a hide holds it.
+    fn parked(name: &str) -> (Loop, std::path::PathBuf, config::Paths) {
+        let window = test_loop::take();
+        let (dir, paths) = super::tests::reset_profile(name);
+        (window, dir, paths)
+    }
+
+    /// `batches` run in order on a worker of their own, as `nexus-effects` runs them: whether all
+    /// were done within `within`, the window parked meanwhile.
+    fn worker_runs(paths: &config::Paths, batches: Vec<Batch>, within: Duration) -> (bool, std::thread::JoinHandle<()>) {
+        let (done, finished) = mpsc::channel();
+        let paths = paths.clone();
+        let worker = std::thread::spawn(move || {
+            for batch in batches {
+                run(&paths, batch);
+            }
+            let _ = done.send(());
+        });
+        (finished.recv_timeout(within).is_ok(), worker)
+    }
+
+    fn ask(id: u64) -> Ask {
+        Ask { id, generation: 0, method: Method::Post, url: "https://nexus.example.org/nexus/api/queue-save".into(),
+            authorization: None, body: None, within_ms: 1_000, max_body: 1_024, app_request: None }
+    }
+
+    /// (i) A window frozen at a quit's hide holds up nothing the worker does off it: after the
+    /// list that shows the line `Away` (with the recap row and held question unchanged), the
+    /// next list's ask is dispatched and a result is handed on to its caller, all with the
+    /// window parked.
+    #[test]
+    fn a_parked_window_does_not_hold_up_an_ask_or_a_result_behind_the_lines_away() {
+        let (window, dir, paths) = parked("parked-away");
+        let epoch = epoch_now();
+        let mut away = Batch::of(epoch, Vec::new(), Cause::Other);
+        away.line = vec![LineEffect::Show { status: core::LineStatus::Away, words: "" }];
+        let (id, request) = (9_017, 9_018);
+        let delivered = app_calls::wait_for(request);
+        let next = Batch::of(epoch, vec![Do::Ask(ask(id)), Do::AppResult { request, result: core::AppResult::Stopped }], Cause::Other);
+        let (done, worker) = worker_runs(&paths, vec![away, next], Duration::from_secs(2));
+        let dispatched = machine().asks.remove(&id).is_some();
+        drop(window); // the window goes: anything still waiting on it gives up
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(done, "both lists were done with the window parked");
+        assert!(dispatched, "the ask was dispatched");
+        assert!(delivered(Duration::ZERO), "the result was handed on");
+    }
+
+    /// (ii) What must be done on the window before anything after it still waits for it, in
+    /// order (W7c MUST 2, item 11): a recap row or held question that changed (and a start's,
+    /// which shows both) holds the list until the window has run it.
+    #[test]
+    fn a_changed_recap_or_held_question_still_waits_on_the_window() {
+        for (recap_changed, held_changed) in [(true, false), (false, true), (true, true)] {
+            let (window, dir, paths) = parked("parked-changed");
+            let mut changed = Batch::of(epoch_now(), Vec::new(), Cause::Other);
+            (changed.recap_changed, changed.held_changed) = (recap_changed, held_changed);
+            let (done, worker) = worker_runs(&paths, vec![changed], Duration::from_millis(1_200));
+            assert!(!done, "the list waits on the window ({recap_changed}, {held_changed})");
+            let shown = window.jobs.recv_timeout(Duration::from_secs(1)).expect("the row and the question, posted");
+            shown();
+            worker.join().unwrap();
+            drop(window);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The rest of what waits on the window, as before: the journal's writes and the forgets
+        // that are settled there, a hand-over, the sign-in screen, the end of a session.
+        let source = include_str!("signin.rs");
+        let perform = &source[source.find("fn perform(paths").unwrap()..source.find("/// Runs `job` on the window's thread and waits").unwrap()];
+        for waits in ["on_window(epoch, || crate::journal::publish_account(None, false));", "on_window_settled(epoch, move || crate::controller::with(|ctl| ctl.forget_shared_queue(owner)))",
+            "on_window_settled(epoch, crate::diagnostics::forget_choice)", "do_journal(epoch, journal)", "on_window(epoch, move || hand_over(hand, &cause, sharing, recap));",
+            "on_window(epoch, move || show(shown));"] {
+            assert!(perform.contains(waits), "{waits}");
+        }
+        let journal = &source[source.find("fn do_journal(").unwrap()..];
+        assert!(journal[..journal.find("\n}\n").unwrap()].contains("let ran = on_window(epoch, move || {"));
+    }
+
+    /// (iii) The line's status is put on the window without the worker waiting for it, and only
+    /// if, when the window comes to it, the list's time has not passed: not after a new epoch
+    /// (signed out, a new start), and not once the app is quitting.
+    #[test]
+    fn the_lines_status_is_put_on_the_window_without_waiting_and_dropped_once_stale() {
+        let (window, dir, _paths) = parked("parked-show");
+        let shown = LINE_SHOWN.load(Ordering::SeqCst);
+        let epoch = epoch_now();
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            show_line(epoch, core::LineStatus::Away, "");
+            show_line(epoch, core::LineStatus::Ready, "");
+            let _ = done.send(());
+        });
+        let returned = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+        if let Ok(current) = window.jobs.recv_timeout(Duration::from_secs(1)) {
+            current();
+        }
+        machine().epoch += 1; // signed out, or started again, before the window came to the second
+        if let Ok(stale) = window.jobs.recv_timeout(Duration::from_secs(1)) {
+            stale();
+        }
+        drop(window);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(returned, "the worker did not wait for the window");
+        assert_eq!(LINE_SHOWN.load(Ordering::SeqCst), shown + 1, "the current one shown, the stale one dropped");
+        let source = include_str!("signin.rs");
+        let show = &source[source.find("fn show_line(").unwrap()..];
+        assert!(show[..show.find("\n}\n").unwrap()].contains("epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst)"), "dropped once quitting");
     }
 }
