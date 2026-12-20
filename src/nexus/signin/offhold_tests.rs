@@ -18,7 +18,7 @@ use super::tests::{profile, saved};
 use crate::journal::{self, ActionTime, StarAction};
 use crate::journal::tests::JournalProbe;
 use nexus_core::nexus::account::{Receipt, Reply, Stamp, StampTag};
-use nexus_core::nexus::events::{Stopped, recap};
+use nexus_core::nexus::events::{Kind, Sound, Stopped, recap};
 use nexus_core::nexus::proto::{BackendId, Version};
 
 const ORIGIN: &str = "https://nexus.example.org";
@@ -174,7 +174,13 @@ fn song(id: &str) -> crate::subsonic::Song {
     crate::subsonic::Song { id: id.into(), title: id.into(), duration: 200, ..Default::default() }
 }
 
-/// A start of `id`, heard for three seconds (a recap checkpoint's worth).
+/// A start of `id` with the sound its player gave, heard for three seconds.
+fn play_sounded(token: u64, id: &str, sound: Sound) {
+    journal::source(token, sound, true);
+    play(token, id);
+}
+
+/// A start of `id`, heard for three seconds (a recap checkpoint's worth); no sound given for it.
 fn play(token: u64, id: &str) {
     journal::started(token, &song(id), "", None, 0., 0., None);
     journal::sample(3., 3.);
@@ -186,7 +192,8 @@ fn act() {
         time.download(true, "downloaded-meanwhile");
     }
     if let Some(like) = StarAction::now() {
-        like.record("song", "liked-meanwhile", true, false);
+        // The window's key for a song (`StarAction::record`, core `LikeTarget::from_subsonic`).
+        like.record("id", "liked-meanwhile", true, false);
     }
 }
 
@@ -310,9 +317,13 @@ fn an_older_on_handed_on_after_an_off_does_not_lift_it_and_a_later_on_does() {
     assert_eq!(case.probe.kept(&case.root), (true, false), "on kept");
     journal::stop(Stopped::Next);
     play(4, "after-on");
+    act();
     journal::stop(Stopped::Stopped);
     case.probe.drain(&case.root);
     assert_eq!(case.probe.recap_songs(&case.root), ["before", "after-on"], "on again: the recap form");
+    let actions = serde_json::to_string(&case.probe.stored_actions(&case.root)).unwrap();
+    assert!(actions.contains("liked-meanwhile") && actions.contains("downloaded-meanwhile"),
+        "on again: the like and the download recorded (the off case's control): {actions}");
     journal::closing_turn();
 }
 
@@ -327,4 +338,136 @@ fn quit_with_an_off_not_yet_handed_on_records_nothing_in_the_recap_form() {
         assert_eq!(case.probe.recap_files(&case.root), case.before, "{way:?}: the play the quit stopped is not in the recap form");
         assert_eq!(case.probe.kept(&case.root), (false, true), "{way:?}: off kept for the next start");
     }
+}
+
+/// Off kept; a search begun, its results not yet in; then Switch on, answered on and kept by the
+/// journal. (The play before the off is still open: the probe's next writer, a new one at each
+/// drain, closes it in the recap form, as a restart would; it was played under the yes. So these
+/// cases look at the search's own rows, not at the recap journal's files.)
+fn a_search_begun_while_off_then_on(name: &str) -> Case {
+    let mut case = decided_off(Way::Press, name);
+    case.rig.let_all_go();
+    case.probe.drain(&case.root);
+    assert_eq!(case.probe.kept(&case.root), (false, true), "off kept");
+    case.rig.state(case.press.unwrap(), recap::Recording::Off);
+    journal::begin_search("copper rooms", true);
+    tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOn)));
+    let on = case.rig.pressed("on");
+    case.rig.state(on, recap::Recording::Accepted);
+    case.rig.let_all_go();
+    case.probe.drain(&case.root);
+    assert_eq!(case.probe.kept(&case.root), (true, false), "on kept before the search finished");
+    assert_eq!(case.probe.searches(&case.root), (Vec::new(), Vec::new()), "the search not yet written");
+    case
+}
+
+const SEARCHED: [&str; 2] = ["copper rooms in Library", "copper rooms in Requests"];
+
+/// A search begun while Off whose results come in after an On is kept: done while Off, it stays in
+/// the ordinary form (its words and time are the Off's), the library's row and the Requests one.
+#[test]
+fn a_search_begun_while_off_stays_ordinary_when_an_on_is_kept_before_its_results() {
+    let case = a_search_begun_while_off_then_on("offhold-search-results");
+    journal::search_results(journal::search_ticket("copper rooms"), 3, Some(1));
+    case.probe.drain(&case.root);
+    assert_eq!(case.probe.searches(&case.root), (SEARCHED.map(String::from).to_vec(), Vec::new()),
+        "the search begun while off: in the ordinary form, not the recap form");
+    journal::closing_turn();
+}
+
+/// The same search still waiting for its results at quit: the quit's flush keeps it ordinary.
+#[test]
+fn a_search_begun_while_off_stays_ordinary_when_quit_flushes_it_after_an_on() {
+    let case = a_search_begun_while_off_then_on("offhold-search-quit");
+    journal::closing_turn();
+    case.probe.drain(&case.root);
+    assert_eq!(case.probe.searches(&case.root), (SEARCHED.map(String::from).to_vec(), Vec::new()),
+        "the search flushed at quit: in the ordinary form, not the recap form");
+}
+
+/// A start offline where only the kept marker says Off (no decision of core's in this run): a
+/// search begun then, an On decided and kept before its results: ordinary.
+#[test]
+fn a_search_begun_offline_under_the_kept_off_stays_ordinary_when_an_on_is_kept_before_its_results() {
+    let (_one, dir, _paths) = profile("offhold-search-offline");
+    let root = dir.join("listening-journal");
+    let saved = saved();
+    let account = JournalAccount { backend_id: BackendId::from_hex(&saved.backend_id).unwrap(), account: saved.account };
+    let probe = JournalProbe::window(account, saved.life);
+    for (effect, decision) in journal::recap_decided(vec![RecapJournalDo::SwitchOff { account, life: saved.life }]) {
+        let _ = journal::handle_recap_decided(effect, decision, |_| {});
+    }
+    journal::closing_turn();
+    probe.drain(&root);
+    assert_eq!(probe.kept(&root), (false, true), "the last run: off kept");
+    probe.restart_offline(&root);
+    assert!(!journal::recording_recap(), "offline under the kept off: not recording the recap form");
+    journal::begin_search("copper rooms", true);
+    for (effect, decision) in journal::recap_decided(vec![RecapJournalDo::SwitchOn { account, life: saved.life }]) {
+        let _ = journal::handle_recap_decided(effect, decision, |_| {});
+    }
+    probe.drain(&root);
+    assert_eq!(probe.kept(&root), (true, false), "on kept before the search finished");
+    let on_kept = probe.recap_files(&root);
+    journal::search_results(journal::search_ticket("copper rooms"), 3, Some(1));
+    probe.drain(&root);
+    assert_eq!(probe.recap_files(&root), on_kept, "the search begun under the kept off: nothing in the recap form");
+    assert_eq!(probe.searches(&root), (SEARCHED.map(String::from).to_vec(), Vec::new()), "the search in the ordinary form");
+    journal::closing_turn();
+    drop(probe);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Captured while On and still queued for the writer when core decides Off, the off not yet
+/// handed on (nothing on disk says off): a stop, a start with its sound, three seconds heard, a
+/// download and a like. The capture's check cannot act (all of it was captured while on), nor the
+/// kept marker: this is the writer's own check of the hold.
+fn captured_while_on_then_off_decided(name: &str, sound: Option<Sound>) -> (Vec<Kind>, usize) {
+    let (_one, dir, _paths) = profile(name);
+    let root = dir.join("listening-journal");
+    let saved = saved();
+    let account = JournalAccount { backend_id: BackendId::from_hex(&saved.backend_id).unwrap(), account: saved.account };
+    let probe = JournalProbe::window(account, saved.life);
+    play_sounded(1, "before", Sound::Streamed);
+    probe.drain(&root);
+    assert_eq!(probe.recap_songs(&root), ["before"], "on: the recap form");
+    let before = probe.recap_files(&root);
+    journal::stop(Stopped::Next);
+    match sound {
+        Some(sound) => play_sounded(2, "queued", sound),
+        None => play(2, "queued"),
+    }
+    act();
+    assert_eq!(journal::recap_decided(vec![RecapJournalDo::SwitchOff { account, life: saved.life }]).len(), 1);
+    probe.drain(&root);
+    assert_eq!(probe.kept(&root), (true, false), "the off not handed on: the switch still kept");
+    assert_eq!(probe.recap_files(&root), before, "queued while on, written after core's off: nothing more in the recap form");
+    let rows = probe.ordinary_rows(&root);
+    journal::closing_turn();
+    probe.drain(&root);
+    assert_eq!(probe.recap_files(&root), before, "nor at quit");
+    drop(probe);
+    let _ = std::fs::remove_dir_all(&dir);
+    rows
+}
+
+fn starts(rows: &[Kind]) -> Vec<(String, Sound)> {
+    rows.iter().filter_map(|row| match row {
+        Kind::Start { song_id, sound, .. } => Some((song_id.clone(), *sound)),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn what_was_queued_while_on_when_core_decides_off_is_written_in_the_ordinary_form() {
+    let (rows, skipped) = captured_while_on_then_off_decided("offhold-writer-guard", Some(Sound::KeptCopy));
+    assert_eq!((starts(&rows), skipped), (vec![("queued".to_owned(), Sound::KeptCopy)], 0), "the start in the ordinary form");
+}
+
+/// The same with no sound given for the start (the window captures it as unknown while on, as the
+/// recap form allows): the ordinary form needs one, so it reads back with the ordinary capture's.
+#[test]
+fn a_start_queued_while_on_without_its_sound_reads_back_from_the_ordinary_form() {
+    let (rows, skipped) = captured_while_on_then_off_decided("offhold-unsounded", None);
+    assert_eq!((starts(&rows), skipped), (vec![("queued".to_owned(), Sound::Streamed)], 0), "the start read back from the ordinary form");
 }

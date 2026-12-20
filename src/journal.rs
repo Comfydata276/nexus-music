@@ -1120,6 +1120,44 @@ pub(crate) mod tests {
                 })).collect()
         }
 
+        /// Every row of the ordinary journal, read back as the reader reads it, and the lines it
+        /// could not read.
+        pub(crate) fn ordinary_rows(&self, root: &Path) -> (Vec<Kind>, usize) {
+            let directory = writer::JournalDirectory::new(root, self.scope.account);
+            let (mut rows, mut skipped) = (Vec::new(), 0);
+            for number in directory.numbers().unwrap() {
+                let file = directory.read(number).unwrap().1.unwrap();
+                skipped += file.skipped_lines;
+                rows.extend(file.events.into_iter().map(|row| row.record().kind().clone()));
+            }
+            (rows, skipped)
+        }
+
+        /// The searches kept, as "words in where": in the ordinary form, then in the recap form.
+        pub(crate) fn searches(&self, root: &Path) -> (Vec<String>, Vec<String>) {
+            fn search(kind: &Kind) -> Option<String> {
+                match kind {
+                    Kind::Search { words, where_, .. } => Some(format!("{words} in {where_:?}")),
+                    _ => None,
+                }
+            }
+            let ordinary = self.ordinary_rows(root).0.iter().filter_map(search).collect();
+            let directory = writer::recap_lane::directory(root, self.scope.account);
+            let recap = directory.numbers().unwrap().into_iter()
+                .flat_map(|number| writer::recap_lane::read(&directory, number).unwrap().1.unwrap().rows)
+                .filter_map(|row| row.ordinary().and_then(|placed| search(placed.record().kind())))
+                .collect();
+            (ordinary, recap)
+        }
+
+        /// A new run of the app, offline: no off held in memory, the account published by what
+        /// is kept (as `publish_account` with `kept_recap_switch`), no server answer to confirm.
+        pub(crate) fn restart_offline(&self, root: &Path) {
+            *off_hold() = OffHold::new();
+            change_scope(None, Stopped::Unknown, false);
+            change_scope(Some(self.scope), Stopped::Stopped, writer::recap_lane::has_switch(root, self.scope));
+        }
+
         /// Whether the next start would record in the recap form by what is kept, and whether
         /// the off marker is kept.
         pub(crate) fn kept(&self, root: &Path) -> (bool, bool) {
