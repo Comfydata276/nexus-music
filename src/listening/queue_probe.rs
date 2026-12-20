@@ -54,15 +54,15 @@ impl Probe {
             chrono::DateTime::from_naive_utc_and_offset(now.naive_utc(), chrono::FixedOffset::east_opt(seconds).unwrap())
         });
         let reject = self.reject.clone();
-        self.initial_first = self.window.open(period, access, Vec::new(), clock, move |paint| {
+        self.initial_first = self.window.open(period, access.access, Vec::new(), clock, move |paint| {
             let accepted = if reject.swap(false, SeqCst) {
                 with_other_offset(|| paint.accept())
             } else { paint.accept() };
             if !accepted { return; }
             if paint.page.stats.is_empty() {
-                let _ = loading.send((paint.period, paint.page.filters));
+                let _ = loading.send((period, paint.page.filters));
             } else {
-                let shown = (paint.period, paint.page.stats.len(), !paint.page.stats_note.is_empty());
+                let shown = (period, paint.page.stats.len(), !paint.page.stats_note.is_empty());
                 let Some(previous) = previous.upgrade() else { return };
                 *previous.lock().unwrap() = Some(paint);
                 let _ = send.send(shown);

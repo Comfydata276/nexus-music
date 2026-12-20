@@ -260,26 +260,26 @@ pub(crate) fn revoke_stats(matches: impl Fn(&Attempt) -> bool) {
 }
 
 impl Pending {
-    fn waiting(&self, client: &super::Client) -> bool {
+    fn waiting(&self, machine: &super::Machine) -> bool {
         self.lookup.as_ref().is_none_or(|lookup| !lookup.stopped())
             && (self.sharing.is_none() || (permitted(self.sharing.as_ref())
-                && client.app_session().is_some_and(|session| session.scope == self.context.scope())
-                && client.line_supported()))
-            && self.stats.as_ref().is_none_or(|attempt| attempt.permit(super::stats_access(client), None))
+                && machine.client.app_session().is_some_and(|session| session.scope == self.context.scope())
+                && machine.client.line_supported()))
+            && self.stats.as_ref().is_none_or(|attempt| attempt.permit(super::read_access(machine), None))
     }
 }
 
-pub(super) fn waiting(request: u64, client: &super::Client) -> bool {
-    pending().get(&request).is_some_and(|task| task.waiting(client))
+pub(super) fn waiting(request: u64, machine: &super::Machine) -> bool {
+    pending().get(&request).is_some_and(|task| task.waiting(machine))
 }
 
 // MACHINE → PENDING → stats owner. Pending cannot disappear between the
 // final registration check and the claim. Drop both inner locks before write.
-pub(super) fn grant(request: u64, client: &mut super::Client, ask: u64, now: u64) -> bool {
+pub(super) fn grant(request: u64, machine: &mut super::Machine, ask: u64, now: u64) -> bool {
     let pending = pending();
     let Some(task) = pending.get(&request) else { return false };
-    task.waiting(client) && client.grant_ask(ask, now)
-        && task.stats.as_ref().is_none_or(|attempt| attempt.permit(super::stats_access(client), Some(ask)))
+    task.waiting(machine) && machine.client.grant_ask(ask, now)
+        && task.stats.as_ref().is_none_or(|attempt| attempt.permit(super::read_access(machine), Some(ask)))
 }
 
 fn permitted(sharing: Option<&Arc<AtomicBool>>) -> bool {

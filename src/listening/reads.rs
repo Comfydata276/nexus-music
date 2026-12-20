@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use nexus_core::nexus::client::AppScope;
-use nexus_core::nexus::events::{STATS_PATH, stats, read_queue::{Access, Call, Effects, ReadQueue, Status, Version, Want}};
+use nexus_core::nexus::events::{STATS_PATH, december, stats, read_queue::{Access, Call, Data, Effects, ReadQueue, Status, Version, Want}};
 use nexus_core::nexus::requests::TransportError;
 use crate::app_nexus_calls::{self as calls, JournalAccount, StatsResult};
 use crate::local_time::Here;
@@ -34,8 +34,33 @@ fn account(access: Access) -> JournalAccount {
     JournalAccount { backend_id: scope.backend, account: scope.account }
 }
 
+// One sample under the session lock, also used at the actual write.
+#[derive(Clone, Copy)]
+pub(crate) struct Live {
+    pub access: Access,
+    pub recording: december::RecordingState,
+    pub december_epoch: u64,
+}
+
+impl Live {
+    pub(super) fn entry(self, now: &chrono::DateTime<Here>) -> december::EntryDecision {
+        let a = self.access;
+        december::entry(now, december::EntrySession {
+            signed_in: true, verified: a.session.verified, offline: a.session.offline,
+            stats_lookback: a.overview && a.lookback,
+        }, if a.held { december::HistoryState::Held } else { december::HistoryState::Open },
+        self.recording, december::Policy::default())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Stats(usize),
+    December { scope: AppScope, epoch: u64 },
+}
+
 struct Screen {
-    period: usize,
+    destination: Destination,
     first: Option<(AppScope, u64)>,
     account: JournalAccount,
     active: AtomicBool,
@@ -55,14 +80,22 @@ impl Screen {
         accepted != 0 && accepted == self.paint.load(SeqCst)
     }
 
-    fn fresh(&self, access: Option<Access>) -> Option<Want> {
+    fn fresh(&self, access: Option<Live>) -> Option<Want> {
         self.fresh_at(access, (self.clock)())
     }
 
-    fn fresh_at(&self, access: Option<Access>, now: chrono::DateTime<Here>) -> Option<Want> {
-        let access = access.filter(|a| account(*a) == self.account)?;
-        let span = stats::span(self.period, &now);
-        let fresh = access.stats(self.period, &now, span);
+    fn fresh_at(&self, access: Option<Live>, now: chrono::DateTime<Here>) -> Option<Want> {
+        let live = access.filter(|l| account(l.access) == self.account)?;
+        let a = live.access;
+        let fresh = match self.destination {
+            Destination::Stats(period) => a.stats(period, &now, stats::span(period, &now)),
+            Destination::December { scope, epoch } => {
+                if a.session.scope != scope || live.december_epoch != epoch
+                    || !matches!(live.entry(&now), december::EntryDecision::Shown(_)) { return None; }
+                let offset = (now.offset().local_minus_utc() / 60) as i16;
+                a.december(december::query(offset), &now)
+            }
+        };
         // The acquire against leave is the route half of the grant. A tap
         // cannot wait behind a slow transport or a busy reducer.
         self.active.load(SeqCst).then_some(fresh).flatten()
@@ -82,7 +115,7 @@ struct State {
 }
 
 impl State {
-    fn fresh(&self, access: Option<Access>) -> Option<Want> {
+    fn fresh(&self, access: Option<Live>) -> Option<Want> {
         self.screen.as_ref()?.fresh(access)
     }
 }
@@ -106,6 +139,7 @@ impl Window {
     }
 
     pub fn remember(&mut self, paint: &Paint) {
+        if matches!(paint.screen.destination, Destination::December { .. }) { return; }
         self.first = paint.displayed.as_ref().map(|read| read.key.scope()).zip(paint.first_ms);
     }
 
@@ -119,6 +153,20 @@ impl Window {
 
     pub fn open(&mut self, period: usize, access: Access, playlists: Vec<Playlist>, clock: Clock,
         deliver: impl Fn(Paint) + Send + Sync + 'static) -> Option<u64> {
+        self.select(Destination::Stats(period), access, playlists, clock, deliver);
+        self.first.map(|(_, ms)| ms)
+    }
+
+    // The entry and navigation are wired separately.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_december(&mut self, live: Live, playlists: Vec<Playlist>, clock: Clock,
+        deliver: impl Fn(Paint) + Send + Sync + 'static) {
+        let destination = Destination::December { scope: live.access.session.scope, epoch: live.december_epoch };
+        self.select(destination, live.access, playlists, clock, deliver);
+    }
+
+    fn select(&mut self, destination: Destination, access: Access, playlists: Vec<Playlist>, clock: Clock,
+        deliver: impl Fn(Paint) + Send + Sync + 'static) {
         let key = account(access);
         let takeover = self.current.as_ref().is_none_or(|(owner, _)| owner.account != key);
         if takeover {
@@ -136,7 +184,7 @@ impl Window {
         self.first = self.first.filter(|(scope, _)| *scope == access.session.scope);
         let screen = Arc::new(Screen {
             first: self.first, accepted: AtomicU64::new(0),
-            account: key, period, active: AtomicBool::new(true), paint: AtomicU64::new(0),
+            account: key, destination, active: AtomicBool::new(true), paint: AtomicU64::new(0),
             #[cfg(test)]
             projections: AtomicU64::new(0),
             candidates: AtomicU64::new(0), clock, deliver: Arc::new(deliver),
@@ -151,7 +199,6 @@ impl Window {
             let next = state.queue.generation() + 1;
             if takeover { state.queue.restore(next, fresh) } else { state.queue.select(next, fresh) }
         }));
-        self.first.map(|(_, ms)| ms)
     }
 
     pub fn close(&mut self, hide: bool) {
@@ -171,7 +218,7 @@ impl Window {
 
     pub fn matches(&self, period: usize, access: Access) -> bool {
         self.current.as_ref().is_some_and(|(_, screen)| {
-            screen.active.load(SeqCst) && screen.period == period && screen.account == account(access)
+            screen.active.load(SeqCst) && screen.destination == Destination::Stats(period) && screen.account == account(access)
         })
     }
 
@@ -213,7 +260,6 @@ pub(super) struct Paint {
     candidates: u64,
     pub displayed: Option<super::Displayed>,
     first_ms: Option<u64>,
-    pub period: usize,
     pub page: crate::pages::PageData,
     library: Option<u64>,
 }
@@ -238,7 +284,7 @@ impl Paint {
 }
 
 impl Owner {
-    fn step(self: &Arc<Self>, update: impl FnOnce(&mut State, Option<Access>) -> Effects) {
+    fn step(self: &Arc<Self>, update: impl FnOnce(&mut State, Option<Live>) -> Effects) {
         crate::nexus::with_stats_access(|access| {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             let effects = update(&mut state, access);
@@ -289,24 +335,46 @@ impl Owner {
                         || screen.candidates.load(SeqCst) != candidates { return; }
                     // Use the same local date that validated the complete selection.
                     let now = (screen.clock)();
-                    if crate::nexus::with_stats_access(|access| screen.fresh_at(access, now)) != key { return; }
-                    let library = crate::search::numbered().map(|(number, _)| number);
-                    let words = match status {
-                        Status::Cleared | Status::Loading => stats::CHECKING,
-                        Status::Error(words) => words,
-                        _ => "",
-                    };
-                    let displayed = key.map(|key| super::Displayed::new(key, now.date_naive(), data));
-                    let input = displayed.as_ref().and_then(super::Displayed::input);
-                    let period = screen.period;
-                    let first_ms = match &input {
-                        Some(input) => input.data.first_ms(),
-                        None => screen.first.filter(|(scope, _)| Some(*scope) == key.map(Want::scope)).map(|(_, ms)| ms),
+                    let live = crate::nexus::with_stats_access(|live| live);
+                    if screen.fresh_at(live, now) != key { return; }
+                    let index = crate::search::numbered();
+                    let library = index.as_ref().map(|(number, _)| *number);
+                    let (displayed, first_ms, page) = match screen.destination {
+                        Destination::December { .. } => {
+                            let (Some(key), Some(live)) = (key, live) else { return };
+                            let phase = match status {
+                                Status::Loading => december::ViewPhase::Loading,
+                                Status::Ready => december::ViewPhase::Ready,
+                                _ => december::ViewPhase::Failed,
+                            };
+                            let answer = match &data {
+                                Some(Data::December(answer)) if status == Status::Ready => Some(answer.as_ref()),
+                                _ => None,
+                            };
+                            let state = december::ViewState { phase, recording: live.recording, policy: Default::default() };
+                            let page = crate::pages::december::project(answer, state,
+                                index.as_ref().map(|(_, index)| &index.library), &playlists);
+                            (Some(super::Displayed::new(key, now.date_naive(), None)), None, page)
+                        }
+                        Destination::Stats(period) => {
+                            let words = match status {
+                                Status::Cleared | Status::Loading => stats::CHECKING,
+                                Status::Error(words) => words,
+                                _ => "",
+                            };
+                            let displayed = key.map(|key| super::Displayed::new(key, now.date_naive(), data));
+                            let input = displayed.as_ref().and_then(super::Displayed::input);
+                            let first_ms = match &input {
+                                Some(input) => input.data.first_ms(),
+                                None => screen.first.filter(|(scope, _)| Some(*scope) == key.map(Want::scope)).map(|(_, ms)| ms),
+                            };
+                            let page = crate::pages::stats_page(period, first_ms, words, input, &playlists);
+                            (displayed, first_ms, page)
+                        }
                     };
                     #[cfg(test)]
                     screen.projections.fetch_add(1, SeqCst);
-                    let page = crate::pages::stats_page(period, first_ms, words, input, &playlists);
-                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, first_ms, period, page, library };
+                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, first_ms, page, library };
                     if paint.current() { (screen.deliver)(paint); }
                 });
             }
@@ -344,7 +412,7 @@ impl Attempt {
     pub fn withdrawn(&self) -> bool { self.withdrawn.load(SeqCst) }
     pub fn withdraw(&self) { self.withdrawn.store(true, SeqCst); }
 
-    pub fn permit(&self, access: Option<Access>, claim: Option<u64>) -> bool {
+    pub fn permit(&self, access: Option<Live>, claim: Option<u64>) -> bool {
         if self.withdrawn() { return false; }
         if self.granted_ask.get().is_some() { return claim.is_none(); }
         let mut state = self.owner.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -429,13 +497,5 @@ impl Window {
         let state = owner.state.lock().unwrap();
         assert!(Arc::ptr_eq(state.screen.as_ref().unwrap(), current), "newest chip selected");
         (state.prepared, current.projections.load(SeqCst))
-    }
-}
-
-// Red checkpoint: the existing parent is the only selection available.
-impl Window {
-    pub fn open_december(&mut self, access: Access, playlists: Vec<Playlist>, clock: Clock,
-        deliver: impl Fn(Paint) + Send + Sync + 'static) {
-        self.open(stats::ALL, access, playlists, clock, deliver);
     }
 }

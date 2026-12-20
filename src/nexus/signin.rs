@@ -59,7 +59,8 @@ use crate::ui;
 
 mod app_calls;
 pub(crate) use app_calls::{lyrics_enabled, lookup_lyrics, revoke_stats};
-use nexus_core::nexus::events::read_queue::Access;
+use nexus_core::nexus::events::{december::RecordingState, read_queue::Access};
+use crate::listening::reads::Live;
 #[cfg(test)]
 pub(crate) use app_calls::post_stats;
 pub(super) mod held;
@@ -111,11 +112,13 @@ struct Machine {
     recap: Option<RecapStatus>,
     /// A2: core's view at a server that takes choices, as the last list carried it.
     recap_choice: Option<RecapChoiceView>,
+    // Even if recording is back on by the next grant, the old visit ended at Off.
+    december_epoch: u64,
     held: Option<HeldStatus>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, held: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, december_epoch: 0, held: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -225,20 +228,22 @@ pub(super) fn sharing_line_place(scope: core::AppScope) -> Option<nexus_core::ne
 
 // At grant the live machine can be ahead of the published window context.
 // Never re-enter MACHINE through calls::current while holding it.
-fn stats_access(client: &Client) -> Option<Access> {
+fn read_access(machine: &Machine) -> Option<Live> {
+    let client = &machine.client;
     if QUITTING.load(Ordering::SeqCst) || NOT_KEPT.load(Ordering::SeqCst) { return None; }
     let mut session = client.app_session()?;
     if !app_calls::published(session) { return None; }
     session.offline |= OFFLINE.load(Ordering::SeqCst);
-    Some(Access {
+    let access = Access {
         session, held: client.held_status().is_some(),
         overview: client.stats_overview_supported(), lookback: client.stats_lookback_supported(),
-    })
+    };
+    Some(Live { access, recording: client.december_recording(), december_epoch: machine.december_epoch })
 }
 
-pub(crate) fn with_stats_access<T>(check: impl FnOnce(Option<Access>) -> T) -> T {
+pub(crate) fn with_stats_access<T>(check: impl FnOnce(Option<Live>) -> T) -> T {
     let machine = machine();
-    check(stats_access(&machine.client))
+    check(read_access(&machine))
 }
 
 pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
@@ -589,6 +594,12 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     let held = (machine.client.held_status(), machine.client.take_held_said());
     let held_changed = held.0 != machine.held || held.1.is_some();
     machine.held = held.0.clone();
+    if (recap_changed || session_changed || held_changed || answered_hello)
+        && (machine.client.december_recording() != RecordingState::On || machine.held.is_some()
+            || session.is_none_or(|s| !s.verified || s.offline)
+            || !machine.client.stats_overview_supported() || !machine.client.stats_lookback_supported()) {
+        machine.december_epoch += 1;
+    }
     if !gives_a_list(update.things.is_empty() && update.effects.is_empty() && recap.is_empty(),
         answered_hello, session_changed || recap_changed || held_changed)
     {
@@ -2250,7 +2261,7 @@ fn registered(id: u64, app_request: Option<u64>) -> bool {
     let machine = machine();
     !QUITTING.load(Ordering::SeqCst)
         && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
-            && app_calls::waiting(request, &machine.client))
+            && app_calls::waiting(request, &machine))
         && machine.client.knows_ask(id)
 }
 
@@ -2274,7 +2285,7 @@ fn grant_then(id: u64, app_request: Option<u64>, url: &str, write: &mut dyn FnMu
     sample_boundaries(&mut machine, now);
     let allowed = !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
         && match app_request {
-            Some(request) => app_calls::grant(request, &mut machine.client, id, now),
+            Some(request) => app_calls::grant(request, &mut machine, id, now),
             None => machine.client.grant_ask(id, now),
         };
     if allowed {
@@ -2709,7 +2720,7 @@ mod tests {
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
         assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
         let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
-            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, held: None };
+            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None, recap_choice: None, december_epoch: 0, held: None };
         let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
         let mut signed = saved();
         signed.notice = None;

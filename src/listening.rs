@@ -262,7 +262,7 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
     let view = ctl.ui.global::<ui::View>();
     view.set_error("".into());
     view.set_loading(false);
-    let access = crate::nexus::with_stats_access(|access| access);
+    let access = crate::nexus::with_stats_access(|live| live.map(|l| l.access));
     let status = match access {
         None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
         None => stats::SIGN_IN,
@@ -277,9 +277,9 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
                 return;
             }
             let first = READS.with_borrow_mut(|window| {
-                window.open(period, a, ctl.playlists.borrow().clone(), Arc::new(crate::local_time::now), |mut paint| {
+                window.open(period, a, ctl.playlists.borrow().clone(), Arc::new(crate::local_time::now), move |mut paint| {
                     post(move |ctl| {
-                        if ctl.current_route() != Some(Route::Stats(paint.period))
+                        if ctl.current_route() != Some(Route::Stats(period))
                             || !ctl.requests_window_visible() || !paint.accept() { return; }
                         let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
                         READS.with_borrow_mut(|window| window.remember(&paint));
@@ -320,7 +320,7 @@ pub(crate) fn calendar_changed(ctl: &Rc<Controller>) {
         if let Some(key) = DISPLAYED.with_borrow(|slot| slot.as_ref().map(|read| read.key)) {
             let now = crate::local_time::now();
             let span = stats::span(period, &now);
-            let fresh = crate::nexus::with_stats_access(|access| access?.stats(period, &now, span));
+            let fresh = crate::nexus::with_stats_access(|access| access?.access.stats(period, &now, span));
             if fresh != Some(key) {
                 READS.with_borrow(reads::Window::blanked);
                 DISPLAYED.set(None);
