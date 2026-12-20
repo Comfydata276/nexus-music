@@ -170,6 +170,41 @@ fn december_renders_core_states() {
 }
 
 #[test]
+fn december_announces_a_refresh_error_once_until_recovery() {
+    let _loop = crate::controller::test_loop::take();
+    let win = window(820., 560.);
+    let empty = lookback::tally(&[], core_page::query(600), None, 0, None);
+    let mut old = PageData::default();
+    for answer in [example(2), empty] {
+        let good = page(&answer);
+        let original = &good.december.as_ref().unwrap().view;
+        let first = draw(&win, &old, &good);
+        assert_eq!(first.announcement.as_str(), original.accessible_summary.as_str());
+
+        let mut failed = good.clone();
+        failed.december.as_mut().unwrap().view.notices.push(core_page::ERROR_MESSAGE.into());
+        let announced = draw(&win, &good, &failed);
+        assert_eq!(announced.announcement.as_str(), core_page::ERROR_MESSAGE);
+        let following = original.empty_message.as_deref().unwrap_or("First song");
+        assert!(words(&win).windows(2).any(|pair| pair[0] == core_page::ERROR_MESSAGE && pair[1] == following));
+
+        // Identical ticks leave the live region alone. A redraw with the
+        // same error and another notice must not announce the failure again.
+        let unchanged = draw(&win, &failed, &failed);
+        assert!(unchanged.notices == announced.notices);
+        assert_eq!(unchanged.announcement, announced.announcement);
+        let mut changed = failed.clone();
+        changed.december.as_mut().unwrap().view.notices.push(core_page::UNREADABLE_HISTORY_NOTICE.into());
+        assert!(draw(&win, &failed, &changed).announcement.is_empty());
+        assert!(draw(&win, &changed, &good).announcement.is_empty());
+        assert_eq!(draw(&win, &good, &failed).announcement.as_str(), core_page::ERROR_MESSAGE);
+        assert!(draw(&win, &failed, &good).announcement.is_empty());
+        old = good;
+    }
+    win.hide().unwrap();
+}
+
+#[test]
 fn december_places_recording_notices_before_the_result() {
     let _loop = crate::controller::test_loop::take();
     let win = window(820., 560.);

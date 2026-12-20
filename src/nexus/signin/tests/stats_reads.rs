@@ -802,6 +802,63 @@ mod december {
     }
 
     #[test]
+    fn december_unchanged_summary_clears_tick_failure_without_another_lookback() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            shown(&inbox, PageStatus::Loading);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            success(ask, who);
+            deliver(rig);
+            let original = shown(&inbox, PageStatus::Ready);
+            assert!(original.notices.is_empty());
+
+            page.tick();
+            let ask = next(rig, events::STATS_PATH);
+            grant(&ask).unwrap()();
+            respond(ask, 500, b"");
+            deliver(rig);
+            let failed = shown(&inbox, PageStatus::Ready);
+            assert!(failed.blocks == original.blocks);
+            assert_eq!(failed.notices, [december::ERROR_MESSAGE]);
+
+            page.tick();
+            summary(rig, who);
+            deliver(rig);
+            assert_eq!(page.counts().0, 4, "one lookback and three summaries");
+            assert_eq!(shown(&inbox, PageStatus::Ready), original);
+        });
+    }
+
+    #[test]
+    fn december_empty_refresh_failure_preserves_the_empty_message() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            shown(&inbox, PageStatus::Loading);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            let result = lookback::tally(&[], query(&ask), None, 0, None);
+            let body = account::encode(&account::Reply::Done { result, receipt: receipt(who) }).unwrap();
+            respond(ask, 200, body.bytes());
+            deliver(rig);
+            let mut expected = shown(&inbox, PageStatus::Empty);
+            assert_eq!(expected.empty_message.as_deref(), Some(december::EMPTY_NO_STARTS));
+            assert!(expected.blocks.is_empty() && expected.notices.is_empty());
+
+            page.refresh();
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            respond(ask, 500, b"");
+            deliver(rig);
+            expected.notices.push(december::ERROR_MESSAGE.into());
+            assert_eq!(shown(&inbox, PageStatus::Empty), expected);
+        });
+    }
+
+    #[test]
     fn december_switch_off_discards_figures_waiting_after_summary_failure() {
         exercise(|rig, page, who| {
             let inbox = page.december(OPEN);
