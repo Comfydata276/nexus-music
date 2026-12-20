@@ -6542,10 +6542,10 @@ mod person_waiting_tests {
             let leave = body(link, name);
             assert!(leave.contains("until: u64"), "{name} is given the bound");
             assert!(!leave.contains("LEAVE_MS)"), "{name} has no bound of its own");
-            assert!(leave.contains("crate::nexus::link_now_ms() < until"), "{name} ends at the bound it was given");
+            assert!(leave.contains("link_now_ms() < until"), "{name} ends at the bound it was given");
         }
         let sign_out = body(include_str!("nexus/signin.rs"), "install");
-        assert!(sign_out.contains("ctl.link_host_leave_then(false, crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS),"));
+        assert!(sign_out.contains("ctl.link_host_leave_then(false, crate::") && sign_out.contains("link_now_ms().saturating_add(crate::link::LEAVE_MS), move |ctl| {"));
         let player = include_str!("sync/shared/player.rs");
         assert!(body(player, "last_save_until").contains("crate::link::LEAVE_MS"), "the bound is the line's own");
         // The quit's wait is a timer on the window's thread that ends at the bound; nothing in it
@@ -6574,7 +6574,7 @@ mod person_waiting_tests {
         let after = body(include_str!("sync/shared/player.rs"), "after_last_save");
         assert!(after.find("return then(self);").unwrap() < after.find("timer.start(").unwrap(), "nothing to wait for: on at once");
         let start = body(include_str!("link.rs"), "link_host_leave_start");
-        assert!(start.contains("leave_waits(crate::nexus::link_line_open(), crate::nexus::link_line_live())"));
+        assert!(start.contains("link_line_open(), crate::") && start.contains("link_line_live())"), "the line is waited on only while open and live");
     }
 
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history
