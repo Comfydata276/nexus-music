@@ -272,3 +272,82 @@ fn december_song_body_selects_on_click_and_plays_once_on_double_click() {
         }
     });
 }
+
+#[test]
+fn december_pointer_back_leaves_space_for_playback() {
+    use slint::{LogicalPosition, platform::PointerEventButton};
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let view = ctl.ui.global::<ui::View>();
+        ctl.ui.global::<ui::App>().on_go_back(|| { crate::controller::with(|ctl| ctl.step(-1)); });
+        view.on_open_december(|| { crate::controller::with(listening::open_december); });
+        for button in [PointerEventButton::Left, PointerEventButton::Back] {
+            painted(ctl, live);
+            let at = last_text(win, "Back").center();
+            let position = LogicalPosition::new(at.x, at.y);
+            let window = ctl.ui.window();
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+            win.settle();
+            assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+            let before = win.plays.get();
+            win.key(" ");
+            assert_eq!(win.plays.get(), before + 1, "Space after {button:?}");
+            assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+        }
+    });
+}
+
+#[test]
+fn december_keyboard_back_allows_enter_to_reopen() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        ctl.ui.global::<ui::App>().on_go_back(|| { crate::controller::with(|ctl| ctl.step(-1)); });
+        ctl.ui.global::<ui::View>().on_open_december(|| { crate::controller::with(listening::open_december); });
+        painted(ctl, live);
+        ctl.ui.invoke_keys_to_window();
+        win.key(Key::Tab);
+        win.key(" ");
+        assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+        win.key(Key::Return);
+        assert_eq!(ctl.current_route(), Some(listening::december_route(live)));
+        assert_eq!(win.plays.get(), 0);
+    });
+}
+
+#[test]
+fn december_posted_offline_session_clears_before_next_turn() {
+    run(|win, mut live| {
+        painted(&win.ctl, live);
+        live.access.session.offline = true;
+        listening::TEST_DECEMBER.set(Some((live, noon())));
+        let posted = test_loop::single_reply(listening::session_changed);
+        assert!(listening::fixture_has_december());
+        posted();
+        cleared(&win.ctl);
+    });
+}
+
+#[test]
+fn december_hidden_then_restored_without_recording_stays_clear() {
+    run(|win, mut live| {
+        painted(&win.ctl, live);
+        listening::hide(&win.ctl);
+        assert!(win.ctl.ui.global::<ui::View>().get_december().title.is_empty());
+        assert!(!listening::fixture_has_december());
+        live.recording = RecordingState::Off;
+        listening::TEST_DECEMBER.set(Some((live, noon())));
+        listening::restore(&win.ctl);
+        cleared(&win.ctl);
+    });
+}
+
+#[test]
+fn december_leaving_the_account_forgets_the_visit() {
+    run(|win, live| {
+        painted(&win.ctl, live);
+        win.ctl.leave("");
+        cleared(&win.ctl);
+    });
+}

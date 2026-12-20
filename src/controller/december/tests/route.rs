@@ -164,6 +164,12 @@ fn december_opens_at_noon_and_rekeys_at_midnight() {
             assert_eq!(view.get_december_entry(), core_page::TITLE);
         }
         painted(ctl, live);
+        let offset = chrono::FixedOffset::east_opt(noon().offset().local_minus_utc() + 3600).unwrap();
+        let shifted = DateTime::<Here>::from_naive_utc_and_offset(noon().naive_utc(), offset);
+        assert_eq!(shifted.date_naive(), noon().date_naive());
+        listening::december_changed(ctl, Some(live), shifted);
+        assert_eq!(view.get_december().message, core_page::LOADING_MESSAGE, "old offset retained");
+        painted(ctl, live);
         listening::december_changed(ctl, Some(live), noon() + chrono::Duration::hours(12));
         assert_eq!(view.get_december().blocks.row_count(), 0, "previous day's figures");
         assert!(matches!(ctl.current_route(), Some(Route::December { .. })));
@@ -193,7 +199,9 @@ fn december_back_restores_chip_and_scroll() {
                 win.key(Key::LeftArrow);
                 ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Alt.into() });
             } else {
-                ctl.ui.global::<ui::App>().invoke_go_back();
+                ctl.ui.invoke_keys_to_window();
+                win.key(Key::Tab);
+                win.key(Key::Return);
             }
             assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
             win.settle();
