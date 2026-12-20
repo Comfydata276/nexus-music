@@ -1,5 +1,5 @@
 use super::*;
-use slint::private_unstable_api::re_exports::AccessibleStringProperty;
+use slint::private_unstable_api::re_exports::{AccessibleRole, AccessibleStringProperty};
 
 fn delegated(ui: &ui::MainWindow) -> Option<usize> {
     let item = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade()?;
@@ -18,6 +18,17 @@ fn tab_to_chart(win: &Shown) {
 fn check(win: &Shown, index: usize, caption: &str, right: f32) {
     let ui = &win.ctl.ui;
     assert_eq!(delegated(ui), Some(index), "spoken slot for {caption}");
+    let plot = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade().unwrap();
+    assert_eq!(plot.accessible_role(), AccessibleRole::List);
+    let mut child = plot.first_child();
+    let selected = loop {
+        let item = child.expect("no labelled child for the delegated index");
+        if item.is_accessible() && item.accessible_string_property(AccessibleStringProperty::ItemIndex)
+            .is_some_and(|s| s.parse::<usize>() == Ok(index)) { break item; }
+        child = item.next_sibling();
+    };
+    assert_eq!(selected.accessible_role(), AccessibleRole::ListItem);
+    assert_eq!(selected.accessible_string_property(AccessibleStringProperty::Label).unwrap(), caption);
     let top = ui.global::<ui::View>().get_search_top();
     let bottom = ui.window().size().height as f32 - 84.;
     let text = fixes::last_text(win, caption);
@@ -60,6 +71,18 @@ fn stats_without_month_links_reads_gaps_and_gives_the_queue_back_its_keys() {
                 win.key(key);
                 check(win, expected, captions[expected], right);
             }
+            // After the keyboard takes over, a movement within the same slot restores hover.
+            let at = charts::labels(ui).into_iter().find(|(name, r)| name == captions[1] && r.height() >= 64.).unwrap().1.center();
+            let point = |x| {
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(x, at.y) });
+                win.settle();
+            };
+            point(at.x);
+            check(win, 1, captions[1], right);
+            win.key(Key::LeftArrow);
+            check(win, 0, captions[0], right);
+            point(at.x + 1.);
+            check(win, 1, captions[1], right);
             assert_eq!(seeks.take(), 0);
             win.key(Key::F6);
             assert!(app.get_keys_in_queue());
@@ -86,11 +109,13 @@ fn december_one_tab_per_series_reads_the_same_caption_and_withdraws_it() {
             ui.global::<ui::App>().set_queue_over(width < 1100.);
             win.settle();
             tab_to_chart(win);
-            for start in [0, 31, 38] {
+            for (start, len) in [(0, 31), (31, 7), (38, 24)] {
                 if start != 0 { win.key(Key::Tab); }
                 check(win, 0, &labels[start], right);
                 win.key(Key::RightArrow);
                 check(win, 1, &labels[start + 1], right);
+                for _ in 1..len { win.key(Key::RightArrow); }
+                check(win, len - 1, &labels[start + len - 1], right);
             }
         }
         live.access.held = true;
@@ -98,6 +123,6 @@ fn december_one_tab_per_series_reads_the_same_caption_and_withdraws_it() {
         listening::held_is(ctl, true);
         assert!(delegated(ui).is_none());
         assert!(charts::labels(ui).iter().all(|(s, _)| !labels.contains(s)));
-        assert!(!words(ui).contains(&labels[39]));
+        assert!(!words(ui).contains(&labels[61]));
     });
 }
