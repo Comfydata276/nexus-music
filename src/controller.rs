@@ -3394,6 +3394,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.retire_december(None);
         self.set_december_entry(None, String::new());
         crate::listening::leave();
         self.clear_lyrics();

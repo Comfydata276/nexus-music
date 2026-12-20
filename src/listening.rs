@@ -163,8 +163,6 @@ pub(crate) fn recap_wanted(settings: bool, _december: bool, focused: bool) -> bo
 }
 
 fn entry(live: Option<reads::Live>, now: &Now) -> Option<(Route, String)> {
-    // Keep the route unreachable in production until the withdrawal hooks land.
-    if !cfg!(test) { return None; }
     let live = live?;
     let EntryDecision::Shown(entry) = live.entry(now) else { return None };
     let december::Destination::December2026 = entry.destination;
@@ -179,10 +177,31 @@ pub(crate) fn open_december(ctl: &Rc<Controller>) {
     }
 }
 
+pub(crate) fn recap_changed(ctl: &Rc<Controller>) {
+    let (live, now) = sample();
+    december_changed(ctl, live, now);
+    arm_midnight();
+}
+
+// Recheck even when no page reply will arrive. Drop both the rendered
+// content and the selection on this same UI turn, before returning to Stats.
 pub(crate) fn december_changed(ctl: &Rc<Controller>, live: Option<reads::Live>, now: Now) {
     let (route, label) = entry(live, &now).unzip();
+    if ctl.retire_december(route.as_ref()) {
+        leave();
+        if let Some(parent) = ctl.current_route() { ctl.show(parent, 0., false, None); }
+        return;
+    }
     if matches!(ctl.current_route(), Some(Route::Stats(_))) {
         ctl.set_december_entry(route, label.unwrap_or_default());
+    } else if let Some(live) = live && matches!(ctl.current_route(), Some(Route::December { .. })) {
+        let fresh = live.access.december(december::query((now.offset().local_minus_utc() / 60) as i16), &now);
+        if DISPLAYED.with_borrow(|d| d.as_ref().is_some_and(|d| Some(d.key) != fresh)) {
+            READS.with_borrow(reads::Window::blanked);
+            DISPLAYED.set(None);
+            loading(ctl);
+            READS.with_borrow(|w| w.check(None));
+        }
     }
 }
 
@@ -314,6 +333,7 @@ pub(crate) fn session_changed() {
             }
         }
         pane.set_can_delete(online().is_some());
+        recap_changed(ctl);
         if let Some(Route::Stats(period)) = ctl.current_route() {
             show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
         }
@@ -328,7 +348,10 @@ pub(crate) fn journal_taken(ctl: &Rc<Controller>, account: calls::JournalAccount
 
 /// H1: what core says of it. The page of figures says so, or reads them again.
 pub(crate) fn held_is(ctl: &Rc<Controller>, held: bool) {
-    if HELD.replace(held) != held && let Some(Route::Stats(period)) = ctl.current_route() {
+    if HELD.replace(held) == held { return; }
+    let previous = ctl.current_route();
+    recap_changed(ctl);
+    if let Some(Route::Stats(period)) = previous {
         show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
     }
 }
@@ -340,7 +363,10 @@ pub(crate) fn answer_held() {
 
 fn refresh_visible(ctl: &Rc<Controller>) {
     if !ctl.requests_window_visible() { return; }
-    if let Some(Route::Stats(period)) = ctl.current_route() {
+    if matches!(ctl.current_route(), Some(Route::December { .. })) {
+        recap_changed(ctl);
+        READS.with_borrow(|w| w.check(Some(false)));
+    } else if let Some(Route::Stats(period)) = ctl.current_route() {
         update(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), Some(false));
     }
 }
@@ -413,6 +439,10 @@ fn arm_midnight() {
 pub(crate) fn calendar_changed(ctl: &Rc<Controller>) {
     if !ctl.requests_window_visible() { return; }
     if HIDDEN.get() { return restore(ctl); }
+    recap_changed(ctl);
+    if matches!(ctl.current_route(), Some(Route::December { .. })) {
+        READS.with_borrow(|w| w.check(None));
+    }
     if let Some(Route::Stats(period)) = ctl.current_route() {
         // Invalidate already painted figures synchronously. A visible idle
         // page need not receive a reply (or a tick) at this boundary.
@@ -442,6 +472,8 @@ pub(crate) fn hide(ctl: &Rc<Controller>) {
     DISPLAYED.set(None);
     MIDNIGHT.with(slint::Timer::stop);
     READS.with_borrow_mut(|window| window.close(true));
+    ctl.clear_december();
+    ctl.set_december_entry(None, String::new());
     if let Some(Route::Stats(period)) = ctl.current_route() {
         let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
         ctl.render_stats(period, scroll, None, stats::CHECKING, None);
@@ -568,6 +600,7 @@ fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
                     if let Some(Route::Stats(period)) = ctl.current_route() {
                         show(ctl, period, 0.0, false);
                     }
+                    recap_changed(ctl);
                     ctl.toast(stats::DELETED);
                     if sheet {
                         dismiss(&ctl.ui);

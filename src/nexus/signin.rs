@@ -1961,6 +1961,7 @@ pub(crate) fn put_recap_choice(ui: &ui::MainWindow, view: Option<&RecapChoiceVie
     choice.set_comparisons_shown(shown.comparisons_shown);
     choice.set_comparisons_in(shown.comparisons_in);
     choice.set_comparisons_row(shown.comparisons_row.into());
+    crate::controller::with(crate::listening::recap_changed);
 }
 
 fn show_recap(status: Option<RecapStatus>, choice: Option<RecapChoiceView>) {

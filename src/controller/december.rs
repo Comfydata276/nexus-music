@@ -23,6 +23,27 @@ impl Controller {
         }
     }
 
+    /// Remove obsolete visits even from Forward. An active visit always has
+    /// its parent immediately before it, including after a row was opened.
+    pub(crate) fn retire_december(&self, keep: Option<&Route>) -> bool {
+        let mut nav = self.nav.borrow_mut();
+        let retain = |r: &Route| !matches!(r, Route::December { .. }) || Some(r) == keep;
+        let removed = nav.history.get(nav.index).is_some_and(|h| !retain(&h.route));
+        let index = nav.history.iter().take(nav.index + 1).filter(|h| retain(&h.route)).count();
+        let len = nav.history.len();
+        nav.history.retain(|h| retain(&h.route));
+        if nav.history.len() == len { return false; }
+        nav.index = index.saturating_sub(1);
+        nav.returning = None;
+        self.ui.global::<ui::View>().set_december_returning(false);
+        let app = self.ui.global::<ui::App>();
+        app.set_can_go_back(nav.index > 0);
+        app.set_can_go_forward(nav.index + 1 < nav.history.len());
+        drop(nav);
+        if removed { self.clear_december(); }
+        removed
+    }
+
     pub(super) fn december_activate(self: &Rc<Self>, slot: i32, row: i32) {
         use TargetKind::*;
         if !crate::listening::december_current(self) { return; }
