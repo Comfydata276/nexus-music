@@ -97,3 +97,28 @@ impl Probe {
     pub fn restore(&mut self) { self.open(self.period); }
     pub fn leave(&mut self) { self.window.close(false); }
 }
+
+// Hold delivery until the test plays the event loop, including the final
+// freshness check. The request, worker and projection are unchanged.
+pub(crate) struct Delivery(reads::Paint);
+impl Delivery {
+    pub fn accept(&self) -> bool { self.0.accept() }
+    pub fn view(&self) -> Option<&events::december::DecemberView> {
+        self.0.page.december.as_ref().map(|content| &content.view)
+    }
+}
+
+impl Probe {
+    pub fn december(&mut self, when: &str) -> mpsc::Receiver<Delivery> {
+        let (send, received) = mpsc::channel();
+        let time = chrono::DateTime::parse_from_rfc3339(when).unwrap();
+        let now = chrono::DateTime::from_naive_utc_and_offset(time.naive_utc(), *time.offset());
+        let access = crate::nexus::with_stats_access(|access| access.unwrap());
+        self.window.open_december(access, Vec::new(), Arc::new(move || now), move |paint| {
+            let _ = send.send(Delivery(paint));
+        });
+        received
+    }
+
+    pub fn refresh(&self) { self.window.check(Some(true)); }
+}

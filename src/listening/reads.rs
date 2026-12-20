@@ -431,3 +431,11 @@ impl Window {
         (state.prepared, current.projections.load(SeqCst))
     }
 }
+
+// Red checkpoint: the existing parent is the only selection available.
+impl Window {
+    pub fn open_december(&mut self, access: Access, playlists: Vec<Playlist>, clock: Clock,
+        deliver: impl Fn(Paint) + Send + Sync + 'static) {
+        self.open(stats::ALL, access, playlists, clock, deliver);
+    }
+}

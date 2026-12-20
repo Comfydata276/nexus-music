@@ -526,3 +526,217 @@ fn match_published_artist(disk: bool) {
     *WORKER.lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+mod december {
+    use super::*;
+    use crate::listening::queue_probe::Delivery;
+    use events::{december::{self, PageStatus, RecordingState}, recap};
+
+    const OPEN: &str = "2027-01-02T12:00:00+10:00";
+
+    fn choice(rig: &CallsRig, who: core::AppScope, recording: recap::Recording) {
+        let ask = rig.take().0.into_iter().find(|a| a.url.ends_with(recap::CHOICE_PATH)).expect("choice");
+        let result = recap::RecapState { version: 0, account_full: false, recording, in_comparisons: true };
+        let body = account::encode(&account::Reply::Done { result, receipt: receipt(who) }).unwrap();
+        respond(ask, 200, body.bytes());
+    }
+
+    fn exercise(test: impl FnOnce(&CallsRig, &mut Probe, core::AppScope)) {
+        let (_one, dir, _) = profile("december");
+        let rig = CallsRig::offering(&[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY,
+            recap::CAPABILITY, recap::NOTICE_CAPABILITY, recap::CHOICE_CAPABILITY]);
+        let session = machine().client.app_session().unwrap();
+        app_calls::publish_for_stats_test(Some(session));
+        tell(Happened::Recap(RecapInput::Enable));
+        choice(&rig, session.scope, recap::Recording::On);
+        assert_eq!(machine().client.december_recording(), RecordingState::On);
+        let mut page = Probe::new();
+        test(&rig, &mut page, session.scope);
+        page.leave();
+        app_calls::publish_for_stats_test(None);
+        *WORKER.lock().unwrap() = None;
+        machine().client = Client::default();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn receive(inbox: &Receiver<Delivery>) -> Delivery {
+        inbox.recv_timeout(Duration::from_secs(5)).expect("page delivered")
+    }
+
+    fn shown(inbox: &Receiver<Delivery>, status: PageStatus) {
+        let paint = receive(inbox);
+        assert!(paint.accept());
+        let view = paint.view().expect("December projection");
+        assert_eq!(view.status, status);
+        if status == PageStatus::Ready { assert!(view.accessible_summary.contains("Lantern")); }
+        if status == PageStatus::Error { assert!(view.blocks.is_empty()); }
+    }
+
+    #[test]
+    fn december_posts_only_heard_query() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            assert_eq!(query(&ask), december::query(600), "fixed month and viewer offset");
+            assert_eq!(ask.body.as_ref().unwrap().expose().as_bytes(),
+                lookback::write_request(who.head(), december::query(600)).unwrap().bytes());
+            shown(&inbox, PageStatus::Loading);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::LeaveComparisons)));
+            assert!(machine().client.recap_choice().unwrap().working);
+            grant(&ask).expect("comparison keeps the write")();
+            success(ask, who);
+            deliver(rig);
+            shown(&inbox, PageStatus::Ready);
+            assert_eq!(page.counts().0, 2, "no separate first song");
+            page.tick();
+            summary(rig, who);
+            deliver(rig);
+            assert_eq!(page.counts(), (3, 2), "unchanged mark needs no projection");
+            page.candidates_changed();
+            shown(&inbox, PageStatus::Ready);
+            assert_eq!(page.counts().0, 3, "local projection");
+        });
+    }
+
+    #[test]
+    fn december_switch_off_blocks_grant() {
+        exercise(|rig, page, who| {
+            let _inbox = page.december(OPEN);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOff)));
+            assert_eq!(machine().client.december_recording(), RecordingState::SwitchingOff);
+            assert!(grant(&ask).is_none(), "off before first byte");
+            cancel_ask(ask.id, ask.app_request);
+            deliver(rig);
+            page.tick();
+            assert_eq!(page.counts().0, 2, "no restart while confirming");
+        });
+    }
+
+    #[test]
+    fn december_switch_off_discards_the_wire_and_waiting_paint() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            let wire = grant(&ask).unwrap();
+            let queued = receive(&inbox);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOff)));
+            assert!(!queued.accept(), "queued paint must sample live consent");
+            success(ask, who);
+            deliver(rig);
+            wire();
+            page.counts();
+            assert!(inbox.try_iter().all(|p| p.view().is_none()), "no December reply after off");
+            assert_eq!(page.counts().0, 2);
+        });
+    }
+
+    #[test]
+    fn december_off_then_on_does_not_revive_the_old_grant() {
+        exercise(|rig, page, who| {
+            let _inbox = page.december(OPEN);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOff)));
+            choice(rig, who, recap::Recording::Off);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOn)));
+            choice(rig, who, recap::Recording::On);
+            assert_eq!(machine().client.december_recording(), RecordingState::On);
+            assert!(grant(&ask).is_none(), "the old visit ended at Off");
+            cancel_ask(ask.id, ask.app_request);
+            deliver(rig);
+            page.tick();
+            assert_eq!(page.counts().0, 2, "must enter again");
+        });
+    }
+
+    #[test]
+    fn december_and_parent_share_one_slot_across_back_and_reopen() {
+        exercise(|rig, page, who| {
+            open(page, 0);
+            let parent = next(rig, events::STATS_PATH);
+            let wire = grant(&parent).unwrap();
+            let first = page.december(OPEN);
+            answer_summary(parent, who);
+            deliver(rig);
+            assert_eq!(page.counts().0, 1, "parent transport still owns the slot");
+            wire();
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            let end = grant(&ask).unwrap();
+            let stale = receive(&first);
+            open(page, 0);
+            let reopened = page.december(OPEN);
+            assert!(!stale.accept());
+            end();
+            assert_eq!(page.counts().0, 3, "December driver still owns the slot");
+            success(ask, who);
+            deliver(rig);
+            shown(&reopened, PageStatus::Loading);
+            assert!(first.try_recv().is_err(), "old December did not paint");
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            success(ask, who);
+            deliver(rig);
+            shown(&reopened, PageStatus::Ready);
+            assert_eq!(page.counts().0, 5);
+        });
+    }
+
+    #[test]
+    fn december_hidden_before_local_noon() {
+        exercise(|_, page, _| {
+            let _inbox = page.december("2027-01-02T11:59:59+10:00");
+            assert_eq!(page.counts().0, 0, "no summary before the entry opens");
+        });
+    }
+
+    #[test]
+    fn december_busy_once_then_rejects_bad_answers_and_recovers() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            let _loading = receive(&inbox);
+            summary(rig, who);
+            let busy = account::Reply::<lookback::Lookback>::Refused(account::Refusal::Busy { retry_after_seconds: None });
+            for _ in 0..2 {
+                let ask = next(rig, lookback::PATH);
+                grant(&ask).unwrap()();
+                respond(ask, busy.status(), account::encode(&busy).unwrap().bytes());
+                deliver(rig);
+            }
+            assert_eq!(page.counts().0, 3, "no fallback after two Busy answers");
+            shown(&inbox, PageStatus::Error);
+            for bad in ["rule", "day", "first", "receipt", "valid"] {
+                page.tick();
+                summary(rig, who);
+                let ask = next(rig, lookback::PATH);
+                grant(&ask).unwrap()();
+                let mut result = listening_answer(&ask);
+                let mut receipt = receipt(who);
+                let outside = lookback::LocalDate::from_ymd(2027, 1, 1).unwrap();
+                match bad {
+                    "rule" => result.rule = AllStarts,
+                    "day" => result.days[0].date = outside,
+                    "first" => result.first_play.as_mut().unwrap().local_date = outside,
+                    "receipt" => receipt.stamp.account = AccountId::new(8).unwrap(),
+                    _ => {}
+                }
+                let body = account::encode(&account::Reply::Done { result, receipt }).unwrap();
+                respond(ask, 200, body.bytes());
+                deliver(rig);
+                shown(&inbox, if bad == "valid" { PageStatus::Ready } else { PageStatus::Error });
+            }
+            page.refresh();
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            respond(ask, 500, b"");
+            deliver(rig);
+            shown(&inbox, PageStatus::Error);
+        });
+    }
+}
