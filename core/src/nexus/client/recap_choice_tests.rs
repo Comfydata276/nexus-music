@@ -205,6 +205,7 @@ fn an_answer_for_another_life_is_not_taken() {
     rig.reply(read, state_in(Recording::On, true, 2));
     assert_eq!(rig.choice().recording, None, "another life's state is not this one's");
     assert_eq!(recorded(&rig), false);
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::Unknown);
 }
 
 /// The lead's note of 19 Dec: a call the device refuses before any byte leaves (an app's own
@@ -493,6 +494,7 @@ fn ok_on_the_notice_sends_shown_and_the_answer_settles_it() {
         assert!(!answered(recording).choice().notice_wanted, "{recording:?}");
     }
     let mut rig = answered(Recording::NotTold);
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::NotAccepted);
     let view = rig.choice();
     assert!(view.notice_wanted && !view.working);
     assert_eq!((view.switch_on, view.comparisons), (Some(false), None), "nothing is recorded in the recap form yet");
@@ -500,11 +502,13 @@ fn ok_on_the_notice_sends_shown_and_the_answer_settles_it() {
     let (ok, choice) = sent(&out);
     assert_eq!(choice, "shown");
     assert!(rig.choice().notice_wanted && rig.choice().working, "on screen, saving, until the answer");
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::NotAccepted);
     let out = rig.happen(press(RecapPress::Ok));
     assert!(choices(&out).is_empty(), "one press at a time");
     rig.reply(ok, state(Recording::On));
     let view = rig.choice();
     assert_eq!((view.notice_wanted, view.working, recorded(&rig), view.line), (false, false, true, None));
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::On);
 }
 
 /// The lead's ruling on the words (19 Dec): while the notice is wanted nothing is recorded in the
@@ -605,19 +609,24 @@ fn a_press_with_no_connection_fails_at_once() {
 fn the_switch_sends_off_and_on_and_shows_only_the_answer() {
     let mut rig = answered(Recording::Accepted);
     assert_eq!(rig.choice().switch_on, Some(true));
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::On);
     let (off, choice) = sent(&rig.happen(press(RecapPress::SwitchOff)));
     assert_eq!(choice, "off");
     assert_eq!(rig.choice().switch_on, Some(true), "not the press");
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::SwitchingOff);
     rig.reply(off, state(Recording::Off));
     assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(false), false));
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::Off);
     let out = rig.happen(press(RecapPress::SwitchOff));
     assert!(choices(&out).is_empty(), "already off");
 
     let (on, choice) = sent(&rig.happen(press(RecapPress::SwitchOn)));
     assert_eq!(choice, "on");
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::Off);
     rig.fail(on, How::Connect);
     let view = rig.choice();
     assert_eq!((view.switch_on, view.line, view.working), (Some(false), Some(words::RECAP_NOT_SAVED), false), "put back, with the line");
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::Off);
 
     // The next press clears the line; its answer is what shows.
     rig.confirm = false;
@@ -630,8 +639,10 @@ fn the_switch_sends_off_and_on_and_shows_only_the_answer() {
     }
     let (on, _) = sent(&rig.happen(press(RecapPress::SwitchOn)));
     assert_eq!(rig.choice().line, None);
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::Off);
     rig.reply(on, state(Recording::On));
     assert_eq!((rig.choice().switch_on, recorded(&rig)), (Some(true), true));
+    assert_eq!(rig.client.december_recording(), ev::december::RecordingState::On);
 }
 
 /// Point 5: a read asked before a press is answered after it is not taken (it would show the
@@ -1277,4 +1288,162 @@ fn december_recording_tracks_pre_a2_notice_acceptance() {
     old.happen(Happened::Recap(RecapInput::Enable));
     old.reply(ask_to(&start, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS]));
     assert_eq!(old.client.december_recording(), RecordingState::Unknown);
+}
+
+#[test]
+fn december_recording_stays_switching_off_if_choices_disappear_after_cut_write() {
+    use chrono::DateTime;
+    use ev::december::{
+        self, EntryDecision, EntrySession, HistoryState, Policy, RecordingState,
+    };
+
+    let open_at = DateTime::parse_from_rfc3339("2027-01-05T09:00:00+10:00").unwrap();
+    let allow_off = Policy { show_when_recording_off: true, ..Policy::default() };
+    let notice_only_hello = || {
+        hello_from(
+            backend(),
+            &[
+                proto::HAS_ACCOUNTS,
+                ev::recap::CAPABILITY,
+                ev::recap::NOTICE_CAPABILITY,
+                ev::lookback::CAPABILITY,
+            ],
+        )
+    };
+
+    // Accepted caches notice version 4; SwitchOff reply is lost (How::Cut), and the recheck
+    // returns notice + lookback without recap_choice_1.
+    let mut rig = answered(Recording::Accepted);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    let out = rig.fail(off, How::Cut);
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(hello, notice_only_hello());
+
+    // Before the notice reply: must stay SwitchingOff (never On from cached version 4) and
+    // keep the December entry hidden even when show_when_recording_off is enabled.
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    assert_eq!(
+        december::entry(
+            &open_at,
+            EntrySession::eligible(),
+            HistoryState::Open,
+            rig.client.december_recording(),
+            allow_off,
+        ),
+        EntryDecision::Hidden { next_boundary_ms: None }
+    );
+
+    // The legacy notice reply does not consume confirming; stays SwitchingOff and hidden.
+    let notice = ask_to(&out, ev::recap::NOTICE_PATH).id;
+    rig.reply(notice, recap_notice(4, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    assert_eq!(
+        december::entry(
+            &open_at,
+            EntrySession::eligible(),
+            HistoryState::Open,
+            rig.client.december_recording(),
+            allow_off,
+        ),
+        EntryDecision::Hidden { next_boundary_ms: None }
+    );
+
+    // When choices return on a subsequent check, the confirming choice read settles Off.
+    let out = rig.happen(Happened::TransportChanged);
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(hello, choice_hello());
+    let read = read_of(&out);
+    rig.reply(read, state(Recording::Off));
+    assert_eq!(rig.client.december_recording(), RecordingState::Off);
+
+    // Sibling recovery: when choices return and the server still says Accepted, resolves to On.
+    let mut rig = answered(Recording::Accepted);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    let out = rig.fail(off, How::Cut);
+    let out = rig.reply(ask_to(&out, proto::HELLO).id, notice_only_hello());
+    rig.reply(ask_to(&out, ev::recap::NOTICE_PATH).id, recap_notice(4, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    let out = rig.happen(Happened::TransportChanged);
+    let out = rig.reply(ask_to(&out, proto::HELLO).id, choice_hello());
+    rig.reply(read_of(&out), state(Recording::Accepted));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+}
+
+#[test]
+fn december_recording_resets_to_unknown_on_account_change_from_accepted() {
+    use ev::december::RecordingState;
+
+    let mut rig = answered(Recording::Accepted);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+
+    rig.happen(Happened::Pressed(Press::SignOut));
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+
+    let other = AccountId::new(ACCOUNT + 1).unwrap();
+    let mut out = rig.happen(Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")));
+    if let Some(hello) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+        out = rig.reply(hello, choice_hello());
+    }
+    let ask = ask_to(&out, account::SIGN_IN).id;
+    let out = rig.reply(
+        ask,
+        done(
+            SignedIn {
+                session: Session::from_bytes([0x6f; 32]),
+                session_id: SessionId::new(SESSION_ID + 1).unwrap(),
+                sign_out: SignOutNote {
+                    session: SessionId::new(SESSION_ID + 1).unwrap(),
+                    secret: SignOutSecret::from_bytes([0x51; 32]),
+                },
+                person: Person {
+                    id: other,
+                    revision: 1,
+                    email: Email::new("bo@example.org").unwrap(),
+                    name: Name::new("Bo").unwrap(),
+                    admin: false,
+                },
+                device: DeviceId::new(3).unwrap(),
+                restore: 1,
+                music: MusicLoginResult::Login(login(4)),
+                notice: Notice::recording_at(3),
+            },
+            receipt_full(backend(), other, 1, 1, 4),
+        ),
+    );
+    // Before the second account's choice read answers: must be Unknown, never the old On.
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+    let read = read_of(&out);
+    rig.reply(
+        read,
+        done(
+            RecapState {
+                version: 0,
+                account_full: false,
+                recording: Recording::NotTold,
+                in_comparisons: true,
+            },
+            receipt_full(backend(), other, 1, 1, 4),
+        ),
+    );
+    assert_eq!(rig.client.december_recording(), RecordingState::NotAccepted);
+}
+
+#[test]
+fn december_recording_keeps_on_when_ordinary_refresh_fails_unlike_first_read() {
+    use ev::december::RecordingState;
+
+    // Failed first read stays Unknown.
+    let (mut first, read) = choosing();
+    first.fail(read, How::Connect);
+    assert_eq!(first.client.december_recording(), RecordingState::Unknown);
+
+    // Failed ordinary refresh after confirmed On keeps On.
+    let mut rig = answered(Recording::On);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    let out = later(&mut rig, 20_000, Happened::Recap(RecapInput::Wanted));
+    let refresh = read_of(&out);
+    rig.fail(refresh, How::Connect);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
 }
