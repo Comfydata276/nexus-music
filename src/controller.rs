@@ -3635,8 +3635,11 @@ impl Controller {
             let at = nav.index;
             nav.history[at].scroll = scroll;
             nav.index = target as usize;
-            nav.returning = (delta < 0 && matches!(nav.history[at].route, Route::December { .. })
-                && matches!(nav.history[nav.index].route, Route::Stats(_))).then_some(nav.history[nav.index].scroll);
+            let destination = &nav.history[nav.index];
+            let parent = delta < 0 && matches!(nav.history[at].route, Route::December { .. })
+                && matches!(destination.route, Route::Stats(_));
+            nav.returning = (parent || matches!(destination.route, Route::December { .. }))
+                .then_some(destination.scroll);
             let entry = &nav.history[nav.index];
             (entry.route.clone(), entry.scroll)
         };
@@ -4253,8 +4256,11 @@ impl Controller {
             }
         };
         let mut scroll = scroll;
-        if !crate::listening::checking_stats(&data) && let Some(saved) = self.nav.borrow_mut().returning.take() {
-            if view.get_december_returning() && scroll == 0. && !data.stats.is_empty() { scroll = saved; }
+        if !crate::listening::checking_stats(&data) && !december::loading(&data)
+            && let Some(saved) = self.nav.borrow_mut().returning.take() {
+            if view.get_december_returning() && scroll == 0. && (!data.stats.is_empty() || data.december.is_some()) {
+                scroll = saved;
+            }
             view.set_december_returning(false);
         }
         // When every item retains its slot, keep the live viewport and the

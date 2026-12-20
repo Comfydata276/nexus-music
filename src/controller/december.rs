@@ -75,6 +75,11 @@ impl Controller {
     }
 }
 
+pub(super) fn loading(data: &crate::pages::PageData) -> bool {
+    data.december.as_ref().is_some_and(|page|
+        page.view.status == nexus_core::nexus::events::december::PageStatus::Loading)
+}
+
 fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
 }
