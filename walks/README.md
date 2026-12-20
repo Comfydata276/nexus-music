@@ -121,6 +121,9 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   backend stopped ends in "couldn't reach"; then the front is frozen (`docker pause`), so the
   next press's check hangs and its Accept is held; Later is pressed at once. With everything
   back for 30 s, the server's record must still say no notice accepted.
+  A server that takes recap choices (A2, the line's since 20 Dec) never offers C53's notice. It
+  shows "Your yearly recap", which has no Accept. There R1 to R3 say NOT RUN and give that reason;
+  they have no verdict until the set is written again for A2's notice.
 
 - **deeds** (Windows only; C61): Delete history with the right password while the answers
   around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
@@ -335,6 +338,11 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
   finds the window by its class (Wine names it after the exe: `app.exe`), never by its title,
   and a resize is checked afterwards (a size that did not take is said, never a picture at the
   wrong size).
+- **The sign-in form's presses can miss.** Now and then the app starts without its own title bar
+  and draws its content 30 px lower. The kit measures that offset only from the side bar's
+  "Nexus Music", which the sign-in form lacks, so a copy reused across starts can keep an old
+  offset. Its clicks then miss the form's fields, and nothing is sent. Not fixed here. A sign-in
+  that stalls says which case it was (below).
 
 - **Every quit time measured on this rig carries 2 s that real Windows does not have** (O6, 21 Dec
   2026). In one-host mode the quit hides the window (`link_host_leave_then`, inside the close
@@ -355,6 +363,38 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
 
 After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
 `evidence/windows/`.
+
+## The notices after a first sign-in (Windows)
+
+A fresh account meets up to two notices over the library, one after the other in the same box:
+first "What your Nexus server records" (OK, always pressed), then the yearly recap notice. At a
+server that takes recap choices (A2, since 20 Dec) that is "Your yearly recap", with Read what is
+recorded, Switch off and OK. At an older server it is C53's "What this server records", with Later
+and Accept. `Windows.sign_in(recap=...)` and `accept_notice(recap)` answer the recap notice
+(KIT-RECAP-WIN, O6, 21 Dec):
+
+| `recap` | A2's notice | C53's notice |
+|---|---|---|
+| `accept` (the default) | OK: recording on, as the server's default | Accept |
+| `off` | Switch off | put off (Escape, its Later) |
+| `later` | closed with Escape: nothing sent, back at the next start | put off (Escape, its Later) |
+| `leave` (the `recap` set) | left open, and taken as signed in | left open, and taken as signed in |
+
+- **The default is OK.** It is what a person who just wants to listen presses, and it leaves the
+  account as the kit's Accept did before A2: recording on, the notice never back. The checks after
+  sign-in were written against that state.
+- In the linking sets the PC signs in first, so the phone never meets the notice. The phone
+  kit's own default (Later, or Back on A2's notice) presses nothing because its old Accept
+  silently accepted for the walk. That reason does not apply to the PC, whose Accept was the
+  intended default.
+- With `later` or `leave` the notice is back at the next start in that home. `start(keep_home=True)`
+  takes it as drawn, and the caller answers it.
+- A notice still open 20 s after the kit's press is the kit's failure: "the yearly recap notice
+  (A2) was still open 20 s after OK".
+- A sign-in that never reaches the library says which case it was:
+  - a notice still open over the library (which one, and the kit's answer);
+  - the sign-in form still on screen (the presses missed, with the offset used);
+  - neither: the library was never drawn.
 
 ## Jams: `walks/jam/run`
 

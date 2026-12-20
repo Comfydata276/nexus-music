@@ -217,6 +217,12 @@ class Windows:
                 raise WindowsError("the Windows copy exited at start: " + self.crash())
             if self.words("Sign in") or self.words("Albums"):
                 return
+            # A2: started again in a kept home whose account was never told (the notice closed
+            # or left open in an earlier run): the yearly recap notice is over the library and
+            # dims it. The window has drawn; the caller answers the notice. (A new home has no
+            # session, so a fresh start is not read for it.)
+            if keep_home and self.choice_open():
+                return
             time.sleep(1)
         raise WindowsError("the Windows copy's window did not draw in 90 s")
 
@@ -433,12 +439,14 @@ class Windows:
     # -- signing in -----------------------------------------------------------------------
     def sign_in(self, who="wren", recap="accept"):
         """Fills the sign-in form (its fields sit at fixed places in the fixed window) and
-        returns when the library's page is drawn. `recap`: "accept" presses the recap notice's
-        Accept as it comes; "leave" leaves it open (the recap set), and the notice itself is
-        then taken as signed in."""
+        returns when the library's page is drawn. `recap`, how the yearly recap notice is
+        answered as it comes (see `accept_notice`): "accept" (the default) as a person who just
+        wants to listen does: Accept on C53's notice, OK on A2's; "off" Switch off on A2's;
+        "later" puts it off (Escape: nothing sent); "leave" leaves it open (the recap set), and
+        the notice itself is then taken as signed in."""
         person = PEOPLE[who]
         self.accept_notice(recap)
-        if self.words("Albums") or (recap == "leave" and self.recap_open()):
+        if self.words("Albums") or (recap == "leave" and (self.recap_open() or self.choice_open())):
             return
         if not wait_for(lambda: self.words("Sign in to Nexus Music"), 20):
             raise WindowsError("no sign-in form: " + self.text()[:200])
@@ -451,25 +459,34 @@ class Windows:
 
         def signed():
             self.accept_notice(recap)
-            return self.words("Albums") or (recap == "leave" and self.recap_open())
+            return self.words("Albums") or (recap == "leave" and (self.recap_open() or self.choice_open()))
         if not wait_for(signed, 60, 1):
-            raise WindowsError("sign-in did not reach the library: " + self.text()[:200])
+            raise WindowsError("sign-in did not reach the library: " + self.stalled(recap))
         for _ in range(2):
             time.sleep(.5)
             self.accept_notice(recap)
 
     def accept_notice(self, recap="accept"):
-        """The notice of what the Nexus server records, after a first sign-in: its OK. With
-        `recap` "leave", the recap notice ("What this server records") is left open."""
-        # Two notices come after a first sign-in, one after the other: "What your Nexus server
-        # records" (OK) and "What this server records" (Later / Accept). While either is open
-        # the window takes no shortcuts.
+        """The notice of what the Nexus server records, after a first sign-in: its OK. Then the
+        yearly recap notice, as `recap` says: "accept" presses C53's Accept or A2's OK; "off"
+        presses A2's Switch off; "later" puts either off (Escape: C53's Later, A2's close, both
+        sending nothing); "leave" leaves either open. True if a notice was answered."""
+        # Up to two notices come after a first sign-in, one at a time in the same box (ui/app.slint,
+        # `notice-on`): first "What your Nexus server records" (OK), then the yearly recap notice:
+        # C53's "What this server records" (Later / Accept) at a server that does not take recap
+        # choices, A2's "Your yearly recap" (Read what is recorded / Switch off / OK) at one that
+        # does. While either is open the window takes no shortcuts.
         lines = self.ocr()
         title = self.words("server records", lines=lines)
         if not title:
-            return False
+            return self.answer_choice(recap, lines)
         if recap == "leave" and not self.words("Your Nexus server records", lines=lines):
             return False
+        if recap in ("later", "off") and not self.words("Your Nexus server records", lines=lines):
+            # C53's notice has no Switch off: put off, so nothing is accepted.
+            self.key("Escape", "the recap notice (C53): put off (Escape, its Later)")
+            time.sleep(.8)
+            return True
         # The box is centred in the window (its middle at x 575), 520 px wide, or 680 when it
         # offers Later; its main button sits at its right, 46 px below its last line of words
         # (tesseract seldom reads the word on the coloured button itself).
@@ -483,6 +500,66 @@ class Windows:
         self.click((right - 60, last + 46), "the notice's main button")
         time.sleep(.8)
         return True
+
+    # -- A2's yearly recap notice -------------------------------------------------------------
+    # Its box is 680 px wide, centred at x 575, its words from x 266. Its buttons sit in one row
+    # at the box's right, 46 px below its last line of words, as C53's do: Read what is recorded,
+    # Switch off, OK. tesseract reads none of their words (their outlines read as "ee", "«)"), so
+    # they are placed from the box's right edge, as drawn by 30dde662: box 236-916, row at y 472,
+    # OK's middle 54 px in, Switch off's 144.
+    CHOICE_OK_IN, CHOICE_OFF_IN = 54, 144
+
+    def choice_row(self, lines):
+        """The y of A2's button row (46 px below the box's last line of words), or None if the
+        notice is not open: its title and its first words both read."""
+        title = self.words("Your yearly recap", lines=lines)
+        if not title or not self.words("keeps a detailed record", lines=lines):
+            return None
+        last = max((row[0][1] + row[0][3] // 2 for row in lines
+                    if abs(row[0][0] - (575 - 340 + 31)) <= 8 and title[1] < row[0][1] < 700), default=None)
+        return None if last is None else last + 46
+
+    def choice_open(self, lines=None):
+        """A2's yearly recap notice ("Your yearly recap": Read what is recorded, Switch off,
+        OK) is open."""
+        return self.choice_row(lines if lines is not None else self.ocr()) is not None
+
+    def answer_choice(self, recap, lines):
+        """A2's notice, if open in `lines`, answered as `recap` says (see `accept_notice`), and
+        waited out; True if it was. A notice still open 20 s after is the kit's failure, said."""
+        y = self.choice_row(lines)
+        if recap not in ("accept", "off", "later") or y is None:
+            return False
+        if recap == "accept":
+            what = "OK"
+            self.click((575 + 340 - self.CHOICE_OK_IN, y), "the yearly recap notice (A2): OK")
+        elif recap == "off":
+            what = "Switch off"
+            self.click((575 + 340 - self.CHOICE_OFF_IN, y), "the yearly recap notice (A2): Switch off (the walk asked for it)")
+        else:
+            what = "Escape"
+            self.key("Escape", "the yearly recap notice (A2): put off, nothing sent (the walk asked for it)")
+        if not until_true(lambda: not self.choice_open(), 20, 0.5):
+            raise WindowsError(f"the yearly recap notice (A2) was still open 20 s after {what}: " + self.text()[:200])
+        return True
+
+    def stalled(self, recap):
+        """Why a sign-in has not reached the library, from what is on screen now: a notice
+        still open over it (which), the sign-in form still showing, or neither."""
+        lines = self.ocr()
+        seen = " ".join(w[4] for row in lines for w in row)[:200]
+        if self.choice_open(lines):
+            why = f"the yearly recap notice (A2) is still open over it (the kit's answer: {recap})"
+        elif self.words("Your Nexus server records", lines=lines):
+            why = "the notice of what the Nexus server records is still open over it"
+        elif self.recap_open(lines):
+            why = f"the recap notice (C53) is still open over it (the kit's answer: {recap})"
+        elif self.words("Sign in to Nexus Music", lines=lines):
+            why = ("the sign-in form is still on screen, so the presses on it may have missed (the kit's content "
+                   f"offset is {self.dy} px, measured only from the library's side bar; see README, Wine quirks)")
+        else:
+            why = "no notice and no sign-in form, and the library was never drawn"
+        return f"{why}: {seen}"
 
     # -- the recap notice (C53) -------------------------------------------------------------
     def recap_open(self, lines=None):

@@ -58,11 +58,20 @@ def recap_checks(w):
                                "WHERE a.email = ? AND e.raw_event IS NOT NULL", email)
         return rows[0][0]
 
+    def not_open(why):
+        """NOT RUN for C53's notice not open. At a server that takes recap choices (A2) it never
+        is: there the reason says so, read off the notice that is open instead."""
+        if pc.choice_open():
+            return NotRun("this server takes recap choices (A2): its notice is 'Your yearly recap', which has "
+                          "no Accept, and C53's notice that these checks press is never offered (the set must be "
+                          "written again for A2's notice)")
+        return NotRun(why)
+
     def accept_while_away():
         folder = w.out / "evidence" / "R1"
         lines = pc.ocr()
         if not pc.recap_open(lines):
-            raise NotRun("the recap notice is not open after sign-in")
+            raise not_open("the recap notice is not open after sign-in")
         button = pc.recap_button(lines)
         if not button:
             raise NotRun("could not place the notice's Accept")
@@ -148,7 +157,7 @@ def recap_checks(w):
         folder = w.out / "evidence" / "R2"
         button = pc.recap_button()
         if not pc.recap_open() or not button:
-            raise NotRun("the recap notice is not open with Accept placed")
+            raise not_open("the recap notice is not open with Accept placed")
         if accepted_version() != 0:
             raise NotRun("the account had accepted a notice before the check")
         w.arm()
@@ -200,7 +209,7 @@ def recap_checks(w):
             if about:
                 pc.click(about, "About (Settings)")
         if not until(lambda: pc.recap_open() and pc.recap_button(), 90, 2):
-            raise NotRun("the recap notice is not open with Accept placed")
+            raise not_open("the recap notice is not open with Accept placed")
         button = pc.recap_button()
         if accepted_version() != 0:
             raise NotRun("the account had accepted a notice before the check")
