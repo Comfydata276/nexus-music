@@ -183,3 +183,32 @@ fn stats_keys_return_reveals_the_hidden_first_song_before_playing() { return_to_
 
 #[test]
 fn stats_keys_return_reveals_the_hidden_last_song_before_playing() { return_to_song(false); }
+
+// Reproduce a 96 px wheel scroll without moving the cursor. Middle songs
+// still belong to the selection even when the selected row has disappeared.
+fn hidden_middle(keys: &[Key], row: i32, wheel: f32, arrow: Key, expected: i32) {
+    let _loop = test_loop::take();
+    let (win, _) = stats(820., 560., 25);
+    let view = win.ctl.ui.global::<ui::View>();
+    for &key in keys { win.key(key); }
+    assert_eq!(view.get_cursor_row(), row);
+    view.set_scroll_y(view.get_scroll_y() + wheel);
+    win.settle();
+    let title = last_text(&win, &format!("Song {row}"));
+    assert!(title.max_y() <= view.get_search_top() || title.min_y() >= 476.);
+    win.key(arrow);
+    assert_eq!(view.get_cursor_row(), expected);
+    let selected = last_text(&win, &format!("Song {expected}"));
+    assert!(selected.min_y() >= view.get_search_top() && selected.max_y() <= 476.);
+    assert_eq!(win.plays.get(), 0);
+}
+
+#[test]
+fn stats_keys_down_after_wheeling_song_21_out_selects_22() {
+    hidden_middle(&[Key::DownArrow, Key::PageDown, Key::PageDown], 20, 96., Key::DownArrow, 21);
+}
+
+#[test]
+fn stats_keys_up_after_wheeling_song_15_out_selects_14() {
+    hidden_middle(&[Key::UpArrow, Key::PageUp], 14, -96., Key::UpArrow, 13);
+}
