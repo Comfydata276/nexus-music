@@ -964,7 +964,7 @@ pub fn install(ui: &ui::MainWindow) {
                     if !same_confirmation_session(session) { return; }
                     // Tell linked followers the host is leaving before ending its session.
                     // The window stays available to display the sign-in form after the leave.
-                    ctl.link_host_leave_then(false, crate::nexus::link_now_ms().saturating_add(crate::link::LEAVE_MS), move |ctl| {
+                    ctl.link_host_leave_then(false, move |ctl| {
                         if !same_confirmation_session(session) { return; }
                         let left_offline = ctl.leave_offline_for_sign_out();
                         if left_offline {

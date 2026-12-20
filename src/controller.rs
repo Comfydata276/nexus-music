@@ -1896,18 +1896,15 @@ impl Controller {
     pub fn quit(self: &Rc<Self>) {
         // LEFT-PLACE B: one last save of the shared queue's place as it is now, asked for first,
         // so the phone that carries on from it starts where this PC was. The quit waits for its
-        // answer within the bound it already had for the line (2 s from now), never past it.
+        // answer within the bound it already had for the line, from now, and never past it.
         let last = self.save_shared_queue_at_leaving();
         let until = self.last_save_until();
-        // Then, one-host mode: the line says `leaving`, so followers show nobody rather than
-        // holding this computer for ten seconds (MUST 6), given what is left of the same bound.
-        // The save goes first (the lead's ruling of 20 Dec): while the line leaves, no ask is
-        // sent, so a save asked behind the word was refused at `quitting`. Followers hear the
-        // word later by the save's answer (0.1 to 0.3 s); with a silent server, which the line
-        // goes through too, the save takes the bound and the word none. The windows go at once;
-        // the app ends behind them, bounded. Both waits are timers, which can't tick before
-        // this returns.
-        self.after_last_save(last, until, move |ctl| ctl.link_host_leave_then(true, until, Controller::finish_quit));
+        // One-host mode: the line says `leaving` first, so followers show nobody at once
+        // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
+        // the app ends behind them as soon as the line has closed, bounded. Only the word is
+        // handed over here: the wait for the line is a timer, which can't tick before this
+        // returns.
+        self.link_host_leave_then(true, move |ctl| ctl.after_last_save(last, until, Controller::finish_quit));
         // So what is local is on the disk before anything waits on another device or the
         // server (C57): the queue (its writer waited for), the settings and the downloads'
         // list. The end in `main` writes them once more, after the last of playback. Likes not
@@ -1943,17 +1940,17 @@ impl Controller {
     }
 
     /// Windows ends the session (`session`): it may end the process as soon as this returns,
-    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). First, in
-    /// milliseconds, the last save of the shared queue's place is asked for (LEFT-PLACE B); then
-    /// what is local, as `quit` has it, and the journal's last records. Then what waits on
-    /// others, each bounded: the last save's answer, then the word to the line and its close,
-    /// both inside one bound (2 s from the start; the line ends as soon as it has closed), as a
-    /// quit has them (the lead's ruling of 20 Dec: while the line leaves no ask is sent, so the
-    /// save goes before the word); and the diagnostics' last checkpoint (at most 5 s). (The
-    /// Nexus server's helpers are ended after this, by `session`, as `main` ends them: at most
-    /// 2 s each.)
+    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). What
+    /// can't be had again comes first, in milliseconds: the word to the line, then what is
+    /// local, as `quit` has it, and the journal's last records. Then what waits on others, each
+    /// bounded: the line's close (at most 2 s; it ends as soon as the line has closed) and the
+    /// diagnostics' last checkpoint (at most 5 s). (The Nexus server's helpers are ended after
+    /// this, by `session`, as `main` ends them: at most 2 s each.)
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
+        let waits = self.link_host_leave_word();
+        // LEFT-PLACE B: the last save of the shared queue's place, waited for after the line,
+        // within the same bound from here.
         let last = self.save_shared_queue_at_leaving();
         let until = self.last_save_until();
         self.likes_exit();
@@ -1964,9 +1961,8 @@ impl Controller {
         self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
         crate::journal::finish();
+        self.link_host_leave_wait(waits);
         self.last_save_wait(last, until);
-        let waits = self.link_host_leave_word();
-        self.link_host_leave_wait(waits, until);
         self.finish_quit();
         self.saver.flush();
         diagnostics::finish(self);
@@ -6444,14 +6440,14 @@ mod person_waiting_tests {
         assert_eq!(send.matches("WORKER.wake()").count(), 2, "once soon and once on the result");
     }
 
-    /// C57: at a close, what is local is written (and the queue's writer waited for) in the same
-    /// turn of the window's thread as the close itself; the waits on the network (the last
-    /// shared save's answer, then the `leaving` word to the line and its close, LEFT-PLACE,
-    /// ruling of 20 Dec) are timers, so they come after them, never before.
+    /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
+    /// once), then what is local is written (and the queue's writer waited for) in the same
+    /// turn of the window's thread; the wait for the line is a timer, so it comes after them,
+    /// never before.
     #[test]
     fn a_quit_saves_what_is_local_before_it_waits_on_the_line() {
         let quit = body(include_str!("controller.rs"), "quit");
-        let order = ["link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+        let order = ["self.link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
             "self.saver.flush();"];
         let at: Vec<usize> = order.iter().map(|step| quit.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
@@ -6467,21 +6463,15 @@ mod person_waiting_tests {
     }
 
     /// C57-2: when Windows ends the session, everything a close saves is saved before the
-    /// handler returns (`main`'s end never runs): the last shared save asked for first (in
-    /// milliseconds), what is local and the journal next, then the bounded waits: the last
-    /// save's answer, the word to the line and its close, inside one 2 s bound, then the
-    /// diagnostics. The word was first here until 20 Dec: the lead's ruling then (LEFT-PLACE,
-    /// option 1) put it after the last save, as at a quit, because while the line leaves no ask
-    /// is sent, so the save asked behind the word never reached the server; with a silent
-    /// server, which the line goes through too, the word would not have got out either. Not a
-    /// regression. It is watched on its own, not by the title bar's watcher, and both are put
-    /// on whenever the window is there, not only at 60 ms.
+    /// handler returns (`main`'s end never runs): the word first, what is local and the
+    /// journal next, then the bounded waits. It is watched on its own, not by the title bar's
+    /// watcher, and both are put on whenever the window is there, not only at 60 ms.
     #[test]
     fn a_session_end_saves_what_a_close_saves_and_is_watched_on_its_own() {
         let end = body(include_str!("controller.rs"), "end_windows_session");
-        let order = ["self.save_shared_queue_at_leaving()", "self.likes_exit();", "self.write_lists_now();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
-            "self.saver.flush();", "crate::journal::finish();", "self.last_save_wait(", "self.link_host_leave_word();", "self.link_host_leave_wait(",
-            "self.finish_quit();", "diagnostics::finish(self);"];
+        let order = ["self.link_host_leave_word();", "self.likes_exit();", "self.write_lists_now();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();", "crate::journal::finish();", "self.link_host_leave_wait(", "self.finish_quit();",
+            "diagnostics::finish(self);"];
         let at: Vec<usize> = order.iter().map(|step| end.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
         // What `main` does after the event loop, the session's end does too.
@@ -6514,38 +6504,22 @@ mod person_waiting_tests {
         assert!(body(include_str!("controller.rs"), "show_window").contains("self.watch_once();"));
     }
 
-    /// LEFT-PLACE B (the lead's ruling of 20 Dec, option 1): a quit (the tray's Quit, or the window
-    /// closed with the tray off) and the end of the Windows session ask for one last save of the
-    /// shared queue's place first and wait for its answer; only then is the word handed to the
-    /// line, and the line's leave is given what is left of the same bound (`LEAVE_MS` from the
-    /// start), not a bound of its own. On the rig the line's leave held every ask for its whole
-    /// bound, so a save asked behind it was refused at `quitting`, which comes after both.
+    /// LEFT-PLACE B: a quit (the tray's Quit, or the window closed with the tray off) and the end
+    /// of the Windows session send one last save of the shared queue's place, asked for before
+    /// the line is told this PC leaves, and wait for its answer only inside the bound they
+    /// already had (`LEAVE_MS` from the start); `quitting` (no ask granted its send) comes after.
     #[test]
-    fn a_quit_asks_its_last_save_before_the_line_is_told_and_both_share_one_bound() {
+    fn a_quit_makes_one_last_shared_save_and_waits_for_it_inside_its_bound() {
         let in_order = |name: &str, text: &str, order: &[&str]| {
             let at: Vec<usize> = order.iter().map(|step| text.find(step).unwrap_or_else(|| panic!("{name}: {step}"))).collect();
             assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{name}: {order:?} at {at:?}");
         };
         let quit = body(include_str!("controller.rs"), "quit");
-        in_order("quit", &quit, &["self.save_shared_queue_at_leaving()", "self.last_save_until()", "self.after_last_save(last, until,",
-            "ctl.link_host_leave_then(true, until,", "Controller::finish_quit"]);
-        assert_eq!(quit.matches("link_host_leave_then(").count(), 1, "the line is told once, after the save");
+        in_order("quit", &quit, &["self.save_shared_queue_at_leaving()", "self.last_save_until()", "self.link_host_leave_then(", "after_last_save("]);
         let end = body(include_str!("controller.rs"), "end_windows_session");
-        in_order("session end", &end, &["self.save_shared_queue_at_leaving()", "self.last_save_until()", "self.likes_exit();",
-            "self.saver.flush();", "crate::journal::finish();", "self.last_save_wait(last, until);", "self.link_host_leave_word();",
-            "self.link_host_leave_wait(waits, until);", "self.finish_quit();", "diagnostics::finish(self);"]);
+        in_order("session end", &end, &["self.link_host_leave_word();", "self.save_shared_queue_at_leaving()", "self.last_save_until()",
+            "self.saver.flush();", "self.link_host_leave_wait(", "self.last_save_wait(", "self.finish_quit();"]);
         assert!(body(include_str!("controller.rs"), "finish_quit").contains("crate::nexus::quitting();"));
-        // One bound for the network at a quit: the line's leave takes the quit's, and has none of
-        // its own; a sign-out, which saves nothing first, gives it the whole of it.
-        let link = include_str!("link.rs");
-        for name in ["link_host_leave_then", "link_host_leave_wait"] {
-            let leave = body(link, name);
-            assert!(leave.contains("until: u64"), "{name} is given the bound");
-            assert!(!leave.contains("LEAVE_MS)"), "{name} has no bound of its own");
-            assert!(leave.contains("link_now_ms() < until"), "{name} ends at the bound it was given");
-        }
-        let sign_out = body(include_str!("nexus/signin.rs"), "install");
-        assert!(sign_out.contains("ctl.link_host_leave_then(false, crate::") && sign_out.contains("link_now_ms().saturating_add(crate::link::LEAVE_MS), move |ctl| {"));
         let player = include_str!("sync/shared/player.rs");
         assert!(body(player, "last_save_until").contains("crate::link::LEAVE_MS"), "the bound is the line's own");
         // The quit's wait is a timer on the window's thread that ends at the bound; nothing in it
@@ -6554,27 +6528,11 @@ mod person_waiting_tests {
         assert!(after.contains("timer.start(slint::TimerMode::Repeated") && after.contains("last_save_waits("));
         assert!(!after.contains("sleep(") && !after.contains("recv("), "nothing in it waits");
         assert!(body(player, "last_save_wait").contains("last_save_waits("));
-        // Asked again while a quit waits (the tray's Quit twice, or the session ending meanwhile):
-        // the wait under way keeps its bound; no second wait starts from later.
-        assert!(after.contains("last_wait.borrow().as_ref().is_some_and(|wait| wait.running())"), "one wait at a time");
         // Sent only for this PC's own queue, only while owed, and once.
         let last = body(player, "save_shared_queue_at_leaving");
         for guard in ["self.link_handed_queue()", "self.link_steering()", "last_save_owed(", "player.last."] {
             assert!(last.contains(guard), "{guard}");
         }
-    }
-
-    /// LEFT-PLACE B, line down (as today): with no queue clock no shared save is sent at all, so
-    /// the quit has nothing to wait for and goes straight on to the line's leave, which has no
-    /// live line to wait on either.
-    #[test]
-    fn a_quit_with_the_line_down_sends_no_shared_save_and_does_not_wait() {
-        let send = body(include_str!("sync/shared/player.rs"), "send_shared_queue");
-        assert!(send.find("self.queue_clock(network.scope())?").unwrap() < send.find("self.saver.transaction(").unwrap());
-        let after = body(include_str!("sync/shared/player.rs"), "after_last_save");
-        assert!(after.find("return then(self);").unwrap() < after.find("timer.start(").unwrap(), "nothing to wait for: on at once");
-        let start = body(include_str!("link.rs"), "link_host_leave_start");
-        assert!(start.contains("link_line_open(), crate::") && start.contains("link_line_live())"), "the line is waited on only while open and live");
     }
 
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history

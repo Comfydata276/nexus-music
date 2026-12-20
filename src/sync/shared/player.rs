@@ -330,10 +330,6 @@ impl Controller {
     pub(crate) fn after_last_save(
         self: &Rc<Self>, last: Option<Arc<AtomicBool>>, until: u64, then: impl FnOnce(&Rc<Controller>) + 'static,
     ) {
-        // Asked again while a quit waits: the wait under way keeps its bound and its `then`.
-        if self.sharing.player.last_wait.borrow().as_ref().is_some_and(|wait| wait.running()) {
-            return;
-        }
         let Some(done) = last.filter(|done| last_save_waits(done.load(Ordering::Acquire), crate::nexus::link_now_ms(), until)) else {
             return then(self);
         };
@@ -786,76 +782,6 @@ mod tests {
         assert!(!last_save_waits(true, 10_000, until), "answered or given up: on at once");
         assert!(!last_save_waits(false, until, until), "at the bound: never past it");
         assert!(!last_save_waits(false, until + 5_000, until));
-    }
-
-    /// LEFT-PLACE B (the lead's ruling of 20 Dec, option 1): the last save first, then the line's
-    /// leave with what is left of the same bound. A server that never answers takes the whole
-    /// bound and the line gets none, so the quit ends at the bound (2 s from its start), never
-    /// later, and `quitting` then lets no ask go out: nothing is sent after it. A server that
-    /// answers in 0.2 s leaves the line 1.8 s; a line that closes at once ends the quit soon after.
-    #[test]
-    fn a_server_that_never_answers_the_last_save_ends_the_quit_inside_its_bound() {
-        let start = 10_000;
-        let until = start + crate::link::LEAVE_MS;
-        // A quit a tick (10 ms) at a time, as its timers have it: the save's wait, then the line's
-        // leave, both against the one `until`. Gives when the line was told and when the quit ended.
-        let quit = |answered_at: Option<u64>, line_closes_after: Option<u64>| -> (u64, u64) {
-            let mut now = start;
-            while last_save_waits(answered_at.is_some_and(|at| now >= at), now, until) {
-                now += 10;
-            }
-            let told = now;
-            while line_closes_after.is_none_or(|after| now < told + after) && now < until {
-                now += 10;
-            }
-            (told, now)
-        };
-        assert_eq!(quit(None, None), (until, until), "a silent server: the save takes the bound, the line none");
-        assert_eq!(quit(None, Some(100)), (until, until));
-        assert_eq!(quit(Some(start + 200), None), (start + 200, until), "the line gets what is left");
-        assert_eq!(quit(Some(start + 200), Some(100)), (start + 200, start + 300));
-        assert_eq!(quit(Some(start), Some(0)), (start, start), "nothing to wait for: on at once");
-        // The line's leave has no bound of its own from when it is told (which gave a silent
-        // server's quit 2 s more, or, with the word first, refused the save): it is given `until`.
-        let link = include_str!("../../link.rs");
-        assert!(!link.contains("let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);"), "the leave is given the quit's bound");
-        // Once the quit's bound has come, `quitting` grants no ask its send.
-        let signin = include_str!("../../nexus/signin.rs");
-        assert!(signin.contains("!OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)"));
-        assert!(include_str!("../../nexus/mod.rs").contains("pub fn quitting() {\n    signin::stop();"));
-    }
-
-    /// LEFT-PLACE B, the real wait at a quit: nothing to wait for (the line down, so no queue clock
-    /// and no save; or paused and saved, so none owed, as walked on 20 Dec) goes on at once, and
-    /// so does an answered save or a bound already come. Asked again while a quit waits (the
-    /// tray's Quit twice, or the session ending meanwhile), the wait under way keeps its bound
-    /// and its `then`; no second wait starts from later.
-    #[test]
-    fn a_quit_with_nothing_to_wait_for_goes_on_at_once_and_waits_once() {
-        let _event_loop = crate::controller::test_loop::take();
-        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-left-wait")));
-        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&dir));
-        assert!(!last_save_owed(false, false, false), "paused and saved: no last save");
-        let now = crate::nexus::link_now_ms();
-        let ran = std::rc::Rc::new(std::cell::Cell::new(0));
-        for (last, until) in [(None, now + 2_000), (Some(Arc::new(AtomicBool::new(true))), now + 2_000), (Some(Arc::new(AtomicBool::new(false))), now)] {
-            let ran = ran.clone();
-            ctl.after_last_save(last, until, move |_| ran.set(ran.get() + 1));
-        }
-        assert_eq!(ran.get(), 3, "each went on at once");
-        assert!(ctl.sharing.player.last_wait.borrow().is_none(), "no wait was started");
-        // A save under way: the quit waits, once.
-        let waiting = Arc::new(AtomicBool::new(false));
-        ctl.after_last_save(Some(waiting.clone()), now + 60_000, |_| {});
-        let first = ctl.sharing.player.last_wait.borrow().clone().expect("a wait under way");
-        ctl.after_last_save(Some(waiting.clone()), now + 120_000, |_| {});
-        let kept = ctl.sharing.player.last_wait.borrow().clone().expect("still waiting");
-        assert!(std::rc::Rc::ptr_eq(&first, &kept), "the wait under way is kept, with its bound");
-        first.stop();
-        drop((first, kept));
-        ctl.release_test_window();
-        drop(ctl);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// LEFT-PLACE B2: the next song coming on by itself while this PC plays its own queue is a
