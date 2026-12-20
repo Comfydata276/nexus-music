@@ -6,7 +6,7 @@ use slint::{LogicalPosition, platform::WindowEvent};
 
 const SIZES: [(f32, f32); 2] = [(820., 560.), (1143., 746.)];
 
-fn labels(win: &ui::MainWindow) -> Vec<(String, LogicalRect)> {
+pub(super) fn labels(win: &ui::MainWindow) -> Vec<(String, LogicalRect)> {
     fn visit(item: &ItemRc, out: &mut Vec<(String, LogicalRect)>) {
         if item.is_accessible()
             && let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) {
@@ -35,7 +35,7 @@ fn reveal(win: &ui::MainWindow, bars: &[ChartBar]) -> Vec<LogicalRect> {
     let view = win.global::<ui::View>();
     let first = one(&labels(win), &bars[0].spoken);
     view.set_scroll_y(view.get_scroll_y() + 170. - first.min_y());
-    words(win);
+    let text = word_items(win);
     let items = labels(win);
     let slots: Vec<_> = bars.iter().map(|b| one(&items, &b.spoken)).collect();
     let first = slots[0];
@@ -48,6 +48,16 @@ fn reveal(win: &ui::MainWindow, bars: &[ChartBar]) -> Vec<LogicalRect> {
     let width = win.window().size().width as f32 / win.window().scale_factor();
     let right = if width >= 1100. { width * 0.74 - 16. } else { width - 8. };
     assert!(slots.last().unwrap().max_x() <= right, "plot outside page at {width}");
+    let ticks: Vec<_> = text.iter().filter_map(|(word, item)| {
+        let r = item.geometry();
+        let pos = item.map_to_window(r.origin);
+        if !(first.min_y() + 65.0..first.max_y()).contains(&pos.y) { return None; }
+        if pos.x + r.width() <= first.min_x() || pos.x >= right { return None; }
+        assert!(pos.x >= first.min_x() - 0.5 && pos.x + r.width() <= slots.last().unwrap().max_x() + 0.5,
+            "tick {word} outside the strip at {width}");
+        Some(word.as_str())
+    }).collect();
+    assert_eq!(ticks, bars.iter().map(|b| b.tick.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
     check_ink(win, bars, &slots);
     slots
 }
@@ -105,6 +115,128 @@ fn december_days_keep_31_slots_gaps_and_hover() {
         // Both ends must take hover, even on the 31st with the queue beside the page.
         for i in [0, 1, 7, 30] {
             hover(&win, slots[i], &days.bars[i].spoken);
+        }
+        win.hide().unwrap();
+    }
+}
+
+pub(super) fn bar_labels(answer: &Lookback) -> Vec<String> {
+    let core = core_page::view(Some(answer), &LibraryCandidates::default(), ViewState::default());
+    let mut out = Vec::new();
+    for block in core.blocks {
+        match block {
+            Block::Days(d) => out.extend(d.bars.into_iter().map(|b| b.spoken)),
+            Block::Habits(h) => out.extend(h.charts.into_iter().flat_map(|c| c.bars).map(|b| b.spoken)),
+            _ => {}
+        }
+    }
+    out
+}
+
+// A tie on every chart and a smaller bar to distinguish emphasis from ordinary ink.
+fn tied() -> Lookback {
+    let mut answer = example(5);
+    answer.days.clear();
+    for (day, hour, plays) in [(1, 7, 2), (2, 19, 2), (3, 20, 1)] {
+        let date = LocalDate::from_ymd(2026, 12, day).unwrap();
+        let heard_ms = plays * 30_000;
+        answer.days.push(DayTotal { date, plays, heard_ms });
+        answer.by_weekday_plays[day as usize] = plays; // 1 December is Tuesday.
+        answer.by_weekday_heard_ms[day as usize] = heard_ms;
+        answer.by_hour_plays[hour] = plays;
+        answer.by_hour_heard_ms[hour] = heard_ms;
+    }
+    answer
+}
+
+#[test]
+fn december_habits_stack_weekdays_before_hours() {
+    let _loop = crate::controller::test_loop::take();
+    let answer = tied();
+    let core = core_page::view(Some(&answer), &LibraryCandidates::default(), ViewState::default());
+    let Some(Block::Habits(h)) = core.blocks.last() else { panic!("expected Habits") };
+    let [week, hours] = h.charts.as_slice() else { panic!("expected two charts") };
+    assert_eq!((week.bars.len(), hours.bars.len()), (7, 24));
+    for (width, height) in SIZES {
+        let win = window(width, height);
+        draw(&win, &PageData::default(), &page(&answer));
+        let shown = words(&win);
+        let items = labels(&win);
+        one(&items, &h.spoken);
+        let first = one(&items, &week.bars[0].spoken);
+        assert!(first.max_y() < one(&items, &hours.bars[0].spoken).min_y());
+        for chart in &h.charts {
+            let slots = reveal(&win, &chart.bars);
+            assert!(shown.contains(&chart.summary));
+            for i in [0, chart.bars.len() - 1] {
+                hover(&win, slots[i], &chart.bars[i].spoken);
+                assert!(words(&win).contains(&chart.summary), "summary lost after hover");
+            }
+        }
+        win.hide().unwrap();
+    }
+}
+
+#[test]
+fn december_charts_mark_all_tied_peaks_without_today_or_controls() {
+    let _loop = crate::controller::test_loop::take();
+    let answer = tied();
+    let core = core_page::view(Some(&answer), &LibraryCandidates::default(), ViewState::default());
+    let [.., Block::Days(d), Block::Habits(h)] = core.blocks.as_slice() else { panic!("missing charts") };
+    for (width, height) in SIZES {
+        let win = window(width, height);
+        let mut all = words(&win);
+        draw(&win, &PageData::default(), &page(&answer));
+        let shown = words(&win);
+        let start = shown.iter().position(|s| s == &core.title).unwrap() - 1;
+        // Exact text excludes period chips, Today and both month links.
+        all.splice(start..start, expected(&core));
+        assert_eq!(shown, all);
+        for bars in [&d.bars, &h.charts[0].bars, &h.charts[1].bars] {
+            assert_eq!(bars.iter().filter(|b| b.emphasis).count(), 2);
+            reveal(&win, bars); // Includes the painted peak and no-underline checks.
+        }
+        win.hide().unwrap();
+    }
+}
+
+#[test]
+fn december_refresh_removes_habits_then_days() {
+    fn about_y(win: &ui::MainWindow) -> f32 {
+        let (_, item) = word_items(win).into_iter().find(|(s, _)| s == core_page::ABOUT_HEADING).unwrap();
+        item.map_to_window(item.geometry().origin).y
+    }
+    let _loop = crate::controller::test_loop::take();
+    for (width, height) in SIZES {
+        let win = window(width, height);
+        let both = two_dates(example(3));
+        let mut old = page(&both);
+        draw(&win, &PageData::default(), &old);
+        let mut prior_y = about_y(&win);
+        let mut previous = bar_labels(&both);
+        let items = labels(&win);
+        for name in &previous { one(&items, name); }
+        for (answer, count) in [(example(3), 31), (example(1), 0)] {
+            let next = page(&answer);
+            draw(&win, &old, &next);
+            let y = about_y(&win);
+            assert!(y < prior_y, "About did not move up after refresh");
+            let current = bar_labels(&answer);
+            assert_eq!(current.len(), count);
+            let items = labels(&win);
+            for name in &current { one(&items, name); }
+            for name in previous.iter().filter(|name| !current.contains(name)) {
+                assert!(!items.iter().any(|(label, _)| label == name), "stale chart: {name}");
+            }
+            // A fresh page with the same data must put About at exactly the same height.
+            let fresh = window(width, height);
+            draw(&fresh, &PageData::default(), &next);
+            assert_eq!(y, about_y(&fresh), "blank space where the removed chart was");
+            assert_eq!(words(&win), words(&fresh));
+            fresh.hide().unwrap();
+            prior_y = y;
+            previous = current;
+            old = next;
         }
         win.hide().unwrap();
     }

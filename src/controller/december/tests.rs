@@ -51,12 +51,12 @@ fn draw(win: &ui::MainWindow, old: &PageData, new: &PageData) -> ui::DecemberPag
 }
 
 // Walk the actual Slint text items after layout, including the rest of the scrollable page.
-fn words(win: &ui::MainWindow) -> Vec<String> {
-    fn visit(item: &ItemRc, out: &mut Vec<String>) {
+fn word_items(win: &ui::MainWindow) -> Vec<(String, ItemRc)> {
+    fn visit(item: &ItemRc, out: &mut Vec<(String, ItemRc)>) {
         let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
             .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
         if let Some(s) = text.filter(|s| !s.is_empty()) {
-            out.push(s);
+            out.push((s, item.clone()));
         }
         let mut child = item.first_child();
         while let Some(at) = child {
@@ -69,6 +69,10 @@ fn words(win: &ui::MainWindow) -> Vec<String> {
     let mut out = Vec::new();
     visit(&WindowInner::from_pub(win.window()).window_item_rc().unwrap(), &mut out);
     out
+}
+
+fn words(win: &ui::MainWindow) -> Vec<String> {
+    word_items(win).into_iter().map(|(s, _)| s).collect()
 }
 
 fn expected(v: &DecemberView) -> Vec<String> {
@@ -103,8 +107,14 @@ fn expected(v: &DecemberView) -> Vec<String> {
                 out.extend(d.bars.iter().map(|b| b.tick.clone()));
                 out.extend(d.lines.iter().chain(&d.notes).cloned());
             }
-            // Habits follows in the second chart change.
-            Block::Habits(_) => {}
+            Block::Habits(h) => {
+                out.push(h.heading.clone());
+                for chart in &h.charts {
+                    out.extend([chart.heading.clone(), chart.summary.clone()]);
+                    out.extend(chart.bars.iter().map(|b| b.tick.clone()));
+                }
+                out.extend(h.notes.iter().cloned());
+            }
         }
     }
     if let Some(about) = &v.about {
@@ -250,11 +260,14 @@ fn december_keeps_time_and_spoken_peaks() {
         };
         assert_eq!(days.bars.len(), 31);
         assert_eq!(habits.charts.len(), 2);
-        assert_eq!(shown.blocks.row_count(), core.blocks.len() - 1);
-        let last = shown.blocks.row_data(shown.blocks.row_count() - 1).unwrap();
-        assert_eq!(last.heading.as_str(), days.heading.as_str());
-        assert_eq!(last.spoken.as_str(), days.spoken.as_str());
-        assert!(last.spoken.contains("2 plays"));
+        assert_eq!(shown.blocks.row_count(), core.blocks.len());
+        let daily = shown.blocks.row_data(core.blocks.len() - 2).unwrap();
+        assert_eq!(daily.heading.as_str(), days.heading.as_str());
+        assert_eq!(daily.spoken.as_str(), days.spoken.as_str());
+        assert!(daily.spoken.contains("2 plays"));
+        let last = shown.blocks.row_data(core.blocks.len() - 1).unwrap();
+        assert_eq!(last.heading.as_str(), habits.heading.as_str());
+        assert_eq!(last.spoken.as_str(), habits.spoken.as_str());
         let snapshot = || {
             win.window().take_snapshot().unwrap();
             win.window().take_snapshot().unwrap()
@@ -268,7 +281,7 @@ fn december_keeps_time_and_spoken_peaks() {
     }
 }
 
-// Two active dates also make core return Habits. Until 7e only Days text is rendered.
+// Two active dates make core return both Days and Habits.
 fn two_dates(mut answer: Lookback) -> Lookback {
     let day = LocalDate::from_ymd(2026, 12, 8).unwrap();
     answer.days[0].plays -= 1;

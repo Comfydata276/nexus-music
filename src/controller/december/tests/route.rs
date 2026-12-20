@@ -19,9 +19,11 @@ fn run(test: impl FnOnce(&Shown, Live)) {
     listening::end_window_thread();
 }
 
-fn ready(n: u64) -> PageData {
+fn ready(n: u64) -> PageData { ready_answer(&example(n)) }
+
+fn ready_answer(answer: &Lookback) -> PageData {
     let library = Library { songs: vec![Song { id: "song".into(), cover_art: "art".into(), ..Default::default() }], ..Default::default() };
-    december::project(Some(&example(n)), ViewState::default(), Some(&library), &[])
+    december::project(Some(answer), ViewState::default(), Some(&library), &[])
 }
 
 fn painted(ctl: &Rc<Controller>, live: Live) {
@@ -94,10 +96,19 @@ fn history_held_clears_open_december() {
     run(|win, mut live| {
         let ctl = &win.ctl;
         painted(ctl, live);
+        let answer = two_dates(example(3));
+        ctl.apply_page(ready_answer(&answer), 0.);
+        words(&ctl.ui);
+        let before = charts::bar_labels(&answer);
+        let painted_labels = charts::labels(&ctl.ui);
+        assert_eq!(before.len(), 31 + 7 + 24);
+        assert!(before.iter().all(|s| painted_labels.iter().any(|(name, _)| name == s)));
         live.access.held = true;
         listening::TEST_DECEMBER.set(Some((live, noon())));
         listening::held_is(ctl, true);
         cleared(ctl);
+        // Still the same frame. Do not settle, scroll or request a snapshot.
+        assert!(charts::labels(&ctl.ui).iter().all(|(name, _)| !before.contains(name)));
         assert_eq!(ctl.ui.global::<ui::View>().get_notice_action(), "Answer now");
         assert!(!listening::fixture_selected());
     });
