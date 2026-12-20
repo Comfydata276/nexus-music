@@ -100,9 +100,10 @@ fn expected(v: &DecemberView) -> Vec<String> {
             }
             Block::Days(d) => {
                 out.push(d.heading.clone());
+                out.extend(d.bars.iter().map(|b| b.tick.clone()));
                 out.extend(d.lines.iter().chain(&d.notes).cloned());
             }
-            // This unit renders only the text through Days.
+            // Habits follows in the second chart change.
             Block::Habits(_) => {}
         }
     }
@@ -280,4 +281,5 @@ fn two_dates(mut answer: Lookback) -> Lookback {
     answer
 }
 
+mod charts;
 mod route;
