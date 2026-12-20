@@ -317,6 +317,8 @@ pub enum Route {
     /// What's been played most, over a stretch of time: `pages::stats` says which number
     /// stands for which.
     Stats(usize),
+    #[cfg(test)]
+    December { visit: crate::listening::DecemberVisit },
     /// An artist as the wider world knows them, by MusicBrainz's name for them: all their
     /// albums, in the library or not.
     OutsideArtist(String),
@@ -379,6 +381,8 @@ impl Route {
             Route::Mix(id) => format!("mix:{id}"),
             Route::Requests => "requests".into(),
             Route::Stats(_) => "stats".into(),
+            #[cfg(test)]
+            Route::December { .. } => "stats".into(),
             Route::OutsideArtist(id) => format!("outside-artist:{id}"),
             Route::OutsideAlbum(id) => format!("outside-album:{id}"),
         }
@@ -399,6 +403,8 @@ impl Route {
         match self {
             Route::Home => ui::Page::Home,
             Route::Search(_) | Route::Import | Route::Requests | Route::Stats(_) => ui::Page::Search,
+            #[cfg(test)]
+            Route::December { .. } => ui::Page::Search,
             Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::ArtistSongs(_) | Route::Downloads | Route::Radio | Route::Mix(_) => {
                 ui::Page::Tracklist
             }

@@ -69,6 +69,19 @@ impl Error {
     }
 }
 
+/// History compares visits without interpreting the account or recording choice.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecemberVisit {
+    scope: nexus_core::nexus::client::AppScope,
+    epoch: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn december_route(live: reads::Live) -> Route {
+    Route::December { visit: DecemberVisit { scope: live.access.session.scope, epoch: live.december_epoch } }
+}
+
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
 
 // The accepted projection owns its answer for local month paging. A newer
@@ -552,6 +565,54 @@ fn delete(context: Context, password: Password) -> Result<u64, Error> {
 
 #[cfg(test)]
 mod habits_tests;
+
+// S7R red checkpoint. The window currently only wakes at midnight and
+// recording demand comes from Settings alone. No December route in release.
+#[cfg(test)]
+pub(crate) fn december_changed(_: &Rc<Controller>, _: Option<reads::Live>, _: chrono::DateTime<crate::local_time::Here>) {}
+
+#[cfg(test)]
+pub(crate) fn next_wake(_: reads::Live, now: chrono::DateTime<crate::local_time::Here>) -> u64 {
+    stats::span(0, &now).before_ms
+}
+
+#[cfg(test)]
+pub(crate) fn recap_wanted(settings: bool, _december: bool, focused: bool) -> bool {
+    settings && focused
+}
+
+#[cfg(test)]
+pub(crate) fn december_fixture() -> reads::Live {
+    reads::Live {
+        access: events::read_queue::Access {
+            session: nexus_core::nexus::client::AppSession {
+                scope: tests::context().scope(), verified: true, offline: false, checking: false,
+            },
+            overview: true, lookback: true, held: false,
+        },
+        recording: events::december::RecordingState::On, december_epoch: 1,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_DECEMBER: Cell<Option<(reads::Live, chrono::DateTime<crate::local_time::Here>)>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_paint(key: Want, day: chrono::NaiveDate) {
+    DISPLAYED.set(Some(Displayed::new(key, day, None)));
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_has_december() -> bool {
+    DISPLAYED.with_borrow(|slot| slot.as_ref().is_some_and(|read| matches!(read.key.page(), Page::December(_))))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_selected() -> bool {
+    READS.with_borrow(reads::Window::subscribed) || DISPLAYED.with_borrow(|slot| slot.is_some())
+}
 
 #[cfg(test)]
 mod tests {

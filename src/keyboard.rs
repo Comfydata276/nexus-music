@@ -181,7 +181,12 @@ mod device_name;
 mod page_notice;
 
 #[cfg(test)]
-mod tests {
+pub(crate) fn test_choice(recording: Option<nexus_core::nexus::events::recap::Recording>) -> nexus_core::nexus::client::RecapChoiceView {
+    recap_choice::view(recording)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -191,10 +196,10 @@ mod tests {
     use crate::config;
     use crate::controller::Controller;
 
-    pub(super) struct Shown { pub(super) ctl: Rc<Controller>, dir: std::path::PathBuf, plays: Rc<Cell<u32>> }
+    pub(crate) struct Shown { pub(crate) ctl: Rc<Controller>, dir: std::path::PathBuf, pub(crate) plays: Rc<Cell<u32>> }
 
     impl Shown {
-        pub(super) fn new(name: &str, width: f32, height: f32) -> Self {
+        pub(crate) fn new(name: &str, width: f32, height: f32) -> Self {
             let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new(name)));
             let ctl = Controller::test_window(config::Paths::in_dir(&dir));
             let plays = Rc::new(Cell::new(0));
@@ -213,7 +218,7 @@ mod tests {
             shown
         }
 
-        pub(super) fn settle(&self) {
+        pub(crate) fn settle(&self) {
             for _ in 0..4 {
                 slint::platform::update_timers_and_animations();
                 self.ctl.ui.window().take_snapshot().unwrap();
@@ -221,7 +226,7 @@ mod tests {
         }
 
         /// A key as the window gets it: the rule first, then the key itself.
-        pub(super) fn key(&self, text: impl Into<slint::SharedString>) {
+        pub(crate) fn key(&self, text: impl Into<slint::SharedString>) {
             let text = text.into();
             key_comes(&self.ctl.ui);
             self.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });

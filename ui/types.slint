@@ -399,6 +399,8 @@ export global View {
     callback notice-other-acted();
     // Figures shown across the top of the page.
     in property <DecemberPage> december;
+    in property <string> december-entry;
+    callback open-december();
     callback december-activate(slot: int, row: int);
     in property <[Stat]> stats;
     in property <[HabitChart]> stats-habits;
