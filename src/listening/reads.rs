@@ -340,18 +340,22 @@ impl Owner {
                     let (displayed, first_ms, page) = match screen.destination {
                         Destination::December { .. } => {
                             let (Some(key), Some(live)) = (key, live) else { return };
-                            let phase = match status {
-                                Status::Loading => december::ViewPhase::Loading,
-                                Status::Ready => december::ViewPhase::Ready,
-                                _ => december::ViewPhase::Failed,
-                            };
-                            let answer = match &data {
-                                Some(Data::December(answer)) if status == Status::Ready => Some(answer.as_ref()),
-                                _ => None,
+                            // Only the queue can retain a successful answer for this selection.
+                            // A refresh error belongs above those figures, like on the phone.
+                            let (phase, answer, refresh_error) = match (status, &data) {
+                                (Status::Loading, _) => (december::ViewPhase::Loading, None, false),
+                                (Status::Ready, Some(Data::December(answer))) =>
+                                    (december::ViewPhase::Ready, Some(answer.as_ref()), false),
+                                (Status::Error(_), Some(Data::December(answer))) =>
+                                    (december::ViewPhase::Ready, Some(answer.as_ref()), true),
+                                _ => (december::ViewPhase::Failed, None, false),
                             };
                             let state = december::ViewState { phase, recording: live.recording, policy: Default::default() };
-                            let page = crate::pages::december::project(answer, state,
+                            let mut page = crate::pages::december::project(answer, state,
                                 index.as_ref().map(|(_, index)| &index.library), &playlists);
+                            if refresh_error && let Some(content) = &mut page.december {
+                                content.view.notices.insert(0, december::ERROR_MESSAGE.to_owned());
+                            }
                             (Some(super::Displayed::new(key, now.date_naive(), None)), None, page)
                         }
                         Destination::Stats(period) => {

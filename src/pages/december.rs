@@ -28,7 +28,7 @@ impl Content {
 pub(crate) fn project(
     answer: Option<&Lookback>, state: ViewState, library: Option<&Library>, playlists: &[Playlist],
 ) -> PageData {
-    // Loading and failure can arrive alongside a retained answer. Avoid scanning the library.
+    // Only pages displaying an answer need the library, including after a failed refresh.
     let sources = if state.phase == december::ViewPhase::Ready {
         Sources { library, playlists }
     } else {
