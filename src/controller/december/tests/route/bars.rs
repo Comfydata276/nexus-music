@@ -288,3 +288,47 @@ fn real_daily_caption_fits_beside_the_narrow_queue() {
         check(win, 29, &caption, 532.);
     });
 }
+
+fn withdraw_stats(sign_out: bool) {
+    run(|win, mut live| {
+        let ctl = &win.ctl;
+        let ui = &ctl.ui;
+        ctl.open_stats_fixture(2);
+        let view = ui.global::<ui::View>();
+        let data = daily_stats();
+        let day = &data.stats_habits[0];
+        let mut old = vec![day.title.clone(), day.range.clone(), day.scale.clone(), data.stats_habits_note.clone()];
+        old.extend(data.stats_habits.iter().flat_map(|c| c.bars.iter().map(|b| b.text.clone())));
+        let reading = day.bars[0].text.clone();
+        let text = || current_word_items(ui).into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+        let labels = || charts::labels(ui).into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+        ctl.apply_page(data, 0.);
+        win.settle();
+        assert!(old[..4].iter().all(|s| !s.is_empty() && text().contains(s)));
+        tab_to_chart(win);
+        assert!(text().contains(&reading));
+        let spoken = labels();
+        assert!(old[4..].iter().all(|s| spoken.contains(s)));
+        if sign_out {
+            ctl.leave("");
+        } else {
+            live.access.held = true;
+            listening::TEST_DECEMBER.set(Some((live, noon())));
+            listening::held_is(ctl, true);
+        }
+        // No layout, timers, key events or snapshots before either check.
+        let retained = |items: Vec<String>| items.into_iter().filter(|s| old.contains(s)).collect::<Vec<_>>();
+        let words = retained(text());
+        let names = retained(labels());
+        assert!(words.is_empty() && names.is_empty(), "text {words:?}, labels {names:?}");
+        assert_eq!(view.get_stats_habits().row_count(), 0);
+        assert!(delegated(ui).is_none());
+        win.settle();
+        assert!(retained(text()).is_empty() && retained(labels()).is_empty());
+    });
+}
+
+#[test]
+fn stats_withdrawal_clears_chart_text_now() { withdraw_stats(false); }
+#[test]
+fn stats_sign_out_clears_chart_text_now() { withdraw_stats(true); }
