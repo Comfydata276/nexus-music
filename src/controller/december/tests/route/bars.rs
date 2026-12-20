@@ -1,5 +1,5 @@
 use super::*;
-use slint::private_unstable_api::re_exports::{AccessibleRole, AccessibleStringProperty};
+use slint::private_unstable_api::re_exports::{AccessibleRole, AccessibleStringProperty, LogicalRect, Orientation};
 
 fn delegated(ui: &ui::MainWindow) -> Option<usize> {
     let item = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade()?;
@@ -15,26 +15,69 @@ fn tab_to_chart(win: &Shown) {
     panic!("Tab never reached a chart");
 }
 
+fn rect(item: &ItemRc) -> LogicalRect {
+    let r = item.geometry();
+    LogicalRect::new(item.map_to_window(r.origin), r.size)
+}
+
+// Inspect only list items in the focused plot. A caption can also be an
+// ordinary accessible Text elsewhere, so a label alone doesn't find the bar.
+fn slots(ui: &ui::MainWindow) -> Vec<(String, LogicalRect)> {
+    let plot = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade().unwrap();
+    assert_eq!(plot.accessible_role(), AccessibleRole::List);
+    let mut result = Vec::new();
+    let mut child = plot.first_child();
+    while let Some(item) = child {
+        if item.is_accessible() && item.accessible_role() == AccessibleRole::ListItem {
+            let index = item.accessible_string_property(AccessibleStringProperty::ItemIndex).unwrap();
+            assert_eq!(index.parse::<usize>().unwrap(), result.len());
+            let name = item.accessible_string_property(AccessibleStringProperty::Label).unwrap();
+            result.push((name.to_string(), rect(&item)));
+        }
+        child = item.next_sibling();
+    }
+    result
+}
+
 fn check(win: &Shown, index: usize, caption: &str, right: f32) {
     let ui = &win.ctl.ui;
     assert_eq!(delegated(ui), Some(index), "spoken slot for {caption}");
-    let plot = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade().unwrap();
-    assert_eq!(plot.accessible_role(), AccessibleRole::List);
-    let mut child = plot.first_child();
-    let selected = loop {
-        let item = child.expect("no labelled child for the delegated index");
-        if item.is_accessible() && item.accessible_string_property(AccessibleStringProperty::ItemIndex)
-            .is_some_and(|s| s.parse::<usize>() == Ok(index)) { break item; }
-        child = item.next_sibling();
-    };
-    assert_eq!(selected.accessible_role(), AccessibleRole::ListItem);
-    assert_eq!(selected.accessible_string_property(AccessibleStringProperty::Label).unwrap(), caption);
+    let bars = slots(ui);
+    assert_eq!(bars.iter().filter(|(name, _)| name == caption).count(), 1);
+    assert_eq!(bars[index].0, caption);
+    let slot = bars[index].1;
+    let mut readings = word_items(ui).into_iter().filter(|(s, _)| bars.iter().any(|(name, _)| name == s));
+    let (name, item) = readings.next().expect("missing chart caption");
+    assert_eq!(name, caption);
+    assert!(readings.next().is_none(), "two captions for the same chart");
+    let text = rect(&item);
+    let left = bars[0].1.min_x();
+    let end = bars.last().unwrap().1.max_x();
     let top = ui.global::<ui::View>().get_search_top();
     let bottom = ui.window().size().height as f32 - 84.;
-    let text = fixes::last_text(win, caption);
-    let slot = charts::labels(ui).into_iter().find(|(name, rect)| name == caption && rect.height() >= 64.).unwrap().1;
     for r in [slot, text] {
+        assert!(r.width() > 0. && r.height() > 0. && r.min_x() >= left - 0.5 && r.max_x() <= end + 0.5);
         assert!(r.min_y() >= top && r.max_y() <= bottom && r.max_x() <= right, "{caption} outside {top}..{bottom} and {right}: {r:?}");
+    }
+    let adapter = WindowInner::from_pub(ui.window()).window_adapter();
+    let preferred = |o, size| item.borrow().as_ref().layout_info(o, size, &adapter, &item).preferred;
+    assert!(preferred(Orientation::Horizontal, text.height()) <= text.width() + 0.5, "elided {caption}");
+    assert!(preferred(Orientation::Vertical, text.width()) <= text.height() + 0.5, "clipped {caption}");
+    let picture = ui.window().take_snapshot().unwrap();
+    let ink = ui.global::<ui::Theme>().get_text();
+    let painted = |x: usize, y: usize| {
+        let p = picture.as_slice()[y * picture.width() as usize + x];
+        p.r.abs_diff(ink.red()) < 30 && p.g.abs_diff(ink.green()) < 30 && p.b.abs_diff(ink.blue()) < 30
+    };
+    assert!((text.min_y() as usize..text.max_y() as usize).any(|y|
+        (text.min_x() as usize..text.max_x() as usize).any(|x| painted(x, y))), "invisible {caption}");
+    // Test the outline at the edges, outside even a full-height bar.
+    let x = slot.min_x().round() as usize;
+    let last = slot.max_x().round() as usize - 1;
+    let y = slot.min_y().round() as usize;
+    assert!(last > x + 3 && slot.height() >= 65.);
+    for edge in [x, last] {
+        assert!((y + 2..y + 63).all(|row| painted(edge, row)), "missing outline on {caption} at {edge}");
     }
 }
 
@@ -72,7 +115,7 @@ fn stats_without_month_links_reads_gaps_and_gives_the_queue_back_its_keys() {
                 check(win, expected, captions[expected], right);
             }
             // After the keyboard takes over, a movement within the same slot restores hover.
-            let at = charts::labels(ui).into_iter().find(|(name, r)| name == captions[1] && r.height() >= 64.).unwrap().1.center();
+            let at = slots(ui)[1].1.center();
             let point = |x| {
                 ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(x, at.y) });
                 win.settle();
@@ -212,5 +255,36 @@ fn fewer_slots_clamp_without_seeking_or_reviving_an_old_position() {
         win.key(Key::RightArrow);
         check(win, 3, &labels[34], 830.);
         assert_eq!(sought.get(), 0);
+    });
+}
+
+fn daily_stats() -> PageData {
+    use nexus_core::nexus::events::habits;
+    let today = LocalDate::from_ymd(2026, 12, 30).unwrap();
+    let mut answer = example(12);
+    answer.days[0].date = today;
+    answer.rule = lookback::CountRule::AllStarts;
+    let query = lookback::Query { rule: answer.rule, ..core_page::query(600) };
+    let calendar = habits::Calendar { query, today, month: None };
+    let data = lookback::StatsData::Lookback { answer: Box::new(answer), first_heard: None };
+    let mut page = crate::pages::stats_page(2, None, "", None, &[]);
+    (page.stats_habits, page.stats_habits_note) = habits::project(2, &data, Some(calendar));
+    page
+}
+
+#[test]
+fn real_daily_caption_fits_beside_the_narrow_queue() {
+    run(|win, _| {
+        let ui = &win.ctl.ui;
+        ui.window().set_size(slint::LogicalSize::new(820., 560.));
+        ui.global::<ui::App>().set_queue_over(true);
+        let data = daily_stats();
+        let caption = data.stats_habits[0].bars[29].text.clone();
+        assert_eq!(caption, "Today, Wed 30 Dec 2026 · 12 starts");
+        win.ctl.apply_page(data, 0.);
+        win.settle();
+        tab_to_chart(win);
+        for _ in 0..29 { win.key(Key::RightArrow); }
+        check(win, 29, &caption, 532.);
     });
 }

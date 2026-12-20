@@ -5,7 +5,7 @@ mod ranks;
 
 // In the page and its scrollable children. The ranked song repeats the opening
 // card's title, so take the last instance in reading order.
-pub(super) fn last_text(win: &Shown, wanted: &str) -> LogicalRect {
+fn last_text(win: &Shown, wanted: &str) -> LogicalRect {
     fn visit(item: &ItemRc, wanted: &str, found: &mut Option<LogicalRect>) {
         let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
             .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
