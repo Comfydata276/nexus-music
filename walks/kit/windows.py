@@ -170,8 +170,13 @@ def until_true(test, seconds, step=0.3):
 class Windows:
     """One copy of the Windows app."""
 
-    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None):
+    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None, unmanaged=False):
         self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
+        # Quit-timing walks only (O6, 21 Dec 2026): Wine's X11 driver hands this copy's windows to
+        # no window manager, so that hiding the window at a quit does not wait 2 s for one (the
+        # rig's Xvfb has none). Off by default: the kit's fixed-point presses (the sign-in button,
+        # the yearly notice's buttons) miss under it. See README, "Wine quirks".
+        self.unmanaged = unmanaged
         # A kept profile from before the backend (C61 F1: `--seed`), copied in at the start.
         self.seed = Path(seed) if seed else None
         self.name = run.name(label)
@@ -242,6 +247,9 @@ class Windows:
                         device_name=self.device_name, scrobble=False)
         (config / "settings.json").write_text(json.dumps(settings))
         (self.home / ".asoundrc").write_text(ALSA)
+        if getattr(self, "unmanaged", False):
+            with (self.home / "wine" / "user.reg").open("a") as reg:
+                reg.write('\n[Software\\\\Wine\\\\X11 Driver] 1797770000\n"Managed"="N"\n')
 
     def running(self):
         out = sh("docker", "inspect", "--format", "{{.State.Running}}", self.name, check=False).stdout.decode().strip()

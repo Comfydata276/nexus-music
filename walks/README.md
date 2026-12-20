@@ -336,6 +336,23 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
   and a resize is checked afterwards (a size that did not take is said, never a picture at the
   wrong size).
 
+- **Every quit time measured on this rig carries 2 s that real Windows does not have** (O6, 21 Dec
+  2026). In one-host mode the quit hides the window (`link_host_leave_then`, inside the close
+  handler), and under Wine `ui.hide()` took 2.00 s at every traced quit (33 quits, 5 traced
+  around the hide). That fits Wine's X11 driver, which waits up to 2000 ms on unmap for a window
+  manager to withdraw a managed window; the rig's Xvfb has none.
+  - Meanwhile the window thread runs nothing, so the quit's wait for its last save starts past its
+    2 s bound, and the app never sees the save's answer: `finish_quit` follows at once.
+  - The save still lands if its helper sent it by about +2.05 s. Under heavy load one did not, and
+    that was O2's lost "first quit" of 20 Dec.
+  - The ~4.1 s from Alt+F4 to the process gone includes these 2 s.
+  - Option: `Windows(..., unmanaged=True)` adds `"Managed"="N"` under `[Software\\Wine\\X11 Driver]`
+    to that copy's own Wine home. **Quit-timing walks only; off by default.** Under it the window sits
+    elsewhere and the kit's fixed-point presses miss: the sign-in button (press Enter in the password
+    field instead) and the yearly notice's buttons.
+  - Status: proven 21 Dec 01:02 (unman2). The hide took 4 and 6 ms unmanaged, against 2.00 s managed
+    (`briefs/left-first-quit-walk.md`). Only hide-only quits were walked under it: no song, no last save.
+
 After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
 `evidence/windows/`.
 
