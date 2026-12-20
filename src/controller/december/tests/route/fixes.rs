@@ -102,3 +102,109 @@ fn december_scroll_keys_respect_queue_focus() {
         assert_eq!(player.get_queue_cursor(), 0);
     });
 }
+
+// Use the real history and loading shell. As in the Stats return test, nobody
+// runs the worker's posted jobs. Supply the answer at the paint boundary.
+fn back_to_loading(win: &Shown, live: Live, destination: Route) -> f32 {
+    let ctl = &win.ctl;
+    painted(ctl, live);
+    let view = ctl.ui.global::<ui::View>();
+    let saved = 180. - last_text(win, "Glasswork").min_y();
+    assert!(saved < -300.);
+    view.set_scroll_y(saved);
+    win.settle();
+    ctl.navigate_with(destination.clone(), Some(PageData::default()));
+    assert_eq!(ctl.current_route(), Some(destination));
+    assert!(view.get_december().title.is_empty());
+    ctl.step(-1);
+    win.settle();
+    assert_eq!(ctl.current_route(), Some(listening::december_route(live)));
+    assert_eq!(view.get_december().message, core_page::LOADING_MESSAGE);
+    view.set_scroll_y(0.); // Short shell has no scroll range.
+    saved
+}
+
+#[test]
+fn december_back_restores_the_ranked_row_once_then_the_stats_chip() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let view = ctl.ui.global::<ui::View>();
+        for destination in [Route::Album("glass".into()), Route::Artist("juniper".into()),
+                            Route::Playlist("night".into()), Route::Genre("Folk".into())] {
+            let saved = back_to_loading(win, live, destination);
+            ctl.apply_page(ready(2), view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_scroll_y(), saved, "lost December position during loading");
+            assert!((last_text(win, "Glasswork").min_y() - 180.).abs() < 1.);
+            view.set_scroll_y(-104.);
+            ctl.apply_page(ready(3), view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_scroll_y(), -104., "restored twice");
+
+            ctl.step(-1);
+            win.settle();
+            assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+            view.set_scroll_y(0.);
+            let mut parent = crate::pages::stats_page(2023, None, "", None, &[]);
+            parent.stats = vec![("5".into(), "plays".into()); 36];
+            ctl.apply_page(parent, view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_scroll_y(), -228.);
+            assert_eq!(view.get_sub_kinds().row_data(view.get_sub_kind() as usize).unwrap(), "2023");
+
+            ctl.step(1);
+            win.settle();
+            view.set_scroll_y(0.);
+            ctl.apply_page(ready(3), view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_scroll_y(), -104., "Forward lost the newer place");
+        }
+    });
+}
+
+#[test]
+fn december_back_clamps_to_the_shorter_answer() {
+    run(|win, live| {
+        win.ctl.ui.window().set_size(slint::LogicalSize::new(820., 560.));
+        win.ctl.ui.global::<ui::App>().set_queue_open(false);
+        let saved = back_to_loading(win, live, Route::Album("glass".into()));
+        let view = win.ctl.ui.global::<ui::View>();
+        win.ctl.apply_page(ready(1), view.get_scroll_y());
+        win.settle();
+        assert!(saved < view.get_scroll_y() && view.get_scroll_y() < 0.);
+        let end = last_text(win, core_page::ABOUT_LINES.last().unwrap()).max_y();
+        assert!((420.0..=476.0).contains(&end), "last paragraph ends at {end}");
+    });
+}
+
+#[test]
+fn december_pending_return_yields_to_home_navigation_and_withdrawal() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let view = ctl.ui.global::<ui::View>();
+        for action in ["Home", "leave", "withdraw"] {
+            back_to_loading(win, live, Route::Album("glass".into()));
+            match action {
+                "Home" => {
+                    ctl.ui.invoke_keys_to_window();
+                    win.key(Key::Home); // Already at zero. The key still cancels the return.
+                }
+                "leave" => {
+                    ctl.step(-1);
+                    assert_eq!(ctl.current_route(), Some(Route::Stats(2023)));
+                    listening::open_december(ctl); // A fresh press, not Forward.
+                }
+                _ => {
+                    listening::december_changed(ctl, None, noon());
+                    cleared(ctl);
+                    listening::december_changed(ctl, Some(live), noon());
+                    listening::open_december(ctl);
+                }
+            }
+            assert_eq!(ctl.current_route(), Some(listening::december_route(live)));
+            ctl.apply_page(ready(3), view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_scroll_y(), 0., "stale position after {action}");
+        }
+    });
+}
