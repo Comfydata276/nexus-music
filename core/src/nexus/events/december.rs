@@ -2648,7 +2648,7 @@ mod view_tests {
         let with_run = Policy { show_longest_run: true, ..default };
         let none = LibraryCandidates::default();
 
-        let find_days = |view: &DecemberView| {
+        fn find_days(view: &DecemberView) -> &DaysBlock {
             view.blocks
                 .iter()
                 .find_map(|b| match b {
@@ -2656,7 +2656,7 @@ mod view_tests {
                     _ => None,
                 })
                 .expect("expected Days block")
-        };
+        }
 
         // Non-consecutive dates (example_month: 1 Dec and 8 Dec) never emit a run.
         let sample_with_run =
