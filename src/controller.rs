@@ -4643,8 +4643,12 @@ impl Controller {
     fn set_selection(&self, mut rows: std::collections::BTreeSet<usize>) {
         if let Some(songs) = self.december_songs() {
             rows.retain(|i| songs.rows.row_data(*i).is_some_and(|row| !row.track.id.is_empty()));
-            let selected = (0..songs.rows.row_count()).map(|i| rows.contains(&i)).collect::<Vec<_>>();
-            self.ui.global::<ui::View>().set_december_selected(ModelRc::new(VecModel::from(selected)));
+            for (i, mut row) in songs.rows.iter().enumerate() {
+                if row.track.selected != rows.contains(&i) {
+                    row.track.selected = !row.track.selected;
+                    songs.rows.set_row_data(i, row);
+                }
+            }
         }
         let old = self.selection.replace(rows.clone());
         for &row in old.symmetric_difference(&rows) {

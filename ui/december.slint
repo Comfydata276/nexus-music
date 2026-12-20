@@ -30,17 +30,6 @@ component RankedRow inherits Rectangle {
     border-color: Theme.text;
     background: touch.has-hover && root.item.available ? Theme.hover : transparent;
 
-    if root.song: TrackRow {
-        track: root.item.track;
-        index: root.index;
-        ranked-label: root.item.spoken;
-        selected: root.index < View.december-selected.length && View.december-selected[root.index];
-        show-number: false;
-        show-added: true;
-        show-album: false;
-        picked(ctrl, shift) => { View.track-clicked(root.index, ctrl, shift); }
-        activated => { root.activate(); }
-    }
     if !root.song: HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -85,6 +74,18 @@ component RankedRow inherits Rectangle {
             }
             return reject;
         }
+    }
+    // Put the hit target above the focus scope. Otherwise each press
+    // first focuses the scope and breaks TrackRow's double-click.
+    if root.song: TrackRow {
+        track: root.item.track;
+        index: root.index;
+        ranked-label: root.item.spoken;
+        show-number: false;
+        show-added: true;
+        show-album: false;
+        picked(ctrl, shift) => { View.track-clicked(root.index, ctrl, shift); }
+        activated => { root.activate(); }
     }
     touch := TouchArea {
         enabled: root.item.available && !root.song;
