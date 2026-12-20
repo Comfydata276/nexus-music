@@ -127,7 +127,8 @@ fn history_held_clears_open_december() {
         let view = ctl.ui.global::<ui::View>();
         view.set_scroll_y(view.get_scroll_y() + 200. - slot().min_y());
         win.settle();
-        ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slot().center() });
+        let at = slot().center();
+        ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(at.x, at.y) });
         assert!(words(&ctl.ui).contains(&before[0]));
         // Include automatic text labels and notices, excluding the surrounding window.
         let all = labels().difference(&outside).cloned().collect::<std::collections::BTreeSet<_>>();

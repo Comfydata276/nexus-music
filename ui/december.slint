@@ -241,7 +241,7 @@ export component DecemberContent inherits VerticalLayout {
             text: root.populated ? section.heading : "";
             accessible-role: text;
             accessible-label: !root.populated ? ""
-                : section.spoken != "" ? section.spoken : root.populated ? section.heading : "";
+                : section.spoken != "" ? section.spoken : section.heading;
         }
         if section.summary != "": Note { text: root.populated ? section.summary : ""; color: Theme.text; }
         if section.note != "": Note { text: root.populated ? section.note : ""; }
