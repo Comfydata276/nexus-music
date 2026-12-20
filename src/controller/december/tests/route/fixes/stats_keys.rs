@@ -4,6 +4,8 @@ fn stats(width: f32, height: f32, songs: usize) -> (Shown, String) {
     let win = Shown::new("stats-keys", width, height);
     let ctl = &win.ctl;
     ctl.open_stats_fixture(0);
+    let plays = win.plays.clone();
+    ctl.ui.global::<ui::View>().on_activate_selection(move || plays.set(plays.get() + 1));
     ctl.ui.global::<ui::App>().set_queue_open(width >= 1100.);
     ctl.ui.global::<ui::View>().on_move_selection(|delta, extend| {
         crate::controller::with(|ctl| ctl.move_selection(delta, extend));
@@ -100,3 +102,81 @@ fn stats_keys_respect_queue_focus_then_scroll_without_songs() {
     assert_eq!(view.get_cursor_row(), -1);
     assert_eq!(win.plays.get(), 0);
 }
+
+// Cross the entire list without moving the selection. When only the other
+// end is visible, resume there, not twenty-three rows away.
+fn cross(from_bottom: bool) {
+    let _loop = test_loop::take();
+    let (win, _) = stats(820., 560., 25);
+    let view = win.ctl.ui.global::<ui::View>();
+    let (start, end, toward, away, old, near) = if from_bottom {
+        (Key::UpArrow, Key::End, Key::DownArrow, Key::Home, 24, 0)
+    } else {
+        (Key::DownArrow, Key::Home, Key::UpArrow, Key::End, 0, 24)
+    };
+    win.key(start);
+    win.key(end);
+    win.key(away);
+    let hidden = || if from_bottom {
+        view.get_stats_songs_top() + view.get_scroll_y() >= view.get_stack_height()
+    } else {
+        view.get_stats_songs_bottom() + view.get_scroll_y() <= 0.
+    };
+    assert!(hidden());
+    for _ in 0..100 {
+        if !hidden() { break; }
+        win.key(toward);
+        assert_eq!(view.get_cursor_row(), old);
+    }
+    assert!(!hidden());
+    win.key(toward);
+    assert_eq!(view.get_cursor_row(), near);
+    let title = last_text(&win, &format!("Song {near}"));
+    assert!(title.min_y() >= view.get_search_top() && title.max_y() <= 476.);
+    assert_eq!(win.plays.get(), 0);
+}
+
+#[test]
+fn stats_keys_home_from_about_resumes_at_the_first_row() { cross(true); }
+
+#[test]
+fn stats_keys_end_from_figures_resumes_at_the_last_row() { cross(false); }
+
+fn return_to_song(first: bool) {
+    let _loop = test_loop::take();
+    let (win, _) = stats(820., 560., 25);
+    let view = win.ctl.ui.global::<ui::View>();
+    let (pick, leave, cross, row) = if first {
+        (Key::DownArrow, Key::Home, Key::End, 0)
+    } else {
+        (Key::UpArrow, Key::End, Key::Home, 24)
+    };
+    win.key(pick);
+    for edge in [leave, cross] {
+        win.key(edge);
+        if edge == cross {
+            // The opposite song is on screen. The selected one is still hidden.
+            view.set_scroll_y(if first {
+                view.get_stack_height() - view.get_stats_songs_bottom()
+            } else { -view.get_stats_songs_top() });
+            win.settle();
+        }
+        let name = format!("Song {row}");
+        let before = last_text(&win, &name);
+        assert!(before.max_y() <= view.get_search_top() || before.min_y() >= 476.);
+        let count = win.plays.get();
+        win.key(Key::Return);
+        assert_eq!(win.plays.get(), count, "activated unseen song {row}");
+        assert_eq!(view.get_cursor_row(), row);
+        let after = last_text(&win, &name);
+        assert!(after.min_y() >= view.get_search_top() && after.max_y() <= 476.);
+        win.key(Key::Return);
+        assert_eq!(win.plays.get(), count + 1, "visible song should activate once");
+    }
+}
+
+#[test]
+fn stats_keys_return_reveals_the_hidden_first_song_before_playing() { return_to_song(true); }
+
+#[test]
+fn stats_keys_return_reveals_the_hidden_last_song_before_playing() { return_to_song(false); }
