@@ -126,3 +126,89 @@ fn december_one_tab_per_series_reads_the_same_caption_and_withdraws_it() {
         assert!(!words(ui).contains(&labels[61]));
     });
 }
+
+fn refresh_habits(series: usize, cover_only: bool) {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let ui = &ctl.ui;
+        painted(ctl, live);
+        let view = ui.global::<ui::View>();
+        let first = two_dates(example(3));
+        ctl.apply_page(ready_answer(&first), 0.);
+        win.settle();
+        tab_to_chart(win);
+        for _ in 0..=series { win.key(Key::Tab); }
+        for _ in 0..3 { win.key(Key::RightArrow); }
+        let offset = [31, 38][series];
+        check(win, 3, &charts::bar_labels(&first)[offset + 3], 830.);
+        let charts = || view.get_december().blocks.iter().last().unwrap().charts;
+        let before = charts();
+        let slots = before.row_data(series).unwrap().bars;
+        let sought = Rc::new(Cell::new(0));
+        let seen = sought.clone();
+        ui.global::<ui::Player>().on_seek_by(move |_| seen.set(seen.get() + 1));
+        let answer = if cover_only { first } else { two_dates(example(8)) };
+        let next = if cover_only {
+            let song = Song { id: "song".into(), cover_art: "replacement".into(), ..Default::default() };
+            let library = Library { songs: vec![song], ..Default::default() };
+            let next = december::project(Some(&answer), ViewState::default(), Some(&library), &[]);
+            let old = ctl.page.borrow();
+            assert!(old.december.as_ref().unwrap().view == next.december.as_ref().unwrap().view);
+            assert_ne!(old.december, next.december);
+            next
+        } else { ready_answer(&answer) };
+        ctl.apply_page(next, view.get_scroll_y());
+        win.settle();
+        win.key(Key::RightArrow);
+        assert_eq!(sought.get(), 0, "Right sought playback after refresh");
+        check(win, 4, &charts::bar_labels(&answer)[offset + 4], 830.);
+        assert_eq!(charts(), before);
+        assert_eq!(charts().row_data(series).unwrap().bars, slots);
+    });
+}
+
+#[test]
+fn weekday_count_refresh_keeps_focus() { refresh_habits(0, false); }
+#[test]
+fn hour_count_refresh_keeps_focus() { refresh_habits(1, false); }
+#[test]
+fn weekday_cover_refresh_keeps_focus() { refresh_habits(0, true); }
+#[test]
+fn hour_cover_refresh_keeps_focus() { refresh_habits(1, true); }
+
+#[test]
+fn fewer_slots_clamp_without_seeking_or_reviving_an_old_position() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        painted(ctl, live);
+        let view = ctl.ui.global::<ui::View>();
+        let answer = two_dates(example(3));
+        let labels = charts::bar_labels(&answer);
+        ctl.apply_page(ready_answer(&answer), 0.);
+        win.settle();
+        tab_to_chart(win);
+        win.key(Key::Tab);
+        for _ in 0..5 { win.key(Key::RightArrow); }
+        check(win, 5, &labels[36], 830.);
+        let slots = || view.get_december().blocks.iter().last().unwrap().charts.row_data(0).unwrap().bars;
+        let before = slots();
+        let sought = Rc::new(Cell::new(0));
+        let seen = sought.clone();
+        ctl.ui.global::<ui::Player>().on_seek_by(move |_| seen.set(seen.get() + 1));
+        // Real December replies have fixed series lengths. Exercise a shorter
+        // series at the projection boundary, then grow it back.
+        let mut short = ready_answer(&answer);
+        let Some(Block::Habits(h)) = short.december.as_mut().unwrap().view.blocks.last_mut() else { panic!() };
+        h.charts[0].bars.truncate(3);
+        ctl.apply_page(short, view.get_scroll_y());
+        win.settle();
+        check(win, 2, &labels[33], 830.);
+        assert_ne!(slots(), before);
+        ctl.apply_page(ready_answer(&answer), view.get_scroll_y());
+        win.settle();
+        check(win, 2, &labels[33], 830.);
+        win.key(Key::RightArrow);
+        check(win, 3, &labels[34], 830.);
+        assert_eq!(sought.get(), 0);
+    });
+}
