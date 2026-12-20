@@ -42,7 +42,7 @@ component DecemberChart inherits VerticalLayout {
             horizontal-stretch: 0;
         }
         Note {
-            text: plot.caption;
+            text: root.visible ? plot.caption : "";
             color: Theme.text;
             horizontal-stretch: 1;
             horizontal-alignment: right;
@@ -186,6 +186,12 @@ component FirstSong inherits Rectangle {
 
 export component DecemberContent inherits VerticalLayout {
     callback reveal(top: length, bottom: length);
+    // Repeated children outlive a withdrawn page until layout. Clear their
+    // inputs immediately, including text Slint exposes without an explicit label.
+    property <bool> populated: View.december.blocks.length > 0;
+    property <DecemberBlock> empty-block;
+    property <DecemberFigure> empty-figure;
+    property <DecemberRow> empty-row;
     padding-left: Theme.page-pad;
     padding-right: Theme.page-pad;
     padding-top: 8px;
@@ -210,52 +216,54 @@ export component DecemberContent inherits VerticalLayout {
     }
     Note { text: View.december.subtitle; color: Theme.text; }
     Note { text: View.december.rule; }
-    for notice in View.december.notices: Note { text: notice; color: Theme.warm; }
+    for notice[i] in View.december.notices: Note { text: i < View.december.notices.length ? notice : ""; color: Theme.warm; }
     if View.december.message != "": Heading { text: View.december.message; }
-    for words in View.december.empty-notes: Note { text: words; }
+    for words[i] in View.december.empty-notes: Note { text: i < View.december.empty-notes.length ? words : ""; }
     for section in View.december.blocks: VerticalLayout {
         padding-top: 8px;
         spacing: 6px;
-        if section.song != "": FirstSong { card: section; }
+        if section.song != "": FirstSong { card: root.populated ? section : root.empty-block; }
         if section.figures.length > 0: VerticalLayout {
             spacing: 8px;
             for line in 2: HorizontalLayout {
                 spacing: 8px;
-                for cell in 3: Figure { item: section.figures[line * 3 + cell]; }
+                for cell in 3: Figure {
+                    item: root.populated ? section.figures[line * 3 + cell] : root.empty-figure;
+                }
             }
         }
         if section.days.length > 0: DecemberChart {
-            heading: section.heading;
+            heading: root.populated ? section.heading : "";
             spoken: section.spoken;
             bars: section.days;
         }
         if section.song == "" && section.days.length == 0: Heading {
-            text: section.heading;
+            text: root.populated ? section.heading : "";
             accessible-role: text;
-            accessible-label: View.december.blocks.length == 0 ? ""
-                : section.spoken != "" ? section.spoken : section.heading;
+            accessible-label: !root.populated ? ""
+                : section.spoken != "" ? section.spoken : root.populated ? section.heading : "";
         }
-        if section.summary != "": Note { text: section.summary; color: Theme.text; }
-        if section.note != "": Note { text: section.note; }
+        if section.summary != "": Note { text: root.populated ? section.summary : ""; color: Theme.text; }
+        if section.note != "": Note { text: root.populated ? section.note : ""; }
         for item[index] in section.rows: RankedRow {
-            item: item;
+            item: root.populated ? item : root.empty-row;
             index: index;
             songs: section.songs;
             activate => { View.december-activate(section.slot, index); }
             keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
         }
-        for words in section.lines: Note { text: words; color: Theme.text; accessible-role: none; }
+        for words in section.lines: Note { text: root.populated ? words : ""; color: Theme.text; accessible-role: none; }
         for chart in section.charts: DecemberChart {
-            heading: chart.heading;
-            summary: chart.summary;
+            heading: root.populated ? chart.heading : "";
+            summary: root.populated ? chart.summary : "";
             bars: chart.bars;
         }
         // Each chart block's spoken heading includes its summaries and notes.
         for words in section.notes: VerticalLayout {
-            if section.days.length > 0 || section.charts.length > 0: Note { text: words; accessible-role: none; }
-            if section.days.length == 0 && section.charts.length == 0: Note { text: words; }
+            if section.days.length > 0 || section.charts.length > 0: Note { text: root.populated ? words : ""; accessible-role: none; }
+            if section.days.length == 0 && section.charts.length == 0: Note { text: root.populated ? words : ""; }
         }
     }
     if View.december.about-heading != "": Heading { text: View.december.about-heading; }
-    for words in View.december.about: Note { text: words; }
+    for words[i] in View.december.about: Note { text: i < View.december.about.length ? words : ""; }
 }
