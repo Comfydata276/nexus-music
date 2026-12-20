@@ -6048,14 +6048,14 @@ impl Controller {
         self.link_host_leave_start()
     }
 
-    /// Waits for the line to close after the word, at most [`LEAVE_MS`]; ends as soon as it
-    /// has. Nothing when there was nothing to wait for.
+    /// Waits for the line to close after the word, until `until` (what is left of the session
+    /// end's bound, [`LEAVE_MS`] from its start, after the last save); ends as soon as it has.
+    /// Nothing when there was nothing to wait for.
     #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
-    pub(crate) fn link_host_leave_wait(&self, waits: bool) {
+    pub(crate) fn link_host_leave_wait(&self, waits: bool, until: u64) {
         if !waits {
             return;
         }
-        let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
         while crate::nexus::link_line_open() && crate::nexus::link_now_ms() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -6076,9 +6076,11 @@ impl Controller {
     }
 
     /// Quit or sign-out without holding the window: `leaving` goes to the line, the windows
-    /// are hidden for a quit, and `then` runs once the line has closed, or after [`LEAVE_MS`].
-    /// Off, or with no live line: `then` at once. Asked again while one is under way: nothing.
-    pub(crate) fn link_host_leave_then(self: &Rc<Self>, hide_windows: bool, then: impl FnOnce(&Rc<Controller>) + 'static) {
+    /// are hidden for a quit, and `then` runs once the line has closed, or at `until`: for a
+    /// quit what is left of its bound after the last save (LEFT-PLACE, ruling of 20 Dec), for a
+    /// sign-out [`LEAVE_MS`] from now. Off, or with no live line: `then` at once. Asked again
+    /// while one is under way: nothing.
+    pub(crate) fn link_host_leave_then(self: &Rc<Self>, hide_windows: bool, until: u64, then: impl FnOnce(&Rc<Controller>) + 'static) {
         if !one_host() {
             return then(self);
         }
@@ -6096,7 +6098,6 @@ impl Controller {
                 let _ = mini.hide();
             }
         }
-        let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
         self.link.host.leaving.set(true);
         let then = Cell::new(Some(then));
         let timer = Rc::new(slint::Timer::default());

@@ -1896,15 +1896,18 @@ impl Controller {
     pub fn quit(self: &Rc<Self>) {
         // LEFT-PLACE B: one last save of the shared queue's place as it is now, asked for first,
         // so the phone that carries on from it starts where this PC was. The quit waits for its
-        // answer within the bound it already had for the line, from now, and never past it.
+        // answer within the bound it already had for the line (2 s from now), never past it.
         let last = self.save_shared_queue_at_leaving();
         let until = self.last_save_until();
-        // One-host mode: the line says `leaving` first, so followers show nobody at once
-        // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
-        // the app ends behind them as soon as the line has closed, bounded. Only the word is
-        // handed over here: the wait for the line is a timer, which can't tick before this
-        // returns.
-        self.link_host_leave_then(true, move |ctl| ctl.after_last_save(last, until, Controller::finish_quit));
+        // Then, one-host mode: the line says `leaving`, so followers show nobody rather than
+        // holding this computer for ten seconds (MUST 6), given what is left of the same bound.
+        // The save goes first (the lead's ruling of 20 Dec): while the line leaves, no ask is
+        // sent, so a save asked behind the word was refused at `quitting`. Followers hear the
+        // word later by the save's answer (0.1 to 0.3 s); with a silent server, which the line
+        // goes through too, the save takes the bound and the word none. The windows go at once;
+        // the app ends behind them, bounded. Both waits are timers, which can't tick before
+        // this returns.
+        self.after_last_save(last, until, move |ctl| ctl.link_host_leave_then(true, until, Controller::finish_quit));
         // So what is local is on the disk before anything waits on another device or the
         // server (C57): the queue (its writer waited for), the settings and the downloads'
         // list. The end in `main` writes them once more, after the last of playback. Likes not
@@ -1940,17 +1943,17 @@ impl Controller {
     }
 
     /// Windows ends the session (`session`): it may end the process as soon as this returns,
-    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). What
-    /// can't be had again comes first, in milliseconds: the word to the line, then what is
-    /// local, as `quit` has it, and the journal's last records. Then what waits on others, each
-    /// bounded: the line's close (at most 2 s; it ends as soon as the line has closed) and the
-    /// diagnostics' last checkpoint (at most 5 s). (The Nexus server's helpers are ended after
-    /// this, by `session`, as `main` ends them: at most 2 s each.)
+    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). First, in
+    /// milliseconds, the last save of the shared queue's place is asked for (LEFT-PLACE B); then
+    /// what is local, as `quit` has it, and the journal's last records. Then what waits on
+    /// others, each bounded: the last save's answer, then the word to the line and its close,
+    /// both inside one bound (2 s from the start; the line ends as soon as it has closed), as a
+    /// quit has them (the lead's ruling of 20 Dec: while the line leaves no ask is sent, so the
+    /// save goes before the word); and the diagnostics' last checkpoint (at most 5 s). (The
+    /// Nexus server's helpers are ended after this, by `session`, as `main` ends them: at most
+    /// 2 s each.)
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
-        let waits = self.link_host_leave_word();
-        // LEFT-PLACE B: the last save of the shared queue's place, waited for after the line,
-        // within the same bound from here.
         let last = self.save_shared_queue_at_leaving();
         let until = self.last_save_until();
         self.likes_exit();
@@ -1961,8 +1964,9 @@ impl Controller {
         self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
         crate::journal::finish();
-        self.link_host_leave_wait(waits);
         self.last_save_wait(last, until);
+        let waits = self.link_host_leave_word();
+        self.link_host_leave_wait(waits, until);
         self.finish_quit();
         self.saver.flush();
         diagnostics::finish(self);

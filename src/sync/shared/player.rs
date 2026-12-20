@@ -330,6 +330,10 @@ impl Controller {
     pub(crate) fn after_last_save(
         self: &Rc<Self>, last: Option<Arc<AtomicBool>>, until: u64, then: impl FnOnce(&Rc<Controller>) + 'static,
     ) {
+        // Asked again while a quit waits: the wait under way keeps its bound and its `then`.
+        if self.sharing.player.last_wait.borrow().as_ref().is_some_and(|wait| wait.running()) {
+            return;
+        }
         let Some(done) = last.filter(|done| last_save_waits(done.load(Ordering::Acquire), crate::nexus::link_now_ms(), until)) else {
             return then(self);
         };
