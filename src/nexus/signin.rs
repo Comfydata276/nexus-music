@@ -3708,8 +3708,9 @@ mod quit_hold_tests {
     /// which shows both) holds the list until the window has run it.
     #[test]
     fn a_changed_recap_or_held_question_still_waits_on_the_window() {
+        // (The window's loop is taken once a test: Slint takes one platform a thread.)
+        let (window, dir, paths) = parked("parked-changed");
         for (recap_changed, held_changed) in [(true, false), (false, true), (true, true)] {
-            let (window, dir, paths) = parked("parked-changed");
             let mut changed = Batch::of(epoch_now(), Vec::new(), Cause::Other);
             (changed.recap_changed, changed.held_changed) = (recap_changed, held_changed);
             let (done, worker) = worker_runs(&paths, vec![changed], Duration::from_millis(1_200));
@@ -3717,9 +3718,9 @@ mod quit_hold_tests {
             let shown = window.jobs.recv_timeout(Duration::from_secs(1)).expect("the row and the question, posted");
             shown();
             worker.join().unwrap();
-            drop(window);
-            let _ = std::fs::remove_dir_all(&dir);
         }
+        drop(window);
+        let _ = std::fs::remove_dir_all(&dir);
         // The rest of what waits on the window, as before: the journal's writes and the forgets
         // that are settled there, a hand-over, the sign-in screen, the end of a session.
         let source = include_str!("signin.rs");
