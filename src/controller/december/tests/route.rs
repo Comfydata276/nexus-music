@@ -99,16 +99,26 @@ fn history_held_clears_open_december() {
         let answer = two_dates(example(3));
         ctl.apply_page(ready_answer(&answer), 0.);
         words(&ctl.ui);
-        let before = charts::bar_labels(&answer);
-        let painted_labels = charts::labels(&ctl.ui);
+        let mut before = charts::bar_labels(&answer);
         assert_eq!(before.len(), 31 + 7 + 24);
+        for block in core_page::view(Some(&answer), &LibraryCandidates::default(), ViewState::default()).blocks {
+            match block {
+                Block::Days(days) => before.push(days.spoken),
+                Block::Habits(habits) => before.push(habits.spoken),
+                _ => {}
+            }
+        }
+        let painted_labels = charts::labels(&ctl.ui);
+        assert_eq!(before.len(), 64);
         assert!(before.iter().all(|s| painted_labels.iter().any(|(name, _)| name == s)));
         live.access.held = true;
         listening::TEST_DECEMBER.set(Some((live, noon())));
         listening::held_is(ctl, true);
         cleared(ctl);
         // Still the same frame. Do not settle, scroll or request a snapshot.
-        assert!(charts::labels(&ctl.ui).iter().all(|(name, _)| !before.contains(name)));
+        let after = charts::labels(&ctl.ui);
+        let retained = before.iter().filter(|s| after.iter().any(|(name, _)| name == *s)).count();
+        assert_eq!(retained, 0, "chart labels still available after withdrawal");
         assert_eq!(ctl.ui.global::<ui::View>().get_notice_action(), "Answer now");
         assert!(!listening::fixture_selected());
     });
