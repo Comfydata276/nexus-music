@@ -7,6 +7,7 @@ use wire::Value as _;
 use serde_json::value::to_raw_value;
 
 mod action;
+pub mod off_hold;
 mod start;
 pub use action::{ActionRow, LikeTarget, PlaylistChange, SongsChange, action_label, action_row, download, like,
     offline_switched, playlist, playlist_songs, row_id};

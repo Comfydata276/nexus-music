@@ -14,6 +14,7 @@ use nexus_core::nexus::{
     client::{Happened, JournalAccount, JournalDo, RecapInput, RecapJournalDo, RecapStatus, RecordingScope, Saved}, events::{self, DeviceKind, EventId, Kind, LossCounts}, proto::BackendId,
 };
 use nexus_core::nexus::events::continuation::RestoredPlay;
+use nexus_core::nexus::events::recap::off_hold::{Becomes, Capture, OffHold};
 use serde::{Deserialize, Serialize};
 
 pub(crate) type SearchTicket = EventId;
@@ -42,6 +43,9 @@ struct Observation {
     at: u64,
     kind: Observed,
     recap: Option<RecapObservation>,
+    /// A2-OFFHOLD: captured under core's off: written in the ordinary form, whatever the
+    /// writer's switch says when it gets there (an on kept meanwhile included).
+    ordinary: bool,
 }
 
 #[derive(Clone)]
@@ -117,6 +121,35 @@ impl Service {
 }
 
 static SERVICE: OnceLock<Service> = OnceLock::new();
+
+/// A2-OFFHOLD: core's offs, by account and life, held from core's decision (under the machine's
+/// lock, where its list is queued) until a newer on is kept by the writer; read by the window's
+/// captures and by the writer, on their own threads (core's [`OffHold`] is the rule).
+static OFF_HOLD: Mutex<OffHold<Scope>> = Mutex::new(OffHold::new());
+
+fn off_hold() -> std::sync::MutexGuard<'static, OffHold<Scope>> {
+    OFF_HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A2-OFFHOLD: core's switches as it decided them, numbered in that order, given where the
+/// machine takes them (under its lock, before their list is queued for the worker): an off holds
+/// from here, whatever the worker is still doing. The number goes with the switch to the writer.
+pub(crate) fn recap_decided(effects: Vec<RecapJournalDo>) -> Vec<(RecapJournalDo, u64)> {
+    let mut hold = off_hold();
+    effects.into_iter().map(|effect| {
+        let decision = match effect {
+            RecapJournalDo::SwitchOn { account, life } => hold.decided(Scope::new(account, life), true),
+            RecapJournalDo::SwitchOff { account, life } => hold.decided(Scope::new(account, life), false),
+            _ => 0,
+        };
+        (effect, decision)
+    }).collect()
+}
+
+/// Whether a play's event captured now for `scope` must be kept in the ordinary form.
+fn held_ordinary(scope: Scope) -> bool {
+    off_hold().capture(scope, Capture::Play) == Becomes::Ordinary
+}
 static COUNTERS: Counters = Counters {
     dropped: AtomicU64::new(0), line_full: AtomicU64::new(0),
     files_full: AtomicU64::new(0), refused: AtomicU64::new(0),
@@ -223,7 +256,7 @@ fn change_scope(scope: Option<Scope>, why: Stopped, kept_recap: bool) {
     RECAP_OFF.set(None);
     if let Some(service) = SERVICE.get() {
         service.change(reader::ChangeRequest {
-            update: reader::Update::ScopeChanged(scope), finished: None,
+            update: reader::Update::ScopeChanged(scope), finished: None, decision: None,
         });
     }
     if scope.is_some() && !OPENED.replace(true) {
@@ -291,11 +324,19 @@ pub(crate) fn handle_client(
         JournalDo::ResendAll { backend_id } => Update::ResendAll(*backend_id.as_bytes()),
     };
     let (finished, receipt) = mpsc::channel();
-    submit(ChangeRequest { update, finished: Some(finished) });
+    submit(ChangeRequest { update, finished: Some(finished), decision: None });
     Ok(Some(receipt))
 }
 
+#[cfg(test)]
 pub(crate) fn handle_recap(command: RecapJournalDo, happened: impl FnOnce(Happened) + Send + 'static) -> Option<Receiver<()>> {
+    handle_recap_decided(command, 0, happened)
+}
+
+/// Core's recap effect, `decision` its number if it is a switch (`recap_decided`).
+pub(crate) fn handle_recap_decided(
+    command: RecapJournalDo, decision: u64, happened: impl FnOnce(Happened) + Send + 'static,
+) -> Option<Receiver<()>> {
     use reader::{ChangeRequest, Update};
     use writer::Settlement;
     let update = match command {
@@ -332,8 +373,9 @@ pub(crate) fn handle_recap(command: RecapJournalDo, happened: impl FnOnce(Happen
             Update::RecapSwitch(Scope::new(account, life), false)
         }
     };
+    let decision = matches!(update, Update::RecapSwitch(..)).then_some(decision).filter(|decision| *decision != 0);
     let (finished, receipt) = mpsc::channel();
-    submit(ChangeRequest { update, finished: Some(finished) });
+    submit(ChangeRequest { update, finished: Some(finished), decision });
     Some(receipt)
 }
 
@@ -374,6 +416,7 @@ pub(crate) fn recap_confirmed(status: Option<&RecapStatus>) {
 pub(crate) fn recording_recap() -> bool {
     let Some(scope) = SCOPE.get() else { return false };
     RECAP_OFF.get() != Some(scope) && (RECAP_CONFIRMED.get() == Some(scope) || RECAP_SWITCHED.get() == Some(scope))
+        && !off_hold().held(scope)
 }
 
 pub(crate) fn finish() {
@@ -391,6 +434,13 @@ pub(crate) fn finish() {
 /// The window's last turn of the journal at quit, before its writer is told to close: what
 /// is playing is stopped and the account let go.
 pub(crate) fn closing_turn() {
+    // A2-OFFHOLD: an off core decided that the worker never handed on is kept first, before
+    // anything of this turn (the writer takes changes before what was captured).
+    for (scope, decision) in off_hold().not_kept() {
+        submit(reader::ChangeRequest {
+            update: reader::Update::RecapSwitch(scope, false), finished: None, decision: Some(decision),
+        });
+    }
     change_scope(None, Stopped::Unknown, false);
 }
 
@@ -451,10 +501,11 @@ fn observe(scope: Scope, kind: Observed) -> Option<EventId> {
 
 fn observe_at(scope: Scope, id: EventId, kind: Observed, start: Option<events::recap::StartFacts>) -> bool {
     let at = now_ms();
-    let recap = recording_recap().then(|| RecapObservation {
+    let ordinary = held_ordinary(scope);
+    let recap = (!ordinary && recording_recap()).then(|| RecapObservation {
         local: observed_local_time(at), start: start.map(Box::new),
     });
-    enqueue(scope, Observation { id, at, kind, recap })
+    enqueue(scope, Observation { id, at, kind, recap, ordinary })
 }
 
 fn observed_local_time(at: u64) -> events::recap::LocalTime {
@@ -657,15 +708,17 @@ fn finish_search(search: Search, library: usize, requests: Option<usize>) {
     let Some(scope) = SCOPE.get() else { return };
     let found = library.try_into().unwrap_or(u32::MAX);
     let outside = search.requests.map(|id| (id, search.words.clone()));
+    let ordinary = held_ordinary(scope);
+    let recap = search.recap.filter(|_| !ordinary);
     enqueue(scope, Observation { id: search.id, at: search.at, kind: Observed::Event(Kind::Search {
         words: search.words,
         found, where_: events::SearchedIn::Library,
-    }), recap: search.recap.clone() });
+    }), recap: recap.clone(), ordinary });
     if let Some((id, words)) = outside {
         enqueue(scope, Observation { id, at: search.at, kind: Observed::Event(Kind::Search {
             words, found: requests.unwrap_or(0).try_into().unwrap_or(u32::MAX),
             where_: events::SearchedIn::Requests,
-        }), recap: search.recap });
+        }), recap, ordinary });
     }
 }
 
@@ -1009,6 +1062,8 @@ pub(crate) mod tests {
         /// The window's journal for this account and life, recording in the recap form (the
         /// server's yes taken), as a run that was On when the person did what the test does.
         pub(crate) fn window(account: JournalAccount, life: u64) -> Self {
+            // A run of its own: no off held by an earlier case of the same account.
+            *off_hold() = OffHold::new();
             let probe = Self::for_scope(Scope::new(account, life));
             change_scope(Some(probe.scope), Stopped::Stopped, false);
             probe.confirm(true);

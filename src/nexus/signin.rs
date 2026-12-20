@@ -455,7 +455,8 @@ struct Batch {
     epoch: u64,
     dos: Vec<Do>,
     line: Vec<LineEffect>,
-    recap: Vec<RecapJournalDo>,
+    /// Core's recap effects, each switch with its number (A2-OFFHOLD, `journal::recap_decided`).
+    recap: Vec<(RecapJournalDo, u64)>,
     recap_status: Option<RecapStatus>,
     /// A2: what to show at a server that takes choices (`None`: what was shown before A2).
     recap_choice: Option<RecapChoiceView>,
@@ -578,7 +579,8 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     let session = machine.client.app_session();
     let session_changed = session != machine.session;
     machine.session = session;
-    let recap = machine.client.take_recap_journal();
+    // A2-OFFHOLD: core's off holds from here, under the lock of the step that decided it.
+    let recap = crate::journal::recap_decided(machine.client.take_recap_journal());
     let recap_status = machine.client.recap_status();
     let recap_choice = machine.client.recap_choice();
     let recap_changed = recap_status != machine.recap || recap_choice != machine.recap_choice;
@@ -1465,7 +1467,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         let update = machine.drive_line(update, now, &given);
         LINE_WAKE.notify_one();
         machine.made += 1;
-        let recap = machine.client.take_recap_journal();
+        let recap = crate::journal::recap_decided(machine.client.take_recap_journal());
         let recap_status = machine.client.recap_status();
         let recap_choice = machine.client.recap_choice();
         let batch = Batch {
@@ -1556,14 +1558,14 @@ fn on_window_settled(epoch: u64, job: impl FnOnce() -> Option<Receiver<bool>> + 
 
 /// Life changes belong to a position in this core turn. Reads and outcomes
 /// come after the ordinary effects of this turn.
-fn recording_effects(dos: Vec<Do>, recap: Vec<RecapJournalDo>) -> impl Iterator<Item = TurnEffect> {
+fn recording_effects<T: RecapEffect>(dos: Vec<Do>, recap: Vec<T>) -> impl Iterator<Item = TurnEffect<T>> {
     let (lifecycle, recap): (Vec<_>, _) = recap.into_iter().partition(|effect|
-        matches!(effect, RecapJournalDo::LifeMoved { .. } | RecapJournalDo::ResendAll { .. }));
+        matches!(effect.effect(), RecapJournalDo::LifeMoved { .. } | RecapJournalDo::ResendAll { .. }));
     let mut lifecycle = lifecycle.into_iter().peekable();
     let mut ordered = Vec::with_capacity(dos.len() + lifecycle.len() + recap.len());
     for (index, ordinary) in dos.into_iter().enumerate() {
         ordered.push(TurnEffect::Ordinary(ordinary));
-        while lifecycle.peek().is_some_and(|effect| match effect {
+        while lifecycle.peek().is_some_and(|effect| match effect.effect() {
             RecapJournalDo::LifeMoved { after, .. } | RecapJournalDo::ResendAll { after, .. } => *after == index + 1,
             _ => false,
         }) {
@@ -1575,9 +1577,26 @@ fn recording_effects(dos: Vec<Do>, recap: Vec<RecapJournalDo>) -> impl Iterator<
     ordered.into_iter()
 }
 
-enum TurnEffect {
+/// A recap effect as a list carries it: with its switch's number (A2-OFFHOLD), or alone.
+trait RecapEffect {
+    fn effect(&self) -> &RecapJournalDo;
+}
+
+impl RecapEffect for RecapJournalDo {
+    fn effect(&self) -> &RecapJournalDo {
+        self
+    }
+}
+
+impl RecapEffect for (RecapJournalDo, u64) {
+    fn effect(&self) -> &RecapJournalDo {
+        &self.0
+    }
+}
+
+enum TurnEffect<T = (RecapJournalDo, u64)> {
     Ordinary(Do),
-    Recap(RecapJournalDo),
+    Recap(T),
 }
 
 /// Does each thing, in the order given. Says how it went: if a keep or forget did not hold,
@@ -1594,8 +1613,8 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
         }
         let thing = match effect {
             TurnEffect::Ordinary(thing) => thing,
-            TurnEffect::Recap(effect) => {
-                if do_recap_journal(epoch, effect) != Done::All { return Done::Stopped; }
+            TurnEffect::Recap((effect, decision)) => {
+                if do_recap_journal(epoch, effect, decision) != Done::All { return Done::Stopped; }
                 continue;
             }
         };
@@ -1766,13 +1785,13 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
     }
 }
 
-fn do_recap_journal(epoch: u64, journal: RecapJournalDo) -> Done {
+fn do_recap_journal(epoch: u64, journal: RecapJournalDo, decision: u64) -> Done {
     let taken = match &journal {
         RecapJournalDo::Taken { account, life, .. } => Some((*account, *life)),
         _ => None,
     };
     let (handed, receipt) = mpsc::channel();
-    if !on_window(epoch, move || { let _ = handed.send(crate::journal::handle_recap(journal, tell)); }) {
+    if !on_window(epoch, move || { let _ = handed.send(crate::journal::handle_recap_decided(journal, decision, tell)); }) {
         return Done::Stopped;
     }
     match receipt.recv() {

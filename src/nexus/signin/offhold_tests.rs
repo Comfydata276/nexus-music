@@ -122,7 +122,7 @@ impl OffRig {
 
     /// Core's switches in the lists held so far, in order (`true` for on).
     fn switches(&self) -> Vec<bool> {
-        self.held.iter().flat_map(|batch| &batch.recap).filter_map(|effect| match effect {
+        self.held.iter().flat_map(|batch| &batch.recap).filter_map(|(effect, _)| match effect {
             RecapJournalDo::SwitchOn { .. } => Some(true),
             RecapJournalDo::SwitchOff { .. } => Some(false),
             _ => None,
@@ -131,7 +131,7 @@ impl OffRig {
 
     /// How many lists held come before core's last switch off.
     fn before_the_off(&self) -> usize {
-        self.held.iter().rposition(|batch| batch.recap.iter().any(|effect| matches!(effect, RecapJournalDo::SwitchOff { .. })))
+        self.held.iter().rposition(|batch| batch.recap.iter().any(|(effect, _)| matches!(effect, RecapJournalDo::SwitchOff { .. })))
             .expect("core's off held")
     }
 
@@ -139,9 +139,9 @@ impl OffRig {
     /// it hands them (on the window's thread; this one).
     fn let_go(&mut self, lists: usize) {
         for batch in self.held.drain(..lists.min(self.held.len())) {
-            for effect in batch.recap {
+            for (effect, decision) in batch.recap {
                 if matches!(effect, RecapJournalDo::SwitchOn { .. } | RecapJournalDo::SwitchOff { .. }) {
-                    let _ = journal::handle_recap(effect, |_| {});
+                    let _ = journal::handle_recap_decided(effect, decision, |_| {});
                 }
             }
         }
@@ -190,8 +190,9 @@ fn act() {
     }
 }
 
+/// Dropped in this order: the probe and the worker's line before the lock (`_one`, last) lets the
+/// next case in.
 struct Case {
-    _one: std::sync::MutexGuard<'static, ()>,
     dir: std::path::PathBuf,
     root: std::path::PathBuf,
     probe: JournalProbe,
@@ -200,6 +201,7 @@ struct Case {
     before: std::collections::BTreeMap<std::path::PathBuf, String>,
     /// The Switch off out, for `Way::Press`.
     press: Option<u64>,
+    _one: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Case {

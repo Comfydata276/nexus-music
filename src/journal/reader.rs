@@ -120,6 +120,9 @@ pub(super) enum Update {
 pub(super) struct ChangeRequest {
     pub(super) update: Update,
     pub(super) finished: Option<Sender<()>>,
+    /// A2-OFFHOLD: for core's switch, its number (`journal::recap_decided`): once the writer has
+    /// kept it, the hold is told.
+    pub(super) decision: Option<u64>,
 }
 
 #[derive(Clone, Copy)]

@@ -533,7 +533,8 @@ impl Writer {
         // Compute recovery before pruning, so removing an old file containing a stop
         // cannot turn a previously closed start into an open one.
         if recover {
-            let switched = current.recap.switched(scope.life);
+            // A2-OFFHOLD: under core's off, a play left open is closed in the ordinary form.
+            let switched = current.recap.switched(scope.life) && !super::off_hold().held(scope);
             let open = if switched {
                 intervals
             } else {
@@ -726,7 +727,15 @@ impl Writer {
         &mut self, scope: Scope, action: &mut ActionRows,
         mut append: impl FnMut(&mut recap_lane::Lane, u64, &events::recap::Row) -> io::Result<bool>,
     ) -> io::Result<()> {
-        if action.parts.is_empty() || !self.activate_current_life(scope)? {
+        if action.parts.is_empty() {
+            return Ok(());
+        }
+        // A2-OFFHOLD: core decided off for this account and life: not recorded, not retried.
+        if super::off_hold().held(scope) {
+            action.parts.clear();
+            return Ok(());
+        }
+        if !self.activate_current_life(scope)? {
             return Ok(());
         }
         let mut current = self.current.take().ok_or_else(|| invalid(()))?;
@@ -773,7 +782,10 @@ impl Writer {
                     return Ok(());
                 }
                 let Some(mut current) = self.current.take() else { return Err(invalid(())) };
-                let using_recap = current.recap.choose(scope.life, observation.recap.is_some())?;
+                // A2-OFFHOLD: captured under core's off, or core's off held now: the ordinary
+                // form, never the switch installed for it.
+                let ordinary = observation.ordinary || super::off_hold().held(scope);
+                let using_recap = !ordinary && current.recap.choose(scope.life, observation.recap.is_some())?;
                 let Some(kind) = self.event_kind(&current, observation.id, observation.kind) else {
                     self.current = Some(current);
                     return Ok(());
@@ -791,10 +803,13 @@ impl Writer {
             Message::Wake => Ok(()),
             Message::Action(scope, mut action) => self.write_action(scope, &mut action),
             Message::RecapCheckpoint(scope, active) => {
+                // A2-OFFHOLD: no recap place kept, and no switch installed, under core's off.
+                if super::off_hold().held(scope) { return Ok(()); }
                 if !self.activate_current_life(scope)? { return Ok(()); }
                 let active = active.map(|(start, position, heard)| (self.resolved_start(scope, start), position, heard));
                 let current = self.current.as_mut().ok_or_else(|| invalid(()))?;
-                current.recap.choose(scope.life, true)?;
+                // Off on disk (the marker of the life): no recap place either.
+                if !current.recap.choose(scope.life, true)? { return Ok(()); }
                 if let (Some((start, position_ms, heard_ms)), Some((open, opened))) = (active, current.opened)
                     && start == open
                 {
@@ -1084,6 +1099,17 @@ fn changes_overlap(first: &Update, second: &Update) -> bool {
     }
 }
 
+/// A change is on disk: its sender is told, and for core's switch, the hold (A2-OFFHOLD: a newer
+/// on kept lifts core's off; an off kept is no longer to be kept at quit).
+fn kept(request: ChangeRequest) {
+    if let (Update::RecapSwitch(scope, on), Some(decision)) = (&request.update, request.decision) {
+        super::off_hold().applied(*scope, decision, *on);
+    }
+    if let Some(finished) = request.finished {
+        let _ = finished.send(());
+    }
+}
+
 fn apply_changes(writer: &mut Writer, queue: &mut VecDeque<QueuedChange>, now: Instant) -> bool {
     let mut blocked = VecDeque::<QueuedChange>::new();
     let mut changed = false;
@@ -1092,9 +1118,7 @@ fn apply_changes(writer: &mut Writer, queue: &mut VecDeque<QueuedChange>, now: I
             .any(|earlier| changes_overlap(&earlier.request.update, &next.request.update))
         {
             if writer.update(&next.request.update).is_ok() {
-                if let Some(finished) = next.request.finished {
-                    let _ = finished.send(());
-                }
+                kept(next.request);
                 changed = true;
                 continue;
             }
@@ -1315,7 +1339,6 @@ pub(super) fn run(
     }
 }
 
-#[cfg(test)]
 /// The tests' writer turn: the changes given, each acknowledged as its loop does, then the
 /// messages.
 #[cfg(test)]
@@ -1323,15 +1346,14 @@ pub(super) fn drain_probe(root: &Path, updates: Vec<ChangeRequest>, messages: im
     let mut writer = Writer::open(root.to_owned()).unwrap();
     for request in updates {
         writer.update(&request.update).unwrap();
-        if let Some(finished) = request.finished {
-            let _ = finished.send(());
-        }
+        kept(request);
     }
     for message in messages {
         writer.handle(message).unwrap();
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_probe(root: &Path, messages: impl IntoIterator<Item = Message>) {
     let mut writer = Writer::open(root.to_owned()).unwrap();
     for message in messages {
@@ -1366,7 +1388,7 @@ mod tests {
     }
 
     fn observation(id: u8, kind: Kind) -> Observation {
-        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind: Observed::Event(kind), recap: None }
+        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind: Observed::Event(kind), recap: None, ordinary: false }
     }
 
     fn recorded(observation: Observed) -> Kind {
@@ -1600,7 +1622,7 @@ mod tests {
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         update.send(ChangeRequest {
-            update: Update::ResendAll(scope.account.backend), finished: Some(finished),
+            update: Update::ResendAll(scope.account.backend), finished: Some(finished), decision: None,
         }).unwrap();
         let thread = std::thread::spawn(move || run(root, line, Likes::default(), updates, waiting, &worker));
         let result = receipt.recv_timeout(Duration::from_secs(5));
@@ -1785,7 +1807,7 @@ mod tests {
             let (finished, receipt) = mpsc::channel();
             let update = Update::Settle(scope, vec![open(id).id], Settlement::Taken(now_ms()));
             queue.push_back(QueuedChange {
-                request: ChangeRequest { update, finished: Some(finished) }, retry: Retry::default(),
+                request: ChangeRequest { update, finished: Some(finished), decision: None }, retry: Retry::default(),
             });
             receipts.push(receipt);
         }
