@@ -147,8 +147,7 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
 
 fn content(page: &Content, announce: bool) -> ui::DecemberPage {
     let view = &page.view;
-    let blocks = model(view.blocks.iter().enumerate().filter_map(|(index, block)| {
-        // Keep the original core slot for row activation even when a block is skipped.
+    let blocks = model(view.blocks.iter().enumerate().map(|(index, block)| {
         let mut out = match block {
             Block::Overview(a) => {
                 let first = &a.first_song;
@@ -188,10 +187,17 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
                 heading: days.heading.as_str().into(), days: bars(&days.bars), lines: lines(&days.lines),
                 notes: lines(&days.notes), spoken: days.spoken.as_str().into(), ..Default::default()
             },
-            Block::Habits(_) => return None,
+            Block::Habits(habits) => ui::DecemberBlock {
+                heading: habits.heading.as_str().into(), spoken: habits.spoken.as_str().into(),
+                charts: model(habits.charts.iter().map(|series| ui::DecemberSeries {
+                    heading: series.heading.as_str().into(), summary: series.summary.as_str().into(),
+                    bars: bars(&series.bars),
+                })),
+                notes: lines(&habits.notes), ..Default::default()
+            },
         };
         out.slot = index as i32;
-        Some(out)
+        out
     }));
     ui::DecemberPage {
         title: view.title.as_str().into(), subtitle: view.subtitle.as_str().into(), rule: view.rule_note.as_str().into(),

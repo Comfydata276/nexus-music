@@ -21,11 +21,18 @@ component Heading inherits Text {
 component DecemberChart inherits VerticalLayout {
     in property <string> heading;
     in property <string> spoken;
+    in property <string> summary;
     in property <[HabitBar]> bars;
     spacing: 6px;
     HorizontalLayout {
         spacing: 8px;
-        Heading {
+        if root.spoken == "": Heading {
+            text: root.heading;
+            font-size: 17px;
+            accessible-role: none;
+            horizontal-stretch: 0;
+        }
+        if root.spoken != "": Heading {
             text: root.heading;
             accessible-role: text;
             accessible-label: root.spoken;
@@ -40,6 +47,7 @@ component DecemberChart inherits VerticalLayout {
             accessible-role: none;
         }
     }
+    if root.summary != "": Note { text: root.summary; color: Theme.text; accessible-role: none; }
     plot := HabitPlot { bars: root.bars; }
 }
 
@@ -233,10 +241,15 @@ export component DecemberContent inherits VerticalLayout {
             keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
         }
         for words in section.lines: Note { text: words; color: Theme.text; accessible-role: none; }
-        // Days already includes the gap and estimate notes in its spoken summary.
+        for chart in section.charts: DecemberChart {
+            heading: chart.heading;
+            summary: chart.summary;
+            bars: chart.bars;
+        }
+        // Each chart block's spoken heading includes its summaries and notes.
         for words in section.notes: VerticalLayout {
-            if section.lines.length > 0: Note { text: words; accessible-role: none; }
-            if section.lines.length == 0: Note { text: words; }
+            if section.days.length > 0 || section.charts.length > 0: Note { text: words; accessible-role: none; }
+            if section.days.length == 0 && section.charts.length == 0: Note { text: words; }
         }
     }
     if View.december.about-heading != "": Heading { text: View.december.about-heading; }

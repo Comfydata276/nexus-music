@@ -105,12 +105,17 @@ export struct HabitChart {
     bars: [HabitBar],
 }
 
+export struct DecemberSeries {
+    heading: string, summary: string, bars: [HabitBar],
+}
+
 export struct DecemberBlock {
     songs: bool,
     slot: int, heading: string, spoken: string,
     song: string, artist: string, album: string, playlist: string, time: string,
     figures: [DecemberFigure],
     days: [HabitBar],
+    charts: [DecemberSeries],
     summary: string, note: string, rows: [DecemberRow],
     lines: [string], notes: [string],
 }
