@@ -1251,7 +1251,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let recap_status = batch.recap_status.clone();
     let recap_choice = batch.recap_choice.take();
     let held = std::mem::take(&mut batch.held);
-    let shows = batch.recap_changed || batch.held_changed;
+    let shows = batch.recap_changed || batch.held_changed || publishes_account(&batch.dos);
     match perform(paths, batch) {
         Done::All => {}
         Done::NotKept => {
@@ -1274,10 +1274,11 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         tell(Happened::Recap(RecapInput::Enable));
         tell(Happened::Held(HeldInput::Enable));
     }
-    // The recap row and the held question, waited for only when they changed (or at a start):
-    // a list with nothing new to show (an ask, a result, the line's status) never waits on the
-    // window's thread, which may be held up (QUIT-HOLD: frozen for 2 s at a quit's hide under
-    // Wine), so the asks after it go out meanwhile. Nothing below reads what the window shows:
+    // The recap row and the held question, waited for only when they changed, when the list
+    // published the account (which the row also reads), or at a start: a list with nothing new
+    // to show (an ask, a result, the line's status) never waits on the window's thread, which
+    // may be held up (QUIT-HOLD: frozen for 2 s at a quit's hide under Wine), so the asks after
+    // it go out meanwhile. Nothing below reads what the window shows:
     // what is posted to it afterwards still comes after what was posted before.
     if shows {
         on_window(epoch, move || {
@@ -1290,6 +1291,18 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         perform_line(epoch, effect);
     }
     Done::All
+}
+
+/// R-LEFT round 2: whether a list publishes the account to the journal, which the recap row
+/// also reads (`journal::recording()`, the recap's confirmation), so the row is drawn again
+/// after it: a sign-in kept (the notice's OK; an answer that renews the session), a sign-in
+/// forgotten (a sign-out; with the first, how a session ends, `ends_session`), and a music
+/// login handed over (`hand_over` publishes the account before the player has the login).
+/// These lists wait on the window already, for the publish itself. A list that is not kept
+/// publishes "nobody" in `not_kept_shown` and stops this run before any redraw, as it did
+/// before QUIT-HOLD.
+fn publishes_account(dos: &[Do]) -> bool {
+    dos.iter().any(|thing| matches!(thing, Do::Keep(Keep::Saved(_)) | Do::Forget(Forget::Saved) | Do::Hand(Hand::Login { .. })))
 }
 
 fn close_unperformed_openings(epoch: u64, effects: Vec<LineEffect>) {
