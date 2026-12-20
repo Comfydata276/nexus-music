@@ -81,7 +81,7 @@ export component HabitPlot inherits FocusScope {
             width: self.preferred-width;
             x: clamp((parent.width - self.width) / 2, -index * root.slot, root.room - index * root.slot - self.width);
             y: 71px;
-            text: bar.tick;
+            text: root.visible ? bar.tick : "";
             color: bar.today ? Theme.text : Theme.muted;
             font-size: 12px;
             accessible-role: none;
@@ -183,7 +183,7 @@ export component HabitPanel inherits Rectangle {
         x: Theme.page-pad;
         y: root.top;
         width: root.room;
-        visible: View.stats-habits.length > 0;
+        visible: root.chart.bars.length > 0;
         bars: root.chart.bars;
         title: root.chart.title;
         panel-overlap: root.panel-overlap;
