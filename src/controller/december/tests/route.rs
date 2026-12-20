@@ -350,4 +350,5 @@ fn december_refresh_keeps_focus_and_missing_rows_inert() {
     });
 }
 
+mod bars;
 mod fixes;

@@ -1,0 +1,103 @@
+use super::*;
+use slint::private_unstable_api::re_exports::AccessibleStringProperty;
+
+fn delegated(ui: &ui::MainWindow) -> Option<usize> {
+    let item = WindowInner::from_pub(ui.window()).focus_item.borrow().upgrade()?;
+    item.accessible_string_property(AccessibleStringProperty::DelegateFocus)?.parse().ok()
+}
+
+fn tab_to_chart(win: &Shown) {
+    win.ctl.ui.invoke_keys_to_window();
+    for _ in 0..16 {
+        win.key(Key::Tab);
+        if delegated(&win.ctl.ui).is_some() { return; }
+    }
+    panic!("Tab never reached a chart");
+}
+
+fn check(win: &Shown, index: usize, caption: &str, right: f32) {
+    let ui = &win.ctl.ui;
+    assert_eq!(delegated(ui), Some(index), "spoken slot for {caption}");
+    let top = ui.global::<ui::View>().get_search_top();
+    let bottom = ui.window().size().height as f32 - 84.;
+    let text = fixes::last_text(win, caption);
+    let slot = charts::labels(ui).into_iter().find(|(name, rect)| name == caption && rect.height() >= 64.).unwrap().1;
+    for r in [slot, text] {
+        assert!(r.min_y() >= top && r.max_y() <= bottom && r.max_x() <= right, "{caption} outside {top}..{bottom} and {right}: {r:?}");
+    }
+}
+
+#[test]
+fn stats_without_month_links_reads_gaps_and_gives_the_queue_back_its_keys() {
+    run(|win, _| {
+        use nexus_core::nexus::events::habits::{HabitBar, HabitChart};
+        let ui = &win.ctl.ui;
+        let app = ui.global::<ui::App>();
+        let player = ui.global::<ui::Player>();
+        player.set_queue(slint::ModelRc::new(slint::VecModel::from(vec![ui::Track::default(); 3])));
+        let captions = ["12 am to 1 am, 0 starts", "1 am to 2 am, 2 starts"];
+        let mut data = crate::pages::stats_page(0, None, "", None, &[]);
+        data.stats_habits.push(HabitChart {
+            title: "Song starts by hour".into(), range: String::new(), scale: "2 starts".into(), previous: None, next: None,
+            bars: captions.iter().enumerate().map(|(i, s)| HabitBar {
+                text: s.to_string(), height: 64 * i as u8, tick: String::new(), today: false,
+            }).collect(),
+        });
+        win.ctl.apply_page(data, 0.);
+        ui.global::<ui::View>().set_december_entry("".into());
+        let seeks = Rc::new(Cell::new(0));
+        let count = seeks.clone();
+        player.on_seek_by(move |_| count.set(count.get() + 1));
+        for (width, height, right) in [(820., 560., 532.), (1143., 746., 830.)] {
+            ui.window().set_size(slint::LogicalSize::new(width, height));
+            app.set_queue_open(width >= 1100.);
+            app.set_queue_over(width < 1100.);
+            win.settle();
+            tab_to_chart(win);
+            assert!(!app.get_keys_in_queue());
+            check(win, 0, captions[0], right);
+            for (key, expected) in [(Key::LeftArrow, 0), (Key::RightArrow, 1), (Key::RightArrow, 1), (Key::LeftArrow, 0)] {
+                win.key(key);
+                check(win, expected, captions[expected], right);
+            }
+            assert_eq!(seeks.take(), 0);
+            win.key(Key::F6);
+            assert!(app.get_keys_in_queue());
+            assert!(delegated(ui).is_none());
+            win.key(Key::F6);
+            win.key(Key::RightArrow);
+            assert_eq!(seeks.take(), 1);
+        }
+    });
+}
+
+#[test]
+fn december_one_tab_per_series_reads_the_same_caption_and_withdraws_it() {
+    run(|win, mut live| {
+        let ctl = &win.ctl;
+        let ui = &ctl.ui;
+        painted(ctl, live);
+        let answer = two_dates(example(3));
+        let labels = charts::bar_labels(&answer);
+        ctl.apply_page(ready_answer(&answer), 0.);
+        for (width, height, right) in [(1143., 746., 830.), (820., 560., 532.)] {
+            ui.window().set_size(slint::LogicalSize::new(width, height));
+            ui.global::<ui::App>().set_queue_open(width >= 1100.);
+            ui.global::<ui::App>().set_queue_over(width < 1100.);
+            win.settle();
+            tab_to_chart(win);
+            for start in [0, 31, 38] {
+                if start != 0 { win.key(Key::Tab); }
+                check(win, 0, &labels[start], right);
+                win.key(Key::RightArrow);
+                check(win, 1, &labels[start + 1], right);
+            }
+        }
+        live.access.held = true;
+        listening::TEST_DECEMBER.set(Some((live, noon())));
+        listening::held_is(ctl, true);
+        assert!(delegated(ui).is_none());
+        assert!(charts::labels(ui).iter().all(|(s, _)| !labels.contains(s)));
+        assert!(!words(ui).contains(&labels[39]));
+    });
+}
