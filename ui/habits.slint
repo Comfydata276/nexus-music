@@ -1,6 +1,6 @@
 // Shared projection supplies every string, the slot order and the height in 64 steps.
 import { Theme } from "theme.slint";
-import { View, HabitChart } from "types.slint";
+import { View, HabitBar, HabitChart } from "types.slint";
 import { LinkText } from "widgets.slint";
 
 export component HabitPanel inherits Rectangle {
@@ -8,13 +8,10 @@ export component HabitPanel inherits Rectangle {
     in property <length> panel-overlap;
     callback keys-gained();
     property <length> room: self.width - 2 * Theme.page-pad;
-    property <length> slot: self.room / max(1, self.chart.bars.length);
     property <bool> has-links: self.chart.previous-label != "" || self.chart.next-label != "";
     // At the minimum width the queue covers the right end of the date row.
     property <bool> stack-links: self.has-links && self.panel-overlap > 0px;
     property <length> top: self.chart.dates == "" ? 36px : self.stack-links ? 86px : 62px;
-    property <int> hovered: pointer-area.has-hover && self.slot > 0px
-        ? floor(pointer-area.mouse-x / self.slot) : -1;
     height: self.top + 96px;
 
     HorizontalLayout {
@@ -33,9 +30,8 @@ export component HabitPanel inherits Rectangle {
             horizontal-stretch: 0;
         }
         Text {
-            text: root.hovered >= 0 && root.hovered < root.chart.bars.length
-                ? root.chart.bars[root.hovered].caption : root.chart.scale;
-            color: root.hovered >= 0 ? Theme.text : Theme.muted;
+            text: plot.caption != "" ? plot.caption : root.chart.scale;
+            color: plot.hovered >= 0 ? Theme.text : Theme.muted;
             font-size: 13px;
             min-width: 0px;
             horizontal-stretch: 1;
@@ -78,17 +74,35 @@ export component HabitPanel inherits Rectangle {
         }
     }
 
-    Rectangle {
+    plot := HabitPlot {
         x: Theme.page-pad;
-        y: root.top + 64px;
+        y: root.top;
         width: root.room;
+        bars: root.chart.bars;
+    }
+}
+
+// Both listening pages use the whole slot as the hit area, including a zero bar.
+export component HabitPlot inherits Rectangle {
+    in property <[HabitBar]> bars;
+    height: 90px;
+    property <length> slot: self.width / max(1, self.bars.length);
+    out property <int> hovered: pointer-area.has-hover && self.slot > 0px
+        ? floor(pointer-area.mouse-x / self.slot) : -1;
+    out property <string> caption: self.hovered >= 0 && self.hovered < self.bars.length
+        ? self.bars[self.hovered].caption : "";
+
+    Rectangle {
+        x: 0px;
+        y: 64px;
+        width: root.width;
         height: 1px;
         background: Theme.line;
     }
 
-    for bar[index] in root.chart.bars: Rectangle {
-        x: Theme.page-pad + index * root.slot;
-        y: root.top;
+    for bar[index] in root.bars: Rectangle {
+        x: index * root.slot;
+        y: 0px;
         width: root.slot;
         height: 90px;
         accessible-role: list-item;
@@ -99,7 +113,7 @@ export component HabitPanel inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: 64px - self.height;
             height: bar.steps * 1px;
-            background: root.hovered == index ? Theme.text : bar.today ? Theme.accent-bright : Theme.accent;
+            background: root.hovered == index ? Theme.text : bar.today || bar.emphasis ? Theme.accent-bright : Theme.accent;
             border-radius: min(3px, self.height / 2);
         }
         if bar.today: Rectangle {
@@ -112,7 +126,7 @@ export component HabitPanel inherits Rectangle {
         if bar.tick != "": Text {
             // Centre interior labels. Keep the first and last inside the plot.
             width: self.preferred-width;
-            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.room - index * root.slot - self.width);
+            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.width - index * root.slot - self.width);
             y: 71px;
             text: bar.tick;
             color: bar.today ? Theme.text : Theme.muted;
@@ -121,9 +135,9 @@ export component HabitPanel inherits Rectangle {
         }
     }
     pointer-area := TouchArea {
-        x: Theme.page-pad;
-        y: root.top;
-        width: root.room;
+        x: 0px;
+        y: 0px;
+        width: root.width;
         height: 90px;
         accessible-role: none;
     }

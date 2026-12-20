@@ -1,6 +1,7 @@
 // One page inside StackPage's scroll view. All wording and section order come from core.
 import { Theme } from "theme.slint";
-import { App, View, DecemberBlock, DecemberFigure, DecemberRow } from "types.slint";
+import { App, View, DecemberBlock, DecemberFigure, DecemberRow, HabitBar } from "types.slint";
+import { HabitPlot } from "habits.slint";
 import { Cover, TextButton, TrackRow } from "widgets.slint";
 
 component Note inherits Text {
@@ -15,6 +16,31 @@ component Heading inherits Text {
     font-size: 20px;
     font-weight: 700;
     wrap: word-wrap;
+}
+
+component DecemberChart inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> spoken;
+    in property <[HabitBar]> bars;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Heading {
+            text: root.heading;
+            accessible-role: text;
+            accessible-label: root.spoken;
+            horizontal-stretch: 0;
+        }
+        Note {
+            text: plot.caption;
+            color: Theme.text;
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    plot := HabitPlot { bars: root.bars; }
 }
 
 component RankedRow inherits Rectangle {
@@ -187,7 +213,12 @@ export component DecemberContent inherits VerticalLayout {
                 for cell in 3: Figure { item: section.figures[line * 3 + cell]; }
             }
         }
-        if section.song == "": Heading {
+        if section.days.length > 0: DecemberChart {
+            heading: section.heading;
+            spoken: section.spoken;
+            bars: section.days;
+        }
+        if section.song == "" && section.days.length == 0: Heading {
             text: section.heading;
             accessible-role: text;
             accessible-label: section.spoken != "" ? section.spoken : section.heading;

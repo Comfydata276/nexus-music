@@ -1,5 +1,5 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
-use nexus_core::nexus::events::december::{Block, ListSection, TargetKind, TITLE};
+use nexus_core::nexus::events::december::{Block, ChartBar, ListSection, TargetKind, TITLE};
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
@@ -110,6 +110,13 @@ fn lines(words: &[String]) -> ModelRc<SharedString> {
     model(words.iter().map(|s| s.as_str().into()))
 }
 
+fn bars(items: &[ChartBar]) -> ModelRc<ui::HabitBar> {
+    model(items.iter().map(|bar| ui::HabitBar {
+        tick: bar.tick.as_str().into(), caption: bar.spoken.as_str().into(),
+        steps: i32::from(bar.height), emphasis: bar.emphasis, today: false,
+    }))
+}
+
 fn optional(words: &Option<String>) -> SharedString {
     words.as_deref().unwrap_or_default().into()
 }
@@ -177,9 +184,8 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
                 })),
                 ..Default::default()
             },
-            // Days has its own spoken summary. Its bars and the Habits charts come in 7e.
             Block::Days(days) => ui::DecemberBlock {
-                heading: days.heading.as_str().into(), lines: lines(&days.lines),
+                heading: days.heading.as_str().into(), days: bars(&days.bars), lines: lines(&days.lines),
                 notes: lines(&days.notes), spoken: days.spoken.as_str().into(), ..Default::default()
             },
             Block::Habits(_) => return None,

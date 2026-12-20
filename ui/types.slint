@@ -91,6 +91,7 @@ export struct DecemberBlock {
     slot: int, heading: string, spoken: string,
     song: string, artist: string, album: string, playlist: string, time: string,
     figures: [DecemberFigure],
+    days: [HabitBar],
     summary: string, note: string, rows: [DecemberRow],
     lines: [string], notes: [string],
 }
@@ -107,6 +108,7 @@ export struct HabitBar {
     caption: string,
     steps: int,
     today: bool,
+    emphasis: bool,
 }
 
 export struct HabitChart {
