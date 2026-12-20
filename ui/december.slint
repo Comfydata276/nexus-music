@@ -1,7 +1,7 @@
 // One page inside StackPage's scroll view. All wording and section order come from core.
 import { Theme } from "theme.slint";
 import { App, View, DecemberBlock, DecemberFigure, DecemberRow } from "types.slint";
-import { Cover, TextButton } from "widgets.slint";
+import { Cover, TextButton, TrackRow } from "widgets.slint";
 
 component Note inherits Text {
     color: Theme.muted;
@@ -19,16 +19,28 @@ component Heading inherits Text {
 
 component RankedRow inherits Rectangle {
     in property <DecemberRow> item;
+    in property <int> index;
+    property <bool> song: root.item.track.id != "";
     callback activate();
     callback keys-gained();
-    height: root.item.detail == "" ? 40px : 52px;
+    height: root.song ? 56px : root.item.detail == "" ? 40px : 52px;
     border-radius: 6px;
     property <bool> focused;
     border-width: root.focused && root.item.available ? 2px : 0px;
     border-color: Theme.text;
     background: touch.has-hover && root.item.available ? Theme.hover : transparent;
 
-    HorizontalLayout {
+    if root.song: TrackRow {
+        track: root.item.track;
+        index: root.index;
+        ranked-label: root.item.spoken;
+        show-number: false;
+        show-added: true;
+        show-album: false;
+        picked(ctrl, shift) => { View.track-clicked(root.index, ctrl, shift); }
+        activated => { root.activate(); }
+    }
+    if !root.song: HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
         spacing: 10px;
@@ -58,9 +70,11 @@ component RankedRow inherits Rectangle {
         accessible-label: root.item.spoken;
     }
     if root.item.available: FocusScope {
-        accessible-role: button;
-        accessible-label: root.item.spoken;
-        accessible-action-default => { if root.item.available { root.activate(); } }
+        if !root.song: Rectangle {
+            accessible-role: button;
+            accessible-label: root.item.spoken;
+            accessible-action-default => { if root.item.available { root.activate(); } }
+        }
         focus-gained(reason) => { root.focused = true; root.keys-gained(); }
         focus-lost(reason) => { root.focused = false; }
         key-pressed(event) => {
@@ -72,7 +86,7 @@ component RankedRow inherits Rectangle {
         }
     }
     touch := TouchArea {
-        enabled: root.item.available;
+        enabled: root.item.available && !root.song;
         mouse-cursor: root.item.available ? pointer : default;
         clicked => { root.activate(); }
     }
@@ -174,6 +188,7 @@ export component DecemberContent inherits VerticalLayout {
         if section.note != "": Note { text: section.note; }
         for item[index] in section.rows: RankedRow {
             item: item;
+            index: index;
             activate => { View.december-activate(section.slot, index); }
             keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
         }

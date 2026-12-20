@@ -21,6 +21,7 @@ impl Controller {
     pub(crate) fn clear_december(&self) {
         if self.page.borrow_mut().december.take().is_some() {
             self.ui.global::<ui::View>().set_december(Default::default());
+            self.clear_selection();
             crate::listening::december_closed();
         }
     }
@@ -44,6 +45,13 @@ impl Controller {
         drop(nav);
         if removed { self.clear_december(); }
         removed
+    }
+
+    // The live song controls are embedded in the ranked list. Keep the
+    // page track list empty so the app never draws or stores a second copy.
+    pub(super) fn december_songs(&self) -> Option<ui::DecemberBlock> {
+        self.ui.global::<ui::View>().get_december().blocks.iter()
+            .find(|b| b.rows.iter().any(|r| !r.track.id.is_empty()))
     }
 
     pub(super) fn december_activate(self: &Rc<Self>, slot: i32, row: i32) {
@@ -139,8 +147,16 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
                 note: list.note.as_str().into(), notes: lines(&list.footnotes),
                 rows: model(list.rows.iter().map(|row| {
                     let art = row.target.as_ref().and_then(|target| page.art(target));
+                    let track = match &row.target {
+                        Some(t) if t.kind == TargetKind::Song && art.is_some() => ui::Track {
+                            id: t.id.as_str().into(), title: row.name.as_str().into(),
+                            artist: row.detail.as_str().into(), added: row.count.as_str().into(),
+                            cover: art.unwrap_or_default().into(), progress: -1., ..Default::default()
+                        },
+                        _ => ui::Track::default(),
+                    };
                     ui::DecemberRow {
-                        name: row.name.as_str().into(), detail: row.detail.as_str().into(),
+                        track, name: row.name.as_str().into(), detail: row.detail.as_str().into(),
                         count: row.count.as_str().into(), spoken: row.spoken.as_str().into(),
                         available: art.is_some(), art: art.unwrap_or_default().into(),
                     }

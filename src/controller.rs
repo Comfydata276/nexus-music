@@ -4286,6 +4286,9 @@ impl Controller {
             view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
         }
         self.draw_stats_charts(&data.stats_habits);
+        if data.december.is_some() && data.december != self.page.borrow().december {
+            self.clear_selection();
+        }
         december::install(&view, self.page.borrow().december.as_deref(), data.december.as_deref());
         view.set_stats_habits_note(data.stats_habits_note.as_str().into());
         view.set_stats_note(data.stats_note.as_str().into());
@@ -4637,7 +4640,16 @@ impl Controller {
     // ---- selecting songs -----------------------------------------------------------------------
 
     /// Replaces the selection, updating only the rows whose state changed.
-    fn set_selection(&self, rows: std::collections::BTreeSet<usize>) {
+    fn set_selection(&self, mut rows: std::collections::BTreeSet<usize>) {
+        if let Some(songs) = self.december_songs() {
+            rows.retain(|i| songs.rows.row_data(*i).is_some_and(|row| !row.track.id.is_empty()));
+            for (i, mut row) in songs.rows.iter().enumerate() {
+                if row.track.selected != rows.contains(&i) {
+                    row.track.selected = !row.track.selected;
+                    songs.rows.set_row_data(i, row);
+                }
+            }
+        }
         let old = self.selection.replace(rows.clone());
         for &row in old.symmetric_difference(&rows) {
             if let Some(mut track) = self.tracks_model.row_data(row) {
@@ -5710,7 +5722,11 @@ impl Controller {
         view.on_activate_selection(|| {
             with(|ctl| {
                 if let Some(row) = ctl.selection_cursor.get() {
-                    ctl.play_page_track(row);
+                    if let Some(songs) = ctl.december_songs() {
+                        ctl.december_activate(songs.slot, row as i32);
+                    } else {
+                        ctl.play_page_track(row);
+                    }
                 }
             });
         });

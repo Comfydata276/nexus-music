@@ -1430,6 +1430,9 @@ export component MediaCard inherits Rectangle {
 // One song in a list.
 export component TrackRow inherits Rectangle {
     in property <Track> track;
+    // A historical play has a final spoken label and count, without library editing actions.
+    in property <string> ranked-label;
+    property <bool> ranked: self.ranked-label != "";
     in property <bool> show-cover: true;
     in property <bool> show-album: true;
     in property <bool> show-number: true;
@@ -1461,7 +1464,7 @@ export component TrackRow inherits Rectangle {
     opacity: reorder.dragging && reorder.origin == self.index ? 0.55 : self.track.unavailable || self.track.removing ? 0.4 : 1;
 
     reorder := Reorder {
-        enabled: true;
+        enabled: !root.ranked;
         reorder: root.can-reorder;
         droppable: true;
         label: root.track.selected && View.selection-count > 1 ? View.selection-count + " songs" : root.track.title;
@@ -1476,7 +1479,7 @@ export component TrackRow inherits Rectangle {
     }
 
     accessible-role: list-item;
-    accessible-label: self.track.title + ", " + self.track.artist
+    accessible-label: self.ranked ? self.ranked-label : self.track.title + ", " + self.track.artist
         + (self.track.lyric-match ? ", Lyrics match " + self.track.lyric-line : "")
         + (self.track.removing ? " (removing)" : "");
     accessible-action-default => { root.activated(); }
@@ -1670,13 +1673,14 @@ export component TrackRow inherits Rectangle {
             if root.show-added: Text {
                 width: 110px;
                 text: root.track.added;
+                horizontal-alignment: root.ranked ? right : left;
                 color: Theme.muted;
                 font-size: 13px;
                 vertical-alignment: center;
                 overflow: elide;
             }
 
-            VerticalLayout {
+            if !root.ranked: VerticalLayout {
                 alignment: center;
                 IconButton {
                     width: 30px;
@@ -1692,7 +1696,7 @@ export component TrackRow inherits Rectangle {
                 }
             }
 
-            if root.track.progress < 0: Text {
+            if !root.ranked && root.track.progress < 0: Text {
                 width: 40px;
                 text: root.track.duration;
                 color: Theme.muted;
@@ -1722,7 +1726,7 @@ export component TrackRow inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            if !root.ranked: VerticalLayout {
                 alignment: center;
                 more := IconButton {
                     width: 30px;
