@@ -1383,9 +1383,14 @@ fn december_recording_resets_to_unknown_on_account_change_from_accepted() {
 
     let other = AccountId::new(ACCOUNT + 1).unwrap();
     let mut out = rig.happen(Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")));
-    if let Some(hello) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
-        out = rig.reply(hello, choice_hello());
+    for _ in 0..2 {
+        if !asks(&out).is_empty() {
+            break;
+        }
+        out = rig.pace(out);
     }
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(hello, choice_hello());
     let ask = ask_to(&out, account::SIGN_IN).id;
     let out = rig.reply(
         ask,
