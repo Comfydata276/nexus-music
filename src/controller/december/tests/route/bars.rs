@@ -339,3 +339,89 @@ fn withdraw_stats(sign_out: bool) {
 fn stats_withdrawal_clears_chart_text_now() { withdraw_stats(false); }
 #[test]
 fn stats_sign_out_clears_chart_text_now() { withdraw_stats(true); }
+
+// Keep the same chart under the keyboard as Playlists appears between
+// the earlier rankings and Days, then remove it from the middle again.
+fn shift_plot(plot: usize, offset: usize) {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let ui = &ctl.ui;
+        ui.global::<ui::App>().set_queue_open(true);
+        painted(ctl, live);
+        let view = ui.global::<ui::View>();
+        let mut early = two_dates(example(3));
+        early.playlists.clear();
+        early.unique_playlists = 0;
+        let late = two_dates(example(4));
+        ctl.apply_page(ready_answer(&early), 0.);
+        win.settle();
+        tab_to_chart(win);
+        for _ in 0..plot { win.key(Key::Tab); }
+        for _ in 0..3 { win.key(Key::RightArrow); }
+        check(win, 3, &charts::bar_labels(&early)[offset + 3], 830.);
+        let sought = Rc::new(Cell::new(0));
+        let seen = sought.clone();
+        ui.global::<ui::Player>().on_seek_by(move |_| seen.set(seen.get() + 1));
+        let count = view.get_december().blocks.row_count();
+        for (reply, expected) in [(&late, count + 1), (&early, count)] {
+            let labels = charts::bar_labels(reply);
+            ctl.apply_page(ready_answer(reply), view.get_scroll_y());
+            win.settle();
+            assert_eq!(view.get_december().blocks.row_count(), expected);
+            let position = delegated(ui);
+            let reading = words(ui).contains(&labels[offset + 3]);
+            win.key(Key::RightArrow);
+            assert_eq!(sought.get(), 0, "shifted plot sent Right to the player");
+            assert_eq!(position, Some(3));
+            assert!(reading, "lost caption before Right");
+            check(win, 4, &labels[offset + 4], 830.);
+            win.key(Key::LeftArrow);
+        }
+    });
+}
+
+#[test]
+fn shift_before_days() { shift_plot(0, 0); }
+#[test]
+fn shift_before_weekdays() { shift_plot(1, 31); }
+#[test]
+fn shift_before_hours() { shift_plot(2, 38); }
+
+#[test]
+fn shift_before_focused_song_uses_its_new_slot() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        painted(ctl, live);
+        let view = ctl.ui.global::<ui::View>();
+        let activated = Rc::new(Cell::new(None));
+        let seen = activated.clone();
+        view.on_december_activate(move |slot, row| seen.set(Some((slot, row))));
+        // Core currently orders Songs first. Insert Artists ahead of it at
+        // the projection boundary without changing the surviving sections.
+        let mut plain = ready(2);
+        let blocks = &mut plain.december.as_mut().unwrap().view.blocks;
+        let artists = blocks.remove(2);
+        let mut longer = plain.clone();
+        longer.december.as_mut().unwrap().view.blocks.insert(1, artists);
+        ctl.apply_page(plain.clone(), 0.);
+        win.settle();
+        ctl.ui.invoke_keys_to_window();
+        for _ in 0..3 { win.key(Key::Tab); }
+        let rows = view.get_december().blocks.row_data(1).unwrap().rows;
+        assert_eq!(rows.row_data(0).unwrap().track.id, "song");
+        for (page, slot) in [(longer, 2), (plain, 1)] {
+            ctl.apply_page(page, view.get_scroll_y());
+            win.settle();
+            win.key(Key::Return);
+            assert_eq!(activated.take(), Some((slot, 0)));
+            assert_eq!(view.get_december().blocks.row_data(slot as usize).unwrap().rows, rows);
+        }
+        let mut replaced = example(2);
+        replaced.songs[0].key = "another".into();
+        ctl.apply_page(ready_answer(&replaced), view.get_scroll_y());
+        win.settle();
+        assert_ne!(view.get_december().blocks.row_data(1).unwrap().rows, rows);
+        win.key(Key::Return);
+        assert_eq!(activated.take(), None);
+    });
+}
