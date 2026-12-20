@@ -1904,7 +1904,12 @@ mod view_tests {
         assert_eq!(failed.status, PageStatus::Error);
         assert_eq!(
             failed.status_message.as_deref(),
-            Some("Couldn't get your December plays. Try again.")
+            Some("Couldn't get your December plays. Choose Refresh to try again.")
+        );
+        assert_eq!(failed.refresh_label, "Refresh");
+        assert_eq!(
+            failed.accessible_summary,
+            "Your December 2026. Couldn't get your December plays. Choose Refresh to try again."
         );
         assert!(failed.empty_message.is_none());
         assert!(failed.blocks.is_empty());
@@ -2041,7 +2046,11 @@ mod view_tests {
                     label: "seconds listened".into(),
                     spoken: "59 seconds listened".into(),
                 },
-                Figure { value: Some("1".into()), label: "song".into(), spoken: "1 song".into() },
+                Figure {
+                    value: Some("1".into()),
+                    label: "different song".into(),
+                    spoken: "1 different song".into(),
+                },
                 Figure {
                     value: None,
                     label: "No artist details".into(),
@@ -2532,8 +2541,8 @@ mod view_tests {
                         },
                         Figure {
                             value: Some("3".to_owned()),
-                            label: "songs".to_owned(),
-                            spoken: "3 songs".to_owned(),
+                            label: "different songs".to_owned(),
+                            spoken: "3 different songs".to_owned(),
                         },
                         Figure {
                             value: Some("2".to_owned()),
