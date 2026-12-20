@@ -621,7 +621,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.modifiers.alt && event.text == Key.LeftArrow {
-                App.go-back();
+                App.back-from-keys();
                 return accept;
             }
             if event.modifiers.alt && event.text == Key.RightArrow {

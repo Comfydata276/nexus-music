@@ -136,6 +136,7 @@ export component DecemberContent inherits VerticalLayout {
         TextButton {
             text: View.december.back-label; keyboard: true; compact: true; horizontal-stretch: 0;
             clicked => { App.go-back(); }
+            keyboard-clicked => { App.back-from-keys(); }
             keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
         }
         Heading {

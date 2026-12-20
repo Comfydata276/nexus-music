@@ -279,6 +279,12 @@ export global App {
     in property <bool> can-go-forward;
     callback navigate(route: string);
     callback go-back();
+    in-out property <bool> keyboard-back;
+    public function back-from-keys() {
+        self.keyboard-back = true;
+        self.go-back();
+        self.keyboard-back = false;
+    }
     callback go-forward();
     callback refresh();
     // "Try again" on a page: core checks a refused music sign-in now, if its limit allows (C80).
@@ -401,6 +407,7 @@ export global View {
     in property <DecemberPage> december;
     in property <string> december-entry;
     in-out property <bool> december-returning;
+    in-out property <bool> focus-december-entry;
     in-out property <length> december-height;
     in-out property <length> december-bottom;
     callback open-december();

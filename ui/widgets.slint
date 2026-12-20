@@ -193,6 +193,8 @@ export component TextButton inherits Rectangle {
     in property <bool> keyboard;
     in property <bool> dialog-focus;
     callback clicked;
+    callback keyboard-clicked;
+    keyboard-clicked => { root.clicked(); }
     // The keyboard came to the button, or left it (for a window that must take it back if the
     // button goes while it has it).
     callback keys-gained();
@@ -220,7 +222,7 @@ export component TextButton inherits Rectangle {
         enabled: root.keyboard && root.enabled;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
-                root.clicked();
+                root.keyboard-clicked();
                 return accept;
             }
             return reject;

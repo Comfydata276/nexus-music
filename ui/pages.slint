@@ -1261,7 +1261,7 @@ export component StackPage inherits Rectangle {
                         Text { text: View.december-entry; horizontal-stretch: 1; font-size: 15px; color: Theme.accent-bright; vertical-alignment: center; accessible-role: none; }
                         Text { text: "›"; width: 16px; horizontal-alignment: right; font-size: 20px; color: Theme.accent-bright; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
                     }
-                    init => { if View.december-returning { entry-keys.focus(); } }
+                    init => { if View.focus-december-entry { View.focus-december-entry = false; entry-keys.focus(); } }
                     entry-keys := FocusScope {
                         key-pressed(event) => {
                             if event.text == Key.Return || event.text == " " { View.open-december(); return accept; }

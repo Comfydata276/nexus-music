@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 impl Controller {
     pub(crate) fn set_december_entry(&self, route: Option<Route>, label: String) {
+        if route.is_none() { self.ui.global::<ui::View>().set_focus_december_entry(false); }
         self.nav.borrow_mut().december_entry = route;
         self.ui.global::<ui::View>().set_december_entry(label.into());
     }

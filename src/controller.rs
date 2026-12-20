@@ -3649,6 +3649,8 @@ impl Controller {
         // scroll would ask Slint to animate back to the top of the page.
         let returning = self.nav.borrow().returning.is_some();
         self.ui.global::<ui::View>().set_december_returning(returning);
+        self.ui.global::<ui::View>().set_focus_december_entry(returning && matches!(route, Route::Stats(_))
+            && self.ui.global::<ui::App>().get_keyboard_back());
         self.show(route, if returning { 0. } else { scroll }, false, None);
     }
 
@@ -3856,7 +3858,7 @@ impl Controller {
             }
             // Leaving search: give the keyboard back to the player shortcuts. (A refresh of
             // the page on screen isn't leaving anything, and mustn't interrupt typing.)
-            if !force && self.nav.borrow().returning.is_none() {
+            if !force && !self.ui.global::<ui::View>().get_focus_december_entry() {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }
         }
