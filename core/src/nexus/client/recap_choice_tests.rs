@@ -1378,58 +1378,73 @@ fn december_recording_resets_to_unknown_on_account_change_from_accepted() {
     let mut rig = answered(Recording::Accepted);
     assert_eq!(rig.client.december_recording(), RecordingState::On);
 
-    rig.happen(Happened::Pressed(Press::SignOut));
+    // Follow a_held_accept_never_reaches_another_account (recap_accept_tests.rs:300-325):
+    // answer the Verify HELLO and SIGN_OUT triggered by SignOut so the origin is ready for
+    // the second account's sign-in HELLO.
+    let out = later(&mut rig, HELLO_FLOOR_MS, Happened::Pressed(Press::SignOut));
     assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+    if let Some(hello) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+        let out = later(&mut rig, 100, answered_with(hello, choice_hello()));
+        if let Some(tell) = asks(&out).iter().find(|ask| ask.url.ends_with(account::SIGN_OUT)).map(|ask| ask.id) {
+            later(&mut rig, 100, answered_with(tell, done(SignedOut {}, receipt(1))));
+        }
+    }
 
     let other = AccountId::new(ACCOUNT + 1).unwrap();
-    let mut out = rig.happen(Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")));
-    for _ in 0..2 {
-        if !asks(&out).is_empty() {
-            break;
-        }
-        out = rig.pace(out);
-    }
+    let out = later(
+        &mut rig,
+        HELLO_FLOOR_MS,
+        Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")),
+    );
     let hello = ask_to(&out, proto::HELLO).id;
-    let out = rig.reply(hello, choice_hello());
+    let out = later(&mut rig, 100, answered_with(hello, choice_hello()));
     let ask = ask_to(&out, account::SIGN_IN).id;
-    let out = rig.reply(
-        ask,
-        done(
-            SignedIn {
-                session: Session::from_bytes([0x6f; 32]),
-                session_id: SessionId::new(SESSION_ID + 1).unwrap(),
-                sign_out: SignOutNote {
-                    session: SessionId::new(SESSION_ID + 1).unwrap(),
-                    secret: SignOutSecret::from_bytes([0x51; 32]),
+    let out = later(
+        &mut rig,
+        100,
+        answered_with(
+            ask,
+            done(
+                SignedIn {
+                    session: Session::from_bytes([0x6f; 32]),
+                    session_id: SessionId::new(SESSION_ID + 1).unwrap(),
+                    sign_out: SignOutNote {
+                        session: SessionId::new(SESSION_ID + 1).unwrap(),
+                        secret: SignOutSecret::from_bytes([0x51; 32]),
+                    },
+                    person: Person {
+                        id: other,
+                        revision: 1,
+                        email: Email::new("bo@example.org").unwrap(),
+                        name: Name::new("Bo").unwrap(),
+                        admin: false,
+                    },
+                    device: DeviceId::new(3).unwrap(),
+                    restore: 1,
+                    music: MusicLoginResult::Login(login(4)),
+                    notice: Notice::recording_at(3),
                 },
-                person: Person {
-                    id: other,
-                    revision: 1,
-                    email: Email::new("bo@example.org").unwrap(),
-                    name: Name::new("Bo").unwrap(),
-                    admin: false,
-                },
-                device: DeviceId::new(3).unwrap(),
-                restore: 1,
-                music: MusicLoginResult::Login(login(4)),
-                notice: Notice::recording_at(3),
-            },
-            receipt_full(backend(), other, 1, 1, 4),
+                receipt_full(backend(), other, 1, 1, 4),
+            ),
         ),
     );
     // Before the second account's choice read answers: must be Unknown, never the old On.
     assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
     let read = read_of(&out);
-    rig.reply(
-        read,
-        done(
-            RecapState {
-                version: 0,
-                account_full: false,
-                recording: Recording::NotTold,
-                in_comparisons: true,
-            },
-            receipt_full(backend(), other, 1, 1, 4),
+    later(
+        &mut rig,
+        100,
+        answered_with(
+            read,
+            done(
+                RecapState {
+                    version: 0,
+                    account_full: false,
+                    recording: Recording::NotTold,
+                    in_comparisons: true,
+                },
+                receipt_full(backend(), other, 1, 1, 4),
+            ),
         ),
     );
     assert_eq!(rig.client.december_recording(), RecordingState::NotAccepted);
