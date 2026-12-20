@@ -34,6 +34,7 @@ component RankedRow inherits Rectangle {
         track: root.item.track;
         index: root.index;
         ranked-label: root.item.spoken;
+        selected: root.index < View.december-selected.length && View.december-selected[root.index];
         show-number: false;
         show-added: true;
         show-album: false;

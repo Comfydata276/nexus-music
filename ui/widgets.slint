@@ -1433,6 +1433,7 @@ export component TrackRow inherits Rectangle {
     // A historical play has a final spoken label and count, without library editing actions.
     in property <string> ranked-label;
     property <bool> ranked: self.ranked-label != "";
+    in property <bool> selected: self.track.selected;
     in property <bool> show-cover: true;
     in property <bool> show-album: true;
     in property <bool> show-number: true;
@@ -1460,7 +1461,7 @@ export component TrackRow inherits Rectangle {
     property <bool> current: self.track.playing;
     height: 56px;
     border-radius: 6px;
-    background: self.track.selected ? Theme.press : touch.has-hover || reorder.dragging ? Theme.hover : transparent;
+    background: self.selected ? Theme.press : touch.has-hover || reorder.dragging ? Theme.hover : transparent;
     opacity: reorder.dragging && reorder.origin == self.index ? 0.55 : self.track.unavailable || self.track.removing ? 0.4 : 1;
 
     reorder := Reorder {
