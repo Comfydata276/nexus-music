@@ -23,7 +23,8 @@ component RankedRow inherits Rectangle {
     callback keys-gained();
     height: root.item.detail == "" ? 40px : 52px;
     border-radius: 6px;
-    border-width: keys.has-focus ? 2px : 0px;
+    property <bool> focused;
+    border-width: root.focused && root.item.available ? 2px : 0px;
     border-color: Theme.text;
     background: touch.has-hover && root.item.available ? Theme.hover : transparent;
 
@@ -52,13 +53,16 @@ component RankedRow inherits Rectangle {
             horizontal-stretch: 0; vertical-alignment: center; accessible-role: none;
         }
     }
-    accessible-role: button;
-    accessible-label: root.item.spoken;
-    accessible-enabled: root.item.available;
-    accessible-action-default => { if root.item.available { root.activate(); } }
-    keys := FocusScope {
-        enabled: root.item.available;
-        focus-gained(reason) => { root.keys-gained(); }
+    if !root.item.available: Rectangle {
+        accessible-role: text;
+        accessible-label: root.item.spoken;
+    }
+    if root.item.available: FocusScope {
+        accessible-role: button;
+        accessible-label: root.item.spoken;
+        accessible-action-default => { if root.item.available { root.activate(); } }
+        focus-gained(reason) => { root.focused = true; root.keys-gained(); }
+        focus-lost(reason) => { root.focused = false; }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
                 root.activate();
@@ -79,6 +83,7 @@ component Figure inherits Rectangle {
     background: Theme.raised;
     border-radius: Theme.radius;
     min-width: 0px;
+    preferred-width: 0px;
     horizontal-stretch: 1;
     min-height: max(88px, words.min-height);
     accessible-role: text;

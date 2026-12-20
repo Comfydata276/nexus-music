@@ -4,7 +4,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
 use super::{Controller, Route};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::rc::Rc;
 
 impl Controller {
@@ -91,7 +91,24 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
     if old == next { return; }
     let Some(page) = next else { return view.set_december(ui::DecemberPage::default()) };
     let announce = old.is_none_or(|old| old.view.status != page.view.status);
-    view.set_december(content(page, announce));
+    let mut next = content(page, announce);
+    let blocks = view.get_december().blocks;
+    // A model replacement destroys the focused Slint delegate. Keep each
+    // row alive when its target stays in place and only its text changes.
+    if blocks.row_count() == next.blocks.row_count() && let Some(old) = old {
+        for (i, mut block) in next.blocks.iter().enumerate() {
+            let previous = blocks.row_data(i).unwrap();
+            if let (Some(Block::List(a)), Some(Block::List(b))) =
+                (old.view.blocks.get(previous.slot as usize), page.view.blocks.get(block.slot as usize))
+                && a.section == b.section && a.rows.iter().map(|r| &r.target).eq(b.rows.iter().map(|r| &r.target)) {
+                for (j, row) in block.rows.iter().enumerate() { previous.rows.set_row_data(j, row); }
+                block.rows = previous.rows;
+            }
+            blocks.set_row_data(i, block);
+        }
+        next.blocks = blocks;
+    }
+    view.set_december(next);
 }
 
 fn content(page: &Content, announce: bool) -> ui::DecemberPage {

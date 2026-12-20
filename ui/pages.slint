@@ -1009,7 +1009,7 @@ component OffersBlock inherits VerticalLayout {
 // Home, search results and artist pages: a title or hero, then songs, then shelves.
 export component StackPage inherits Rectangle {
     // Outside the scrolling controls so the page summary has no keyboard stop.
-    if View.december.announcement != "": Rectangle {
+    Rectangle {
         width: 1px;
         height: 1px;
         accessible-role: text;
