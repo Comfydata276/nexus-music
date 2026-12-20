@@ -1350,6 +1350,10 @@ fn show_line(epoch: u64, status: core::LineStatus, words: &'static str) {
 #[cfg(test)]
 static LINE_SHOWN: AtomicU64 = AtomicU64::new(0);
 
+/// How many times the recap row and held question were drawn (R-LEFT round 2's test).
+#[cfg(test)]
+static RECAP_SHOWN: AtomicU64 = AtomicU64::new(0);
+
 /// A keep or a forget did not hold (W7c item 2): the machine stops for the rest of this run,
 /// so that nothing it would ask or keep follows from a state that is not kept, and nothing
 /// starts it again by itself. Nothing authenticated is sent from now on.
@@ -1917,6 +1921,8 @@ pub(crate) fn put_recap_choice(ui: &ui::MainWindow, view: Option<&RecapChoiceVie
 }
 
 fn show_recap(status: Option<RecapStatus>, choice: Option<RecapChoiceView>) {
+    #[cfg(test)]
+    RECAP_SHOWN.fetch_add(1, Ordering::SeqCst);
     crate::journal::recap_confirmed(status.as_ref());
     crate::controller::with(|ctl| {
         let app = ctl.ui.global::<ui::App>();
@@ -2706,7 +2712,7 @@ mod tests {
         (dir, paths)
     }
 
-    fn saved() -> Saved {
+    pub(super) fn saved() -> Saved {
         let music = account::read::<MusicLogin>(
             br#"{"address":"https://music.example.org","name":"ada","salt":"0101010101010101010101010101010101010101010101010101010101010101","token":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","count":3}"#,
         )
@@ -3771,5 +3777,48 @@ mod quit_hold_tests {
         let source = include_str!("signin.rs");
         let show = &source[source.find("fn show_line(").unwrap()..];
         assert!(show[..show.find("\n}\n").unwrap()].contains("epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst)"), "dropped once quitting");
+    }
+
+    /// R-LEFT round 2: what the recap row shows also reads the journal (whether it records,
+    /// the recap's confirmation), and a list changes that when it publishes the account. So a
+    /// list that publishes it redraws the row and the held question after that publish, though
+    /// the recap status, its choice and the held question are as they were: the notice's OK
+    /// (it keeps the sign-in, and "What this server records" must follow it), and a sign-out
+    /// that ends the session (it forgets the sign-in).
+    #[test]
+    fn a_list_that_publishes_the_account_redraws_the_recap_row_after_it() {
+        let (window, dir, paths) = parked("parked-publish");
+        let mut record = super::tests::saved();
+        (record.notice, record.music) = (None, None);
+        let kept = Batch::of(epoch_now(), vec![Do::Keep(Keep::Saved(record))], Cause::Other);
+        let forgot = Batch::of(epoch_now(), vec![Do::Forget(Forget::Saved)], Cause::Other);
+        for (what, batch) in [("the notice's OK keeps the sign-in", kept), ("a sign-out ends the session", forgot)] {
+            assert!(!batch.recap_changed && !batch.held_changed, "{what}: nothing the row shows changed");
+            let shown = RECAP_SHOWN.load(Ordering::SeqCst);
+            let (done, finished) = mpsc::channel();
+            let run_paths = paths.clone();
+            let (work, jobs) = test_loop::own_window(move || {
+                run(&run_paths, batch);
+                let _ = done.send(());
+            });
+            let worker = std::thread::spawn(work);
+            // Each job the list puts on the window, run in order; the redraws before each.
+            let mut before = Vec::new();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while finished.try_recv().is_err() && std::time::Instant::now() < until {
+                if let Ok(job) = jobs.recv_timeout(Duration::from_millis(50)) {
+                    before.push(RECAP_SHOWN.load(Ordering::SeqCst) - shown);
+                    job();
+                }
+            }
+            drop(jobs);
+            worker.join().unwrap();
+            assert_eq!(RECAP_SHOWN.load(Ordering::SeqCst) - shown, 1, "{what}: the recap row and held question were redrawn");
+            assert!(before.len() >= 2 && before.iter().all(|redrawn| *redrawn == 0),
+                "{what}: the redraw is the list's last job, after the account's publish ({before:?})");
+        }
+        assert!(view().record.saved.is_none(), "the sign-out forgot what the OK kept");
+        drop(window);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
