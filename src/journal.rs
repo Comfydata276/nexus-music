@@ -636,6 +636,9 @@ struct Search {
     at: u64,
     requests: Option<EventId>,
     recap: Option<RecapObservation>,
+    /// A2-OFFHOLD: begun without the recap form's yes (core's off held, the kept off, not told):
+    /// done then, it stays ordinary whenever its results come in, an on kept meanwhile or not.
+    ordinary: bool,
 }
 
 fn search_key(words: &str) -> u64 {
@@ -666,7 +669,8 @@ pub(crate) fn begin_search(words: &str, requests: bool) {
     }).flatten();
     let at = now_ms();
     let recap = recording_recap().then(|| RecapObservation { local: observed_local_time(at), start: None });
-    let search = Search { key, words, id, at, requests: requests_id, recap };
+    let ordinary = recap.is_none();
+    let search = Search { key, words, id, at, requests: requests_id, recap, ordinary };
     SEARCH.with_borrow_mut(|pending| {
         if pending.len() == QUEUE_LENGTH {
             finish_search(pending.remove(0), 0, None);
@@ -708,7 +712,7 @@ fn finish_search(search: Search, library: usize, requests: Option<usize>) {
     let Some(scope) = SCOPE.get() else { return };
     let found = library.try_into().unwrap_or(u32::MAX);
     let outside = search.requests.map(|id| (id, search.words.clone()));
-    let ordinary = held_ordinary(scope);
+    let ordinary = search.ordinary || held_ordinary(scope);
     let recap = search.recap.filter(|_| !ordinary);
     enqueue(scope, Observation { id: search.id, at: search.at, kind: Observed::Event(Kind::Search {
         words: search.words,

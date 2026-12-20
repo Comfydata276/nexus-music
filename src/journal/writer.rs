@@ -786,10 +786,16 @@ impl Writer {
                 // form, never the switch installed for it.
                 let ordinary = observation.ordinary || super::off_hold().held(scope);
                 let using_recap = !ordinary && current.recap.choose(scope.life, observation.recap.is_some())?;
-                let Some(kind) = self.event_kind(&current, observation.id, observation.kind) else {
+                let Some(mut kind) = self.event_kind(&current, observation.id, observation.kind) else {
                     self.current = Some(current);
                     return Ok(());
                 };
+                // A start captured while on with no sound from its player (the recap form allows
+                // unknown), written in the ordinary form: the ordinary capture's sound, as the
+                // ordinary reader needs one.
+                if !using_recap && let Kind::Start { sound, .. } = &mut kind && *sound == events::Sound::Unknown {
+                    *sound = events::Sound::Streamed;
+                }
                 let result = Record::new(observation.id, observation.at, kind).map_err(invalid).and_then(|record| {
                     if using_recap { self.append_recap(&mut current, record, observation.recap) }
                     else { self.append(&mut current, record) }
