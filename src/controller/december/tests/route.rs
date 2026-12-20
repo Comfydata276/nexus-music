@@ -95,6 +95,9 @@ fn december_off_clears_painted_page_without_session_change() {
 fn history_held_clears_open_december() {
     run(|win, mut live| {
         let ctl = &win.ctl;
+        let labels = || charts::labels(&ctl.ui).into_iter().map(|(name, _)| name)
+            .filter(|name| !name.is_empty()).collect::<std::collections::BTreeSet<_>>();
+        let outside = labels();
         painted(ctl, live);
         let answer = two_dates(example(3));
         ctl.apply_page(ready_answer(&answer), 0.);
@@ -111,14 +114,32 @@ fn history_held_clears_open_december() {
         let painted_labels = charts::labels(&ctl.ui);
         assert_eq!(before.len(), 64);
         assert!(before.iter().all(|s| painted_labels.iter().any(|(name, _)| name == s)));
+        let page = ctl.ui.global::<ui::View>().get_december();
+        let overview = page.blocks.row_data(0).unwrap();
+        let rows: Vec<_> = page.blocks.iter().flat_map(|b| b.rows.iter().collect::<Vec<_>>()).collect();
+        assert!(rows.iter().any(|r| r.available) && rows.iter().any(|r| !r.available));
+        before.push(overview.spoken.to_string());
+        before.extend(overview.figures.iter().map(|f| f.spoken.to_string()));
+        before.extend(rows.iter().map(|r| r.spoken.to_string()));
+        let all: Vec<_> = labels().difference(&outside).cloned().collect();
+        assert!(before.iter().all(|name| all.contains(name)));
+        let remaining = || labels().into_iter().filter(|name| all.contains(name)).collect::<Vec<_>>();
         live.access.held = true;
         listening::TEST_DECEMBER.set(Some((live, noon())));
         listening::held_is(ctl, true);
         cleared(ctl);
         // Still the same frame. Do not settle, scroll or request a snapshot.
-        let after = charts::labels(&ctl.ui);
-        let retained = before.iter().filter(|s| after.iter().any(|(name, _)| name == *s)).count();
-        assert_eq!(retained, 0, "chart labels still available after withdrawal");
+        let immediate = remaining();
+        eprintln!("before {} after {immediate:?}", all.len());
+        ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+        eprintln!("after key {}", remaining().len());
+        ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+        slint::platform::update_timers_and_animations();
+        eprintln!("after timers {}", remaining().len());
+        ctl.ui.window().take_snapshot().unwrap();
+        eprintln!("after first paint {:?}", remaining());
+        assert!(immediate.is_empty(), "labels retained after withdrawal: {immediate:?}");
+        assert!(remaining().is_empty());
         assert_eq!(ctl.ui.global::<ui::View>().get_notice_action(), "Answer now");
         assert!(!listening::fixture_selected());
     });
