@@ -66,6 +66,7 @@ fn chart_row(chart: &HabitChart) -> ui::HabitChart {
         caption: bar.text.as_str().into(),
         steps: i32::from(bar.height),
         today: bar.today,
+        emphasis: false,
     }).collect::<Vec<_>>();
     ui::HabitChart {
         title: chart.title.as_str().into(),

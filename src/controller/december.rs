@@ -1,5 +1,5 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
-use nexus_core::nexus::events::december::{Block, ListSection, TargetKind, TITLE};
+use nexus_core::nexus::events::december::{Block, ChartBar, ListSection, TargetKind, TITLE};
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
@@ -110,6 +110,13 @@ fn lines(words: &[String]) -> ModelRc<SharedString> {
     model(words.iter().map(|s| s.as_str().into()))
 }
 
+fn bars(items: &[ChartBar]) -> ModelRc<ui::HabitBar> {
+    model(items.iter().map(|bar| ui::HabitBar {
+        tick: bar.tick.as_str().into(), caption: bar.spoken.as_str().into(),
+        steps: i32::from(bar.height), emphasis: bar.emphasis, today: false,
+    }))
+}
+
 fn optional(words: &Option<String>) -> SharedString {
     words.as_deref().unwrap_or_default().into()
 }
@@ -120,18 +127,24 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
     let announce = old.is_none_or(|old| old.view.status != page.view.status);
     let mut next = content(page, announce);
     let blocks = view.get_december().blocks;
-    // A model replacement destroys the focused Slint delegate. Keep each
-    // row alive when its target stays in place and only its text changes.
-    if blocks.row_count() == next.blocks.row_count() && let Some(old) = old {
+    // Resize at the tail so adding or losing a chart keeps the ranked
+    // delegates alive. Reuse a list only when its targets still match.
+    if let Some(old) = old && let Some(current) = blocks.as_any().downcast_ref::<VecModel<ui::DecemberBlock>>() {
         for (i, mut block) in next.blocks.iter().enumerate() {
-            let previous = blocks.row_data(i).unwrap();
+            let Some(previous) = current.row_data(i) else {
+                current.push(block);
+                continue;
+            };
             if let (Some(Block::List(a)), Some(Block::List(b))) =
                 (old.view.blocks.get(previous.slot as usize), page.view.blocks.get(block.slot as usize))
                 && a.section == b.section && a.rows.iter().map(|r| &r.target).eq(b.rows.iter().map(|r| &r.target)) {
                 for (j, row) in block.rows.iter().enumerate() { previous.rows.set_row_data(j, row); }
                 block.rows = previous.rows;
             }
-            blocks.set_row_data(i, block);
+            current.set_row_data(i, block);
+        }
+        while current.row_count() > next.blocks.row_count() {
+            current.remove(current.row_count() - 1);
         }
         next.blocks = blocks;
     }
@@ -140,8 +153,7 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
 
 fn content(page: &Content, announce: bool) -> ui::DecemberPage {
     let view = &page.view;
-    let blocks = model(view.blocks.iter().enumerate().filter_map(|(index, block)| {
-        // Keep the original core slot for row activation even when a block is skipped.
+    let blocks = model(view.blocks.iter().enumerate().map(|(index, block)| {
         let mut out = match block {
             Block::Overview(a) => {
                 let first = &a.first_song;
@@ -177,15 +189,21 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
                 })),
                 ..Default::default()
             },
-            // Days has its own spoken summary. Its bars and the Habits charts come in 7e.
             Block::Days(days) => ui::DecemberBlock {
-                heading: days.heading.as_str().into(), lines: lines(&days.lines),
+                heading: days.heading.as_str().into(), days: bars(&days.bars), lines: lines(&days.lines),
                 notes: lines(&days.notes), spoken: days.spoken.as_str().into(), ..Default::default()
             },
-            Block::Habits(_) => return None,
+            Block::Habits(habits) => ui::DecemberBlock {
+                heading: habits.heading.as_str().into(), spoken: habits.spoken.as_str().into(),
+                charts: model(habits.charts.iter().map(|series| ui::DecemberSeries {
+                    heading: series.heading.as_str().into(), summary: series.summary.as_str().into(),
+                    bars: bars(&series.bars),
+                })),
+                notes: lines(&habits.notes), ..Default::default()
+            },
         };
         out.slot = index as i32;
-        Some(out)
+        out
     }));
     ui::DecemberPage {
         title: view.title.as_str().into(), subtitle: view.subtitle.as_str().into(), rule: view.rule_note.as_str().into(),

@@ -19,9 +19,11 @@ fn run(test: impl FnOnce(&Shown, Live)) {
     listening::end_window_thread();
 }
 
-fn ready(n: u64) -> PageData {
+fn ready(n: u64) -> PageData { ready_answer(&example(n)) }
+
+fn ready_answer(answer: &Lookback) -> PageData {
     let library = Library { songs: vec![Song { id: "song".into(), cover_art: "art".into(), ..Default::default() }], ..Default::default() };
-    december::project(Some(&example(n)), ViewState::default(), Some(&library), &[])
+    december::project(Some(answer), ViewState::default(), Some(&library), &[])
 }
 
 fn painted(ctl: &Rc<Controller>, live: Live) {
@@ -93,11 +95,55 @@ fn december_off_clears_painted_page_without_session_change() {
 fn history_held_clears_open_december() {
     run(|win, mut live| {
         let ctl = &win.ctl;
+        let labels = || charts::labels(&ctl.ui).into_iter().map(|(name, _)| name)
+            .filter(|name| !name.is_empty()).collect::<std::collections::BTreeSet<_>>();
+        let outside = labels();
         painted(ctl, live);
+        let answer = two_dates(example(3));
+        ctl.apply_page(ready_answer(&answer), 0.);
+        words(&ctl.ui);
+        let mut before = charts::bar_labels(&answer);
+        assert_eq!(before.len(), 31 + 7 + 24);
+        for block in core_page::view(Some(&answer), &LibraryCandidates::default(), ViewState::default()).blocks {
+            match block {
+                Block::Days(days) => before.push(days.spoken),
+                Block::Habits(habits) => before.push(habits.spoken),
+                _ => {}
+            }
+        }
+        let painted_labels = charts::labels(&ctl.ui);
+        assert_eq!(before.len(), 64);
+        assert!(before.iter().all(|s| painted_labels.iter().any(|(name, _)| name == s)));
+        let page = ctl.ui.global::<ui::View>().get_december();
+        let overview = page.blocks.row_data(0).unwrap();
+        let rows: Vec<_> = page.blocks.iter().flat_map(|b| b.rows.iter().collect::<Vec<_>>()).collect();
+        assert!(rows.iter().any(|r| r.available) && rows.iter().any(|r| !r.available));
+        before.push(overview.spoken.to_string());
+        before.extend(overview.figures.iter().map(|f| f.spoken.to_string()));
+        before.extend(rows.iter().map(|r| r.spoken.to_string()));
+        before.push("Local time was estimated for 3 plays.".into());
+        // Leave the pointer in a chart slot as the page is withdrawn.
+        let slot = || charts::labels(&ctl.ui).into_iter().find(|(s, _)| s == &before[0]).unwrap().1;
+        let view = ctl.ui.global::<ui::View>();
+        view.set_scroll_y(view.get_scroll_y() + 200. - slot().min_y());
+        win.settle();
+        let at = slot().center();
+        ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(at.x, at.y) });
+        assert!(words(&ctl.ui).contains(&before[0]));
+        // Include automatic text labels and notices, excluding the surrounding window.
+        let all = labels().difference(&outside).cloned().collect::<std::collections::BTreeSet<_>>();
+        assert!(before.iter().all(|name| all.contains(name)));
+        let remaining = || labels().into_iter().filter(|name| all.contains(name)).collect::<Vec<_>>();
         live.access.held = true;
         listening::TEST_DECEMBER.set(Some((live, noon())));
         listening::held_is(ctl, true);
         cleared(ctl);
+        // Still the same frame. Do not settle, scroll or request a snapshot.
+        let immediate = remaining();
+        assert!(immediate.is_empty(), "labels retained after withdrawal: {immediate:?}");
+        ctl.ui.window().take_snapshot().unwrap();
+        assert!(remaining().is_empty(), "labels returned on the first paint");
+        assert!(!words(&ctl.ui).contains(&before[0]), "hover survived withdrawal");
         assert_eq!(ctl.ui.global::<ui::View>().get_notice_action(), "Answer now");
         assert!(!listening::fixture_selected());
     });
@@ -125,8 +171,17 @@ fn december_scope_loss_drops_rows_and_art() {
             }
             listening::december_changed(ctl, (change != "sign out").then_some(next), noon());
             cleared(ctl);
+            assert_no_personal_labels(&ctl.ui);
         }
     });
+}
+
+fn assert_no_personal_labels(win: &ui::MainWindow) {
+    for (name, _) in charts::labels(win) {
+        for old in ["Glass Lantern", "Juniper Static", "Glasswork", "Night Drive", "2 plays", "7:42 am"] {
+            assert!(!name.contains(old), "retained December label {name}");
+        }
+    }
 }
 
 #[test]
@@ -169,6 +224,7 @@ fn december_opens_at_noon_and_rekeys_at_midnight() {
         assert_eq!(shifted.date_naive(), noon().date_naive());
         listening::december_changed(ctl, Some(live), shifted);
         assert_eq!(view.get_december().message, core_page::LOADING_MESSAGE, "old offset retained");
+        assert_no_personal_labels(&ctl.ui);
         painted(ctl, live);
         listening::december_changed(ctl, Some(live), noon() + chrono::Duration::hours(12));
         assert_eq!(view.get_december().blocks.row_count(), 0, "previous day's figures");
@@ -275,6 +331,18 @@ fn december_refresh_keeps_focus_and_missing_rows_inert() {
         win.settle();
         win.key(Key::Return);
         assert_eq!(activated.take(), Some(song), "changed counts lost the focused song");
+        let original = view.get_december().blocks;
+        let ranks = original.row_data(song.0 as usize).unwrap().rows;
+        let count = original.row_count();
+        for (next, expected) in [(ready_answer(&two_dates(example(3))), count + 1), (ready(2), count)] {
+            ctl.apply_page(next, view.get_scroll_y());
+            win.settle();
+            win.key(Key::Return);
+            assert_eq!(activated.take(), Some(song), "changing Habits lost the focused song");
+            assert!(view.get_december().blocks == original, "replaced the page model");
+            assert_eq!(original.row_count(), expected);
+            assert!(original.row_data(song.0 as usize).unwrap().rows == ranks, "replaced the ranked delegates");
+        }
         ctl.apply_page(page(&example(3)), view.get_scroll_y());
         assert!(words(&ctl.ui).iter().any(|s| s == "Glass Lantern"));
         win.key(Key::Return);
