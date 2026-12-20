@@ -3,6 +3,67 @@ import { Theme } from "theme.slint";
 import { View, HabitBar, HabitChart } from "types.slint";
 import { LinkText } from "widgets.slint";
 
+// Both listening pages use the whole slot as the hit area, including a zero bar.
+export component HabitPlot inherits Rectangle {
+    in property <[HabitBar]> bars;
+    height: 90px;
+    property <length> slot: self.width / max(1, self.bars.length);
+    out property <int> hovered: pointer-area.has-hover && self.slot > 0px
+        ? floor(pointer-area.mouse-x / self.slot) : -1;
+    out property <string> caption: self.hovered >= 0 && self.hovered < self.bars.length
+        ? self.bars[self.hovered].caption : "";
+
+    Rectangle {
+        x: 0px;
+        y: 64px;
+        width: root.width;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    for bar[index] in root.bars: Rectangle {
+        x: index * root.slot;
+        y: 0px;
+        width: root.slot;
+        height: 90px;
+        accessible-role: list-item;
+        accessible-label: bar.caption;
+
+        Rectangle {
+            width: min(44px, parent.width * 0.72);
+            x: (parent.width - self.width) / 2;
+            y: 64px - self.height;
+            height: bar.steps * 1px;
+            background: root.hovered == index ? Theme.text : bar.today || bar.emphasis ? Theme.accent-bright : Theme.accent;
+            border-radius: min(3px, self.height / 2);
+        }
+        if bar.today: Rectangle {
+            y: 66px;
+            width: min(44px, parent.width * 0.85);
+            x: (parent.width - self.width) / 2;
+            height: 2px;
+            background: Theme.accent-bright;
+        }
+        if bar.tick != "": Text {
+            // Centre interior labels. Keep the first and last inside the plot.
+            width: self.preferred-width;
+            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.width - index * root.slot - self.width);
+            y: 71px;
+            text: bar.tick;
+            color: bar.today ? Theme.text : Theme.muted;
+            font-size: 12px;
+            accessible-role: none;
+        }
+    }
+    pointer-area := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: 90px;
+        accessible-role: none;
+    }
+}
+
 export component HabitPanel inherits Rectangle {
     in property <HabitChart> chart;
     in property <length> panel-overlap;
@@ -79,66 +140,5 @@ export component HabitPanel inherits Rectangle {
         y: root.top;
         width: root.room;
         bars: root.chart.bars;
-    }
-}
-
-// Both listening pages use the whole slot as the hit area, including a zero bar.
-export component HabitPlot inherits Rectangle {
-    in property <[HabitBar]> bars;
-    height: 90px;
-    property <length> slot: self.width / max(1, self.bars.length);
-    out property <int> hovered: pointer-area.has-hover && self.slot > 0px
-        ? floor(pointer-area.mouse-x / self.slot) : -1;
-    out property <string> caption: self.hovered >= 0 && self.hovered < self.bars.length
-        ? self.bars[self.hovered].caption : "";
-
-    Rectangle {
-        x: 0px;
-        y: 64px;
-        width: root.width;
-        height: 1px;
-        background: Theme.line;
-    }
-
-    for bar[index] in root.bars: Rectangle {
-        x: index * root.slot;
-        y: 0px;
-        width: root.slot;
-        height: 90px;
-        accessible-role: list-item;
-        accessible-label: bar.caption;
-
-        Rectangle {
-            width: min(44px, parent.width * 0.72);
-            x: (parent.width - self.width) / 2;
-            y: 64px - self.height;
-            height: bar.steps * 1px;
-            background: root.hovered == index ? Theme.text : bar.today || bar.emphasis ? Theme.accent-bright : Theme.accent;
-            border-radius: min(3px, self.height / 2);
-        }
-        if bar.today: Rectangle {
-            y: 66px;
-            width: min(44px, parent.width * 0.85);
-            x: (parent.width - self.width) / 2;
-            height: 2px;
-            background: Theme.accent-bright;
-        }
-        if bar.tick != "": Text {
-            // Centre interior labels. Keep the first and last inside the plot.
-            width: self.preferred-width;
-            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.width - index * root.slot - self.width);
-            y: 71px;
-            text: bar.tick;
-            color: bar.today ? Theme.text : Theme.muted;
-            font-size: 12px;
-            accessible-role: none;
-        }
-    }
-    pointer-area := TouchArea {
-        x: 0px;
-        y: 0px;
-        width: root.width;
-        height: 90px;
-        accessible-role: none;
     }
 }
