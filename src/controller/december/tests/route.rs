@@ -332,12 +332,16 @@ fn december_refresh_keeps_focus_and_missing_rows_inert() {
         win.key(Key::Return);
         assert_eq!(activated.take(), Some(song), "changed counts lost the focused song");
         let original = view.get_december().blocks;
-        for next in [ready_answer(&two_dates(example(3))), ready(2)] {
+        let ranks = original.row_data(song.0 as usize).unwrap().rows;
+        let count = original.row_count();
+        for (next, expected) in [(ready_answer(&two_dates(example(3))), count + 1), (ready(2), count)] {
             ctl.apply_page(next, view.get_scroll_y());
             win.settle();
             win.key(Key::Return);
             assert_eq!(activated.take(), Some(song), "changing Habits lost the focused song");
-            assert!(view.get_december().blocks == original, "replaced the ranked delegates");
+            assert!(view.get_december().blocks == original, "replaced the page model");
+            assert_eq!(original.row_count(), expected);
+            assert!(original.row_data(song.0 as usize).unwrap().rows == ranks, "replaced the ranked delegates");
         }
         ctl.apply_page(page(&example(3)), view.get_scroll_y());
         assert!(words(&ctl.ui).iter().any(|s| s == "Glass Lantern"));

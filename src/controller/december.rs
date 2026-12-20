@@ -127,18 +127,24 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
     let announce = old.is_none_or(|old| old.view.status != page.view.status);
     let mut next = content(page, announce);
     let blocks = view.get_december().blocks;
-    // A model replacement destroys the focused Slint delegate. Keep each
-    // row alive when its target stays in place and only its text changes.
-    if blocks.row_count() == next.blocks.row_count() && let Some(old) = old {
+    // Resize at the tail so adding or losing a chart keeps the ranked
+    // delegates alive. Reuse a list only when its targets still match.
+    if let Some(old) = old && let Some(current) = blocks.as_any().downcast_ref::<VecModel<ui::DecemberBlock>>() {
         for (i, mut block) in next.blocks.iter().enumerate() {
-            let previous = blocks.row_data(i).unwrap();
+            let Some(previous) = current.row_data(i) else {
+                current.push(block);
+                continue;
+            };
             if let (Some(Block::List(a)), Some(Block::List(b))) =
                 (old.view.blocks.get(previous.slot as usize), page.view.blocks.get(block.slot as usize))
                 && a.section == b.section && a.rows.iter().map(|r| &r.target).eq(b.rows.iter().map(|r| &r.target)) {
                 for (j, row) in block.rows.iter().enumerate() { previous.rows.set_row_data(j, row); }
                 block.rows = previous.rows;
             }
-            blocks.set_row_data(i, block);
+            current.set_row_data(i, block);
+        }
+        while current.row_count() > next.blocks.row_count() {
+            current.remove(current.row_count() - 1);
         }
         next.blocks = blocks;
     }
