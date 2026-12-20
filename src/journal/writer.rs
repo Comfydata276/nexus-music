@@ -165,6 +165,11 @@ impl JournalDirectory {
         self.0.join(format!("{number:020}.journal"))
     }
 
+    #[cfg(test)]
+    pub(super) fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub(super) fn exists(&self, number: u64) -> bool {
         self.journal(number).is_file()
     }
@@ -1311,6 +1316,22 @@ pub(super) fn run(
 }
 
 #[cfg(test)]
+/// The tests' writer turn: the changes given, each acknowledged as its loop does, then the
+/// messages.
+#[cfg(test)]
+pub(super) fn drain_probe(root: &Path, updates: Vec<ChangeRequest>, messages: impl IntoIterator<Item = Message>) {
+    let mut writer = Writer::open(root.to_owned()).unwrap();
+    for request in updates {
+        writer.update(&request.update).unwrap();
+        if let Some(finished) = request.finished {
+            let _ = finished.send(());
+        }
+    }
+    for message in messages {
+        writer.handle(message).unwrap();
+    }
+}
+
 pub(super) fn write_probe(root: &Path, messages: impl IntoIterator<Item = Message>) {
     let mut writer = Writer::open(root.to_owned()).unwrap();
     for message in messages {

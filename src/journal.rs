@@ -291,9 +291,7 @@ pub(crate) fn handle_client(
         JournalDo::ResendAll { backend_id } => Update::ResendAll(*backend_id.as_bytes()),
     };
     let (finished, receipt) = mpsc::channel();
-    if let Some(service) = SERVICE.get() {
-        service.change(ChangeRequest { update, finished: Some(finished) });
-    }
+    submit(ChangeRequest { update, finished: Some(finished) });
     Ok(Some(receipt))
 }
 
@@ -335,10 +333,17 @@ pub(crate) fn handle_recap(command: RecapJournalDo, happened: impl FnOnce(Happen
         }
     };
     let (finished, receipt) = mpsc::channel();
-    if let Some(service) = SERVICE.get() {
-        service.change(ChangeRequest { update, finished: Some(finished) });
-    }
+    submit(ChangeRequest { update, finished: Some(finished) });
     Some(receipt)
+}
+
+/// A change for the writer (in the tests, to the probe of its scope when there is one).
+fn submit(request: reader::ChangeRequest) {
+    #[cfg(test)]
+    let Some(request) = tests::route(request) else { return };
+    if let Some(service) = SERVICE.get() {
+        service.change(request);
+    }
 }
 
 /// The writer's summaries are immutable. A previous account cannot start a round.
@@ -373,7 +378,7 @@ pub(crate) fn recording_recap() -> bool {
 
 pub(crate) fn finish() {
     if COUNTERS.closing.load(Ordering::Acquire) { return; }
-    change_scope(None, Stopped::Unknown, false);
+    closing_turn();
     if let Some(service) = SERVICE.get() {
         COUNTERS.closing.store(true, Ordering::Release);
         let _ = service.send.try_send(Message::Wake);
@@ -381,6 +386,12 @@ pub(crate) fn finish() {
             let _ = finished.recv_timeout(Duration::from_secs(5));
         }
     }
+}
+
+/// The window's last turn of the journal at quit, before its writer is told to close: what
+/// is playing is stopped and the account let go.
+pub(crate) fn closing_turn() {
+    change_scope(None, Stopped::Unknown, false);
 }
 
 pub(crate) fn losses() -> LossCounts {
@@ -945,6 +956,27 @@ pub(crate) mod tests {
         mailbox(scope).map(|(line, _)| line)
     }
 
+    /// What was given for the writer of a probe's scope, kept for the probe (the test plays the
+    /// writer's turn itself, after what it captured or before, as the case is).
+    static UPDATES: Mutex<Option<HashMap<Scope, Vec<reader::ChangeRequest>>>> = Mutex::new(None);
+
+    pub(super) fn route(request: reader::ChangeRequest) -> Option<reader::ChangeRequest> {
+        use reader::Update;
+        let scope = match &request.update {
+            Update::Settle(scope, ..) | Update::LifeMoved(scope) | Update::RecapSettle(scope, ..)
+            | Update::RecapLifeMoved(scope) | Update::RecapSwitch(scope, ..) => *scope,
+            _ => return Some(request),
+        };
+        let mut updates = UPDATES.lock().unwrap();
+        match updates.as_mut().and_then(|updates| updates.get_mut(&scope)) {
+            Some(queue) => {
+                queue.push(request);
+                None
+            }
+            None => Some(request),
+        }
+    }
+
     pub(crate) struct JournalProbe {
         scope: Scope,
         receive: Receiver<Message>,
@@ -970,7 +1002,74 @@ pub(crate) mod tests {
             let (send, receive) = mpsc::sync_channel(QUEUE_LENGTH);
             let likes = Likes::default();
             LINES.lock().unwrap().get_or_insert_default().insert(scope, (send, likes.clone()));
+            UPDATES.lock().unwrap().get_or_insert_default().insert(scope, Vec::new());
             Self { scope, receive, likes }
+        }
+
+        /// The window's journal for this account and life, recording in the recap form (the
+        /// server's yes taken), as a run that was On when the person did what the test does.
+        pub(crate) fn window(account: JournalAccount, life: u64) -> Self {
+            let probe = Self::for_scope(Scope::new(account, life));
+            change_scope(Some(probe.scope), Stopped::Stopped, false);
+            probe.confirm(true);
+            probe
+        }
+
+        /// The writer's turn: what was given for it first (as its loop takes them), then what
+        /// the window captured, in order.
+        pub(crate) fn drain(&self, root: &Path) {
+            let updates = UPDATES.lock().unwrap().as_mut()
+                .and_then(|updates| updates.get_mut(&self.scope)).map(std::mem::take).unwrap_or_default();
+            writer::drain_probe(root, updates, self.messages());
+        }
+
+        /// Every file of the account's recap journal, by name, but the switch and the off marker:
+        /// its bytes, as text where they are (to read in a failure), else as bytes.
+        pub(crate) fn recap_files(&self, root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, String> {
+            fn walk(dir: &Path, into: &mut std::collections::BTreeMap<std::path::PathBuf, String>) {
+                let Ok(entries) = std::fs::read_dir(dir) else { return };
+                for entry in entries.map(Result::unwrap) {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, into);
+                    } else if !path.ends_with(events::recap::SWITCH_FILE) && !path.ends_with(events::recap::OFF_FILE) {
+                        let bytes = std::fs::read(&path).unwrap();
+                        into.insert(path.clone(), String::from_utf8(bytes).unwrap_or_else(|bytes| format!("{:?}", bytes.into_bytes())));
+                    }
+                }
+            }
+            let mut files = std::collections::BTreeMap::new();
+            walk(writer::recap_lane::directory(root, self.scope.account).path(), &mut files);
+            files
+        }
+
+        /// The songs of the plays kept in the ordinary form, in order.
+        pub(crate) fn ordinary_songs(&self, root: &Path) -> Vec<String> {
+            let directory = writer::JournalDirectory::new(root, self.scope.account);
+            directory.numbers().unwrap().into_iter()
+                .flat_map(|number| directory.read(number).unwrap().1.unwrap().events)
+                .filter_map(|row| match row.record().kind() {
+                    Kind::Start { song_id, .. } => Some(song_id.clone()),
+                    _ => None,
+                }).collect()
+        }
+
+        /// The songs of the plays kept in the recap form, in order.
+        pub(crate) fn recap_songs(&self, root: &Path) -> Vec<String> {
+            let directory = writer::recap_lane::directory(root, self.scope.account);
+            directory.numbers().unwrap().into_iter()
+                .flat_map(|number| writer::recap_lane::read(&directory, number).unwrap().1.unwrap().rows)
+                .filter_map(|row| row.ordinary().and_then(|placed| match placed.record().kind() {
+                    Kind::Start { song_id, .. } => Some(song_id.clone()),
+                    _ => None,
+                })).collect()
+        }
+
+        /// Whether the next start would record in the recap form by what is kept, and whether
+        /// the off marker is kept.
+        pub(crate) fn kept(&self, root: &Path) -> (bool, bool) {
+            let off = writer::recap_lane::directory(root, self.scope.account).path().join(events::recap::OFF_FILE);
+            (writer::recap_lane::has_switch(root, self.scope), off.exists())
         }
 
         fn confirm(&self, confirmed: bool) {
@@ -1026,6 +1125,7 @@ pub(crate) mod tests {
     impl Drop for JournalProbe {
         fn drop(&mut self) {
             LINES.lock().unwrap().as_mut().unwrap().remove(&self.scope);
+            UPDATES.lock().unwrap().as_mut().unwrap().remove(&self.scope);
         }
     }
 

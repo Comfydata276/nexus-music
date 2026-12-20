@@ -2550,6 +2550,9 @@ fn show(shown: Shown) {
 }
 
 #[cfg(test)]
+mod offhold_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use nexus_core::nexus::proto::Version;
@@ -2703,7 +2706,7 @@ mod tests {
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
     /// store is the user's own: the tests are run one at a time there).
-    fn profile(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf, config::Paths) {
+    pub(super) fn profile(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf, config::Paths) {
         // One at a time: they share the driver's view of what is kept. Apart from the tests
         // that hold the window's loop, too: what the machine posts must not reach theirs.
         let one = crate::controller::test_loop::apart();
