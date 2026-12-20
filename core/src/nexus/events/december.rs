@@ -18,7 +18,7 @@ pub const RULE_NOTE: &str =
 pub const BACK_LABEL: &str = "Back";
 pub const REFRESH_LABEL: &str = "Refresh";
 pub const LOADING_MESSAGE: &str = "Getting your December plays…";
-pub const ERROR_MESSAGE: &str = "Couldn't get your December plays. Try again.";
+pub const ERROR_MESSAGE: &str = "Couldn't get your December plays. Choose Refresh to try again.";
 pub const UNREADABLE_HISTORY_NOTICE: &str =
     "Some history couldn't be read. These figures may be incomplete.";
 pub const RECORDING_OFF_NOTE: &str = "Detailed recording is off. This uses your ordinary listening history and any earlier details you kept.";
@@ -817,7 +817,7 @@ fn figures(answer: &Lookback) -> Vec<Figure> {
     vec![
         counted_figure(answer.plays, "play", "plays"),
         listening_time,
-        counted_figure(answer.unique_songs, "song", "songs"),
+        counted_figure(answer.unique_songs, "different song", "different songs"),
         artists,
         albums,
         counted_figure(answer.unique_playlists, "playlist", "playlists"),
