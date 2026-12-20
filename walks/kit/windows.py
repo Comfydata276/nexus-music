@@ -312,6 +312,11 @@ class Windows:
                 found.append((int(item["left"]), int(item["top"]), int(item["width"]), int(item["height"]), word))
         self.measure(found)
         found = [(x, y - self.dy, w, h, word) for x, y, w, h, word in found]
+        return self.rows(found)
+
+    @staticmethod
+    def rows(found):
+        """Words grouped into rows by where they sit, each row left to right."""
         rows = []
         for word in sorted(found, key=lambda w: w[1] + w[3] / 2):
             middle = word[1] + word[3] / 2
@@ -320,6 +325,30 @@ class Windows:
             else:
                 rows.append([middle, [word]])
         return [sorted(row, key=lambda w: w[0]) for _, row in rows]
+
+    # Where A2's yearly recap notice is drawn, in the kit's layout. Read by itself, tesseract
+    # finds the box also where a whole-screen read skips all of it: its "Saving…" state, twice
+    # in R2 on 21 Dec (the picture plain to the eye, not one of its words read).
+    NOTICE_AREA = (200, 100, 960, 760)
+
+    def ocr_notice(self):
+        """The words in NOTICE_AREA alone, as `ocr` gives them (rows, in the kit's layout; the
+        content offset is the last one `ocr` measured)."""
+        self.pin()
+        x0, y0, x1, y1 = self.NOTICE_AREA
+        img = self.cmd("import", "-window", "root", "-crop", f"{x1 - x0}x{y1 - y0}+{x0}+{y0 + self.dy}", "+repage",
+                       "-colorspace", "Gray", "-negate", "png:-", check=False).stdout
+        if not img:
+            return []
+        out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"], input=img, capture_output=True)
+        if out.returncode:
+            return []
+        found = []
+        for item in csv.DictReader(io.StringIO(out.stdout.decode()), delimiter="\t"):
+            word = (item.get("text") or "").strip()
+            if word:
+                found.append((int(item["left"]) + x0, int(item["top"]) + y0, int(item["width"]), int(item["height"]), word))
+        return self.rows(found)
 
     PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
 
@@ -506,8 +535,8 @@ class Windows:
     # at the box's right, 46 px below its last line of words, as C53's do: Read what is recorded,
     # Switch off, OK. tesseract reads none of their words (their outlines read as "ee", "«)"), so
     # they are placed from the box's right edge, as drawn by 30dde662: box 236-916, row at y 472,
-    # OK's middle 54 px in, Switch off's 144.
-    CHOICE_OK_IN, CHOICE_OFF_IN = 54, 144
+    # OK's middle 54 px in, Switch off's 144, Read what is recorded's 294.
+    CHOICE_OK_IN, CHOICE_OFF_IN, CHOICE_READ_IN = 54, 144, 294
 
     def choice_row(self, lines):
         """The y of A2's button row (46 px below the box's last line of words), or None if the
@@ -522,7 +551,38 @@ class Windows:
     def choice_open(self, lines=None):
         """A2's yearly recap notice ("Your yearly recap": Read what is recorded, Switch off,
         OK) is open."""
-        return self.choice_row(lines if lines is not None else self.ocr()) is not None
+        return self.choice_row(lines if lines is not None else self.ocr_notice()) is not None
+
+    def choice_gone(self):
+        """A2's notice is not open on two reads 0.7 s apart: now and then tesseract reads none of
+        the box at all (seen once in R2 at 0.3 s after OK, the notice open with "Saving…"), so
+        one read without it is not taken as its going."""
+        if self.choice_open():
+            return False
+        time.sleep(0.7)
+        return not self.choice_open()
+
+    def choice_press(self, button, lines=None, why=""):
+        """Presses one of A2's buttons ("OK", "Switch off", "Read what is recorded") where it sits
+        now; False if the notice is not open."""
+        y = self.choice_row(lines if lines is not None else self.ocr_notice())
+        if y is None:
+            return False
+        inset = {"OK": self.CHOICE_OK_IN, "Switch off": self.CHOICE_OFF_IN, "Read what is recorded": self.CHOICE_READ_IN}[button]
+        self.click((575 + 340 - inset, y), f"the yearly recap notice (A2): {button} {why}".rstrip())
+        return True
+
+    def choice_said(self, lines=None):
+        """The words read inside A2's notice, below its title and above its buttons: its body, and
+        after it "Saving…" while a press is out or the line after one not saved. The checks look
+        for those, which the body never says ("" if the notice is not open)."""
+        lines = lines if lines is not None else self.ocr_notice()
+        title, y = self.words("Your yearly recap", lines=lines), self.choice_row(lines)
+        if not title or y is None:
+            return ""
+        # (Rows whose middle lies within 24 px of the buttons' are their outlines, read as "ee".)
+        return " ".join(w[4] for row in lines if title[1] < row[0][1] and row[0][1] + row[0][3] // 2 < y - 24 for w in row
+                        if 575 - 340 <= w[0] <= 575 + 340)
 
     def answer_choice(self, recap, lines):
         """A2's notice, if open in `lines`, answered as `recap` says (see `accept_notice`), and
@@ -532,14 +592,14 @@ class Windows:
             return False
         if recap == "accept":
             what = "OK"
-            self.click((575 + 340 - self.CHOICE_OK_IN, y), "the yearly recap notice (A2): OK")
+            self.choice_press("OK", lines)
         elif recap == "off":
             what = "Switch off"
-            self.click((575 + 340 - self.CHOICE_OFF_IN, y), "the yearly recap notice (A2): Switch off (the walk asked for it)")
+            self.choice_press("Switch off", lines, "(the walk asked for it)")
         else:
             what = "Escape"
             self.key("Escape", "the yearly recap notice (A2): put off, nothing sent (the walk asked for it)")
-        if not until_true(lambda: not self.choice_open(), 20, 0.5):
+        if not until_true(self.choice_gone, 20, 0.5):
             raise WindowsError(f"the yearly recap notice (A2) was still open 20 s after {what}: " + self.text()[:200])
         return True
 
@@ -548,7 +608,7 @@ class Windows:
         still open over it (which), the sign-in form still showing, or neither."""
         lines = self.ocr()
         seen = " ".join(w[4] for row in lines for w in row)[:200]
-        if self.choice_open(lines):
+        if self.choice_open(lines) or self.choice_open():
             why = f"the yearly recap notice (A2) is still open over it (the kit's answer: {recap})"
         elif self.words("Your Nexus server records", lines=lines):
             why = "the notice of what the Nexus server records is still open over it"
