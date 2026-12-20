@@ -1,22 +1,48 @@
 // Shared projection supplies every string, the slot order and the height in 64 steps.
 import { Theme } from "theme.slint";
-import { View, HabitBar, HabitChart } from "types.slint";
+import { App, View, HabitBar, HabitChart } from "types.slint";
 import { LinkText } from "widgets.slint";
 
 // Both listening pages use the whole slot as the hit area, including a zero bar.
-export component HabitPlot inherits Rectangle {
+export component HabitPlot inherits FocusScope {
     in property <[HabitBar]> bars;
     height: 90px;
-    property <length> slot: self.width / max(1, self.bars.length);
-    out property <int> hovered: pointer-area.has-hover && self.slot > 0px
+    in property <string> title;
+    in property <length> panel-overlap;
+    callback reveal();
+    enabled: root.visible && root.bars.length > 0;
+    focus-on-click: false;
+    property <int> cursor;
+    out property <bool> compact: self.has-focus && self.panel-overlap > 0px;
+    property <length> room: self.width - (self.compact ? self.panel-overlap : 0px);
+    property <length> slot: self.room / max(1, self.bars.length);
+    property <int> hover: pointer-area.has-hover && self.slot > 0px
         ? floor(pointer-area.mouse-x / self.slot) : -1;
-    out property <string> caption: self.hovered >= 0 && self.hovered < self.bars.length
-        ? self.bars[self.hovered].caption : "";
+    out property <int> reading: !self.enabled ? -1 : self.has-focus ? min(self.cursor, self.bars.length - 1) : self.hover;
+    out property <string> caption: self.reading >= 0 && self.reading < self.bars.length
+        ? self.bars[self.reading].caption : "";
+    accessible-role: list;
+    accessible-label: self.enabled ? self.title : "";
+    accessible-orientation: horizontal;
+    accessible-item-count: self.enabled ? self.bars.length : 0;
+    accessible-delegate-focus: self.has-focus ? self.reading : -1;
+    focus-gained(reason) => { self.cursor = 0; self.reveal(); }
+    changed hover => { if self.has-focus && self.hover >= 0 { self.cursor = self.hover; } }
+    key-pressed(event) => {
+        if !self.enabled || App.keys-in-queue || event.modifiers.control || event.modifiers.alt
+            || event.modifiers.meta || event.modifiers.shift { return reject; }
+        if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+            self.cursor = clamp(self.reading + (event.text == Key.RightArrow ? 1 : -1), 0, self.bars.length - 1);
+            self.reveal();
+            return accept;
+        }
+        return reject;
+    }
 
     Rectangle {
         x: 0px;
         y: 64px;
-        width: root.width;
+        width: root.room;
         height: 1px;
         background: Theme.line;
     }
@@ -27,6 +53,7 @@ export component HabitPlot inherits Rectangle {
         width: root.slot;
         height: 90px;
         accessible-role: list-item;
+        accessible-item-index: index;
         accessible-label: root.visible ? bar.caption : "";
 
         Rectangle {
@@ -34,7 +61,7 @@ export component HabitPlot inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: 64px - self.height;
             height: bar.steps * 1px;
-            background: root.hovered == index ? Theme.text : bar.today || bar.emphasis ? Theme.accent-bright : Theme.accent;
+            background: root.reading == index ? Theme.text : bar.today || bar.emphasis ? Theme.accent-bright : Theme.accent;
             border-radius: min(3px, self.height / 2);
         }
         if bar.today: Rectangle {
@@ -44,10 +71,14 @@ export component HabitPlot inherits Rectangle {
             height: 2px;
             background: Theme.accent-bright;
         }
-        if bar.tick != "": Text {
+        if root.has-focus && root.reading == index: Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: 65px;
+            border-width: 2px; border-color: Theme.text;
+        }
+        if !root.compact && bar.tick != "": Text {
             // Centre interior labels. Keep the first and last inside the plot.
             width: self.preferred-width;
-            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.width - index * root.slot - self.width);
+            x: clamp((parent.width - self.width) / 2, -index * root.slot, root.room - index * root.slot - self.width);
             y: 71px;
             text: bar.tick;
             color: bar.today ? Theme.text : Theme.muted;
@@ -55,10 +86,16 @@ export component HabitPlot inherits Rectangle {
             accessible-role: none;
         }
     }
+    // The header's right edge is under the narrow queue. Use the tick row.
+    if root.compact: Text {
+        x: 0px; y: 69px; width: root.room; height: 21px;
+        text: root.caption; color: Theme.text; font-size: 13px;
+        accessible-role: none;
+    }
     pointer-area := TouchArea {
         x: 0px;
         y: 0px;
-        width: root.width;
+        width: root.room;
         height: 90px;
         accessible-role: none;
     }
@@ -91,8 +128,8 @@ export component HabitPanel inherits Rectangle {
             horizontal-stretch: 0;
         }
         Text {
-            text: plot.caption != "" ? plot.caption : root.chart.scale;
-            color: plot.hovered >= 0 ? Theme.text : Theme.muted;
+            text: !plot.compact && plot.caption != "" ? plot.caption : root.chart.scale;
+            color: plot.reading >= 0 ? Theme.text : Theme.muted;
             font-size: 13px;
             min-width: 0px;
             horizontal-stretch: 1;
@@ -139,6 +176,10 @@ export component HabitPanel inherits Rectangle {
         x: Theme.page-pad;
         y: root.top;
         width: root.room;
+        visible: View.stats-habits.length > 0;
         bars: root.chart.bars;
+        title: root.chart.title;
+        panel-overlap: root.panel-overlap;
+        reveal => { root.keys-gained(); }
     }
 }

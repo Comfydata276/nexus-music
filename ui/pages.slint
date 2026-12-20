@@ -1073,6 +1073,7 @@ export component StackPage inherits Rectangle {
             padding-bottom: 32px;
 
             if View.december.title != "": DecemberContent {
+                panel-overlap: root.panel-overlap;
                 reveal(top, bottom) => {
                     App.keys-in-queue = false;
                     if top < scroll.absolute-position.y {

@@ -23,6 +23,8 @@ component DecemberChart inherits VerticalLayout {
     in property <string> spoken;
     in property <string> summary;
     in property <[HabitBar]> bars;
+    in property <length> panel-overlap;
+    callback reveal(top: length, bottom: length);
     // A repeater can retain its old delegates until the next layout. Stop
     // exposing their labels as soon as the controller withdraws December.
     visible: View.december.blocks.length > 0;
@@ -42,7 +44,7 @@ component DecemberChart inherits VerticalLayout {
             horizontal-stretch: 0;
         }
         Note {
-            text: root.visible ? plot.caption : "";
+            text: root.visible && !plot.compact ? plot.caption : "";
             color: Theme.text;
             horizontal-stretch: 1;
             horizontal-alignment: right;
@@ -51,7 +53,13 @@ component DecemberChart inherits VerticalLayout {
         }
     }
     if root.summary != "": Note { text: root.summary; color: Theme.text; accessible-role: none; }
-    plot := HabitPlot { bars: root.bars; visible: root.visible; }
+    plot := HabitPlot {
+        bars: root.bars;
+        visible: root.visible;
+        title: root.heading;
+        panel-overlap: root.panel-overlap;
+        reveal => { root.reveal(root.absolute-position.y, root.absolute-position.y + root.height); }
+    }
 }
 
 component RankedRow inherits Rectangle {
@@ -185,6 +193,7 @@ component FirstSong inherits Rectangle {
 }
 
 export component DecemberContent inherits VerticalLayout {
+    in property <length> panel-overlap;
     callback reveal(top: length, bottom: length);
     // Repeated children outlive a withdrawn page until layout. Clear their
     // inputs immediately, including text Slint exposes without an explicit label.
@@ -233,6 +242,8 @@ export component DecemberContent inherits VerticalLayout {
             }
         }
         if section.days.length > 0: DecemberChart {
+            panel-overlap: root.panel-overlap;
+            reveal(top, bottom) => { root.reveal(top, bottom); }
             heading: root.populated ? section.heading : "";
             spoken: section.spoken;
             bars: section.days;
@@ -254,6 +265,8 @@ export component DecemberContent inherits VerticalLayout {
         }
         for words in section.lines: Note { text: root.populated ? words : ""; color: Theme.text; accessible-role: none; }
         for chart in section.charts: DecemberChart {
+            panel-overlap: root.panel-overlap;
+            reveal(top, bottom) => { root.reveal(top, bottom); }
             heading: root.populated ? chart.heading : "";
             summary: root.populated ? chart.summary : "";
             bars: chart.bars;
