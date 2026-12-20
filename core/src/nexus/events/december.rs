@@ -5,6 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use super::habits;
 use super::lookback::{
     self, CountRule, DayTotal, FirstPlay, LibraryCandidates, LocalDate, Lookback, Query,
 };
@@ -1136,15 +1137,118 @@ fn days_block(answer: &Lookback, policy: Policy) -> Option<DaysBlock> {
 
     Some(DaysBlock {
         heading: DAYS_HEADING.to_owned(),
-        bars: Vec::new(),
+        bars: days_bars(&answer.days),
         lines,
         notes,
         spoken,
     })
 }
 
-fn habits_block(_answer: &Lookback) -> Option<HabitsBlock> {
-    None
+fn days_bars(days: &[DayTotal]) -> Vec<ChartBar> {
+    let mut counts = [0u64; 31];
+    for day in days {
+        let index = (day.date.date().day() - 1) as usize;
+        counts[index] = counts[index].saturating_add(day.plays);
+    }
+    let peak = counts.iter().copied().max().unwrap_or(0);
+    let first = dec_start().date();
+    let last = dec_end().date();
+    (1u32..=31)
+        .map(|day_num| {
+            let local = LocalDate::from_ymd(2026, 12, day_num)
+                .expect("1..=31 December 2026 is a valid LocalDate");
+            let count = counts[(day_num - 1) as usize];
+            ChartBar {
+                tick: habits::month_day_tick(local.date(), first, last),
+                height: habits::height(count, peak),
+                emphasis: peak > 0 && count == peak,
+                spoken: format!("{}, {}", lookback::short_date(local, false), plays_count(count)),
+            }
+        })
+        .collect()
+}
+
+fn weekday_series(counts: &[u64; 7]) -> HabitSeries {
+    let peak = counts.iter().copied().max().unwrap_or(0);
+    let bars: Vec<ChartBar> = counts
+        .iter()
+        .enumerate()
+        .map(|(index, &count)| ChartBar {
+            tick: habits::weekday_tick(index),
+            height: habits::height(count, peak),
+            emphasis: peak > 0 && count == peak,
+            spoken: format!("{}, {}", habits::WEEKDAY_NAMES[index], plays_count(count)),
+        })
+        .collect();
+    let peaks: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| (peak > 0 && c == peak).then_some(i))
+        .collect();
+    let summary = match peaks.as_slice() {
+        [] => String::new(),
+        [only] => format!("{} · {}", habits::WEEKDAY_NAMES[*only], plays_count(peak)),
+        many => format!("{} weekdays tied at {}", grouped(many.len() as u64), plays_count(peak)),
+    };
+    let spoken = if summary.is_empty() {
+        ensure_period(WEEKDAY_HEADING)
+    } else {
+        format!("{} {}", ensure_period(WEEKDAY_HEADING), ensure_period(&summary))
+    };
+    HabitSeries { heading: WEEKDAY_HEADING.to_owned(), summary, bars, spoken }
+}
+
+fn hour_span(hour: usize) -> String {
+    format!("{}–{}", habits::clock(hour), habits::clock((hour + 1) % 24))
+}
+
+fn hour_series(counts: &[u64; 24]) -> HabitSeries {
+    let peak = counts.iter().copied().max().unwrap_or(0);
+    let bars: Vec<ChartBar> = counts
+        .iter()
+        .enumerate()
+        .map(|(hour, &count)| ChartBar {
+            tick: habits::hour_tick(hour),
+            height: habits::height(count, peak),
+            emphasis: peak > 0 && count == peak,
+            spoken: format!("{}, {}", hour_span(hour), plays_count(count)),
+        })
+        .collect();
+    let peaks: Vec<usize> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(h, &c)| (peak > 0 && c == peak).then_some(h))
+        .collect();
+    let summary = match peaks.as_slice() {
+        [] => String::new(),
+        [only] => format!("{} · {}", hour_span(*only), plays_count(peak)),
+        many => format!("{} hours tied at {}", grouped(many.len() as u64), plays_count(peak)),
+    };
+    let spoken = if summary.is_empty() {
+        ensure_period(HOUR_HEADING)
+    } else {
+        format!("{} {}", ensure_period(HOUR_HEADING), ensure_period(&summary))
+    };
+    HabitSeries { heading: HOUR_HEADING.to_owned(), summary, bars, spoken }
+}
+
+fn habits_block(answer: &Lookback) -> Option<HabitsBlock> {
+    if answer.days.len() < 2 {
+        return None;
+    }
+    let charts = vec![
+        weekday_series(&answer.by_weekday_plays),
+        hour_series(&answer.by_hour_plays),
+    ];
+    let mut notes = vec![HABITS_LOCAL_TIME_NOTE.to_owned()];
+    if let Some(est) = estimated_line(answer.fallback_local_plays) {
+        notes.push(est);
+    }
+    let mut spoken_parts = vec![ensure_period(HABITS_HEADING)];
+    spoken_parts.extend(charts.iter().map(|chart| chart.spoken.clone()));
+    spoken_parts.extend(notes.iter().map(|note| ensure_period(note)));
+    let spoken = spoken_parts.join(" ");
+    Some(HabitsBlock { heading: HABITS_HEADING.to_owned(), notes, charts, spoken })
 }
 
 #[cfg(test)]

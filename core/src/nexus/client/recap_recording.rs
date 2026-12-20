@@ -464,7 +464,53 @@ impl Client {
 
     /// Confirmed detailed-recording state for December 2026 entry gating and notices.
     pub fn december_recording(&self) -> crate::nexus::events::december::RecordingState {
-        crate::nexus::events::december::RecordingState::Unknown
+        use crate::nexus::events::december::RecordingState;
+        let Some(live) = self.live.as_ref().filter(|live| live.recap.enabled) else {
+            return RecordingState::Unknown;
+        };
+        let Some(scope) = self.app_session().map(|session| session.scope) else {
+            return RecordingState::Unknown;
+        };
+        let Some(origin) = self.active_origin() else {
+            return RecordingState::Unknown;
+        };
+        let Some((at, backend, _)) = live.recap.offer.as_ref() else {
+            return RecordingState::Unknown;
+        };
+        if at != origin || *backend != scope.backend {
+            return RecordingState::Unknown;
+        }
+        if live.recap.choosing {
+            if live.recap.pressed == Some((scope, Choice::Off))
+                || live.recap.confirming == Some((scope, Choice::Off))
+            {
+                return RecordingState::SwitchingOff;
+            }
+            match live
+                .recap
+                .choice
+                .as_ref()
+                .filter(|(owner, _)| *owner == scope)
+                .map(|(_, state)| state.recording)
+            {
+                Some(Recording::Accepted | Recording::On) => RecordingState::On,
+                Some(Recording::Off) => RecordingState::Off,
+                Some(Recording::NotTold) => RecordingState::NotAccepted,
+                None => RecordingState::Unknown,
+            }
+        } else {
+            match live
+                .recap
+                .status
+                .as_ref()
+                .filter(|(owner, _)| *owner == scope)
+                .map(|(_, status)| status)
+            {
+                Some(status) if status.version >= recap::NOTICE_VERSION => RecordingState::On,
+                Some(_) => RecordingState::NotAccepted,
+                None => RecordingState::Unknown,
+            }
+        }
     }
 
     /// The old Settings row's state, also where no row is drawn (A2: the view's not-known line).
