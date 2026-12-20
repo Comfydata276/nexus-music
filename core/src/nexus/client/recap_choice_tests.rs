@@ -1161,3 +1161,120 @@ fn the_phone_reads_the_same_view() {
     assert_eq!((effects[0]["switch_on"]["life"].as_u64(), effects[1]["switch_off"]["life"].as_u64()), (Some(1), Some(1)), "{effects}");
     assert_eq!(effects[1]["switch_off"]["account"], serde_json::to_value(ours()).unwrap());
 }
+
+// ---------------------------------------------------------------------------------------
+// 10. December recording-state accessor (S7e)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn december_recording_stays_switching_off_through_a_lost_write() {
+    use ev::december::RecordingState;
+
+    // In-flight SwitchOff, then lost write (confirming), then confirmed Off.
+    let mut rig = answered(Recording::On);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    assert!(recorded(&rig), "recap_status.confirmed stays true while SwitchOff is in flight");
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    let out = rig.fail(off, How::Cut);
+    assert!(recorded(&rig), "recap_status.confirmed stays true while SwitchOff is confirming");
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::Off));
+    assert_eq!(rig.client.december_recording(), RecordingState::Off);
+
+    // Lost SwitchOff whose confirming read shows On settles back to On.
+    let mut rig = answered(Recording::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    let out = rig.fail(off, How::Cut);
+    assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state(Recording::On));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+
+    // Lost SwitchOff whose confirming check fails becomes Unknown.
+    let mut rig = answered(Recording::On);
+    let (off, _) = sent(&rig.happen(press(RecapPress::SwitchOff)));
+    let out = rig.fail(off, How::Cut);
+    let check = asks(&out)
+        .iter()
+        .find(|ask| ask.url.ends_with(proto::HELLO))
+        .map(|ask| ask.id)
+        .expect("server recheck");
+    rig.fail(check, How::Connect);
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+}
+
+#[test]
+fn december_recording_ignores_comparison_only_press() {
+    use ev::december::RecordingState;
+
+    let mut rig = answered(Recording::On);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+
+    let (leave, _) = sent(&rig.happen(press(RecapPress::LeaveComparisons)));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    let out = rig.fail(leave, How::Cut);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    let read = read_after_check(&mut rig, out);
+    rig.reply(read, state_in(Recording::On, false, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+
+    let (rejoin, _) = sent(&rig.happen(press(RecapPress::RejoinComparisons)));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+    rig.reply(rejoin, state_in(Recording::On, true, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+}
+
+#[test]
+fn december_recording_is_unknown_before_confirmation() {
+    use ev::december::RecordingState;
+
+    let rig = Rig::new(DeviceKind::Pc);
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+
+    let (mut rig, read) = choosing();
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+    rig.fail(read, How::Connect);
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+
+    let rig = answered(Recording::NotTold);
+    assert_eq!(rig.client.december_recording(), RecordingState::NotAccepted);
+    let rig = answered(Recording::Accepted);
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+}
+
+#[test]
+fn december_recording_tracks_pre_a2_notice_acceptance() {
+    use ev::december::RecordingState;
+
+    // Pre-A2 server with recap notice capability but no recap_choice_1.
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let start = rig.start(Kept {
+        saved: Some(saved(4)),
+        device_secret: Some(our_key()),
+        ..Kept::default()
+    });
+    rig.happen(Happened::Recap(RecapInput::Enable));
+    let out = rig.reply(ask_to(&start, proto::HELLO).id, recap_hello());
+    assert_eq!(rig.client.december_recording(), RecordingState::Unknown);
+
+    rig.reply(ask_to(&out, ev::recap::NOTICE_PATH).id, recap_notice(0, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::NotAccepted);
+
+    rig.happen(Happened::Recap(RecapInput::Wanted));
+    let accepted = rig.happen(Happened::Recap(RecapInput::Accept));
+    rig.reply(ask_to(&accepted, ev::recap::NOTICE_PATH).id, recap_notice(4, 1));
+    assert_eq!(rig.client.december_recording(), RecordingState::On);
+
+    // Server without recap capabilities at all never counts as accepted.
+    let mut old = Rig::new(DeviceKind::Pc);
+    let start = old.start(Kept {
+        saved: Some(saved(4)),
+        device_secret: Some(our_key()),
+        ..Kept::default()
+    });
+    old.happen(Happened::Recap(RecapInput::Enable));
+    old.reply(ask_to(&start, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS]));
+    assert_eq!(old.client.december_recording(), RecordingState::Unknown);
+}

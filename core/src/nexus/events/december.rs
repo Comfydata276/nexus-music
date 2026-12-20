@@ -1643,22 +1643,136 @@ mod view_tests {
         DateTime::parse_from_rfc3339(ts).unwrap()
     }
 
-    fn assert_no_raw_numbers_or_bools(value: &JsonValue, path: &str) {
+    fn assert_final_view_json_values(value: &JsonValue, path: &str) {
         match value {
             JsonValue::Null | JsonValue::String(_) => {}
-            JsonValue::Bool(b) => panic!("raw boolean at {path}: {b}"),
-            JsonValue::Number(n) => panic!("raw number at {path}: {n}"),
+            JsonValue::Bool(b) => {
+                if !(path.ends_with(".emphasis") && path.contains(".bars[")) {
+                    panic!("raw boolean at {path}: {b}");
+                }
+            }
+            JsonValue::Number(n) => {
+                let allowed = path.ends_with(".height")
+                    && path.contains(".bars[")
+                    && n.as_u64()
+                        .is_some_and(|v| v <= u64::from(crate::nexus::events::habits::HEIGHT_MAX));
+                if !allowed {
+                    panic!("raw number at {path}: {n}");
+                }
+            }
             JsonValue::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
-                    assert_no_raw_numbers_or_bools(item, &format!("{path}[{i}]"));
+                    assert_final_view_json_values(item, &format!("{path}[{i}]"));
                 }
             }
             JsonValue::Object(map) => {
                 for (k, v) in map {
-                    assert_no_raw_numbers_or_bools(v, &format!("{path}.{k}"));
+                    assert_final_view_json_values(v, &format!("{path}.{k}"));
                 }
             }
         }
+    }
+
+    fn expected_example_days_bars() -> Vec<ChartBar> {
+        let mut bars = Vec::with_capacity(31);
+        for day in 1u32..=31 {
+            let local = dec(day);
+            let tick = match day {
+                1 | 8 | 15 | 22 | 31 => day.to_string(),
+                _ => String::new(),
+            };
+            let (count, height, emphasis) = match day {
+                1 => (1, 32, false),
+                8 => (2, 64, true),
+                _ => (0, 0, false),
+            };
+            let spoken = format!(
+                "{}, {}",
+                crate::nexus::events::lookback::short_date(local, false),
+                plays_count(count)
+            );
+            bars.push(ChartBar { tick, height, emphasis, spoken });
+        }
+        bars
+    }
+
+    fn expected_example_habits_block() -> HabitsBlock {
+        let weekday_names = [
+            ("Mon", "Monday"),
+            ("Tue", "Tuesday"),
+            ("Wed", "Wednesday"),
+            ("Thu", "Thursday"),
+            ("Fri", "Friday"),
+            ("Sat", "Saturday"),
+            ("Sun", "Sunday"),
+        ];
+        let weekday_bars: Vec<ChartBar> = weekday_names
+            .iter()
+            .enumerate()
+            .map(|(i, (tick, name))| {
+                let (count, height, emphasis) = if i == 1 { (3, 64, true) } else { (0, 0, false) };
+                ChartBar {
+                    tick: (*tick).to_owned(),
+                    height,
+                    emphasis,
+                    spoken: format!("{name}, {}", plays_count(count)),
+                }
+            })
+            .collect();
+
+        let clock = |h: usize| {
+            let n = (h + 11) % 12 + 1;
+            format!("{n} {}", if h < 12 { "am" } else { "pm" })
+        };
+        let hour_bars: Vec<ChartBar> = (0..24)
+            .map(|h| {
+                let tick = if h % 6 == 0 { clock(h) } else { String::new() };
+                let (count, height, emphasis) = match h {
+                    7 => (1, 32, false),
+                    19 => (2, 64, true),
+                    _ => (0, 0, false),
+                };
+                ChartBar {
+                    tick,
+                    height,
+                    emphasis,
+                    spoken: format!("{}–{}, {}", clock(h), clock((h + 1) % 24), plays_count(count)),
+                }
+            })
+            .collect();
+
+        HabitsBlock {
+            heading: "When you listened".to_owned(),
+            notes: vec![
+                "Each play goes by the local time it started.".to_owned(),
+                "Local time was estimated for 1 play.".to_owned(),
+            ],
+            charts: vec![
+                HabitSeries {
+                    heading: "By day of the week".to_owned(),
+                    summary: "Tuesday · 3 plays".to_owned(),
+                    bars: weekday_bars,
+                    spoken: "By day of the week. Tuesday · 3 plays.".to_owned(),
+                },
+                HabitSeries {
+                    heading: "By time of day".to_owned(),
+                    summary: "7 pm–8 pm · 2 plays".to_owned(),
+                    bars: hour_bars,
+                    spoken: "By time of day. 7 pm–8 pm · 2 plays.".to_owned(),
+                },
+            ],
+            spoken: "When you listened. By day of the week. Tuesday · 3 plays. By time of day. 7 pm–8 pm · 2 plays. Each play goes by the local time it started. Local time was estimated for 1 play."
+                .to_owned(),
+        }
+    }
+
+    fn parse_spoken_plays(spoken: &str) -> u64 {
+        let tail = spoken.rsplit_once(", ").expect("spoken bar has ', <count>'").1;
+        let num = tail
+            .strip_suffix(" play")
+            .or_else(|| tail.strip_suffix(" plays"))
+            .expect("spoken bar uses 'play' or 'plays', never 'starts'");
+        num.replace(',', "").parse::<u64>().expect("valid grouped play count")
     }
 
     #[test]
@@ -2464,7 +2578,7 @@ mod view_tests {
                 }),
                 Block::Days(DaysBlock {
                     heading: "Days you listened".to_owned(),
-                    bars: Vec::new(),
+                    bars: expected_example_days_bars(),
                     lines: vec![
                         "2 days with a play".to_owned(),
                         "Most plays on Tue 8 Dec · 2 plays".to_owned(),
@@ -2476,6 +2590,7 @@ mod view_tests {
                     spoken: "Days you listened. 2 days with a play. Most plays on Tue 8 Dec · 2 plays. A gap means no play was recorded for that day. Local time was estimated for 1 play."
                         .to_owned(),
                 }),
+                Block::Habits(expected_example_habits_block()),
             ],
             about: Some(expected_about()),
             accessible_summary: "Your December 2026. 3 plays, 2 minutes listened. First song: Glass Lantern by Juniper Static, Tue 1 Dec, about 7:42 am"
@@ -2634,7 +2749,8 @@ mod view_tests {
             assert_eq!(decoded, v);
 
             let raw: JsonValue = serde_json::from_str(&encoded).unwrap();
-            assert_no_raw_numbers_or_bools(&raw, "DecemberView");
+            assert_final_view_json_values(&raw, "DecemberView");
+            assert!(raw.get("pending_sections").is_none());
         }
 
         // EntryDecision also round-trips cleanly.
@@ -2671,7 +2787,8 @@ mod view_tests {
             ),
         );
         let raw: JsonValue = serde_json::to_value(&warned_view).unwrap();
-        assert_no_raw_numbers_or_bools(&raw, "DecemberView.warned");
+        assert_final_view_json_values(&raw, "DecemberView.warned");
+        assert!(raw.get("pending_sections").is_none());
         assert_eq!(raw["status"], "ready");
         assert_eq!(
             raw["notices"],
@@ -2694,7 +2811,398 @@ mod view_tests {
             raw["blocks"][5]["note"],
             "A play counts here if it started from a playlist. Names can change."
         );
+        assert_eq!(raw["blocks"][6]["kind"], "days");
+        assert_eq!(raw["blocks"][6]["bars"].as_array().unwrap().len(), 31);
+        assert_eq!(
+            raw["blocks"][6]["bars"][0],
+            serde_json::json!({
+                "tick": "1",
+                "height": 32,
+                "emphasis": false,
+                "spoken": "Tue 1 Dec, 1 play"
+            })
+        );
+        assert_eq!(
+            raw["blocks"][6]["bars"][7],
+            serde_json::json!({
+                "tick": "8",
+                "height": 64,
+                "emphasis": true,
+                "spoken": "Tue 8 Dec, 2 plays"
+            })
+        );
+        assert!(raw["blocks"][6]["bars"][7].get("compact_tick").is_none());
+        assert_eq!(raw["blocks"][7]["kind"], "habits");
+        assert_eq!(raw["blocks"][7]["charts"][0]["summary"], "Tuesday · 3 plays");
+        assert_eq!(raw["blocks"][7]["charts"][1]["summary"], "7 pm–8 pm · 2 plays");
         assert_eq!(raw["about"]["lines"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn all_31_days_include_gaps() {
+        let none = LibraryCandidates::default();
+        let sample = super::example_month();
+        let v = view(Some(&sample), &none, ViewState::default());
+        let days = v
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Days(d) => Some(d),
+                _ => None,
+            })
+            .expect("expected Days block");
+
+        assert_eq!(days.bars.len(), 31);
+        let ticks: Vec<(usize, &str)> = days
+            .bars
+            .iter()
+            .enumerate()
+            .filter(|(_, bar)| !bar.tick.is_empty())
+            .map(|(i, bar)| (i, bar.tick.as_str()))
+            .collect();
+        assert_eq!(ticks, vec![(0, "1"), (7, "8"), (14, "15"), (21, "22"), (30, "31")]);
+
+        assert_eq!(
+            days.bars[0],
+            ChartBar {
+                tick: "1".into(),
+                height: 32,
+                emphasis: false,
+                spoken: "Tue 1 Dec, 1 play".into(),
+            }
+        );
+        assert_eq!(
+            days.bars[1],
+            ChartBar {
+                tick: String::new(),
+                height: 0,
+                emphasis: false,
+                spoken: "Wed 2 Dec, 0 plays".into(),
+            }
+        );
+        assert_eq!(
+            days.bars[7],
+            ChartBar {
+                tick: "8".into(),
+                height: crate::nexus::events::habits::HEIGHT_MAX,
+                emphasis: true,
+                spoken: "Tue 8 Dec, 2 plays".into(),
+            }
+        );
+        assert_eq!(
+            days.bars[30],
+            ChartBar {
+                tick: "31".into(),
+                height: 0,
+                emphasis: false,
+                spoken: "Thu 31 Dec, 0 plays".into(),
+            }
+        );
+        assert_eq!(days.bars.iter().filter(|b| b.height == 0).count(), 29);
+        assert!(days.bars.iter().all(|b| !b.spoken.contains("start")));
+
+        // Extreme ratio: 1 play against 1,200 keeps minimum nonzero height 1 on S6's 0..=64 scale.
+        let skewed = Lookback {
+            starts: 1_201,
+            plays: 1_201,
+            heard_ms: 1_201 * 30_000,
+            unique_songs: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 1_201)],
+            first_play: Some(first_play(1, 7, 42, false)),
+            days: vec![
+                DayTotal { date: dec(1), plays: 1, heard_ms: 30_000 },
+                DayTotal { date: dec(31), plays: 1_200, heard_ms: 1_200 * 30_000 },
+            ],
+            ..base_lookback()
+        };
+        let skewed_view = view(Some(&skewed), &none, ViewState::default());
+        let skewed_days = skewed_view
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Days(d) => Some(d),
+                _ => None,
+            })
+            .expect("expected Days block");
+        assert_eq!(skewed_days.bars.len(), 31);
+        assert_eq!(skewed_days.bars[0].height, 1);
+        assert!(!skewed_days.bars[0].emphasis);
+        assert_eq!(skewed_days.bars[0].spoken, "Tue 1 Dec, 1 play");
+        assert_eq!(skewed_days.bars[14].tick, "15");
+        assert_eq!(skewed_days.bars[14].height, 0);
+        assert_eq!(skewed_days.bars[14].spoken, "Tue 15 Dec, 0 plays");
+        assert_eq!(skewed_days.bars[30].height, crate::nexus::events::habits::HEIGHT_MAX);
+        assert!(skewed_days.bars[30].emphasis);
+        assert_eq!(skewed_days.bars[30].spoken, "Thu 31 Dec, 1,200 plays");
+    }
+
+    #[test]
+    fn weekday_and_hour_totals_equal_plays() {
+        let none = LibraryCandidates::default();
+        let sample = super::example_month();
+        let v = view(Some(&sample), &none, ViewState::default());
+
+        let days_idx = v
+            .blocks
+            .iter()
+            .position(|b| matches!(b, Block::Days(_)))
+            .expect("expected Days block");
+        let Block::Days(days) = &v.blocks[days_idx] else { unreachable!() };
+        let Block::Habits(habits) =
+            v.blocks.get(days_idx + 1).expect("expected Habits block after Days")
+        else {
+            panic!("expected Habits block immediately after Days");
+        };
+
+        assert_eq!(habits.heading, HABITS_HEADING);
+        assert_eq!(
+            habits.notes,
+            vec![
+                "Each play goes by the local time it started.",
+                "Local time was estimated for 1 play.",
+            ]
+        );
+        assert_eq!(habits.charts.len(), 2);
+
+        let weekday = &habits.charts[0];
+        assert_eq!(weekday.heading, WEEKDAY_HEADING);
+        assert_eq!(weekday.summary, "Tuesday · 3 plays");
+        assert_eq!(
+            weekday.bars.iter().map(|b| b.tick.as_str()).collect::<Vec<_>>(),
+            vec!["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        );
+        assert_eq!(weekday.bars[1].height, 64);
+        assert!(weekday.bars[1].emphasis);
+        assert_eq!(weekday.bars[1].spoken, "Tuesday, 3 plays");
+
+        let hour = &habits.charts[1];
+        assert_eq!(hour.heading, HOUR_HEADING);
+        assert_eq!(hour.summary, "7 pm–8 pm · 2 plays");
+        let hour_ticks: Vec<(usize, &str)> = hour
+            .bars
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.tick.is_empty())
+            .map(|(i, b)| (i, b.tick.as_str()))
+            .collect();
+        assert_eq!(hour_ticks, vec![(0, "12 am"), (6, "6 am"), (12, "12 pm"), (18, "6 pm")]);
+        assert_eq!(hour.bars[0].spoken, "12 am–1 am, 0 plays");
+        assert_eq!(hour.bars[7].height, 32);
+        assert!(!hour.bars[7].emphasis);
+        assert_eq!(hour.bars[7].spoken, "7 am–8 am, 1 play");
+        assert_eq!(hour.bars[19].height, 64);
+        assert!(hour.bars[19].emphasis);
+        assert_eq!(hour.bars[19].spoken, "7 pm–8 pm, 2 plays");
+        assert_eq!(hour.bars[23].spoken, "11 pm–12 am, 0 plays");
+
+        let day_sum: u64 = days.bars.iter().map(|b| parse_spoken_plays(&b.spoken)).sum();
+        let weekday_sum: u64 = weekday.bars.iter().map(|b| parse_spoken_plays(&b.spoken)).sum();
+        let hour_sum: u64 = hour.bars.iter().map(|b| parse_spoken_plays(&b.spoken)).sum();
+        assert_eq!(day_sum, sample.plays);
+        assert_eq!(weekday_sum, sample.plays);
+        assert_eq!(hour_sum, sample.plays);
+
+        // Midnight & noon hours without estimated times omit the estimate note.
+        let mut by_hour = [0u64; 24];
+        by_hour[0] = 2;
+        by_hour[12] = 1;
+        by_hour[23] = 4;
+        let midnight = Lookback {
+            starts: 7,
+            plays: 7,
+            heard_ms: 7 * 30_000,
+            unique_songs: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 7)],
+            first_play: Some(first_play(4, 0, 5, false)),
+            days: vec![
+                DayTotal { date: dec(4), plays: 4, heard_ms: 120_000 },
+                DayTotal { date: dec(5), plays: 3, heard_ms: 90_000 },
+            ],
+            by_weekday_plays: [0, 0, 0, 0, 4, 3, 0],
+            by_hour_plays: by_hour,
+            ..base_lookback()
+        };
+        let mv = view(Some(&midnight), &none, ViewState::default());
+        let Block::Habits(mh) = mv.blocks.last().unwrap() else {
+            panic!("expected Habits block");
+        };
+        assert_eq!(mh.notes, vec!["Each play goes by the local time it started."]);
+        assert_eq!(mh.charts[0].summary, "Friday · 4 plays");
+        assert_eq!(mh.charts[1].summary, "11 pm–12 am · 4 plays");
+        assert_eq!(mh.charts[1].bars[0].spoken, "12 am–1 am, 2 plays");
+        assert_eq!(mh.charts[1].bars[12].spoken, "12 pm–1 pm, 1 play");
+        assert_eq!(mh.charts[1].bars[23].spoken, "11 pm–12 am, 4 plays");
+        assert_eq!(
+            mh.charts[0].bars.iter().map(|b| parse_spoken_plays(&b.spoken)).sum::<u64>(),
+            7
+        );
+        assert_eq!(
+            mh.charts[1].bars.iter().map(|b| parse_spoken_plays(&b.spoken)).sum::<u64>(),
+            7
+        );
+    }
+
+    #[test]
+    fn one_day_hides_habits() {
+        let none = LibraryCandidates::default();
+
+        // Zero plays: neither Days nor Habits.
+        let empty = view(Some(&base_lookback()), &none, ViewState::default());
+        assert!(!empty.blocks.iter().any(|b| matches!(b, Block::Days(_) | Block::Habits(_))));
+
+        // Single play: Overview only, neither Days nor Habits.
+        let one_play = Lookback {
+            starts: 1,
+            plays: 1,
+            heard_ms: 30_000,
+            unique_songs: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 1)],
+            first_play: Some(first_play(8, 19, 0, false)),
+            days: vec![DayTotal { date: dec(8), plays: 1, heard_ms: 30_000 }],
+            by_weekday_plays: [0, 1, 0, 0, 0, 0, 0],
+            by_hour_plays: {
+                let mut h = [0; 24];
+                h[19] = 1;
+                h
+            },
+            ..base_lookback()
+        };
+        let one_play_view = view(Some(&one_play), &none, ViewState::default());
+        assert!(!one_play_view.blocks.iter().any(|b| matches!(b, Block::Days(_) | Block::Habits(_))));
+
+        // Multiple plays on one active date: Days (31 bars) is shown, Habits is suppressed.
+        let one_day = Lookback {
+            starts: 3,
+            plays: 3,
+            heard_ms: 90_000,
+            unique_songs: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 3)],
+            first_play: Some(first_play(8, 19, 0, false)),
+            days: vec![DayTotal { date: dec(8), plays: 3, heard_ms: 90_000 }],
+            by_weekday_plays: [0, 3, 0, 0, 0, 0, 0],
+            by_hour_plays: {
+                let mut h = [0; 24];
+                h[19] = 3;
+                h
+            },
+            ..base_lookback()
+        };
+        let one_day_view = view(Some(&one_day), &none, ViewState::default());
+        assert!(!one_day_view.blocks.iter().any(|b| matches!(b, Block::Habits(_))));
+        let days = one_day_view
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Days(d) => Some(d),
+                _ => None,
+            })
+            .expect("expected Days block");
+        assert_eq!(days.bars.len(), 31);
+        assert_eq!(days.bars[7].height, 64);
+        assert!(days.bars[7].emphasis);
+        assert_eq!(days.bars[7].spoken, "Tue 8 Dec, 3 plays");
+        assert_eq!(days.bars.iter().filter(|b| b.height == 0).count(), 30);
+    }
+
+    #[test]
+    fn tied_peaks_and_earliest_equal_run() {
+        let none = LibraryCandidates::default();
+        let mut by_hour = [0u64; 24];
+        by_hour[0] = 2;
+        by_hour[6] = 1;
+        by_hour[12] = 2;
+        by_hour[18] = 1;
+        by_hour[23] = 2;
+        let answer = Lookback {
+            starts: 8,
+            plays: 8,
+            heard_ms: 8 * 30_000,
+            unique_songs: 1,
+            songs: vec![rank("s1", "Alpha", "", "", 8)],
+            first_play: Some(first_play(2, 0, 15, false)),
+            days: vec![
+                DayTotal { date: dec(2), plays: 2, heard_ms: 60_000 },
+                DayTotal { date: dec(3), plays: 1, heard_ms: 30_000 },
+                DayTotal { date: dec(4), plays: 1, heard_ms: 30_000 },
+                DayTotal { date: dec(10), plays: 2, heard_ms: 60_000 },
+                DayTotal { date: dec(11), plays: 1, heard_ms: 30_000 },
+                DayTotal { date: dec(12), plays: 1, heard_ms: 30_000 },
+            ],
+            // Wed (Dec 2) = 2, Thu (Dec 3 & 10) = 3, Fri (Dec 4 & 11) = 2, Sat (Dec 12) = 1
+            // Give Wed and Thu equal peak 3 by setting explicit weekday totals summing to 8.
+            by_weekday_plays: [0, 0, 3, 3, 1, 1, 0],
+            by_hour_plays: by_hour,
+            ..base_lookback()
+        };
+        let v = view(
+            Some(&answer),
+            &none,
+            ViewState::ready(
+                RecordingState::On,
+                Policy { show_longest_run: true, ..Policy::default() },
+            ),
+        );
+
+        let days = v
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Days(d) => Some(d),
+                _ => None,
+            })
+            .expect("expected Days block");
+        assert_eq!(
+            days.lines,
+            vec![
+                "6 days with a play",
+                "2 days tied at 2 plays",
+                "Longest run · 3 days, 2–4 Dec (tied)",
+            ]
+        );
+        let emphasised_days: Vec<usize> = days
+            .bars
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.emphasis)
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(emphasised_days, vec![2, 10]);
+        assert_eq!(days.bars[1].height, 64);
+        assert_eq!(days.bars[9].height, 64);
+        assert_eq!(days.bars[2].height, 32);
+        assert!(!days.bars[2].emphasis);
+
+        let habits = v
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Habits(h) => Some(h),
+                _ => None,
+            })
+            .expect("expected Habits block");
+        assert_eq!(habits.charts[0].summary, "2 weekdays tied at 3 plays");
+        let emphasised_weekdays: Vec<&str> = habits.charts[0]
+            .bars
+            .iter()
+            .filter(|b| b.emphasis)
+            .map(|b| b.tick.as_str())
+            .collect();
+        assert_eq!(emphasised_weekdays, vec!["Wed", "Thu"]);
+        assert_eq!(habits.charts[0].bars[2].height, 64);
+        assert_eq!(habits.charts[0].bars[3].height, 64);
+
+        assert_eq!(habits.charts[1].summary, "3 hours tied at 2 plays");
+        let emphasised_hours: Vec<usize> = habits.charts[1]
+            .bars
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.emphasis)
+            .map(|(h, _)| h)
+            .collect();
+        assert_eq!(emphasised_hours, vec![0, 12, 23]);
+        for h in [0, 12, 23] {
+            assert_eq!(habits.charts[1].bars[h].height, 64);
+        }
     }
 
     #[test]
@@ -2755,6 +3263,8 @@ mod view_tests {
             "7:42",
             "Tue 1 Dec",
             "Tue 8 Dec",
+            "Tuesday",
+            "7 pm",
         ] {
             assert!(!all_debug.contains(secret), "Debug output leaked {secret:?}: {all_debug}");
         }
