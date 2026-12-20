@@ -121,7 +121,16 @@ fn history_held_clears_open_december() {
         before.push(overview.spoken.to_string());
         before.extend(overview.figures.iter().map(|f| f.spoken.to_string()));
         before.extend(rows.iter().map(|r| r.spoken.to_string()));
-        let all: Vec<_> = labels().difference(&outside).cloned().collect();
+        before.push("Local time was estimated for 3 plays.".into());
+        // Leave the pointer in a chart slot as the page is withdrawn.
+        let slot = || charts::labels(&ctl.ui).into_iter().find(|(s, _)| s == &before[0]).unwrap().1;
+        let view = ctl.ui.global::<ui::View>();
+        view.set_scroll_y(view.get_scroll_y() + 200. - slot().min_y());
+        win.settle();
+        ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slot().center() });
+        assert!(words(&ctl.ui).contains(&before[0]));
+        // Include automatic text labels and notices, excluding the surrounding window.
+        let all = labels().difference(&outside).cloned().collect::<std::collections::BTreeSet<_>>();
         assert!(before.iter().all(|name| all.contains(name)));
         let remaining = || labels().into_iter().filter(|name| all.contains(name)).collect::<Vec<_>>();
         live.access.held = true;
@@ -130,16 +139,10 @@ fn history_held_clears_open_december() {
         cleared(ctl);
         // Still the same frame. Do not settle, scroll or request a snapshot.
         let immediate = remaining();
-        eprintln!("before {} after {immediate:?}", all.len());
-        ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
-        eprintln!("after key {}", remaining().len());
-        ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
-        slint::platform::update_timers_and_animations();
-        eprintln!("after timers {}", remaining().len());
-        ctl.ui.window().take_snapshot().unwrap();
-        eprintln!("after first paint {:?}", remaining());
         assert!(immediate.is_empty(), "labels retained after withdrawal: {immediate:?}");
-        assert!(remaining().is_empty());
+        ctl.ui.window().take_snapshot().unwrap();
+        assert!(remaining().is_empty(), "labels returned on the first paint");
+        assert!(!words(&ctl.ui).contains(&before[0]), "hover survived withdrawal");
         assert_eq!(ctl.ui.global::<ui::View>().get_notice_action(), "Answer now");
         assert!(!listening::fixture_selected());
     });
@@ -167,8 +170,17 @@ fn december_scope_loss_drops_rows_and_art() {
             }
             listening::december_changed(ctl, (change != "sign out").then_some(next), noon());
             cleared(ctl);
+            assert_no_personal_labels(&ctl.ui);
         }
     });
+}
+
+fn assert_no_personal_labels(win: &ui::MainWindow) {
+    for (name, _) in charts::labels(win) {
+        for old in ["Glass Lantern", "Juniper Static", "Glasswork", "Night Drive", "2 plays", "7:42 am"] {
+            assert!(!name.contains(old), "retained December label {name}");
+        }
+    }
 }
 
 #[test]
@@ -211,6 +223,7 @@ fn december_opens_at_noon_and_rekeys_at_midnight() {
         assert_eq!(shifted.date_naive(), noon().date_naive());
         listening::december_changed(ctl, Some(live), shifted);
         assert_eq!(view.get_december().message, core_page::LOADING_MESSAGE, "old offset retained");
+        assert_no_personal_labels(&ctl.ui);
         painted(ctl, live);
         listening::december_changed(ctl, Some(live), noon() + chrono::Duration::hours(12));
         assert_eq!(view.get_december().blocks.row_count(), 0, "previous day's figures");
