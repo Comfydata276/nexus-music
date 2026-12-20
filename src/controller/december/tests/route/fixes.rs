@@ -208,3 +208,67 @@ fn december_pending_return_yields_to_home_navigation_and_withdrawal() {
         }
     });
 }
+
+#[test]
+fn december_song_body_selects_on_click_and_plays_once_on_double_click() {
+    use slint::{LogicalPosition, platform::PointerEventButton};
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let view = ctl.ui.global::<ui::View>();
+        let player = ctl.ui.global::<ui::Player>();
+        let queue = slint::ModelRc::new(slint::VecModel::from(vec![
+            ui::Track { title: "Keep this next".into(), ..Default::default() },
+            ui::Track { title: "Keep this too".into(), ..Default::default() },
+        ]));
+        player.set_queue(queue.clone());
+        // Keep real selection. Count both possible routes to playback BEFORE
+        // either can replace the queue, without starting an audio engine.
+        view.on_track_clicked(|index, ctrl, shift| {
+            crate::controller::with(|ctl| ctl.track_clicked(index as usize, ctrl, shift));
+        });
+        let activated = Rc::new(Cell::new(0));
+        let count = activated.clone();
+        view.on_december_activate(move |_, _| count.set(count.get() + 1));
+        let count = activated.clone();
+        view.on_track_activated(move |_| count.set(count.get() + 1));
+        let window = ctl.ui.window();
+        let song_body = || {
+            win.settle();
+            let title = || last_text(win, "Glass Lantern");
+            view.set_scroll_y(view.get_scroll_y() + 220. - title().min_y());
+            win.settle();
+            let at = title().center();
+            assert!((200.0..260.0).contains(&at.y));
+            let position = LogicalPosition::new(at.x, at.y);
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            position
+        };
+        let click = |position| {
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        for (width, height) in [(820., 560.), (1143., 746.)] {
+            window.set_size(slint::LogicalSize::new(width, height));
+            ctl.ui.global::<ui::App>().set_queue_open(width >= 1100.);
+            painted(ctl, live);
+            let position = song_body();
+            click(position);
+            assert_eq!(activated.get(), 0, "one click started playback at {width}");
+            assert_eq!(player.get_queue(), queue);
+            assert_eq!(view.get_selection_count(), 1);
+            assert_eq!(view.get_cursor_row(), 0);
+            click(position);
+            assert_eq!(activated.take(), 1, "double-click must play exactly once");
+
+            ctl.clear_selection();
+            ctl.apply_page(page(&example(2)), 0.); // Same words, no library match.
+            let missing = song_body();
+            click(missing);
+            click(missing);
+            assert_eq!(activated.get(), 0, "unavailable song activated");
+            assert_eq!(view.get_selection_count(), 0);
+            assert_eq!(win.plays.get(), 0);
+        }
+    });
+}
