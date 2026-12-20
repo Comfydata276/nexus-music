@@ -463,9 +463,7 @@ struct Batch {
     held: (Option<HeldStatus>, Option<&'static str>),
     /// QUIT-HOLD: whether what the recap row or the held question show changed in this step
     /// (`queue_batch`), or is shown for a start: only then does the list wait on the window.
-    #[cfg_attr(not(test), allow(dead_code))]
     recap_changed: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     held_changed: bool,
     cause: Cause,
     /// The step's number: the worker is given the lists in this order (read by its test).
@@ -1253,6 +1251,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let recap_status = batch.recap_status.clone();
     let recap_choice = batch.recap_choice.take();
     let held = std::mem::take(&mut batch.held);
+    let shows = batch.recap_changed || batch.held_changed;
     match perform(paths, batch) {
         Done::All => {}
         Done::NotKept => {
@@ -1275,10 +1274,17 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         tell(Happened::Recap(RecapInput::Enable));
         tell(Happened::Held(HeldInput::Enable));
     }
-    on_window(epoch, move || {
-        show_recap(recap_status, recap_choice);
-        held::show(held.0, held.1);
-    });
+    // The recap row and the held question, waited for only when they changed (or at a start):
+    // a list with nothing new to show (an ask, a result, the line's status) never waits on the
+    // window's thread, which may be held up (QUIT-HOLD: frozen for 2 s at a quit's hide under
+    // Wine), so the asks after it go out meanwhile. Nothing below reads what the window shows:
+    // what is posted to it afterwards still comes after what was posted before.
+    if shows {
+        on_window(epoch, move || {
+            show_recap(recap_status, recap_choice);
+            held::show(held.0, held.1);
+        });
+    }
     app_calls::publish();
     for effect in line {
         perform_line(epoch, effect);
@@ -1321,10 +1327,15 @@ fn perform_line(epoch: u64, effect: LineEffect) {
     }
 }
 
-/// The line's status, as Settings and one-host linking show it (on the window's thread).
+/// The line's status, as Settings and one-host linking show it: put on the window's thread
+/// without waiting there (QUIT-HOLD), as `Cancel` and `Fetch` are, and only if this list's time
+/// has not passed when the window comes to it.
 fn show_line(epoch: u64, status: core::LineStatus, words: &'static str) {
     let notice = if status.needs_attention() { words } else { "" };
-    on_window(epoch, move || {
+    window_now(move || {
+        if !(epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst)) {
+            return;
+        }
         #[cfg(test)]
         LINE_SHOWN.fetch_add(1, Ordering::SeqCst);
         crate::controller::with(|ctl| {
