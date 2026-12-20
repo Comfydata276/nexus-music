@@ -131,6 +131,7 @@ fn refresh_habits(series: usize, cover_only: bool) {
     run(|win, live| {
         let ctl = &win.ctl;
         let ui = &ctl.ui;
+        ctl.ui.global::<ui::App>().set_queue_open(true);
         painted(ctl, live);
         let view = ui.global::<ui::View>();
         let first = two_dates(example(3));
@@ -180,6 +181,7 @@ fn hour_cover_refresh_keeps_focus() { refresh_habits(1, true); }
 fn fewer_slots_clamp_without_seeking_or_reviving_an_old_position() {
     run(|win, live| {
         let ctl = &win.ctl;
+        ctl.ui.global::<ui::App>().set_queue_open(true);
         painted(ctl, live);
         let view = ctl.ui.global::<ui::View>();
         let answer = two_dates(example(3));
