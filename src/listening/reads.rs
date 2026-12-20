@@ -157,8 +157,6 @@ impl Window {
         self.first.map(|(_, ms)| ms)
     }
 
-    // The entry and navigation are wired separately.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_december(&mut self, live: Live, playlists: Vec<Playlist>, clock: Clock,
         deliver: impl Fn(Paint) + Send + Sync + 'static) {
         let destination = Destination::December { scope: live.access.session.scope, epoch: live.december_epoch };

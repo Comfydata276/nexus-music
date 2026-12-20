@@ -361,7 +361,6 @@ pub fn load_with_downloads(client: &Client, route: &Route, downloads: &[Song]) -
         // (With a connection the page has reads of its own, `Controller::read_asked_for`.)
         Route::Requests => Ok(requests_off("Requests")),
         Route::Stats(period) => Ok(stats::blank(*period, None)),
-        #[cfg(test)]
         Route::December { .. } => Ok(PageData::default()),
         Route::OutsideArtist(id) => Ok(outside_artist(id)),
         Route::OutsideAlbum(id) => Ok(outside_album(id)),

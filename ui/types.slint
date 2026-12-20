@@ -400,6 +400,7 @@ export global View {
     // Figures shown across the top of the page.
     in property <DecemberPage> december;
     in property <string> december-entry;
+    in-out property <bool> december-returning;
     callback open-december();
     callback december-activate(slot: int, row: int);
     in property <[Stat]> stats;

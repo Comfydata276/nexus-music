@@ -25,8 +25,6 @@ impl Content {
     }
 }
 
-// The route and live selection follow S5C. Until then only fixtures supply answers.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn project(
     answer: Option<&Lookback>, state: ViewState, library: Option<&Library>, playlists: &[Playlist],
 ) -> PageData {

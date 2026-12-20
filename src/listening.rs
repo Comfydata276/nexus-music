@@ -10,6 +10,7 @@ pub(crate) mod reads;
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
 use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, lookback, stats};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
+use nexus_core::nexus::events::december::{self, EntryDecision};
 use nexus_core::nexus::events::read_queue::{Data, Page, Want};
 use slint::ComponentHandle;
 
@@ -70,16 +71,18 @@ impl Error {
 }
 
 /// History compares visits without interpreting the account or recording choice.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DecemberVisit {
     scope: nexus_core::nexus::client::AppScope,
     epoch: u64,
 }
 
-#[cfg(test)]
 pub(crate) fn december_route(live: reads::Live) -> Route {
     Route::December { visit: DecemberVisit { scope: live.access.session.scope, epoch: live.december_epoch } }
+}
+
+pub(crate) fn checking_stats(page: &crate::pages::PageData) -> bool {
+    page.empty == stats::CHECKING
 }
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
@@ -135,6 +138,86 @@ thread_local! {
     /// of it, so there is nothing of it to read or delete here.
     static HELD: Cell<bool> = const { Cell::new(false) };
     static TIMER: slint::Timer = slint::Timer::default();
+}
+
+type Now = chrono::DateTime<crate::local_time::Here>;
+
+fn sample() -> (Option<reads::Live>, Now) {
+    #[cfg(test)]
+    if let Some((live, now)) = TEST_DECEMBER.get() { return (Some(live), now); }
+    (crate::nexus::with_stats_access(|live| live), crate::local_time::now())
+}
+
+pub(crate) fn next_wake(live: reads::Live, now: Now) -> u64 {
+    let midnight = stats::span(0, &now).before_ms;
+    let boundary = match live.entry(&now) {
+        EntryDecision::Shown(entry) => entry.next_boundary_ms,
+        EntryDecision::Hidden { next_boundary_ms } => next_boundary_ms,
+    };
+    boundary.map_or(midnight, |at| at.min(midnight))
+}
+
+#[cfg(test)]
+pub(crate) fn recap_wanted(settings: bool, _december: bool, focused: bool) -> bool {
+    settings && focused
+}
+
+fn entry(live: Option<reads::Live>, now: &Now) -> Option<(Route, String)> {
+    // Keep the route unreachable in production until the withdrawal hooks land.
+    if !cfg!(test) { return None; }
+    let live = live?;
+    let EntryDecision::Shown(entry) = live.entry(now) else { return None };
+    let december::Destination::December2026 = entry.destination;
+    Some((december_route(live), entry.label))
+}
+
+pub(crate) fn open_december(ctl: &Rc<Controller>) {
+    let (live, now) = sample();
+    if matches!(ctl.current_route(), Some(Route::Stats(_))) && ctl.requests_window_visible()
+        && let Some((route, _)) = entry(live, &now) && ctl.offers_december(&route) {
+        ctl.navigate(route);
+    }
+}
+
+pub(crate) fn december_changed(ctl: &Rc<Controller>, live: Option<reads::Live>, now: Now) {
+    let (route, label) = entry(live, &now).unzip();
+    if matches!(ctl.current_route(), Some(Route::Stats(_))) {
+        ctl.set_december_entry(route, label.unwrap_or_default());
+    }
+}
+
+pub(crate) fn december_current(ctl: &Rc<Controller>) -> bool {
+    let (live, now) = sample();
+    december_changed(ctl, live, now);
+    matches!(ctl.current_route(), Some(Route::December { .. })) && ctl.requests_window_visible()
+        && DISPLAYED.with_borrow(|slot| slot.as_ref().is_some_and(|d| matches!(d.key.page(), Page::December(_))))
+}
+
+fn loading(ctl: &Rc<Controller>) {
+    ctl.apply_page(crate::pages::december::project(None, december::ViewState::loading(), None, &[]), 0.);
+}
+
+pub(crate) fn show_december(ctl: &Rc<Controller>, force: bool) {
+    let (live, now) = sample();
+    december_changed(ctl, live, now);
+    if !matches!(ctl.current_route(), Some(Route::December { .. })) { return; }
+    if !ctl.requests_window_visible() { return hide(ctl); }
+    HIDDEN.set(false);
+    if force && READS.with_borrow(reads::Window::subscribed) {
+        READS.with_borrow(|w| w.check(Some(true)));
+        return;
+    }
+    let Some(live) = live else { return };
+    DISPLAYED.set(None);
+    loading(ctl);
+    READS.with_borrow_mut(|w| w.open_december(live, ctl.playlists.borrow().clone(),
+        Arc::new(crate::local_time::now), |paint| post(move |ctl| {
+            if !matches!(ctl.current_route(), Some(Route::December { .. }))
+                || !ctl.requests_window_visible() || !paint.accept() { return; }
+            DISPLAYED.set(paint.displayed);
+            ctl.apply_page(paint.page, ctl.ui.global::<ui::View>().get_scroll_y());
+        })));
+    arm_midnight();
 }
 
 pub(crate) fn install(window: &ui::MainWindow) {
@@ -275,7 +358,9 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
     let view = ctl.ui.global::<ui::View>();
     view.set_error("".into());
     view.set_loading(false);
-    let access = crate::nexus::with_stats_access(|live| live.map(|l| l.access));
+    let (live, now) = sample();
+    december_changed(ctl, live, now);
+    let access = live.map(|l| l.access);
     let status = match access {
         None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
         None => stats::SIGN_IN,
@@ -316,8 +401,9 @@ fn arm_midnight() {
         MIDNIGHT.with(slint::Timer::stop);
         return;
     }
-    let now = crate::local_time::now();
-    let tomorrow = stats::span(0, &now).before_ms;
+    let (live, now) = sample();
+    let Some(live) = live else { return MIDNIGHT.with(slint::Timer::stop) };
+    let tomorrow = next_wake(live, now);
     let delay = tomorrow.saturating_sub(now.timestamp_millis().max(0) as u64).max(1);
     MIDNIGHT.with(|timer| timer.start(slint::TimerMode::SingleShot, Duration::from_millis(delay), || {
         with(calendar_changed);
@@ -346,7 +432,7 @@ pub(crate) fn calendar_changed(ctl: &Rc<Controller>) {
 }
 
 pub(crate) fn candidates_changed(ctl: &Controller) {
-    if matches!(ctl.current_route(), Some(Route::Stats(_))) {
+    if matches!(ctl.current_route(), Some(Route::Stats(_) | Route::December { .. })) {
         READS.with_borrow(|window| window.candidates(ctl.playlists.borrow().clone()));
     }
 }
@@ -364,6 +450,7 @@ pub(crate) fn hide(ctl: &Rc<Controller>) {
 
 pub(crate) fn restore(ctl: &Rc<Controller>) {
     HIDDEN.set(false);
+    if matches!(ctl.current_route(), Some(Route::December { .. })) { return show_december(ctl, false); }
     if let Some(Route::Stats(period)) = ctl.current_route() {
         update(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), None);
     }
@@ -565,21 +652,6 @@ fn delete(context: Context, password: Password) -> Result<u64, Error> {
 
 #[cfg(test)]
 mod habits_tests;
-
-// S7R red checkpoint. The window currently only wakes at midnight and
-// recording demand comes from Settings alone. No December route in release.
-#[cfg(test)]
-pub(crate) fn december_changed(_: &Rc<Controller>, _: Option<reads::Live>, _: chrono::DateTime<crate::local_time::Here>) {}
-
-#[cfg(test)]
-pub(crate) fn next_wake(_: reads::Live, now: chrono::DateTime<crate::local_time::Here>) -> u64 {
-    stats::span(0, &now).before_ms
-}
-
-#[cfg(test)]
-pub(crate) fn recap_wanted(settings: bool, _december: bool, focused: bool) -> bool {
-    settings && focused
-}
 
 #[cfg(test)]
 pub(crate) fn december_fixture() -> reads::Live {

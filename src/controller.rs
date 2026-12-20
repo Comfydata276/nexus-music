@@ -317,7 +317,6 @@ pub enum Route {
     /// What's been played most, over a stretch of time: `pages::stats` says which number
     /// stands for which.
     Stats(usize),
-    #[cfg(test)]
     December { visit: crate::listening::DecemberVisit },
     /// An artist as the wider world knows them, by MusicBrainz's name for them: all their
     /// albums, in the library or not.
@@ -381,7 +380,6 @@ impl Route {
             Route::Mix(id) => format!("mix:{id}"),
             Route::Requests => "requests".into(),
             Route::Stats(_) => "stats".into(),
-            #[cfg(test)]
             Route::December { .. } => "stats".into(),
             Route::OutsideArtist(id) => format!("outside-artist:{id}"),
             Route::OutsideAlbum(id) => format!("outside-album:{id}"),
@@ -403,7 +401,6 @@ impl Route {
         match self {
             Route::Home => ui::Page::Home,
             Route::Search(_) | Route::Import | Route::Requests | Route::Stats(_) => ui::Page::Search,
-            #[cfg(test)]
             Route::December { .. } => ui::Page::Search,
             Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::ArtistSongs(_) | Route::Downloads | Route::Radio | Route::Mix(_) => {
                 ui::Page::Tracklist
@@ -542,6 +539,9 @@ struct HistoryEntry {
 
 #[derive(Default)]
 struct Nav {
+    december_entry: Option<Route>,
+    // The parent can be shorter than the saved offset until its read arrives.
+    returning: Option<f32>,
     history: Vec<HistoryEntry>,
     index: usize,
     /// Bumped on every page change so late responses for an old page are dropped.
@@ -3394,6 +3394,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.set_december_entry(None, String::new());
         crate::listening::leave();
         self.clear_lyrics();
         self.dismiss_prompt();
@@ -3589,7 +3590,7 @@ impl Controller {
 
     /// Navigates, drawing `hint` straight away if the page itself isn't cached yet.
     pub fn navigate_with(self: &Rc<Self>, route: Route, hint: Option<PageData>) {
-        if matches!(self.current_route(), Some(Route::Stats(period)) if route != Route::Stats(period)) {
+        if self.current_route().is_some_and(|old| matches!(old, Route::Stats(_) | Route::December { .. }) && old != route) {
             crate::listening::changing_route();
         }
         self.person_waits();
@@ -3617,6 +3618,8 @@ impl Controller {
                 nav.index = 0;
             }
         }
+        self.nav.borrow_mut().returning = None;
+        self.ui.global::<ui::View>().set_december_returning(false);
         self.show(route, 0.0, false, hint);
     }
 
@@ -3631,12 +3634,16 @@ impl Controller {
             let at = nav.index;
             nav.history[at].scroll = scroll;
             nav.index = target as usize;
+            nav.returning = (delta < 0 && matches!(nav.history[at].route, Route::December { .. })
+                && matches!(nav.history[nav.index].route, Route::Stats(_))).then_some(nav.history[nav.index].scroll);
             let entry = &nav.history[nav.index];
             (entry.route.clone(), entry.scroll)
         };
         crate::listening::changing_route();
         self.person_waits();
-        self.show(route, scroll, false, None);
+        let returning = self.nav.borrow().returning.is_some();
+        self.ui.global::<ui::View>().set_december_returning(returning);
+        self.show(route, if returning { 0. } else { scroll }, false, None);
     }
 
     pub fn current_route(&self) -> Option<Route> {
@@ -3808,9 +3815,11 @@ impl Controller {
         if route == Route::Requests && crate::requests::current().is_none() && !self.requests_kept() {
             return self.leave_requests();
         }
-        if !matches!(route, Route::Stats(_)) {
+        if !matches!(route, Route::Stats(_) | Route::December { .. }) {
             crate::listening::leave();
         }
+        if !matches!(route, Route::Stats(_)) { self.set_december_entry(None, String::new()); }
+        if !matches!(route, Route::December { .. }) { self.clear_december(); }
         let generation = {
             let mut nav = self.nav.borrow_mut();
             nav.generation += 1;
@@ -3856,6 +3865,10 @@ impl Controller {
         match route {
             Route::Stats(period) => {
                 crate::listening::show(self, period, scroll, force);
+                return;
+            }
+            Route::December { .. } => {
+                crate::listening::show_december(self, force);
                 return;
             }
             // (Kept while unverified, with no connection: drawn at once with its words, C34.)
@@ -4236,6 +4249,11 @@ impl Controller {
                 data
             }
         };
+        let mut scroll = scroll;
+        if !crate::listening::checking_stats(&data) && let Some(saved) = self.nav.borrow_mut().returning.take() {
+            if view.get_december_returning() && scroll == 0. && !data.stats.is_empty() { scroll = saved; }
+            view.set_december_returning(false);
+        }
         // When every item retains its slot, keep the live viewport and the
         // models backing the controls under the pointer and keyboard focus.
         let anchored = updating && pages::same_search_slots(&self.page.borrow(), &data);
@@ -5931,6 +5949,8 @@ impl Controller {
                 _ => {}
             });
         });
+        view.on_open_december(|| { with(crate::listening::open_december); });
+        view.on_december_activate(|slot, row| { with(|ctl| ctl.december_activate(slot, row)); });
         view.on_set_kind(|index| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Stats(period)) => {

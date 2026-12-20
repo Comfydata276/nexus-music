@@ -1052,6 +1052,12 @@ export component StackPage inherits Rectangle {
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
         content-y <=> View.scroll-y;
+        scrolled => { View.december-returning = false; }
+        changed content-height => {
+            if View.december-entry != "" && View.stats.length > 0 {
+                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+            }
+        }
 
         VerticalLayout {
             width: scroll.visible-width;
@@ -1230,6 +1236,21 @@ export component StackPage inherits Rectangle {
                 }
             }
 
+            if View.december-entry != "": HorizontalLayout {
+                padding-left: Theme.page-pad;
+                padding-right: Theme.page-pad;
+                entry := Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: hit.has-hover ? Theme.hover : transparent;
+                    HorizontalLayout {
+                        padding-right: 10px;
+                        Text { text: View.december-entry; font-size: 15px; color: Theme.accent-bright; vertical-alignment: center; accessible-role: none; }
+                        Text { text: "›"; font-size: 20px; color: Theme.accent-bright; vertical-alignment: center; horizontal-stretch: 0; accessible-role: none; }
+                    }
+                    hit := TouchArea { mouse-cursor: pointer; clicked => { View.open-december(); } }
+                }
+            }
             // A page of figures: each a large number over what it counts.
             if View.stats.length > 0: Rectangle {
                 // Up to four stay on one line where there's room.

@@ -1,7 +1,57 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
-use nexus_core::nexus::events::december::Block;
+use nexus_core::nexus::events::december::{Block, TargetKind, TITLE};
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
+
+use super::{Controller, Route};
+use slint::ComponentHandle;
+use std::rc::Rc;
+
+impl Controller {
+    pub(crate) fn set_december_entry(&self, route: Option<Route>, label: String) {
+        self.nav.borrow_mut().december_entry = route;
+        self.ui.global::<ui::View>().set_december_entry(label.into());
+    }
+
+    pub(crate) fn offers_december(&self, route: &Route) -> bool {
+        self.nav.borrow().december_entry.as_ref() == Some(route)
+    }
+
+    pub(crate) fn clear_december(&self) {
+        if self.page.borrow_mut().december.take().is_some() {
+            self.ui.global::<ui::View>().set_december(Default::default());
+        }
+    }
+
+    pub(super) fn december_activate(self: &Rc<Self>, slot: i32, row: i32) {
+        use TargetKind::*;
+        if !crate::listening::december_current(self) { return; }
+        let target = {
+            let page = self.page.borrow();
+            let Some(content) = &page.december else { return };
+            let Some(Block::List(list)) = content.view.blocks.get(slot as usize) else { return };
+            let Some(target) = list.rows.get(row as usize).and_then(|r| r.target.clone()) else { return };
+            if content.art(&target).is_none() { return; }
+            target
+        };
+        let library = crate::search::current();
+        let id = target.id;
+        let route = match target.kind {
+            Song => {
+                if let Some(song) = library.and_then(|l| l.library.songs.iter().find(|s| s.id == id).cloned()) {
+                    self.play_songs(vec![song], 0, TITLE, false);
+                }
+                return;
+            }
+            Artist if library.as_ref().is_some_and(|l| l.library.artists.iter().any(|a| a.id == id)) => Route::Artist(id),
+            Album if library.as_ref().is_some_and(|l| l.library.albums.iter().any(|a| a.id == id)) => Route::Album(id),
+            Playlist if self.playlists.borrow().iter().any(|p| p.id == id) => Route::Playlist(id),
+            Genre => Route::Genre(id),
+            _ => return,
+        };
+        self.navigate(route);
+    }
+}
 
 fn model<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items.collect::<Vec<_>>()))
