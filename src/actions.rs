@@ -54,6 +54,7 @@ impl Target {
 #[derive(Default)]
 pub struct MenuState {
     target: Target,
+    december: bool,
     /// The top-level entries, to return to from the playlist picker.
     root: Vec<ui::MenuEntry>,
     title: String,
@@ -147,7 +148,7 @@ impl Controller {
         // A menu opens with no entry under the keyboard, whatever the last one left.
         menu.set_cursor(-1);
         menu.set_open(true);
-        *self.menu.borrow_mut() = MenuState { target, root: entries, title: title.to_string() };
+        *self.menu.borrow_mut() = MenuState { target, root: entries, title: title.to_string(), december: false };
     }
 
     /// The offline chip's menu, with the phone's words: with Offline mode on, turn it off or
@@ -411,6 +412,20 @@ impl Controller {
 
     /// `row` is the row as shown, which a filter or sort can put anywhere in the list.
     pub fn open_track_menu(self: &Rc<Self>, row: usize, x: f32, y: f32) {
+        if self.december_songs().is_some() {
+            if !crate::listening::december_current(self) { return; }
+            let tracks = self.december_tracks();
+            if !tracks.iter().any(|(i, _)| *i == row) { return; }
+            let rows = self.rows_for(row);
+            let mut songs: Vec<_> = tracks.into_iter().filter(|(i, _)| rows.contains(i)).map(|(_, s)| s).collect();
+            if songs.len() > 1 {
+                self.songs_menu(songs, None, x, y);
+            } else if let Some(song) = songs.pop() {
+                self.open_song_menu(song, x, y);
+            }
+            self.menu.borrow_mut().december = true;
+            return;
+        }
         // On the Requests page a row is an album that's been asked for.
         let request = {
             let page = self.page.borrow();
@@ -747,7 +762,35 @@ impl Controller {
         self.open_menu(Target::None, "Sort by", entries, x, y);
     }
 
+    pub(crate) fn close_december_menu(&self) {
+        if self.menu.borrow().december {
+            self.close_menu();
+            *self.menu.borrow_mut() = MenuState::default();
+        }
+    }
+
+    // The list can change under a menu. Keep the IDs it opened on, but
+    // require every one to still be available before applying the action.
+    fn refresh_december_menu(self: &Rc<Self>) -> bool {
+        if !crate::listening::december_current(self) { return false; }
+        let tracks = self.december_tracks();
+        let refresh = |song: &mut Song| {
+            let Some((_, current)) = tracks.iter().find(|(_, s)| s.id == song.id) else { return false };
+            *song = current.clone();
+            true
+        };
+        match &mut self.menu.borrow_mut().target {
+            Target::Song { song, .. } => refresh(song),
+            Target::Songs { songs, .. } => songs.iter_mut().all(refresh),
+            _ => false,
+        }
+    }
+
     pub(crate) fn menu_activated(self: &Rc<Self>, id: &str) {
+        let december = self.menu.borrow().december;
+        if december && !self.refresh_december_menu() {
+            return self.close_december_menu();
+        }
         match id {
             "offline-off" => {
                 self.close_menu();

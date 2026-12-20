@@ -1,5 +1,5 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
-use nexus_core::nexus::events::december::{Block, TargetKind, TITLE};
+use nexus_core::nexus::events::december::{Block, ListSection, TargetKind, TITLE};
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
@@ -20,6 +20,7 @@ impl Controller {
 
     pub(crate) fn clear_december(&self) {
         if self.page.borrow_mut().december.take().is_some() {
+            self.close_december_menu();
             self.ui.global::<ui::View>().set_december(Default::default());
             self.clear_selection();
             crate::listening::december_closed();
@@ -49,9 +50,20 @@ impl Controller {
 
     // The live song controls are embedded in the ranked list. Keep the
     // page track list empty so the app never draws or stores a second copy.
-    pub(super) fn december_songs(&self) -> Option<ui::DecemberBlock> {
-        self.ui.global::<ui::View>().get_december().blocks.iter()
-            .find(|b| b.rows.iter().any(|r| !r.track.id.is_empty()))
+    pub(crate) fn december_songs(&self) -> Option<ui::DecemberBlock> {
+        self.ui.global::<ui::View>().get_december().blocks.iter().find(|b| b.songs)
+    }
+
+    // Keep the displayed row number alongside each match. Missing songs occupy
+    // a rank but never a position in the queue or in a menu selection.
+    pub(crate) fn december_tracks(&self) -> Vec<(usize, crate::subsonic::Song)> {
+        let Some(block) = self.december_songs() else { return vec![] };
+        let Some(index) = crate::search::current() else { return vec![] };
+        block.rows.iter().enumerate().filter_map(|(i, row)| {
+            let id = row.track.id;
+            if id.is_empty() { return None; }
+            index.library.songs.iter().find(|s| s.id == id.as_str()).map(|s| (i, s.clone()))
+        }).collect()
     }
 
     pub(super) fn december_activate(self: &Rc<Self>, slot: i32, row: i32) {
@@ -69,8 +81,9 @@ impl Controller {
         let id = target.id;
         let route = match target.kind {
             Song => {
-                if let Some(song) = library.and_then(|l| l.library.songs.iter().find(|s| s.id == id).cloned()) {
-                    self.play_songs(vec![song], 0, TITLE, false);
+                let tracks = self.december_tracks();
+                if let Some(at) = tracks.iter().position(|(i, s)| *i == row as usize && s.id == id) {
+                    self.play_songs(tracks.into_iter().map(|(_, song)| song).collect(), at, TITLE, false);
                 }
                 return;
             }
@@ -143,6 +156,7 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
                 }
             }
             Block::List(list) => ui::DecemberBlock {
+                songs: list.section == ListSection::Songs,
                 heading: list.heading.as_str().into(), summary: optional(&list.summary),
                 note: list.note.as_str().into(), notes: lines(&list.footnotes),
                 rows: model(list.rows.iter().map(|row| {

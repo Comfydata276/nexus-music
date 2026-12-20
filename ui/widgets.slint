@@ -1430,9 +1430,8 @@ export component MediaCard inherits Rectangle {
 // One song in a list.
 export component TrackRow inherits Rectangle {
     in property <Track> track;
-    // A historical play has a final spoken label and count, without library editing actions.
-    in property <string> ranked-label;
-    property <bool> ranked: self.ranked-label != "";
+    // A ranked song has its own accessible focus scope and a play count.
+    in property <bool> ranked;
     in property <bool> show-cover: true;
     in property <bool> show-album: true;
     in property <bool> show-number: true;
@@ -1479,7 +1478,7 @@ export component TrackRow inherits Rectangle {
     }
 
     accessible-role: list-item;
-    accessible-label: self.ranked ? self.ranked-label : self.track.title + ", " + self.track.artist
+    accessible-label: self.track.title + ", " + self.track.artist
         + (self.track.lyric-match ? ", Lyrics match " + self.track.lyric-line : "")
         + (self.track.removing ? " (removing)" : "");
     accessible-action-default => { root.activated(); }
@@ -1674,8 +1673,8 @@ export component TrackRow inherits Rectangle {
                 width: 110px;
                 text: root.track.added;
                 horizontal-alignment: root.ranked ? right : left;
-                color: Theme.muted;
-                font-size: 13px;
+                color: root.ranked ? Theme.text : Theme.muted;
+                font-size: root.ranked ? 14px : 13px;
                 vertical-alignment: center;
                 overflow: elide;
             }
