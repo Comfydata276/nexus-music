@@ -258,8 +258,9 @@ fn december_song_body_selects_on_click_and_plays_once_on_double_click() {
             assert_eq!(player.get_queue(), queue);
             assert_eq!(view.get_selection_count(), 1);
             assert_eq!(view.get_cursor_row(), 0);
+            slint::platform::update_timers_and_animations();
             click(position);
-            assert_eq!(activated.take(), 1, "double-click must play exactly once");
+            assert_eq!(activated.take(), 1, "double-click must play exactly once at {width} {position:?}");
 
             ctl.clear_selection();
             ctl.apply_page(page(&example(2)), 0.); // Same words, no library match.
@@ -286,7 +287,9 @@ fn december_pointer_back_leaves_space_for_playback() {
             let at = last_text(win, "Back").center();
             // Exercise the app's side-button handler in the panel margin,
             // outside the header button's own pointer handler.
-            let position = LogicalPosition::new(if button == PointerEventButton::Back { 275. } else { at.x }, at.y);
+            let position = if button == PointerEventButton::Back {
+                LogicalPosition::new(500., 66.) // panel padding above the scroll view
+            } else { LogicalPosition::new(at.x, at.y) };
             let window = ctl.ui.window();
             window.dispatch_event(WindowEvent::PointerMoved { position });
             window.dispatch_event(WindowEvent::PointerPressed { position, button });
