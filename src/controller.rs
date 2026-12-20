@@ -6444,14 +6444,14 @@ mod person_waiting_tests {
         assert_eq!(send.matches("WORKER.wake()").count(), 2, "once soon and once on the result");
     }
 
-    /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
-    /// once), then what is local is written (and the queue's writer waited for) in the same
-    /// turn of the window's thread; the wait for the line is a timer, so it comes after them,
-    /// never before.
+    /// C57: at a close, what is local is written (and the queue's writer waited for) in the same
+    /// turn of the window's thread as the close itself; the waits on the network (the last
+    /// shared save's answer, then the `leaving` word to the line and its close, LEFT-PLACE,
+    /// ruling of 20 Dec) are timers, so they come after them, never before.
     #[test]
     fn a_quit_saves_what_is_local_before_it_waits_on_the_line() {
         let quit = body(include_str!("controller.rs"), "quit");
-        let order = ["self.link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+        let order = ["link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
             "self.saver.flush();"];
         let at: Vec<usize> = order.iter().map(|step| quit.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
@@ -6467,15 +6467,21 @@ mod person_waiting_tests {
     }
 
     /// C57-2: when Windows ends the session, everything a close saves is saved before the
-    /// handler returns (`main`'s end never runs): the word first, what is local and the
-    /// journal next, then the bounded waits. It is watched on its own, not by the title bar's
-    /// watcher, and both are put on whenever the window is there, not only at 60 ms.
+    /// handler returns (`main`'s end never runs): the last shared save asked for first (in
+    /// milliseconds), what is local and the journal next, then the bounded waits: the last
+    /// save's answer, the word to the line and its close, inside one 2 s bound, then the
+    /// diagnostics. The word was first here until 20 Dec: the lead's ruling then (LEFT-PLACE,
+    /// option 1) put it after the last save, as at a quit, because while the line leaves no ask
+    /// is sent, so the save asked behind the word never reached the server; with a silent
+    /// server, which the line goes through too, the word would not have got out either. Not a
+    /// regression. It is watched on its own, not by the title bar's watcher, and both are put
+    /// on whenever the window is there, not only at 60 ms.
     #[test]
     fn a_session_end_saves_what_a_close_saves_and_is_watched_on_its_own() {
         let end = body(include_str!("controller.rs"), "end_windows_session");
-        let order = ["self.link_host_leave_word();", "self.likes_exit();", "self.write_lists_now();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
-            "self.saver.flush();", "crate::journal::finish();", "self.link_host_leave_wait(", "self.finish_quit();",
-            "diagnostics::finish(self);"];
+        let order = ["self.save_shared_queue_at_leaving()", "self.likes_exit();", "self.write_lists_now();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();", "crate::journal::finish();", "self.last_save_wait(", "self.link_host_leave_word();", "self.link_host_leave_wait(",
+            "self.finish_quit();", "diagnostics::finish(self);"];
         let at: Vec<usize> = order.iter().map(|step| end.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
         // What `main` does after the event loop, the session's end does too.
