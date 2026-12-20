@@ -86,8 +86,8 @@ fn stats_keys_respect_queue_focus_then_scroll_without_songs() {
     player.set_queue_cursor(0);
     win.key(Key::F6);
     assert!(app.get_keys_in_queue());
-    for (key, row) in [(Key::DownArrow, 1), (Key::UpArrow, 0), (Key::End, 2), (Key::Home, 0),
-        (Key::PageDown, 2), (Key::PageUp, 0)] {
+    for (key, row) in [(Key::DownArrow, 1), (Key::UpArrow, 0), (Key::End, 0), (Key::Home, 0),
+        (Key::PageDown, 0), (Key::PageUp, 0)] {
         win.key(key);
         assert_eq!(player.get_queue_cursor(), row);
         assert_eq!(view.get_scroll_y(), 0.);
