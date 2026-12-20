@@ -85,6 +85,10 @@ pub(crate) fn checking_stats(page: &crate::pages::PageData) -> bool {
     page.empty == stats::CHECKING
 }
 
+pub(crate) fn december_closed() {
+    crate::nexus::december_wanted(false);
+}
+
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
 
 // The accepted projection owns its answer for local month paging. A newer
@@ -157,9 +161,8 @@ pub(crate) fn next_wake(live: reads::Live, now: Now) -> u64 {
     boundary.map_or(midnight, |at| at.min(midnight))
 }
 
-#[cfg(test)]
-pub(crate) fn recap_wanted(settings: bool, _december: bool, focused: bool) -> bool {
-    settings && focused
+pub(crate) fn recap_wanted(settings: bool, december: bool, focused: bool) -> bool {
+    focused && (settings || december)
 }
 
 fn entry(live: Option<reads::Live>, now: &Now) -> Option<(Route, String)> {
@@ -237,6 +240,7 @@ pub(crate) fn show_december(ctl: &Rc<Controller>, force: bool) {
             ctl.apply_page(paint.page, ctl.ui.global::<ui::View>().get_scroll_y());
         })));
     arm_midnight();
+    crate::nexus::december_wanted(true);
 }
 
 pub(crate) fn install(window: &ui::MainWindow) {

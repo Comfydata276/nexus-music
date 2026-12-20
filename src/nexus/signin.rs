@@ -922,8 +922,8 @@ pub fn install(ui: &ui::MainWindow) {
     // Only says "wanted"; core paces the asks. C64: and "out of view" when it leaves the
     // screen or the window goes to the background (minimised, to the tray, behind another);
     // while it is in view core asks again on its own pacing. No timer here.
-    ui.global::<ui::Settings>().on_recap_row_wanted(|| tell(Happened::Recap(RecapInput::Wanted)));
-    ui.global::<ui::Settings>().on_recap_row_unwanted(|| tell(Happened::Recap(RecapInput::Unwanted)));
+    ui.global::<ui::Settings>().on_recap_row_wanted(|| demand(&ABOUT_VISIBLE, true));
+    ui.global::<ui::Settings>().on_recap_row_unwanted(|| demand(&ABOUT_VISIBLE, false));
     {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::{ElementState, TouchPhase, WindowEvent}};
         let weak = ui.as_weak();
@@ -946,14 +946,17 @@ pub fn install(ui: &ui::MainWindow) {
                 _ => {}
             }
             match event {
-                WindowEvent::Focused(true)
-                    if weak.upgrade().is_some_and(|ui| {
-                        recap_row_in_view(&ui.global::<ui::App>().get_route(), ui.global::<ui::Settings>().get_tab())
-                    }) =>
-                {
-                    tell(Happened::Recap(RecapInput::Wanted));
+                WindowEvent::Focused(true) => {
+                    RECAP_FOCUSED.set(true);
+                    if DECEMBER_VISIBLE.get() || (ABOUT_VISIBLE.get() && weak.upgrade().is_some_and(|ui|
+                        recap_row_in_view(&ui.global::<ui::App>().get_route(), ui.global::<ui::Settings>().get_tab()))) {
+                        tell(Happened::Recap(RecapInput::Wanted));
+                    }
                 }
-                WindowEvent::Focused(false) => tell(Happened::Recap(RecapInput::Unwanted)),
+                WindowEvent::Focused(false) => {
+                    RECAP_FOCUSED.set(false);
+                    tell(Happened::Recap(RecapInput::Unwanted));
+                }
                 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                     if let Some(ui) = weak.upgrade() { crate::keyboard::key_comes(&ui); }
                 }
@@ -1845,6 +1848,23 @@ fn recap_row_shown(row: Option<RecapRow>) -> RecapRowShown {
         accepted: if row == Some(RecapRow::Accepted) { accepted } else { "" },
     }
 }
+
+thread_local! {
+    static ABOUT_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DECEMBER_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECAP_FOCUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn demand(source: &'static std::thread::LocalKey<std::cell::Cell<bool>>, visible: bool) {
+    let wanted = || crate::listening::recap_wanted(ABOUT_VISIBLE.get(), DECEMBER_VISIBLE.get(), RECAP_FOCUSED.get());
+    let before = wanted();
+    source.set(visible);
+    if before != wanted() {
+        tell(Happened::Recap(if before { RecapInput::Unwanted } else { RecapInput::Wanted }));
+    }
+}
+
+pub(crate) fn december_wanted(visible: bool) { demand(&DECEMBER_VISIBLE, visible); }
 
 /// Whether the window shows the About section, where the recap row is (C54).
 fn recap_row_in_view(route: &str, tab: i32) -> bool {

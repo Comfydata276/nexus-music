@@ -20,6 +20,7 @@ impl Controller {
     pub(crate) fn clear_december(&self) {
         if self.page.borrow_mut().december.take().is_some() {
             self.ui.global::<ui::View>().set_december(Default::default());
+            crate::listening::december_closed();
         }
     }
 
