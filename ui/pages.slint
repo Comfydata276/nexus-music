@@ -1415,16 +1415,18 @@ export component StackPage inherits Rectangle {
             for track[index] in View.tracks: HorizontalLayout {
                 padding-left: 12px;
                 padding-right: 12px;
-                // Use the actual row edges, even when the shelf after the songs is absent.
+                // Stats rows have equal heights. Read the spacing from their layout.
                 property <length> first-edge: index == 0 && App.route == "stats" ? self.y : -1px;
-                property <length> last-edge: index == View.tracks.length - 1 && App.route == "stats"
-                    ? self.y + self.height : -1px;
-                init => {
-                    if self.first-edge >= 0px { View.stats-songs-top = self.first-edge; }
-                    if self.last-edge >= 0px { View.stats-songs-bottom = self.last-edge; }
+                function measure() {
+                    if self.first-edge >= 0px {
+                        View.stats-songs-top = self.y;
+                        View.stats-row-height = self.height;
+                        View.stats-step = self.height + parent.spacing;
+                    }
                 }
-                changed first-edge => { if self.first-edge >= 0px { View.stats-songs-top = self.first-edge; } }
-                changed last-edge => { if self.last-edge >= 0px { View.stats-songs-bottom = self.last-edge; } }
+                init => { self.measure(); }
+                changed first-edge => { self.measure(); }
+                changed height => { self.measure(); }
                 // The keyboard moved to this row: bring it into view.
                 property <int> reveal: View.reveal-tick;
                 changed reveal => {

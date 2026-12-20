@@ -412,7 +412,10 @@ export global View {
     in-out property <length> stack-height;
     in-out property <length> stack-bottom;
     in-out property <length> stats-songs-top;
-    in-out property <length> stats-songs-bottom;
+    in-out property <length> stats-row-height;
+    in-out property <length> stats-step;
+    out property <length> stats-songs-bottom: self.stats-songs-top + (self.tracks.length - 1) * self.stats-step + self.stats-row-height;
+    out property <length> stats-cursor-y: self.stats-songs-top + self.scroll-y + self.cursor-row * self.stats-step;
     callback open-december();
     callback december-activate(slot: int, row: int);
     in property <[Stat]> stats;
@@ -546,7 +549,7 @@ export global View {
     // what's selected, take it out of the playlist. `cursor-row` is the row the keyboard is
     // on (-1 for none) and `reveal-tick` changes when that row should be scrolled into view.
     in property <int> cursor-row: -1;
-    in property <int> reveal-tick;
+    in-out property <int> reveal-tick;
     callback move-selection(delta: int, extend: bool);
     callback activate-selection();
     callback remove-selection();

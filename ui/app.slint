@@ -409,16 +409,27 @@ export component MainWindow inherits Window {
         || Linked.awaiting-full || Linked.partial || Linked.rows-held));
     property <bool> queue-usable: !Linked.open && !self.jam-open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     property <bool> december-keys: View.december-entry != "" || View.december.title != "";
-    // Let the first move pick a song. Once the list has scrolled out of sight,
-    // bring it back into view before moving the selection again.
-    pure function scroll-stats(key: string) -> bool {
-        if App.route != "stats" { return false; }
-        if View.tracks.length == 0 { return true; }
-        if View.cursor-row < 0 { return false; }
-        if View.stats-songs-bottom + View.scroll-y <= 0px
-            || View.stats-songs-top + View.scroll-y >= View.stack-height { return true; }
-        return (key == Key.UpArrow || key == Key.PageUp || key == Key.Home)
-            ? View.cursor-row == 0 : View.cursor-row == View.tracks.length - 1;
+    // Return false to let normal song selection handle the key. Once the
+    // list reappears at the opposite end, resume at the newly visible edge.
+    function read-stack(key: string, extend: bool) -> bool {
+        if View.december.title == "" && View.tracks.length > 0 {
+            if View.cursor-row < 0 { return false; }
+            if View.stats-songs-bottom + View.scroll-y > 0px && View.stats-songs-top + View.scroll-y < View.stack-height {
+                let up = key == Key.UpArrow || key == Key.PageUp || key == Key.Home;
+                if View.stats-cursor-y >= View.stack-height {
+                    if !up { View.move-selection(-View.cursor-row, extend); return true; }
+                } else if View.stats-cursor-y + View.stats-row-height <= 0px {
+                    if up { View.move-selection(View.tracks.length - 1 - View.cursor-row, extend); return true; }
+                } else if (up ? View.cursor-row > 0 : View.cursor-row < View.tracks.length - 1) {
+                    return false;
+                }
+            }
+        }
+        View.december-returning = false;
+        View.scroll-y = clamp(key == Key.Home ? 0px : key == Key.End ? View.stack-bottom
+            : View.scroll-y + (key == Key.UpArrow ? 40px : key == Key.DownArrow ? -40px
+                : (key == Key.PageUp ? 1 : -1) * max(40px, View.stack-height - 40px)), View.stack-bottom, 0px);
+        return true;
     }
     property <bool> stats-month-links: App.route == "stats" && !View.loading && View.error == ""
         && View.stats-habits.length > 0
@@ -767,17 +778,10 @@ export component MainWindow inherits Window {
                 || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End) {
                 App.move-comes(root.queue-usable, root.queue-held, App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist);
             }
-            if !App.keys-in-queue && (View.december.title != "" || root.scroll-stats(event.text))
-                && (event.text == Key.DownArrow
-                || event.text == Key.UpArrow || event.text == Key.PageDown || event.text == Key.PageUp
-                || event.text == Key.Home || event.text == Key.End) {
-                View.december-returning = false;
-                View.scroll-y = clamp(event.text == Key.Home ? 0px : event.text == Key.End ? View.stack-bottom
-                    : View.scroll-y + (event.text == Key.UpArrow ? 40px : event.text == Key.DownArrow ? -40px
-                        : (event.text == Key.PageUp ? 1 : -1) * max(40px, View.stack-height - 40px)),
-                    View.stack-bottom, 0px);
-                return accept;
-            }
+            if !App.keys-in-queue && (View.december.title != "" || App.route == "stats")
+                && (event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.PageDown
+                    || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End)
+                && root.read-stack(event.text, event.modifiers.shift) { return accept; }
             if !App.keys-in-queue && (App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist) {
                 if event.text == Key.DownArrow {
                     View.move-selection(1, event.modifiers.shift);
@@ -804,7 +808,10 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if event.text == Key.Return && View.cursor-row >= 0 {
-                    View.activate-selection();
+                    if App.route == "stats" && View.tracks.length > 0
+                        && (View.stats-cursor-y < 0px || View.stats-cursor-y + View.stats-row-height > View.stack-height) {
+                        View.reveal-tick += 1;
+                    } else { View.activate-selection(); }
                     return accept;
                 }
                 if event.text == Key.Delete && View.selection-count > 0 {
