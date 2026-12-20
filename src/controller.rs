@@ -132,6 +132,14 @@ pub(crate) mod test_loop {
         run();
     }
 
+    /// A window of its own for a thread a test starts: what `run` posts comes to the receiver
+    /// given, never to the loop that every other thread posts to (a machine worker left by an
+    /// earlier test among them), so a test that runs what it was posted runs only its own.
+    pub(crate) fn own_window(run: impl FnOnce() + Send + 'static) -> (impl FnOnce() + Send + 'static, Receiver<Job>) {
+        let (sender, jobs) = channel();
+        (move || within(Target::Bound(sender), run), jobs)
+    }
+
     pub(crate) fn bind(job: impl FnOnce() + Send) -> impl FnOnce() + Send {
         let target = TARGET.with_borrow(|target| match target {
             Target::Bound(sender) => Target::Bound(sender.clone()),

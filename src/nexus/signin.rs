@@ -3662,17 +3662,20 @@ mod quit_hold_tests {
     }
 
     /// `batches` run in order on a worker of their own, as `nexus-effects` runs them: whether all
-    /// were done within `within`, the window parked meanwhile.
-    fn worker_runs(paths: &config::Paths, batches: Vec<Batch>, within: Duration) -> (bool, std::thread::JoinHandle<()>) {
+    /// were done within `within`, the window parked meanwhile. What the worker posts to the
+    /// window comes to the receiver given (a window of its own: a machine worker an earlier test
+    /// left running posts to the shared loop, never here).
+    fn worker_runs(paths: &config::Paths, batches: Vec<Batch>, within: Duration) -> (bool, std::thread::JoinHandle<()>, Receiver<test_loop::Job>) {
         let (done, finished) = mpsc::channel();
         let paths = paths.clone();
-        let worker = std::thread::spawn(move || {
+        let (work, jobs) = test_loop::own_window(move || {
             for batch in batches {
                 run(&paths, batch);
             }
             let _ = done.send(());
         });
-        (finished.recv_timeout(within).is_ok(), worker)
+        let worker = std::thread::spawn(work);
+        (finished.recv_timeout(within).is_ok(), worker, jobs)
     }
 
     fn ask(id: u64) -> Ask {
@@ -3693,9 +3696,10 @@ mod quit_hold_tests {
         let (id, request) = (9_017, 9_018);
         let delivered = app_calls::wait_for(request);
         let next = Batch::of(epoch, vec![Do::Ask(ask(id)), Do::AppResult { request, result: core::AppResult::Stopped }], Cause::Other);
-        let (done, worker) = worker_runs(&paths, vec![away, next], Duration::from_secs(2));
+        let (done, worker, jobs) = worker_runs(&paths, vec![away, next], Duration::from_secs(2));
         let dispatched = machine().asks.remove(&id).is_some();
-        drop(window); // the window goes: anything still waiting on it gives up
+        drop(jobs); // the window goes: anything still waiting on it gives up
+        drop(window);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(done, "both lists were done with the window parked");
@@ -3713,10 +3717,11 @@ mod quit_hold_tests {
         for (recap_changed, held_changed) in [(true, false), (false, true), (true, true)] {
             let mut changed = Batch::of(epoch_now(), Vec::new(), Cause::Other);
             (changed.recap_changed, changed.held_changed) = (recap_changed, held_changed);
-            let (done, worker) = worker_runs(&paths, vec![changed], Duration::from_millis(1_200));
+            let (done, worker, jobs) = worker_runs(&paths, vec![changed], Duration::from_millis(1_200));
             assert!(!done, "the list waits on the window ({recap_changed}, {held_changed})");
-            let shown = window.jobs.recv_timeout(Duration::from_secs(1)).expect("the row and the question, posted");
+            let shown = jobs.recv_timeout(Duration::from_secs(1)).expect("the row and the question, posted");
             shown();
+            drop(jobs);
             worker.join().unwrap();
         }
         drop(window);
@@ -3743,19 +3748,21 @@ mod quit_hold_tests {
         let shown = LINE_SHOWN.load(Ordering::SeqCst);
         let epoch = epoch_now();
         let (done, finished) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let (work, jobs) = test_loop::own_window(move || {
             show_line(epoch, core::LineStatus::Away, "");
             show_line(epoch, core::LineStatus::Ready, "");
             let _ = done.send(());
         });
+        let worker = std::thread::spawn(work);
         let returned = finished.recv_timeout(Duration::from_secs(2)).is_ok();
-        if let Ok(current) = window.jobs.recv_timeout(Duration::from_secs(1)) {
+        if let Ok(current) = jobs.recv_timeout(Duration::from_secs(1)) {
             current();
         }
         machine().epoch += 1; // signed out, or started again, before the window came to the second
-        if let Ok(stale) = window.jobs.recv_timeout(Duration::from_secs(1)) {
+        if let Ok(stale) = jobs.recv_timeout(Duration::from_secs(1)) {
             stale();
         }
+        drop(jobs);
         drop(window);
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
