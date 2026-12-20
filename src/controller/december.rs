@@ -141,6 +141,20 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
                 for (j, row) in block.rows.iter().enumerate() { previous.rows.set_row_data(j, row); }
                 block.rows = previous.rows;
             }
+            // Habits has one focus scope per series. Core emits the named
+            // weekday and hour series in order. Only the bars own slot identity.
+            if previous.charts.row_count() > 0 && previous.charts.iter().map(|c| c.heading)
+                .eq(block.charts.iter().map(|c| c.heading)) {
+                for (j, mut chart) in block.charts.iter().enumerate() {
+                    let slots = previous.charts.row_data(j).unwrap().bars;
+                    if slots.row_count() == chart.bars.row_count() {
+                        for (k, bar) in chart.bars.iter().enumerate() { slots.set_row_data(k, bar); }
+                        chart.bars = slots;
+                    }
+                    previous.charts.set_row_data(j, chart);
+                }
+                block.charts = previous.charts;
+            }
             current.set_row_data(i, block);
         }
         while current.row_count() > next.blocks.row_count() {

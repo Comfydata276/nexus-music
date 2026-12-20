@@ -13,12 +13,14 @@ export component HabitPlot inherits FocusScope {
     enabled: root.visible && root.bars.length > 0;
     focus-on-click: false;
     property <int> cursor;
+    property <int> last-slot: self.bars.length - 1;
+    changed last-slot => { self.cursor = clamp(self.cursor, 0, max(0, self.last-slot)); }
     out property <bool> compact: self.has-focus && self.panel-overlap > 0px;
     property <length> room: self.width - (self.compact ? self.panel-overlap : 0px);
     property <length> slot: self.room / max(1, self.bars.length);
     property <int> hover: pointer-area.has-hover && self.slot > 0px
         ? floor(pointer-area.mouse-x / self.slot) : -1;
-    out property <int> reading: !self.enabled ? -1 : self.has-focus ? min(self.cursor, self.bars.length - 1) : self.hover;
+    out property <int> reading: !self.enabled ? -1 : self.has-focus ? min(self.cursor, self.last-slot) : self.hover;
     out property <string> caption: self.reading >= 0 && self.reading < self.bars.length
         ? self.bars[self.reading].caption : "";
     accessible-role: list;
@@ -31,7 +33,7 @@ export component HabitPlot inherits FocusScope {
         if !self.enabled || App.keys-in-queue || event.modifiers.control || event.modifiers.alt
             || event.modifiers.meta || event.modifiers.shift { return reject; }
         if event.text == Key.LeftArrow || event.text == Key.RightArrow {
-            self.cursor = clamp(self.reading + (event.text == Key.RightArrow ? 1 : -1), 0, self.bars.length - 1);
+            self.cursor = clamp(self.reading + (event.text == Key.RightArrow ? 1 : -1), 0, self.last-slot);
             self.reveal();
             return accept;
         }
