@@ -27,7 +27,7 @@ export component HabitPlot inherits Rectangle {
         width: root.slot;
         height: 90px;
         accessible-role: list-item;
-        accessible-label: bar.caption;
+        accessible-label: root.visible ? bar.caption : "";
 
         Rectangle {
             width: min(44px, parent.width * 0.72);

@@ -23,6 +23,9 @@ component DecemberChart inherits VerticalLayout {
     in property <string> spoken;
     in property <string> summary;
     in property <[HabitBar]> bars;
+    // A repeater can retain its old delegates until the next layout. Stop
+    // exposing their labels as soon as the controller withdraws December.
+    visible: View.december.blocks.length > 0;
     spacing: 6px;
     HorizontalLayout {
         spacing: 8px;
@@ -35,7 +38,7 @@ component DecemberChart inherits VerticalLayout {
         if root.spoken != "": Heading {
             text: root.heading;
             accessible-role: text;
-            accessible-label: root.spoken;
+            accessible-label: root.visible ? root.spoken : "";
             horizontal-stretch: 0;
         }
         Note {
@@ -48,7 +51,7 @@ component DecemberChart inherits VerticalLayout {
         }
     }
     if root.summary != "": Note { text: root.summary; color: Theme.text; accessible-role: none; }
-    plot := HabitPlot { bars: root.bars; }
+    plot := HabitPlot { bars: root.bars; visible: root.visible; }
 }
 
 component RankedRow inherits Rectangle {
@@ -229,7 +232,8 @@ export component DecemberContent inherits VerticalLayout {
         if section.song == "" && section.days.length == 0: Heading {
             text: section.heading;
             accessible-role: text;
-            accessible-label: section.spoken != "" ? section.spoken : section.heading;
+            accessible-label: View.december.blocks.length == 0 ? ""
+                : section.spoken != "" ? section.spoken : section.heading;
         }
         if section.summary != "": Note { text: section.summary; color: Theme.text; }
         if section.note != "": Note { text: section.note; }
