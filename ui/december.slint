@@ -19,6 +19,8 @@ component Heading inherits Text {
 }
 
 component DecemberChart inherits VerticalLayout {
+    in property <int> slot;
+    changed slot => { if plot.has-focus && root.visible && !App.keys-in-queue { plot.reveal(); } }
     in property <string> heading;
     in property <string> spoken;
     in property <string> summary;
@@ -63,6 +65,8 @@ component DecemberChart inherits VerticalLayout {
 }
 
 component RankedRow inherits Rectangle {
+    in property <int> slot;
+    changed slot => { if root.focused && root.item.available && !App.keys-in-queue { root.keys-gained(); } }
     in property <DecemberRow> item;
     in property <int> index;
     in property <bool> songs;
@@ -242,6 +246,7 @@ export component DecemberContent inherits VerticalLayout {
             }
         }
         if section.days.length > 0: DecemberChart {
+            slot: section.slot;
             panel-overlap: root.panel-overlap;
             reveal(top, bottom) => { root.reveal(top, bottom); }
             heading: root.populated ? section.heading : "";
@@ -257,6 +262,7 @@ export component DecemberContent inherits VerticalLayout {
         if section.summary != "": Note { text: root.populated ? section.summary : ""; color: Theme.text; }
         if section.note != "": Note { text: root.populated ? section.note : ""; }
         for item[index] in section.rows: RankedRow {
+            slot: section.slot;
             item: root.populated ? item : root.empty-row;
             index: index;
             songs: section.songs;
@@ -265,6 +271,7 @@ export component DecemberContent inherits VerticalLayout {
         }
         for words in section.lines: Note { text: root.populated ? words : ""; color: Theme.text; accessible-role: none; }
         for chart in section.charts: DecemberChart {
+            slot: section.slot;
             panel-overlap: root.panel-overlap;
             reveal(top, bottom) => { root.reveal(top, bottom); }
             heading: root.populated ? chart.heading : "";
