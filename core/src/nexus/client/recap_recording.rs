@@ -480,12 +480,12 @@ impl Client {
         if at != origin || *backend != scope.backend {
             return RecordingState::Unknown;
         }
+        if live.recap.pressed == Some((scope, Choice::Off))
+            || live.recap.confirming == Some((scope, Choice::Off))
+        {
+            return RecordingState::SwitchingOff;
+        }
         if live.recap.choosing {
-            if live.recap.pressed == Some((scope, Choice::Off))
-                || live.recap.confirming == Some((scope, Choice::Off))
-            {
-                return RecordingState::SwitchingOff;
-            }
             match live
                 .recap
                 .choice
