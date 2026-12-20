@@ -121,23 +121,35 @@ fn optional(words: &Option<String>) -> SharedString {
     words.as_deref().unwrap_or_default().into()
 }
 
+fn same_section(a: &Block, b: &Block) -> bool {
+    match (a, b) {
+        (Block::List(a), Block::List(b)) => a.section == b.section,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
 pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&Content>) {
     if old == next { return; }
     let Some(page) = next else { return view.set_december(ui::DecemberPage::default()) };
     let announce = old.is_none_or(|old| old.view.status != page.view.status);
     let mut next = content(page, announce);
     let blocks = view.get_december().blocks;
-    // Resize at the tail so adding or losing a chart keeps the ranked
-    // delegates alive. Reuse a list only when its targets still match.
     if let Some(old) = old && let Some(current) = blocks.as_any().downcast_ref::<VecModel<ui::DecemberBlock>>() {
+        // Core emits each section once, in a fixed order. Insert new sections
+        // and remove skipped ones so Slint moves the surviving focus scopes.
+        let mut remaining = old.view.blocks.as_slice();
         for (i, mut block) in next.blocks.iter().enumerate() {
-            let Some(previous) = current.row_data(i) else {
-                current.push(block);
+            let section = &page.view.blocks[i];
+            let Some(skip) = remaining.iter().position(|prior| same_section(prior, section)) else {
+                current.insert(i, block);
                 continue;
             };
-            if let (Some(Block::List(a)), Some(Block::List(b))) =
-                (old.view.blocks.get(previous.slot as usize), page.view.blocks.get(block.slot as usize))
-                && a.section == b.section && a.rows.iter().map(|r| &r.target).eq(b.rows.iter().map(|r| &r.target)) {
+            for _ in 0..skip { current.remove(i); }
+            let prior = &remaining[skip];
+            remaining = &remaining[skip + 1..];
+            let previous = current.row_data(i).unwrap();
+            if let (Block::List(a), Block::List(b)) = (prior, section)
+                && a.rows.iter().map(|r| &r.target).eq(b.rows.iter().map(|r| &r.target)) {
                 for (j, row) in block.rows.iter().enumerate() { previous.rows.set_row_data(j, row); }
                 block.rows = previous.rows;
             }
