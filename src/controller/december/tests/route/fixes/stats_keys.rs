@@ -153,6 +153,8 @@ fn return_to_song(first: bool) {
     };
     win.key(pick);
     for edge in [leave, cross] {
+        // Return revealed the selection. Leave the list again before crossing it.
+        if edge == cross { win.key(leave); }
         win.key(edge);
         if edge == cross {
             // The opposite song is on screen. The selected one is still hidden.
@@ -161,6 +163,7 @@ fn return_to_song(first: bool) {
             } else { -view.get_stats_songs_top() });
             win.settle();
         }
+        assert_eq!(view.get_cursor_row(), row);
         let name = format!("Song {row}");
         let before = last_text(&win, &name);
         assert!(before.max_y() <= view.get_search_top() || before.min_y() >= 476.);
