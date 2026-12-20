@@ -1047,17 +1047,24 @@ export component StackPage inherits Rectangle {
         y: root.bar;
         height: parent.height - root.bar;
         property <length> viewport-top: self.absolute-position.y;
-        init => { View.search-top = self.viewport-top; }
+        init => {
+            View.search-top = self.viewport-top;
+            View.december-height = self.visible-height;
+            View.december-bottom = self.bottom;
+        }
         changed viewport-top => { View.search-top = self.viewport-top; }
         vertical-scrollbar-policy: always-off;
         horizontal-scrollbar-policy: always-off;
         content-y <=> View.scroll-y;
         scrolled => { View.december-returning = false; }
-        changed content-height => {
-            if View.december-entry != "" && View.stats.length > 0 {
-                self.content-y = clamp(self.content-y, min(0px, self.visible-height - self.content-height), 0px);
+        property <length> bottom: min(0px, self.visible-height - self.content-height);
+        changed bottom => {
+            View.december-bottom = self.bottom;
+            if View.december.title != "" || (View.december-entry != "" && View.stats.length > 0) {
+                self.content-y = clamp(self.content-y, self.bottom, 0px);
             }
         }
+        changed visible-height => { View.december-height = self.visible-height; }
 
         VerticalLayout {
             width: scroll.visible-width;

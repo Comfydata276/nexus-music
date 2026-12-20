@@ -756,6 +756,16 @@ export component MainWindow inherits Window {
                 || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End) {
                 App.move-comes(root.queue-usable, root.queue-held, App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist);
             }
+            if !App.keys-in-queue && View.december.title != "" && (event.text == Key.DownArrow
+                || event.text == Key.UpArrow || event.text == Key.PageDown || event.text == Key.PageUp
+                || event.text == Key.Home || event.text == Key.End) {
+                View.december-returning = false;
+                View.scroll-y = clamp(event.text == Key.Home ? 0px : event.text == Key.End ? View.december-bottom
+                    : View.scroll-y + (event.text == Key.UpArrow ? 40px : event.text == Key.DownArrow ? -40px
+                        : (event.text == Key.PageUp ? 1 : -1) * max(40px, View.december-height - 40px)),
+                    View.december-bottom, 0px);
+                return accept;
+            }
             if !App.keys-in-queue && (App.page == Page.tracklist || App.page == Page.search || App.page == Page.artist) {
                 if event.text == Key.DownArrow {
                     View.move-selection(1, event.modifiers.shift);
