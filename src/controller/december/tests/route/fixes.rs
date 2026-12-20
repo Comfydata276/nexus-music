@@ -2,6 +2,7 @@ use super::*;
 use slint::private_unstable_api::re_exports::LogicalRect;
 
 mod ranks;
+mod stats_keys;
 
 // In the page and its scrollable children. The ranked song repeats the opening
 // card's title, so take the last instance in reading order.
