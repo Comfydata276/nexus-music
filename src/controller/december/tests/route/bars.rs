@@ -187,7 +187,7 @@ fn refresh_habits(series: usize, cover_only: bool) {
         check(win, 3, &charts::bar_labels(&first)[offset + 3], 830.);
         let charts = || view.get_december().blocks.iter().last().unwrap().charts;
         let before = charts();
-        let slots = before.row_data(series).unwrap().bars;
+        let previous_bars = before.row_data(series).unwrap().bars;
         let sought = Rc::new(Cell::new(0));
         let seen = sought.clone();
         ui.global::<ui::Player>().on_seek_by(move |_| seen.set(seen.get() + 1));
@@ -205,9 +205,12 @@ fn refresh_habits(series: usize, cover_only: bool) {
         win.settle();
         win.key(Key::RightArrow);
         assert_eq!(sought.get(), 0, "Right sought playback after refresh");
-        check(win, 4, &charts::bar_labels(&answer)[offset + 4], 830.);
+        let labels = charts::bar_labels(&answer);
+        check(win, 4, &labels[offset + 4], 830.);
         assert_eq!(charts(), before);
-        assert_eq!(charts().row_data(series).unwrap().bars, slots);
+        assert_eq!(charts().row_data(series).unwrap().bars, previous_bars);
+        let spoken: Vec<_> = slots(ui).into_iter().map(|(label, _)| label).collect();
+        assert_eq!(spoken, labels[offset..offset + previous_bars.row_count()]);
     });
 }
 
@@ -245,7 +248,7 @@ fn fewer_slots_clamp_without_seeking_or_reviving_an_old_position() {
         let mut short = ready_answer(&answer);
         let Some(Block::Habits(h)) = short.december.as_mut().unwrap().view.blocks.last_mut() else { panic!() };
         h.charts[0].bars.truncate(3);
-        ctl.apply_page(short, view.get_scroll_y());
+        ctl.apply_page(short.clone(), view.get_scroll_y());
         win.settle();
         check(win, 2, &labels[33], 830.);
         assert_ne!(slots(), before);
@@ -254,6 +257,10 @@ fn fewer_slots_clamp_without_seeking_or_reviving_an_old_position() {
         check(win, 2, &labels[33], 830.);
         win.key(Key::RightArrow);
         check(win, 3, &labels[34], 830.);
+        ctl.apply_page(short, view.get_scroll_y());
+        win.settle();
+        win.key(Key::RightArrow); // Already at the new right edge.
+        check(win, 2, &labels[33], 830.);
         assert_eq!(sought.get(), 0);
     });
 }
