@@ -1351,11 +1351,11 @@ fn december_recording_stays_switching_off_if_choices_disappear_after_cut_write()
     );
 
     // When choices return on a subsequent check, the confirming choice read settles Off.
-    let out = rig.happen(Happened::TransportChanged);
+    let out = later(&mut rig, HELLO_FLOOR_MS, Happened::TransportChanged);
     let hello = ask_to(&out, proto::HELLO).id;
-    let out = rig.reply(hello, choice_hello());
+    let out = later(&mut rig, 100, answered_with(hello, choice_hello()));
     let read = read_of(&out);
-    rig.reply(read, state(Recording::Off));
+    later(&mut rig, 100, answered_with(read, state(Recording::Off)));
     assert_eq!(rig.client.december_recording(), RecordingState::Off);
 
     // Sibling recovery: when choices return and the server still says Accepted, resolves to On.
@@ -1365,9 +1365,9 @@ fn december_recording_stays_switching_off_if_choices_disappear_after_cut_write()
     let out = rig.reply(ask_to(&out, proto::HELLO).id, notice_only_hello());
     rig.reply(ask_to(&out, ev::recap::NOTICE_PATH).id, recap_notice(4, 1));
     assert_eq!(rig.client.december_recording(), RecordingState::SwitchingOff);
-    let out = rig.happen(Happened::TransportChanged);
-    let out = rig.reply(ask_to(&out, proto::HELLO).id, choice_hello());
-    rig.reply(read_of(&out), state(Recording::Accepted));
+    let out = later(&mut rig, HELLO_FLOOR_MS, Happened::TransportChanged);
+    let out = later(&mut rig, 100, answered_with(ask_to(&out, proto::HELLO).id, choice_hello()));
+    later(&mut rig, 100, answered_with(read_of(&out), state(Recording::Accepted)));
     assert_eq!(rig.client.december_recording(), RecordingState::On);
 }
 
