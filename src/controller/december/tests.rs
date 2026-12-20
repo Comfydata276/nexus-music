@@ -52,6 +52,12 @@ fn draw(win: &ui::MainWindow, old: &PageData, new: &PageData) -> ui::DecemberPag
 
 // Walk the actual Slint text items after layout, including the rest of the scrollable page.
 fn word_items(win: &ui::MainWindow) -> Vec<(String, ItemRc)> {
+    win.window().take_snapshot().unwrap();
+    win.window().take_snapshot().unwrap();
+    current_word_items(win)
+}
+
+fn current_word_items(win: &ui::MainWindow) -> Vec<(String, ItemRc)> {
     fn visit(item: &ItemRc, out: &mut Vec<(String, ItemRc)>) {
         let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
             .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
@@ -64,8 +70,6 @@ fn word_items(win: &ui::MainWindow) -> Vec<(String, ItemRc)> {
             child = at.next_sibling();
         }
     }
-    win.window().take_snapshot().unwrap();
-    win.window().take_snapshot().unwrap();
     let mut out = Vec::new();
     visit(&WindowInner::from_pub(win.window()).window_item_rc().unwrap(), &mut out);
     out

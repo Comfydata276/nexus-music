@@ -8,7 +8,7 @@ import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
-import { App, Held, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -1017,6 +1017,7 @@ export component StackPage inherits Rectangle {
         accessible-label: View.december.announcement;
     }
     in property <length> panel-overlap;
+    property <HabitChart> empty-chart;
     in property <bool> hero;
     // Room at the top for a search's chips, which stay put while the results scroll, and
     // for a second line of them beneath when the chosen one has finer choices.
@@ -1073,6 +1074,7 @@ export component StackPage inherits Rectangle {
             padding-bottom: 32px;
 
             if View.december.title != "": DecemberContent {
+                panel-overlap: root.panel-overlap;
                 reveal(top, bottom) => {
                     App.keys-in-queue = false;
                     if top < scroll.absolute-position.y {
@@ -1352,8 +1354,9 @@ export component StackPage inherits Rectangle {
                 }
             }
 
-            for chart in View.stats-habits: HabitPanel {
-                chart: chart;
+            // Old panels can still be queried before the next layout.
+            for chart[i] in View.stats-habits: HabitPanel {
+                chart: i < View.stats-habits.length ? chart : root.empty-chart;
                 panel-overlap: root.panel-overlap;
                 keys-gained => {
                     App.keys-in-queue = false;

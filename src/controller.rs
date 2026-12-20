@@ -3397,6 +3397,11 @@ impl Controller {
         self.retire_december(None);
         self.set_december_entry(None, String::new());
         crate::listening::leave();
+        let view = self.ui.global::<ui::View>();
+        view.set_stats_habits(Default::default());
+        view.set_stats_habits_note(Default::default());
+        self.page.borrow_mut().stats_habits.clear();
+        self.page.borrow_mut().stats_habits_note.clear();
         self.clear_lyrics();
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);
