@@ -27,7 +27,6 @@ export component HabitPlot inherits FocusScope {
     accessible-item-count: self.enabled ? self.bars.length : 0;
     accessible-delegate-focus: self.has-focus ? self.reading : -1;
     focus-gained(reason) => { self.cursor = 0; self.reveal(); }
-    changed hover => { if self.has-focus && self.hover >= 0 { self.cursor = self.hover; } }
     key-pressed(event) => {
         if !self.enabled || App.keys-in-queue || event.modifiers.control || event.modifiers.alt
             || event.modifiers.meta || event.modifiers.shift { return reject; }
@@ -93,6 +92,12 @@ export component HabitPlot inherits FocusScope {
         accessible-role: none;
     }
     pointer-area := TouchArea {
+        // A stationary pointer must not undo an arrow, even over the same slot.
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move && root.has-focus && root.hover >= 0 {
+                root.cursor = root.hover;
+            }
+        }
         x: 0px;
         y: 0px;
         width: root.room;
