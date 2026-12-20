@@ -563,13 +563,19 @@ mod december {
         inbox.recv_timeout(Duration::from_secs(5)).expect("page delivered")
     }
 
-    fn shown(inbox: &Receiver<Delivery>, status: PageStatus) {
+    fn shown(inbox: &Receiver<Delivery>, status: PageStatus) -> december::DecemberView {
         let paint = receive(inbox);
         assert!(paint.accept());
         let view = paint.view().expect("December projection");
         assert_eq!(view.status, status);
         if status == PageStatus::Ready { assert!(view.accessible_summary.contains("Lantern")); }
-        if status == PageStatus::Error { assert!(view.blocks.is_empty()); }
+        if status == PageStatus::Error {
+            assert!(view.blocks.is_empty());
+            assert_eq!(view.status_message.as_deref(), Some(december::ERROR_MESSAGE));
+            assert_eq!(view.refresh_label, december::REFRESH_LABEL);
+            assert!(view.notices.is_empty());
+        }
+        view.clone()
     }
 
     #[test]
@@ -710,6 +716,7 @@ mod december {
             }
             assert_eq!(page.counts().0, 3, "no fallback after two Busy answers");
             shown(&inbox, PageStatus::Error);
+            let mut last_good = None;
             for bad in ["rule", "day", "first", "receipt", "valid"] {
                 page.tick();
                 summary(rig, who);
@@ -728,7 +735,8 @@ mod december {
                 let body = account::encode(&account::Reply::Done { result, receipt }).unwrap();
                 respond(ask, 200, body.bytes());
                 deliver(rig);
-                shown(&inbox, if bad == "valid" { PageStatus::Ready } else { PageStatus::Error });
+                let view = shown(&inbox, if bad == "valid" { PageStatus::Ready } else { PageStatus::Error });
+                if bad == "valid" { last_good = Some(view); }
             }
             page.refresh();
             summary(rig, who);
@@ -736,7 +744,85 @@ mod december {
             grant(&ask).unwrap()();
             respond(ask, 500, b"");
             deliver(rig);
-            shown(&inbox, PageStatus::Error);
+            let kept = shown(&inbox, PageStatus::Ready);
+            assert!(kept.blocks == last_good.unwrap().blocks);
+            assert_eq!(kept.notices, [december::ERROR_MESSAGE]);
+        });
+    }
+
+    #[test]
+    fn december_rejected_refresh_keeps_last_answer_and_coverage_until_recovery() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            shown(&inbox, PageStatus::Loading);
+            let read = || {
+                summary(rig, who);
+                let ask = next(rig, lookback::PATH);
+                grant(&ask).unwrap()();
+                ask
+            };
+            let ask = read();
+            let mut result = listening_answer(&ask);
+            result.unreadable_rows_scanned = 1;
+            let body = account::encode(&account::Reply::Done { result, receipt: receipt(who) }).unwrap();
+            respond(ask, 200, body.bytes());
+            deliver(rig);
+            let mut expected = shown(&inbox, PageStatus::Ready);
+            assert_eq!(expected.notices, [december::UNREADABLE_HISTORY_NOTICE]);
+            expected.notices.insert(0, december::ERROR_MESSAGE.to_owned());
+
+            page.refresh();
+            let ask = read();
+            let mut result = listening_answer(&ask);
+            result.first_play.as_mut().unwrap().title = "Rejected answer".into();
+            result.rule = AllStarts;
+            let body = account::encode(&account::Reply::Done { result, receipt: receipt(who) }).unwrap();
+            respond(ask, 200, body.bytes());
+            deliver(rig);
+            assert_eq!(shown(&inbox, PageStatus::Ready), expected);
+
+            page.refresh();
+            let ask = read();
+            let refused = account::Reply::<lookback::Lookback>::Refused(account::Refusal::NotDealtWith);
+            respond(ask, refused.status(), account::encode(&refused).unwrap().bytes());
+            deliver(rig);
+            assert_eq!(shown(&inbox, PageStatus::Ready), expected);
+
+            page.refresh();
+            let ask = read();
+            let mut result = listening_answer(&ask);
+            result.first_play.as_mut().unwrap().title = "Lantern II".into();
+            let body = account::encode(&account::Reply::Done { result, receipt: receipt(who) }).unwrap();
+            respond(ask, 200, body.bytes());
+            deliver(rig);
+            let recovered = shown(&inbox, PageStatus::Ready);
+            assert!(recovered.accessible_summary.contains("Lantern II"));
+            assert!(recovered.notices.is_empty());
+        });
+    }
+
+    #[test]
+    fn december_switch_off_discards_figures_waiting_after_summary_failure() {
+        exercise(|rig, page, who| {
+            let inbox = page.december(OPEN);
+            shown(&inbox, PageStatus::Loading);
+            summary(rig, who);
+            let ask = next(rig, lookback::PATH);
+            grant(&ask).unwrap()();
+            success(ask, who);
+            deliver(rig);
+            let original = shown(&inbox, PageStatus::Ready);
+            page.refresh();
+            let ask = next(rig, events::STATS_PATH);
+            grant(&ask).unwrap()();
+            respond(ask, 500, b"");
+            deliver(rig);
+            let queued = receive(&inbox);
+            let view = queued.view().unwrap();
+            assert!(view.blocks == original.blocks && !view.blocks.is_empty());
+            assert_eq!(view.notices, [december::ERROR_MESSAGE]);
+            tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOff)));
+            assert!(!queued.accept(), "the failed refresh cannot restore a withdrawn page");
         });
     }
 }
