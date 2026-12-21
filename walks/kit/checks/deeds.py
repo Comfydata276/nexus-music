@@ -30,7 +30,7 @@ round's question on the old build, where D3 found none after D2).
   since other work held for the check (the Requests list's poll) asks for one too, and the
   stand-in cannot tell who asked.
 - H0 to H4 (the second closing round): the deeds with the server healthy, straight to the
-  backend: the recap notice's Accept at sign-in (H0), a delete that works (H1), another device
+  backend: the yearly recap notice's OK at sign-in (H0: A2's notice, as the kit's sign-in answers it), a delete that works (H1), another device
   signed out (H2: a made-up phone signed in through the API), sign out and in again (H3), and the
   password changed (H4: last, since the password then differs). Run them by themselves
   (`--only H0,H1,H2,H3,H4`).
@@ -635,10 +635,13 @@ def deeds_checks(w):
         pc.key("Return", what)
 
     def accepted_at_sign_in():
-        version = query("SELECT recap_notice_version FROM accounts WHERE email = ?", email)[0][0]
-        if not version:
-            raise Fail(f"the recap notice's Accept at sign-in, server healthy: the server's record says {version!r}")
-        return f"the server's record says notice version {version} accepted (pressed at sign-in, server healthy)"
+        # A2: the kit's sign-in presses the yearly recap notice's OK, which the server keeps as
+        # the time the account was told (and recording on), never an Accept.
+        told, off = query("SELECT recap_told_ms, recap_off_ms FROM accounts WHERE email = ?", email)[0]
+        if told is None or off is not None:
+            raise Fail(f"the yearly recap notice's OK at sign-in, server healthy: the server's record says told {told!r}, "
+                       f"off {off!r}")
+        return f"the server's record says told at {told} and not off (OK pressed at sign-in, server healthy)"
 
     def delete_that_works():
         folder = w.out / "evidence" / "H1"
@@ -778,7 +781,7 @@ def deeds_checks(w):
              ["pc"], rows_after_a_proxy_page("D9", 20, "rows-away-json")),
             ("F1", "Windows: a delete clears the history in hand at once; one more song, start again: only it", ["pc"],
              delete_clears_in_hand),
-            ("H0", "Windows: the recap notice's Accept at sign-in, server healthy", ["pc"], accepted_at_sign_in),
+            ("H0", "Windows: the yearly recap notice's OK at sign-in, server healthy", ["pc"], accepted_at_sign_in),
             ("H1", "Windows: a delete that works, server healthy", ["pc"], delete_that_works),
             ("H2", "Windows: another device signed out, server healthy", ["pc"], other_device_signed_out),
             ("H3", "Windows: sign out and sign in again, server healthy", ["pc"], sign_out_and_in),

@@ -117,6 +117,19 @@ def stop_backend(run: Run):
 def set_recap_notice(run: Run, email, version=0):
     """The account's accepted recap notice set to `version` (0: not accepted) in the stand-in
     backend's own data, as an admin would: the backend stopped meanwhile, then started again."""
+    edit_account(run, "UPDATE accounts SET recap_notice_version = ? WHERE email = ?", (version, email))
+
+
+def reset_recap_choice(run: Run, email):
+    """A2: the account back to never told (no OK, no Switch off, no Accept), as on a fresh
+    server, in the stand-in backend's own data, as `set_recap_notice` does."""
+    edit_account(run, "UPDATE accounts SET recap_told_ms = NULL, recap_off_ms = NULL, recap_notice_version = 0, "
+                      "recap_notice_accepted_ms = NULL WHERE email = ?", (email,))
+
+
+def edit_account(run: Run, statement, params):
+    """One change to the stand-in backend's own data, as an admin would: the backend stopped
+    meanwhile, then started again."""
     import sqlite3
     import tempfile
     stop_backend(run)
@@ -127,7 +140,7 @@ def set_recap_notice(run: Run, email, version=0):
         subprocess.run(["tar", "-C", folder, "-xf", "-"], input=tar, check=True)
         db = next(Path(folder).rglob("nexus.db"))
         c = sqlite3.connect(db)
-        c.execute("UPDATE accounts SET recap_notice_version = ? WHERE email = ?", (version, email))
+        c.execute(statement, params)
         c.commit()
         # (WAL: the change folded into the file itself, which alone is put back.)
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")

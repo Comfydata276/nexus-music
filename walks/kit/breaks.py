@@ -241,8 +241,8 @@ BREAKS = {
                                {"L16": "rig"}, front_frames(True), front_frames(False)),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
-    "recap-accept-lost": Break("R1, R2: Windows' clicks on the recap notice's Accept never arrive", ("R1", "R2"),
-                               {"R1": "FAIL", "R2": "FAIL"}, *press("pc", "click", "the recap notice's Accept", exact=False),
+    "recap-accept-lost": Break("R1, R2: Windows' clicks on the yearly recap notice's OK never arrive", ("R1", "R2"),
+                               {"R1": "FAIL", "R2": "FAIL"}, *press("pc", "click", "the yearly recap notice (A2): OK", exact=False),
                                armed=True),
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),
     "next-lost": Break("W5: Windows' Ctrl+Right never arrives", ("W5",), {"W5": "FAIL"},

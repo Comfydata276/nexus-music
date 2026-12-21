@@ -170,8 +170,13 @@ def until_true(test, seconds, step=0.3):
 class Windows:
     """One copy of the Windows app."""
 
-    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None):
+    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None, unmanaged=False):
         self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
+        # Quit-timing walks only (O6, 21 Dec 2026): Wine's X11 driver hands this copy's windows to
+        # no window manager, so that hiding the window at a quit does not wait 2 s for one (the
+        # rig's Xvfb has none). Off by default: the kit's fixed-point presses (the sign-in button,
+        # the yearly notice's buttons) miss under it. See README, "Wine quirks".
+        self.unmanaged = unmanaged
         # A kept profile from before the backend (C61 F1: `--seed`), copied in at the start.
         self.seed = Path(seed) if seed else None
         self.name = run.name(label)
@@ -212,6 +217,12 @@ class Windows:
                 raise WindowsError("the Windows copy exited at start: " + self.crash())
             if self.words("Sign in") or self.words("Albums"):
                 return
+            # A2: started again in a kept home whose account was never told (the notice closed
+            # or left open in an earlier run): the yearly recap notice is over the library and
+            # dims it. The window has drawn; the caller answers the notice. (A new home has no
+            # session, so a fresh start is not read for it.)
+            if keep_home and self.choice_open():
+                return
             time.sleep(1)
         raise WindowsError("the Windows copy's window did not draw in 90 s")
 
@@ -242,6 +253,9 @@ class Windows:
                         device_name=self.device_name, scrobble=False)
         (config / "settings.json").write_text(json.dumps(settings))
         (self.home / ".asoundrc").write_text(ALSA)
+        if getattr(self, "unmanaged", False):
+            with (self.home / "wine" / "user.reg").open("a") as reg:
+                reg.write('\n[Software\\\\Wine\\\\X11 Driver] 1797770000\n"Managed"="N"\n')
 
     def running(self):
         out = sh("docker", "inspect", "--format", "{{.State.Running}}", self.name, check=False).stdout.decode().strip()
@@ -298,6 +312,11 @@ class Windows:
                 found.append((int(item["left"]), int(item["top"]), int(item["width"]), int(item["height"]), word))
         self.measure(found)
         found = [(x, y - self.dy, w, h, word) for x, y, w, h, word in found]
+        return self.rows(found)
+
+    @staticmethod
+    def rows(found):
+        """Words grouped into rows by where they sit, each row left to right."""
         rows = []
         for word in sorted(found, key=lambda w: w[1] + w[3] / 2):
             middle = word[1] + word[3] / 2
@@ -306,6 +325,30 @@ class Windows:
             else:
                 rows.append([middle, [word]])
         return [sorted(row, key=lambda w: w[0]) for _, row in rows]
+
+    # Where A2's yearly recap notice is drawn, in the kit's layout. Read by itself, tesseract
+    # finds the box also where a whole-screen read skips all of it: its "Saving…" state, twice
+    # in R2 on 21 Dec (the picture plain to the eye, not one of its words read).
+    NOTICE_AREA = (200, 100, 960, 760)
+
+    def ocr_notice(self):
+        """The words in NOTICE_AREA alone, as `ocr` gives them (rows, in the kit's layout; the
+        content offset is the last one `ocr` measured)."""
+        self.pin()
+        x0, y0, x1, y1 = self.NOTICE_AREA
+        img = self.cmd("import", "-window", "root", "-crop", f"{x1 - x0}x{y1 - y0}+{x0}+{y0 + self.dy}", "+repage",
+                       "-colorspace", "Gray", "-negate", "png:-", check=False).stdout
+        if not img:
+            return []
+        out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"], input=img, capture_output=True)
+        if out.returncode:
+            return []
+        found = []
+        for item in csv.DictReader(io.StringIO(out.stdout.decode()), delimiter="\t"):
+            word = (item.get("text") or "").strip()
+            if word:
+                found.append((int(item["left"]) + x0, int(item["top"]) + y0, int(item["width"]), int(item["height"]), word))
+        return self.rows(found)
 
     PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
 
@@ -425,12 +468,14 @@ class Windows:
     # -- signing in -----------------------------------------------------------------------
     def sign_in(self, who="wren", recap="accept"):
         """Fills the sign-in form (its fields sit at fixed places in the fixed window) and
-        returns when the library's page is drawn. `recap`: "accept" presses the recap notice's
-        Accept as it comes; "leave" leaves it open (the recap set), and the notice itself is
-        then taken as signed in."""
+        returns when the library's page is drawn. `recap`, how the yearly recap notice is
+        answered as it comes (see `accept_notice`): "accept" (the default) as a person who just
+        wants to listen does: Accept on C53's notice, OK on A2's; "off" Switch off on A2's;
+        "later" puts it off (Escape: nothing sent); "leave" leaves it open (the recap set), and
+        the notice itself is then taken as signed in."""
         person = PEOPLE[who]
         self.accept_notice(recap)
-        if self.words("Albums") or (recap == "leave" and self.recap_open()):
+        if self.words("Albums") or (recap == "leave" and (self.recap_open() or self.choice_open())):
             return
         if not wait_for(lambda: self.words("Sign in to Nexus Music"), 20):
             raise WindowsError("no sign-in form: " + self.text()[:200])
@@ -443,25 +488,34 @@ class Windows:
 
         def signed():
             self.accept_notice(recap)
-            return self.words("Albums") or (recap == "leave" and self.recap_open())
+            return self.words("Albums") or (recap == "leave" and (self.recap_open() or self.choice_open()))
         if not wait_for(signed, 60, 1):
-            raise WindowsError("sign-in did not reach the library: " + self.text()[:200])
+            raise WindowsError("sign-in did not reach the library: " + self.stalled(recap))
         for _ in range(2):
             time.sleep(.5)
             self.accept_notice(recap)
 
     def accept_notice(self, recap="accept"):
-        """The notice of what the Nexus server records, after a first sign-in: its OK. With
-        `recap` "leave", the recap notice ("What this server records") is left open."""
-        # Two notices come after a first sign-in, one after the other: "What your Nexus server
-        # records" (OK) and "What this server records" (Later / Accept). While either is open
-        # the window takes no shortcuts.
+        """The notice of what the Nexus server records, after a first sign-in: its OK. Then the
+        yearly recap notice, as `recap` says: "accept" presses C53's Accept or A2's OK; "off"
+        presses A2's Switch off; "later" puts either off (Escape: C53's Later, A2's close, both
+        sending nothing); "leave" leaves either open. True if a notice was answered."""
+        # Up to two notices come after a first sign-in, one at a time in the same box (ui/app.slint,
+        # `notice-on`): first "What your Nexus server records" (OK), then the yearly recap notice:
+        # C53's "What this server records" (Later / Accept) at a server that does not take recap
+        # choices, A2's "Your yearly recap" (Read what is recorded / Switch off / OK) at one that
+        # does. While either is open the window takes no shortcuts.
         lines = self.ocr()
         title = self.words("server records", lines=lines)
         if not title:
-            return False
+            return self.answer_choice(recap, lines)
         if recap == "leave" and not self.words("Your Nexus server records", lines=lines):
             return False
+        if recap in ("later", "off") and not self.words("Your Nexus server records", lines=lines):
+            # C53's notice has no Switch off: put off, so nothing is accepted.
+            self.key("Escape", "the recap notice (C53): put off (Escape, its Later)")
+            time.sleep(.8)
+            return True
         # The box is centred in the window (its middle at x 575), 520 px wide, or 680 when it
         # offers Later; its main button sits at its right, 46 px below its last line of words
         # (tesseract seldom reads the word on the coloured button itself).
@@ -475,6 +529,97 @@ class Windows:
         self.click((right - 60, last + 46), "the notice's main button")
         time.sleep(.8)
         return True
+
+    # -- A2's yearly recap notice -------------------------------------------------------------
+    # Its box is 680 px wide, centred at x 575, its words from x 266. Its buttons sit in one row
+    # at the box's right, 46 px below its last line of words, as C53's do: Read what is recorded,
+    # Switch off, OK. tesseract reads none of their words (their outlines read as "ee", "«)"), so
+    # they are placed from the box's right edge, as drawn by 30dde662: box 236-916, row at y 472,
+    # OK's middle 54 px in, Switch off's 144, Read what is recorded's 294.
+    CHOICE_OK_IN, CHOICE_OFF_IN, CHOICE_READ_IN = 54, 144, 294
+
+    def choice_row(self, lines):
+        """The y of A2's button row (46 px below the box's last line of words), or None if the
+        notice is not open: its title and its first words both read."""
+        title = self.words("Your yearly recap", lines=lines)
+        if not title or not self.words("keeps a detailed record", lines=lines):
+            return None
+        last = max((row[0][1] + row[0][3] // 2 for row in lines
+                    if abs(row[0][0] - (575 - 340 + 31)) <= 8 and title[1] < row[0][1] < 700), default=None)
+        return None if last is None else last + 46
+
+    def choice_open(self, lines=None):
+        """A2's yearly recap notice ("Your yearly recap": Read what is recorded, Switch off,
+        OK) is open."""
+        return self.choice_row(lines if lines is not None else self.ocr_notice()) is not None
+
+    def choice_gone(self):
+        """A2's notice is not open on two reads 0.7 s apart: now and then tesseract reads none of
+        the box at all (seen once in R2 at 0.3 s after OK, the notice open with "Saving…"), so
+        one read without it is not taken as its going."""
+        if self.choice_open():
+            return False
+        time.sleep(0.7)
+        return not self.choice_open()
+
+    def choice_press(self, button, lines=None, why=""):
+        """Presses one of A2's buttons ("OK", "Switch off", "Read what is recorded") where it sits
+        now; False if the notice is not open."""
+        y = self.choice_row(lines if lines is not None else self.ocr_notice())
+        if y is None:
+            return False
+        inset = {"OK": self.CHOICE_OK_IN, "Switch off": self.CHOICE_OFF_IN, "Read what is recorded": self.CHOICE_READ_IN}[button]
+        self.click((575 + 340 - inset, y), f"the yearly recap notice (A2): {button} {why}".rstrip())
+        return True
+
+    def choice_said(self, lines=None):
+        """The words read inside A2's notice, below its title and above its buttons: its body, and
+        after it "Saving…" while a press is out or the line after one not saved. The checks look
+        for those, which the body never says ("" if the notice is not open)."""
+        lines = lines if lines is not None else self.ocr_notice()
+        title, y = self.words("Your yearly recap", lines=lines), self.choice_row(lines)
+        if not title or y is None:
+            return ""
+        # (Rows whose middle lies within 24 px of the buttons' are their outlines, read as "ee".)
+        return " ".join(w[4] for row in lines if title[1] < row[0][1] and row[0][1] + row[0][3] // 2 < y - 24 for w in row
+                        if 575 - 340 <= w[0] <= 575 + 340)
+
+    def answer_choice(self, recap, lines):
+        """A2's notice, if open in `lines`, answered as `recap` says (see `accept_notice`), and
+        waited out; True if it was. A notice still open 20 s after is the kit's failure, said."""
+        y = self.choice_row(lines)
+        if recap not in ("accept", "off", "later") or y is None:
+            return False
+        if recap == "accept":
+            what = "OK"
+            self.choice_press("OK", lines)
+        elif recap == "off":
+            what = "Switch off"
+            self.choice_press("Switch off", lines, "(the walk asked for it)")
+        else:
+            what = "Escape"
+            self.key("Escape", "the yearly recap notice (A2): put off, nothing sent (the walk asked for it)")
+        if not until_true(self.choice_gone, 20, 0.5):
+            raise WindowsError(f"the yearly recap notice (A2) was still open 20 s after {what}: " + self.text()[:200])
+        return True
+
+    def stalled(self, recap):
+        """Why a sign-in has not reached the library, from what is on screen now: a notice
+        still open over it (which), the sign-in form still showing, or neither."""
+        lines = self.ocr()
+        seen = " ".join(w[4] for row in lines for w in row)[:200]
+        if self.choice_open(lines) or self.choice_open():
+            why = f"the yearly recap notice (A2) is still open over it (the kit's answer: {recap})"
+        elif self.words("Your Nexus server records", lines=lines):
+            why = "the notice of what the Nexus server records is still open over it"
+        elif self.recap_open(lines):
+            why = f"the recap notice (C53) is still open over it (the kit's answer: {recap})"
+        elif self.words("Sign in to Nexus Music", lines=lines):
+            why = ("the sign-in form is still on screen, so the presses on it may have missed (the kit's content "
+                   f"offset is {self.dy} px, measured only from the library's side bar; see README, Wine quirks)")
+        else:
+            why = "no notice and no sign-in form, and the library was never drawn"
+        return f"{why}: {seen}"
 
     # -- the recap notice (C53) -------------------------------------------------------------
     def recap_open(self, lines=None):

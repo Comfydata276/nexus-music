@@ -106,21 +106,30 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   `evidence/presses.log`; a check passes only if all its trials did what was meant. About a
   quarter of an hour. Not part of `all`; `--only` and `--repeat` work as for any set, and the rig
   rule (a check run while the pacer handed Wine an over-size record has no verdict) applies.
-- **recap** (Windows only; C53): sign-in leaves the recap notice ("What this server records")
-  open. R1 presses Accept with the backend stopped behind the front (`docker stop`; the front
-  answers 502, as the owner's proxy does when the backend is down), keeps pictures of what the
-  dialog says (also at 820x560 and 1143x746), presses again while it is away, starts it again
-  and times the return to accepted while pressing Accept every 7.5 s, then plays a song and
-  finds its row in the new form in the backend's own data (a copy of its volume). R2 runs
-  first: one press with the backend paused (calls hang to their deadlines), which must end in
-  words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
-  `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail). R3 (C61) comes last,
-  since Later closes the notice the others need; R1 has accepted, so R3 first sets the account
-  back to "not accepted" in the stand-in backend's data and opens Settings, About, whose row is
-  read again while in view, until the app opens the notice: then one press with the
-  backend stopped ends in "couldn't reach"; then the front is frozen (`docker pause`), so the
-  next press's check hangs and its Accept is held; Later is pressed at once. With everything
-  back for 30 s, the server's record must still say no notice accepted.
+- **recap** (Windows only; A2's notice since 21 Dec, KIT-RECAP-WIN): sign-in leaves the yearly
+  recap notice ("Your yearly recap": Read what is recorded, Switch off, OK) open. Verdicts come
+  from the backend's own record of the account's choice (told, off) and its listening rows (a
+  copy of its volume).
+  - R2 runs first: OK with the backend paused (calls hang to their deadlines). The press must
+    end within 75 s, with the notice saying it couldn't be saved or gone while the state is not
+    known. Within 60 s of the backend's return the screen must agree with the record: told and
+    the notice gone, or not told and the notice open.
+  - R1: OK with the backend stopped behind the front (`docker stop`; the front answers 502, as
+    the owner's proxy does when the backend is down). The notice must say it couldn't be saved
+    within 75 s and stay open; pictures are kept, also at 820x560 and 1143x746. OK again while
+    away says so again. With the backend back, OK every 7.5 s until the notice goes: the record
+    says told, and a song played after it reaches the backend in the new (recap) form.
+  - R3 comes last. The account is set back to never told in the stand-in backend's data, and
+    Settings, About is opened (its row is read again every 15 s while in view) until the app
+    shows the notice again. Read what is recorded opens the text and settles nothing: Done
+    brings the notice back. Then Switch off: the notice goes, the record says off, and a song
+    played after it reaches the backend in the old form only.
+  - Straight after the backend's return the server's check is out of date: a press is not held,
+    and the notice says it couldn't be saved (C32). R1 then presses OK again every 7.5 s. R3
+    presses Switch off once more, 16 s later, and says so.
+  - Fault: `recap-accept-lost` (the clicks on OK never arrive: R1 and R2 fail).
+  - At an older server, which offers C53's Later / Accept notice instead, the three say NOT RUN
+    and why. The set walked C53's notice until 21 Dec (git history).
 
 - **deeds** (Windows only; C61): Delete history with the right password while the answers
   around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
@@ -285,7 +294,7 @@ walks/kit/
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
   checks/linking_more.py   L11-L31
-  checks/recap.py          R1-R3 (the recap notice's Accept: backend stopped, 502; hanging; Later)
+  checks/recap.py          R1-R3 (the yearly recap notice: OK hanging, OK at a 502 then back; Read, Switch off)
   checks/deeds.py          D1-D6 (a delete while answers around it are spoiled; network cut)
   checks/backend.py        B1-B8 (the backend's side broken six ways; music login; Offline sign-out)
   breaks.py                the faults --break can put in
@@ -335,9 +344,69 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
   finds the window by its class (Wine names it after the exe: `app.exe`), never by its title,
   and a resize is checked afterwards (a size that did not take is said, never a picture at the
   wrong size).
+- **The sign-in form's presses can miss.** Now and then the app starts without its own title bar
+  and draws its content 30 px lower. The kit measures that offset only from the side bar's
+  "Nexus Music", which the sign-in form lacks, so a copy reused across starts can keep an old
+  offset. Its clicks then miss the form's fields, and nothing is sent. Not fixed here. A sign-in
+  that stalls says which case it was (below).
+
+- **Every quit time measured on this rig carries 2 s that real Windows does not have** (O6, 21 Dec
+  2026). In one-host mode the quit hides the window (`link_host_leave_then`, inside the close
+  handler), and under Wine `ui.hide()` took 2.00 s at every traced quit (33 quits, 5 traced
+  around the hide). That fits Wine's X11 driver, which waits up to 2000 ms on unmap for a window
+  manager to withdraw a managed window; the rig's Xvfb has none.
+  - Meanwhile the window thread runs nothing, so the quit's wait for its last save starts past its
+    2 s bound, and the app never sees the save's answer: `finish_quit` follows at once.
+  - The save still lands if its helper sent it by about +2.05 s. Under heavy load one did not, and
+    that was O2's lost "first quit" of 20 Dec.
+  - The ~4.1 s from Alt+F4 to the process gone includes these 2 s.
+  - Option: `Windows(..., unmanaged=True)` adds `"Managed"="N"` under `[Software\\Wine\\X11 Driver]`
+    to that copy's own Wine home. **Quit-timing walks only; off by default.** Under it the window sits
+    elsewhere and the kit's fixed-point presses miss: the sign-in button (press Enter in the password
+    field instead) and the yearly notice's buttons.
+  - Status: proven 21 Dec 01:02 (unman2). The hide took 4 and 6 ms unmanaged, against 2.00 s managed
+    (`briefs/left-first-quit-walk.md`). Only hide-only quits were walked under it: no song, no last save.
 
 After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
 `evidence/windows/`.
+
+## The notices after a first sign-in (Windows)
+
+A fresh account meets up to two notices over the library, one after the other in the same box:
+first "What your Nexus server records" (OK, always pressed), then the yearly recap notice. At a
+server that takes recap choices (A2, since 20 Dec) that is "Your yearly recap", with Read what is
+recorded, Switch off and OK. At an older server it is C53's "What this server records", with Later
+and Accept. `Windows.sign_in(recap=...)` and `accept_notice(recap)` answer the recap notice
+(KIT-RECAP-WIN, O6, 21 Dec):
+
+| `recap` | A2's notice | C53's notice |
+|---|---|---|
+| `accept` (the default) | OK: recording on, as the server's default | Accept |
+| `off` | Switch off | put off (Escape, its Later) |
+| `later` | closed with Escape: nothing sent, back at the next start | put off (Escape, its Later) |
+| `leave` (the `recap` set) | left open, and taken as signed in | left open, and taken as signed in |
+
+- **The default is OK.** It is what a person who just wants to listen presses, and it leaves the
+  account as the kit's Accept did before A2: recording on, the notice never back. The checks after
+  sign-in were written against that state.
+- In the linking sets the PC signs in first, so the phone never meets the notice. The phone
+  kit's own default (Later, or Back on A2's notice) presses nothing because its old Accept
+  silently accepted for the walk. That reason does not apply to the PC, whose Accept was the
+  intended default.
+- With `later` or `leave` the notice is back at the next start in that home. `start(keep_home=True)`
+  takes it as drawn, and the caller answers it.
+- A notice still open 20 s after the kit's press is the kit's failure: "the yearly recap notice
+  (A2) was still open 20 s after OK".
+- Reading the A2 notice:
+  - The notice is read from its own region (`ocr_notice`). In its "Saving…" state a
+    whole-screen read skipped all of it, twice in R2 on 21 Dec, though the picture was plain.
+  - It counts as gone only when two reads 0.7 s apart both miss it (`choice_gone`).
+  - Its buttons' words are never read (their outlines come out as "ee"), so they are placed from
+    the box's right edge.
+- A sign-in that never reaches the library says which case it was:
+  - a notice still open over the library (which one, and the kit's answer);
+  - the sign-in form still on screen (the presses missed, with the offset used);
+  - neither: the library was never drawn.
 
 ## Jams: `walks/jam/run`
 
