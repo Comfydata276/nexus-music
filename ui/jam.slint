@@ -454,24 +454,20 @@ component StartPane inherits Rectangle {
                         font-size: 13px;
                         font-weight: 700;
                     }
+                    // (Jeremy's three, 21 Dec: the search, and what guests can do with the switch
+                    // on and off. In sight in the lowest window, with nothing scrolled.)
                     Text {
-                        text: "Everyone with the link sees what plays and everything queued, until this Jam ends.";
+                        text: "Anyone with the link can search your whole library by song title, and sees what plays and everything queued until this Jam ends.";
                         color: Theme.text;
                         font-size: 13px;
                         wrap: word-wrap;
                     }
                     SteerRow {
-                        detail: "They can play, pause, skip, reorder, remove and clear. Off, they can only add songs.";
+                        detail: "On, guests also control playback: play, pause, skip, reorder, remove and clear. Off, they add songs and take back their own.";
                     }
                     // (In sight in the lowest window, with nothing scrolled.)
                     Text {
                         text: Jam.keep-history ? "Your server keeps a history of this Jam, and whoever runs it can read it. You can switch that off in Settings." : "No history of this Jam is kept.";
-                        color: Theme.text;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "Anyone with the link can search every song title in your library.";
                         color: Theme.text;
                         font-size: 13px;
                         wrap: word-wrap;

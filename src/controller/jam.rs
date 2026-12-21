@@ -2087,4 +2087,74 @@ mod tests {
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Before Start, at both sizes of a laptop and with nothing scrolled, the host reads
+    /// Jeremy's three (21 Dec): anyone with the link can search the whole library by title; on,
+    /// guests control playback; off, they add songs and take back their own. Each line is
+    /// whole inside everything that holds it, so none is under the fold.
+    #[test]
+    fn the_start_notice_says_all_three_in_sight_at_both_sizes() {
+        use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, LogicalRect, SimpleText, WindowInner};
+        fn in_window(item: &ItemRc) -> LogicalRect {
+            let rect = item.geometry();
+            LogicalRect::new(item.map_to_window(rect.origin), rect.size)
+        }
+        fn text_of(item: &ItemRc) -> Option<String> {
+            item.downcast::<ComplexText>().map(|text| text.as_pin_ref().text().to_string())
+                .or_else(|| item.downcast::<SimpleText>().map(|text| text.as_pin_ref().text().to_string()))
+        }
+        // Every visible item that says this, with where each of its parents is. (Slint counts
+        // an item clipped away by what holds it, such as a line scrolled out of the panel, as
+        // not visible: such a line is not found at all.)
+        fn find(item: &ItemRc, part: &str, parents: &mut Vec<LogicalRect>, out: &mut Vec<(LogicalRect, Vec<LogicalRect>)>) {
+            if !item.is_visible() {
+                return;
+            }
+            if text_of(item).is_some_and(|text| text.contains(part)) {
+                out.push((in_window(item), parents.clone()));
+            }
+            parents.push(in_window(item));
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                find(&at, part, parents, out);
+                child = at.next_sibling();
+            }
+            parents.pop();
+        }
+        const SAID: [&str; 3] = [
+            "Anyone with the link can search your whole library by song title",
+            "On, guests also control playback",
+            "Off, they add songs and take back their own.",
+        ];
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-start-notice")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.wire_jam();
+        let jam = ctl.ui.global::<ui::Jam>();
+        let window = ctl.ui.window();
+        for (width, height) in [(820.0, 560.0), (1143.0, 746.0)] {
+            window.set_size(slint::LogicalSize::new(width, height));
+            ctl.ui.show().unwrap();
+            ctl.ui.global::<ui::App>().set_signed_in(true);
+            (jam.set_offered(true), jam.set_on(false), jam.set_past(0), jam.set_pane(0), jam.set_open(true), jam.set_keep_history(true));
+            for _ in 0..4 {
+                slint::platform::update_timers_and_animations();
+                window.take_snapshot().unwrap();
+            }
+            let root = WindowInner::from_pub(window).window_item_rc().unwrap();
+            for part in SAID {
+                let mut found = Vec::new();
+                find(&root, part, &mut Vec::new(), &mut found);
+                assert_eq!(found.len(), 1, "{width}: {part:?} is said once");
+                let (rect, parents) = &found[0];
+                assert!(rect.size.height > 0.0, "{width}: {part:?} has room");
+                for parent in parents.iter().filter(|parent| parent.size.width > 0.0 && parent.size.height > 0.0) {
+                    assert!(rect.min_y() >= parent.min_y() - 0.5 && rect.max_y() <= parent.max_y() + 0.5,
+                        "{width}: {part:?} at {rect:?} is not in sight inside {parent:?}");
+                }
+            }
+        }
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
