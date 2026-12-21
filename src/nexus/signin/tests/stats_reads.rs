@@ -533,6 +533,25 @@ mod december {
     use events::{december::{self, PageStatus, RecordingState}, recap};
 
     const OPEN: &str = "2027-01-02T12:00:00+10:00";
+    const FEATURES: &[&str] = &[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY,
+        recap::CAPABILITY, recap::NOTICE_CAPABILITY, recap::CHOICE_CAPABILITY];
+
+    // An unstamped 503 clears confirmation. Drive the session's wake and
+    // answer its check before taking the read held for that same server.
+    fn reconfirm(rig: &CallsRig) {
+        let started = Instant::now();
+        loop {
+            let (asks, results) = rig.take();
+            assert!(results.is_empty() && asks.iter().all(|a| a.app_request.is_none()),
+                "the read must wait for confirmation");
+            if let Some(hello) = asks.iter().find(|a| a.url.ends_with(proto::HELLO)) {
+                rig.hello_with(hello.id, FEATURES);
+                return;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "expected a server check");
+            tell(Happened::Wake);
+        }
+    }
 
     fn choice(rig: &CallsRig, who: core::AppScope, recording: recap::Recording) {
         let ask = rig.take().0.into_iter().find(|a| a.url.ends_with(recap::CHOICE_PATH)).expect("choice");
@@ -543,8 +562,7 @@ mod december {
 
     fn exercise(test: impl FnOnce(&CallsRig, &mut Probe, core::AppScope)) {
         let (_one, dir, _) = profile("december");
-        let rig = CallsRig::offering(&[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY,
-            recap::CAPABILITY, recap::NOTICE_CAPABILITY, recap::CHOICE_CAPABILITY]);
+        let rig = CallsRig::offering(FEATURES);
         let session = machine().client.app_session().unwrap();
         app_calls::publish_for_stats_test(Some(session));
         tell(Happened::Recap(RecapInput::Enable));
@@ -789,6 +807,7 @@ mod december {
             assert_eq!(shown(&inbox, PageStatus::Ready), expected);
 
             page.refresh();
+            reconfirm(rig);
             let ask = read();
             let mut result = listening_answer(&ask);
             result.first_play.as_mut().unwrap().title = "Lantern II".into();
@@ -817,13 +836,15 @@ mod december {
             page.tick();
             let ask = next(rig, events::STATS_PATH);
             grant(&ask).unwrap()();
-            respond(ask, 500, b"");
+            let refused = account::Reply::<events::StatsPage>::Refused(account::Refusal::NotDealtWith);
+            respond(ask, refused.status(), account::encode(&refused).unwrap().bytes());
             deliver(rig);
             let failed = shown(&inbox, PageStatus::Ready);
             assert!(failed.blocks == original.blocks);
             assert_eq!(failed.notices, [december::ERROR_MESSAGE]);
 
             page.tick();
+            reconfirm(rig);
             summary(rig, who);
             deliver(rig);
             assert_eq!(page.counts().0, 4, "one lookback and three summaries");
@@ -872,13 +893,19 @@ mod december {
             page.refresh();
             let ask = next(rig, events::STATS_PATH);
             grant(&ask).unwrap()();
-            respond(ask, 500, b"");
+            // A full server desk refuses the summary but leaves the server
+            // confirmed, so the following Switch off can actually be sent.
+            let busy = account::Reply::<events::StatsPage>::Refused(account::Refusal::Busy {
+                retry_after_seconds: account::Wait::new(1),
+            });
+            respond(ask, busy.status(), account::encode(&busy).unwrap().bytes());
             deliver(rig);
             let queued = receive(&inbox);
             let view = queued.view().unwrap();
             assert!(view.blocks == original.blocks && !view.blocks.is_empty());
             assert_eq!(view.notices, [december::ERROR_MESSAGE]);
             tell(Happened::Recap(RecapInput::Choose(RecapPress::SwitchOff)));
+            assert_eq!(machine().client.december_recording(), RecordingState::SwitchingOff);
             assert!(!queued.accept(), "the failed refresh cannot restore a withdrawn page");
         });
     }
