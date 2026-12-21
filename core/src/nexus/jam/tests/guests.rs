@@ -541,3 +541,30 @@ fn a_full_room_lets_go_of_the_one_away_longest() {
     assert!(matches!(rig.ask(rig.who, replace), ToHost::Replaced(_)));
     assert_eq!(resume(&mut rig, away.welcome.proof).err(), Some(guest::Why::Unavailable));
 }
+
+/// One the host removed may come back by the same link, as anyone with it may (Jeremy, 21 Dec:
+/// a removed guest can come back by a valid link). They come back as someone new: a new number,
+/// their name told apart from the one their old picks still show, and those picks not theirs to
+/// take back. Their old way back stays gone.
+#[test]
+fn a_removed_guest_joins_again_by_the_same_link_as_someone_new() {
+    let mut rig = Rig::new();
+    let mut sam = rig.join("Sam");
+    let old = rig.pick(&mut sam, 1);
+    let remove = FromHost::Remove(app::Remove { ask: 5, run: rig.run, participant: sam.welcome.participant });
+    assert!(matches!(rig.ask(rig.who, remove), ToHost::Done(_)));
+    assert!(rig.closes().contains(&(sam.conn, Closing::Removed)));
+    rig.pass(1_000, true);
+    assert_eq!(resume(&mut rig, sam.welcome.proof).err(), Some(guest::Why::PlaceGone), "the old way back is gone");
+
+    let mut back = rig.try_join("Sam").expect("the same link lets them in again");
+    assert_ne!(back.welcome.participant, sam.welcome.participant, "someone new");
+    assert_eq!(back.welcome.name.as_str(), "Sam (2)", "told apart from the name the old pick shows");
+    rig.pass(1_000, true);
+    rig.seen.clear();
+    assert_eq!(outcomes(&rig.withdraw(&mut back, old)), [Outcome::NotYours], "the old pick is not theirs");
+    assert!(rig.view.picks.iter().any(|pick| pick.pick == old && pick.by == sam.welcome.participant), "and keeps its credit");
+    rig.pass(MINUTE, true);
+    let new = rig.pick(&mut back, 2);
+    assert!(rig.view.picks.iter().any(|pick| pick.pick == new && pick.by == back.welcome.participant), "they can add again");
+}

@@ -2583,3 +2583,23 @@ fn a_clear_takes_what_stood_past_the_stretch_and_keeps_what_came_after() {
     assert_eq!(party.ask(&mut sam, clear_at(view.revision)), Outcome::Cleared);
     assert_eq!(party.deck.order(), "A D");
 }
+
+/// What guests see of the host's own songs carries no name and no mark at all, playing or
+/// ahead: no "Host", no "Picked by" (Jeremy, 21 Dec: no host label on the host's own picks).
+/// Only a guest's request carries whose it is.
+#[test]
+fn the_host_s_own_songs_carry_no_name_for_the_guests() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let view = shown_to(&mut party, &jo);
+    let now = view.now.as_ref().expect("the host's song plays");
+    assert_eq!((now.title.as_str(), now.by, now.name.as_ref()), ("Title A", None, None));
+    let ahead: Vec<_> = view.queue.iter().chain(view.later.iter())
+        .map(|entry| (entry.title.as_str().trim_start_matches("Title ").to_owned(), entry.by, entry.name.as_ref().map(|name| name.as_str().to_owned())))
+        .collect();
+    let jo_s = (Some(jo.welcome.participant), Some("Jo".to_owned()));
+    assert!(ahead.iter().any(|(title, by, name)| title == "D" && (*by, name.clone()) == jo_s), "{ahead:?}");
+    let host_s: Vec<_> = ahead.iter().filter(|(title, ..)| title != "D").collect();
+    assert!(!host_s.is_empty() && host_s.iter().all(|(_, by, name)| by.is_none() && name.is_none()), "{ahead:?}");
+}
