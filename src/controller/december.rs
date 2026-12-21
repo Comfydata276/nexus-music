@@ -1,5 +1,5 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
-use nexus_core::nexus::events::december::{Block, ChartBar, ListSection, TargetKind, TITLE};
+use nexus_core::nexus::events::december::{Block, ChartBar, ERROR_MESSAGE, ListSection, TargetKind, TITLE};
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
@@ -131,8 +131,15 @@ fn same_section(a: &Block, b: &Block) -> bool {
 pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&Content>) {
     if old == next { return; }
     let Some(page) = next else { return view.set_december(ui::DecemberPage::default()) };
-    let announce = old.is_none_or(|old| old.view.status != page.view.status);
-    let mut next = content(page, announce);
+    // A failed refresh keeps the current status. Speak only the new notice.
+    let failed = |p: &Content| p.view.notices.iter().any(|notice| notice == ERROR_MESSAGE);
+    let announcement = match old {
+        Some(previous) if previous.view.status == page.view.status => {
+            if failed(page) && !failed(previous) { ERROR_MESSAGE } else { "" }
+        }
+        _ => page.view.accessible_summary.as_str(),
+    };
+    let mut next = content(page, announcement);
     let blocks = view.get_december().blocks;
     if let Some(old) = old && let Some(current) = blocks.as_any().downcast_ref::<VecModel<ui::DecemberBlock>>() {
         // Core emits each section once, in a fixed order. Insert new sections
@@ -177,7 +184,7 @@ pub(super) fn install(view: &ui::View<'_>, old: Option<&Content>, next: Option<&
     view.set_december(next);
 }
 
-fn content(page: &Content, announce: bool) -> ui::DecemberPage {
+fn content(page: &Content, announcement: &str) -> ui::DecemberPage {
     let view = &page.view;
     let blocks = model(view.blocks.iter().enumerate().map(|(index, block)| {
         let mut out = match block {
@@ -234,7 +241,7 @@ fn content(page: &Content, announce: bool) -> ui::DecemberPage {
     ui::DecemberPage {
         title: view.title.as_str().into(), subtitle: view.subtitle.as_str().into(), rule: view.rule_note.as_str().into(),
         back_label: view.back_label.as_str().into(), refresh_label: view.refresh_label.as_str().into(),
-        announcement: if announce { view.accessible_summary.as_str().into() } else { SharedString::default() },
+        announcement: announcement.into(),
         notices: lines(&view.notices),
         message: view.status_message.as_ref().or(view.empty_message.as_ref()).map_or_else(Default::default, |s| s.as_str().into()),
         empty_notes: lines(&view.empty_notes), blocks,
