@@ -220,9 +220,6 @@ fn a_silent_host_begins_with_the_song_that_was_chosen() {
     let handle = sam.handle();
     sam.press(&mut party, Press::Choose(handle));
     assert_eq!(party.deck.order(), "D");
-    // Shown by the host's next pulse at the latest: the state that goes with its answer is made
-    // before the new seat's, and the server shows none under that before the host has said so.
-    sam.pass(&mut party, PULSE_MS);
     assert_eq!((sam.list().as_str(), sam.jam().working.as_str()), ("D", ""));
 }
 
