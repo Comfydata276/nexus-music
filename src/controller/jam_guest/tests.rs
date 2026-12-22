@@ -308,6 +308,7 @@ fn what_a_person_presses_is_the_jams_and_nothing_here_moves() {
                 assert_eq!(server.presses(), told, "press {at}, followed {followed}");
                 assert_eq!(own(ctl), before, "press {at}, followed {followed}");
                 assert!(ctl.in_a_jam() && !ctl.ui.global::<ui::Prompt>().get_open(), "press {at}");
+                assert!(!pages.iter().any(|song| ctl.is_starred(song)), "press {at} liked this PC's own song");
             }
             assert!(ctl.playback.borrow().volume == volume && !ctl.playback.borrow().muted, "the volume here");
 
