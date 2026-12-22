@@ -321,7 +321,9 @@ fn the_queue_comes_in_the_join_pages_place() {
             screens.sized(size);
             app.set_queue_open(true);
             app.set_queue_over(false);
-            screens.click("Jam", 0);
+            // (What the side bar's Jam does; at the smaller size it is below the fold.)
+            screens.panel().set_open(true);
+            screens.settle();
             assert!(!screens.panel().get_offered() && screens.sees(words::WHERE_IT_PLAYS), "{size:?}");
             screens.click_button("Queue");
             assert!(!screens.panel().get_open() && !screens.sees(words::WHERE_IT_PLAYS), "{size:?}");
@@ -379,15 +381,8 @@ fn joining_again_offline_says_why_not() {
         assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
         server.lets_in(true);
         SOUNDS.set(Some(false));
-        // The line lost for good: it may be joined again.
-        stage::hears(Heard::Closed);
-        for _ in 0..200 {
-            if ctl.guest.shown.borrow().stage == Stage::Over {
-                break;
-            }
-            stage::later(1_000);
-            ctl.guest_show();
-        }
+        // Its place gone to another line: it may be joined again.
+        server.tells(over(Closing::Replaced));
         assert!(screens.sees(words::JOIN_AGAIN));
         ctl.settings.borrow_mut().offline = true;
         screens.click(words::JOIN_AGAIN, 0);
@@ -786,6 +781,7 @@ fn the_join_page_is_filled_in_with_the_keyboard_alone() {
         let screens = Screens::new(ctl);
         let mut server = Server::new(ctl);
         let before = own(ctl);
+        screens.sized(SIZES[1]);
         screens.click("Jam", 0);
         "not a link".chars().for_each(|letter| screens.key(letter.to_string()));
         assert_eq!(screens.guest().get_link(), "not a link");
@@ -954,8 +950,9 @@ fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
             ctl.open_mini();
             ctl.sync_mini();
             ctl.tick();
-            shot(&ctl.mini.borrow().as_ref().unwrap().window().take_snapshot().unwrap(), "mini");
             let mini = ctl.mini.borrow_mut().take();
+            mini.as_ref().unwrap().window().set_size(LogicalSize::new(380.0, 124.0));
+            shot(&mini.as_ref().unwrap().window().take_snapshot().unwrap(), "mini");
             mini.unwrap().hide().unwrap();
             ctl.guest_press(Press::Leave);
         }

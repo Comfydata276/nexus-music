@@ -500,7 +500,7 @@ fn every_way_out_of_the_account_is_a_way_out_of_the_jam() {
             assert!(server.is_let_go(), "way {at}");
             assert!(!ctl.in_a_jam() && ctl.guest_brief().is_none(), "way {at}");
             if at == 2 {
-                assert_eq!(toast(ctl), "You left the Jam.", "offline mode");
+                assert_eq!(toast(ctl), "Offline mode: only downloaded songs will play", "said last, and so what is read");
             }
             ctl.set_offline_mode(false);
             signed_in(ctl, None);
