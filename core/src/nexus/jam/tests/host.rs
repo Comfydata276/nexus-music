@@ -101,6 +101,8 @@ pub(super) struct Party {
     /// What the server says to a new seat is here before the host says anything more, as it is
     /// where a player takes a moment to be heard.
     pub(super) prompt: bool,
+    /// What it begins is not heard yet, nor has it the seat.
+    pub(super) slow: bool,
     /// Its Jams keep a history.
     pub(super) recorded: bool,
     act: u64,
@@ -125,7 +127,7 @@ impl Party {
             proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(), kept: Vec::new(), record: None,
         };
         let mut party = Self {
-            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, prompt: false, act: 0, recorded: false, applies: Vec::new(),
+            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, prompt: false, slow: false, act: 0, recorded: false, applies: Vec::new(),
         };
         party.library = ["A", "B", "C", "D", "E", "F", "G", "H", "X1", "X2"].map(track).into();
         party.host.indexed(Some(7));
@@ -339,6 +341,9 @@ impl Party {
         self.act += 1;
         let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
         self.perform(todo);
+        if self.slow {
+            return;
+        }
         self.rig.fact(Fact::Seat(Some(seat(1, self.act, true))));
         if self.prompt {
             let shows: Vec<Effect> = self.rig.seen.extract_if(.., |effect| matches!(effect, Effect::Host { say: ToHost::Show(_), .. })).collect();

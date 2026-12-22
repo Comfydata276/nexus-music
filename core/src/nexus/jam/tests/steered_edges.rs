@@ -5,7 +5,7 @@ use super::host::{Party, arrives, entry_of, pressed, shown_to, steer_on, track};
 use super::*;
 use crate::model::Song as Track;
 use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, RepeatTo, SeekTo, Switch};
-use crate::nexus::jam::host::{Do, Measure};
+use crate::nexus::jam::host::{Do, Measure, Seat as Place};
 
 /// A steer said against the state the guest is shown now.
 fn steer_now(party: &mut Party, guest: &mut Guest, act: guest::Act) -> Outcome {
@@ -799,6 +799,40 @@ fn a_press_that_begins_the_music_is_shown_to_everybody_at_once() {
     }
 }
 
+/// The states the host said as such, each by the grant it was said under.
+fn published(party: &Party, from: usize) -> Vec<u64> {
+    party.sent[from..].iter().filter_map(|text| if let Ok(FromHost::Publish(it)) = FromHost::read(text.as_bytes()) { Some(it.grant) } else { None }).collect()
+}
+
+/// A song takes a moment to be heard. The answer to the press that began it shows the new queue,
+/// and so there is one state besides, the one the server asks for: another would take the place
+/// on the line of the one that says the song is on.
+#[test]
+fn a_song_that_takes_a_moment_is_told_of_once_besides_the_answer() {
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let view = shown_to(&mut party, &sam);
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Play(OnSong { song: None }));
+    let from = party.sent.len();
+    party.slow = true;
+    let (_, answer) = arrives(&mut party, held);
+    assert_eq!((party.deck.order().as_str(), answer), ("D", Some(Ok(()))));
+    party.rig.fact(Fact::Seat(Some(seat(1, 77, true))));
+    party.settle();
+    assert_eq!(published(&party, from), [party.rig.grant], "before it is heard");
+    // Heard: said once more, and shown to everybody.
+    let now = party.rig.now;
+    for todo in [party.host.seated(Place::Mine, now), party.host.measured(Measure { position_ms: 0, sounding: true, at: now }, now)] {
+        party.perform(todo);
+    }
+    party.settle();
+    assert_eq!(published(&party, from).len(), 2);
+    for guest in [&jo, &sam] {
+        assert_eq!(shown_without_a_pulse(&party, guest, from), (State::Playing, true, Some("Title D".to_owned())));
+    }
+}
+
 /// The same of a press that is refused, as one is that crossed with the new seat.
 #[test]
 fn a_press_refused_as_the_seat_changes_leaves_nobody_waiting_for_the_state() {
@@ -829,7 +863,6 @@ fn asked_for_the_state_twice_the_host_says_it_once() {
         party.host.told(show, party.rig.now);
     }
     party.settle();
-    let said: Vec<u64> = party.sent[from..].iter().filter_map(|text| if let Ok(FromHost::Publish(it)) = FromHost::read(text.as_bytes()) { Some(it.grant) } else { None }).collect();
-    assert_eq!(said, [party.rig.grant]);
+    assert_eq!(published(&party, from), [party.rig.grant]);
     assert_eq!(shown_without_a_pulse(&party, &sam, from), (State::Playing, true, Some("Title A".to_owned())));
 }
