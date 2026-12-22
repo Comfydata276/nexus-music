@@ -1080,8 +1080,17 @@ export component Chip inherits Rectangle {
     in property <bool> selected;
     // Reachable by Tab, worked by Space and Enter, ringed while it has the keyboard (W29).
     in property <bool> keyboard;
+    // In a row that is one Tab stop (`ChipRow.arrows`): whether this one is that stop, whether
+    // the row's mark is on it, and the row's own keys, before its own.
+    in property <bool> tab-stop: true;
+    in property <bool> marked;
+    callback row-key(event: KeyEvent) -> EventResult;
     callback clicked;
     callback keys-gained();
+    callback keys-lost();
+    changed marked => { if self.marked && !keys.has-focus { keys.focus(); } }
+    // (Made anew under the mark: the row's choices were replaced while it had the keyboard.)
+    init => { if self.marked { keys.focus(); } }
 
     height: 32px;
     width: label.preferred-width + 28px;
@@ -1106,7 +1115,11 @@ export component Chip inherits Rectangle {
 
     keys := FocusScope {
         enabled: root.keyboard;
+        focus-on-tab-navigation: root.tab-stop;
         key-pressed(event) => {
+            if root.row-key(event) == accept {
+                return accept;
+            }
             if event.text == " " || event.text == Key.Return {
                 root.clicked();
                 return accept;
@@ -1114,6 +1127,7 @@ export component Chip inherits Rectangle {
             return reject;
         }
         focus-gained(reason) => { root.keys-gained(); }
+        focus-lost(reason) => { root.keys-lost(); }
     }
 
     touch := TouchArea {
@@ -1184,7 +1198,45 @@ export component ChipRow inherits Rectangle {
     in property <color> backdrop: Theme.panel;
     // Its chips are reachable by Tab (W29).
     in property <bool> keyboard;
+    // The row is one Tab stop instead, at the chosen chip: Left and Right move the mark, Space or
+    // Enter chooses the marked one. The page's reading keys take the keyboard back to the page.
+    in property <bool> arrows;
     callback chosen(index: int);
+    callback keys-gained();
+    callback keys-lost();
+    property <int> mark: root.selected;
+    property <bool> has-keys;
+    changed selected => { self.mark = self.selected; }
+    changed names => {
+        if self.names.length == 0 { self.let-go(); } else if self.mark >= self.names.length { self.mark = self.selected; }
+    }
+    changed arrows => { if !self.arrows { self.let-go(); } }
+    // Its chips went, and the keyboard with them: no word of that comes from Slint.
+    function let-go() {
+        if root.has-keys {
+            root.has-keys = false;
+            root.mark = root.selected;
+            root.keys-lost();
+        }
+    }
+    function row-key(event: KeyEvent) -> EventResult {
+        if !root.arrows || App.keys-in-queue || event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+            return reject;
+        }
+        if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+            root.mark = clamp(root.mark + (event.text == Key.RightArrow ? 1 : -1), 0, root.names.length - 1);
+            return accept;
+        }
+        if event.text == " " || event.text == Key.Return {
+            root.chosen(root.mark);
+            return accept;
+        }
+        if event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.PageDown
+            || event.text == Key.PageUp || event.text == Key.Home || event.text == Key.End {
+            App.main-focus += 1;
+        }
+        return reject;
+    }
 
     // How far the line can move, and how far it has.
     property <length> reach: max(0px, chips.preferred-width - self.width);
@@ -1223,17 +1275,32 @@ export component ChipRow inherits Rectangle {
                 x: -root.offset;
                 width: self.preferred-width;
                 spacing: root.spacing;
+                // (At once for the keyboard: Slint takes the keys from a chip still out of sight
+                // when the next key comes, or when this one is let go.)
                 animate x {
-                    duration: 180ms;
+                    duration: root.arrows && root.has-keys ? 0ms : 180ms;
                     easing: ease-out;
                 }
 
                 for name[index] in root.names: Chip {
                     text: name;
                     selected: index == root.selected;
-                    keyboard: root.keyboard;
+                    keyboard: root.keyboard || root.arrows;
+                    tab-stop: !root.arrows || index == root.mark;
+                    marked: root.arrows && root.has-keys && index == root.mark;
+                    row-key(event) => { return root.row-key(event); }
                     // A chip the keyboard comes to is brought wholly into view.
-                    keys-gained => { root.reveal(self.x, self.width); }
+                    keys-gained => {
+                        root.has-keys = true;
+                        root.mark = index;
+                        root.keys-gained();
+                        root.reveal(self.x, self.width);
+                    }
+                    keys-lost => {
+                        root.has-keys = false;
+                        root.mark = root.selected;
+                        root.keys-lost();
+                    }
                     clicked => {
                         root.reveal(self.x, self.width);
                         root.chosen(index);

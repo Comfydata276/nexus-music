@@ -3862,8 +3862,11 @@ impl Controller {
                 app.set_search_text("".into());
             }
             // Leaving search: give the keyboard back to the player shortcuts. (A refresh of
-            // the page on screen isn't leaving anything, and mustn't interrupt typing.)
-            if !force && !self.ui.global::<ui::View>().get_focus_december_entry() {
+            // the page on screen isn't leaving anything, and mustn't interrupt typing. Nor is a
+            // period of "Your stats" chosen by the keyboard, which stays on the choice.)
+            let view = self.ui.global::<ui::View>();
+            let choosing = matches!(route, Route::Stats(_)) && view.get_period_keys();
+            if !force && !choosing && !view.get_focus_december_entry() {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }
         }

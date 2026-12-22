@@ -435,8 +435,9 @@ export component MainWindow inherits Window {
                 : (key == Key.PageUp ? 1 : -1) * max(40px, View.stack-height - 40px)), View.stack-bottom, 0px);
         return true;
     }
-    property <bool> stats-chart-keys: App.route == "stats" && !View.loading && View.error == ""
-        && View.stats-habits.length > 0;
+    // "Your stats": Tab goes to its period choices and its charts, F6 to the queue.
+    property <bool> stats-keys: App.route == "stats" && !View.loading && View.error == ""
+        && (View.kinds.length > 0 || View.stats-habits.length > 0);
     // The account in use, as one value: a change to it is called out after the Rust side has
     // finished publishing it.
     // (Only for the Nexus server's component, and only once it is switched on: until then
@@ -523,6 +524,7 @@ export component MainWindow inherits Window {
         KeyHome.on-offer = false;
         Jam.has-keys = false;
         Jam.strip-keys = false;
+        View.period-keys = false;
         if !self.over { keys.focus(); }
     }
     // A notice, a sheet or a question is over the window, and the keyboard is its own (C100):
@@ -692,16 +694,16 @@ export component MainWindow inherits Window {
             if event.modifiers.control || event.modifiers.meta {
                 return reject;
             }
-            // Tab visits month links and charts. F6 still switches to the queue.
+            // Tab visits the period choices, month links and charts. F6 still switches to the queue.
             // Tab reaches the import button first. From the button it moves into the queue.
-            if event.text == Key.Tab && (App.route == "settings" || root.december-keys || root.stats-chart-keys
+            if event.text == Key.Tab && (App.route == "settings" || root.december-keys || root.stats-keys
                 || (App.route == "requests" && self.has-focus && View.server-batch-button != "" && !View.loading && View.error == "")) {
                 return reject;
             }
             // Tab or F6 moves the arrow keys between the page and the queue panel. (Back to the
             // page from an empty queue too, or from its "Recently played".)
             if (event.text == Key.Tab || event.text == Key.F6) && !event.modifiers.alt && (root.queue-usable || App.keys-in-queue) {
-                if (App.route == "requests" || root.december-keys || root.stats-chart-keys) && !self.has-focus { self.focus(); }
+                if (App.route == "requests" || root.december-keys || root.stats-keys) && !self.has-focus { self.focus(); }
                 App.keys-in-queue = !App.keys-in-queue;
                 Player.queue-cursor-pressed = false;
                 if App.keys-in-queue && Player.queue-cursor < 0 {

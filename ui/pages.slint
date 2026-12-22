@@ -1024,23 +1024,39 @@ export component StackPage inherits Rectangle {
     property <length> bar: View.kinds.length == 0 ? 0px
         : 12px + kinds.height + (View.sub-kinds.length > 0 ? 8px + sub-kinds.height : 0px) + 12px;
 
+    // "Your stats": its periods, and the years under All time, take the keyboard (W2 of x38). A
+    // queue lying over the page's right end leaves the row the rest while it has the keys.
+    init => { View.period-keys = false; }
+    property <bool> kinds-keys;
+    property <bool> sub-keys;
+    function periods-have-keys() {
+        App.keys-in-queue = false;
+        View.period-keys = true;
+    }
+
     kinds := ChipRow {
         x: Theme.page-pad;
         y: 12px;
-        width: root.width - 2 * Theme.page-pad;
+        width: root.width - 2 * Theme.page-pad - (root.kinds-keys ? root.panel-overlap : 0px);
         visible: View.kinds.length > 0;
         names: View.kinds;
         selected: View.kind;
+        arrows: App.route == "stats";
+        keys-gained => { root.kinds-keys = true; root.periods-have-keys(); }
+        keys-lost => { root.kinds-keys = false; View.period-keys = false; }
         chosen(index) => { View.set-kind(index); }
     }
 
     sub-kinds := ChipRow {
         x: Theme.page-pad;
         y: kinds.y + kinds.height + 8px;
-        width: root.width - 2 * Theme.page-pad;
+        width: root.width - 2 * Theme.page-pad - (root.sub-keys ? root.panel-overlap : 0px);
         visible: View.kinds.length > 0 && View.sub-kinds.length > 0;
         names: View.sub-kinds;
         selected: View.sub-kind;
+        arrows: App.route == "stats";
+        keys-gained => { root.sub-keys = true; root.periods-have-keys(); }
+        keys-lost => { root.sub-keys = false; View.period-keys = false; }
         chosen(index) => { View.set-sub-kind(index); }
     }
 

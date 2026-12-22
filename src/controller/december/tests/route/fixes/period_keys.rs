@@ -286,3 +286,27 @@ fn period_keys_the_search_pages_choices_are_no_new_stop() {
         assert!(page.focused().is_none_or(|(name, _)| !kinds.contains(&name.as_str())));
     }
 }
+
+/// The row goes, with the keyboard on it, when another page is opened; back again, it does not
+/// take the keyboard by itself.
+#[test]
+fn period_keys_coming_back_to_the_page_leaves_the_keyboard_to_the_window() {
+    let _loop = test_loop::take();
+    let page = page(0, true, SIZES[1]);
+    page.tab_to(&PERIODS, SIZES[1].2);
+    let ui = &page.win.ctl.ui;
+    let (app, view) = (ui.global::<ui::App>(), ui.global::<ui::View>());
+    let kinds = view.get_kinds();
+    app.set_route("home".into());
+    app.set_page(ui::Page::Home);
+    view.set_kinds(Default::default());
+    page.win.settle();
+    app.set_route("stats".into());
+    app.set_page(ui::Page::Search);
+    view.set_kinds(kinds);
+    page.win.settle();
+    assert!(page.mark(&PERIODS, SIZES[1].2).is_none());
+    page.win.key(" ");
+    assert_eq!((page.win.plays.get(), page.period()), (1, 0));
+    assert_eq!(page.tab_to(&PERIODS, SIZES[1].2), PERIODS[0]);
+}
