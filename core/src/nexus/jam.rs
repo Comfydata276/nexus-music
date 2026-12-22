@@ -14,6 +14,7 @@ pub mod hall;
 pub mod history;
 pub mod host;
 pub mod ids;
+pub mod joined;
 pub mod life;
 pub mod limits;
 pub mod ops;
