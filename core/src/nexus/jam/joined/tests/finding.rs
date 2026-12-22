@@ -45,12 +45,20 @@ fn a_search_goes_after_a_pause_in_the_typing_or_at_once_when_it_is_asked_for() {
     app.enter(&"é".repeat(97));
     app.pass(5_000);
     assert_eq!((note(&app).as_str(), app.searches().len()), ("Search for at most 64 characters.", 3));
+    // Emptied again, there is nothing wrong with it.
+    app.press(Press::Type(" ".into()));
+    assert_eq!((note(&app).as_str(), app.jam().find.text.as_str()), ("", " "));
 }
 
 #[test]
 fn a_search_turned_away_is_made_again_by_itself_with_longer_waits_and_then_is_the_persons() {
     for why in [Some(Why::SearchSlow), Some(Why::Busy), None] {
         let mut app = App::joined();
+        app.enter("glass");
+        app.pass(GAP);
+        app.found(&["Glass One"]);
+        app.answered(100);
+        app.sockets[0].answers = app.line().said.len();
         app.enter("copper");
         let mut at = Vec::new();
         app.answered_by(90_000, |said, now| {
@@ -64,14 +72,15 @@ fn a_search_turned_away_is_made_again_by_itself_with_longer_waits_and_then_is_th
             assert!((two[1] - two[0]).abs_diff(wait + unheard) <= 1_500, "{why:?}: {at:?}");
         }
         assert_eq!((note(&app).as_str(), app.jam().find.again), ("The host's player is too busy to search just now.", true));
+        assert_eq!(titles(&app), ["Glass One"], "the last results there were stay under it");
         // The button gives it its tries again, and an answer ends it.
         app.press(Press::SearchAgain);
         app.pass(GAP);
-        assert_eq!((app.searches().len(), note(&app).as_str(), app.jam().find.again), (7, "Searching…", false));
+        assert_eq!((app.searches().len(), note(&app).as_str(), app.jam().find.again), (8, "Searching…", false));
         app.found(&["Copper One"]);
         assert_eq!((note(&app).as_str(), app.jam().find.again), ("", false));
         app.answered(60_000);
-        assert_eq!(app.searches().len(), 7);
+        assert_eq!(app.searches().len(), 8);
     }
 }
 

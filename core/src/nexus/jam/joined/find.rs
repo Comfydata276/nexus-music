@@ -9,6 +9,7 @@ use crate::nexus::jam::app::Song;
 use crate::nexus::jam::guest::{Ask, FromGuest, Matches, State, Why};
 use crate::nexus::jam::limits::{MEMBER_SEARCHES_PER_MINUTE, MINUTE, QUERY_BYTES, QUERY_CHARS};
 use crate::nexus::jam::text::{Shown as Text, Typed};
+use crate::text::undecorated;
 
 #[derive(Default)]
 pub(super) struct Finding {
@@ -85,6 +86,10 @@ impl Joined {
         let want = text.trim().to_owned();
         find.text = text;
         if want == find.want && (!now || find.ask.is_some()) {
+            // (What was wrong with a text too long is not wrong with none.)
+            if want.is_empty() {
+                self.note("", false);
+            }
             return;
         }
         (find.want, find.tries, find.owed) = (want, 0, true);
@@ -252,14 +257,20 @@ impl Joined {
         let Some(mut look) = self.jam.find.look.take() else { return };
         let (steer, radio) = self.jam.view.as_ref().map_or((false, false), |view| (view.steer, view.state == State::Radio));
         let when = if radio { When::Later } else { look.when };
-        let whose = |song: &&Song| look.artist.trim().is_empty() || alike(song.artist.as_str(), &look.artist);
-        let same = found.iter().filter(whose).find(|song| alike(song.title.as_str(), &look.title));
+        // The host's come cut to what is shown of a title, and one's own is compared as much.
+        let (title, artist) = (Text::new(&look.title), Text::new(&look.artist));
+        let nobodys = artist.as_str().is_empty();
+        let mut same = found.iter().filter(|song| alike(song.title.as_str(), title.as_str()) && (nobodys || alike(song.artist.as_str(), artist.as_str())));
+        // By a title alone, or by the beginning of one, several may be meant: then none is.
+        let sure = !nobodys && alike(title.as_str(), &look.title);
+        let same = same.next().filter(|_| sure || same.next().is_none());
         if let Some(song) = same.filter(|_| steer || when == When::Later) {
             self.settle(Looked::Settled);
             let own = self.jam.find.own.map(|own| (own.n, look.query.clone()));
             return self.add(song.handle, song.title.as_str().to_owned(), song.artist.as_str().to_owned(), when, look.put_away, own);
         }
-        let title = query(&look.title);
+        // Once more by title alone, and without what is tacked on to it: every word is wanted there.
+        let title = query(&undecorated(&look.title));
         if found.is_empty() && !look.second && title != look.query && !title.is_empty() {
             (look.query, look.second) = (title, true);
             self.jam.find.look = Some(look);
@@ -267,7 +278,10 @@ impl Joined {
         }
         if look.typed {
             self.settle(Looked::Settled);
-            return self.say(words::SEARCH_NONE);
+            if found.is_empty() {
+                self.say(words::SEARCH_NONE);
+            }
+            return;
         }
         let none = found.is_empty();
         self.open_find(look.query, Some(found));

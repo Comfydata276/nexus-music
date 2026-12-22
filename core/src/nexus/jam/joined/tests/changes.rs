@@ -284,6 +284,12 @@ fn limits_are_said_before_they_are_met() {
     app.add("Six");
     app.pass(1_000);
     assert_eq!((app.adds().len(), app.said().as_str()), (0, MOST));
+    // Play next and Play now stand as Add does, where there are any.
+    let mut steers = App::steering();
+    for (n, entries, can) in [(3, queue(four()), Can::Yes), (4, queue(four().into_iter().chain([mine("e")])), Can::Grey)] {
+        steers.view(View { queue: entries, ..shared(n) });
+        assert_eq!((steers.controls().add, steers.controls().next, steers.controls().skip), (can, can, Can::Yes));
+    }
     // The whole list nearly full, and then full, with none of one's own.
     let others = |many: usize| (0..many).map(|n| pick(&format!("x{n}"), 2));
     for (n, entries, words) in [
@@ -1049,6 +1055,15 @@ fn across_a_lost_line_nothing_is_steered_until_the_new_view_arrives() {
     app.press(Press::Play);
     app.view(View { steer: false, ..station(3) });
     assert_eq!(app.acts().len(), 0);
+}
+
+#[test]
+fn while_the_music_is_changing_there_is_nothing_to_play_or_skip_and_the_queue_stands() {
+    let mut app = App::steering();
+    app.view(View { state: State::Changing, open: false, now: None, ..shared(3) });
+    let can = app.controls();
+    assert_eq!([can.play_pause, can.skip, can.back, can.seek], [Can::Grey; 4]);
+    assert_eq!([can.shuffle, can.repeat, can.clear, can.rows, can.add, can.next], [Can::Yes; 6]);
 }
 
 #[test]

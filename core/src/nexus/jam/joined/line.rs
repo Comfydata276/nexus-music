@@ -53,7 +53,7 @@ impl Joined {
             return;
         }
         (self.stage, self.stale, self.tries, self.lost, self.proof) = (Stage::Joining, false, 0, None, None);
-        self.jam = InJam::default();
+        self.no_jam();
         self.open();
     }
 
@@ -109,11 +109,19 @@ impl Joined {
         }
     }
 
+    /// Nothing of the last Jam. How often its search box was filled is counted on: an app knows
+    /// the next time by its number.
+    fn no_jam(&mut self) {
+        let set = self.jam.find.set;
+        self.jam = InJam::default();
+        self.jam.find.set = set;
+    }
+
     fn at_the_door(&mut self, wrong: Wrong) {
         self.forget();
         (self.stage, self.proof, self.hiding, self.lost, self.tries, self.stale) = (Stage::Door, None, None, None, 0, false);
         self.door.wrong = wrong;
-        self.jam = InJam::default();
+        self.no_jam();
         self.say_nothing();
     }
 

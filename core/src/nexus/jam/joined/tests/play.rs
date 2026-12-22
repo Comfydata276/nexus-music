@@ -519,12 +519,13 @@ fn where_the_host_chooses_a_song_of_ones_own_opens_find_ready_to_add() {
     app.pass(GAP);
     assert_eq!((app.adds().len(), looked(&app)), (1, Some(Looked::Settled)));
     // During a station it is added, whatever was pressed.
-    for when in [When::Now, When::Next, When::Later] {
-        let mut app = App::steering_in(View { state: State::Radio, now: None, queue: Upto::none(), ..shared(2) });
+    // (And whoever chooses what plays: anybody may add.)
+    for (when, steer) in [When::Now, When::Next, When::Later].into_iter().flat_map(|when| [(when, true), (when, false)]) {
+        let mut app = App::steering_in(View { state: State::Radio, now: None, queue: Upto::none(), steer, ..shared(2) });
         own(&mut app, "One", "Band", when);
         app.told(matches(FIRST, &[("One", "Band")]));
-        app.pass(GAP);
-        assert_eq!((app.adds().len(), app.adds()[0].next, looked(&app)), (1, false, Some(Looked::Settled)));
+        app.pass(3 * GAP);
+        assert_eq!((app.adds().len(), app.adds()[0].next, looked(&app), app.steers().len()), (1, false, Some(Looked::Settled), 0));
     }
 }
 
@@ -654,4 +655,114 @@ fn results_too_old_for_a_song_of_ones_own_are_fetched_into_find() {
     let find = app.jam().find;
     assert_eq!((app.sought(), find.text.as_str(), find.set > 0), (vec!["One Band".to_owned(); 2], "One Band", true));
     assert_eq!((looked(&app), app.said().as_str()), (Some(Looked::OpenFind), "Those results were too old. Here they are again: tap the song once more."));
+}
+
+/// With no artist to go by, a title is not enough to play somebody's song: only where it is the
+/// one of that name.
+#[test]
+fn a_song_of_ones_own_without_an_artist_is_never_one_of_several_of_that_name() {
+    for when in [When::Now, When::Next, When::Later] {
+        for artist in ["", " "] {
+            let mut app = App::steering();
+            own(&mut app, "One", artist, when);
+            app.told(matches(FIRST, &[("One", "Others"), ("One more", "Band"), ("ONE", "Band")]));
+            app.pass(3 * GAP);
+            assert_eq!((app.adds().len(), looked(&app), app.jam().find.results.len()), (0, Some(Looked::OpenFind), 3), "{when:?}");
+            let mut app = App::steering();
+            own(&mut app, "One", artist, when);
+            app.told(matches(FIRST, &[("One more", "Band"), ("One", "Others")]));
+            app.pass(GAP);
+            assert_eq!((app.adds().len(), app.adds()[0].handle, looked(&app)), (1, handle("One"), Some(Looked::Settled)), "{when:?}");
+        }
+    }
+    // With an artist two alike are one song, and the first will do.
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    app.told(matches(FIRST, &[("One", "Band"), ("ONE", "Band")]));
+    app.pass(GAP);
+    assert_eq!(app.adds()[0].handle, handle("One"));
+}
+
+/// The host's title comes cut, so one's own is known by as much of it; and of two that differ
+/// only after that, neither is taken for the other.
+#[test]
+fn a_title_too_long_to_be_shown_is_known_by_what_is_shown_of_it() {
+    let long = |end: &str| format!("Symphony {}{end}", "in many words ".repeat(9));
+    let (one, two) = (long("first movement"), long("second movement"));
+    assert!(one.chars().count() > 130 && Text::new(&one) == Text::new(&two));
+    let mut app = App::steering();
+    own(&mut app, &one, "Band", When::Now);
+    app.told(matches(FIRST, &[("Symphony", "Band"), (&one, "Band")]));
+    app.pass(GAP);
+    assert_eq!((app.adds().len(), looked(&app)), (1, Some(Looked::Settled)));
+    assert_eq!(app.adds()[0].handle, handle(&one));
+    let mut app = App::steering();
+    own(&mut app, &two, "Band", When::Now);
+    app.told(matches(FIRST, &[(&one, "Band"), (&two, "Band")]));
+    app.pass(3 * GAP);
+    assert_eq!((app.adds().len(), looked(&app), app.jam().find.results.len()), (0, Some(Looked::OpenFind), 2));
+}
+
+/// The host has the song under its plain title: Find opens on it, and nothing starts by itself.
+#[test]
+fn what_is_tacked_on_to_a_title_is_left_out_when_it_is_looked_for_again() {
+    for (title, artist) in [("One (feat. Ann)", "Band"), ("One - 2011 Remaster", "Band"), ("One [Live]", "")] {
+        let mut app = App::steering();
+        own(&mut app, title, artist, When::Now);
+        app.told(matches(FIRST, &[]));
+        app.pass(GAP);
+        assert_eq!(app.sought().last().unwrap(), "One", "{title}");
+        app.told(matches(FIRST + 1, &[("One", "Band")]));
+        app.pass(3 * GAP);
+        let find = app.jam().find;
+        assert_eq!((app.adds().len(), looked(&app), find.results.len(), find.note.as_str(), find.text.as_str()), (0, Some(Looked::OpenFind), 1, "", "One"), "{title}");
+    }
+}
+
+#[test]
+fn a_song_that_was_found_is_not_said_to_be_missing_because_something_was_typed_meanwhile() {
+    let mut app = App::steering_in(View { steer: false, ..shared(2) }).quiet();
+    own(&mut app, "One", "Band", When::Now);
+    app.press(Press::Type("glass".into()));
+    app.told(matches(app.searches().last().unwrap().0, &[("One", "Band")]));
+    app.pass(GAP);
+    let find = app.jam().find;
+    assert_eq!((app.said().as_str(), looked(&app), find.text.as_str(), find.set, app.adds().len()), ("", Some(Looked::Settled), "glass", 0, 0));
+}
+
+/// The box is the person's: a look that came to nothing neither writes in it nor speaks, and
+/// what was typed is looked for.
+#[test]
+fn a_look_refused_after_something_was_typed_ends_with_nothing_said() {
+    for why in [Why::Busy, Why::SearchSlow, Why::TooFast] {
+        let mut app = App::steering().quiet();
+        own(&mut app, "One", "Band", When::Now);
+        app.press(Press::Type("glass".into()));
+        app.told(no(why, Some(FIRST)));
+        assert_eq!((app.said().as_str(), looked(&app), app.jam().find.text.as_str(), app.jam().find.set), ("", Some(Looked::Settled), "glass", 0), "{why:?}");
+        app.answered(3_000);
+        assert_eq!((app.sought(), app.adds().len()), (vec!["One Band".to_owned(), "glass".to_owned()], 0), "{why:?}");
+    }
+}
+
+/// What the machine last put in the box is told from the next by a number, in the next Jam too.
+#[test]
+fn how_often_the_box_was_filled_is_counted_on_in_a_second_jam() {
+    let mut app = App::steering();
+    let opens = |app: &mut App| {
+        own(app, "One", "Band", When::Now);
+        let n = app.searches().last().unwrap().0;
+        app.told(matches(n, &[("Another One", "Band")]));
+        app.jam().find.set
+    };
+    let set = opens(&mut app);
+    app.press(Press::Leave);
+    app.pass(2 * GAP);
+    app.join("Sam");
+    app.welcomed(welcome("p2", "Sam"));
+    app.view(shared(2));
+    app.pass(GAP);
+    assert!(set > 0);
+    assert_eq!((app.jam().find.set, app.jam().find.text.as_str()), (set, ""));
+    assert!(opens(&mut app) > set);
 }
