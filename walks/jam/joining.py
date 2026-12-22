@@ -176,8 +176,8 @@ class Guest(Copy):
         time.sleep(1.5)
 
     def out_of_the_panel(self):
-        """The keyboard to the window, where Space is the player's: a press on the empty top of the page."""
-        self.click((700, 40), "the top bar's empty end")
+        """The keyboard to the window, where Space is the player's: a press on the side bar's empty foot."""
+        self.click((130, 650), "the side bar's empty foot")
         time.sleep(0.2)
 
 
@@ -453,7 +453,7 @@ async def unseen_for_over_a_minute(h):
     # The mini player, in the full window's place.
     width, height = pc2.size
     left, top = pc2.PLACE
-    pc2.click((left + width - 68, top + height - 64), "Mini player")
+    pc2.click((left + width - 61, top + height - 64), "Mini player")
     await asyncio.sleep(2)
     h.picture(pc2, "w1-mini")
     pc2.key("space", "pause, in the mini player")
@@ -480,7 +480,7 @@ async def by_the_keyboard(h):
     if pc2.says("Jam link"):
         pc2.side("Jam")
         await asyncio.sleep(1)
-    for size, queue in (((820, 560), (666, 526)), ((1143, 746), None)):
+    for size, queue in (((820, 560), (666, 548)), ((1143, 746), None)):
         pc2.resize(*size)
         pc2.side("Jam")
         assert until_true(lambda: pc2.says("Jam link"), 8), "no join page"
@@ -702,8 +702,8 @@ async def steering_off(h):
     pc2.out_of_the_panel()
     await refused("next-key", lambda: pc2.key("ctrl+Right"))
     await refused("seek-key", lambda: pc2.key("Right"))
-    await refused("play-button", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height - 51), "click", "1"))
-    await refused("seek-bar", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2 + 60), str(top + height - 22), "click", "1"))
+    await refused("play-button", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height - 75), "click", "1"))
+    await refused("seek-bar", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2 + 60), str(top + height - 43), "click", "1"))
     await refused("a-row", lambda: pc2.cmd("xdotool", "mousemove", *row, "click", "--repeat", "2", "--delay", "90", "1"))
     assert pc.sounding(1) and pc.song() == "Hour One", "the host's music was changed"
     pc2.row(before[2])
