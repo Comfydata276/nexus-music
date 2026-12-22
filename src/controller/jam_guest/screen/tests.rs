@@ -618,6 +618,9 @@ fn every_piece_is_whole_at_the_sizes_a_laptop_has() {
             ctl.ui.global::<ui::App>().set_page(ui::Page::NowPlaying);
             seen.push(screens.picture("now-playing"));
             ctl.ui.global::<ui::App>().set_page(ui::Page::Home);
+            server.shows(|view| (view.state, view.now) = (State::HostAway, None), true);
+            assert!(screens.sees(words::LEAVE));
+            seen.push(screens.picture("host-away"));
             stage::hears(Heard::Closed);
             ctl.guest_show();
             assert!(screens.sees(words::RECONNECTING) && screens.sees(words::LEAVE));
