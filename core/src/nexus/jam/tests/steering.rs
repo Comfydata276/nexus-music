@@ -1,7 +1,7 @@
 //! J6: what the server lets a guest steer, before the host is asked, and what it then says.
 
 use super::*;
-use crate::nexus::jam::app::{Entry, MoveTo, OnEntry, OnSong, SeekTo, Switch};
+use crate::nexus::jam::app::{Entry, MoveTo, OnEntry, OnSong, Repeat, RepeatTo, SeekTo, Switch};
 use crate::nexus::jam::form::Nothing;
 use crate::nexus::jam::guest::Act as Steer;
 
@@ -186,6 +186,74 @@ fn the_player_has_its_own_share() {
     // Two clears a minute, whoever presses.
     let clears: Vec<Outcome> = guests.iter_mut().take(3).map(|guest| press(&mut rig, guest, Steer::Clear(Nothing {}))).collect();
     assert_eq!(clears, [Outcome::Cleared, Outcome::Cleared, Outcome::TooFast]);
+}
+
+/// What one guest presses about a second apart, each settled before the next.
+fn burst(rig: &mut Rig, guest: &mut Guest, acts: impl IntoIterator<Item = Steer>) -> Vec<Outcome> {
+    acts.into_iter().map(|act| {
+        rig.now += 600;
+        press(rig, guest, act)
+    }).collect()
+}
+
+/// WIN-FIX1 C, as walked in x37: a guest's Clear a second after two quick changes was refused,
+/// and a page never makes a Clear again by itself. It is in no guest's share of changes.
+#[test]
+fn a_clear_after_two_quick_changes_goes_the_first_time() {
+    let (mut rig, mut jo) = steering();
+    let acts = [Steer::Shuffle(Switch { on: true }), Steer::Repeat(RepeatTo { mode: Repeat::All }), Steer::Clear(Nothing {})];
+    assert_eq!(burst(&mut rig, &mut jo, acts), [Outcome::Done, Outcome::Done, Outcome::Cleared]);
+}
+
+/// Nor does it use that share up: two changes go beside it, and the third is too fast as ever.
+#[test]
+fn a_clear_uses_up_none_of_a_guests_changes() {
+    let (mut rig, mut jo) = steering();
+    let shuffle = |on| Steer::Shuffle(Switch { on });
+    let acts = [shuffle(true), Steer::Clear(Nothing {}), shuffle(false), shuffle(true)];
+    assert_eq!(burst(&mut rig, &mut jo, acts), [Outcome::Done, Outcome::Cleared, Outcome::Done, Outcome::TooFast]);
+}
+
+/// Every other change of the queue is in the one share, two at once and one more each six
+/// seconds, as before; and so is a song added or taken back.
+#[test]
+fn every_other_change_keeps_the_one_share() {
+    let shuffle = || Steer::Shuffle(Switch { on: true });
+    let kinds = [
+        (shuffle(), Outcome::Done),
+        (Steer::Repeat(RepeatTo { mode: Repeat::All }), Outcome::Done),
+        (Steer::Move(MoveTo { entry: song(3), after: None }), Outcome::Moved),
+        (Steer::Remove(OnEntry { entry: song(2) }), Outcome::Removed),
+    ];
+    for (act, outcome) in kinds {
+        let (mut rig, mut sam) = steering();
+        rig.found(&mut sam, &[4]);
+        let said = burst(&mut rig, &mut sam, [act.clone(), shuffle(), act.clone()]);
+        assert_eq!(said, [outcome, Outcome::Done, Outcome::TooFast], "{act:?}");
+        assert_eq!(outcomes(&rig.add(&mut sam, 4)), [Outcome::TooFast], "added after {act:?}");
+        sam.n += 1;
+        let (run, generation) = (sam.welcome.run, sam.welcome.generation);
+        let back = rig.say(sam.conn, FromGuest::Withdraw(guest::TakeBack { n: sam.n, run, generation, pick: song(1) }));
+        assert_eq!(outcomes(&back), [Outcome::TooFast], "taken back after {act:?}");
+        rig.now += 4_000;
+        assert_eq!(press(&mut rig, &mut sam, act.clone()), outcome, "six seconds after the first: {act:?}");
+        assert_eq!(press(&mut rig, &mut sam, act.clone()), Outcome::TooFast, "{act:?}");
+    }
+}
+
+/// Two clears a minute over the whole Jam: one guest's third is refused, and so is another
+/// guest's first; a minute after the first of them one goes again.
+#[test]
+fn a_third_clear_in_a_minute_is_too_fast_whoever_presses() {
+    let (mut rig, mut jo) = steering();
+    let mut sam = rig.join("Sam");
+    assert_eq!(burst(&mut rig, &mut jo, [Steer::Clear(Nothing {}), Steer::Clear(Nothing {}), Steer::Clear(Nothing {})]),
+        [Outcome::Cleared, Outcome::Cleared, Outcome::TooFast]);
+    assert_eq!(press(&mut rig, &mut sam, Steer::Clear(Nothing {})), Outcome::TooFast);
+    wait(&mut rig, 50_000);
+    assert_eq!(press(&mut rig, &mut jo, Steer::Clear(Nothing {})), Outcome::TooFast, "not a minute yet");
+    wait(&mut rig, 10_000);
+    assert_eq!(press(&mut rig, &mut jo, Steer::Clear(Nothing {})), Outcome::Cleared);
 }
 
 /// While nothing plays, shuffle and repeat are the host's own: the server refuses them, and the

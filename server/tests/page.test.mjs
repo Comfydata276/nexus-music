@@ -2541,12 +2541,28 @@ test("a refused Clear is never retried and the question must be asked again", ()
     clearQueue(b);
     b.pass(GAP);
     b.told(result(1, why));
-    assert.equal(b.said, why === "changed" ? "The queue changed. Have another look." : "That didn't go through. Try again.");
+    assert.equal(b.said, {
+      changed: "The queue changed. Have another look.",
+      too_fast: "The queue can be cleared twice a minute. Try again in a minute.",
+      busy: "That didn't go through. Try again.",
+    }[why]);
     b.at.confirm.onclick();
     b.answered(60_000);
     sent(b, { clear: {} });
     assert.ok(b.at.question.hidden && !b.at.clear.hidden);
   }
+});
+
+test("why a Clear was refused stays to be read when the change pressed after it is done", () => {
+  const b = steering();
+  clearQueue(b);
+  b.pass(GAP);
+  press(b, "shuffle");
+  b.told(result(1, "too_fast"));
+  b.pass(GAP);
+  sent(b, { clear: {} }, { shuffle: { on: true } });
+  b.told(result(2, "done"));
+  assert.equal(b.said, "The queue can be cleared twice a minute. Try again in a minute.");
 });
 
 test("a result before the view never announces a cleared queue early", () => {
