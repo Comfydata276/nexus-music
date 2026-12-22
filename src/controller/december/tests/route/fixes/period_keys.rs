@@ -310,3 +310,44 @@ fn period_keys_coming_back_to_the_page_leaves_the_keyboard_to_the_window() {
     assert_eq!((page.win.plays.get(), page.period()), (1, 0));
     assert_eq!(page.tab_to(&PERIODS, SIZES[1].2), PERIODS[0]);
 }
+
+/// The mouse takes the keyboard back to the window from a choice, as it was before the choices
+/// had it: a period clicked (the chosen one too), "Your stats" clicked in the side bar.
+#[test]
+fn period_keys_the_mouse_takes_the_keyboard_back_to_the_window() {
+    let _loop = test_loop::take();
+    for size in SIZES {
+        for (clicked, period) in [(PERIODS[1], 1), (PERIODS[0], 0)] {
+            let page = page(0, true, size);
+            page.tab_to(&PERIODS, size.2);
+            let at = last_text(&page.win, clicked).center();
+            page.win.click(at.x, at.y);
+            assert_eq!(page.period(), period);
+            page.win.key(" ");
+            assert_eq!((page.win.plays.get(), page.period()), (1, period), "{clicked} clicked, then Space");
+            page.win.key(Key::RightArrow);
+            assert_eq!(page.seeks.get(), 1);
+        }
+        let page = page(0, true, size);
+        page.tab_to(&PERIODS, size.2);
+        page.win.key(Key::RightArrow);
+        page.win.ctl.navigate(Route::Stats(0));
+        page.win.settle();
+        page.win.key(" ");
+        assert_eq!((page.win.plays.get(), page.period()), (1, 0), "Your stats clicked, then Space");
+    }
+}
+
+/// Green before and after: so does a song clicked, which Return then plays, choosing no period.
+#[test]
+fn period_keys_a_song_clicked_is_what_return_plays() {
+    let _loop = test_loop::take();
+    let page = page(0, false, SIZES[1]);
+    let view = page.win.ctl.ui.global::<ui::View>();
+    page.tab_to(&PERIODS, SIZES[1].2);
+    view.on_track_clicked(|index, ctrl, shift| { crate::controller::with(|ctl| ctl.track_clicked(index as usize, ctrl, shift)); });
+    let at = last_text(&page.win, "Song 0").center();
+    page.win.click(at.x, at.y);
+    page.win.key(Key::Return);
+    assert_eq!((page.songs.get(), page.period()), (1, 0), "a song clicked, then Return");
+}
