@@ -460,8 +460,9 @@ rising sequence of its own.
   - A search: after `busy`, `too_fast` or `search_slow`, or 5 s without an answer, 2, 4, 8, 8 and 8 s.
     Then a sentence and a button. While the line is away no try is used up.
   - A change that was `busy` or `changed`: the same waits; `too_fast`, 6 s each time. Then a
-    sentence. One that is `unknown` is never made again by itself: the list is read instead, as
-    after `unavailable`.
+    sentence. A Clear is never made again by itself, whatever it was: only the sentence, which for
+    `too_fast` says how often a queue can be cleared. One that is `unknown` is never made again by
+    itself either: the list is read instead, as after `unavailable`.
   - A `read` that came too fast: the same waits.
 - **A change lost with the line**: if the `next` of the new `welcome` is its number or a lower one,
   the server never had it and it is said again; if not, `read` asks what became of it.
@@ -595,14 +596,16 @@ meanwhile.
 
 | Scope | Limit |
 |---|---|
-| Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
-| Jam | 20 places, held ones counted, the one away the longest giving way to a newcomer; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
+| Member | one connection; 5 unplayed picks; 10 changes a minute, 2 at once, for all but the player and Clear; 12 plays, pauses, skips, backs, seeks and jumps a minute, 3 at once; 1 change pending; 12 searches a minute, 1 out; 4 frames a second; 2 result sets for 60 s; 32 outcomes for 2 minutes |
+| Jam | 20 places, held ones counted, the one away the longest giving way to a newcomer; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; of the changes, 20 skips, backs and jumps and 2 clears; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
 | Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; a place held while the Jam lasts; draft 30 s |
 | Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
-six seconds pass, so eleven fit in one minute and ten in the next. A change or a search refused
+six seconds pass, so eleven fit in one minute and ten in the next. A Clear is outside the
+member's own counts, as nothing makes it again when it is refused: only the Jam's count of clears,
+and what every change is held to, bounds it. A change or a search refused
 before the host hears of it (`busy`, `changed`, `too_fast`) uses up nothing of the member's own,
 and a search refused leaves the one before it as it was. The host's last word is its last
 `publish`, `pulse`, `applied`, `refused`, `matches` or `record`, whatever it said: no other message,

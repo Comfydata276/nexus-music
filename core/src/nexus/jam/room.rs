@@ -658,9 +658,12 @@ impl Room {
         let now = turn.now;
         let (state, open) = self.showing(now);
         let (transport, revision) = (asked.transport(), asked.revision());
+        // A clear is in no guest's share, only in the Jam's own below: a page never makes one
+        // again by itself, so one pressed after two quick changes would be lost.
+        let clears = matches!(asked, Asked::Steer(Change::Clear(_), _));
         let refuse = 'checks: {
             let Some(member) = self.members.get_mut(&participant) else { return };
-            if !if transport { member.steers.open(now) } else { member.changes.open(now) } {
+            if !clears && !if transport { member.steers.open(now) } else { member.changes.open(now) } {
                 break 'checks Outcome::TooFast;
             }
             if run != self.run || generation != self.generation {
@@ -679,7 +682,6 @@ impl Room {
             // A Jam's own shares of skips and clears, whoever presses: ten skips a second are not
             // ten skips.
             let skips = matches!(change, Change::Skip(_) | Change::Back(_) | Change::Jump(_));
-            let clears = matches!(change, Change::Clear(_));
             if skips && !self.skips_rate.open(now) || clears && !self.clears_rate.open(now) {
                 break 'checks Outcome::TooFast;
             }
@@ -696,7 +698,11 @@ impl Room {
             }
             self.changes.ask(from, change, revision, now);
             if let Some(member) = self.members.get_mut(&participant) {
-                if transport { member.steers.take(now) } else { member.changes.take(now) };
+                if transport {
+                    member.steers.take(now);
+                } else if !clears {
+                    member.changes.take(now);
+                }
                 member.numbers.wait(n);
             }
             turn.guest(conn, ToGuest::Pending(guest::Number { n }));

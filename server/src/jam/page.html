@@ -238,6 +238,7 @@ const CHANGE = {
   ended: "That song has ended.",
   changed: "The queue changed. Have another look.",
   failed: "That didn't go through. Try again.",
+  clears: "The queue can be cleared twice a minute. Try again in a minute.",
   cleared: "Queue cleared.",
   not_yours: "Only who asked for a song can take it back.",
   host_away: "The host is away. Try again when they're back.",
@@ -1067,7 +1068,7 @@ function changed(n, outcome) {
     // Allow one retry in all after a slow busy. Count from the send, not the
     // previous answer: a quick refusal after a long retry timer is still quick.
     if (outcome === "busy" && job.startSent != null && Date.now() - job.startSent >= SLOW_START) job.slowStart = true;
-    if (job.change?.clear) outcome = outcome === "changed" ? "changed" : "failed";
+    if (job.change?.clear) outcome = { changed: "changed", too_fast: "clears" }[outcome] || "failed";
     else if (stop) outcome = stop;
     else if (job.slowStart && job.tries) outcome = "failed";
     else if (job.tries < AGAIN.length) {
@@ -1094,7 +1095,7 @@ function changed(n, outcome) {
   else if (outcome === "cleared" && seen <= job.seen) cleared = true;
   else if (["done", "skipped", "moved", "removed"].includes(outcome)) {
     // Reading back an earlier success must leave time to read a retired Clear's notice.
-    if (at("said").textContent !== CHANGE.failed) say("");
+    if (![CHANGE.failed, CHANGE.clears].includes(at("said").textContent)) say("");
   } else say(done ? [done, own(job.title)] : CHANGE[outcome] || CHANGE.tried);
   draw();
   work();
