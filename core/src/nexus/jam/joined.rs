@@ -13,6 +13,7 @@
 //! with the target it was pressed for, but for what would be wrong late: a Clear, and the jump
 //! of a Play now.
 
+pub mod aims;
 pub mod shown;
 pub mod words;
 

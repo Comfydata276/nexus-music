@@ -2,6 +2,7 @@
 //! page's own name for it, and the apps' own besides. The server is the test: every message goes
 //! over in its real form, both ways.
 
+mod aims;
 mod anything;
 mod changes;
 mod finding;
