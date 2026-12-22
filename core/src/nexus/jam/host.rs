@@ -1883,7 +1883,6 @@ impl Host {
         let shown: Vec<SongId> = face.picks.iter().map(|pick| pick.pick).chain(face.ahead.queue.iter().map(|entry| entry.entry)).collect();
         let run = self.run.as_mut()?;
         run.revision = run.revision.saturating_add(1);
-        run.again = false;
         // What a guest's Clear on this state is to take, for as long as one may come.
         run.newest.push_back((run.revision, newest));
         while run.newest.len() > NEWEST_KEPT {
@@ -1893,6 +1892,14 @@ impl Host {
         run.pulse_at = now.saturating_add(PULSE_MS);
         let view = face.view(run.revision, library, search, &self.measure, now);
         self.requests.shown(&shown, view.revision);
+        Some(view)
+    }
+
+    /// The state, as the server may have asked for it. Only one said as such, or with an attach, is
+    /// that: the one in an answer to a change names no grant, and the server goes on waiting.
+    fn state_asked_for(&mut self, now: Time) -> Option<HostView> {
+        let view = self.view(now)?;
+        self.run.as_mut()?.again = false;
         Some(view)
     }
 
@@ -1909,7 +1916,7 @@ impl Host {
             Say::End(ask, run, record, last) => FromHost::End(app::EndRun { ask, run, record: record.map(|record| *record), last }),
             Say::Attach(ask) => {
                 let (run, proof, _) = run?;
-                FromHost::Attach(app::Attach { ask, run, proof, view: self.view(now)? })
+                FromHost::Attach(app::Attach { ask, run, proof, view: self.state_asked_for(now)? })
             }
             Say::Remove(ask, participant) => FromHost::Remove(app::Remove { ask, run: run?.0, participant }),
             Say::Replace(ask) => FromHost::Replace(app::Replace { ask, run: run?.0, generation: run?.2 }),
@@ -1927,7 +1934,7 @@ impl Host {
         }
         if self.is_stale() {
             let (run, grant) = self.run.as_ref().map(|run| (run.id, run.grant))?;
-            return Some(FromHost::Publish(app::Publish { run, grant, view: self.view(now)? }));
+            return Some(FromHost::Publish(app::Publish { run, grant, view: self.state_asked_for(now)? }));
         }
         let cover = self.has_cover();
         let run = self.run.as_mut()?;
