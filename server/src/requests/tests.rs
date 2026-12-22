@@ -851,7 +851,10 @@ impl TestServer {
     }
 
     fn launch_saved(root: PathBuf, endpoint: SocketAddr) -> Self {
-        let (lease, address) = loopback::child();
+        Self::launch_saved_at(root, endpoint, loopback::child())
+    }
+
+    fn launch_saved_at(root: PathBuf, endpoint: SocketAddr, (lease, address): (socket2::Socket, SocketAddr)) -> Self {
         let mut server = Self { root, address, _lease: Some(lease), accounts: None, shell: None, stop: None, thread: None, child: None };
         server.launch(endpoint);
         server
@@ -1577,11 +1580,23 @@ fn lidarr_check_status_survives_restart_and_updates_when_the_same_key_is_checked
 #[test]
 fn a_server_started_again_is_reached_though_another_one_was_given_its_port() {
     let lidarr = MockLidarr::start();
-    let (mut server, [admin, _, _]) = TestServer::start_child("port-taken", lidarr.address);
+    // The other one's address is kept for it from the beginning: bound and not listening, so
+    // that no test running beside this one is given it, while a bind that names it still gets
+    // it. A number somebody has there already is not taken.
+    let (at, there, _kept) = (0..100).find_map(|_| {
+        let at = loopback::child();
+        let there = SocketAddr::from(([127, 0, 0, 1], at.1.port()));
+        let kept = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        kept.set_reuse_address(true).unwrap();
+        kept.bind(&there.into()).ok().map(|()| (at, there, kept))
+    }).expect("a port that nobody has on 127.0.0.1");
+    let (root, keeper, [admin, _, _]) = fixture("port-taken");
+    keeper.close();
+    let mut server = TestServer::launch_saved_at(root, lidarr.address, at);
     let first = server.redeem(admin, 1, TEST_PAGE);
     server.kill_child();
 
-    let (other, _codes) = TestServer::start_at::<3>("port-taken-by", SocketAddr::from(([127, 0, 0, 1], server.address.port())));
+    let (other, _codes) = TestServer::start_at::<3>("port-taken-by", there);
     server.launch(lidarr.address);
     server.sign_in(SignInCredential::Password {
         email: first.signed_in.person.email.clone(),
