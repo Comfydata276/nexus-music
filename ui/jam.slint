@@ -72,6 +72,8 @@ export global Jam {
     in property <int> gone;
     // The keyboard is on something in the panel, or on the strip.
     in-out property <bool> has-keys;
+    // Counts who has taken it. (A box says a moment late that it has lost it: that is no news once another here has it.)
+    in-out property <int> keys-taken;
     // It is on the strip.
     in-out property <bool> strip-keys;
     callback opened();
@@ -159,7 +161,7 @@ component SteerRow inherits HorizontalLayout {
 export component JamButton inherits TextButton {
     horizontal-stretch: 0;
     keyboard: true;
-    keys-gained => { Jam.has-keys = true; }
+    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
     keys-lost => { Jam.has-keys = false; }
 }
 
@@ -248,7 +250,7 @@ export component JamTab inherits Rectangle {
     }
 
     keys := FocusScope {
-        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-gained(reason) => { Jam.has-keys = true; Jam.keys-taken += 1; }
         focus-lost(reason) => { Jam.has-keys = false; }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
@@ -421,7 +423,7 @@ component PickRow inherits Rectangle {
                 icon-size: 15px;
                 label: "Clear this request";
                 clicked => { Jam.clear(root.pick.pick); }
-                keys-gained => { Jam.has-keys = true; }
+                keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
                 keys-lost => { Jam.has-keys = false; }
             }
         }
@@ -597,7 +599,7 @@ component PastRow inherits Rectangle {
     accessible-action-default => { Jam.open-one(root.past.jam); }
 
     keys := FocusScope {
-        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-gained(reason) => { Jam.has-keys = true; Jam.keys-taken += 1; }
         focus-lost(reason) => { Jam.has-keys = false; }
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
@@ -955,7 +957,7 @@ component PastBack inherits VerticalLayout {
         icon: Icons.chevron-left;
         label: "Back";
         clicked => { Jam.past-back(); }
-        keys-gained => { Jam.has-keys = true; }
+        keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
         keys-lost => { Jam.has-keys = false; }
     }
 }
@@ -998,7 +1000,7 @@ export component JamPanel inherits Rectangle {
                     icon: Icons.clock-3;
                     label: "Past Jams";
                     clicked => { Jam.open-past(); }
-                    keys-gained => { Jam.has-keys = true; }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
                     keys-lost => { Jam.has-keys = false; }
                 }
             }
@@ -1158,7 +1160,7 @@ export component JamStrip inherits Rectangle {
 
     keys := FocusScope {
         focus-gained(reason) => {
-            Jam.has-keys = true;
+            Jam.has-keys = true; Jam.keys-taken += 1;
             Jam.strip-keys = true;
         }
         focus-lost(reason) => {

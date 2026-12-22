@@ -774,6 +774,31 @@ fn after_delete_the_keyboard_is_on_the_next_row() {
     });
 }
 
+/// The same by way of its buttons: Tab past the boxes to Join, and Enter there.
+#[test]
+fn joined_by_the_button_from_the_keyboard_the_window_has_it_again() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::new(ctl);
+        screens.sized(SIZES[1]);
+        screens.click("Jam", 0);
+        screens.guest().set_link(LINK.into());
+        screens.guest().set_name("Sam".into());
+        // The link, Paste, the name, Join.
+        for _ in 0..3 {
+            screens.key(Key::Tab);
+            assert!(screens.panel().get_has_keys());
+        }
+        screens.key(" ");
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Joining);
+        server.lets_in(true);
+        SOUNDS.set(Some(false));
+        screens.settle();
+        screens.key(" ");
+        assert_eq!(server.presses(), ["pause"]);
+    });
+}
+
 /// The box of "Find a song" has the keyboard as it opens; when it goes, the window has it again.
 #[test]
 fn the_find_box_gives_the_keyboard_back() {
@@ -786,7 +811,8 @@ fn the_find_box_gives_the_keyboard_back() {
         screens.click(words::FIND_A_SONG, 0);
         assert!(screens.panel().get_has_keys());
         "a b".chars().for_each(|letter| screens.key(letter.to_string()));
-        assert_eq!((screens.guest().get_box().as_str(), server.presses().len()), ("a b", 0));
+        assert_eq!(screens.guest().get_box(), "a b");
+        assert_eq!(server.presses(), ["search a b"], "a space typed there is no press on the player");
         screens.guest().set_pane(QUEUE);
         screens.settle();
         screens.key(" ");
@@ -965,7 +991,9 @@ fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
             screens.picture("reconnecting-with-a-song");
             linked.set_on(true);
             linked.set_open(true);
+            linked.set_one_host(true);
             screens.picture("connect-in-a-jam");
+            linked.set_one_host(false);
             linked.set_open(false);
 
             ctl.open_mini();

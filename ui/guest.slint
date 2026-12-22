@@ -24,8 +24,17 @@ component Heading inherits Text {
 }
 
 component GuestField inherits Field {
-    gained => { Jam.has-keys = true; }
-    left => { Jam.has-keys = false; }
+    property <int> taken;
+    public function has-them() {
+        Jam.has-keys = true;
+        Jam.keys-taken += 1;
+        self.taken = Jam.keys-taken;
+    }
+    public function lost-them() {
+        if self.taken == Jam.keys-taken { Jam.has-keys = false; }
+    }
+    gained => { self.has-them(); }
+    left => { self.lost-them(); }
 }
 
 // ----- Joining -------------------------------------------------------------------------------
@@ -33,12 +42,12 @@ component GuestField inherits Field {
 component DoorField inherits GuestField {
     height: 40px;
     gained => {
-        Jam.has-keys = true;
+        self.has-them();
         Guest.door-keys = true;
     }
     left => {
-        Jam.has-keys = false;
-        Guest.door-keys = false;
+        self.lost-them();
+        if !Jam.has-keys { Guest.door-keys = false; }
     }
     // (A refusal finds the keyboard where it was.)
     accepted => { Guest.join(); }
@@ -274,7 +283,7 @@ component SongRow inherits Rectangle {
 
     keys := FocusScope {
         focus-gained(reason) => {
-            Jam.has-keys = true;
+            Jam.has-keys = true; Jam.keys-taken += 1;
             Guest.keys-on = root.song.entry;
         }
         focus-lost(reason) => {
@@ -498,7 +507,7 @@ component FoundRow inherits Rectangle {
                     opacity: Guest.can-next == 2 && root.found.stands != 1 ? 1 : 0.35;
                     label: Say.play-now + ": " + root.found.title;
                     clicked => { Guest.choose(root.found.handle); }
-                    keys-gained => { Jam.has-keys = true; }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
                     keys-lost => { Jam.has-keys = false; }
                 }
             }
@@ -687,7 +696,7 @@ export component GuestPanel inherits Rectangle {
                     icon: Icons.chevron-left;
                     label: "Back";
                     clicked => { Guest.door-open = false; }
-                    keys-gained => { Jam.has-keys = true; }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
                     keys-lost => { Jam.has-keys = false; }
                 }
             }
@@ -1110,7 +1119,7 @@ export component GuestStrip inherits Rectangle {
 
     keys := FocusScope {
         focus-gained(reason) => {
-            Jam.has-keys = true;
+            Jam.has-keys = true; Jam.keys-taken += 1;
             Jam.strip-keys = true;
         }
         focus-lost(reason) => {
