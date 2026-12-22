@@ -298,7 +298,7 @@ fn the_end_is_said_beside_connect_too() {
         let mut server = Server::joined(ctl, true);
         SOUNDS.set(Some(false));
         let linked = ctl.ui.global::<ui::Linked>();
-        linked.set_has_connect(true);
+        linked.set_on(true);
         screens.panel().set_open(true);
         linked.set_open(true);
         forget_toast(ctl);
@@ -355,7 +355,7 @@ fn joining_is_called_off_with_the_page_and_never_refused_unsaid() {
         }
         for (open, connect) in [(false, false), (true, true), (true, false)] {
             forget_toast(ctl);
-            ctl.ui.global::<ui::Linked>().set_has_connect(true);
+            ctl.ui.global::<ui::Linked>().set_on(true);
             ctl.ui.global::<ui::Linked>().set_open(connect);
             screens.panel().set_open(open);
             assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
@@ -946,7 +946,7 @@ fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
             ctl.guest_show();
             assert!(screens.sees(words::RECONNECTING) && screens.sees("Tune"), "{size:?}");
             screens.picture("reconnecting-with-a-song");
-            linked.set_has_connect(true);
+            linked.set_on(true);
             linked.set_open(true);
             screens.picture("connect-in-a-jam");
             linked.set_open(false);

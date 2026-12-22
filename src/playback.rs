@@ -142,7 +142,7 @@ pub struct Playback {
     dropped_kept: HashSet<String>,
     /// Songs whose downloaded copy wouldn't play this session: they're streamed instead.
     bad_downloads: HashSet<String>,
-    autoplay_loading: bool,
+    pub(crate) autoplay_loading: bool,
     /// The song they're being found for. An answer for any other is out of date.
     autoplay_seed: String,
     /// The queue ran out while those songs were still on their way: start them on arrival.
