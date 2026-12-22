@@ -2,6 +2,7 @@
 //! page's own name for it, and the apps' own besides. The server is the test: every message goes
 //! over in its real form, both ways.
 
+mod anything;
 mod changes;
 mod finding;
 mod going;
@@ -337,6 +338,13 @@ impl App {
         }
     }
 
+    /// Until "You're in as Sam." has gone.
+    fn quiet(mut self) -> Self {
+        self.answered(9_000);
+        assert_eq!(self.said(), "");
+        self
+    }
+
     fn answered(&mut self, ms: Time) {
         self.answered_by(ms, |_, _| Vec::new());
     }
@@ -517,4 +525,14 @@ fn a_position_goes_on_by_itself_and_never_past_the_end() {
     assert_eq!(at.now(400, 60_000), 10_000);
     assert_eq!(at.now(900_500, 0), 910_000, "no length is known");
     assert_eq!(Position { runs: false, ..at }.now(900_000, 60_000), 10_000);
+}
+
+/// What the phone is given by name, and what the page has too.
+#[test]
+fn the_words_a_screen_paints_for_itself_are_one_table() {
+    let names: std::collections::HashSet<&str> = words::FIXED.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names.len(), words::FIXED.len());
+    assert!(words::FIXED.contains(&("PICKED_BY", "Picked by")) && words::FIXED.iter().all(|(_, words)| !words.is_empty()));
+    assert_eq!(words::IN_AS.replace("{}", "Sam"), words::in_as("Sam"));
+    assert_eq!(words::MORE_AFTER.replace("{}", "7"), words::more_after(7));
 }

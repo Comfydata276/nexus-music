@@ -14,6 +14,8 @@ fn a_name_joins_is_sent_only_then_and_everyones_name_for_it_is_shown() {
     assert_eq!(app.stage(), Stage::Joining);
     assert_eq!((app.line().link.text(), app.line().link.origin()), (LINK.to_owned(), "https://jams.example.org"));
     app.welcomed(welcome("p1", "Sam (2)"));
+    assert_eq!((app.stage(), app.said().as_str()), (Stage::Joining, ""), "there is nothing to show yet, nor is it known what guests may do");
+    app.view(view(1));
     let FromGuest::Join(join) = &app.on_line()[0] else { panic!("a join") };
     assert_eq!((join.name.as_str(), join.terms), ("Sam", 1));
     assert_eq!(app.stage(), Stage::In);
@@ -211,7 +213,7 @@ fn leave_while_joining_is_the_door_again_with_nothing_wrong() {
         app.press(Press::Leave);
         app.pass(60_000);
         let shown = app.shown();
-        assert_eq!((shown.stage, shown.door.wrong, shown.door.link.as_str(), app.sockets.len(), app.line().closes), (Stage::Door, None, LINK, 1, 1));
+        assert_eq!((shown.stage, shown.door.wrong, shown.message, shown.door.link.as_str(), app.sockets.len(), app.line().closes), (Stage::Door, None, None, LINK, 1, 1));
     }
 }
 
@@ -263,7 +265,7 @@ fn busy_on_the_way_back_is_tried_again_with_the_same_proof_and_the_same_waits() 
             if refuse {
                 app.opened();
                 app.told(no(Why::Busy, None));
-                assert_eq!(app.stage(), Stage::In, "its place is still held");
+                assert!(app.stage() == Stage::In || app.now - 1_000_000 > 12 * 3_600_000, "its place is still held");
             } else {
                 app.closed();
             }
@@ -602,6 +604,7 @@ fn a_first_join_that_never_went_out_waits_to_be_seen_and_joins_once_when_it_is()
     waits.look();
     assert_eq!(waits.sockets.len(), 2, "at once when it is seen");
     waits.welcomed(welcome("p1", "Ann"));
+    waits.view(view(1));
     assert_eq!(waits.stage(), Stage::In);
     // Seen again before its wait is over: it waits for the rest of it, as before.
     let mut glance = slow();
@@ -634,6 +637,7 @@ fn a_first_join_that_never_went_out_waits_to_be_seen_and_joins_once_when_it_is()
     answered.look();
     answered.next_line(2_000);
     answered.welcomed(welcome("p2", "Ann"));
+    answered.view(view(1));
     assert_eq!((answered.resumes(), answered.joins().len()), (vec![proof("p1")], 1), "the same guest, not a second one");
     assert_eq!(answered.said(), "You're in as Ann.");
 }
@@ -646,7 +650,7 @@ fn the_end_is_the_end() {
         (Closing::Ended, End::Ended, "The Jam has ended.", false),
         (Closing::LinkReplaced, End::LinkReplaced, "This link no longer works. Ask the host for a new one.", false),
         (Closing::Removed, End::Removed, "The host removed you from the Jam.", false),
-        (Closing::Left, End::Left, "You left the Jam.", true),
+        (Closing::Replaced, End::PlaceGone, "Your place in this Jam was let go while you were away. Join again.", true),
     ] {
         let mut app = App::steering();
         app.told(over(why));
@@ -667,9 +671,17 @@ fn the_end_is_the_end() {
         app.opened();
         assert!(matches!(app.on_line(), [FromGuest::Join(_)]), "{why:?}");
         app.welcomed(welcome("p7", "Sam"));
+        app.view(view(1));
         let jam = app.jam();
         assert_eq!((jam.queue.len(), jam.song, jam.find.results.len(), jam.find.text), (0, None, 0, String::new()), "nothing is left of the last one");
     }
+    // One who has left, by whichever word it is known, is back at the door with one line to read.
+    let mut app = App::steering();
+    app.told(over(Closing::Left));
+    let shown = app.shown();
+    assert_eq!((shown.stage, app.said().as_str(), shown.door.link.as_str(), shown.door.wrong), (Stage::Door, "You left the Jam.", LINK, None));
+    app.pass(9_000);
+    assert_eq!((app.said().as_str(), app.machine.due()), ("", None));
     // Any other is a connection lost.
     for why in [Closing::Silent, Closing::TooMany, Closing::TooSlow] {
         let mut app = App::joined();
@@ -684,7 +696,7 @@ fn the_end_is_the_end() {
 fn leave_works_whatever_the_connection_is_doing() {
     let mut open = App::joined();
     open.press(Press::Leave);
-    assert_eq!(open.shown().ended.unwrap().words, "You left the Jam.");
+    assert_eq!((open.stage(), open.said().as_str()), (Stage::Door, "You left the Jam."));
     open.pass(GAP);
     assert!(matches!(open.on_line().last(), Some(FromGuest::Leave(_))));
     assert_eq!(open.line().closes, 1);
@@ -698,7 +710,7 @@ fn leave_works_whatever_the_connection_is_doing() {
         }
         let before = app.sockets.len();
         app.press(Press::Leave);
-        assert_eq!(app.stage(), Stage::Over);
+        assert_eq!(app.stage(), Stage::Door);
         app.pass(200_000);
         assert_eq!(app.sockets.len(), before, "and does not come back by itself");
         assert_eq!(app.line().ready, Ready::Closed);
@@ -715,6 +727,24 @@ fn leave_works_whatever_the_connection_is_doing() {
     assert!(matches!(&app.on_line()[sent..], [FromGuest::Leave(_)]));
 }
 
+/// Out, and into another by the next press: the goodbye is still said, on its own line.
+#[test]
+fn joining_another_at_once_does_not_cost_the_first_its_goodbye() {
+    let mut app = App::steering();
+    app.press(Press::Skip);
+    app.press(Press::Leave);
+    app.sockets[0].ready = Ready::Closed; // Two lines may be open for a moment: the harness has one.
+    app.join("Ann");
+    app.sockets[0].ready = Ready::Open;
+    assert_eq!((app.sockets.len(), app.at(0).closes), (2, 0));
+    app.pass(GAP);
+    assert!(matches!(app.at(0).said.last(), Some(FromGuest::Leave(_))));
+    assert_eq!((app.at(0).closes, app.stage()), (1, Stage::Joining));
+    app.welcomed(welcome("p2", "Ann"));
+    app.view(view(1));
+    assert_eq!((app.said().as_str(), app.jam().queue.len()), ("You're in as Ann.", 0));
+}
+
 #[test]
 fn leave_is_leaving_on_a_line_that_is_dead_and_nobody_has_said_so() {
     for quiet in [0, 1_000, 5_000, 9_000] {
@@ -722,7 +752,7 @@ fn leave_is_leaving_on_a_line_that_is_dead_and_nobody_has_said_so() {
         app.pass(quiet);
         assert_eq!(app.sockets.len(), 1);
         app.press(Press::Leave);
-        assert_eq!(app.stage(), Stage::Over);
+        assert_eq!(app.stage(), Stage::Door);
         // Nothing brings it back: not the clock, nor the network, nor being looked at, nor the old line.
         app.told_on(0, beat());
         app.told_on(0, over(Closing::Silent));

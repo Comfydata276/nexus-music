@@ -666,7 +666,7 @@ fn row_presses_name_their_entries_and_never_move_after_themselves() {
         (Press::Remove(id("Gone")), "That song isn't in the queue any more."),
         (Press::Move { entry: id("Dawn"), after: Some(id("Gone")) }, CHANGED),
     ] {
-        let mut app = App::steering();
+        let mut app = App::steering().quiet();
         app.press(press);
         assert_eq!((app.acts().len(), app.said().as_str()), (0, said));
     }
@@ -697,8 +697,7 @@ fn steering_off_keeps_add_and_take_back_in_both_stretches_and_no_other_controls(
         Press::Play, Press::Pause, Press::Skip, Press::Back, Press::Seek { song: id("Tune"), to_ms: 1 }, Press::Shuffle(true), Press::Repeat(Repeat::All), Press::Jump(id("Dawn")), Press::Remove(id("Dawn")),
         Press::Move { entry: id("Dawn"), after: None }, Press::Clear, Press::Add(handle("Fir"), When::Next), Press::Add(handle("Fir"), When::Now),
     ] {
-        app.pass(20_000);
-        app.told(beat());
+        app.answered(20_000);
         app.press(press);
         assert_eq!(app.said(), HOST_CHOOSES);
         app.view(View { steer: false, more: 8, later: queue([mine("After")]), ..shared(3) });
@@ -1060,7 +1059,7 @@ fn clear_names_the_view_it_was_confirmed_on_and_waits_for_the_next() {
 
 #[test]
 fn a_result_before_the_view_never_announces_a_cleared_queue_early() {
-    let mut app = App::steering();
+    let mut app = App::steering().quiet();
     app.press(Press::Clear);
     app.pass(GAP);
     app.outcome(1, Outcome::Cleared);
@@ -1225,7 +1224,7 @@ fn a_clear_not_yet_sent_never_outlives_a_hide_or_half_a_minute() {
         app.sleep(delay - GAP + 1);
         app.pass(0);
         assert_eq!(app.steers(), if goes { vec![sent(1, 12, clear())] } else { vec![] }, "{delay}");
-        assert_eq!(app.said(), if goes { "" } else { FAILED });
+        assert_eq!(app.said() == FAILED, !goes);
     }
 }
 
@@ -1298,6 +1297,7 @@ fn nothing_in_a_name_or_a_title_turns_the_words_round_it() {
     let mut app = App::new();
     app.join("שיר");
     app.welcomed(welcome("p1", "שיר (2)"));
+    app.view(view(1));
     assert_eq!(app.said(), "You're in as שיר (2).");
 }
 

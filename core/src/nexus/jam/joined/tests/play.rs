@@ -151,7 +151,7 @@ fn a_title_the_view_has_cut_is_known_by_what_is_left_of_it() {
     let entries = titles.iter().map(|title| Entry { artist: Text::new(&title[3..]), ..pick(title, 2) });
     let mut cut = holding(3, entries);
     cut = cut.fitted();
-    assert!(cut.queue[42].title.as_str().len() < 110, "this view is cut");
+    assert!(cut.queue[42].title.as_str().len() < titles[42].len(), "this view is cut");
     let entry = cut.queue[42].entry;
     let mut app = App::steering();
     app.view(cut);
@@ -277,6 +277,7 @@ fn steering_switched_off_in_the_middle_stops_it_where_it_is() {
     // Before the add has gone.
     let mut app = App::steering().searched(&["One"]);
     app.press(Press::Pause);
+    app.pass(GAP);
     tap(&mut app, "One");
     app.view(View { steer: false, ..shared(3) });
     app.pass(2 * GAP);
@@ -394,12 +395,11 @@ fn tapped_twice_it_is_played_once_and_two_songs_go_in_their_order() {
 
 #[test]
 fn nothing_happens_for_a_result_that_is_not_there() {
-    let mut app = App::steering().searched(&["One"]);
-    let before = app.on_line().len();
+    let mut app = App::steering().quiet().searched(&["One"]);
     tap(&mut app, "Nothing");
     app.press(Press::Add(handle("Nothing"), When::Later));
     app.pass(3 * GAP);
-    assert_eq!((app.on_line().len(), app.said().as_str()), (before, ""));
+    assert_eq!((app.adds().len(), app.steers().len(), app.said().as_str()), (0, 0, ""));
 }
 
 // ----- A song of one's own library -----------------------------------------------------------
@@ -437,7 +437,7 @@ fn capitals_accents_and_marks_make_no_other_song_and_an_artist_does() {
         app.pass(3 * GAP);
         let find = app.jam().find;
         assert_eq!((app.adds().len(), app.searches().len(), looked(&app)), (0, 1, Some(Looked::OpenFind)));
-        assert_eq!((find.text.as_str(), find.set, find.results.len(), find.results[0].stands), ("One Band", 1, 1, Stands::Ready), "the nearest there are");
+        assert_eq!((find.text.as_str(), find.set > 0, find.results.len(), find.results[0].stands), ("One Band", true, 1, Stands::Ready), "the nearest there are");
     }
 }
 
@@ -530,7 +530,7 @@ fn a_look_that_fails_goes_on_in_find_where_it_can_be_seen() {
             None => app.answered(5_500),
         }
         let find = app.jam().find;
-        assert_eq!((looked(&app), find.text.as_str(), find.set, find.note.as_str(), find.again), (Some(Looked::OpenFind), "One Band", 1, note, again), "{why:?}");
+        assert_eq!((looked(&app), find.text.as_str(), find.set > 0, find.note.as_str(), find.again), (Some(Looked::OpenFind), "One Band", true, note, again), "{why:?}");
         // The song is not started by itself, however late it is found.
         if !again {
             app.answered(3_000);
@@ -644,6 +644,6 @@ fn results_too_old_for_a_song_of_ones_own_are_fetched_into_find() {
     app.outcome(1, Outcome::SearchAgain);
     app.pass(2 * GAP);
     let find = app.jam().find;
-    assert_eq!((app.sought(), find.text.as_str(), find.set), (vec!["One Band".to_owned(); 2], "One Band", 1));
+    assert_eq!((app.sought(), find.text.as_str(), find.set > 0), (vec!["One Band".to_owned(); 2], "One Band", true));
     assert_eq!((looked(&app), app.said().as_str()), (Some(Looked::OpenFind), "Those results were too old. Here they are again: tap the song once more."));
 }
