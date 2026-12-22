@@ -351,3 +351,32 @@ fn period_keys_a_song_clicked_is_what_return_plays() {
     page.win.key(Key::Return);
     assert_eq!((page.songs.get(), page.period()), (1, 0), "a song clicked, then Return");
 }
+
+/// The reader's S1: the ring moved off the chosen period, to either side of it, is one stop all
+/// the same: the next Tab or Shift+Tab leaves the row, whichever way it goes.
+#[test]
+fn period_keys_a_row_is_one_stop_wherever_the_ring_was_moved() {
+    let _loop = test_loop::take();
+    let years = YEARS.map(|(name, _)| name);
+    for size in SIZES {
+        for (period, row, chosen) in [(1, &PERIODS[..], PERIODS[1]), (4, &years[..], YEARS[1].0)] {
+            for (moved, leave) in [(Key::LeftArrow, Key::Tab), (Key::RightArrow, Key::Tab),
+                (Key::LeftArrow, Key::Backtab), (Key::RightArrow, Key::Backtab)]
+            {
+                let page = page(period, true, size);
+                assert_eq!(page.tab_to(row, size.2), chosen);
+                page.win.key(moved);
+                let ring = page.mark(row, size.2).unwrap();
+                assert_ne!(ring, chosen);
+                page.win.key(leave);
+                let left = format!("from {ring}, {chosen} being chosen, {}", if leave == Key::Tab { "Tab" } else { "Shift+Tab" });
+                assert_eq!(page.focused().map(|(name, _)| name).filter(|name| row.contains(&name.as_str())), None, "{left}");
+                if leave == Key::Tab { assert!(page.on_chart(), "{left}"); }
+                // Back into the row it is on the chosen one again.
+                page.win.key(if leave == Key::Tab { Key::Backtab } else { Key::Tab });
+                assert_eq!(page.mark(row, size.2).as_deref(), Some(chosen), "back, {left}");
+                page.nothing_else_happened();
+            }
+        }
+    }
+}
