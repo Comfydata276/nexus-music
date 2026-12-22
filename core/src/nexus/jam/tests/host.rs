@@ -98,6 +98,9 @@ pub(super) struct Party {
     pub(super) news: Vec<Do>,
     /// The server's answers are lost on the way.
     pub(super) deaf: bool,
+    /// What the server says to a new seat is here before the host says anything more, as it is
+    /// where a player takes a moment to be heard.
+    pub(super) prompt: bool,
     /// Its Jams keep a history.
     pub(super) recorded: bool,
     act: u64,
@@ -122,7 +125,7 @@ impl Party {
             proof: Proof::from_bytes([0; 32]), link: nowhere(), view: waiting_view(), grant: 0, next_conn: 0, seen: Vec::new(), kept: Vec::new(), record: None,
         };
         let mut party = Self {
-            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, act: 0, recorded: false, applies: Vec::new(),
+            rig, host: Host::new(random()), deck: Deck::default(), library: Vec::new(), index: 7, line: Vec::new(), sent: Vec::new(), news: Vec::new(), deaf: false, prompt: false, act: 0, recorded: false, applies: Vec::new(),
         };
         party.library = ["A", "B", "C", "D", "E", "F", "G", "H", "X1", "X2"].map(track).into();
         party.host.indexed(Some(7));
@@ -337,6 +340,14 @@ impl Party {
         let todo = self.host.player(self.deck.facts(), true, false, self.rig.now);
         self.perform(todo);
         self.rig.fact(Fact::Seat(Some(seat(1, self.act, true))));
+        if self.prompt {
+            let shows: Vec<Effect> = self.rig.seen.extract_if(.., |effect| matches!(effect, Effect::Host { say: ToHost::Show(_), .. })).collect();
+            for show in shows {
+                let Effect::Host { say, .. } = show else { continue };
+                let todo = self.host.told(say, self.rig.now);
+                self.perform(todo);
+            }
+        }
         let todo = self.host.seated(Place::Mine, self.rig.now);
         self.perform(todo);
         let todo = self.host.measured(Measure { position_ms: 0, sounding: true, at: self.rig.now }, self.rig.now);

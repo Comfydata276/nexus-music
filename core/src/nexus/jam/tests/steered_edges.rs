@@ -765,3 +765,71 @@ fn a_steer_on_its_way_when_steering_is_switched_off_is_not_made() {
     assert_eq!(party.deck.order(), "A B C", "not skipped");
     assert_eq!(answers(&party, from, held.op), [Err(WhyNot::NotAllowed)]);
 }
+
+/// What a guest was last shown, and that no pulse of the host's was needed for it.
+fn shown_without_a_pulse(party: &Party, guest: &Guest, from: usize) -> (State, bool, Option<String>) {
+    assert!(party.sent[from..].iter().all(|text| !matches!(FromHost::read(text.as_bytes()), Ok(FromHost::Pulse(_)))), "too long to say anything of it");
+    let view = told(&party.rig.seen, guest.conn).into_iter().filter_map(|told| if let ToGuest::View(view) = told { Some(view) } else { None }).next_back().expect("a view");
+    (view.state, view.open, view.now.map(|now| now.title.as_str().to_owned()))
+}
+
+/// The server's `show`, as it waits for the host.
+fn show_of(party: &mut Party) -> ToHost {
+    let show = party.rig.seen.extract_if(.., |effect| matches!(effect, Effect::Host { say: ToHost::Show(_), .. })).last();
+    let Some(Effect::Host { say, .. }) = show else { panic!("the seat is another, and the server asks for the state") };
+    say
+}
+
+/// Begun by a guest, the music takes the seat, and the server asks for the state under it. The
+/// answer to the press goes first and has the same state in it, but the server cannot take that
+/// for one of the new seat's: the state is said all the same.
+#[test]
+fn a_press_that_begins_the_music_is_shown_to_everybody_at_once() {
+    let mut party = Party::new();
+    let (mut jo, mut sam) = (party.join("Jo"), party.join("Sam"));
+    assert_eq!(party.add(&mut jo, "D"), Outcome::Added);
+    let view = shown_to(&mut party, &sam);
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Play(OnSong { song: None }));
+    let from = party.sent.len();
+    party.prompt = true;
+    let (_, answer) = arrives(&mut party, held);
+    assert_eq!((party.deck.order().as_str(), answer), ("D", Some(Ok(()))));
+    for guest in [&jo, &sam] {
+        assert_eq!(shown_without_a_pulse(&party, guest, from), (State::Playing, true, Some("Title D".to_owned())));
+    }
+}
+
+/// The same of a press that is refused, as one is that crossed with the new seat.
+#[test]
+fn a_press_refused_as_the_seat_changes_leaves_nobody_waiting_for_the_state() {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let view = shown_to(&mut party, &sam);
+    let a = view.now.as_ref().expect("playing").song;
+    let held = pressed(&mut party, &mut sam, view.revision, guest::Act::Skip(OnSong { song: Some(a) }));
+    let from = party.sent.len();
+    party.rig.fact(Fact::Seat(Some(seat(1, 77, true))));
+    let show = show_of(&mut party);
+    party.host.told(show, party.rig.now);
+    let (did, answer) = arrives(&mut party, held);
+    assert_eq!((did.len(), answer), (0, Some(Err(WhyNot::Changed))));
+    assert_eq!(shown_without_a_pulse(&party, &sam, from), (State::Playing, true, Some("Title A".to_owned())));
+}
+
+/// Asked twice before it could answer, the host says it once, and under the newer seat.
+#[test]
+fn asked_for_the_state_twice_the_host_says_it_once() {
+    let mut party = Party::playing();
+    let sam = party.join("Sam");
+    party.settle();
+    let from = party.sent.len();
+    for act in [77, 78] {
+        party.rig.fact(Fact::Seat(Some(seat(1, act, true))));
+        let show = show_of(&mut party);
+        party.host.told(show, party.rig.now);
+    }
+    party.settle();
+    let said: Vec<u64> = party.sent[from..].iter().filter_map(|text| if let Ok(FromHost::Publish(it)) = FromHost::read(text.as_bytes()) { Some(it.grant) } else { None }).collect();
+    assert_eq!(said, [party.rig.grant]);
+    assert_eq!(shown_without_a_pulse(&party, &sam, from), (State::Playing, true, Some("Title A".to_owned())));
+}
