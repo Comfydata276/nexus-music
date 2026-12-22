@@ -544,6 +544,31 @@ fn nothing_of_the_own_player_is_drawn_over_the_jam() {
     }
 }
 
+/// The tray's menu and the taskbar's buttons take no press where the host alone chooses, nor
+/// while the line is lost; and what they show then is still the Jam's. Nobody asks for it here:
+/// it comes with what is shown.
+#[test]
+fn the_tray_and_the_taskbar_are_grey_where_the_host_alone_chooses() {
+    with_window(|ctl| {
+        let _screens = Screens::new(ctl);
+        let look = || ctl.tray_state.borrow().as_ref().map(|tray| (tray.title.to_string(), tray.playing, tray.can_press, tray.can_like)).unwrap();
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        assert_eq!(look(), ("Tune".into(), true, true, false));
+        server.shows(|_| {}, false);
+        assert_eq!(look(), ("Tune".into(), true, false, false));
+        server.shows(|_| {}, true);
+        assert_eq!(look(), ("Tune".into(), true, true, false));
+        stage::hears(Heard::Closed);
+        ctl.guest_show();
+        assert!(!look().2, "the line is lost");
+        ctl.guest_press(Press::Leave);
+        ctl.sync_tray();
+        let own = look();
+        assert_eq!((own.0.as_str(), own.2), ("Title B", true));
+    });
+}
+
 #[test]
 fn the_mini_player_is_the_jams_while_in_one() {
     with_window(|ctl| {
@@ -799,6 +824,34 @@ fn joined_by_the_button_from_the_keyboard_the_window_has_it_again() {
     });
 }
 
+/// Refused then, the keyboard is in the link's box, where the next one is typed: Space is not the own player's.
+#[test]
+fn refused_after_the_button_the_keyboard_is_in_the_links_box() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let _server = Server::new(ctl);
+        let before = own(ctl);
+        screens.sized(SIZES[1]);
+        screens.click("Jam", 0);
+        screens.guest().set_link(LINK.into());
+        screens.guest().set_name("Sam".into());
+        (0..3).for_each(|_| screens.key(Key::Tab));
+        screens.key(" ");
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Joining);
+        screens.settle();
+        stage::hears(Heard::Opened);
+        stage::hears(Heard::Message(br#"{"no":{"why":"full"}}"#));
+        ctl.guest_show();
+        screens.settle();
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Door);
+        assert!(screens.panel().get_has_keys(), "nobody has the keyboard");
+        screens.guest().set_link("".into());
+        "a b".chars().for_each(|letter| screens.key(letter.to_string()));
+        assert_eq!(screens.guest().get_link(), "a b");
+        assert_eq!(own(ctl), before);
+    });
+}
+
 /// The box of "Find a song" has the keyboard as it opens; when it goes, the window has it again.
 #[test]
 fn the_find_box_gives_the_keyboard_back() {
@@ -977,7 +1030,10 @@ fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
             server.shows(|view| view.queue = Upto::none(), true);
             screens.picture("queue-empty");
             assert!(screens.sees(words::QUEUE_EMPTY), "{size:?}");
-            // The bar with a request that plays, and a press on its way.
+            // The bar with a song of somebody who left; then with a request that plays, and a press on its way.
+            server.shows(|view| view.now = view.now.take().map(|now| Now { by: Some(4), name: None, ..now }), true);
+            screens.picture("bar-gone");
+            assert!(screens.sees(words::GONE), "{size:?}");
             server.shows(|view| view.now = view.now.take().map(|now| Now { by: Some(2), name: Some(label(NAME)), ..now }), true);
             ctl.next_track();
             ctl.guest_show();

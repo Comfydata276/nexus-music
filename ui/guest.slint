@@ -69,6 +69,12 @@ component DoorPane inherits Rectangle {
         running: root.to-link != Guest.to-link-had;
         triggered => { root.take-keys(); }
     }
+    // Join pressed by the keyboard on the button, which is grey while joining and hears no key:
+    // after a refusal the link's box has it, if nothing else took it meanwhile.
+    property <int> join-taken: -1;
+    changed joining => {
+        if !self.joining && Guest.stage == 0 && Jam.has-keys && self.join-taken == Jam.keys-taken { Guest.to-link += 1; }
+    }
     VerticalLayout {
         spacing: 10px;
         Scrolls {
@@ -123,6 +129,11 @@ component DoorPane inherits Rectangle {
                 enabled: !root.joining;
                 text: root.joining ? Say.joining : Say.join;
                 clicked => { Guest.join(); }
+                keys-gained => {
+                    Jam.has-keys = true;
+                    Jam.keys-taken += 1;
+                    root.join-taken = Jam.keys-taken;
+                }
             }
             if root.joining: JamButton {
                 text: Say.cancel;
