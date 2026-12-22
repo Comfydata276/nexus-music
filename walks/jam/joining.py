@@ -117,12 +117,57 @@ class Guest(Copy):
         self.handle = None
         super().start(*args, **kw)
 
+    def says(self, text, place=None):
+        """These words are there, on one line or broken over two, one under the other."""
+        wanted = text.casefold().replace(" ", "")
+        rows = [(row[0].casefold().replace(" ", ""), row[2]) for row in self.panel(place)]
+        return any(wanted in one for one, _ in rows) or any(wanted in one + two for one, y in rows for two, under in rows if 8 < under - y < 28)
+
+    def beside(self):
+        """The window left of the panel, where a message stands."""
+        left, top = self.PLACE
+        return left, top, self.panel_at()[0] - left, self.size[1]
+
+    def sees(self, text):
+        """These words are anywhere in the window. (The kit's `words` cannot read a message: it is dark on light, and
+        only the reading of the page as one finds it.)"""
+        left, top = self.PLACE
+        width, height = self.size
+        return any(self.says(text, place) for place in (self.beside(), (left, top, width, height), (left + width // 4, top + height - 26, width * 3 // 4, 26)))
+
+    def below(self):
+        """The panel without its heading, which says "Join a Jam" too."""
+        left, top, width, height = self.panel_at()
+        return left, top + 50, width, height - 50
+
     def door(self):
-        if not self.says("Jam link"):
-            self.side("Jam")
-        if self.run.jams and not self.says("Jam link"):   # (its own server offers Jams: the page is one press on)
-            self.press("Join a Jam")
-        assert until_true(lambda: self.says("Jam link"), 8), f"no join page: {[row[0] for row in self.panel()]}"
+        """The join page, from wherever this is: the panel shut, the page before it, or how the last Jam ended."""
+        for _ in range(5):
+            if self.says("Jam link"):
+                return
+            if self.find("Join a Jam", box=self.below()):   # (its own start page, or what the last one ended with)
+                self.press("Join a Jam", box=self.below())
+            else:
+                self.side("Jam")
+            until_true(lambda: self.says("Jam link"), 2)
+        assert self.says("Jam link"), f"no join page: {[row[0] for row in self.panel()]}"
+
+    def has_keys(self, title):
+        """Whether this row of the panel has the keyboard: the accent's line down its left edge."""
+        place = self.find(title)
+        if not place:
+            return False
+        image = self.cmd("import", "-window", "root", "-crop", f"20x30+{self.panel_at()[0] + 4}+{place[1] - 8}", "+repage", "-depth", "8", "rgb:-", check=False).stdout
+        near = sum(1 for at in range(0, len(image) - 2, 3) if all(abs(got - want) < 40 for got, want in zip(image[at:at + 3], (0x8B, 0x5C, 0xF6))))
+        return near >= 20
+
+    def tabs_to(self, title):
+        """The keyboard to a row of the panel, by Tab, as a person goes there."""
+        for count in range(1, 120):
+            self.key("Tab")
+            if self.has_keys(title):
+                return count
+        raise AssertionError(f"{title!r} is never come to by Tab")
 
     def fills(self, label, value):
         left, _, _, _ = self.panel_at()
@@ -251,9 +296,7 @@ class Rooms(House):
 
 def told(copy, *words, seconds=6):
     """Said beside the panel: a toast, as a person sees it (the panel's own lines do not count)."""
-    left, top = copy.PLACE
-    box = (left, top, copy.panel_at()[0], top + copy.size[1])
-    assert until_true(lambda: any(copy.words(one, box=box) for one in words), seconds), f"none of {words} is said"
+    assert until_true(lambda: any(copy.says(one, copy.beside()) for one in words), seconds), f"none of {words} is said"
 
 
 @scene
@@ -331,7 +374,7 @@ async def finding_and_adding(h):
     pc, pc2 = h.pc, h.pc2
     link = await h.begins()
     async with phones(h, link, ["Jo"], allowed=("violates", "Content Security", "eval")) as (jo,):
-        assert pc2.words("3 people here"), "the strip does not count the browser's guest and the host"
+        assert pc2.sees("3 people here"), "the strip does not count the browser's guest and the host"
         pc2.press("People")
         pc2.hears("Jo")
         h.both_sizes(pc2, "w1-people")
@@ -454,7 +497,7 @@ async def every_ending(h):
     pc2.resize(1143, 746)
     # (No way back in is offered to somebody the host removed; the link is still good, and lets in a new guest.)
     assert not pc2.says("Join again"), "Join again, after a removal"
-    pc2.press("Join a Jam", box=(pc2.panel_at()[0], pc2.panel_at()[1] + 50, pc2.panel_at()[2], 200))
+    pc2.press("Join a Jam", box=pc2.below())
     pc2.joins(link)
     began = time.time()
     pc.press("Replace link")
@@ -463,7 +506,7 @@ async def every_ending(h):
     h.both_sizes(pc2, "w1-replaced")
     pc2.resize(1143, 746)
     new = await h.link(began)
-    pc2.press("Join a Jam", box=(pc2.panel_at()[0], pc2.panel_at()[1] + 50, pc2.panel_at()[2], 200))
+    pc2.press("Join a Jam", box=pc2.below())
     pc2.joins(new)
     # Ended with the panel closed: the strip says it, and opens the panel.
     pc2.press("Queue")
@@ -475,7 +518,7 @@ async def every_ending(h):
     await asyncio.sleep(2)
     h.both_sizes(pc2, "w1-ended-closed")
     pc2.resize(1143, 746)
-    assert pc2.words("The Jam has ended"), "the end is not said"
+    assert pc2.sees("The Jam has ended"), "the end is not said"
     assert not pc2.sounding(1), "its own music began by itself"
     # Ended with the panel open: said on it, until it is pressed away.
     await h.begins()
@@ -494,7 +537,7 @@ async def every_ending(h):
     h.both_sizes(pc2, "w1-connect-in-a-jam")
     pc2.resize(1143, 746)
     h.ends(pc)
-    assert until_true(lambda: pc2.words("The Jam has ended"), 8), "the end is not said beside Connect"
+    assert until_true(lambda: pc2.sees("The Jam has ended"), 8), "the end is not said beside Connect"
     h.picture(pc2, "w1-ended-behind-connect")
     pc2.key("Escape")
     return "cleared by a guest who was asked first; removed and in again; replaced; ended, said with the panel closed"
@@ -512,7 +555,7 @@ async def the_line_cut(h):
     pc2.press("Queue")
     now = "Hour One"
     for seconds in (10, 180):
-        assert not pc2.words("Connected again"), "Connected again, with nothing lost"
+        assert not pc2.sees("Connected again"), "Connected again, with nothing lost"
         h.relay.cut(h.run.nexus_front)
         began = time.monotonic()
         pc2.hears("Reconnecting", seconds=15)
@@ -530,7 +573,7 @@ async def the_line_cut(h):
             h.picture(pc2, "w1-three-minutes")
         h.relay.mend(h.run.nexus_front)
         began = time.monotonic()
-        assert until_true(lambda: pc2.words("Connected again"), 25), f"not back, or not said: {[row[0] for row in pc2.panel()]}"
+        assert until_true(lambda: pc2.sees("Connected again"), 25), f"not back, or not said: {[row[0] for row in pc2.panel()]}"
         took = round(time.monotonic() - began, 1)
         h.figures.setdefault("back after a cut, s", []).append((seconds, took))
         assert took < 20, f"back after {took} s; it asks every 15 at the latest"
@@ -602,10 +645,9 @@ async def by_the_keyboard(h):
     await asyncio.to_thread(pc.play_album, "Long Hours")
     await h.sounds(pc, "Hour One")
     link = await h.starts(pc)
+    pc2.door()   # (past whatever the last scene left there)
     pc2.key("Escape")
-    if pc2.says("Jam link"):
-        pc2.side("Jam")
-        await asyncio.sleep(1)
+    assert until_true(lambda: not pc2.says("Jam link"), 5), "Escape does not put the join page away"
     for size, queue in (((820, 560), (666, 548)), ((1143, 746), None)):
         pc2.resize(*size)
         pc2.side("Jam")
@@ -620,6 +662,15 @@ async def by_the_keyboard(h):
     pc2.type("not a link")
     pc2.key("Return")
     pc2.hears("That isn't a Jam link", "That isn’t a Jam link")
+    # Join pressed on the button itself, and refused: the next link is typed where the last one was.
+    pc2.key("ctrl+a")
+    pc2.type(f"{h.front.origin}/jam/{'0f' * 24}")
+    for _ in range(3):   # (Paste, the name, Join)
+        pc2.key("Tab")
+    h.picture(pc2, "w1-keys-on-join")
+    pc2.key("space", "Join")
+    pc2.hears("This link no longer works", seconds=12)
+    h.picture(pc2, "w1-keys-refused")
     pc2.key("ctrl+a")
     pc2.type(link)
     pc2.key("Return")
@@ -627,21 +678,21 @@ async def by_the_keyboard(h):
     pc2.plays("Hour One")
     # Delete, and Delete again: two rows of the queue, one after the other.
     before = h.queue(pc)
-    place = wait_for(lambda: pc2.find(before[1]), 8, 0.5)
-    assert place, f"no row {before[1]!r}"
-    pc2.cmd("xdotool", "mousemove", *place, "click", "1")
-    pc2.key("Tab")
+    assert wait_for(lambda: pc2.find(before[1]), 8, 0.5), f"no row {before[1]!r}"
+    tabs = pc2.tabs_to(before[1])
     h.picture(pc2, "w1-keys-on-a-row")
     pc2.key("Delete")
     await until("one gone", lambda: len(h.queue(pc)) == len(before) - 1, 12)
     await asyncio.sleep(1.5)
     h.picture(pc2, "w1-keys-after-delete")
+    assert pc2.has_keys(before[2]), "the next row has not the keyboard"
     pc2.key("Delete")
     await until("two gone", lambda: len(h.queue(pc)) == len(before) - 2, 12)
+    same(h.queue(pc), [before[0], *before[3:]], "the host's queue, after two Deletes")
     pc2.press("Leave")
     jam_open(h, pc)
     h.ends(pc)
-    return f"refused and joined by keys alone; the queue comes in the join page's place; two rows by two Deletes: {before} then {h.queue(pc)}"
+    return f"refused and joined by keys alone; the queue comes in the join page's place; {tabs} Tabs to the first row, and two rows by two Deletes"
 
 
 @scene
@@ -662,7 +713,7 @@ async def a_page_of_its_own(h):
     assert pc2.settings().get("shuffle") != mine, "its own list's Shuffle did not change"
     pc2.click((374, 296), "Shuffle, off again")
     pc2.row_menu("Glass Lantern", "radio")
-    asks = wait_for(lambda: pc2.asks("Leave the Jam and play here") or pc2.words("No similar songs"), 15, 0.5)
+    asks = wait_for(lambda: pc2.asks("Leave the Jam and play here") or pc2.sees("No similar songs"), 15, 0.5)
     h.picture(pc2, "w1-radio")
     assert asks, "neither asked nor answered"
     await asyncio.sleep(2)
@@ -701,7 +752,7 @@ async def the_host_away(h):
         h.picture(pc2, "w1-host-away")
         pc2.out_of_the_panel()
         pc2.key("space", "pause, with the host away")
-        assert until_true(lambda: pc2.words("The host is away"), 5), "no reason said"
+        assert until_true(lambda: pc2.sees("The host is away"), 5), "no reason said"
         h.picture(pc2, "w1-host-away-pressed")
         assert pc.sounding(1), "the host's music stopped"
     finally:
@@ -732,7 +783,7 @@ async def offline_and_the_sleep_timer(h):
         assert until_true(lambda: pc2.settings().get("offline") is on, 10), "it did not switch"
     await asyncio.to_thread(switch, True)
     h.picture(pc2, "w1-offline-pressed")
-    said = [words for words in ("You left the Jam", "offline") if pc2.words(words)]
+    said = [words for words in ("You left the Jam", "offline") if pc2.sees(words)]
     assert until_true(lambda: not pc2.says("In a Jam"), 5), "still in it"
     jam_open(h, pc)
     pc.press("People")
@@ -770,7 +821,7 @@ async def wrong_ways_in(h):
         h.picture(pc2, "w1-wrong-" + words.split()[0].lower() + str(len(said)))
         assert pc2.sounding(1), f"its own music stopped at {words!r}"
         if not pc2.says("Jam link"):
-            pc2.press("Join a Jam", box=(pc2.panel_at()[0], pc2.panel_at()[1] + 50, pc2.panel_at()[2], 200))
+            pc2.press("Join a Jam", box=pc2.below())
     same(pc2.song(), "Hour One", "its own song")
     pc2.out_of_the_panel()
     pc2.key("space", "pause its own")
@@ -812,22 +863,28 @@ async def steering_off(h):
 
     async def refused(what, act):
         # (The one before is let go first, so that each is seen to say it.)
-        box = (left, top, pc2.panel_at()[0], top + height)
-        assert until_true(lambda: not pc2.words("The host is choosing", box=box), 15), "the last one stays"
+        assert until_true(lambda: not pc2.says("The host is choosing", pc2.beside()), 15), "the last one stays"
         act()
+        pressed = time.monotonic()
         told(pc2, "The host is choosing")
         h.picture(pc2, "w1-off-" + what)
         same(h.queue(pc), before, f"the host's queue, after {what}")
+        return pressed
     pc2.out_of_the_panel()
-    await refused("next-key", lambda: pc2.key("ctrl+Right"))
+    began = await refused("next-key", lambda: pc2.key("ctrl+Right"))
+    assert until_true(lambda: not pc2.says("The host is choosing", pc2.beside()), 15), "it stays"
+    h.figures.setdefault("a message stands, s (and the reader's own second or so)", []).append(round(time.monotonic() - began, 1))
     await refused("seek-key", lambda: pc2.key("Right"))
     await refused("play-button", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2), str(top + height - 75), "click", "1"))
     await refused("seek-bar", lambda: pc2.cmd("xdotool", "mousemove", str(left + width // 2 + 60), str(top + height - 43), "click", "1"))
-    await refused("a-row", lambda: pc2.cmd("xdotool", "mousemove", *row, "click", "--repeat", "2", "--delay", "90", "1"))
-    assert pc.sounding(1) and pc.song() == "Hour One", "the host's music was changed"
+    # A row of the queue is only read then: nothing in it to press, so nothing is said, and it has no menu.
+    assert until_true(lambda: not pc2.says("The host is choosing", pc2.beside()), 15), "the last one stays"
+    pc2.row(before[2], "1")
+    assert not until_true(lambda: pc2.says("The host is choosing", pc2.beside()), 3), "said of a row that is only read"
     pc2.row(before[2])
     h.picture(pc2, "w1-off-row-menu")
-    pc2.key("Escape")
+    same(h.queue(pc), before, "the host's queue, after a row's two clicks")
+    assert pc.sounding(1) and pc.song() == "Hour One", "the host's music was changed"
     pc2.looks_for("Copper Two")
     pc2.row("Copper Two")
     h.picture(pc2, "w1-off-found-menu")
@@ -842,7 +899,7 @@ async def steering_off(h):
     pc2.press("Leave")
     jam_open(h, pc)
     h.ends(pc)
-    return "next, the seek keys, play, the seek bar and a row each say why and change nothing; added and taken back"
+    return "next, the seek keys, play and the seek bar each say why and change nothing; a row is only read; added and taken back"
 
 
 @scene
@@ -871,7 +928,7 @@ async def cleared_twice(h):
     await refilled(False)
     clears()
     third = round(time.monotonic() - began)
-    said = until_true(lambda: pc2.words("The queue can be cleared twice a minute"), 6)
+    said = until_true(lambda: pc2.sees("The queue can be cleared twice a minute"), 6)
     h.picture(pc2, "w1-third-clear")
     kept = h.queue(pc)
     assert third < 55, f"NOT PROVED: the third came {third} s after the first"
@@ -908,7 +965,7 @@ async def play_now_and_the_line_cut(h):
     await asyncio.sleep(60)
     h.relay.mend(h.run.nexus_front)
     assert until_true(lambda: not pc2.says("Reconnecting"), 45), "not back"
-    said = until_true(lambda: next((one for one in ("up next", "go through") if pc2.words(one)), None), 6)
+    said = until_true(lambda: next((one for one in ("up next", "go through") if pc2.sees(one)), None), 6)
     h.picture(pc2, "w1-back-after-play-now")
     upcoming = h.queue(pc)[1:2] == ["Copper Three"]
     assert said == ("up next" if upcoming else "go through"), f"said: {said}; next at the host: {upcoming}"
@@ -957,7 +1014,7 @@ async def the_rest_of_the_bar(h):
     await h.sounds(pc, "Hour One")
     link = await h.starts(pc)
     pc2.joins(link)
-    assert until_true(lambda: pc2.words("2 people here"), 6), "the strip does not count the host and itself"
+    assert until_true(lambda: pc2.sees("2 people here"), 6), "the strip does not count the host and itself"
     pc.key("Escape")
     pc.key("space", "pause, at the host")
     h.silent(pc, "paused at the host")
@@ -967,7 +1024,7 @@ async def the_rest_of_the_bar(h):
     pc2.on_bar(0, "Play")
     began = time.monotonic()
     await h.sounds(pc, "Hour One")
-    assert until_true(lambda: not pc2.words("Changing music"), 3), "Changing music, with the host's song playing"
+    assert until_true(lambda: not pc2.sees("Changing music"), 3), "Changing music, with the host's song playing"
     took = round(time.monotonic() - began, 1)
     h.picture(pc2, "w1-begun-by-the-guest")
     # The seek bar, pressed two thirds along.
@@ -1041,13 +1098,45 @@ async def called_off_while_joining(h):
             assert until_true(lambda: pc2.says("Jam link") and not pc2.says("Joining"), 6), f"not called off by {how}"
             await asyncio.sleep(2)
             h.picture(pc2, f"w1-called-off-{how.lower()}")
-            assert not pc2.words("connection was lost") and not pc2.words("You left the Jam"), "something is said of it"
+            assert not pc2.sees("connection was lost") and not pc2.sees("You left the Jam"), "something is said of it"
             assert pc2.sounding(1), "its own music stopped"
     finally:
         h.relay.mend(h.run.nexus_front)
     pc2.out_of_the_panel()
     pc2.key("space", "pause its own")
     return "its own music played on through Joining…; called off by Cancel and by Escape, with nothing said"
+
+
+@scene
+async def picked_by_one_who_left(h):
+    """The song that plays was asked for by a guest who has left since: said so, in the bar, the queue and Now Playing."""
+    pc, pc2 = h.pc, h.pc2
+    link = await h.begins()
+    bo = await h.guest(link, "Bo")
+    for title in ("Copper Two", "Copper Three"):
+        same(await h.wants(bo, title), "added", title)
+    pc2.press("Queue")
+    pc2.row("Copper Two")
+    pc2.picks("Play now")
+    await h.sounds(pc, "Copper Two")
+    pc2.plays("Copper Two")
+    assert until_true(lambda: pc2.sees("Picked by Bo"), 8), "not said whose it is"
+    h.both_sizes(pc2, "w1-picked-by-bo")
+    await bo.line.send({"leave": {}})
+    pc2.resize(1143, 746)
+    assert until_true(lambda: pc2.says("Someone who left"), 15), "still said to be there"
+    h.both_sizes(pc2, "w1-picked-by-one-who-left")
+    pc2.resize(1143, 746)
+    left, top = pc2.PLACE
+    pc2.cmd("xdotool", "mousemove", str(left + 40), str(top + pc2.size[1] - 64), "click", "1")
+    await asyncio.sleep(2)
+    h.both_sizes(pc2, "w1-now-playing")
+    pc2.resize(1143, 746)
+    pc2.cmd("xdotool", "mousemove", str(left + 40), str(top + pc2.size[1] - 64), "click", "1")
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return "said by name while there, and as someone who left after"
 
 
 class Station:
@@ -1127,7 +1216,7 @@ async def nothing_queued_at_the_host(h):
     await asyncio.to_thread(h.emptied, pc)
     link = await h.starts(pc)
     pc2.joins(link)
-    assert until_true(lambda: pc2.words("Waiting for the first song"), 8), "not said that the first song is waited for"
+    assert until_true(lambda: pc2.sees("Waiting for the first song"), 8), "not said that the first song is waited for"
     pc2.out_of_the_panel()
     pc2.key("space", "play, with nothing there")
     pc2.key("ctrl+Right", "next, with nothing there")
@@ -1179,7 +1268,7 @@ async def signed_out_and_closed(h):
     pc2.resize(1143, 746)
     pc2.door()
     h.picture(pc2, "w1-door-after-a-close")
-    assert not pc2.says("http") and not pc2.says(name) and not pc2.words("You left the Jam"), f"something of the last Jam: {[row[0] for row in pc2.panel()]}"
+    assert not pc2.says("http") and not pc2.says(name) and not pc2.sees("You left the Jam"), f"something of the last Jam: {[row[0] for row in pc2.panel()]}"
     same(held, [], "files that hold the link or the name")
     pc2.joins(link, name)
     assert until_true(lambda: pc.says(name), 8), "the host does not see it"
@@ -1248,7 +1337,7 @@ async def its_own_server_has_jams(h):
     h.both_sizes(pc2, "w1-own-start-page")
     pc2.resize(1143, 746)
     await h.begins()
-    assert not pc2.words("Start a Jam"), "Start a Jam, in one"
+    assert not pc2.sees("Start a Jam"), "Start a Jam, in one"
     h.both_sizes(pc2, "w1-in-with-jams-of-its-own")
     pc2.resize(1143, 746)
     pc2.press("Leave")
@@ -1264,7 +1353,7 @@ async def its_own_server_has_jams(h):
         if pc2.says("Jam link"):
             pc2.fills("Jam link", link)
             pc2.key("Return")
-        assert until_true(lambda: pc2.words("hosting a Jam"), 6), "joined, or nothing said, while hosting"
+        assert until_true(lambda: pc2.sees("hosting a Jam"), 6), "joined, or nothing said, while hosting"
         h.picture(pc2, "w1-join-while-hosting")
     jam_open(h, pc2)
     h.ends(pc2)
