@@ -39,6 +39,10 @@ fn any_view(dice: &mut Dice, n: u64) -> View {
     }
 }
 
+fn playing_with(view: View) -> View {
+    View { state: State::Playing, now: Some(song("Tune")), ..view }
+}
+
 /// `rows`: rows are tapped too, whose jump may be made late. Without, every jump is a Play now's.
 fn any_press(dice: &mut Dice, rows: bool) -> Press {
     let title = dice.one(&TITLES);
@@ -76,6 +80,8 @@ struct Watch {
     /// The last tap that may play a song, and whether only such a one makes a jump.
     tap: Option<Time>,
     taps_only: bool,
+    /// Until then nothing is tapped that may play a song, so a jump that goes is an old one.
+    quiet: Time,
     /// The change that has no answer yet.
     out: Option<u64>,
 }
@@ -83,7 +89,7 @@ struct Watch {
 impl Watch {
     /// Whatever was pressed until now is not to be done late.
     fn away(&mut self, now: Time) {
-        (self.since, self.clear, self.tap) = (now, None, None);
+        (self.since, self.clear, self.tap, self.quiet) = (now, None, None, now + 15_000);
     }
 }
 
@@ -145,11 +151,11 @@ fn check(app: &App, watch: &mut Watch, at: &str) {
 
 #[test]
 fn whatever_happens_in_whatever_order_these_hold() {
-    let (mut steers, mut adds, mut jumps, mut backs) = (0, 0, 0, 0);
+    let (mut steers, mut adds, mut jumps, mut backs, mut played, mut gone) = (0, 0, 0, 0, 0, 0);
     for seed in 1..=200u64 {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut app = App::steering().searched(&TITLES);
-        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None, tap: None, taps_only: seed % 2 == 0, out: None };
+        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None, tap: None, taps_only: seed % 2 == 0, quiet: 0, out: None };
         let (mut n, mut hidden) = (2, false);
         for step in 0..250 {
             let at = format!("seed {seed}, step {step}");
@@ -167,11 +173,19 @@ fn whatever_happens_in_whatever_order_these_hold() {
                 app.told(beat());
             }
             let ready = app.sockets[last].ready;
-            match dice.below(20) {
+            // The worst moment to go away is with a jump on its way.
+            let jumping = watch.out.is_some() && matches!(app.sockets[last].said.iter().rfind(|said| !matches!(said, FromGuest::Beat(_))), Some(FromGuest::Steer(Steer { r#do: Act::Jump(_), .. })));
+            let away = jumping && !hidden && dice.below(3) == 0;
+            gone += usize::from(away && watch.taps_only);
+            match if away { 14 + dice.below(2) } else { dice.below(20) } {
                 0..=6 => {
-                    let press = any_press(&mut dice, !watch.taps_only);
+                    let mut press = any_press(&mut dice, !watch.taps_only);
+                    if watch.taps_only && dice.below(2) == 0 {
+                        press = Press::Choose(handle(dice.one(&TITLES)));
+                    }
                     match press {
                         Press::Clear => watch.clear = Some(app.now),
+                        Press::Choose(_) | Press::Add(_, When::Now) | Press::Own { when: When::Now, .. } if watch.taps_only && app.now < watch.quiet => press = Press::Search,
                         Press::Choose(_) | Press::Add(_, When::Now) | Press::Own { when: When::Now, .. } => watch.tap = Some(app.now),
                         _ => {}
                     }
@@ -179,28 +193,47 @@ fn whatever_happens_in_whatever_order_these_hold() {
                 }
                 7 | 8 if ready == Ready::Open => {
                     n += 1;
-                    let view = any_view(&mut dice, n);
+                    let mut view = any_view(&mut dice, n);
+                    // (Where a Play now is what is looked at, there is mostly a host that lets it be.)
+                    if watch.taps_only && dice.below(8) > 0 {
+                        view = View { steer: true, ..playing_with(view) };
+                    }
                     app.view(view);
                 }
                 9..=13 if ready == Ready::Open => {
                     // What was said last is answered, one way or another.
+                    let mut heard = Vec::new();
                     let back = match app.sockets[last].said.iter().rfind(|said| !matches!(said, FromGuest::Beat(_))) {
+                        // As a host does it: the song stands first in the next state, and then the answer.
+                        Some(FromGuest::Add(add)) if watch.taps_only && add.next && dice.below(4) > 0 => {
+                            n += 1;
+                            let title = TITLES.iter().find(|title| handle(title) == add.handle).unwrap();
+                            let waits = Entry { entry: id(&format!("{title}, {n}")), ..mine(title) };
+                            let before = playing_with(any_view(&mut dice, n));
+                            let rest: Vec<Entry> = before.queue.iter().filter(|entry| entry.title != waits.title).cloned().collect();
+                            heard.push(ToGuest::View(View { steer: true, queue: queue([waits].into_iter().chain(rest)), later: Upto::none(), more: 0, ..before }));
+                            answer(add.n, Outcome::Added)
+                        }
                         Some(FromGuest::Search(it)) if dice.below(4) > 0 => matches(it.n, &TITLES.map(|title| (title, "Band"))),
                         Some(FromGuest::Search(it)) => no(dice.one(&WHYS), Some(it.n)),
+                        // A song is often not to be had at once, which is what makes a jump go again.
+                        Some(FromGuest::Steer(Steer { n, r#do: Act::Jump(_), .. })) if dice.below(2) == 0 => answer(*n, dice.one(&[Outcome::Busy, Outcome::Changed, Outcome::TooFast])),
                         Some(FromGuest::Add(Add { n, .. }) | FromGuest::Withdraw(TakeBack { n, .. }) | FromGuest::Steer(Steer { n, .. })) => answer(*n, if dice.below(3) == 0 { Outcome::Added } else { dice.one(&OUTCOMES) }),
+                        Some(FromGuest::Read(guest::Read { n: Some(n) })) if dice.below(3) > 0 => answer(*n, dice.one(&[Outcome::Busy, Outcome::Changed, Outcome::Done, Outcome::Added])),
                         Some(FromGuest::Read(it)) if dice.below(2) == 0 => no(dice.one(&WHYS), it.n),
                         _ => beat(),
                     };
                     if let ToGuest::Result(Told { n, .. }) | ToGuest::No(No { n: Some(n), .. }) = &back {
                         watch.out.take_if(|out| *out == *n);
                     }
-                    app.told(back);
+                    heard.push(back);
+                    heard.into_iter().for_each(|said| app.told(said));
                 }
-                14 if dice.below(6) == 0 && ready == Ready::Open => {
+                14 if (away || dice.below(6) == 0) && ready == Ready::Open => {
                     app.closed();
                     watch.away(app.now);
                 }
-                15 if hidden || dice.below(3) == 0 => {
+                15 if away || hidden || dice.below(3) == 0 => {
                     hidden = !hidden;
                     if hidden {
                         watch.away(app.now);
@@ -232,6 +265,7 @@ fn whatever_happens_in_whatever_order_these_hold() {
         steers += app.steers().len();
         adds += app.adds().len();
         jumps += app.steers().iter().filter(|steer| matches!(steer.r#do, Act::Jump(_))).count();
+        played += if watch.taps_only { app.steers().iter().filter(|steer| matches!(steer.r#do, Act::Jump(_))).count() } else { 0 };
         backs += app.sockets.len() - 1;
         // And out of it, whatever it was in the middle of, there is nothing left to do.
         app.press(Press::Leave);
@@ -240,5 +274,5 @@ fn whatever_happens_in_whatever_order_these_hold() {
         assert!(app.shown().jam.is_none());
     }
     // It was not all refused at the first step.
-    assert!(steers + adds > 1_200 && jumps > 50 && backs > 300, "{steers} {adds} {jumps} {backs}");
+    assert!(steers + adds > 1_200 && jumps > 50 && backs > 300 && played > 60, "{steers} {adds} {jumps} {backs} {played} {gone}");
 }
