@@ -636,6 +636,11 @@ impl Controller {
         let player = &self.sharing.player;
         let Some((_, revision)) = player.continuing.get().filter(|(active, _)| *active == nonce) else { return };
         player.continuing.set(None);
+        if saved && self.in_a_jam() {
+            // Joined while it was on its way. The own player is not begun under a Jam, and the
+            // offer stays for when it is over.
+            return;
+        }
         if !saved {
             player.dismissed.set(player.dismissed.get().max(revision));
         }
@@ -728,6 +733,29 @@ mod tests {
             .map(|id| Song { id: id.to_string(), ..Default::default() }).collect();
         let refs: Vec<&Song> = songs.iter().collect();
         queue::saved_window(&refs, 1, at, 0, "Glass Walk").unwrap().unwrap()
+    }
+
+    /// JAM-W1: "Continue here" waits for the other device to save its queue. In a Jam joined
+    /// meanwhile that answer begins nothing here, and presses nothing on the host.
+    #[test]
+    fn a_queue_that_comes_over_once_in_a_jam_waits_until_it_is_left() {
+        use crate::controller::jam_guest::tests::{Server, own, song, with_window};
+        for jam in [false, true] {
+            with_window(|ctl| {
+                let mut server = jam.then(|| Server::joined(ctl, true));
+                let (player, nonce) = (&ctl.sharing.player, Nonce::from_bytes([3; 16]));
+                let resolved = ["lantern", "harbour", "meadow"].map(|id| Some(song(id))).to_vec();
+                *player.offer.borrow_mut() = Some(Offer { revision: 9, source: DeviceId::new(4).unwrap(), claimed_at: 1_700_000_000, queue: window(30.0), resolved });
+                let before = own(ctl).0;
+                ctl.shared_queue_continue_started(nonce, 9);
+                ctl.shared_queue_continued(nonce, true);
+                assert_eq!(own(ctl).0, if jam { before.as_str() } else { "harbour meadow" });
+                assert_eq!((player.offer.borrow().is_some(), player.continuing.get().is_some()), (jam, false));
+                if let Some(server) = &mut server {
+                    assert!(server.presses().is_empty() && ctl.in_a_jam(), "a press on the host");
+                }
+            });
+        }
     }
 
     /// LEFT-PLACE: a save says sound only with its place, as core's form has it, and a save made
