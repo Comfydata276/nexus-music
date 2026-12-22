@@ -715,7 +715,7 @@ impl Controller {
     /// and then at most every 30 s while one is there (B1, `Moment::Hearts`). Kept, and every
     /// heart follows it.
     pub(crate) fn hearts_look(self: &Rc<Self>) {
-        let followed = self.link_steering() && !self.ui.global::<ui::Player>().get_track_id().is_empty();
+        let followed = self.link_steering() && !self.in_a_jam() && !self.ui.global::<ui::Player>().get_track_id().is_empty();
         if !followed {
             self.own_lists.hearts_timer.stop();
             return;

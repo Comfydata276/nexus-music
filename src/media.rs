@@ -12,6 +12,7 @@ use crate::controller::{Controller, post};
 use crate::diagnostics::{self, Line, Note};
 use crate::subsonic::Song;
 use nexus_core::link::view::Press;
+use nexus_core::nexus::jam::joined::aims::{Brief, Control};
 
 pub struct MediaKeys {
     controls: MediaControls,
@@ -19,6 +20,35 @@ pub struct MediaKeys {
     reported: f64,
     reported_playing: Option<bool>,
     track_revision: u64,
+    /// The song of the Jam this person is in, while it is the one on the card.
+    jam: Option<(String, String, u64)>,
+}
+
+/// The app's own icon as a file, which is what the card takes. The Jam's small picture is not put
+/// there, and with none at all the card keeps the last song's.
+fn icon_file() -> Option<PathBuf> {
+    static FILE: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        let icon = include_bytes!("../assets/app-icon.png");
+        let path = std::env::temp_dir().join("nexus-music-icon.png");
+        let there = std::fs::read(&path).is_ok_and(|bytes| bytes == icon);
+        (there || std::fs::write(&path, icon).is_ok()).then_some(path)
+    });
+    FILE.clone()
+}
+
+impl MediaKeys {
+    fn tell_playing(&mut self, playing: bool, position: f64) {
+        // (Whatever number it is handed: turning one that is too large into a length
+        // of time stops the app.)
+        let progress = Some(MediaPosition(nexus_core::queue::span(position)));
+        self.reported = position;
+        self.reported_playing = Some(playing);
+        let _ = self.controls.set_playback(if playing {
+            MediaPlayback::Playing { progress }
+        } else {
+            MediaPlayback::Paused { progress }
+        });
+    }
 }
 
 impl Controller {
@@ -45,14 +75,11 @@ impl Controller {
                 MediaControlEvent::Previous => ctl.previous_track(),
                 MediaControlEvent::SetPosition(MediaPosition(at)) => ctl.seek(at.as_secs_f64()),
                 MediaControlEvent::Seek(direction) => {
-                    let now = ctl.media_seek_position();
-                    let step = if direction == SeekDirection::Forward { 10.0 } else { -10.0 };
-                    ctl.seek(now + step);
+                    ctl.media_seek_by(if direction == SeekDirection::Forward { 10.0 } else { -10.0 });
                 }
                 MediaControlEvent::SeekBy(direction, amount) => {
-                    let now = ctl.media_seek_position();
                     let step = amount.as_secs_f64();
-                    ctl.seek(if direction == SeekDirection::Forward { now + step } else { now - step });
+                    ctl.media_seek_by(if direction == SeekDirection::Forward { step } else { -step });
                 }
                 _ => {}
             });
@@ -60,8 +87,14 @@ impl Controller {
         if attached.is_err() {
             return false;
         }
-        *self.media.borrow_mut() = Some(MediaKeys { controls, reported: 0.0, reported_playing: None, track_revision: 0 });
+        *self.media.borrow_mut() = Some(MediaKeys { controls, reported: 0.0, reported_playing: None, track_revision: 0, jam: None });
         true
+    }
+
+    fn media_seek_by(self: &Rc<Self>, seconds: f64) {
+        if !self.guest_takes(Control::SeekBy { ms: (seconds * 1_000.0) as i64 }) {
+            self.seek(self.media_seek_position() + seconds);
+        }
     }
 
     fn media_seek_position(&self) -> f64 {
@@ -94,8 +127,57 @@ impl Controller {
         }
     }
 
-    pub fn media_track(self: &Rc<Self>, song: Option<&Song>) {
+    /// The Jam's song and whether it plays, as a followed device's are: with this PC's own paused
+    /// song there the play key would only ever say Play. Told again only when something of it is
+    /// another, or the place is five seconds out.
+    pub(crate) fn media_jam(self: &Rc<Self>, brief: &Brief, position: f64) {
         if !self.media_ready() {
+            return;
+        }
+        let mut media = self.media.borrow_mut();
+        let Some(media) = media.as_mut() else { return };
+        let song = (brief.title.clone(), brief.artist.clone(), brief.duration_ms);
+        if media.jam.as_ref() != Some(&song) {
+            // (A cover still being fetched for this PC's own song is for a card that has gone.)
+            media.track_revision = media.track_revision.wrapping_add(1);
+            media.reported_playing = None;
+            let of = |cover| MediaMetadata {
+                title: Some(&brief.title), artist: Some(&brief.artist), album: Some(""), cover_url: cover,
+                duration: (brief.duration_ms > 0).then(|| Duration::from_millis(brief.duration_ms)),
+            };
+            let icon = icon_file().map(|path| format!("file://{}", path.display()));
+            // (With a picture it cannot open it would tell nothing at all.)
+            if media.controls.set_metadata(of(icon.as_deref())).is_err() {
+                let _ = media.controls.set_metadata(of(None));
+            }
+            media.jam = Some(song);
+        }
+        if media.reported_playing != Some(brief.playing) || (position - media.reported).abs() >= 5.0 {
+            media.tell_playing(brief.playing, position);
+        }
+    }
+
+    /// Out of the Jam: the card is this PC's song's again, or the followed device's.
+    pub(crate) fn media_jam_over(self: &Rc<Self>) {
+        let was = self.media.borrow_mut().as_mut().is_some_and(|media| media.jam.take().is_some());
+        if !was {
+            return;
+        }
+        if self.link_steering() {
+            // (Whether it plays comes with the next look at that device, which is soon.)
+            let song = self.link_song(-1);
+            return self.media_track(song.as_ref());
+        }
+        let (song, playing, position) = {
+            let pb = self.playback.borrow();
+            (pb.current().cloned(), pb.playing, pb.position)
+        };
+        self.media_track(song.as_ref());
+        self.media_playing(playing, position);
+    }
+
+    pub fn media_track(self: &Rc<Self>, song: Option<&Song>) {
+        if self.in_a_jam() || !self.media_ready() {
             return;
         }
         let revision = {
@@ -149,23 +231,14 @@ impl Controller {
         } else {
             self.playback.borrow().current().is_some()
         };
-        if !has_track || !self.media_ready() {
+        if self.in_a_jam() || !has_track || !self.media_ready() {
             return;
         }
         if let Some(media) = self.media.borrow_mut().as_mut() {
             if steering && media.reported_playing == Some(playing) && (position - media.reported).abs() < 5.0 {
                 return;
             }
-            // (Whatever number it is handed: turning one that is too large into a length
-            // of time stops the app.)
-            let progress = Some(MediaPosition(nexus_core::queue::span(position)));
-            media.reported = position;
-            media.reported_playing = Some(playing);
-            let _ = media.controls.set_playback(if playing {
-                MediaPlayback::Playing { progress }
-            } else {
-                MediaPlayback::Paused { progress }
-            });
+            media.tell_playing(playing, position);
         }
     }
 

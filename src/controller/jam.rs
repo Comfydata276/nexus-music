@@ -229,6 +229,9 @@ impl Controller {
     }
 
     fn jam_start(self: &Rc<Self>) {
+        if let Some(not) = self.guest_keeps_from_hosting() {
+            return self.toast_note(not);
+        }
         self.jam_look();
         if crate::jam::is_on() || self.jam_blocked().is_some() {
             return;

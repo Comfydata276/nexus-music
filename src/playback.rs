@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
+use nexus_core::nexus::jam::joined::aims::{self, Control};
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
 use nexus_core::queue_keys::{Stands, row_of, stands};
 
@@ -662,6 +663,16 @@ impl Controller {
             Some(from) => (from.key, vec![None; songs.len()], Vec::new()),
             None => (String::new(), vec![None; songs.len()], Vec::new()),
         };
+        if self.in_a_jam() {
+            let (all, context, from) = (songs.clone(), context.to_owned(), from.clone());
+            let played_from = (!source.is_empty()).then(|| PlayFrom { key: source.clone(), rows: origins.iter().flatten().copied().collect(), list: source_list.clone() });
+            if self.guest_plays(&songs, start, any_start, move |ctl| {
+                ctl.play_from.replace(played_from);
+                ctl.play_songs_from_origin(all, start, &context, any_start, from);
+            }) {
+                return;
+            }
+        }
         let selected = if any_start && self.link_controls_remote() && self.ui.global::<ui::Player>().get_shuffle() && !songs.is_empty() {
             fastrand::usize(..songs.len())
         } else {
@@ -745,7 +756,9 @@ impl Controller {
         if self.playback.borrow().current().is_none() || self.is_offline() {
             return self.play_songs(vec![song], 0, "", false);
         }
-        if self.link_play(std::slice::from_ref(&song), 0, "", None) {
+        if self.guest_takes(Control::Song(aims::Song { title: &song.title, artist: song.artist_label() }))
+            || self.link_play(std::slice::from_ref(&song), 0, "", None)
+        {
             return;
         }
         let _way = self.way_in(Who::Here, What::Playing);
@@ -1157,6 +1170,9 @@ impl Controller {
     /// Likes or unlikes the song that's playing. Used by the taskbar's like button.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn toggle_current_star(self: &Rc<Self>) {
+        if self.guest_takes(Control::NotInAJam) {
+            return;
+        }
         let song = if self.link_steering() { self.link_song(-1) } else { self.playback.borrow().current().cloned() };
         if let Some(song) = song {
             self.toggle_song_star(&song);
@@ -1579,6 +1595,9 @@ impl Controller {
     }
 
     fn clear_upcoming(self: &Rc<Self>, queued: bool, keyboard: bool) {
+        if self.guest_takes(Control::NotInAJam) {
+            return;
+        }
         if !self.routes_clear_to_host() && !self.link_steering() {
             if !self.link_press(LinkPress::Clear(queued)) {
                 self.clear_upcoming_here(queued, true, keyboard);
@@ -2087,6 +2106,7 @@ impl Controller {
         self.notice_stall(position);
         self.link_tick();
         self.jam_tick();
+        self.guest_tick();
         let Some((token, seconds)) = position else { return };
         let lookahead;
         let (arm, submit, checkpoint) = {
@@ -2191,7 +2211,10 @@ impl Controller {
         let context = format!("{} radio", song.title);
         let from = journal::search_origin(search);
         self.play_songs_from_origin(vec![song], 0, &context, false, from);
-        self.load_autoplay();
+        // (In a Jam it was for that: this PC's own queue is not added to.)
+        if !self.in_a_jam() {
+            self.load_autoplay();
+        }
     }
 
     /// Extends the queue with music like its last song. Safe to call repeatedly.
@@ -3285,6 +3308,9 @@ impl Controller {
         });
         player.on_seek_by(|seconds| {
             with(|ctl| {
+                if ctl.guest_takes(Control::SeekBy { ms: (seconds * 1_000.0) as i64 }) {
+                    return;
+                }
                 // C58 V2: in the window a seek takes no press, as the seek bar.
                 if ctl.link_window() {
                     return;
@@ -3359,12 +3385,16 @@ impl Controller {
             with(|ctl| ctl.clear_upcoming(queued, keyboard));
         });
         player.on_continue_here(|| {
-            with(|ctl| ctl.continue_here());
+            with(|ctl| {
+                if !ctl.guest_takes_or(Control::List, |ctl| ctl.continue_here()) {
+                    ctl.continue_here();
+                }
+            });
         });
         player.on_save_queue(|| {
             with(|ctl| {
                 // What's playing and everything after it, in the order it will play.
-                if ctl.link_steering() {
+                if ctl.guest_takes(Control::NotInAJam) || ctl.link_steering() {
                     return;
                 }
                 let songs: Vec<Song> = {
@@ -3442,8 +3472,11 @@ impl Controller {
             let pb = self.playback.borrow();
             let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
             // Play buttons for the list the queue came from pause and resume it.
-            let remote = self.link_steering();
-            let source = if remote {
+            let jam = self.in_a_jam();
+            let remote = self.link_steering() && !jam;
+            let source = if jam {
+                String::new()
+            } else if remote {
                 self.link_source_key().unwrap_or_default()
             } else if pb.current().is_some() {
                 pb.link_source.as_ref().map_or_else(|| pb.source.clone(), SourceList::route_key)
@@ -3520,6 +3553,10 @@ impl Controller {
 
     /// Whether the queue was started from the list with this route key.
     pub fn is_playing_from(&self, key: &str) -> bool {
+        // A Jam plays from no list of this person's.
+        if self.in_a_jam() {
+            return false;
+        }
         if self.link_steering() {
             return self.link_source_key().as_deref() == Some(key);
         }
@@ -3533,7 +3570,8 @@ impl Controller {
     pub fn play_page(self: &Rc<Self>, playing: bool) {
         // If this page's list is what's playing, the button pauses and resumes it.
         let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
-        if self.link_controls_list(&key, playing) {
+        // (In a Jam no page is the one that plays: a Pause here is of one drawn before it.)
+        if self.in_a_jam() && !playing || self.link_controls_list(&key, playing) {
             return;
         }
         if !playing || self.is_playing_from(&key) {

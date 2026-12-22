@@ -23,7 +23,7 @@ use nexus_core::link::{
     words::{self, Here},
 };
 use nexus_core::nexus::{
-    jam::host::{Seat, ends::Event as JamEvent},
+    jam::{host::{Seat, ends::Event as JamEvent}, joined::aims::Control},
     account::{DeviceId, DeviceKind},
     client::{ConnectReason, ConnectShows, DeviceRow, HostLineEffect, LineEffect, LineEvent},
     line::{Act, Nonce, PlaceList},
@@ -409,6 +409,9 @@ fn authorized(peer: LivePeer, now_ms: u64) -> bool {
 thread_local! {
     /// Tests: the one device taken to be on the line, in place of the sign-in's line.
     static TEST_LINE_PEER: Cell<Option<LivePeer>> = const { Cell::new(None) };
+    /// How many presses were made into commands for another device, and how many commands were
+    /// sent (a look at one is none).
+    static TEST_SENT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -679,7 +682,13 @@ impl Controller {
         }
         for effect in effects {
             match effect {
-                LiveEffect::Send { line, peer, until_ms } => crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms }),
+                LiveEffect::Send { line, peer, until_ms } => {
+                    #[cfg(test)]
+                    if peer.kind == nexus_core::nexus::line::PeerKind::Ask && !String::from_utf8_lossy(peer.payload.bytes()).contains(r#""t":"look""#) {
+                        TEST_SENT.set(TEST_SENT.get() + 1);
+                    }
+                    crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms });
+                }
                 LiveEffect::Work { id, command: Command::Add { ids, .. } } => self.link_find(id, ids, Find::Add),
                 LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
@@ -784,6 +793,20 @@ impl Controller {
     }
 }
 
+/// What a press for a player is, where the player is a Jam's. The own queue's rows are not its.
+fn guest_control(press: &Press) -> Control<'static> {
+    match *press {
+        Press::Toggle => Control::Toggle,
+        Press::Play(on) => Control::Play(on),
+        Press::Next => Control::Next,
+        Press::Previous => Control::Previous,
+        Press::Seek(to) => Control::Seek { to_ms: (to.max(0.0) * 1_000.0) as u64 },
+        Press::Shuffle => Control::Shuffle,
+        Press::Repeat => Control::Repeat,
+        Press::Volume(_) | Press::Remove(_) | Press::Jump(_) | Press::Move(..) | Press::Clear(_) => Control::NotInAJam,
+    }
+}
+
 impl Controller {
     pub(crate) fn link_steering(&self) -> bool {
         self.link.steering.get()
@@ -868,6 +891,9 @@ impl Controller {
     }
 
     fn link_press_from(self: &Rc<Self>, press: Press, slider: bool) -> bool {
+        if self.guest_takes(guest_control(&press)) {
+            return true;
+        }
         if one_host() {
             return self.link_host_press(press, slider);
         }
@@ -885,6 +911,8 @@ impl Controller {
     }
 
     fn link_press_view_from(self: &Rc<Self>, view: Option<&RemoteView>, press: Press, slider: bool) {
+        #[cfg(test)]
+        TEST_SENT.set(TEST_SENT.get() + 1);
         // A seek pressed here: the bar's clock stands at the place asked for, for that seek
         // only; any other press lets it go (core's `WindowClock`).
         let remember_slider = |device: &LiveDevice, nonce, now_ms| {
@@ -934,6 +962,9 @@ impl Controller {
     }
 
     pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
+        if self.guest_takes(Control::NotInAJam) {
+            return true;
+        }
         let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
         let goes = one_host().then(|| self.link_host_goes(Pressed::Transport));
         match menu_remove(goes, self.link_controls_remote()) {
@@ -1003,6 +1034,9 @@ impl Controller {
     /// on the newest state, as a volume change is (C58 V2): its level now is the newest target
     /// or the level it applied, not the Full's, so it is carried out in the window too.
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
+        if self.guest_takes(Control::NotInAJam) {
+            return true;
+        }
         if one_host() {
             match self.link_host_goes(Pressed::Transport) {
                 Goes::Here => return false,
@@ -1076,6 +1110,9 @@ impl Controller {
     }
 
     pub(crate) fn link_change_volume(self: &Rc<Self>, delta: f32) -> bool {
+        if self.guest_takes(Control::NotInAJam) {
+            return true;
+        }
         if one_host() {
             match self.link_host_goes(Pressed::Transport) {
                 Goes::Here => return false,
@@ -1100,6 +1137,9 @@ impl Controller {
     }
 
     pub(crate) fn link_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
+        if self.guest_adds(songs, next) {
+            return true;
+        }
         if one_host() {
             return self.link_host_add(songs, next);
         }
@@ -1108,6 +1148,8 @@ impl Controller {
         if !self.link_route_press() {
             return false;
         }
+        #[cfg(test)]
+        TEST_SENT.set(TEST_SENT.get() + 1);
         let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
@@ -1202,6 +1244,7 @@ impl Controller {
     }
 
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
+        let in_a_jam = self.in_a_jam();
         // Another device chosen: what was said of the last choice is past.
         self.clear_host_press_notice();
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
@@ -1222,7 +1265,7 @@ impl Controller {
                 return;
             }
             self.link_host_route(Pressed::Transport);
-            return self.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(peer, false, nonce, turn));
+            return self.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(peer, in_a_jam, nonce, turn));
         }
         self.link_clock_pressed();
         self.link_turn(|device, turn| {
@@ -1230,7 +1273,7 @@ impl Controller {
             if pause {
                 device.pause_row(peer, nonce, turn)
             } else {
-                device.choose(peer, false, nonce, turn)
+                device.choose(peer, in_a_jam, nonce, turn)
             }
         });
     }
@@ -1273,6 +1316,7 @@ impl Controller {
         let account = crate::nexus::link_account();
         let generation = account.map(|(scope, _)| scope.generation);
         self.jam_account(generation);
+        self.guest_account(generation);
         if self.link.account.replace(generation) != generation {
             // One account's stop never fences another's saves (round-2 review LATER 4).
             let fenced = self.link.host.fence.get().is_some();
@@ -1589,7 +1633,7 @@ impl Controller {
 
     /// A page or card's transport follows the exact list it painted, including its peer.
     pub(crate) fn link_controls_list(self: &Rc<Self>, key: &str, playing: bool) -> bool {
-        if !self.link_steering() {
+        if !self.link_steering() || self.in_a_jam() {
             return false;
         }
         let shown = self.link.shown_list.borrow();
@@ -4844,6 +4888,78 @@ mod tests {
         });
     }
 
+    fn followed_presses<'a>(ctl: &'a Rc<Controller>, song: &'a Song) -> [(&'static str, Box<dyn Fn() + 'a>); 8] {
+        [
+            ("Play / Pause", Box::new(|| ctl.toggle_play())), ("Next", Box::new(|| ctl.next_track())), ("Previous", Box::new(|| ctl.previous_track())),
+            ("Seek", Box::new(|| ctl.seek(30.0))), ("Volume", Box::new(|| ctl.set_volume(0.3))), ("Louder", Box::new(|| { ctl.link_change_volume(0.05); })),
+            ("Mute", Box::new(|| { ctl.link_mute(); })), ("Add to queue", Box::new(|| ctl.enqueue(vec![song.clone()], false))),
+        ]
+    }
+
+    /// JAM-W1: a device was followed when a Jam was joined. Nothing pressed in the Jam reaches
+    /// it, it cannot be moved to, and it is never painted over the Jam, though it goes on being
+    /// looked at; and when the Jam is left it is followed as before, and takes a press as before.
+    #[test]
+    fn a_followed_device_is_left_alone_in_a_jam_and_is_there_after_it() {
+        use crate::controller::jam_guest::tests::Server;
+        let song = Song { id: "porch".into(), title: "Porch".into(), artist: "Fern".into(), ..Song::default() };
+        // With no Jam each of them is the device's.
+        for at in 0..8 {
+            // (A thread has one window for good.)
+            let alone = || with_player_window(|ctl| {
+                let rig = C50Window::named(ctl, false, "Hallway Speaker");
+                TEST_LINE_PEER.set(Some(rig.peer));
+                rig.read(Want::Full, 3, 150);
+                rig.paint(150);
+                TEST_SENT.set(0);
+                let (name, press) = &followed_presses(ctl, &song)[at];
+                press();
+                assert!(TEST_SENT.get() > 0, "{name} does not reach the device without a Jam");
+                TEST_LINE_PEER.set(None);
+            });
+            std::thread::scope(|threads| threads.spawn(alone).join().unwrap());
+        }
+        with_player_window(|ctl| {
+            let stage = crate::jam_guest::stage::set();
+            ctl.wire_guest();
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.read(Want::Full, 3, 150);
+            rig.paint(150);
+            let key = ctl.link.rows.borrow().iter().find(|(_, peer)| *peer == rig.peer).map(|(key, _)| key.clone()).expect("the device's row");
+            let player = ctl.ui.global::<ui::Player>();
+            let shows = || (player.get_track().title.to_string(), player.get_playing(), ctl.ui.global::<ui::Linked>().get_steering().to_string());
+            let before = shows();
+            assert_eq!(before.0, "North Arcade");
+
+            let mut server = Server::joined(ctl, true);
+            crate::controller::jam_guest::tests::SOUNDS.set(Some(false));
+            assert_eq!(ctl.ui.get_named(), "Tune - Band");
+            TEST_SENT.set(0);
+            for (name, press) in followed_presses(ctl, &song) {
+                press();
+                server.hears(500);
+                rig.paint(200);
+                assert_eq!(TEST_SENT.get(), 0, "{name} reached the device");
+                assert!(ctl.in_a_jam() && ctl.link_steering(), "{name}");
+                assert_eq!(ctl.ui.get_named(), "Tune - Band", "{name}");
+            }
+            ctl.link_choose(&key, false);
+            assert_eq!(TEST_SENT.get(), 0, "it was moved to");
+            assert!(ctl.ui.global::<ui::Toast>().get_text().contains(words::IN_A_JAM), "{}", ctl.ui.global::<ui::Toast>().get_text());
+
+            ctl.guest_press(nexus_core::nexus::jam::joined::shown::Press::Leave);
+            rig.paint(210);
+            assert_eq!(shows(), before);
+            assert_eq!(ctl.ui.get_named(), "North Arcade - Pine Atlas");
+            ctl.toggle_play();
+            assert!(TEST_SENT.get() > 0, "a press is its again");
+            crate::controller::jam_guest::tests::SOUNDS.set(None);
+            TEST_LINE_PEER.set(None);
+            drop(stage);
+        });
+    }
+
     /// C58c N18, one-host mode: Play song, Add to queue, Play here and Play there each end a
     /// seek's place on the clock (`link_user_host_press`, which all four go through).
     #[test]
@@ -6043,7 +6159,8 @@ impl Controller {
     /// closes. True when it is worth waiting for that (`link_host_leave_wait`). Nothing to wait
     /// for with no line (Offline, signed out, switch off). Safe twice.
     #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
-    pub(crate) fn link_host_leave_word(&self) -> bool {
+    pub(crate) fn link_host_leave_word(self: &Rc<Self>) -> bool {
+        self.guest_goes();
         crate::jam::happened(JamEvent::Quit);
         self.link_host_leave_start()
     }
@@ -6079,6 +6196,9 @@ impl Controller {
     /// are hidden for a quit, and `then` runs once the line has closed, or after [`LEAVE_MS`].
     /// Off, or with no live line: `then` at once. Asked again while one is under way: nothing.
     pub(crate) fn link_host_leave_then(self: &Rc<Self>, hide_windows: bool, then: impl FnOnce(&Rc<Controller>) + 'static) {
+        if hide_windows {
+            self.guest_goes();
+        }
         if !one_host() {
             return then(self);
         }

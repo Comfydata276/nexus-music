@@ -81,6 +81,8 @@ export global Guest {
     in property <float> duration;
     // Rises with the song: a seek held through that is not made.
     in property <int> seek-revision;
+    // The seek bar is held.
+    in-out property <bool> seeking;
     in property <int> can-play;
     in property <bool> sounding;
     in property <int> can-skip;

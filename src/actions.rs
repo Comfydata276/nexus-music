@@ -123,7 +123,7 @@ mod confirmation_tests {
 }
 
 impl Controller {
-    fn entry(&self, id: &str, label: &str, icon: slint::Image) -> ui::MenuEntry {
+    pub(crate) fn entry(&self, id: &str, label: &str, icon: slint::Image) -> ui::MenuEntry {
         ui::MenuEntry {
             id: id.into(),
             label: label.into(),
@@ -176,7 +176,7 @@ impl Controller {
         }
     }
 
-    fn close_menu(&self) {
+    pub(crate) fn close_menu(&self) {
         self.ui.global::<ui::Menu>().set_open(false);
     }
 
@@ -475,6 +475,10 @@ impl Controller {
 
     /// `index` is the row in the queue panel, or -1 for the track that's playing.
     pub fn open_queue_menu(self: &Rc<Self>, index: i32, x: f32, y: f32) {
+        // (The own queue, or a followed device's: neither is shown in a Jam.)
+        if self.in_a_jam() {
+            return;
+        }
         let (song, opened_on) = if self.link_steering() {
             (self.link_song(index), None)
         } else {
@@ -815,6 +819,9 @@ impl Controller {
                 return self.navigate(Route::Downloads);
             }
             _ => {}
+        }
+        if self.guest_menu(id) {
+            return;
         }
         if let Some(artist) = id.strip_prefix("go-artist:") {
             self.close_menu();
@@ -1843,7 +1850,7 @@ impl Controller {
             ui::CardKind::Mix => format!("mix:{id}"),
             _ => String::new(),
         };
-        if self.link_controls_list(&key, playing) {
+        if self.in_a_jam() && !playing || self.link_controls_list(&key, playing) {
             return;
         }
         if !playing || self.is_playing_from(&key) {
@@ -1879,6 +1886,8 @@ impl Controller {
             _ => None,
         };
         let choice = self.link_choice();
+        // One song from its menu is that song, and not a list with one in it (a Jam knows them apart).
+        let whole = !matches!(target, Target::Song { .. });
         self.with_songs_or(
             target,
             move |ctl, all| {
@@ -1893,7 +1902,7 @@ impl Controller {
                 let songs: Vec<Song> = rows.iter().filter_map(|&row| all.get(row).cloned()).collect();
                 let list = all.iter().map(|song| song.id.clone()).collect();
                 ctl.play_from.replace(source.map(|key| crate::playback::PlayFrom { key, rows, list }));
-                ctl.play_songs(songs, 0, &name, true)
+                ctl.play_songs(songs, 0, &name, whole)
             },
             move |ctl| { ctl.link_choice_done(choice); },
         );

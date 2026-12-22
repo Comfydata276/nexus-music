@@ -26,6 +26,7 @@ mod habits;
 mod december;
 pub(crate) mod lyric_search;
 pub(crate) mod jam;
+pub(crate) mod jam_guest;
 pub(crate) mod likes;
 pub(crate) mod own_lists;
 
@@ -562,6 +563,8 @@ struct TrayState {
     shown: bool,
     playing: bool,
     has_track: bool,
+    /// Its buttons do something: not for a song of a Jam whose host alone chooses what plays.
+    can_press: bool,
     starred: bool,
     /// The song's like is known by its id (C58: not in the window for a song known only by
     /// its title and artist); else the taskbar's like button is blank and takes no press.
@@ -688,6 +691,7 @@ pub struct Controller {
     own_lists: own_lists::OwnLists,
     likes: likes::LikeLedger,
     pub(crate) jam: jam::JamSide,
+    guest: jam_guest::GuestSide,
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
@@ -946,6 +950,7 @@ impl Controller {
             prefetching: RefCell::default(),
             own_lists: own_lists::OwnLists::default(),
             jam: Default::default(),
+            guest: Default::default(),
             likes: likes::LikeLedger::default(),
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
@@ -1735,7 +1740,7 @@ impl Controller {
     /// Update both transport buttons on the turn that paints local or linked playback.
     pub(crate) fn show_playing(&self, playing: bool) {
         self.ui.global::<ui::Player>().set_playing(playing);
-        if let Some(mini) = self.mini.borrow().as_ref() {
+        if let Some(mini) = self.mini.borrow().as_ref().filter(|_| !self.in_a_jam()) {
             mini.set_playing(playing);
         }
     }
@@ -1745,6 +1750,10 @@ impl Controller {
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
         let linked = self.ui.global::<ui::Linked>();
+        mini.set_can_press(self.guest_brief().is_none_or(|jam| jam.steers));
+        if self.guest_mini_line(mini) {
+            return;
+        }
         let following = self.link_steering();
         mini.set_steering(if following { linked.get_steering() } else { "".into() });
         mini.set_awaiting_full(following && linked.get_awaiting_full());
@@ -1767,6 +1776,9 @@ impl Controller {
         }
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
+        if self.guest_mini(mini) {
+            return;
+        }
         if !self.link_steering() {
             mini.set_can_like(true);
         }
@@ -1830,14 +1842,28 @@ impl Controller {
             let player = self.ui.global::<ui::Player>();
             let track = player.get_track();
             let has_track = player.get_has_track();
-            let state = TrayState {
+            let own = || TrayState {
                 shown: self.settings.borrow().close_to_tray,
                 playing: self.link_tray_playing().unwrap_or_else(|| player.get_playing()),
                 has_track,
+                can_press: has_track,
                 starred: track.starred,
                 can_like: !self.link_steering() || self.ui.global::<ui::Linked>().get_like_known(),
-                title: if has_track { track.title } else { "".into() },
-                artist: if has_track { track.artist } else { "".into() },
+                title: if has_track { track.title.clone() } else { "".into() },
+                artist: if has_track { track.artist.clone() } else { "".into() },
+            };
+            let state = match self.guest_brief() {
+                None => own(),
+                Some(jam) => TrayState {
+                    shown: self.settings.borrow().close_to_tray,
+                    playing: jam.playing,
+                    has_track: true,
+                    can_press: jam.steers,
+                    starred: false,
+                    can_like: false,
+                    title: jam.title.into(),
+                    artist: jam.artist.into(),
+                },
             };
             if self.tray_state.borrow().as_ref() == Some(&state) {
                 return;
@@ -1847,11 +1873,11 @@ impl Controller {
             self.tray_updates.set(self.tray_updates.get() + 1);
             #[cfg(windows)]
             {
-                crate::taskbar::update(state.playing, state.has_track, state.starred, state.can_like);
+                crate::taskbar::update(state.playing, state.can_press, state.starred, state.can_like);
                 if let Some(tray) = self.tray.borrow().as_ref() {
                     tray.set_shown(state.shown);
                     tray.set_playing(state.playing);
-                    tray.set_has_track(state.has_track);
+                    tray.set_has_track(state.can_press);
                     tray.set_now(if state.has_track {
                         format!("{} - {}", state.title, state.artist).into()
                     } else {
@@ -4220,6 +4246,7 @@ impl Controller {
         if on {
             // Said, and written, while there is still a line to say it on.
             self.jam_goes_offline();
+            self.guest_goes();
         }
         crate::nexus::offline_is(on);
         if changed && on {
@@ -6117,6 +6144,7 @@ impl Controller {
         if crate::link::one_host() {
             self.wire_jam();
         }
+        self.wire_guest();
         self.wire_actions();
     }
 

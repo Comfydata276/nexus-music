@@ -880,6 +880,7 @@ export component GuestBar inherits Rectangle {
                         enabled: Guest.can-seek == 2;
                         label: "Seek";
                         gesture-revision: Guest.seek-revision;
+                        changed dragging => { Guest.seeking = self.dragging; }
                         released(value) => { Guest.seek(value * Guest.duration); }
                     }
                     Text {
