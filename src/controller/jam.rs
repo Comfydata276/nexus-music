@@ -695,6 +695,7 @@ mod tests {
 
     use crate::jam::stage::{self, LINE, pass};
     use crate::subsonic::Song;
+    use nexus_core::nexus::jam::joined::aims::Asked;
     use nexus_core::nexus::jam::Upto;
     use nexus_core::nexus::jam::app::{
         self, AddSong, Apply, Change, FromHost, HostView, Mode, MoveTo, OnEntry, OnSong, Person, Playing, Prepared, RepeatTo, Search, SeekTo, Started, Switch, ToHost, Withdraw,
