@@ -1827,18 +1827,22 @@ impl Controller {
                 if !ctl.link_choice_done(choice) {
                     return;
                 }
-                let similar = result.unwrap_or_default();
-                if similar.is_empty() {
-                    ctl.toast("No similar songs found. Radio needs Last.fm set up in Navidrome.");
-                    return;
-                }
-                let context = format!("{} radio", seed.title);
-                let mut songs = vec![seed.clone()];
-                songs.extend(similar.into_iter().filter(|s| s.id != seed.id));
-                let origin = crate::journal::radio_origin(&seed.id);
-                ctl.play_songs_from_origin(songs, 0, &context, false, origin);
+                ctl.play_radio_of(seed, result.unwrap_or_default());
             },
         );
+    }
+
+    /// `seed`, and then the songs like it.
+    pub(crate) fn play_radio_of(self: &Rc<Self>, seed: Song, similar: Vec<Song>) {
+        if similar.is_empty() {
+            self.toast("No similar songs found. Radio needs Last.fm set up in Navidrome.");
+            return;
+        }
+        let context = format!("{} radio", seed.title);
+        let origin = crate::journal::radio_origin(&seed.id);
+        let mut songs = vec![seed];
+        songs.extend(similar.into_iter().filter(|song| song.id != songs[0].id).collect::<Vec<_>>());
+        self.play_songs_from_origin(songs, 0, &context, false, origin);
     }
 
     pub fn play_card(self: &Rc<Self>, card: &ui::Card, playing: bool) {

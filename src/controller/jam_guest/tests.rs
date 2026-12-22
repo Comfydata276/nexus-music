@@ -411,6 +411,62 @@ fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
     });
 }
 
+/// Two things of a page that are not one song: neither is ever done to the host's music.
+#[test]
+fn a_radio_asks_to_leave_and_sends_the_jam_nothing() {
+    with_window(|ctl| {
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let before = own(ctl);
+        ctl.play_radio_of(song("D"), ["E", "F"].map(song).to_vec());
+        assert_eq!(server.presses(), Vec::<String>::new());
+        assert!(asked(ctl));
+        ctl.dismiss_prompt();
+        assert_eq!((server.presses(), own(ctl), ctl.in_a_jam()), (vec![], before, true));
+        ctl.play_radio_of(song("D"), ["E", "F"].map(song).to_vec());
+        ctl.prompt_confirmed("");
+        assert!(server.is_let_go());
+        assert_eq!(own(ctl), ("D E F".into(), true));
+    });
+}
+
+#[test]
+fn a_pages_shuffle_is_this_pcs_even_when_its_list_is_the_paused_one() {
+    for steer in [true, false] {
+        with_window(|ctl| {
+            ctl.navigate(crate::controller::Route::Album("x".into()));
+            ctl.playback.borrow_mut().source = "album:x".into();
+            let mut server = Server::joined(ctl, steer);
+            SOUNDS.set(Some(false));
+            for on in [true, false] {
+                forget_toast(ctl);
+                ctl.toggle_page_shuffle();
+                assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], ""), "steering {steer}");
+                assert_eq!((ctl.playback.borrow().shuffle, ctl.ui.global::<ui::View>().get_shuffle()), (on, on), "steering {steer}");
+                assert!(ctl.in_a_jam() && own(ctl).0.starts_with('B') && !own(ctl).1);
+            }
+        });
+    }
+}
+
+/// A song found and played is the one song: its radio does not fill this PC's own queue.
+#[test]
+fn a_song_that_brings_its_radio_is_only_itself_in_a_jam() {
+    with_window(|ctl| {
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let before = own(ctl);
+        ctl.play_radio(song("D"), "title");
+        assert_eq!(server.presses(), ["search Title D Made up"]);
+        assert_eq!(own(ctl), before);
+        assert!(!ctl.playback.borrow().autoplay_loading, "songs like the own queue's last were asked for");
+        ctl.guest_press(Press::Leave);
+        server.hears(500);
+        ctl.play_radio(song("D"), "title");
+        assert!(ctl.playback.borrow().autoplay_loading, "as ever outside one");
+    });
+}
+
 #[test]
 fn no_page_is_the_one_that_plays_while_in_a_jam() {
     with_window(|ctl| {

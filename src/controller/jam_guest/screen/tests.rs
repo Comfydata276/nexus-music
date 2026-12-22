@@ -1,14 +1,14 @@
 //! The Jam's screens as a person has them: what is in sight at the sizes a laptop has, and what a
 //! click on it tells the Jam's server.
 
-use super::super::tests::{LINK, SOUNDS, Server, entry, forget_toast, own, signed_in, song, toast, with_window};
+use super::super::tests::{LINK, SOUNDS, Server, entry, forget_toast, id, own, signed_in, song, toast, with_window};
 use super::*;
 use nexus_core::nexus::jam::{Upto, app};
 use nexus_core::nexus::jam::guest::{Closing, Matches, Now, Over, State, ToGuest};
 use nexus_core::nexus::jam::joined::Heard;
 use nexus_core::nexus::jam::text::Shown as Text;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, LogicalRect, SimpleText, WindowInner};
+use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ComplexText, ItemRc, LogicalRect, SimpleText, WindowInner};
 use slint::{LogicalPosition, LogicalSize};
 
 use crate::jam_guest::stage;
@@ -111,6 +111,40 @@ impl<'a> Screens<'a> {
         let all = self.says();
         let middle = all.iter().rfind(|said| said.text == text).unwrap_or_else(|| panic!("no {text:?} in sight")).seen.center();
         LogicalPosition::new(middle.x, middle.y)
+    }
+
+    /// Where the button is that a screen reader calls this; None: it is not there.
+    fn button(&self, label: &str) -> Option<LogicalPosition> {
+        fn look(item: &ItemRc, label: &str) -> Option<LogicalPosition> {
+            if !item.is_visible() {
+                return None;
+            }
+            if item.accessible_string_property(AccessibleStringProperty::Label).is_some_and(|name| name == label) && item.geometry().size.width > 0.0 {
+                let own = item.geometry();
+                let at = LogicalRect::new(item.map_to_window(own.origin), own.size).center();
+                return Some(LogicalPosition::new(at.x, at.y));
+            }
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(found) = look(&at, label) {
+                    return Some(found);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        self.settle();
+        look(&WindowInner::from_pub(self.ctl.ui.window()).window_item_rc().unwrap(), label)
+    }
+
+    fn press_twice(&self, text: &str) {
+        let at = self.at(text);
+        self.press(at, PointerEventButton::Left);
+        self.press(at, PointerEventButton::Left);
+    }
+
+    fn click_button(&self, label: &str) {
+        self.press(self.button(label).unwrap_or_else(|| panic!("no button {label:?}")), PointerEventButton::Left);
     }
 
     fn key(&self, text: impl Into<SharedString>) {
@@ -226,7 +260,7 @@ fn how_it_ended_is_said_until_it_is_pressed_away() {
         let screens = Screens::new(ctl);
         let mut server = Server::new(ctl);
         for (why, words, again) in [
-            (Closing::Ended, "The Jam has ended.", false), (Closing::Removed, "The host removed you from the Jam.", true), (Closing::LinkReplaced, words::DEAD_LINK, false),
+            (Closing::Ended, "The Jam has ended.", false), (Closing::Removed, "The host removed you from the Jam.", false), (Closing::LinkReplaced, words::DEAD_LINK, false),
         ] {
             for open in [true, false] {
                 forget_toast(ctl);
@@ -242,11 +276,117 @@ fn how_it_ended_is_said_until_it_is_pressed_away() {
                     screens.click(words, 0);
                     assert!(screens.panel().get_open());
                 }
-                assert_eq!(screens.sees(words::JOIN_AGAIN), again && ctl.guest.shown.borrow().ended.as_ref().unwrap().again, "{words}");
+                assert_eq!(screens.sees(words::JOIN_AGAIN), again, "{words}");
                 screens.click(words::JOIN_A_JAM, 0);
                 assert!(screens.sees(words::JOIN) && ctl.guest.shown.borrow().stage == Stage::Door);
             }
         }
+    });
+}
+
+/// Connect lies over the panel and leaves it open behind: what is behind is not seen.
+#[test]
+fn the_end_is_said_beside_connect_too() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let linked = ctl.ui.global::<ui::Linked>();
+        linked.set_has_connect(true);
+        screens.panel().set_open(true);
+        linked.set_open(true);
+        forget_toast(ctl);
+        server.tells(over(Closing::Ended));
+        assert_eq!(toast(ctl), "The Jam has ended.");
+        // On the strip as well, which leads to the panel.
+        screens.click("The Jam has ended.", 0);
+        assert!(!linked.get_open() && screens.panel().get_open() && screens.sees(words::JOIN_A_JAM));
+    });
+}
+
+/// The queue's button beside the join page, on a server with no Jams of its own.
+#[test]
+fn the_queue_comes_in_the_join_pages_place() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let _server = Server::new(ctl);
+        let app = ctl.ui.global::<ui::App>();
+        for size in SIZES {
+            screens.sized(size);
+            app.set_queue_open(true);
+            app.set_queue_over(false);
+            screens.click("Jam", 0);
+            assert!(!screens.panel().get_offered() && screens.sees(words::WHERE_IT_PLAYS), "{size:?}");
+            screens.click_button("Queue");
+            assert!(!screens.panel().get_open() && !screens.sees(words::WHERE_IT_PLAYS), "{size:?}");
+            assert!(if size.0 < 1100.0 { app.get_queue_over() } else { app.get_queue_open() }, "{size:?}");
+        }
+    });
+}
+
+/// Closed while it is being joined, by its X or by Escape: called off, as by Cancel. Out of sight
+/// for any other reason, what came of it is said over the page.
+#[test]
+fn joining_is_called_off_with_the_page_and_never_refused_unsaid() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let _server = Server::new(ctl);
+        for by_key in [false, true] {
+            screens.panel().set_open(true);
+            assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+            screens.settle();
+            if by_key {
+                let app = ctl.ui.global::<ui::App>();
+                app.set_main_focus(app.get_main_focus() + 1);
+                screens.settle();
+                screens.key(Key::Escape);
+            } else {
+                screens.click_button("Close");
+            }
+            assert!(!screens.panel().get_open(), "by key {by_key}");
+            assert_eq!(ctl.guest.shown.borrow().stage, Stage::Door, "by key {by_key}");
+            assert!(stage::sockets(|all| all.last().unwrap().closed), "by key {by_key}");
+        }
+        for (open, connect) in [(false, false), (true, true), (true, false)] {
+            forget_toast(ctl);
+            ctl.ui.global::<ui::Linked>().set_has_connect(true);
+            ctl.ui.global::<ui::Linked>().set_open(connect);
+            screens.panel().set_open(open);
+            assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+            stage::hears(Heard::Opened);
+            stage::hears(Heard::Message(br#"{"no":{"why":"full"}}"#));
+            ctl.guest_show();
+            let shown = ctl.guest.shown.borrow().clone();
+            assert_eq!(shown.stage, Stage::Door);
+            let words = shown.door.wrong.clone().expect("why not");
+            assert_eq!(toast(ctl) == words, !open || connect, "open {open}, Connect {connect}");
+        }
+    });
+}
+
+#[test]
+fn joining_again_offline_says_why_not() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::new(ctl);
+        screens.panel().set_open(true);
+        assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+        server.lets_in(true);
+        SOUNDS.set(Some(false));
+        // The line lost for good: it may be joined again.
+        stage::hears(Heard::Closed);
+        for _ in 0..200 {
+            if ctl.guest.shown.borrow().stage == Stage::Over {
+                break;
+            }
+            stage::later(1_000);
+            ctl.guest_show();
+        }
+        assert!(screens.sees(words::JOIN_AGAIN));
+        ctl.settings.borrow_mut().offline = true;
+        screens.click(words::JOIN_AGAIN, 0);
+        assert!(screens.sees(words::OFFLINE) && screens.sees(words::JOIN_AGAIN));
+        ctl.settings.borrow_mut().offline = false;
     });
 }
 
@@ -319,6 +459,42 @@ fn a_seek_that_is_held_is_for_the_song_it_was_begun_on() {
             assert!(!screens.guest().get_seeking());
         });
     }
+}
+
+/// The bar goes from under the pointer with its song, or with the Jam: nothing is held any more.
+#[test]
+fn a_held_seek_goes_with_its_bar() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let hold = || {
+            let (from, to) = (screens.at(&crate::controller::clock(screens.guest().get_position() as u32)), screens.at("3:20"));
+            let position = LogicalPosition::new((from.x + to.x) / 2.0, from.y);
+            ctl.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+            screens.settle();
+            assert!(screens.guest().get_seeking());
+        };
+        let let_go = || {
+            ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(1.0, 1.0), button: PointerEventButton::Left });
+            screens.settle();
+        };
+        hold();
+        server.shows(|view| (view.state, view.now) = (State::Waiting, None), true);
+        screens.settle();
+        assert!(!screens.guest().get_seeking());
+        let_go();
+        forget_toast(ctl);
+        server.shows(|_| {}, true);
+        screens.settle();
+        assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], ""));
+        hold();
+        server.tells(over(Closing::Ended));
+        screens.settle();
+        assert!(!screens.guest().get_seeking());
+        let_go();
+    });
 }
 
 /// The own song, and a followed device's, are painted by functions that run all the time.
@@ -414,14 +590,26 @@ fn a_row_is_played_moved_removed_and_taken_back() {
         assert_eq!(server.presses(), ["remove"]);
         right("Dawn");
         assert_eq!(entries(), [words::PLAY_NOW, words::TAKE_BACK]);
-        // It goes with its row, and when the line does.
+        // It goes with its row, and not when the line does: a press then says why.
         server.shows(|view| view.queue = Upto::new(vec![entry("Bright", None), entry("Cloud", Some(2))]).unwrap(), true);
         assert!(!menu.get_open());
         server.shows(|_| {}, true);
         right("Bright");
         assert!(menu.get_open());
-        server.shows(|view| (view.state, view.now) = (State::HostAway, None), true);
-        assert!(!menu.get_open());
+        stage::hears(Heard::Closed);
+        ctl.guest_show();
+        assert!(menu.get_open());
+        forget_toast(ctl);
+        menu.invoke_activated(menu.get_entries().row_data(0).unwrap().id);
+        assert!(!menu.get_open() && !toast(ctl).is_empty());
+        for press in [&(|| screens.guest().invoke_jump(id("Bright").to_hex().into())) as &dyn Fn(), &|| screens.press_twice("Bright")] {
+            forget_toast(ctl);
+            press();
+            assert!(!toast(ctl).is_empty(), "a row that is grey says why");
+        }
+        ctl.guest_press(Press::Leave);
+        assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+        server.lets_in(true);
         // Off: one's own can be taken back, and of the others there is nothing to press.
         server.shows(|_| {}, false);
         right("Bright");
@@ -450,6 +638,13 @@ fn a_row_is_played_moved_removed_and_taken_back() {
         };
         drag(&mut || {});
         assert_eq!(server.presses(), ["move"]);
+        // One of the guests' further on comes first by its menu.
+        server.shows(|view| (view.more, view.later) = (4, Upto::new(vec![entry("Far", Some(2))]).unwrap()), true);
+        right("Far");
+        assert_eq!(entries(), [words::PLAY_NOW, words::PLAY_NEXT, words::REMOVE]);
+        menu.invoke_activated(menu.get_entries().row_data(1).unwrap().id);
+        assert_eq!(server.presses(), ["move"]);
+        server.shows(|_| {}, true);
         forget_toast(ctl);
         drag(&mut || server.shows(|view| view.queue = Upto::new(vec![entry("Bright", None), entry("New", None), entry("Cloud", Some(2))]).unwrap(), true));
         assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], words::CHANGED));
@@ -535,6 +730,102 @@ fn a_song_of_ones_own_that_is_not_found_opens_the_search_once() {
         signed_in(ctl, Some(9));
         assert!(server.is_let_go());
         assert_eq!((ctl.guest.said.get(), ctl.guest.screen.opened.get()), (0, 0));
+    });
+}
+
+/// Delete goes on down the queue, and is never the page's behind it.
+#[test]
+fn after_delete_the_keyboard_is_on_the_next_row() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        screens.sized(SIZES[1]);
+        screens.panel().set_open(true);
+        // On the first row, by a menu's way of saying which: Return plays it.
+        let app = ctl.ui.global::<ui::App>();
+        app.set_main_focus(app.get_main_focus() + 1);
+        screens.settle();
+        assert!((0..200).any(|_| { screens.key(Key::Tab); screens.panel().get_has_keys() }), "the panel is never come to");
+        (0..4).for_each(|_| screens.key(Key::Tab));
+        let without = |gone: usize| Upto::new([entry("Bright", None), entry("Cloud", Some(2)), entry("Dawn", Some(1))][gone..].to_vec()).unwrap();
+        screens.key(Key::Delete);
+        assert_eq!(server.presses(), ["remove"]);
+        server.shows(|view| view.queue = without(1), true);
+        screens.settle();
+        assert!(screens.panel().get_has_keys());
+        screens.key(Key::Delete);
+        assert_eq!(server.presses(), ["remove"], "the next one");
+        server.shows(|view| view.queue = without(2), true);
+        screens.settle();
+        screens.key(Key::Delete);
+        assert_eq!(server.presses(), ["withdraw"], "and one's own is taken back");
+        server.shows(|view| view.queue = Upto::none(), true);
+        screens.settle();
+        assert!(!screens.panel().get_has_keys());
+        screens.key(" ");
+        assert_eq!(server.presses(), ["pause"], "with no row left the window has it");
+    });
+}
+
+/// The join page opens with the keyboard in the link's box, and a refusal leaves it where it was.
+#[test]
+fn the_join_page_is_filled_in_with_the_keyboard_alone() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::new(ctl);
+        let before = own(ctl);
+        screens.click("Jam", 0);
+        "not a link".chars().for_each(|letter| screens.key(letter.to_string()));
+        assert_eq!(screens.guest().get_link(), "not a link");
+        assert_eq!(own(ctl), before, "a space typed there is no press on the player");
+        screens.key(Key::Return);
+        assert!(screens.sees(words::NOT_A_LINK));
+        screens.key("x");
+        assert_eq!(screens.guest().get_link(), "not a linkx");
+        screens.guest().set_link(LINK.into());
+        screens.guest().set_name("Sam".into());
+        screens.key(Key::Return);
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Joining);
+        stage::hears(Heard::Opened);
+        stage::hears(Heard::Message(br#"{"no":{"why":"full"}}"#));
+        ctl.guest_show();
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Door);
+        screens.key(Key::Return);
+        assert_eq!(ctl.guest.shown.borrow().stage, Stage::Joining, "the box still has the keyboard");
+        server.lets_in(true);
+        SOUNDS.set(Some(false));
+        screens.settle();
+        screens.key(" ");
+        assert_eq!(server.presses(), ["pause"], "in the Jam the window has it");
+    });
+}
+
+/// Where this PC can host one too, its own page is in front again once the other's Jam is over.
+#[test]
+fn after_a_jam_the_side_bar_opens_what_it_opened_before() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::new(ctl);
+        screens.sized(SIZES[1]);
+        screens.panel().set_offered(true);
+        screens.click("Jam", 0);
+        assert!(screens.sees("Start a Jam"));
+        screens.click(words::JOIN_A_JAM, 0);
+        assert!(screens.sees(words::WHERE_IT_PLAYS));
+        // Put away and opened again, what was begun there is there.
+        screens.click_button("Close");
+        screens.click("Jam", 0);
+        assert!(screens.sees(words::WHERE_IT_PLAYS));
+        assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+        server.lets_in(true);
+        SOUNDS.set(Some(false));
+        screens.click(words::LEAVE, 0);
+        assert!(screens.sees(words::WHERE_IT_PLAYS), "where it was left from");
+        screens.click_button("Close");
+        screens.click("Jam", 0);
+        assert!(screens.sees("Start a Jam") && !screens.sees(words::WHERE_IT_PLAYS));
+        screens.panel().set_offered(false);
     });
 }
 
