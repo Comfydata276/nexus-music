@@ -170,6 +170,10 @@ def until_true(test, seconds, step=0.3):
 class Windows:
     """One copy of the Windows app."""
 
+    # Where the copy finds the Nexus backend's name: the pacer. A walk that cuts the copy's line
+    # puts a relay of its own there (walks/jam/joining.py).
+    nexus_at = "127.0.0.6"
+
     def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None, unmanaged=False):
         self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
         # Quit-timing walks only (O6, 21 Dec 2026): Wine's X11 driver hands this copy's windows to
@@ -200,7 +204,7 @@ class Windows:
         sh("docker", "run", "-d", "--init", "--memory", "2g", "--network", "host", "--name", self.name,
            "--user", f"{os.getuid()}:{os.getgid()}", "--dns", "127.0.0.1",
            # Both names lead to the pacer (standins/pacer.py), never straight to the front.
-           "--add-host", f"{NEXUS_HOST}:127.0.0.6", "--add-host", f"{MUSIC_HOST}:127.0.0.6",
+           "--add-host", f"{NEXUS_HOST}:{self.nexus_at}", "--add-host", f"{MUSIC_HOST}:127.0.0.6",
            "--add-host", "api.github.com:127.0.0.1",
            "-v", f"{self.home}:/walk", "-v", f"{self.exe}:/app.exe:ro", "-v", f"{ca}:/etc/ssl/certs/ca-certificates.crt:ro",
            "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64", "-e", "WINEDEBUG=-all",
