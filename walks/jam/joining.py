@@ -43,7 +43,7 @@ class Relay:
     """Bytes from 127.0.0.7 to the pacer, port for port; `cut` ends what is open and refuses the rest."""
 
     def __init__(self, ports):
-        self.shut, self.open, self.listening = set(), {}, []
+        self.shut, self.hung, self.open, self.listening = set(), set(), {}, []
         for port in ports:
             listener = socket.create_server((RELAY, port))
             self.listening.append(listener)
@@ -57,6 +57,9 @@ class Relay:
                 return
             if port in self.shut:
                 one.close()
+                continue
+            if port in self.hung:   # (taken, and never answered)
+                self.open.setdefault(port, []).append(one)
                 continue
             try:
                 two = socket.create_connection((rig.PACER, port), timeout=5)
@@ -89,8 +92,12 @@ class Relay:
             except OSError:
                 pass
 
+    def hang(self, port):
+        self.hung.add(port)
+
     def mend(self, port):
         self.shut.discard(port)
+        self.hung.discard(port)
 
     def close(self):
         for listener in self.listening:
@@ -167,6 +174,13 @@ class Guest(Copy):
         self.click(place, item)
         time.sleep(0.5)
 
+    def on_bar(self, x, what, y=75):
+        """A press on the bar of a Jam: `x` from the window's middle."""
+        left, top = self.PLACE
+        self.note(f"{what}, on the bar")
+        self.cmd("xdotool", "mousemove", str(left + self.size[0] // 2 + x), str(top + self.size[1] - y), "click", "1")
+        time.sleep(0.3)
+
     def looks_for(self, words):
         self.press("Find a song")
         # (The box has the keyboard then.)
@@ -179,6 +193,32 @@ class Guest(Copy):
         """The keyboard to the window, where Space is the player's: a press on the side bar's empty foot."""
         self.click((130, 650), "the side bar's empty foot")
         time.sleep(0.2)
+
+
+ONLY_HERE = "Only Here"
+
+
+def own_album():
+    return library.by_title("Short One")["album"]
+
+
+def one_of_its_own(run):
+    """The second server's library: the same songs, but that one of them is called something the first has not."""
+    song = library.by_title("Short One")
+    music = library.make(run.library)
+    file = music / song["path"]
+    if ONLY_HERE.encode() in file.read_bytes()[:4096]:
+        return
+    subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{file.parent}:/m", "--entrypoint", "sh",
+                    library.NAVIDROME_IMAGE, "-c", f"ffmpeg -loglevel error -y -i {library.sh_quote('/m/' + file.name)} -codec copy -id3v2_version 3 "
+                    f"-metadata title={library.sh_quote(ONLY_HERE)} /m/new.mp3 && mv /m/new.mp3 {library.sh_quote('/m/' + file.name)}"], check=True)
+
+
+class Second(Run):
+    """The second server's rig: its own library, and everything else beside the first's."""
+    @property
+    def library(self):
+        return self.root / "library-b"
 
 
 class Rooms(House):
@@ -209,6 +249,13 @@ class Rooms(House):
         assert until_true(lambda: not copy.sounding(1), 8), f"{copy.device_name} sounds: {what}"
 
 
+def told(copy, *words, seconds=6):
+    """Said beside the panel: a toast, as a person sees it (the panel's own lines do not count)."""
+    left, top = copy.PLACE
+    box = (left, top, copy.panel_at()[0], top + copy.size[1])
+    assert until_true(lambda: any(copy.words(one, box=box) for one in words), seconds), f"none of {words} is said"
+
+
 @scene
 async def in_and_steering(h):
     """Joined while music of its own played; the controls are the host's; steering off, and flipped mid-song."""
@@ -236,6 +283,14 @@ async def in_and_steering(h):
     pc2.picks("Play now")
     await h.sounds(pc, "Hour Four")
     pc2.plays("Hour Four")
+    pc2.key("ctrl+Left", "previous")
+    if not until_true(lambda: pc.song() == "Hour Three", 4):   # (well into a song, Previous begins it again first)
+        pc2.key("ctrl+Left", "previous, again")
+    await h.sounds(pc, "Hour Three")
+    pc2.plays("Hour Three")
+    pc2.key("ctrl+Right", "next")
+    await h.sounds(pc, "Hour Four")
+    pc2.plays("Hour Four")
     # The host alone chooses, from the middle of a song.
     pc.press("People")
     pc.click(steer_switch(pc), "the Guests can steer switch")
@@ -255,6 +310,7 @@ async def in_and_steering(h):
     pc2.key("space", "play")
     await h.sounds(pc, "Hour Four")
     pc2.press("Leave")
+    told(pc2, "You left the Jam")
     pc2.hears("Jam link")
     await asyncio.sleep(3)
     assert not pc2.sounding(1), "its own music began by itself"
@@ -266,7 +322,7 @@ async def in_and_steering(h):
     pc2.key("space", "pause its own")
     jam_open(h, pc)
     h.ends(pc)
-    return "own music paused, and left as it was; pause, play, next and Play now on the host; none with steering off; on again mid-song"
+    return "own music paused, and left as it was; pause, play, next, previous and Play now on the host; none with steering off; on again mid-song"
 
 
 @scene
@@ -275,10 +331,14 @@ async def finding_and_adding(h):
     pc, pc2 = h.pc, h.pc2
     link = await h.begins()
     async with phones(h, link, ["Jo"], allowed=("violates", "Content Security", "eval")) as (jo,):
+        assert pc2.words("3 people here"), "the strip does not count the browser's guest and the host"
         pc2.press("People")
         pc2.hears("Jo")
         h.both_sizes(pc2, "w1-people")
         pc2.resize(1143, 746)
+        pc2.looks_for("zzyzx")
+        pc2.hears("No song like that here")
+        h.picture(pc2, "w1-find-nothing")
         pc2.looks_for("copper")
         pc2.hears("Copper Two")
         h.both_sizes(pc2, "w1-find")
@@ -291,10 +351,35 @@ async def finding_and_adding(h):
         await h.sounds(pc, "Copper Three", 25)
         pc2.plays("Copper Three")
         await jo.shown("Copper Three")
+        # The song that is playing, tapped again: it goes on, and why is said.
+        pc2.row("Copper Three", "1")
+        told(pc2, "That song has already begun")
+        # And the one that waits: it plays, and is not there twice.
+        pc2.row("Copper Two", "1")
+        await h.sounds(pc, "Copper Two", 25)
+        assert "Copper Two" not in h.queue(pc)[1:], f"added twice: {h.queue(pc)}"
         await asyncio.to_thread(pc2.open_album, "Glasswork")
         pc2.play_row("Glass Meadow")
         await h.sounds(pc, "Glass Meadow", 25)
         assert not pc2.sounding(1), "it played here"
+        # One of its own that the host has not: the search opens on it, and nothing begins.
+        await asyncio.to_thread(pc2.open_album, own_album())
+        pc2.play_row(ONLY_HERE)
+        pc2.hears("No song like that here", seconds=15)
+        h.picture(pc2, "w1-not-at-the-host")
+        assert pc.song() == "Glass Meadow" and pc.sounding(1) and not pc2.sounding(1), f"something began: {pc.song()}"
+        # From its own page's menu: next, and at the end.
+        await asyncio.to_thread(pc2.open_album, "Glasswork")
+        pc2.row_menu("Glass Lantern", "Play next")
+        await until("next at the host", lambda: h.queue(pc)[1:2] == ["Glass Lantern"], 15)
+        pc2.row_menu("Glass Harbour", "Add to queue")
+        await until("at the host", lambda: "Glass Harbour" in h.queue(pc), 15)
+        for title in ("Glass Lantern", "Glass Harbour"):
+            pc2.press("Queue")
+            pc2.row(title)
+            pc2.picks("Take back")
+            await until(f"{title} taken back", lambda title=title: title not in h.queue(pc), 12)
+        await asyncio.to_thread(pc2.open_album, "Glasswork")
         # A whole list is not a Jam's: it asks.
         pc2.click((322, 296), "Play Glasswork")
         assert wait_for(lambda: pc2.asks("Leave the Jam and play here"), 6, 0.5), "no question"
@@ -303,22 +388,28 @@ async def finding_and_adding(h):
         pc2.key("Escape", "Stay")
         assert pc.sounding(1) and not pc2.sounding(1)
         # Five waiting, and no more.
-        titles = [title for title in ("Copper Four", "Copper One", "Short One", "Glass Lantern")]
+        titles = [title for title in ("Copper Four", "Copper One", "Copper Five", "Copper Two", "Glass Lantern")]
         for title in titles:
             pc2.looks_for(title)
             pc2.row(title)
             pc2.picks("Add to queue")
             await until(f"{title} waits", lambda title=title: title in h.queue(pc), 12)
             await asyncio.sleep(4)
-        waiting = [one for one in h.queue(pc)[1:] if one in ("Copper Two", *titles)]
+        waiting = [one for one in h.queue(pc)[1:] if one in titles]
         same(len(waiting), 5, "its own waiting")
-        pc2.looks_for("Hour Three")
-        pc2.hears("5 songs waiting")
+        # The sixth: refused where it is pressed, and not sent.
+        before = h.queue(pc)
+        pc2.looks_for("Short One")
+        pc2.row("Short One")
+        pc2.picks("Add to queue")
+        told(pc2, "the most at once")
+        await asyncio.sleep(3)
+        same(h.queue(pc), before, "the host's queue, after a sixth")
         h.both_sizes(pc2, "w1-five")
         pc2.resize(1143, 746)
         pc2.press("Queue")
         pc2.press("Take back")
-        assert until_true(lambda: len([one for one in h.queue(pc)[1:] if one in ("Copper Two", *titles)]) == 4, 12), "not taken back"
+        assert until_true(lambda: len([one for one in h.queue(pc)[1:] if one in titles]) == 4, 12), "not taken back"
         # And for its own music it leaves, if it says so.
         await asyncio.to_thread(pc2.open_album, "Glasswork")
         pc2.click((322, 296), "Play Glasswork")
@@ -332,7 +423,8 @@ async def finding_and_adding(h):
         pc2.key("space", "pause its own")
     jam_open(h, pc)
     h.ends(pc)
-    return "found, added, played now from Find and from its own page; asked before a whole list; five at most, one taken back; left to play its own"
+    return ("found, or not; added; played now from Find and from its own page, one that waited, and not one that plays; one the host has not opens the search; "
+            "next and last from its own page's menu; asked before a whole list; a sixth refused; one taken back; left to play its own")
 
 
 @scene
@@ -340,13 +432,20 @@ async def every_ending(h):
     """Clear, removed and in again, the link replaced, and the end: each said where the person looks."""
     pc, pc2 = h.pc, h.pc2
     link = await h.begins()
+    full = h.queue(pc)
     pc2.press("Clear queue")
     assert wait_for(lambda: pc2.asks("Clear the whole queue"), 6, 0.5), "Clear did not ask"
     h.both_sizes(pc2, "w1-clear-question")
     pc2.resize(1143, 746)
+    pc2.key("Return", "Cancel")   # (the question opens on it)
+    await asyncio.sleep(3)
+    same(h.queue(pc), full, "the host's queue, after Cancel")
+    pc2.press("Clear queue")
+    assert wait_for(lambda: pc2.asks("Clear the whole queue"), 6, 0.5), "Clear did not ask again"
     pc2.key("Tab")
     pc2.key("Return", "Clear")
     await h.queued(pc, ["Hour One"], "after the guest's Clear")
+    told(pc2, "Queue cleared")
     pc2.hears("The queue is empty")
     pc.press("People")
     pc.press("Remove")
@@ -378,6 +477,14 @@ async def every_ending(h):
     pc2.resize(1143, 746)
     assert pc2.words("The Jam has ended"), "the end is not said"
     assert not pc2.sounding(1), "its own music began by itself"
+    # Ended with the panel open: said on it, until it is pressed away.
+    await h.begins()
+    h.ends(pc)
+    pc2.hears("The Jam has ended", seconds=8)
+    await asyncio.sleep(12)
+    assert pc2.says("The Jam has ended") and not pc2.says("Join again"), "gone by itself, or Join again"
+    h.both_sizes(pc2, "w1-ended-open")
+    pc2.resize(1143, 746)
     # Ended behind Connect, which leaves the panel open under it: said all the same.
     await h.begins()
     pc2.key("Escape")
@@ -398,7 +505,14 @@ async def the_line_cut(h):
     """Its line to the Jam cut for ten seconds and for three minutes: the same guest again each time."""
     pc, pc2 = h.pc, h.pc2
     await h.begins()
+    pc2.looks_for("Copper Two")
+    pc2.row("Copper Two")
+    pc2.picks("Add to queue")
+    await until("it waits", lambda: "Copper Two" in h.queue(pc), 12)
+    pc2.press("Queue")
+    now = "Hour One"
     for seconds in (10, 180):
+        assert not pc2.words("Connected again"), "Connected again, with nothing lost"
         h.relay.cut(h.run.nexus_front)
         began = time.monotonic()
         pc2.hears("Reconnecting", seconds=15)
@@ -406,13 +520,23 @@ async def the_line_cut(h):
             h.both_sizes(pc2, "w1-reconnecting")
             pc2.resize(1143, 746)
         assert not pc2.sounding(1), "its own music, with the line lost"
+        if seconds == 10:   # (the host goes on meanwhile)
+            pc.key("Escape")
+            pc.key("ctrl+Right", "next")
+            await h.sounds(pc, "Hour Two")
+            now = "Hour Two"
         await asyncio.sleep(max(0, seconds - (time.monotonic() - began)))
         if seconds == 180:
             h.picture(pc2, "w1-three-minutes")
         h.relay.mend(h.run.nexus_front)
         began = time.monotonic()
-        assert until_true(lambda: not pc2.says("Reconnecting") and pc2.says("You can choose"), 45), f"not back: {[row[0] for row in pc2.panel()]}"
-        h.figures.setdefault("back after a cut, s", []).append((seconds, round(time.monotonic() - began, 1)))
+        assert until_true(lambda: pc2.words("Connected again"), 25), f"not back, or not said: {[row[0] for row in pc2.panel()]}"
+        took = round(time.monotonic() - began, 1)
+        h.figures.setdefault("back after a cut, s", []).append((seconds, took))
+        assert took < 20, f"back after {took} s; it asks every 15 at the latest"
+        assert until_true(lambda: not pc2.says("Reconnecting") and pc2.says("You can choose"), 5), "said to be back, and not"
+        pc2.plays(now)
+        assert pc2.says("Take back"), "its own waiting song is no longer its own"
         pc2.press("People")
         pc2.hears("You're in as Sam")
         assert not pc2.says("Sam (2)"), "in twice"
@@ -425,7 +549,7 @@ async def the_line_cut(h):
     pc2.press("Leave")
     jam_open(h, pc)
     h.ends(pc)
-    return "back by itself after ten seconds and three minutes, as the same guest, and steering"
+    return "back by itself after ten seconds and three minutes, said each time, at the host's song of then, as the same guest with its song, and steering"
 
 
 @scene
@@ -460,6 +584,8 @@ async def unseen_for_over_a_minute(h):
     h.silent(pc, "paused from the mini player")
     pc2.key("space", "play, in the mini player")
     assert until_true(lambda: pc.sounding(1), 10), "not playing again"
+    pc2.key("ctrl+Right", "next, in the mini player")
+    await h.sounds(pc, "Hour Three")
     pc2.key("Escape")
     await asyncio.sleep(1)
     h.picture(pc2, "w1-after-mini")
@@ -622,13 +748,6 @@ async def offline_and_the_sleep_timer(h):
     return f"out at once; said: {said}; and no way in while it is on"
 
 
-def told(copy, *words, seconds=6):
-    """Said beside the panel: a toast, as a person sees it (the panel's own lines do not count)."""
-    left, top = copy.PLACE
-    box = (left, top, copy.panel_at()[0], top + copy.size[1])
-    assert until_true(lambda: any(copy.words(one, box=box) for one in words), seconds), f"none of {words} is said"
-
-
 @scene
 async def wrong_ways_in(h):
     """What is wrong with a link or a name is said under its box, and its own music plays on through all of it."""
@@ -789,8 +908,10 @@ async def play_now_and_the_line_cut(h):
     await asyncio.sleep(60)
     h.relay.mend(h.run.nexus_front)
     assert until_true(lambda: not pc2.says("Reconnecting"), 45), "not back"
-    said = [one for one in ("It's up next", "That didn't go through") if until_true(lambda one=one: pc2.words(one), 3)]
+    said = until_true(lambda: next((one for one in ("up next", "go through") if pc2.words(one)), None), 6)
     h.picture(pc2, "w1-back-after-play-now")
+    upcoming = h.queue(pc)[1:2] == ["Copper Three"]
+    assert said == ("up next" if upcoming else "go through"), f"said: {said}; next at the host: {upcoming}"
     for _ in range(12):
         await asyncio.sleep(10)
         assert pc.song() == "Hour One" and pc.sounding(1), f"the host's song was cut off: {pc.song()}"
@@ -819,13 +940,114 @@ async def ended_while_away(h):
             pc.press("Replace link")
             h.agree(pc, "Replace link", "Replace the")
         h.relay.mend(h.run.nexus_front)
-        assert until_true(lambda: pc2.says("or its link was replaced") or pc2.says("The Jam has ended"), 45), f"{how}: {[row[0] for row in pc2.panel()]}"
+        assert until_true(lambda: pc2.says("or its link was replaced"), 45), f"{how}: {[row[0] for row in pc2.panel()]}"
         h.picture(pc2, f"w1-{how}-while-away")
         assert not pc2.says("Join again"), f"Join again, after it was {how}"
         assert not pc2.sounding(1), "its own music began by itself"
         if how == "replaced":
             h.ends(pc)
     return "ended, and replaced, while the line was cut: said once back, no Join again, its own music quiet"
+
+
+@scene
+async def the_rest_of_the_bar(h):
+    """A host whose song is paused, begun by the guest; the seek bar, Shuffle and Repeat; and volume, which is nobody's."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    pc2.joins(link)
+    assert until_true(lambda: pc2.words("2 people here"), 6), "the strip does not count the host and itself"
+    pc.key("Escape")
+    pc.key("space", "pause, at the host")
+    h.silent(pc, "paused at the host")
+    pc2.press("Leave")
+    pc2.joins(link)
+    pc2.plays("Hour One")
+    pc2.on_bar(0, "Play")
+    began = time.monotonic()
+    await h.sounds(pc, "Hour One")
+    assert until_true(lambda: not pc2.words("Changing music"), 3), "Changing music, with the host's song playing"
+    took = round(time.monotonic() - began, 1)
+    h.picture(pc2, "w1-begun-by-the-guest")
+    # The seek bar, pressed two thirds along.
+    pc2.on_bar(60, "the seek bar", 43)
+    await asyncio.sleep(3)
+    h.picture(pc2, "w1-seeked")
+    place = place_of(pc2)
+    assert place and 370 <= place <= 430, f"the guest's bar stands at {place} s of 600, not near 400"
+    # Shuffle and Repeat are the host's.
+    own = (pc2.settings().get("shuffle"), pc2.settings().get("repeat"))
+    before = (pc.settings().get("shuffle"), pc.settings().get("repeat"))
+    pc2.on_bar(-92, "Shuffle")
+    await until("shuffled at the host", lambda: pc.settings().get("shuffle") != before[0], 12)
+    pc2.on_bar(90, "Repeat")
+    await until("repeating at the host", lambda: pc.settings().get("repeat") != before[1], 12)
+    await asyncio.sleep(2)
+    h.picture(pc2, "w1-shuffle-and-repeat")
+    same((pc2.settings().get("shuffle"), pc2.settings().get("repeat")), own, "its own Shuffle and Repeat")
+    pc2.on_bar(-92, "Shuffle, off")
+    await until("not shuffled", lambda: pc.settings().get("shuffle") == before[0], 12)
+    for _ in range(2):
+        pc2.on_bar(90, "Repeat, on")
+        await asyncio.sleep(3)
+    # Volume is nobody's here.
+    loud = pc.level(2)
+    pc2.out_of_the_panel()
+    for _ in range(4):
+        pc2.key("ctrl+Down", "quieter")
+    await asyncio.sleep(3)
+    assert abs(pc.level(2) - loud) < loud * 0.1, f"the host's volume: {loud:.3f}, then {pc.level(2):.3f}"
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return f"a paused host begun by the guest, shown {took} s after it sounds; the seek bar at {place} s; Shuffle and Repeat are the host's alone; volume does nothing"
+
+
+def place_of(copy):
+    """Where the clock before the bar stands, in seconds."""
+    left, top, (width, height) = *copy.PLACE, copy.size
+    for row in copy.panel((left + width // 2 - 230, top + height - 55, 60, 24)):
+        parts = row[0].replace(".", ":").split(":")
+        if len(parts) == 2 and all(part.strip().isdigit() for part in parts):
+            return int(parts[0]) * 60 + int(parts[1])
+    return None
+
+
+@scene
+async def called_off_while_joining(h):
+    """A server that does not answer: its own music plays on through "Joining…", and Cancel brings the page back, unsaid."""
+    pc2 = h.pc2
+    await asyncio.to_thread(pc2.play_album, "Glasswork")
+    await h.sounds(pc2, "Glass Harbour")
+    pc2.door()
+    pc2.fills("Jam link", f"{h.front.origin}/jam/{'0f' * 24}")
+    pc2.fills("Your name", "Sam")
+    h.relay.hang(h.run.nexus_front)
+    try:
+        for how in ("Cancel", "Escape"):
+            pc2.press("Jam link", box=None)
+            pc2.fills("Your name", "Sam")
+            pc2.key("Return")
+            pc2.hears("Joining", seconds=5)
+            assert pc2.sounding(1.5), "its own music stopped before it was in"
+            h.picture(pc2, f"w1-joining-{how.lower()}")
+            if how == "Cancel":
+                pc2.press("Cancel")
+            else:
+                pc2.key("Escape")
+                await asyncio.sleep(1)
+                pc2.side("Jam")
+            assert until_true(lambda: pc2.says("Jam link") and not pc2.says("Joining"), 6), f"not called off by {how}"
+            await asyncio.sleep(2)
+            h.picture(pc2, f"w1-called-off-{how.lower()}")
+            assert not pc2.words("connection was lost") and not pc2.words("You left the Jam"), "something is said of it"
+            assert pc2.sounding(1), "its own music stopped"
+    finally:
+        h.relay.mend(h.run.nexus_front)
+    pc2.out_of_the_panel()
+    pc2.key("space", "pause its own")
+    return "its own music played on through Joining…; called off by Cancel and by Escape, with nothing said"
 
 
 class Station:
@@ -905,7 +1127,12 @@ async def nothing_queued_at_the_host(h):
     await asyncio.to_thread(h.emptied, pc)
     link = await h.starts(pc)
     pc2.joins(link)
-    pc2.hears("Waiting for the first song", "The queue is empty")
+    assert until_true(lambda: pc2.words("Waiting for the first song"), 8), "not said that the first song is waited for"
+    pc2.out_of_the_panel()
+    pc2.key("space", "play, with nothing there")
+    pc2.key("ctrl+Right", "next, with nothing there")
+    await asyncio.sleep(2)
+    assert not pc.sounding(1) and not pc2.sounding(1), "something plays"
     h.both_sizes(pc2, "w1-first-song")
     pc2.resize(1143, 746)
     pc2.looks_for("Copper Two")
@@ -1058,7 +1285,7 @@ async def main():
     name = os.environ.get("NEXUS_SLICE", "jam-w1")
     root = Path.home() / ".cache" / f"nexus-walk-joining-{name}"
     run = Run(slice=name, root=root, server_image=asked.image, jams=True)
-    second = Run(slice=name + "-b", base=run.base + 40, root=root, server_image=asked.image, jams=asked.second_jams)
+    second = Second(slice=name + "-b", base=run.base + 40, root=root, server_image=asked.image, jams=asked.second_jams)
     run.run_dir, second.run_dir = root / "state", root / "state-b"
     front.certificate(run)
     house = Rooms(run, second, asked.windows or Path("none"), asked.shots)
@@ -1083,6 +1310,8 @@ async def main():
         else:
             for one in (run, second):
                 rig.down(one)
+                if one is second:
+                    one_of_its_own(one)
                 rig.up(one)
             (run.controls / "every-frame").touch()
             for copy in (house.pc, house.pc2):

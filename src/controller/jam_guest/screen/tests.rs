@@ -295,7 +295,7 @@ fn how_it_ended_is_said_until_it_is_pressed_away() {
 fn the_end_is_said_beside_connect_too() {
     with_window(|ctl| {
         let screens = Screens::new(ctl);
-        let _server = Server::joined(ctl, true);
+        let server = Server::joined(ctl, true);
         SOUNDS.set(Some(false));
         let linked = ctl.ui.global::<ui::Linked>();
         linked.set_on(true);
