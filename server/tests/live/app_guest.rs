@@ -6,8 +6,10 @@ use super::jam::JamHost;
 use super::*;
 use nexus_core::model::Song;
 use nexus_core::nexus::jam::guest::{self, FromGuest, Join, State, ToGuest, View, Welcome};
-use nexus_core::nexus::jam::host::{Ahead, Current, Do, Host, Measure, Queue, Seat};
+use nexus_core::nexus::jam::host::{Ahead, Current, Do, Host, Measure, Queue, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Link, Pixels};
+use nexus_core::nexus::jam::joined::shown::{By, Jam, Line, Press, Stage};
+use nexus_core::nexus::jam::joined::{self, Heard, Joined};
 use nexus_core::nexus::jam::text::Typed;
 use nexus_core::nexus::jam::{Time, app::ToHost};
 use std::io::{Read, Write};
@@ -19,12 +21,14 @@ use tungstenite::{Error, HandshakeError, WebSocket};
 
 // ----- The host ------------------------------------------------------------------------------
 
-/// The hosting app: its rules, its line, and a player that plays the first of its songs.
+/// The hosting app: its rules, its line, and a player that plays the first of its songs. Its
+/// library has every "Song" there is a number for.
 pub(super) struct Hosting {
     jam: JamHost,
     machine: Host,
     began: Instant,
     songs: Vec<Song>,
+    turn: u64,
 }
 
 fn song(number: u32) -> Song {
@@ -42,7 +46,7 @@ impl Hosting {
             bytes.fill(drawn);
             true
         });
-        let mut hosting = Self { jam, machine, began: Instant::now(), songs: (1..=songs).map(song).collect() };
+        let mut hosting = Self { jam, machine, began: Instant::now(), songs: (1..=songs).map(song).collect(), turn: 1 };
         let now = hosting.now();
         hosting.machine.indexed(Some(1));
         hosting.machine.connected(now);
@@ -64,7 +68,7 @@ impl Hosting {
 
     fn queue(&self) -> Queue {
         Queue {
-            now: self.songs.first().map(|song| Current { turn: 1, song: song.clone() }),
+            now: self.songs.first().map(|song| Current { turn: self.turn, song: song.clone() }),
             ahead: self.songs.iter().skip(1).map(|song| Ahead {
                 mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist.clone(), queued: song.queued,
             }).collect(),
@@ -88,10 +92,39 @@ impl Hosting {
             Ok(None) => panic!("the host's line closed"),
             _ => {}
         }
-        for what in todo {
-            if let Do::Cover { song, .. } = what {
+        while !todo.is_empty() {
+            todo = todo.into_iter().flat_map(|what| self.does(what)).collect();
+        }
+    }
+
+    /// As the app does it, as far as these tests ask for it.
+    fn does(&mut self, what: Do) -> Vec<Do> {
+        let now = self.now();
+        match what {
+            Do::Cover { song, .. } => {
                 self.machine.pixels(song, Pixels::new(&[7; Pixels::BYTES]));
+                Vec::new()
             }
+            Do::Search { query, text } => {
+                let number = text.as_str().rsplit(' ').next().and_then(|number| number.parse().ok());
+                self.machine.found(query, 1, Some(number.map(song).into_iter().collect()), now);
+                Vec::new()
+            }
+            Do::Queue { edit, songs, .. } => {
+                self.machine.checks(edit, now).expect("still to be made");
+                let newest = self.songs.iter().map(|song| song.entry).max().unwrap_or(0);
+                self.songs.splice(1..1, songs.into_iter().zip(newest + 1..).map(|(song, entry)| Song { entry, queued: true, ..song }));
+                self.machine.edited(edit, Ok(()), self.queue(), now)
+            }
+            Do::Steer { edit, steering: Steering::Jump { entry } } => {
+                self.machine.checks(edit, now).expect("still to be made");
+                let at = self.songs.iter().position(|song| song.entry == entry).expect("in the queue");
+                let song = self.songs.remove(at);
+                self.songs[0] = song;
+                self.turn += 1;
+                self.machine.edited(edit, Ok(()), self.queue(), now)
+            }
+            _ => panic!("nothing here asks for that"),
         }
     }
 
@@ -260,6 +293,145 @@ async fn an_app_is_let_in_only_as_from_the_jams_own_server() {
         let mut app = App::open(at, &nobody, Some(nobody.origin())).expect("open");
         assert!(matches!(app.told(), Some(ToGuest::No(no)) if no.why == guest::Why::Unavailable && no.n.is_none()));
         assert!(app.told().is_none());
+    });
+    host.until(guest).await;
+}
+
+// ----- The whole of it -----------------------------------------------------------------------
+
+/// The app's own rules ([`Joined`]) on its own socket, as an app runs them.
+struct Guest {
+    machine: Joined,
+    line: Option<(u64, App)>,
+    at: SocketAddr,
+    began: Instant,
+}
+
+impl Guest {
+    fn new(at: SocketAddr) -> Self {
+        Self { machine: Joined::new(|bytes| { bytes.fill(0x80); true }), line: None, at, began: Instant::now() }
+    }
+
+    fn now(&self) -> Time {
+        5_000_000 + self.began.elapsed().as_millis() as Time
+    }
+
+    fn does(&mut self, todo: Vec<joined::Do>) {
+        for what in todo {
+            match what {
+                joined::Do::Open { line, link } => {
+                    let heard = match App::open(self.at, &link, Some(link.origin())) {
+                        Ok(app) => {
+                            app.socket.get_ref().tcp.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+                            self.line = Some((line, app));
+                            Heard::Opened
+                        }
+                        Err(status) => Heard::Refused(status),
+                    };
+                    let todo = self.machine.line(line, heard, self.now());
+                    self.does(todo);
+                }
+                joined::Do::Send { line, text } => {
+                    let (_, app) = self.line.as_mut().filter(|(open, _)| *open == line).expect("a line there is");
+                    app.socket.send(Message::Text(text.into())).unwrap();
+                }
+                joined::Do::Close { line } => {
+                    if let Some((_, mut app)) = self.line.take_if(|(open, _)| *open == line) {
+                        let _ = app.socket.close(None);
+                        let _ = app.socket.flush();
+                    }
+                }
+            }
+        }
+    }
+
+    fn press(&mut self, press: Press) {
+        let todo = self.machine.press(press, self.now());
+        self.does(todo);
+    }
+
+    /// The app goes on until this is so.
+    fn until(&mut self, what: &str, so: impl Fn(&joined::shown::Shown) -> bool) {
+        let began = Instant::now();
+        while !so(&self.machine.shown()) {
+            assert!(began.elapsed() < WAIT, "{what}: {:?}", self.machine.shown());
+            if self.machine.due().is_some_and(|due| due <= self.now()) {
+                let todo = self.machine.tick(self.now());
+                self.does(todo);
+            }
+            let Some((line, app)) = &mut self.line else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let line = *line;
+            let text = match app.socket.read() {
+                Ok(Message::Text(text)) => Some(text),
+                Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => {
+                    self.line = None;
+                    None
+                }
+                Ok(_) => continue,
+                Err(Error::Io(it)) if matches!(it.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                Err(other) => panic!("{other}"),
+            };
+            let heard = text.as_ref().map_or(Heard::Closed, |text| Heard::Message(text.as_bytes()));
+            let todo = self.machine.line(line, heard, self.now());
+            self.does(todo);
+        }
+    }
+
+    /// In the Jam, and as this says.
+    fn jam(&mut self, what: &str, so: impl Fn(&Jam) -> bool) -> Jam {
+        self.until(what, |shown| shown.jam.as_ref().is_some_and(&so));
+        self.machine.shown().jam.unwrap()
+    }
+}
+
+fn plays(jam: &Jam, title: &str) -> bool {
+    jam.song.as_ref().is_some_and(|song| song.title == title)
+}
+
+/// The link pasted, a song looked for and played at once, a line cut and come back, and out.
+#[tokio::test]
+async fn an_app_joins_plays_a_song_comes_back_and_leaves() {
+    let rig = Rig::with_jams("app-guest-whole", &[1]).await;
+    let (mut host, link) = Hosting::start(&rig, 3).await;
+    let at = rig.at;
+    let guest = aside(move || {
+        let mut app = Guest::new(at);
+        app.press(Press::Join { link: link.text(), name: "Sam".into() });
+        let jam = app.jam("joined", |jam| jam.queue.len() == 2 && jam.song.as_ref().is_some_and(|song| song.picture.is_some()));
+        assert_eq!((jam.me.whole().as_str(), jam.strip.as_str(), jam.steering), ("Sam", "In a Jam · 2 people here", true));
+        // Play now, from a search.
+        app.press(Press::Type("song 41".into()));
+        app.press(Press::Search);
+        let found = app.jam("found", |jam| !jam.find.results.is_empty()).find.results.remove(0);
+        app.press(Press::Choose(found.handle));
+        let jam = app.jam("played", |jam| plays(jam, "Song 41") && jam.working.is_empty());
+        assert!(jam.song.unwrap().by == Some(By::You) && jam.queue.len() == 2);
+        // One of one's own library.
+        app.press(Press::Own { title: "song 42".into(), artist: "a band".into(), when: joined::shown::When::Later });
+        app.jam("added", |jam| jam.queue.first().is_some_and(|row| row.title == "Song 42" && row.by == Some(By::You)) && jam.working.is_empty());
+        // The line is cut, and nobody says so but the socket.
+        let (_, cut) = app.line.as_ref().unwrap();
+        cut.socket.get_ref().tcp.shutdown(std::net::Shutdown::Both).unwrap();
+        let (line, _) = app.line.take().unwrap();
+        let todo = app.machine.line(line, Heard::Closed, app.now());
+        app.does(todo);
+        assert_eq!(app.machine.shown().jam.unwrap().line, Line::Reconnecting);
+        let jam = app.jam("back", |jam| jam.line == Line::Steady && jam.people.len() == 2);
+        assert_eq!((jam.me.whole().as_str(), jam.queue.len()), ("Sam", 3));
+        app.press(Press::Leave);
+        app.until("gone", |shown| shown.stage == Stage::Door);
+        // The goodbye goes a moment later.
+        while app.line.is_some() {
+            std::thread::sleep(Duration::from_millis(10));
+            let todo = app.machine.tick(app.now());
+            app.does(todo);
+        }
+        // A link that is nobody's, through the same door.
+        app.press(Press::Join { link: format!("{ORIGIN}/jam/{}", "5a".repeat(24)), name: "Sam".into() });
+        app.until("refused", |shown| shown.door.link_wrong.is_some());
     });
     host.until(guest).await;
 }

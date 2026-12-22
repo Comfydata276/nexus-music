@@ -39,7 +39,7 @@ and random bytes by the caller.
 | `text.rs` | nicknames, titles and typed searches: cleaning and bounds |
 | `form.rs` | the strict forms every message is made of: each member once, none extra, lists bounded |
 | `app.rs` | the app-line envelope: what the host says and is told |
-| `guest.rs` | the guest wire: what a browser says and is told |
+| `guest.rs` | the guest wire: what a guest says and is told, in a browser or in an app |
 | `life.rs` | run lifetime: quiet, twelve hours, freeze, expiry, the ten-second grace |
 | `seat.rs` | what the server sees of the host's line and seat, and what it does to a run |
 | `ops.rs` | a member's numbers, the outcomes kept, the one change in flight |
@@ -55,6 +55,13 @@ and random bytes by the caller.
 | `host/notes.rs` | what only this device knows of a Jam that keeps a history: found by comparing how things stand with how they stood |
 | `history.rs` | what a history keeps, and when nothing more is kept |
 | `history/past.rs` | the host's own three calls: the list, one of them, and that one deleted |
+| `joined.rs` | a guest in one of our own apps: the page's rules, for one Jam after another. What each thing that happens makes the app do, and when it next has something to do |
+| `joined/shown.rs` | what such a guest is shown and may press: all that either app draws from |
+| `joined/words.rs` | every sentence it is told, the page's own wherever the page has one |
+| `joined/line.rs` | joining, the line and its way back, being out of sight, and every way out |
+| `joined/change.rs` | the changes asked for, one at a time; Play now |
+| `joined/find.rs` | searches, and a song of one's own library looked for in the host's |
+| `joined/paint.rs` | what is shown, from all of it |
 
 The server (`server/src/jam`) keeps locks, queues and wiring:
 
@@ -152,7 +159,7 @@ answered `busy`.
 | `publish` | `run`, `grant`, `view` | none |
 | `pulse` | `run`, `grant`, `revision`, `clock` | none; `show` if the server lacks that revision |
 | `cover` | `run`, `song`, `pixels` | none |
-| `applied` | `run`, `op`, `pick`, `view` | none |
+| `applied` | `run`, `op`, `pick` (null for what was steered), `view` | none |
 | `refused` | `run`, `op`, `why`, `view` or null | none |
 | `matches` | `run`, `query`, `library`, `found` or null | none |
 | `remove` | `ask`, `run`, `participant` | `done` or `no` |
@@ -167,7 +174,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 {"revision":7,"clock":123456,"library":3,"search":true,"state":"playing",
  "now":{"song":"…","title":"…","artist":"…","duration_ms":201000,"position_ms":4100,
         "age_ms":12,"sounding":true,"by":2},
- "picks":[{"pick":"…","by":2,"title":"…","artist":"…"}]}
+ "picks":[{"pick":"…","by":2,"title":"…","artist":"…"}],
+ "queue":[{"entry":"…","title":"…","artist":"…","by":2},…],"more":12,
+ "shuffle":false,"repeat":"off","steer":true}
 ```
 
 - `state`: `waiting` (silent start: no song, and no paused title, is shared until the host has made
@@ -177,8 +186,13 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   seat. Published without it they reach the guests as `changing`, with changes closed, until the
   seat comes (`show` follows) or the host publishes `waiting`; in `start` they are `no`/`no_seat`.
 - `now.song` is the same as the `pick` it was, if it was one; `by` is who asked for it, or null.
-- `picks`: at most 40, in play order; nothing private, no gap, no promise of when.
-- `by`, in `now` and in `picks`, is a `participant` this run has had, here still or not. A state
+- `picks`: the guests' requests that wait, wherever they are, at most 40, in play order; the server
+  counts them by it.
+- `queue`: the first hundred of what plays after `now`, in order, and `more` how many follow them.
+  `entry` is the host's own number for that place in the queue, which moves with it; a request's is
+  its `pick`. Nothing private and no station is in it.
+- `repeat` is `off`, `all` or `one`. `steer`: the host lets the guests steer.
+- `by`, in `now`, `picks` and `queue`, is a `participant` this run has had, here still or not. A state
   that credits any other is not shown, and is answered `no`/`no_one` with `ask` null; what else
   came with it (the answer to a change) counts. In `attach` the answer carries the `ask` and
   **nothing is attached**: the app attaches again inside the same ten seconds, crediting only those
@@ -192,7 +206,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 12,288 bytes: 64 × 64, red, green, blue.
 
 `refused.why`: `already_waiting`, `playing`, `unavailable`, `full`, `gone`, `search_again`,
-`changed`, `expired`.
+`changed`, `expired`, and of a steer `not_allowed`, `already`, `radio`.
 
 - `start.record` is the number of the words about a history that the host was shown (1 today),
   and says that one is to be kept. Null: none is, whatever `record` says later.
@@ -237,7 +251,9 @@ equal one is dropped (an equal one still says that the state holds under its `gr
   one that a new Start finds there, as after the app was closed and came back: the `proof` it would
   attach by is nowhere but in the app's memory.
 - `people`: `[{participant, name, here}]`; `here` false while the place of one away is held.
-- `change`: `{"add":{"handle","query","library"}}` or `{"withdraw":{"pick"}}`.
+- `change`: `{"add":{"handle","query","library","next"}}`, `{"withdraw":{"pick"}}`, or one of the
+  guests' acts (below, `steer`), as the guest said it. A `clear` is of everything ahead as it stood
+  at the `revision` of the `apply`.
 - `grant` in a `publish` or `pulse` is the newest the app was told, by `started`, `attached`,
   `mine` or `show`. Under an older one a `publish` is not shown: it may say what was so before.
 - `apply` is sent once. `op` rises for the run; the host keeps its own floor and never does one
@@ -296,6 +312,13 @@ sends is held to some 8 KiB a second as well (16 KiB may come at once), as a mes
 pieces is never a whole one; past it the connection is cut, with no `over`. What is written to a
 guest that does not read is held to about 128 KiB in the system besides the server's own 192.
 
+**What is here is promised.** The page always comes from the server it talks to, and an app does not:
+one that is installed meets servers older and newer than itself, and a message with one member more or
+one word unknown is refused whole. So from the first release that joins a Jam in an app, a change to
+any message of the guest's, either way, must be one that every released app still reads, or be made
+under a new name that no app is told unless it asked. An app that is told what it cannot read leaves
+that Jam to the browser (`unreadable`, "A guest in an app").
+
 ### The guest says
 
 | Word | Members |
@@ -303,14 +326,28 @@ guest that does not read is held to about 128 KiB in the system besides the serv
 | `join` | `name`, `terms` (the version of the notice it agreed to; 1) |
 | `resume` | `proof` |
 | `read` | `n` or null: the state again, and what became of change `n`; once a second |
-| `add` | `n`, `run`, `generation`, `handle` |
+| `add` | `n`, `run`, `generation`, `handle`, and `next` (before everything ahead: only one who steers may ask). `next` alone may be left out, which is no |
 | `withdraw` | `n`, `run`, `generation`, `pick` |
+| `steer` | `n`, `run`, `generation`, `revision` (of the view it was pressed on), `do` (one act, below) |
 | `search` | `n`, `text` (1 to 64 characters, 192 bytes) |
 | `leave` | none |
 | `beat` | none; at least every 25 s, and answered at once with a `beat` |
 
-`n` in `add` and `withdraw` is one sequence, each exactly one more than the last; `search` has a
+`n` in `add`, `withdraw` and `steer` is one sequence, each exactly one more than the last; `search` has a
 rising sequence of its own.
+
+`do` is one of these, each naming what it is meant for as the guest was shown it:
+
+| Act | Members |
+|---|---|
+| `play`, `pause` | `song`, that of `now`; null while no song is shown (a station, or a silent start) |
+| `skip`, `back` | `song` |
+| `seek` | `song`, `to_ms` |
+| `jump`, `remove` | `entry`, one of the queue |
+| `move` | `entry`, `after` (the entry it is to follow; null: before everything ahead) |
+| `clear` | none: everything ahead as it stood at `revision` |
+| `shuffle` | `on` |
+| `repeat` | `mode`: `off`, `all` or `one` |
 
 ### The guest is told
 
@@ -327,21 +364,31 @@ rising sequence of its own.
 | `beat` | none |
 
 ```
-{"view":{"run":"…","generation":1,"n":41,"state":"playing","open":true,"search":true,"here":3,
+{"view":{"run":"…","generation":1,"n":41,"revision":17,"state":"playing","open":true,"search":true,
+ "steer":true,"here":3,
  "people":[{"participant":2,"name":"Sam"},…],
  "now":{"song":"…","title":"…","artist":"…","duration_ms":201000,"position_ms":4100,
         "ago_ms":30,"sounding":true,"by":2,"name":"Sam"},
- "picks":[{"pick":"…","by":2,"name":"Sam","title":"…","artist":"…"}]}}
+ "queue":[{"entry":"…","title":"…","artist":"…","by":2,"name":"Sam"},…],"more":12,
+ "later":[{"entry":"…","title":"…","artist":"…","by":2,"name":"Sam"}],
+ "shuffle":false,"repeat":"off"}}
 ```
 
 - Always the whole state; `n` rises; a lower one is dropped. Unsent ones are replaced by the
-  newest. One body serves every guest: **a pick may be taken back by the guest whose
-  `participant` is its `by`**. A copied nickname gives nothing, and the server checks again.
+  newest. One body serves every guest: **a request may be taken back by the guest whose
+  `participant` is its `by`**, whether or not the guests steer. A copied nickname gives nothing, and the server checks again.
 - `people` are the guests who are there now, `here` of them; one whose place is only held is not
   among them, and neither is the host, who has no number and no name. The page gives the host a row
   and a mark of its own that no guest's row has.
 - `now` is there only while `playing`.
-- `name`, in `now` and in `picks`, is null where nobody asked for the song, and where the one who
+- `queue` is the first hundred of what plays after it, in order, the host's own songs among them, and
+  `more` how many follow. `later` has the guests' requests that wait among those, so that each guest
+  sees all their own. `by` and `name` are there while an entry is somebody's request, and null for the
+  host's own.
+- `revision` is the host's; a `steer` says it again. `steer`: the host lets the guests steer. `shuffle`
+  and `repeat` are the host's player's.
+- A view that would be longer than 40 KiB has its longest titles cut, all to one length.
+- `name` is null where nobody asked for the song, and where the one who
   did left so long ago that the name was let go: the last 256 are kept, and those still shown.
 - `state`: as the host's, and `host_away` (no fresh word from the host: changes are closed).
   `open` is whether a change can be asked for now.
@@ -350,7 +397,10 @@ rising sequence of its own.
 - `result.outcome`: `added`, `withdrawn`, or one of `already_waiting`, `playing`, `unavailable`,
   `full`, `five_waiting`, `gone`, `not_yours`, `search_again`, `changed`, `host_away`,
   `too_fast`, `busy` (the host's `expired` too: not done in its time, since J6), `unknown`
-  ("couldn't confirm: check the queue").
+  ("couldn't confirm: check the queue"). Of a steer also `moved`, `removed`, `cleared`, `skipped` and
+  `done` (any other act), and `already` (meant for a song that is no longer the one playing: somebody
+  was first), `not_allowed` (the host does not let the guests steer) and `radio` (a station has no
+  queue).
 - Before `welcome`, `no` with `unavailable`, `place_gone`, `full` or `busy` is the last
   word and the socket closes: there is nothing to put right on it. **`busy` to a `resume` leaves the way back as it
   was**: the guest keeps its proof and tries again, with the waits it uses after a lost
@@ -480,6 +530,43 @@ rising sequence of its own.
 - What people typed and what files say of themselves is text in an element of its own, with its own
   direction; what turns the direction of text is taken out here too. Of "Sam (2)" the number has its
   own element, which is never cut off.
+
+### A guest in an app
+
+`core/src/nexus/jam/joined.rs` decides, for both apps; the app has the socket, the thread, the clock
+and the screen. What happens is handed in with the time, each call gives back what the app does next,
+and `due` says when it is to be called again. What is drawn comes from `shown()` alone, and what is
+pressed goes in as a `Press`. It is the page's rules above, held by the page's own tests ported to
+`joined/tests`, and all of it holds but for what is said here.
+
+- **The door is the page's.** The app opens `wss` at the link's origin and path with `/live` after it,
+  and says that origin as its `Origin`, as the page does; no cookie, login, device or account of the
+  person's goes with it, and no redirect is followed. The server needs nothing new for it, and cannot
+  tell the one from the other. So a link to any server's Jam will do, and that server learns the name
+  that was typed and nothing else.
+- **Nothing is kept.** The proof is in memory. An app that is closed whole has left its place held, and
+  joins again as somebody new.
+- **Out of sight** is for the app to say (`sight`), and then holds as it does for the page: half a
+  minute, and the line is let go. It is the app that is out of sight, not the Jam's screen: a guest
+  who looks at another screen of the app is in sight. A phone says it as its screen goes off or
+  another app comes in front; Windows, whose Jam goes on from the tray, never does.
+- **One Jam at a time.** A `Join` while in one does nothing: that Jam is left first.
+- **Play now** is two changes, made as one: an `add` with `next`, and then a `jump` to the entry it
+  became, known by being the guest's own and new since the press. `already_waiting` jumps to the one
+  that waits. While a silent host waits, `play` of the request does it. It starts nothing once the
+  moment has passed: the line lost, the app put away, or `unknown` for an answer; the song is then
+  next, and that is said. Where the host does not let the guests steer it is a plain `add`, and so it
+  is in a station.
+- **A song of one's own library** is looked for in the host's by title and artist, then by title alone.
+  Only one that is the same in both, but for capitals, accents and marks, is played or added by itself.
+  Otherwise, and whenever it cannot be looked for at once, the search is shown for the guest to choose
+  from, and nothing starts by itself. Neither a library's number nor an address is ever sent.
+- **What an app cannot read** ends the Jam in the app, and it offers the browser: also a refusal that no
+  server of today gives.
+- **A Clear against an older server.** A server built before 23 December 2026 counts a Clear among a
+  guest's own changes, and refuses a quick one `too_fast` for that; the app then says how often a
+  queue can be cleared, which is not the reason there. Nothing on the wire tells the two servers apart,
+  and the advice does no harm.
 
 ## The hosting app's rules
 
