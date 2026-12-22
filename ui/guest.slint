@@ -1,0 +1,1086 @@
+// The Jam this person is in as a guest: the join page and the Jam's own panel in the queue's
+// place, one thing at a time in it with Leave always in sight; the bar and Now Playing while in
+// one; and the strip along the bottom. All of it is painted from `Guest`.
+
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Player, App, Page, Linked } from "types.slint";
+import { Icon, IconButton, Field, Slider, ScrollThumb, Reorder } from "widgets.slint";
+import { Jam, JamButton, JamTab, Naming, Note, Scrolls } from "jam.slint";
+import { Guest, GuestPerson, GuestSong, GuestFound, Say } from "guest-types.slint";
+import { ListView } from "std-widgets.slint";
+
+component Wrong inherits Text {
+    color: Theme.danger;
+    font-size: 12px;
+    wrap: word-wrap;
+    accessible-role: text;
+}
+
+component Heading inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+component GuestField inherits Field {
+    gained => { Jam.has-keys = true; }
+    left => { Jam.has-keys = false; }
+}
+
+// ----- Joining -------------------------------------------------------------------------------
+
+component DoorPane inherits Rectangle {
+    property <bool> joining: Guest.stage == 1;
+    VerticalLayout {
+        spacing: 10px;
+        Scrolls {
+            Heading { text: Say.jam-link; }
+            HorizontalLayout {
+                spacing: 8px;
+                link := GuestField {
+                    horizontal-stretch: 1;
+                    height: 40px;
+                    text <=> Guest.link;
+                    label: Say.jam-link;
+                    accepted => { Guest.join(); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    JamButton {
+                        height: 34px;
+                        compact: true;
+                        text: Say.paste;
+                        enabled: !root.joining;
+                        clicked => { link.paste(); }
+                    }
+                }
+            }
+            if Guest.link-wrong != "": Wrong { text: Guest.link-wrong; }
+            Rectangle { height: 6px; }
+            Heading { text: Say.your-name; }
+            GuestField {
+                height: 40px;
+                text <=> Guest.name;
+                label: Say.your-name;
+                accepted => { Guest.join(); }
+            }
+            if Guest.name-wrong != "": Wrong { text: Guest.name-wrong; }
+            if Guest.name-wrong == "": Note { text: Say.name-rule; }
+            Rectangle { height: 6px; }
+            Text {
+                text: Say.where-it-plays;
+                color: Theme.text;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Note { text: Say.may-be-kept; }
+        }
+
+        if Guest.wrong != "" && !root.joining: Wrong {
+            font-size: 13px;
+            text: Guest.wrong;
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            JamButton {
+                primary: true;
+                busy: root.joining;
+                enabled: !root.joining;
+                text: root.joining ? Say.joining : Say.join;
+                clicked => { Guest.join(); }
+            }
+            if root.joining: JamButton {
+                text: Say.cancel;
+                clicked => { Guest.leave(); }
+            }
+        }
+        if Guest.browser && !root.joining: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: Say.open-in-browser;
+                clicked => { Guest.open-browser(); }
+            }
+        }
+    }
+}
+
+component OverPane inherits Rectangle {
+    VerticalLayout {
+        alignment: start;
+        spacing: 12px;
+        Text {
+            text: Guest.ended;
+            color: Theme.text;
+            font-size: 15px;
+            wrap: word-wrap;
+            accessible-role: text;
+        }
+        if Guest.again: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                primary: true;
+                text: Say.join-again;
+                clicked => { Guest.join(); }
+            }
+        }
+        if Guest.ended-browser: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: Say.open-in-browser;
+                clicked => { Guest.open-browser(); }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: Say.join-a-jam;
+                clicked => { Guest.dismiss(); }
+            }
+        }
+    }
+}
+
+// ----- The queue -----------------------------------------------------------------------------
+
+// Whose request a song is, and its artist. What is no name has a look that no name has.
+component Whose inherits Rectangle {
+    in property <int> whose;
+    in property <string> by;
+    in property <string> by-mark;
+    in property <string> artist;
+    height: 16px;
+    min-width: 0px;
+    if root.whose == 0: Text {
+        width: 100%;
+        height: 100%;
+        text: root.artist;
+        color: Theme.muted;
+        font-size: 12px;
+        overflow: elide;
+    }
+    if root.whose == 1 || root.whose == 2: HorizontalLayout {
+        alignment: start;
+        Text {
+            text: Say.picked-by + " ";
+            color: Theme.muted;
+            font-size: 12px;
+        }
+        Text {
+            text: root.whose == 1 ? Say.you : Say.gone;
+            color: root.whose == 1 ? Theme.accent-bright : Theme.faint;
+            font-size: 12px;
+            font-weight: 700;
+            font-italic: root.whose == 2;
+        }
+        Text {
+            max-width: max(0px, root.width - 150px);
+            text: root.artist == "" ? "" : " · " + root.artist;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
+        }
+    }
+    if root.whose == 3: Naming {
+        width: 100%;
+        before: Say.picked-by + " ";
+        name: root.by;
+        mark: root.by-mark;
+        after: root.artist == "" ? "" : " · " + root.artist;
+    }
+}
+
+component SongRow inherits Rectangle {
+    in property <GuestSong> song;
+    in property <int> index;
+    in property <length> list-top;
+    in property <length> list-bottom;
+    callback nudge(by: length);
+    property <bool> steers: Guest.can-rows == 2;
+    property <bool> lit: touch.has-hover || keys.has-focus;
+    property <int> drag-order;
+
+    height: 52px;
+    border-radius: 6px;
+    background: self.lit || reorder.dragging ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    opacity: reorder.dragging || root.song.going ? 0.55 : 1;
+    accessible-role: list-item;
+    accessible-label: self.song.title + ", " + self.song.artist;
+    accessible-action-default => { if root.steers { Guest.jump(root.song.entry); } }
+
+    reorder := Reorder {
+        enabled: root.steers && root.song.kind == 0;
+        index: root.index;
+        count: Guest.places;
+        list-top: root.list-top;
+        list-bottom: root.list-bottom;
+        moved(from, delta) => { Guest.moved(from, delta, root.drag-order); }
+        nudge(by) => { root.nudge(by); }
+    }
+
+    keys := FocusScope {
+        focus-gained(reason) => { Jam.has-keys = true; }
+        focus-lost(reason) => { Jam.has-keys = false; }
+        key-pressed(event) => {
+            if event.text == Key.Return && root.steers {
+                Guest.jump(root.song.entry);
+                return accept;
+            }
+            if event.text == Key.Delete && root.song.take-back == 2 {
+                Guest.take-back(root.song.entry);
+                return accept;
+            }
+            if event.text == Key.Delete && root.steers {
+                Guest.remove(root.song.entry);
+                return accept;
+            }
+            if event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift) {
+                Guest.row-menu(root.song.entry, root.absolute-position.x + 40px, root.absolute-position.y + root.height);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: reorder.dragging ? grabbing : default;
+        double-clicked => { if root.steers { Guest.jump(root.song.entry); } }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                Guest.row-menu(root.song.entry, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.drag-order = Guest.order;
+                reorder.press(self.mouse-y);
+            }
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { reorder.release(); }
+            if event.kind == PointerEventKind.cancel { reorder.cancel(); }
+        }
+        moved => { if self.pressed { reorder.drag(self.mouse-x, self.mouse-y); } }
+
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 8px;
+            Rectangle {
+                width: 28px;
+                if !(root.lit && root.steers): Text {
+                    width: 100%;
+                    text: root.song.place > 0 ? root.song.place : "";
+                    color: Theme.faint;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if root.lit && root.steers: IconButton {
+                    width: 28px;
+                    height: 28px;
+                    icon: Icons.play-fill;
+                    icon-size: 14px;
+                    tint: Theme.text;
+                    label: Say.play-now + ": " + root.song.title;
+                    clicked => { Guest.jump(root.song.entry); }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.song.title;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+                Whose {
+                    whose: root.song.whose;
+                    by: root.song.by;
+                    by-mark: root.song.by-mark;
+                    artist: root.song.artist;
+                }
+            }
+
+            if root.song.take-back != 0: VerticalLayout {
+                alignment: center;
+                JamButton {
+                    height: 28px;
+                    compact: true;
+                    // (A grey one says why when it is pressed.)
+                    opacity: root.song.take-back == 2 && !root.song.going ? 1 : 0.5;
+                    text: root.song.going ? Say.taking-back : Say.take-back;
+                    accessible-label: Say.take-back + ": " + root.song.title;
+                    clicked => { if !root.song.going { Guest.take-back(root.song.entry); } }
+                }
+            }
+            if root.song.take-back == 0 && root.steers: Rectangle {
+                width: 30px;
+                if root.lit: more := IconButton {
+                    icon: Icons.ellipsis;
+                    label: "More options for " + root.song.title;
+                    clicked => { Guest.row-menu(root.song.entry, more.absolute-position.x, more.absolute-position.y + more.height); }
+                }
+            }
+        }
+    }
+}
+
+// How many more this person may add, and Clear.
+component Foot inherits HorizontalLayout {
+    in property <bool> clears;
+    vertical-stretch: 0;
+    spacing: 8px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        alignment: center;
+        Note { text: Guest.room; }
+    }
+    if root.clears: VerticalLayout {
+        alignment: center;
+        JamButton {
+            height: 30px;
+            compact: true;
+            opacity: Guest.can-clear == 2 ? 1 : 0.5;
+            text: Say.clear-queue;
+            clicked => { Guest.clear(); }
+        }
+    }
+}
+
+component QueuePane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        Rectangle {
+            vertical-stretch: 1;
+            if Guest.queue.length == 0: Text {
+                x: 4px;
+                y: 6px;
+                text: Say.queue-empty;
+                color: Theme.faint;
+                font-size: 13px;
+            }
+            list := ListView {
+                x: 0;
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: always-off;
+                horizontal-scrollbar-policy: always-off;
+                for song[index] in Guest.queue: Rectangle {
+                    height: song.kind == 1 ? 34px : 52px;
+                    if song.kind == 1: Heading {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: song.title;
+                        vertical-alignment: center;
+                    }
+                    if song.kind != 1: SongRow {
+                        x: 0;
+                        width: parent.width - 14px;
+                        song: song;
+                        index: index;
+                        list-top: list.absolute-position.y;
+                        list-bottom: list.absolute-position.y + list.height;
+                        nudge(by) => {
+                            list.content-y = clamp(list.content-y + by, min(0px, list.visible-height - list.content-height), 0px);
+                        }
+                    }
+                }
+            }
+            ScrollThumb {
+                x: parent.width - self.width + 6px;
+                content-y <=> list.content-y;
+                content-height: list.content-height;
+                visible-height: list.visible-height;
+            }
+        }
+        Foot { clears: Guest.can-clear != 0; }
+    }
+}
+
+// ----- Finding a song ------------------------------------------------------------------------
+
+component FoundRow inherits Rectangle {
+    in property <GuestFound> found;
+    property <bool> plays: Guest.can-next != 0;
+    height: 52px;
+    border-radius: 6px;
+    background: touch.has-hover ? Theme.hover : transparent;
+    accessible-role: list-item;
+    accessible-label: self.found.title + ", " + self.found.artist;
+    accessible-action-default => { Guest.choose(root.found.handle); }
+
+    touch := TouchArea {
+        double-clicked => { Guest.choose(root.found.handle); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                Guest.found-menu(root.found.handle, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: root.plays ? 0px : 8px;
+            padding-right: 4px;
+            spacing: 6px;
+            if root.plays: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.play-fill;
+                    icon-size: 14px;
+                    tint: Theme.text;
+                    opacity: Guest.can-next == 2 && root.found.stands != 1 ? 1 : 0.35;
+                    label: Say.play-now + ": " + root.found.title;
+                    clicked => { Guest.choose(root.found.handle); }
+                    keys-gained => { Jam.has-keys = true; }
+                    keys-lost => { Jam.has-keys = false; }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.found.title;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.found.artist;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+            if root.found.stands != 0: Text {
+                text: root.found.stands == 1 ? Say.adding : Say.added;
+                color: root.found.stands == 1 ? Theme.muted : Theme.accent-bright;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            if root.found.stands == 0: VerticalLayout {
+                alignment: center;
+                JamButton {
+                    height: 30px;
+                    compact: true;
+                    opacity: Guest.can-add == 2 ? 1 : 0.5;
+                    text: Say.add;
+                    accessible-label: Say.add + ": " + root.found.title;
+                    clicked => { Guest.add(root.found.handle); }
+                }
+            }
+        }
+    }
+}
+
+component FindPane inherits Rectangle {
+    property <int> to-box: Guest.to-box;
+    function take-keys() {
+        if self.to-box != Guest.to-box-had {
+            Guest.to-box-had = self.to-box;
+            box.focus();
+        }
+    }
+    changed to-box => { self.take-keys(); }
+    init => { self.take-keys(); }
+    VerticalLayout {
+        spacing: 8px;
+        box := GuestField {
+            height: 40px;
+            text <=> Guest.box;
+            label: Say.find-a-song;
+            placeholder: Say.find-hint;
+            edited => { Guest.typed(); }
+            accepted => { Guest.search(); }
+        }
+        if Guest.note != "" || Guest.search-again: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: Guest.note;
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+            if Guest.search-again: VerticalLayout {
+                alignment: center;
+                JamButton {
+                    height: 30px;
+                    compact: true;
+                    text: Say.try-again;
+                    clicked => { Guest.try-again(); }
+                }
+            }
+        }
+        Scrolls {
+            for found in Guest.found: FoundRow { found: found; }
+        }
+        Foot { }
+    }
+}
+
+// ----- Here now ------------------------------------------------------------------------------
+
+component PersonRow inherits Rectangle {
+    in property <GuestPerson> person;
+    property <bool> marked: self.person.kind != 2;
+    height: 40px;
+    border-radius: 8px;
+    background: self.person.kind == 0 ? Theme.accent.with-alpha(0.16) : transparent;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.person.kind == 0 ? Icons.party-popper : Icons.user-round;
+                size: 18px;
+                tint: root.marked ? Theme.accent-bright : Theme.muted;
+            }
+        }
+        // The host and this person, marked as no name can be.
+        if root.marked: Text {
+            text: root.person.kind == 0 ? Say.host : Say.you;
+            color: Theme.accent-bright;
+            font-size: 14px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        if root.person.kind == 0: Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: Say.host-does;
+            color: Theme.muted;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.person.kind != 0: VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            Naming {
+                name: root.person.name;
+                mark: root.person.mark;
+                ink: root.marked ? Theme.muted : Theme.text;
+                font-size: 14px;
+            }
+        }
+    }
+}
+
+component PeoplePane inherits Rectangle {
+    VerticalLayout {
+        spacing: 8px;
+        Note { text: Guest.me; }
+        Heading { text: Say.here-now; }
+        Scrolls {
+            for person in Guest.people: PersonRow { person: person; }
+        }
+    }
+}
+
+// ----- The panel -----------------------------------------------------------------------------
+
+export component GuestPanel inherits Rectangle {
+    in property <bool> over;
+    property <bool> inside: Guest.stage == 2;
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: self.over ? 1px : 0px;
+    border-color: Theme.line;
+    drop-shadow-blur: self.over ? 28px : 0px;
+    drop-shadow-color: self.over ? #000000a0 : transparent;
+    clip: true;
+
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            // (Where this PC can host one too, the page before this one is that.)
+            if Guest.stage == 0 && Jam.offered: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.chevron-left;
+                    label: "Back";
+                    clicked => { Guest.door-open = false; }
+                    keys-gained => { Jam.has-keys = true; }
+                    keys-lost => { Jam.has-keys = false; }
+                }
+            }
+            Text {
+                text: root.inside ? Say.in-a-jam : Guest.stage == 3 ? "Jam" : Say.join-a-jam;
+                color: Theme.text;
+                font-family: Theme.display;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            if root.inside: VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                JamButton {
+                    height: 30px;
+                    compact: true;
+                    text: Say.leave;
+                    clicked => { Guest.leave(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.x;
+                    label: "Close";
+                    clicked => {
+                        Jam.open = false;
+                        if Guest.stage == 3 { Guest.dismiss(); }
+                    }
+                }
+            }
+        }
+
+        if Guest.stage < 2: DoorPane { vertical-stretch: 1; }
+        if Guest.stage == 3: OverPane { vertical-stretch: 1; }
+
+        if root.inside: Text {
+            text: Guest.line != 0 ? Guest.strip : Guest.rule;
+            color: Guest.line != 0 ? Theme.warm : Theme.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        if root.inside: HorizontalLayout {
+            height: 34px;
+            spacing: 18px;
+            alignment: start;
+            JamTab {
+                text: "Queue";
+                selected: Guest.pane == 0;
+                clicked => { Guest.pane = 0; }
+            }
+            JamTab {
+                text: Say.find-a-song;
+                selected: Guest.pane == 1;
+                clicked => {
+                    Guest.pane = 1;
+                    Guest.to-box += 1;
+                }
+            }
+            JamTab {
+                text: "People " + Guest.people-count;
+                selected: Guest.pane == 2;
+                clicked => { Guest.pane = 2; }
+            }
+        }
+        // (With the line lost this is the last there was.)
+        if root.inside && Guest.pane == 0: QueuePane { vertical-stretch: 1; opacity: Guest.line == 0 ? 1 : 0.5; }
+        if root.inside && Guest.pane == 1: FindPane { vertical-stretch: 1; opacity: Guest.line == 0 ? 1 : 0.5; }
+        if root.inside && Guest.pane == 2: PeoplePane { vertical-stretch: 1; opacity: Guest.line == 0 ? 1 : 0.5; }
+    }
+}
+
+// ----- The bar, Now Playing and the strip ----------------------------------------------------
+
+// A grey one is still pressed: core says why it does nothing.
+component Control inherits IconButton {
+    in property <int> can;
+    keyboard: true;
+    enabled: self.can != 0;
+    opacity: self.can == 2 ? 1 : 0.35;
+}
+
+export component GuestBar inherits Rectangle {
+    in property <bool> wide: true;
+    property <length> side: max(220px, self.width * 0.28);
+    height: 84px;
+    opacity: Guest.line == 0 ? 1 : 0.6;
+
+    Rectangle {
+        x: 12px;
+        width: root.side;
+        HorizontalLayout {
+            spacing: 14px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 56px;
+                    height: 56px;
+                    border-radius: 6px;
+                    background: Theme.raised;
+                    clip: true;
+                    Icon {
+                        source: Icons.party-popper;
+                        size: 22px;
+                        tint: Theme.faint;
+                    }
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: Guest.picture;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: App.page == Page.now-playing ? "Close Now Playing" : "Open Now Playing";
+                        accessible-action-default => { self.clicked(); }
+                        clicked => {
+                            if App.page == Page.now-playing { App.go-back(); } else { App.navigate("now-playing"); }
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: Guest.has-song ? Guest.title : Guest.instead;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if Guest.has-song: Text {
+                    text: Guest.artist;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                if Guest.has-song && Guest.whose != 0: Whose {
+                    whose: Guest.whose;
+                    by: Guest.by;
+                    by-mark: Guest.by-mark;
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: root.side + 12px;
+        width: root.width - 2 * root.side - 24px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Control {
+                        can: Guest.can-shuffle;
+                        icon: Icons.shuffle;
+                        icon-size: 17px;
+                        active: Guest.shuffle-on;
+                        label: Guest.shuffle-on ? "Turn off shuffle" : "Shuffle";
+                        clicked => { Guest.shuffle(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Control {
+                        can: Guest.can-back;
+                        icon: Icons.prev-fill;
+                        icon-size: 17px;
+                        tint: Theme.text;
+                        label: "Previous";
+                        clicked => { Guest.previous(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Control {
+                        can: Guest.can-play;
+                        width: 38px;
+                        height: 38px;
+                        background: self.has-hover ? Theme.text.darker(0.1) : Theme.text;
+                        icon: Guest.sounding ? Icons.pause-fill : Icons.play-fill;
+                        icon-size: 16px;
+                        tint: Theme.base;
+                        hover-tint: Theme.base;
+                        label: Guest.sounding ? "Pause" : "Play";
+                        clicked => { Guest.toggle(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Control {
+                        can: Guest.can-skip;
+                        icon: Icons.next-fill;
+                        icon-size: 17px;
+                        tint: Theme.text;
+                        label: "Next";
+                        clicked => { Guest.next(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Control {
+                        can: Guest.can-repeat;
+                        icon: Guest.repeat == 2 ? Icons.repeat-1 : Icons.repeat;
+                        icon-size: 17px;
+                        active: Guest.repeat != 0;
+                        label: Guest.repeat == 0 ? "Repeat" : Guest.repeat == 1 ? "Repeat one" : "Turn off repeat";
+                        clicked => { Guest.cycle-repeat(); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                height: 18px;
+                if Guest.working != "" || !Guest.has-song || Guest.can-seek == 0: Text {
+                    text: Guest.working;
+                    color: Theme.accent-bright;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                // (There through a word about a press, so that what is held on it is not let go.)
+                if Guest.has-song && Guest.can-seek != 0: HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        width: 44px;
+                        text: Player.clock(seek.dragging ? seek.drag-value * Guest.duration : Guest.position);
+                        color: Theme.muted;
+                        font-size: 12px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    seek := Slider {
+                        width: clamp(root.width - 2 * root.side - (Guest.working == "" ? 140px : 240px), 100px, 640px);
+                        value: Guest.duration > 0 ? Guest.position / Guest.duration : 0;
+                        enabled: Guest.can-seek == 2;
+                        label: "Seek";
+                        gesture-revision: Guest.seek-revision;
+                        released(value) => { Guest.seek(value * Guest.duration); }
+                    }
+                    Text {
+                        width: 44px;
+                        text: Player.clock(Guest.duration);
+                        color: Theme.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: root.width - root.side - 12px;
+        width: root.side;
+        HorizontalLayout {
+            alignment: end;
+            spacing: 2px;
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.picture-in-picture-2;
+                    icon-size: 17px;
+                    label: "Mini player";
+                    clicked => { Player.open-mini(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.list-music;
+                    icon-size: 17px;
+                    active: Jam.open && !Linked.open;
+                    label: "Queue";
+                    clicked => {
+                        if Jam.open && !Linked.open && Guest.pane == 0 {
+                            Jam.open = false;
+                        } else {
+                            Linked.open = false;
+                            Guest.pane = 0;
+                            Jam.open = true;
+                        }
+                    }
+                }
+            }
+            if Linked.has-connect: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    keyboard: true;
+                    icon: Icons.monitor-speaker;
+                    icon-size: 17px;
+                    active: Linked.open;
+                    label: "Connect";
+                    clicked => {
+                        Linked.open = !Linked.open;
+                        if Linked.open { Linked.opened(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// (Modest: the picture that is sent is 64 dots wide.)
+export component GuestNowPlaying inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        padding: 48px;
+        spacing: 8px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 128px;
+                height: 128px;
+                border-radius: 10px;
+                background: Theme.raised;
+                clip: true;
+                Icon {
+                    source: Icons.party-popper;
+                    size: 40px;
+                    tint: Theme.faint;
+                }
+                Image {
+                    width: 100%;
+                    height: 100%;
+                    source: Guest.picture;
+                }
+            }
+        }
+        Rectangle { height: 10px; }
+        Text {
+            text: Guest.has-song ? Guest.title : Guest.instead;
+            color: Theme.text;
+            font-family: Theme.display;
+            font-size: Guest.has-song ? 28px : 22px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if Guest.has-song: Text {
+            text: Guest.artist;
+            color: Theme.muted;
+            font-size: 16px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if Guest.has-song && Guest.whose != 0: HorizontalLayout {
+            alignment: center;
+            Text {
+                text: Say.picked-by + " ";
+                color: Theme.muted;
+                font-size: 13px;
+            }
+            Text {
+                max-width: max(0px, root.width - 260px);
+                text: Guest.whose == 1 ? Say.you : Guest.whose == 2 ? Say.gone : Guest.by;
+                color: Guest.whose == 1 ? Theme.accent-bright : Guest.whose == 2 ? Theme.faint : Theme.text;
+                font-size: 13px;
+                font-weight: Guest.whose == 1 ? 700 : 400;
+                font-italic: Guest.whose == 2;
+                overflow: elide;
+            }
+            if Guest.whose == 3 && Guest.by-mark != "": Text {
+                text: " " + Guest.by-mark;
+                color: Theme.faint;
+                font-size: 13px;
+            }
+        }
+        Text {
+            text: Guest.strip;
+            color: Theme.accent-bright;
+            font-size: 13px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// The one line that says there is one, or how it ended: it opens the panel.
+export component GuestStrip inherits Rectangle {
+    background: touch.has-hover ? Theme.hover : Theme.raised;
+    accessible-role: button;
+    accessible-label: words.text;
+    accessible-action-default => { touch.clicked(); }
+
+    keys := FocusScope {
+        focus-gained(reason) => {
+            Jam.has-keys = true;
+            Jam.strip-keys = true;
+        }
+        focus-lost(reason) => {
+            Jam.has-keys = false;
+            Jam.strip-keys = false;
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                touch.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            Linked.open = false;
+            Jam.open = true;
+        }
+    }
+
+    if keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Theme.text;
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.party-popper;
+                size: 13px;
+                tint: Theme.accent-bright;
+            }
+        }
+        words := Text {
+            text: Guest.stage == 3 ? Guest.ended : Guest.strip;
+            accessible-role: none;
+            color: Guest.stage == 2 && Guest.line != 0 ? Theme.warm : Theme.accent-bright;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}

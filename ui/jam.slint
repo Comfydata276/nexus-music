@@ -6,6 +6,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon, IconButton, TextButton, ScrollThumb, Toggle } from "widgets.slint";
+import { Guest, Say } from "guest-types.slint";
 
 // A name is in two parts: what of it may be cut short, and the number at its end that tells
 // two of one name apart, which may not.
@@ -155,21 +156,21 @@ component SteerRow inherits HorizontalLayout {
     }
 }
 
-component JamButton inherits TextButton {
+export component JamButton inherits TextButton {
     horizontal-stretch: 0;
     keyboard: true;
     keys-gained => { Jam.has-keys = true; }
     keys-lost => { Jam.has-keys = false; }
 }
 
-component Note inherits Text {
+export component Note inherits Text {
     color: Theme.muted;
     font-size: 12px;
     wrap: word-wrap;
 }
 
 // Words, a name, and more words in what room is left. The name is cut before its number is.
-component Naming inherits Rectangle {
+export component Naming inherits Rectangle {
     in property <string> before;
     in property <string> name;
     in property <string> mark;
@@ -219,7 +220,7 @@ component Naming inherits Rectangle {
     }
 }
 
-component JamTab inherits Rectangle {
+export component JamTab inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
     callback clicked;
@@ -265,7 +266,7 @@ component JamTab inherits Rectangle {
 }
 
 // A list, or a page, that scrolls by itself under what stays put.
-component Scrolls inherits Rectangle {
+export component Scrolls inherits Rectangle {
     vertical-stretch: 1;
     min-height: 0px;
     scroll := ScrollView {
@@ -528,6 +529,16 @@ component StartPane inherits Rectangle {
                 compact: true;
                 text: "Past Jams";
                 clicked => { Jam.open-past(); }
+            }
+        }
+        // Somebody else's, as a guest (guest.slint).
+        if Guest.offered: HorizontalLayout {
+            alignment: start;
+            JamButton {
+                height: 34px;
+                compact: true;
+                text: Say.join-a-jam;
+                clicked => { Guest.door-open = true; }
             }
         }
     }
@@ -1066,6 +1077,8 @@ global Standing {
 
 // The way in at the foot of Connect, where the side bar's is out of sight in a low window.
 export component JamDoor inherits Rectangle {
+    // In somebody else's.
+    property <bool> guest: Guest.offered && Guest.stage == 2;
     callback clicked;
     callback keys-gained();
     callback keys-lost();
@@ -1104,7 +1117,7 @@ export component JamDoor inherits Rectangle {
             Icon {
                 source: Icons.party-popper;
                 size: 18px;
-                tint: Jam.on ? Theme.accent-bright : Theme.muted;
+                tint: Jam.on || root.guest ? Theme.accent-bright : Theme.muted;
             }
         }
         VerticalLayout {
@@ -1113,15 +1126,16 @@ export component JamDoor inherits Rectangle {
             alignment: center;
             spacing: 2px;
             name := Text {
-                text: Jam.on ? "Jam" : "Start a Jam";
-                color: Jam.on ? Theme.accent-bright : Theme.text;
+                text: Jam.on || root.guest ? "Jam" : Jam.offered ? "Start a Jam" : Say.join-a-jam;
+                color: Jam.on || root.guest ? Theme.accent-bright : Theme.text;
                 font-size: 14px;
                 font-weight: 600;
                 overflow: elide;
                 accessible-role: none;
             }
             about := Text {
-                text: Jam.on ? "You’re hosting · " + Standing.words() : "Friends add songs by phone";
+                text: Jam.on ? "You’re hosting · " + Standing.words() : root.guest ? Guest.strip
+                    : Jam.offered ? "Friends add songs by phone" : Say.where-it-plays;
                 color: Theme.muted;
                 font-size: 12px;
                 overflow: elide;

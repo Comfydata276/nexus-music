@@ -1,0 +1,169 @@
+// What the window knows of a Jam this person joins or is in as a guest: painted from core's one
+// view of it (src/controller/jam_guest.rs), and every press handed back. Nothing is decided here.
+// Nothing of it is ever shown in a build that has none of it (`Guest.offered`).
+
+// A name is in two parts, as in jam.slint: the number at its end is never cut off.
+export struct GuestPerson {
+    // 0 the host, 1 this person, 2 another guest.
+    kind: int,
+    name: string,
+    mark: string,
+}
+
+export struct GuestSong {
+    // 0 a song with its place in the queue; 1 the line "and N more after these" (`title`);
+    // 2 one of the guests' songs among those.
+    kind: int,
+    entry: string,
+    place: int,
+    title: string,
+    artist: string,
+    // Whose request: 0 the host's own, 1 this person's, 2 somebody's who left, 3 a guest's.
+    whose: int,
+    by: string,
+    by-mark: string,
+    // How a control stands: 0 not there, 1 grey, 2 can be pressed.
+    take-back: int,
+    going: bool,
+}
+
+export struct GuestFound {
+    handle: string,
+    title: string,
+    artist: string,
+    // 0 ready, 1 on its way, 2 added.
+    stands: int,
+}
+
+export global Guest {
+    in property <bool> offered;
+    // 0 in none, 1 joining, 2 in a Jam, 3 it is over.
+    in property <int> stage;
+    // The join page was asked for, where this PC could host one too.
+    in-out property <bool> door-open;
+    // 0 Queue, 1 Find a song, 2 People.
+    in-out property <int> pane;
+    // Rises when what the keyboard may be on goes from a list.
+    in property <int> gone;
+
+    // ----- Joining, and how it ended
+    in-out property <string> link;
+    in-out property <string> name;
+    in property <string> link-wrong;
+    in property <string> name-wrong;
+    in property <string> wrong;
+    in property <bool> browser;
+    in property <string> ended;
+    in property <bool> again;
+    in property <bool> ended-browser;
+    callback join();
+    callback open-browser();
+    callback dismiss();
+
+    // ----- In it
+    in property <string> strip;
+    // 0 steady, 1 reconnecting, 2 the host is away.
+    in property <int> line;
+    in property <string> rule;
+    in property <string> me;
+    in property <[GuestPerson]> people;
+    in property <int> people-count;
+    in property <bool> has-song;
+    in property <string> title;
+    in property <string> artist;
+    in property <int> whose;
+    in property <string> by;
+    in property <string> by-mark;
+    in property <image> picture;
+    in property <string> instead;
+    // In seconds.
+    in property <float> position;
+    in property <float> duration;
+    // Rises with the song: a seek held through that is not made.
+    in property <int> seek-revision;
+    in property <int> can-play;
+    in property <bool> sounding;
+    in property <int> can-skip;
+    in property <int> can-back;
+    in property <int> can-seek;
+    in property <int> can-shuffle;
+    in property <bool> shuffle-on;
+    in property <int> can-repeat;
+    // 0 off, 1 all, 2 one.
+    in property <int> repeat;
+    in property <int> can-clear;
+    in property <int> can-rows;
+    in property <int> can-add;
+    in property <int> can-next;
+    in property <[GuestSong]> queue;
+    // The songs of `queue` with a place, which are its first ones.
+    in property <int> places;
+    // Rises when they are others, or in another order.
+    in property <int> order;
+    in property <string> working;
+    in property <string> room;
+    callback leave();
+    callback toggle();
+    callback next();
+    callback previous();
+    callback shuffle();
+    callback cycle-repeat();
+    callback seek(seconds: float);
+    callback clear();
+    callback jump(entry: string);
+    callback remove(entry: string);
+    callback take-back(entry: string);
+    callback row-menu(entry: string, x: length, y: length);
+    callback moved(from: int, by: int, order: int);
+
+    // ----- Finding a song
+    in-out property <string> box;
+    // Rises when the box is to have the keyboard.
+    in-out property <int> to-box;
+    in-out property <int> to-box-had;
+    in property <string> note;
+    in property <bool> search-again;
+    in property <[GuestFound]> found;
+    callback typed();
+    callback search();
+    callback try-again();
+    callback choose(handle: string);
+    callback add(handle: string);
+    callback found-menu(handle: string, x: length, y: length);
+}
+
+// The words that never change, all core's (`joined/words.rs`): put here once, as the window is made.
+export global Say {
+    in property <string> join-a-jam;
+    in property <string> jam-link;
+    in property <string> paste;
+    in property <string> your-name;
+    in property <string> name-rule;
+    in property <string> where-it-plays;
+    in property <string> may-be-kept;
+    in property <string> join;
+    in property <string> joining;
+    in property <string> cancel;
+    in property <string> open-in-browser;
+    in property <string> join-again;
+    in property <string> in-a-jam;
+    in property <string> leave;
+    in property <string> here-now;
+    in property <string> host;
+    in property <string> host-does;
+    in property <string> you;
+    in property <string> gone;
+    in property <string> picked-by;
+    in property <string> take-back;
+    in property <string> taking-back;
+    in property <string> play-now;
+    in property <string> remove;
+    in property <string> clear-queue;
+    in property <string> queue-empty;
+    in property <string> find-a-song;
+    in property <string> find-hint;
+    in property <string> try-again;
+    in property <string> add;
+    in property <string> adding;
+    in property <string> added;
+}

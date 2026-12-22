@@ -5,6 +5,7 @@ import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Jam, JamDoor } from "jam.slint";
+import { Guest } from "guest-types.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton, FocusRing } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -189,7 +190,7 @@ component PlaylistItem inherits Rectangle {
 export component Sidebar inherits Rectangle {
     // How tall the list below the name is, worked out from what's in it: the places to go,
     // the rule, the heading, then the playlists (or the line that stands in for them).
-    property <length> tall: (10 + (App.requests ? 1 : 0) + (Jam.offered ? 1 : 0)) * 42px + 19px + 38px + max(1, App.playlists.length) * 58px;
+    property <length> tall: (10 + (App.requests ? 1 : 0) + (Jam.offered || Guest.offered ? 1 : 0)) * 42px + 19px + 38px + max(1, App.playlists.length) * 58px;
     background: Theme.panel;
     border-radius: Theme.radius;
 
@@ -333,11 +334,11 @@ export component Sidebar inherits Rectangle {
                         clicked => { App.navigate("requests"); }
                     }
 
-                    if Jam.offered: NavItem {
+                    if Jam.offered || Guest.offered: NavItem {
                         icon: Icons.party-popper;
                         text: "Jam";
                         // (A panel beside the page, not a page: the page stays the one marked.)
-                        lit: Jam.on || (Jam.open && !Linked.open);
+                        lit: Jam.on || (Guest.offered && Guest.stage == 2) || (Jam.open && !Linked.open);
                         clicked => {
                             if Jam.open && !Linked.open {
                                 Jam.open = false;
@@ -1902,8 +1903,9 @@ export component HostConnectPanel inherits Rectangle {
 
         if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
 
-        // Only with a server that offers Jams: else nothing here is another by a pixel.
-        if Jam.offered: JamDoor {
+        // Only with a server that offers Jams: else nothing here is another by a pixel. (Or in a
+        // build in which another's can be joined, from any server.)
+        if Jam.offered || Guest.offered: JamDoor {
             clicked => {
                 Linked.open = false;
                 Jam.open = true;

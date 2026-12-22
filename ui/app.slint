@@ -15,9 +15,11 @@ import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, Setting
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay, HeldOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay } from "listening.slint";
 import { Jam, JamPerson, JamPick, PastJam, PastLine, JamPanel, JamStrip } from "jam.slint";
+import { Guest, GuestPerson, GuestSong, GuestFound, Say } from "guest-types.slint";
+import { GuestPanel, GuestBar, GuestNowPlaying, GuestStrip } from "guest.slint";
 import { RecapChoice } from "recap.slint";
 
-export { Theme, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastLine, RecapChoice }
+export { Theme, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastLine, Guest, GuestPerson, GuestSong, GuestFound, Say, RecapChoice }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
@@ -99,6 +101,8 @@ export component MiniPlayer inherits Window {
     in property <image> picture;
     out property <length> art-size: 100px;
     in property <bool> has-track;
+    // The buttons do something: not in a Jam whose host alone chooses what plays.
+    in property <bool> can-press: true;
     in property <bool> playing;
     in property <bool> starred;
     // The like shown is still on its way to the server (C59): the heart is drawn quieter.
@@ -289,7 +293,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.prev-fill;
                     icon-size: 16px;
-                    enabled: root.dimmed || root.has-track || root.awaiting-full;
+                    enabled: root.can-press && (root.dimmed || root.has-track || root.awaiting-full);
                     label: "Previous";
                     clicked => { root.previous(); }
                 }
@@ -298,7 +302,7 @@ export component MiniPlayer inherits Window {
                     icon: root.playing ? Icons.pause-fill : Icons.play-fill;
                     icon-size: 20px;
                     tint: Theme.text;
-                    enabled: root.dimmed || root.has-track || root.awaiting-full;
+                    enabled: root.can-press && (root.dimmed || root.has-track || root.awaiting-full);
                     label: root.playing ? "Pause" : "Play";
                     clicked => { root.set-playing(!root.playing); }
                 }
@@ -306,7 +310,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.next-fill;
                     icon-size: 16px;
-                    enabled: root.dimmed || root.has-track || root.awaiting-full;
+                    enabled: root.can-press && (root.dimmed || root.has-track || root.awaiting-full);
                     label: "Next";
                     clicked => { root.next(); }
                 }
@@ -327,7 +331,9 @@ export component MiniPlayer inherits Window {
 }
 
 export component MainWindow inherits Window {
-    title: Player.has-track ? Player.track.title + " - " + Player.track.artist : "Nexus Music";
+    title: self.named;
+    out property <string> named: self.guest-in ? (Guest.has-song ? Guest.title + " - " + Guest.artist : Guest.strip)
+        : Player.has-track ? Player.track.title + " - " + Player.track.artist : "Nexus Music";
     icon: @image-url("../assets/app-icon.png");
     background: Theme.base;
     preferred-width: 1280px;
@@ -342,6 +348,7 @@ export component MainWindow inherits Window {
     property <bool> tinted: App.page == Page.tracklist || App.page == Page.artist || App.page == Page.now-playing;
     property <bool> liked: App.page == Page.tracklist && View.liked-songs;
     property <color> wash: self.liked ? Theme.accent.darker(0.25)
+        : self.guest-in && App.page == Page.now-playing ? Theme.panel
         : App.page == Page.now-playing ? Covers.tint(Player.track.cover, Covers.rev)
         : self.tinted ? Covers.tint(View.cover, Covers.rev)
         : App.page == Page.home ? Theme.accent : Theme.panel;
@@ -351,9 +358,15 @@ export component MainWindow inherits Window {
     // The page's place in the window (signed in), shared by the panels and the toast (W28).
     property <length> side-width: clamp(self.width * 0.22, 220px, 300px);
     property <bool> connect-open: Linked.has-connect && Linked.open;
-    property <bool> jam-open: Jam.offered && Jam.open;
+    property <bool> jam-open: (Jam.offered || Guest.offered) && Jam.open;
     property <bool> jam-on: Jam.offered && Jam.on;
-    property <bool> panel-open: self.connect-open || self.jam-open || (self.wide ? App.queue-open : App.queue-over);
+    // In a Jam as a guest: the bar, Now Playing, the queue's place and the strip are its, and the
+    // own player's (or a followed device's) are not drawn.
+    property <bool> guest-in: Guest.offered && Guest.stage == 2;
+    // The panel is about another's Jam: the join page, one that is on, or how it ended.
+    property <bool> guest-panel: Guest.offered && !self.jam-on && (Guest.stage != 0 || Guest.door-open || !Jam.offered);
+    property <bool> guest-strip: Guest.offered && !self.jam-on && (Guest.stage == 2 || (Guest.stage == 3 && !self.jam-open));
+    property <bool> panel-open: self.connect-open || self.jam-open || (!self.guest-in && (self.wide ? App.queue-open : App.queue-over));
     property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
     // With a side panel open (beside the page, or lying over it in a narrow window), the
     // toast lives left of the panel, the usual gap clear of it (W28): between the sidebar and
@@ -368,7 +381,7 @@ export component MainWindow inherits Window {
             App.queue-over = false;
         }
     }
-    property <bool> queue-there: App.signed-in && !Linked.open && !self.jam-open && (self.wide ? App.queue-open : App.queue-over);
+    property <bool> queue-there: App.signed-in && !Linked.open && !self.jam-open && !self.guest-in && (self.wide ? App.queue-open : App.queue-over);
     // Put away, or another panel in its place: the keys are the page's again.
     changed queue-there => { if !self.queue-there { App.keys-in-queue = false; } }
     // Which of the two lists was pressed (src/keyboard.rs, C101). Neither: a menu, a message,
@@ -400,14 +413,14 @@ export component MainWindow inherits Window {
     // one-host mode's accent strip (design D2 3.2), or a Jam's; none otherwise.
     property <length> panels-top: 60px;
     property <length> bar-height: 84px;
-    property <length> strip-height: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px;
-    property <length> foot-height: max(self.strip-height, self.jam-on ? 22px : 0px);
+    property <length> strip-height: !self.guest-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px;
+    property <length> foot-height: max(self.strip-height, self.jam-on || self.guest-strip ? 22px : 0px);
     // C102 fix round 1: the queue is there but can't be used just now: a panel over it, or
     // another device's queue while that device is away or its rows are awaited (dimmed). A key
     // that moves stays the queue's then, and does nothing (`Keys::before_a_move`).
-    property <bool> queue-held: Linked.open || self.jam-open || (App.queue-tab == 0 && (Linked.stale || (Linked.one-host && Linked.dimmed)
+    property <bool> queue-held: Linked.open || self.jam-open || self.guest-in || (App.queue-tab == 0 && (Linked.stale || (Linked.one-host && Linked.dimmed)
         || Linked.awaiting-full || Linked.partial || Linked.rows-held));
-    property <bool> queue-usable: !Linked.open && !self.jam-open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
+    property <bool> queue-usable: !Linked.open && !self.jam-open && !self.guest-in && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     property <bool> december-keys: View.december-entry != "" || View.december.title != "";
     // Return false to let normal song selection handle the key. Once the
     // list reappears at the opposite end, resume at the newly visible edge.
@@ -506,7 +519,20 @@ export component MainWindow inherits Window {
             root.take-keys();
         }
     }
-    property <bool> strip-there: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "");
+    // The same for another's Jam: its pages, its rows, its strip.
+    property <int> guest-shape: Guest.stage + Guest.pane * 10 + (self.guest-panel ? 100 : 0) + (Guest.again ? 200 : 0) + (self.guest-strip ? 400 : 0);
+    changed guest-shape => {
+        if Jam.has-keys {
+            root.take-keys();
+        }
+    }
+    property <int> guest-gone: Guest.gone;
+    changed guest-gone => {
+        if Jam.has-keys && !Jam.strip-keys && Guest.pane != 1 {
+            root.take-keys();
+        }
+    }
+    property <bool> strip-there: !self.guest-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "");
     changed strip-there => {
         if !self.strip-there && (KeyHome.on-strip || KeyHome.on-offer) {
             root.take-keys();
@@ -847,7 +873,7 @@ export component MainWindow inherits Window {
             // the page's right-hand side instead of squeezing it, and only when asked for.
             property <bool> connect-shown: root.connect-open;
             property <bool> jam-shown: root.jam-open && !self.connect-shown;
-            property <bool> queue-shown: !self.connect-shown && !self.jam-shown && (root.wide ? App.queue-open : App.queue-over);
+            property <bool> queue-shown: !self.connect-shown && !self.jam-shown && !root.guest-in && (root.wide ? App.queue-open : App.queue-over);
             property <length> queue: root.panel-open ? root.panel-width : 0px;
             property <bool> queue-beside: (self.queue-shown || self.connect-shown || self.jam-shown) && root.wide;
             property <length> body: root.height - self.bar - self.foot - self.top;
@@ -908,8 +934,9 @@ export component MainWindow inherits Window {
                     }
                     if !View.loading && View.error == "" && App.page == Page.tracklist: TrackListPage { }
                     if !View.loading && View.error == "" && App.page == Page.grid: GridPage { }
-                    if App.page == Page.lyrics: LyricsPage { }
-                    if App.page == Page.now-playing: NowPlayingPage { }
+                    if App.page == Page.lyrics && !root.guest-in: LyricsPage { }
+                    if App.page == Page.now-playing && !root.guest-in: NowPlayingPage { }
+                    if root.guest-in && (App.page == Page.now-playing || App.page == Page.lyrics): GuestNowPlaying { }
                     if App.page == Page.settings: SettingsPage { }
                 }
             }
@@ -938,7 +965,7 @@ export component MainWindow inherits Window {
                 over: !parent.queue-beside;
             }
 
-            if self.jam-shown: JamPanel {
+            if self.jam-shown && root.guest-panel: GuestPanel {
                 x: root.width - parent.queue - parent.gap;
                 y: parent.top;
                 width: parent.queue;
@@ -946,7 +973,21 @@ export component MainWindow inherits Window {
                 over: !parent.queue-beside;
             }
 
-            PlayerBar {
+            if self.jam-shown && !root.guest-panel: JamPanel {
+                x: root.width - parent.queue - parent.gap;
+                y: parent.top;
+                width: parent.queue;
+                height: parent.body;
+                over: !parent.queue-beside;
+            }
+
+            if root.guest-in: GuestBar {
+                x: 0;
+                y: root.height - parent.bar - parent.foot;
+                width: root.width;
+            }
+
+            if !root.guest-in: PlayerBar {
                 wide: root.wide;
                 x: 0;
                 y: root.height - parent.bar - parent.foot;
@@ -958,6 +999,13 @@ export component MainWindow inherits Window {
                 y: root.height - parent.strip;
                 width: root.width;
                 height: parent.strip;
+            }
+
+            if root.guest-strip && self.strip == 0: GuestStrip {
+                x: 0;
+                y: root.height - parent.foot;
+                width: root.width;
+                height: parent.foot;
             }
 
             if root.jam-on && self.strip == 0: JamStrip {
@@ -997,7 +1045,7 @@ export component MainWindow inherits Window {
                 ? max(root.toast-left, min((root.width - self.width) / 2, root.toast-right - self.width))
                 : (root.width - self.width) / 2;
             y: root.height - self.height - (App.signed-in ? 100px : 32px)
-                - (App.signed-in && (root.jam-on || (Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != ""))) ? 22px : 0px);
+                - (App.signed-in ? root.foot-height : 0px);
         }
 
         // What's being dragged, following the pointer.

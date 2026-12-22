@@ -707,7 +707,9 @@ export component Field inherits Rectangle {
     property <int> wipe: App.form-wipe;
     changed input-focus => {
         Held.fields-with-keys = self.input-focus ? Held.fields-with-keys + 1 : max(0, Held.fields-with-keys - 1);
-        if !self.input-focus {
+        if self.input-focus {
+            self.gained();
+        } else {
             self.revealed = false;
             self.left();
         }
@@ -724,6 +726,13 @@ export component Field inherits Rectangle {
     }
     callback accepted;
     callback edited;
+    callback gained;
+    // Puts what was copied in the place of what the box holds. (The clipboard is read at this press only.)
+    public function paste() {
+        input.focus();
+        input.select-all();
+        input.paste();
+    }
     // The box lost the keyboard: Tab, a click on something that takes it, Escape.
     callback left;
     // Escape pressed in the box, before the window takes the keyboard from it (so before `left`).
