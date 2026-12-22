@@ -1,5 +1,6 @@
 //! Whatever happens and in whatever order: what must hold of every guest at every moment.
 
+use super::super::AGAIN;
 use super::*;
 
 /// The same numbers every time.
@@ -84,12 +85,37 @@ struct Watch {
     quiet: Time,
     /// The change that has no answer yet.
     out: Option<u64>,
+    /// How often in a row it was too soon to ask again: the guest asks on, so many times at most.
+    too_soon: usize,
+    /// How often a change was asked after on, all in all.
+    asked_after: usize,
 }
 
 impl Watch {
     /// Whatever was pressed until now is not to be done late.
     fn away(&mut self, now: Time) {
         (self.since, self.clear, self.tap, self.quiet) = (now, None, None, now + 15_000);
+    }
+
+    /// The server's word. A "too fast" is no answer to a change: what became of it is asked again.
+    fn hears(&mut self, said: &ToGuest) {
+        match said {
+            ToGuest::Result(Told { n, .. }) => {
+                self.out.take_if(|out| *out == *n);
+            }
+            ToGuest::No(No { why: Why::TooFast, n }) if n.is_none() || *n == self.out => {
+                self.asked_after += usize::from(self.out.is_some() && *n == self.out);
+                self.too_soon += 1;
+                if self.too_soon > AGAIN.len() {
+                    self.too_soon = 0;
+                    self.out.take_if(|_| n.is_some());
+                }
+            }
+            ToGuest::No(No { n: Some(n), .. }) => {
+                self.out.take_if(|out| *out == *n);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -113,7 +139,7 @@ fn check(app: &App, watch: &mut Watch, at: &str) {
         assert_eq!(nth == 0, matches!(said, FromGuest::Join(_) | FromGuest::Resume(_)), "{at}: a hello, first and once");
     }
     if watch.seen != last {
-        (watch.seen, watch.frames, watch.clear, watch.tap, watch.out) = (last, 0, None, None, None);
+        (watch.seen, watch.frames, watch.clear, watch.tap, watch.out, watch.too_soon) = (last, 0, None, None, None, 0);
     }
     // A Clear only goes for a press since the last hide or loss, and within its half minute.
     let new = &socket.said[watch.frames..];
@@ -151,11 +177,11 @@ fn check(app: &App, watch: &mut Watch, at: &str) {
 
 #[test]
 fn whatever_happens_in_whatever_order_these_hold() {
-    let (mut steers, mut adds, mut jumps, mut backs, mut played, mut gone) = (0, 0, 0, 0, 0, 0);
+    let (mut steers, mut adds, mut jumps, mut backs, mut played, mut gone, mut asked_after) = (0, 0, 0, 0, 0, 0, 0);
     for seed in 1..=200u64 {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut app = App::steering().searched(&TITLES);
-        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None, tap: None, taps_only: seed % 2 == 0, quiet: 0, out: None };
+        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None, tap: None, taps_only: seed % 2 == 0, quiet: 0, out: None, too_soon: 0, asked_after: 0 };
         let (mut n, mut hidden) = (2, false);
         for step in 0..250 {
             let at = format!("seed {seed}, step {step}");
@@ -216,6 +242,8 @@ fn whatever_happens_in_whatever_order_these_hold() {
                         }
                         Some(FromGuest::Search(it)) if dice.below(4) > 0 => matches(it.n, &TITLES.map(|title| (title, "Band"))),
                         Some(FromGuest::Search(it)) => no(dice.one(&WHYS), Some(it.n)),
+                        // Refused by the server itself, before any host sees it.
+                        Some(said @ (FromGuest::Add(_) | FromGuest::Withdraw(_) | FromGuest::Steer(_))) if dice.below(6) == 0 => no(if dice.below(2) == 0 { Why::TooFast } else { dice.one(&WHYS) }, number(said)),
                         // A song is often not to be had at once, which is what makes a jump go again.
                         Some(FromGuest::Steer(Steer { n, r#do: Act::Jump(_), .. })) if dice.below(2) == 0 => answer(*n, dice.one(&[Outcome::Busy, Outcome::Changed, Outcome::TooFast])),
                         Some(FromGuest::Add(Add { n, .. }) | FromGuest::Withdraw(TakeBack { n, .. }) | FromGuest::Steer(Steer { n, .. })) => answer(*n, if dice.below(3) == 0 { Outcome::Added } else { dice.one(&OUTCOMES) }),
@@ -223,9 +251,7 @@ fn whatever_happens_in_whatever_order_these_hold() {
                         Some(FromGuest::Read(it)) if dice.below(2) == 0 => no(dice.one(&WHYS), it.n),
                         _ => beat(),
                     };
-                    if let ToGuest::Result(Told { n, .. }) | ToGuest::No(No { n: Some(n), .. }) = &back {
-                        watch.out.take_if(|out| *out == *n);
-                    }
+                    watch.hears(&back);
                     heard.push(back);
                     heard.into_iter().for_each(|said| app.told(said));
                 }
@@ -267,6 +293,7 @@ fn whatever_happens_in_whatever_order_these_hold() {
         jumps += app.steers().iter().filter(|steer| matches!(steer.r#do, Act::Jump(_))).count();
         played += if watch.taps_only { app.steers().iter().filter(|steer| matches!(steer.r#do, Act::Jump(_))).count() } else { 0 };
         backs += app.sockets.len() - 1;
+        asked_after += watch.asked_after;
         // And out of it, whatever it was in the middle of, there is nothing left to do.
         app.press(Press::Leave);
         app.pass(10_000);
@@ -274,5 +301,5 @@ fn whatever_happens_in_whatever_order_these_hold() {
         assert!(app.shown().jam.is_none());
     }
     // It was not all refused at the first step.
-    assert!(steers + adds > 1_200 && jumps > 50 && backs > 300 && played > 60, "{steers} {adds} {jumps} {backs} {played} {gone}");
+    assert!(steers + adds > 1_200 && jumps > 50 && backs > 300 && played > 60 && gone > 60 && asked_after > 50, "{steers} {adds} {jumps} {backs} {played} {gone} {asked_after}");
 }

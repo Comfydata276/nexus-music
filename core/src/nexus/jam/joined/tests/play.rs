@@ -332,6 +332,32 @@ fn a_play_now_is_for_the_moment_it_was_tapped_in() {
     assert_eq!(app.steers().len(), 6);
 }
 
+/// On the half minute itself it still goes, and a millisecond past it no more: when the add is
+/// answered, and when the jump has waited its turn after another frame.
+#[test]
+fn the_half_minute_of_a_play_now_ends_just_past_it() {
+    for (late, goes) in [(0, true), (1, false)] {
+        for waits in [0, GAP] {
+            let mut app = App::steering().searched(&["One"]);
+            let tapped_at = app.now;
+            tap(&mut app, "One");
+            app.answered(30_000 - waits);
+            app.pass(late);
+            if waits > 0 {
+                app.enter("again");
+                app.pass(0);
+            }
+            assert_eq!(app.now - tapped_at, 30_000 - waits + late);
+            app.view(with(3, "One"));
+            app.outcome(1, Outcome::Added);
+            assert!(waits == 0 || app.steers().is_empty(), "it keeps its distance");
+            app.pass(waits);
+            assert_eq!(app.steers().len(), usize::from(goes), "{late} ms past it, having waited {waits}");
+            assert_eq!(app.acts().len(), usize::from(goes), "nor afterwards");
+        }
+    }
+}
+
 #[test]
 fn steering_switched_off_in_the_middle_stops_it_where_it_is() {
     // Before the add has gone.
