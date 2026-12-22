@@ -1209,6 +1209,9 @@ export component ChipRow inherits Rectangle {
     property <int> mark: root.selected;
     property <bool> has-keys;
     changed selected => { self.mark = self.selected; }
+    // Left without choosing: back to the chosen one, but only once the keyboard has moved. At once,
+    // the chosen chip would be the stop again and lie in Tab's way.
+    changed has-keys => { if !self.has-keys { self.mark = self.selected; } }
     changed names => {
         if self.names.length == 0 { self.let-go(); } else if self.mark >= self.names.length { self.mark = self.selected; }
     }
@@ -1300,7 +1303,6 @@ export component ChipRow inherits Rectangle {
                     }
                     keys-lost => {
                         root.has-keys = false;
-                        root.mark = root.selected;
                         root.keys-lost();
                     }
                     clicked => {
