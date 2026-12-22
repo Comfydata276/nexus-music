@@ -202,7 +202,7 @@ class Rooms(House):
         if self.pc2.running() and self.pc2.says("In a Jam"):
             self.pc2.press("Leave")
         for copy in (self.pc,):
-            if copy.running() and copy.find("End"):
+            if copy.running() and jam_open(self, copy) is None and not copy.says("Before you start"):
                 self.ends(copy)
 
     def silent(self, copy, what):
