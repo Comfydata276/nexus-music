@@ -56,7 +56,12 @@ impl Deck {
     }
 
     fn queue_up(&mut self, songs: Vec<Track>) {
-        let at = (self.at + 1 + self.queued()).min(self.entries.len());
+        self.put_in(songs, self.queued());
+    }
+
+    /// So many songs ahead of them.
+    fn put_in(&mut self, songs: Vec<Track>, behind: usize) {
+        let at = (self.at + 1 + behind).min(self.entries.len());
         self.entries.splice(at..at, songs.into_iter().map(|song| Track { queued: true, ..song }));
     }
 
@@ -209,10 +214,10 @@ impl Party {
                 // Asked at the moment it is made, as the window asks it.
                 Do::Queue { edit, .. } | Do::Take { edit, .. } | Do::Steer { edit, .. } | Do::Play(_, Some(edit)) | Do::Jump(_, Some(edit), _)
                     if let Err(why) = self.host.checks(edit, now) => self.host.edited(edit, Err(why), self.deck.facts(), now),
-                Do::Queue { edit, songs, .. } => {
+                Do::Queue { edit, songs, next } => {
                     let did = if std::mem::take(&mut self.deck.stuck) { Err(WhyNot::Unavailable) } else { Ok(()) };
                     if did.is_ok() && !std::mem::take(&mut self.deck.lies) {
-                        self.deck.queue_up(songs);
+                        self.deck.put_in(songs, if next { 0 } else { self.deck.queued() });
                     }
                     self.host.edited(edit, did, self.deck.facts(), now)
                 }

@@ -4,6 +4,7 @@ mod forms;
 mod guests;
 mod history;
 mod host;
+mod joined;
 mod limits;
 mod runs;
 mod steered_edges;

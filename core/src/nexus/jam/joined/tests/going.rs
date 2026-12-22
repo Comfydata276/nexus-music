@@ -811,3 +811,18 @@ fn a_message_that_cannot_be_read_ends_in_the_browser_and_never_in_a_loop() {
     app.hears(0, Heard::Closed);
     assert_eq!((app.stage(), app.jam().line), (Stage::In, Line::Steady));
 }
+
+#[test]
+fn what_was_said_while_nobody_looked_is_there_to_read_when_somebody_does() {
+    let mut app = App::joined().quiet().searched(&["One"]);
+    app.add("One");
+    app.pass(GAP);
+    app.outcome(1, Outcome::Added);
+    app.hide();
+    app.answered(20_000);
+    app.look();
+    app.answered(8_000);
+    assert_eq!(app.said(), "Added: One");
+    app.answered(1_500);
+    assert_eq!(app.said(), "");
+}

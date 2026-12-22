@@ -146,9 +146,10 @@ fn a_song_that_waits_already_is_jumped_to_whoever_added_it() {
 
 #[test]
 fn a_title_the_view_has_cut_is_known_by_what_is_left_of_it() {
-    let long = |n: usize| format!("{n:02} {}", "a very long title that goes on ".repeat(6));
+    // Two bytes to a letter, so that a hundred of them are too much for one view.
+    let long = |n: usize| Text::new(&format!("{n:02} {}", "очень длинное название ".repeat(6))).as_str().to_owned();
     let titles: Vec<String> = (0..100).map(long).collect();
-    let entries = titles.iter().map(|title| Entry { artist: Text::new(&title[3..]), ..pick(title, 2) });
+    let entries = titles.iter().map(|title| Entry { artist: Text::new(&title[3..]), entry: id(&title[..2]), ..pick(title, 2) });
     let mut cut = holding(3, entries);
     cut = cut.fitted();
     assert!(cut.queue[42].title.as_str().len() < titles[42].len(), "this view is cut");
@@ -263,6 +264,13 @@ fn a_jump_refused_leaves_the_song_next_and_says_so() {
         let mut app = jumping();
         app.outcome(2, why);
         assert_eq!(app.said(), words::outcome(why));
+    }
+    // It began by itself meanwhile: nothing need be said.
+    for why in [Outcome::Already, Outcome::HostAway] {
+        let mut app = jumping();
+        app.view(View { now: Some(Now { by: Some(1), name: Some(label("Sam")), ..song("One") }), ..shared(4) });
+        app.outcome(2, why);
+        assert_eq!((app.said().as_str(), app.working().as_str()), ("", ""), "{why:?}");
     }
     // Tapped again it is jumped to: it waits already.
     let mut app = jumping();

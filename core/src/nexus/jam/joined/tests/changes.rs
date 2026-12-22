@@ -128,6 +128,14 @@ fn a_song_that_is_not_there_any_more_is_said_to_be_and_the_list_is_read_again() 
     app.pass(2 * GAP);
     assert_eq!(app.said(), "That song can't be played just now, so it wasn't added. The list is up to date.");
     assert_eq!((app.reads(), app.stands()[0]), (vec![None], Stands::Ready));
+    // Once a second, however often that is.
+    app.add("One");
+    app.pass(GAP);
+    app.outcome(2, Outcome::Unavailable);
+    app.pass(3_000);
+    let line = app.line();
+    let read: Vec<Time> = line.said.iter().zip(&line.times).filter(|(said, _)| matches!(said, FromGuest::Read(_))).map(|(_, at)| *at).collect();
+    assert_eq!((read.len(), read[1] - read[0]), (2, 1_100));
 }
 
 #[test]
@@ -172,6 +180,24 @@ fn a_change_lost_with_the_connection_is_neither_made_twice_nor_forgotten() {
     let mut old = begun(2);
     old.told(no(Why::ReadAgain, Some(1)));
     assert_eq!(old.said(), UNKNOWN);
+}
+
+#[test]
+fn a_change_given_up_that_the_server_never_had_takes_no_other_ones_answer() {
+    let mut app = App::joined().searched(&["One"]);
+    app.add("One");
+    app.pass(GAP);
+    for back in 0..6 {
+        assert_eq!(app.adds().len(), back + 1);
+        app.told(no(Why::OutOfOrder, Some(1)));
+        app.next_line(20_000);
+        app.welcomed(welcome("p2", "Sam"));
+        app.pass(3 * GAP);
+    }
+    assert_eq!((app.adds().len(), app.stands()[0]), (6, Stands::Ready), "given up");
+    // The number is the next change's now.
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.said().as_str(), app.stands()[0]), ("Connected again.", Stands::Ready));
 }
 
 #[test]
