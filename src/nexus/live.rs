@@ -25,6 +25,8 @@ use super::{call, clock, own_program, signin, test_var};
 mod wait;
 use wait::{Interest, Wait};
 
+pub(crate) mod guest;
+
 pub(super) const RESOLVE_ARG: &str = "--nexus-live-resolve";
 const POLL: Duration = Duration::from_millis(20);
 const WRITE_WAIT_MS: u64 = 2_000;

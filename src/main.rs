@@ -13,6 +13,7 @@ mod corehttp;
 mod covers;
 mod diagnostics;
 mod jam;
+mod jam_guest;
 mod journal;
 mod keyboard;
 mod discover;

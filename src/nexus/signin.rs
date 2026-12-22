@@ -281,6 +281,13 @@ pub(super) fn line_io_allowed() -> bool {
     !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
 }
 
+/// The same for the Jam this person joins, which has nothing to do with the account: whether its
+/// session could be kept does not matter there.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn jam_io_allowed() -> bool {
+    !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
+}
+
 pub(super) fn link_line_is_live(line: LineId) -> bool {
     line_io_allowed() && machine().client.line_is_live(line, live::now_ms())
 }
@@ -289,6 +296,11 @@ pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
     let machine = machine();
     let session = machine.client.app_session()?;
     Some((session.scope, session.verified.then(|| machine.client.line_supported())))
+}
+
+/// The account's name, never its email address.
+pub(super) fn account_name() -> Option<String> {
+    machine().client.account_name().map(str::to_owned)
 }
 
 /// The server of the account signed in here offers Jams, and this app can host them.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-compiles the Windows release and builds the installer into dist/.
-#   scripts/package-windows [--one-host] [--version 0.41.31]
+#   scripts/package-windows [--one-host] [--jam-guest] [--version 0.41.31]
 # The version is the one given (--version, as scripts/release-beta <version> gives it), else
 # Cargo.toml's, as before. Only an argument gives it: nothing in the caller's environment does
 # (scripts/release never gives one). The exe (build.rs: everything the app says of itself, and
@@ -8,12 +8,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 one_host=0
+jam_guest=0
 version=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --one-host) one_host=1 ;;
+    --jam-guest) jam_guest=1 ;;
     --version) [ $# -ge 2 ] && [ -n "$2" ] || { echo "--version needs a version." >&2; exit 1; }; version="$2"; shift ;;
-    *) echo "Unknown argument $1. Usage: scripts/package-windows [--one-host] [--version x.y.z]" >&2; exit 1 ;;
+    *) echo "Unknown argument $1. Usage: scripts/package-windows [--one-host] [--jam-guest] [--version x.y.z]" >&2; exit 1 ;;
   esac
   shift
 done
@@ -35,10 +37,12 @@ target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
 # What ships is compiled without the shared compile cache (the lead's ruling of 6 Dec 2026): the
 # cache is written by every tree on the machine, scratch copies included. Whatever the caller
 # set, scripts/dx then builds without it. The gate, scripts/check and other dx runs keep it.
+# Joining a Jam in the app is the same: off unless asked for with --jam-guest, which no release
+# script does until it is accepted (JAM-W1; src/jam_guest.rs reads them for it).
 export NEXUS_SCCACHE=0
 echo "The release build does not use the shared compile cache."
 
-DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} ${given[*]} -e NEXUS_MUSIC_ONE_HOST=$one_host" \
+DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} ${given[*]} -e NEXUS_MUSIC_JAM_GUEST=$jam_guest -e NEXUS_MUSIC_ONE_HOST=$one_host" \
   scripts/dx cargo xwin build --release --target x86_64-pc-windows-msvc
 # The exe says the same number in its version resource (build.rs), or nothing is packaged.
 python3 -I - "$target" "$version" <<'CHECK' || exit 1

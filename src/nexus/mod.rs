@@ -35,6 +35,8 @@ pub(crate) fn post_call_allowed(url: &str, authorization: Option<&str>) -> bool 
 }
 pub(crate) mod clock;
 mod live;
+#[cfg(not(test))]
+pub(crate) use live::guest::{GuestLine, said_goodbye as guests_said_goodbye};
 mod signin;
 pub(crate) use signin::{december_wanted, lyrics_enabled, lookup_lyrics, revoke_stats, with_stats_access};
 #[cfg(test)]
@@ -165,6 +167,10 @@ pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
 
 pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Option<bool>)> {
     signin::link_account()
+}
+
+pub(crate) fn account_name() -> Option<String> {
+    signin::account_name()
 }
 
 pub(crate) fn jams_offered() -> bool {
