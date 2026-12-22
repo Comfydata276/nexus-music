@@ -34,6 +34,8 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
+#[path = "live/app_guest.rs"]
+mod app_guest;
 #[path = "live/door.rs"]
 mod door;
 #[path = "live/host.rs"]
