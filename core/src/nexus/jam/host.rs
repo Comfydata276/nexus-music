@@ -180,6 +180,8 @@ struct Run {
     told: Option<(Face, Measure, u64, bool)>,
     /// The state is to be sent though nothing in it has changed.
     again: bool,
+    /// The server asked for it (`show`): one sent in an answer to a change is not that.
+    asked: bool,
     pulse_at: Time,
     cover: Option<(SongId, Pixels)>,
     cover_for: Option<SongId>,
@@ -1096,7 +1098,7 @@ impl Host {
             ToHost::No(it) => return self.refused(it, now),
             ToHost::Show(it) => if let Some(run) = self.run.as_mut().filter(|run| run.id == it.run) {
                 run.grant = run.grant.max(it.grant);
-                run.again = true;
+                run.asked = true;
             },
             ToHost::People(it) => if self.run.as_ref().is_some_and(|run| run.id == it.run && it.n > run.people_at) {
                 self.run.as_mut().expect("there is one").people_at = it.n;
@@ -1144,6 +1146,7 @@ impl Host {
             newest: VecDeque::from([(1, 0)]),
             told: None,
             again: true,
+            asked: false,
             pulse_at: now.saturating_add(PULSE_MS),
             cover: None,
             cover_for: None,
@@ -1862,7 +1865,7 @@ impl Host {
     /// Whether the guests would be shown something else than they were last told.
     fn is_stale(&self) -> bool {
         let Some(run) = &self.run else { return false };
-        let Some((face, measure, library, search)) = run.told.as_ref().filter(|_| !run.again) else { return true };
+        let Some((face, measure, library, search)) = run.told.as_ref().filter(|_| !run.again && !run.asked) else { return true };
         let duration = self.queue.now.as_ref().map_or(0, |now| u64::from(now.song.duration) * 1_000);
         (*library, *search) != (self.library, self.index.is_some())
             || face.state == app::Playing::Playing && !measure.foretells(&self.measure, duration)
@@ -1883,6 +1886,7 @@ impl Host {
         let shown: Vec<SongId> = face.picks.iter().map(|pick| pick.pick).chain(face.ahead.queue.iter().map(|entry| entry.entry)).collect();
         let run = self.run.as_mut()?;
         run.revision = run.revision.saturating_add(1);
+        run.again = false;
         // What a guest's Clear on this state is to take, for as long as one may come.
         run.newest.push_back((run.revision, newest));
         while run.newest.len() > NEWEST_KEPT {
@@ -1899,7 +1903,7 @@ impl Host {
     /// that: the one in an answer to a change names no grant, and the server goes on waiting.
     fn state_asked_for(&mut self, now: Time) -> Option<HostView> {
         let view = self.view(now)?;
-        self.run.as_mut()?.again = false;
+        self.run.as_mut()?.asked = false;
         Some(view)
     }
 
