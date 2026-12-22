@@ -1199,9 +1199,11 @@ export component ChipRow inherits Rectangle {
     // Its chips are reachable by Tab (W29).
     in property <bool> keyboard;
     // The row is one Tab stop instead, at the chosen chip: Left and Right move the mark, Space or
-    // Enter chooses the marked one. The page's reading keys take the keyboard back to the page.
+    // Enter chooses the marked one (`key-chosen`). The page's reading keys take the keyboard back
+    // to the page, and a click on a chip back to the window.
     in property <bool> arrows;
     callback chosen(index: int);
+    callback key-chosen(index: int);
     callback keys-gained();
     callback keys-lost();
     property <int> mark: root.selected;
@@ -1228,7 +1230,7 @@ export component ChipRow inherits Rectangle {
             return accept;
         }
         if event.text == " " || event.text == Key.Return {
-            root.chosen(root.mark);
+            root.key-chosen(root.mark);
             return accept;
         }
         if event.text == Key.DownArrow || event.text == Key.UpArrow || event.text == Key.PageDown
@@ -1303,6 +1305,9 @@ export component ChipRow inherits Rectangle {
                     }
                     clicked => {
                         root.reveal(self.x, self.width);
+                        if root.has-keys && root.arrows {
+                            App.main-focus += 1;
+                        }
                         root.chosen(index);
                     }
                 }

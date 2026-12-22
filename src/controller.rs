@@ -3606,6 +3606,12 @@ impl Controller {
             let at = nav.index;
             if let Some(current) = nav.history.get_mut(at) {
                 if current.route == route {
+                    // ("Your stats" clicked while its period choices have the keyboard: the
+                    // window has it again, as after any page opened.)
+                    if self.ui.global::<ui::View>().get_period_keys() {
+                        let app = self.ui.global::<ui::App>();
+                        app.set_main_focus(app.get_main_focus().wrapping_add(1));
+                    }
                     return;
                 }
                 current.scroll = scroll;
@@ -3865,7 +3871,7 @@ impl Controller {
             // the page on screen isn't leaving anything, and mustn't interrupt typing. Nor is a
             // period of "Your stats" chosen by the keyboard, which stays on the choice.)
             let view = self.ui.global::<ui::View>();
-            let choosing = matches!(route, Route::Stats(_)) && view.get_period_keys();
+            let choosing = matches!(route, Route::Stats(_)) && view.get_period_chosen();
             if !force && !choosing && !view.get_focus_december_entry() {
                 app.set_main_focus(app.get_main_focus().wrapping_add(1));
             }

@@ -1045,6 +1045,11 @@ export component StackPage inherits Rectangle {
         keys-gained => { root.kinds-keys = true; root.periods-have-keys(); }
         keys-lost => { root.kinds-keys = false; View.period-keys = false; }
         chosen(index) => { View.set-kind(index); }
+        key-chosen(index) => {
+            View.period-chosen = true;
+            View.set-kind(index);
+            View.period-chosen = false;
+        }
     }
 
     sub-kinds := ChipRow {
@@ -1058,6 +1063,11 @@ export component StackPage inherits Rectangle {
         keys-gained => { root.sub-keys = true; root.periods-have-keys(); }
         keys-lost => { root.sub-keys = false; View.period-keys = false; }
         chosen(index) => { View.set-sub-kind(index); }
+        key-chosen(index) => {
+            View.period-chosen = true;
+            View.set-sub-kind(index);
+            View.period-chosen = false;
+        }
     }
 
     scroll := ScrollView {

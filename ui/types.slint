@@ -416,8 +416,10 @@ export global View {
     in property <string> december-entry;
     in-out property <bool> december-returning;
     in-out property <bool> focus-december-entry;
-    // A period or year of "Your stats" has the keyboard: choosing one leaves it there.
+    // A period or year of "Your stats" has the keyboard; and one is being chosen by it, which
+    // leaves the keyboard there.
     in-out property <bool> period-keys;
+    in-out property <bool> period-chosen;
     in-out property <length> stack-height;
     in-out property <length> stack-bottom;
     in-out property <length> stats-songs-top;
