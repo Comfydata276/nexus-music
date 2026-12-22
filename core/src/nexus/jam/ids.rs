@@ -218,6 +218,21 @@ impl Pixels {
         }).collect())
     }
 
+    /// The colours again, as [`Pixels::new`] was given them.
+    pub fn rgb(&self) -> Vec<u8> {
+        let value = |digit: u8| u32::from(match digit {
+            b'A'..=b'Z' => digit - b'A',
+            b'a'..=b'z' => digit - b'a' + 26,
+            b'0'..=b'9' => digit - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        });
+        self.0.as_bytes().chunks_exact(4).flat_map(|four| {
+            let bits = four.iter().fold(0, |bits, digit| bits << 6 | value(*digit));
+            [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]
+        }).collect()
+    }
+
     fn right(text: &str) -> bool {
         text.len() == Self::TEXT && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
     }

@@ -1,0 +1,649 @@
+//! The apps' own, which no page has: Play now, and a song of one's own library looked for in the
+//! host's.
+
+use super::*;
+
+const UP_NEXT: &str = "It's up next: it couldn't be started straight away.";
+const FIVE: &str = "You have 5 songs waiting, the most at once. Take one back, or wait until one has played.";
+const UNKNOWN: &str = "The host's player didn't say whether that was done. Look at the list before you try again.";
+
+/// One's own `title` in front of what waited.
+fn with(n: u64, title: &str) -> View {
+    View { queue: queue([mine(title)].into_iter().chain(order())), ..shared(n) }
+}
+
+fn holding(n: u64, entries: impl IntoIterator<Item = Entry>) -> View {
+    View { queue: queue(entries), ..shared(n) }
+}
+
+fn five() -> Vec<Entry> {
+    ["a", "b", "c", "d", "e"].map(mine).to_vec()
+}
+
+fn tap(app: &mut App, title: &str) {
+    app.press(Press::Choose(handle(title)));
+}
+
+fn tapped(titles: &[&str]) -> App {
+    let mut app = App::steering().searched(titles);
+    tap(&mut app, titles[0]);
+    app.pass(GAP);
+    app
+}
+
+/// "One" was tapped, added, and asked to play: its jump is out.
+fn jumping() -> App {
+    let mut app = tapped(&["One"]);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    app.pass(GAP);
+    assert_eq!(app.steers(), [sent(2, 13, jump("One"))]);
+    app
+}
+
+fn own(app: &mut App, title: &str, artist: &str, when: When) {
+    app.press(Press::Own { title: title.into(), artist: artist.into(), when });
+    app.pass(GAP);
+}
+
+fn looked(app: &App) -> Option<Looked> {
+    app.jam().own.map(|own| own.is)
+}
+
+// ----- Play now ------------------------------------------------------------------------------
+
+#[test]
+fn play_now_is_added_next_and_then_jumped_to_as_one() {
+    let mut app = tapped(&["One", "Two"]);
+    assert_eq!(app.adds(), [Add { n: 1, run: run("r"), generation: 1, handle: handle("One"), next: true }]);
+    assert_eq!((app.working().as_str(), app.stands()[0]), ("Playing…", Stands::Adding));
+    app.view(with(3, "One"));
+    assert_eq!(app.steers(), [], "not before the answer");
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.working().as_str(), app.said().as_str()), ("Playing…", ""));
+    app.pass(GAP);
+    assert_eq!(app.steers(), [sent(2, 13, jump("One"))]);
+    app.view(View { now: Some(Now { by: Some(1), name: Some(label("Sam")), ..song("One") }), ..shared(4) });
+    app.outcome(2, Outcome::Done);
+    assert_eq!((app.working().as_str(), app.said().as_str(), app.stands()[0]), ("", "", Stands::Ready));
+    app.answered(30_000);
+    assert_eq!((app.adds().len(), app.steers().len()), (1, 1));
+    // The menu's Play now is the same.
+    let mut app = App::steering().searched(&["One"]);
+    app.press(Press::Add(handle("One"), When::Now));
+    app.pass(GAP);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    assert_eq!(app.acts(), [jump("One")]);
+}
+
+#[test]
+fn the_new_entry_is_known_by_being_ones_own_and_new_and_not_by_its_title() {
+    let mut app = App::steering().searched(&["One"]);
+    app.view(holding(3, [mine("Old")]));
+    tap(&mut app, "One");
+    app.pass(GAP);
+    // A long view cuts titles; and somebody else's came in that moment.
+    let ours = Entry { title: Text::new("On"), entry: id("cut"), ..mine("One") };
+    app.view(holding(4, [pick("One", 2), ours, mine("Old")]));
+    app.outcome(1, Outcome::Added);
+    assert_eq!(app.acts(), [jump("cut")]);
+}
+
+#[test]
+fn one_that_has_begun_by_itself_is_not_jumped_to_and_one_that_is_nowhere_is_only_said_to_be_added() {
+    let mut app = App::steering_in(View { state: State::Waiting, now: None, queue: Upto::none(), ..shared(2) }).searched(&["One"]);
+    tap(&mut app, "One");
+    app.pass(GAP);
+    app.view(View { now: Some(Now { by: Some(1), ..song("One") }), ..holding(3, []) });
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.acts().len(), app.said().as_str(), app.working().as_str()), (0, "", ""));
+    let mut app = tapped(&["One"]);
+    app.view(shared(3));
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.acts().len(), app.said().as_str()), (0, "Added: One"));
+}
+
+#[test]
+fn a_silent_host_starts_with_it() {
+    let waits = |n, entries: Vec<Entry>| View { state: State::Waiting, now: None, ..holding(n, entries) };
+    let mut app = App::steering_in(waits(2, vec![])).searched(&["One"]);
+    tap(&mut app, "One");
+    app.pass(GAP);
+    app.view(waits(3, vec![mine("One")]));
+    app.outcome(1, Outcome::Added);
+    assert_eq!(app.acts(), [jump("One")]);
+}
+
+#[test]
+fn a_song_that_waits_already_is_jumped_to_whoever_added_it() {
+    let mut app = tapped(&["Cloud"]);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    app.pass(GAP);
+    assert_eq!(app.steers(), [sent(2, 12, jump("Cloud"))]);
+    app.outcome(2, Outcome::Done);
+    assert_eq!(app.working(), "");
+    // Further down; and not where only the title is the same.
+    let mut app = tapped(&["Lark"]);
+    let by_another = Entry { artist: Text::new("Others"), entry: id("not it"), ..pick("Lark", 2) };
+    app.view(View { more: 9, later: queue([pick("Lark", 2)]), ..holding(3, [by_another]) });
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!(app.acts(), [jump("Lark")]);
+    // In none that is shown: said, and nothing more.
+    let mut app = tapped(&["One"]);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!((app.said().as_str(), app.acts().len()), ("That song is already waiting to play.", 0));
+    let mut app = tapped(&["Tune"]);
+    app.outcome(1, Outcome::Playing);
+    assert_eq!((app.said().as_str(), app.acts().len()), ("That song has already begun.", 0));
+    // Refused, it is an ordinary refusal: it is not "up next".
+    let mut app = tapped(&["Cloud"]);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    app.pass(GAP);
+    app.outcome(2, Outcome::HostAway);
+    assert_eq!(app.said(), "The host is away. Try again when they're back.");
+}
+
+#[test]
+fn a_title_the_view_has_cut_is_known_by_what_is_left_of_it() {
+    let long = |n: usize| format!("{n:02} {}", "a very long title that goes on ".repeat(6));
+    let titles: Vec<String> = (0..100).map(long).collect();
+    let entries = titles.iter().map(|title| Entry { artist: Text::new(&title[3..]), ..pick(title, 2) });
+    let mut cut = holding(3, entries);
+    cut = cut.fitted();
+    assert!(cut.queue[42].title.as_str().len() < 110, "this view is cut");
+    let entry = cut.queue[42].entry;
+    let mut app = App::steering();
+    app.view(cut);
+    app.enter("long");
+    app.pass(GAP);
+    app.told(matches(FIRST, &[(titles[42].as_str(), &titles[42][3..])]));
+    app.press(Press::Choose(app.jam().find.results[0].handle));
+    app.pass(GAP);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!(app.acts(), [Act::Jump(OnEntry { entry })]);
+    // In a short view nothing was cut: a title that only begins the same is another song.
+    let mut app = tapped(&["Cloudless"]);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!(app.acts(), []);
+}
+
+#[test]
+fn with_as_many_waiting_as_one_may_have_a_song_among_them_plays_and_any_other_is_refused_unsent() {
+    let mut app = App::steering().searched(&["c", "Six", "Cloud"]);
+    app.view(holding(3, five().into_iter().chain([pick("Cloud", 2)])));
+    tap(&mut app, "Six");
+    assert_eq!(app.said(), FIVE);
+    tap(&mut app, "c");
+    app.pass(GAP);
+    assert_eq!(app.steers(), [sent(1, 13, jump("c"))]);
+    app.outcome(1, Outcome::Done);
+    tap(&mut app, "Cloud");
+    assert_eq!((app.acts(), app.adds().len()), (vec![jump("c"), jump("Cloud")], 0));
+    // The server's word for it, with the number it gave in its welcome.
+    let mut app = tapped(&["Six"]);
+    app.outcome(1, Outcome::FiveWaiting);
+    assert_eq!((app.said().as_str(), app.acts().len()), (FIVE, 0));
+    let mut app = tapped(&["Cloud"]);
+    app.outcome(1, Outcome::FiveWaiting);
+    assert_eq!(app.acts(), [jump("Cloud")]);
+    // The whole list full.
+    let mut app = App::steering().searched(&["Six", "x7"]);
+    app.view(holding(3, (0..40).map(|n| pick(&format!("x{n}"), 2))));
+    tap(&mut app, "Six");
+    assert_eq!(app.said(), "The list is full: 40 songs are waiting. Wait until one has played.");
+    tap(&mut app, "x7");
+    assert_eq!((app.acts(), app.adds().len()), (vec![jump("x7")], 0));
+}
+
+#[test]
+fn in_a_station_or_where_the_host_chooses_a_tap_adds_and_no_more() {
+    for view in [View { state: State::Radio, now: None, queue: Upto::none(), ..shared(2) }, View { steer: false, ..shared(2) }] {
+        let mut app = App::steering_in(view).searched(&["One"]);
+        tap(&mut app, "One");
+        app.pass(GAP);
+        assert_eq!((app.adds()[0].next, app.working().as_str()), (false, ""));
+        app.outcome(1, Outcome::Added);
+        assert_eq!((app.said().as_str(), app.acts().len()), ("Added: One", 0));
+    }
+}
+
+#[test]
+fn an_unknown_add_ends_it_and_what_comes_late_never_starts_a_song() {
+    let mut app = tapped(&["One"]);
+    app.outcome(1, Outcome::Unknown);
+    assert_eq!((app.said().as_str(), app.working().as_str(), app.stands()[0]), (UNKNOWN, "", Stands::Ready));
+    app.answered(20_000);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    app.answered(20_000);
+    assert_eq!((app.steers().len(), app.stands()[0]), (0, Stands::Added));
+}
+
+#[test]
+fn every_other_refusal_of_the_add_has_its_words_and_no_jump() {
+    for outcome in [Outcome::Unavailable, Outcome::SearchAgain, Outcome::HostAway, Outcome::NotAllowed, Outcome::Radio, Outcome::Full] {
+        let mut app = tapped(&["One"]);
+        app.outcome(1, outcome);
+        assert_eq!(app.said(), words::outcome(outcome));
+        app.answered(60_000);
+        assert_eq!((app.steers().len(), app.adds().len(), app.working().as_str()), (0, 1, ""), "{outcome:?}");
+    }
+    // One the host was too busy for is made again, and is still a Play now.
+    for why in [Outcome::Busy, Outcome::Changed, Outcome::TooFast] {
+        let mut app = tapped(&["One"]);
+        app.outcome(1, why);
+        assert_eq!(app.working(), "Playing…");
+        app.answered(7_000);
+        assert_eq!(app.adds()[1], Add { n: 2, ..app.adds()[0].clone() });
+        app.view(with(3, "One"));
+        app.outcome(2, Outcome::Added);
+        assert_eq!(app.acts(), [jump("One")], "{why:?}");
+    }
+}
+
+#[test]
+fn a_jump_refused_leaves_the_song_next_and_says_so() {
+    for why in [Outcome::HostAway, Outcome::NotAllowed, Outcome::Radio, Outcome::Already] {
+        let mut app = jumping();
+        app.outcome(2, why);
+        assert_eq!((app.said().as_str(), app.working().as_str(), app.stands()[0]), (UP_NEXT, "", Stands::Added), "{why:?}");
+        app.answered(60_000);
+        assert_eq!(app.steers().len(), 1);
+    }
+    // Asked for a few times while the host is busy, and then the same.
+    for why in [Outcome::Busy, Outcome::Changed] {
+        let mut app = jumping();
+        app.outcome(2, why);
+        app.answered_by(60_000, |said, _| if let FromGuest::Steer(it) = said { vec![answer(it.n, why)] } else { Vec::new() });
+        assert_eq!((app.steers().len(), app.stands()[0]), (6, Stands::Added), "{why:?}");
+    }
+    // What is truer than "up next" is said instead.
+    for why in [Outcome::Gone, Outcome::Playing, Outcome::Unknown] {
+        let mut app = jumping();
+        app.outcome(2, why);
+        assert_eq!(app.said(), words::outcome(why));
+    }
+    // Tapped again it is jumped to: it waits already.
+    let mut app = jumping();
+    app.outcome(2, Outcome::HostAway);
+    tap(&mut app, "One");
+    app.pass(2 * GAP);
+    assert_eq!((app.steers().len(), app.steers()[1].r#do.clone(), app.adds().len()), (2, jump("One"), 1));
+}
+
+#[test]
+fn steering_switched_off_in_the_middle_stops_it_where_it_is() {
+    // Before the add has gone.
+    let mut app = App::steering().searched(&["One"]);
+    app.press(Press::Pause);
+    tap(&mut app, "One");
+    app.view(View { steer: false, ..shared(3) });
+    app.pass(2 * GAP);
+    app.outcome(1, Outcome::Done);
+    app.answered(10_000);
+    assert_eq!((app.adds().len(), app.steers().len(), app.stands()[0]), (0, 1, Stands::Ready));
+    // Between the add and the jump: it stays next.
+    let mut app = tapped(&["One"]);
+    app.view(View { steer: false, ..with(3, "One") });
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.acts().len(), app.said().as_str(), app.working().as_str()), (0, UP_NEXT, ""));
+    // And a station put on.
+    let mut app = tapped(&["One"]);
+    app.view(View { state: State::Radio, now: None, later: queue([mine("One")]), ..holding(3, []) });
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.acts().len(), app.said().as_str()), (0, UP_NEXT));
+}
+
+/// Sent minutes later it would cut off the host's song.
+#[test]
+fn the_jump_is_dropped_when_the_line_was_lost_after_the_tap() {
+    // The add was never heard: it is made again, next, and not played.
+    let mut unheard = tapped(&["One"]);
+    unheard.back("p2", 1);
+    unheard.view(shared(3));
+    unheard.pass(3 * GAP);
+    assert_eq!((unheard.adds().len(), unheard.adds()[1].next), (2, true));
+    // Or it was, and is asked after.
+    let mut heard = tapped(&["One"]);
+    heard.back("p2", 2);
+    heard.view(shared(3));
+    heard.pass(3 * GAP);
+    assert_eq!((heard.adds().len(), heard.reads()), (1, vec![Some(1)]));
+    for mut app in [unheard, heard] {
+        app.view(with(4, "One"));
+        app.outcome(1, Outcome::Added);
+        assert_eq!((app.said().as_str(), app.stands()[0]), (UP_NEXT, Stands::Added));
+        app.answered(60_000);
+        assert_eq!(app.steers().len(), 0);
+    }
+    // Already waiting, it was not put next by this: it is only said to wait.
+    let mut app = tapped(&["Cloud"]);
+    app.back("p2", 2);
+    app.view(shared(3));
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!((app.said().as_str(), app.acts().len()), ("That song is already waiting to play.", 0));
+    // The jump itself was out: unheard it is dropped, and heard it is asked after.
+    let mut app = jumping();
+    app.back("p2", 2);
+    app.view(with(4, "One"));
+    app.answered(30_000);
+    assert_eq!((app.steers().len(), app.reads().len(), app.working().as_str()), (1, 0, ""));
+    let mut app = jumping();
+    app.back("p2", 2);
+    assert_eq!(app.said(), UP_NEXT);
+    let mut app = jumping();
+    app.back("p2", 3);
+    app.view(View { now: Some(song("One")), ..shared(4) });
+    app.pass(3 * GAP);
+    assert_eq!((app.reads(), app.steers().len()), (vec![Some(2)], 1));
+    app.outcome(2, Outcome::Done);
+    assert_eq!((app.working().as_str(), app.said() == UP_NEXT), ("", false));
+}
+
+#[test]
+fn the_jump_is_dropped_when_the_app_was_put_away_after_the_tap() {
+    // However short.
+    let mut app = tapped(&["One"]);
+    app.hide();
+    app.look();
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.said().as_str(), app.acts().len()), (UP_NEXT, 0));
+    // Answered, and its jump waiting for its turn on the line.
+    let mut app = tapped(&["One"]);
+    app.view(with(3, "One"));
+    app.told(beat());
+    app.enter("else");
+    app.outcome(1, Outcome::Added);
+    app.hide();
+    app.look();
+    assert_eq!((app.said().as_str(), app.acts().len(), app.working().as_str()), (UP_NEXT, 0, ""));
+    // On its way it cannot be called back, and its answer is its answer.
+    let mut app = jumping();
+    app.hide();
+    app.look();
+    app.outcome(2, Outcome::Done);
+    assert_eq!((app.said().as_str(), app.working().as_str()), ("", ""));
+    // Refused while busy, and hidden before its next try.
+    let mut app = jumping();
+    app.outcome(2, Outcome::Busy);
+    app.hide();
+    app.look();
+    app.answered(20_000);
+    assert_eq!(app.steers().len(), 1);
+}
+
+#[test]
+fn tapped_twice_it_is_played_once_and_two_songs_go_in_their_order() {
+    let mut app = App::steering().searched(&["One", "Two"]);
+    tap(&mut app, "One");
+    tap(&mut app, "One");
+    app.press(Press::Add(handle("One"), When::Later));
+    tap(&mut app, "Two");
+    app.pass(3 * GAP);
+    assert_eq!(app.adds().len(), 1);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    app.pass(2 * GAP);
+    assert_eq!((app.steers().len(), app.adds().len()), (1, 1), "its jump before the next song's add");
+    app.outcome(2, Outcome::Done);
+    app.pass(2 * GAP);
+    assert_eq!((app.adds().len(), app.adds()[1].n, app.adds()[1].handle), (2, 3, handle("Two")));
+}
+
+#[test]
+fn nothing_happens_for_a_result_that_is_not_there() {
+    let mut app = App::steering().searched(&["One"]);
+    let before = app.on_line().len();
+    tap(&mut app, "Nothing");
+    app.press(Press::Add(handle("Nothing"), When::Later));
+    app.pass(3 * GAP);
+    assert_eq!((app.on_line().len(), app.said().as_str()), (before, ""));
+}
+
+// ----- A song of one's own library -----------------------------------------------------------
+
+#[test]
+fn a_song_of_ones_own_is_looked_for_and_its_match_is_played_added_or_put_next() {
+    for (when, next) in [(When::Now, true), (When::Next, true), (When::Later, false)] {
+        let mut app = App::steering();
+        own(&mut app, "One", "Band", when);
+        assert_eq!((app.sought(), looked(&app), app.working().as_str()), (vec!["One Band".to_owned()], Some(Looked::Looking), "Searching…"));
+        app.told(matches(FIRST, &[("One more", "Band"), ("One", "Band"), ("One", "Others")]));
+        assert_eq!(looked(&app), Some(Looked::Settled));
+        app.pass(GAP);
+        assert_eq!((app.adds()[0].handle, app.adds()[0].next), (handle("One"), next));
+        app.view(with(3, "One"));
+        app.outcome(1, Outcome::Added);
+        assert_eq!(app.acts(), if when == When::Now { vec![jump("One")] } else { vec![] });
+        // What is in Find a song is the person's, and is as it was.
+        let find = app.jam().find;
+        assert_eq!((find.text.as_str(), find.set, find.results.len(), find.note.as_str()), ("", 0, 0, ""));
+    }
+}
+
+#[test]
+fn capitals_accents_and_marks_make_no_other_song_and_an_artist_does() {
+    let mut app = App::steering();
+    own(&mut app, "Déjà vu!", "The  Band", When::Later);
+    app.told(matches(FIRST, &[("DEJA VU", "the band")]));
+    app.pass(GAP);
+    assert_eq!(app.adds()[0].handle, handle("DEJA VU"));
+    for songs in [&[("One", "Others")][..], &[("One (Live)", "Band")], &[("Another One", "Band")]] {
+        let mut app = App::steering();
+        own(&mut app, "One", "Band", When::Now);
+        app.told(matches(FIRST, songs));
+        app.pass(3 * GAP);
+        let find = app.jam().find;
+        assert_eq!((app.adds().len(), app.searches().len(), looked(&app)), (0, 1, Some(Looked::OpenFind)));
+        assert_eq!((find.text.as_str(), find.set, find.results.len(), find.results[0].stands), ("One Band", 1, 1, Stands::Ready), "the nearest there are");
+    }
+}
+
+#[test]
+fn nothing_found_it_is_looked_for_once_more_by_title_alone() {
+    let mut app = App::steering();
+    own(&mut app, "One", "Band feat. Ann", When::Now);
+    app.told(matches(FIRST, &[]));
+    assert_eq!(looked(&app), Some(Looked::Looking));
+    app.pass(GAP);
+    assert_eq!(app.sought(), ["One Band feat. Ann", "One"]);
+    app.told(matches(FIRST + 1, &[("One", "Band")]));
+    assert_eq!((looked(&app), app.jam().find.results.len(), app.jam().find.text.as_str()), (Some(Looked::OpenFind), 1, "One"));
+    // Not there either.
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    app.told(matches(FIRST, &[]));
+    app.pass(GAP);
+    app.told(matches(FIRST + 1, &[]));
+    app.pass(10 * GAP);
+    let find = app.jam().find;
+    assert_eq!((looked(&app), find.note.as_str(), find.results.len(), app.searches().len()), (Some(Looked::OpenFind), "No song like that here.", 0, 2));
+    // With no artist there is no second way to look.
+    let mut app = App::steering();
+    own(&mut app, "One", "", When::Now);
+    app.told(matches(FIRST, &[]));
+    app.pass(10 * GAP);
+    assert_eq!((app.sought(), looked(&app)), (vec!["One".to_owned()], Some(Looked::OpenFind)));
+}
+
+#[test]
+fn a_long_title_is_cut_between_words_to_what_a_search_may_be() {
+    let title = "seven letters and then some more of them until it is too long for that";
+    let mut app = App::steering();
+    own(&mut app, title, "Band", When::Now);
+    let sought = app.sought().remove(0);
+    assert_eq!(sought, "seven letters and then some more of them until it is too long");
+    // The whole of it was the title: by title alone would be the same.
+    app.told(matches(FIRST, &[(title, "Band")]));
+    app.pass(GAP);
+    assert_eq!(app.adds().len(), 1, "and it is the whole title that must be alike");
+    // By bytes; one word that is longer than all; and marks that are nothing to look for.
+    for (title, chars) in [("שלום ".repeat(30), 64), ("é".repeat(200), 64), ("𝄞𝄞𝄞 ".repeat(40), 60), (format!("One\n\u{202e}{}", "two ".repeat(3)), 64)] {
+        let mut app = App::steering();
+        own(&mut app, &title, "Band", When::Now);
+        let sought = app.sought().remove(0);
+        assert!(!sought.is_empty() && sought.chars().count() <= chars && sought.len() <= 192 && !sought.contains(['\n', '\u{202e}']), "{sought}");
+        assert_eq!(crate::nexus::jam::text::Query::typed(&sought).unwrap().as_str(), sought);
+    }
+    // With nothing in it at all there is nothing to send.
+    let mut app = App::steering();
+    own(&mut app, " ", "", When::Now);
+    assert_eq!((app.searches().len(), looked(&app), app.jam().find.note.as_str()), (0, Some(Looked::OpenFind), "Search for a title or an artist."));
+}
+
+#[test]
+fn where_the_host_chooses_a_song_of_ones_own_opens_find_ready_to_add() {
+    for when in [When::Now, When::Next] {
+        let mut app = App::steering_in(View { steer: false, ..shared(2) });
+        own(&mut app, "One", "Band", when);
+        app.told(matches(FIRST, &[("One", "Band")]));
+        app.pass(3 * GAP);
+        assert_eq!((app.adds().len(), looked(&app), app.jam().find.results.len()), (0, Some(Looked::OpenFind), 1));
+        app.add("One");
+        app.pass(GAP);
+        assert!(!app.adds()[0].next);
+    }
+    let mut app = App::steering_in(View { steer: false, ..shared(2) });
+    own(&mut app, "One", "Band", When::Later);
+    app.told(matches(FIRST, &[("One", "Band")]));
+    app.pass(GAP);
+    assert_eq!((app.adds().len(), looked(&app)), (1, Some(Looked::Settled)));
+    // During a station it is added, whatever was pressed.
+    for when in [When::Now, When::Next, When::Later] {
+        let mut app = App::steering_in(View { state: State::Radio, now: None, queue: Upto::none(), ..shared(2) });
+        own(&mut app, "One", "Band", when);
+        app.told(matches(FIRST, &[("One", "Band")]));
+        app.pass(GAP);
+        assert_eq!((app.adds().len(), app.adds()[0].next, looked(&app)), (1, false, Some(Looked::Settled)));
+    }
+}
+
+#[test]
+fn a_look_that_fails_goes_on_in_find_where_it_can_be_seen() {
+    for (why, note, again) in [(Some(Why::SearchSlow), "Still searching…", false), (Some(Why::Busy), "Still searching…", false), (Some(Why::SearchUnavailable), "Nothing can be searched for just now.", true), (None, "Still searching…", false)] {
+        let mut app = App::steering();
+        own(&mut app, "One", "Band", When::Now);
+        match why {
+            Some(why) => app.told(no(why, Some(FIRST))),
+            None => app.answered(5_500),
+        }
+        let find = app.jam().find;
+        assert_eq!((looked(&app), find.text.as_str(), find.set, find.note.as_str(), find.again), (Some(Looked::OpenFind), "One Band", 1, note, again), "{why:?}");
+        // The song is not started by itself, however late it is found.
+        if !again {
+            app.answered(3_000);
+            app.found(&["One"]);
+            app.answered(5_000);
+            assert_eq!((app.jam().find.results.len(), app.adds().len(), app.sought()), (1, 0, vec!["One Band".to_owned(); 2]));
+        }
+    }
+    // Lost with the line, and out of the minute's searches.
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    app.closed();
+    app.next_line(2_000);
+    app.welcomed(Welcome { next_search: FIRST + 1, ..welcome("p2", "Sam") });
+    app.view(shared(3));
+    app.pass(3 * GAP);
+    assert_eq!((app.sought(), looked(&app)), (vec!["One Band".to_owned(); 2], Some(Looked::OpenFind)));
+    let mut app = App::steering();
+    for n in 0..13 {
+        app.answered(GAP);
+        own(&mut app, &format!("Song {n}"), "Band", When::Later);
+        if n < 12 {
+            app.told(matches(FIRST + n, &[("x", "y")]));
+        }
+    }
+    assert_eq!((app.searches().len(), looked(&app), app.jam().find.note.as_str()), (12, Some(Looked::OpenFind), "That's a lot of searches. The next goes in a moment…"));
+}
+
+#[test]
+fn the_newest_song_pressed_is_the_one_looked_for_and_each_is_told_apart() {
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    let first = app.jam().own.unwrap().n;
+    own(&mut app, "One", "Band", When::Now);
+    assert_eq!((app.searches().len(), app.jam().own.unwrap().n), (1, first), "the same twice is one");
+    own(&mut app, "Two", "Band", When::Now);
+    assert!(app.jam().own.unwrap().n > first);
+    app.told(matches(FIRST, &[("One", "Band")]));
+    app.pass(2 * GAP);
+    assert_eq!(app.adds().len(), 0);
+    app.told(matches(FIRST + 1, &[("Two", "Band")]));
+    app.pass(GAP);
+    assert_eq!(app.adds()[0].handle, handle("Two"));
+}
+
+#[test]
+fn a_look_and_the_persons_own_search_do_not_disturb_each_other() {
+    // Typed first, and not yet sent; or sent, and not yet answered.
+    for sent in [false, true] {
+        let mut app = App::steering();
+        app.press(Press::Type("glass".into()));
+        if sent {
+            app.pass(700);
+        }
+        own(&mut app, "One", "Band", When::Later);
+        let n = app.searches().pop().unwrap();
+        assert_eq!(n.1, "One Band");
+        app.told(matches(n.0, &[("One", "Band")]));
+        app.pass(1_000);
+        assert_eq!((app.adds().len(), app.sought().last().unwrap().as_str()), (1, "glass"), "{sent}");
+        app.found(&["Glass"]);
+        let find = app.jam().find;
+        assert_eq!((find.text.as_str(), find.set, find.results.len(), find.note.as_str()), ("glass", 0, 1, ""));
+    }
+    // Typed while it is looked for: what is typed is not written over.
+    let mut app = App::steering();
+    own(&mut app, "One", "", When::Later);
+    app.press(Press::Type("glass".into()));
+    app.pass(1_000);
+    assert_eq!(app.searches().len(), 1);
+    app.told(matches(FIRST, &[]));
+    app.pass(GAP);
+    let find = app.jam().find;
+    assert_eq!((app.said().as_str(), looked(&app), find.text.as_str(), find.set), ("No song like that here.", Some(Looked::Settled), "glass", 0));
+    assert_eq!(app.sought(), ["One", "glass"]);
+}
+
+#[test]
+fn with_no_room_a_song_of_ones_own_is_refused_before_it_is_looked_for_unless_it_waits() {
+    for when in [When::Later, When::Next, When::Now] {
+        let mut app = App::steering();
+        app.view(holding(3, five()));
+        own(&mut app, "One", "Band", when);
+        assert_eq!((app.searches().len(), app.said().as_str(), looked(&app)), (0, FIVE, None));
+    }
+    let mut app = App::steering();
+    app.view(holding(3, five()));
+    own(&mut app, "C", "band", When::Now);
+    assert_eq!((app.acts(), app.searches().len(), looked(&app)), (vec![jump("c")], 0, None));
+}
+
+#[test]
+fn put_away_while_it_is_looked_for_it_is_not_started() {
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    app.hide();
+    app.look();
+    app.told(matches(FIRST, &[("One", "Band")]));
+    app.pass(GAP);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    assert_eq!((app.adds()[0].next, app.said().as_str(), app.acts().len()), (true, UP_NEXT, 0));
+}
+
+#[test]
+fn results_too_old_for_a_song_of_ones_own_are_fetched_into_find() {
+    let mut app = App::steering();
+    own(&mut app, "One", "Band", When::Now);
+    app.told(matches(FIRST, &[("One", "Band")]));
+    app.pass(GAP);
+    app.outcome(1, Outcome::SearchAgain);
+    app.pass(2 * GAP);
+    let find = app.jam().find;
+    assert_eq!((app.sought(), find.text.as_str(), find.set), (vec!["One Band".to_owned(); 2], "One Band", 1));
+    assert_eq!((looked(&app), app.said().as_str()), (Some(Looked::OpenFind), "Those results were too old. Here they are again: tap the song once more."));
+}
