@@ -415,8 +415,12 @@ impl App {
         self.jam().controls
     }
 
+    /// The message there is, or "" for none: one with nothing in it is never shown.
     fn said(&self) -> String {
-        self.shown().message.map_or(String::new(), |message| message.words)
+        self.shown().message.map_or(String::new(), |message| {
+            assert_ne!(message.words, "", "a message with no words");
+            message.words
+        })
     }
 
     fn working(&self) -> String {

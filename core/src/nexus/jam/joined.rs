@@ -56,6 +56,8 @@ const TOO_FAST: Time = 6_000;
 const SLOW_START: Time = 2_000;
 /// A Clear is for the queue as it was when the question was answered.
 const CLEAR_AGE: Time = 30_000;
+/// And a Play now for the moment it was tapped in.
+const PLAY_AGE: Time = 30_000;
 const READ_EVERY: Time = 1_100;
 /// Searches and changes are numbered apart, from one each, and a refusal names only the number.
 /// The server asks of a search's that it rises: so they begin where no change's will come.

@@ -553,10 +553,11 @@ pressed goes in as a `Press`. It is the page's rules above, held by the page's o
 - **One Jam at a time.** A `Join` while in one does nothing: that Jam is left first.
 - **Play now** is two changes, made as one: an `add` with `next`, and then a `jump` to the entry it
   became, known by being the guest's own and new since the press. `already_waiting` jumps to the one
-  that waits. While a silent host waits, `play` of the request does it. It starts nothing once the
-  moment has passed: the line lost, the app put away, or `unknown` for an answer; the song is then
-  next, and that is said. Where the host does not let the guests steer it is a plain `add`, and so it
-  is in a station.
+  that waits. It is a `jump` too while a silent host waits, and starts the music. It starts nothing
+  once the moment has passed: the line lost, the app put away, `unknown` for an answer, or half a
+  minute gone since the tap. A jump that was heard before that and is refused after it is not made
+  again. The song is then next, and that is said. Where the host does not let the guests steer it is
+  a plain `add`, and so it is in a station.
 - **A song of one's own library** is looked for in the host's by title and artist, then by title alone.
   Only one that is the same in both, but for capitals, accents and marks, is played or added by itself.
   Otherwise, and whenever it cannot be looked for at once, the search is shown for the guest to choose

@@ -45,6 +45,7 @@ pub(super) struct Look {
     title: String,
     artist: String,
     when: When,
+    tapped: Time,
     query: String,
     /// By title alone.
     second: bool,
@@ -217,15 +218,15 @@ impl Joined {
         // Where the host chooses, a song pressed to be played is only shown.
         let shows = when != When::Later && self.jam.view.as_ref().is_some_and(|view| !view.steer && view.state != State::Radio);
         if !shows && let Some(full) = self.kept() {
-            let entry = self.that_waits(&title, &artist).filter(|_| when == When::Now && self.edits());
-            return match entry {
-                Some(entry) => self.pressed(super::Press::Jump(entry)),
-                None => self.say(full),
-            };
+            let plays = when == When::Now && self.edits();
+            if plays && !self.may(Need::Queue) || plays && self.plays_waiting(&title, &artist, self.now) {
+                return;
+            }
+            return self.say(full);
         }
         self.count += 1;
         let query = query(&format!("{title} {artist}"));
-        let find = &mut self.jam.find;
+        let (tapped, find) = (self.now, &mut self.jam.find);
         find.own = Some(Own { n: self.count, is: Looked::Looking });
         // What the person looks for is asked again after this.
         (find.ask, find.later) = (None, None);
@@ -234,7 +235,7 @@ impl Joined {
             self.open_find(String::new(), None);
             return self.note(words::SEARCH_BLANK, false);
         }
-        find.look = Some(Look { title, artist, when, query, second: false, typed: false, put_away: false });
+        find.look = Some(Look { title, artist, when, tapped, query, second: false, typed: false, put_away: false });
         self.find();
     }
 
@@ -267,7 +268,7 @@ impl Joined {
         if let Some(song) = same.filter(|_| steer || when == When::Later) {
             self.settle(Looked::Settled);
             let own = self.jam.find.own.map(|own| (own.n, look.query.clone()));
-            return self.add(song.handle, song.title.as_str().to_owned(), song.artist.as_str().to_owned(), when, look.put_away, own);
+            return self.add(song.handle, song.title.as_str().to_owned(), song.artist.as_str().to_owned(), when, Some(look.tapped).filter(|_| !look.put_away), own);
         }
         // Once more by title alone, and without what is tacked on to it: every word is wanted there.
         let title = query(&undecorated(&look.title));

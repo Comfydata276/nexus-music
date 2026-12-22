@@ -1,7 +1,7 @@
 //! Joining, the line and its way back, being out of sight, and every way out.
 
 use super::shown::{End, Stage, Stands};
-use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, OneLine, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, Wrong, words};
+use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, OneLine, PLAY_AGE, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, Wrong, words};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::form::Nothing;
 use crate::nexus::jam::guest::{self, Closing, FromGuest, No, State, ToGuest, View, Welcome, Why};
@@ -497,10 +497,10 @@ impl Joined {
                 // A phone can wake on the same socket with this overdue. It is retired before it
                 // takes a number, even after a brief hide.
                 let (now, hidden) = (self.now, self.hidden);
-                let late = |job: &super::Job| job.is_clear() && (job.hidden || hidden || now - job.asked > CLEAR_AGE);
+                let old = |job: &super::Job| now - job.asked;
+                let late = |job: &super::Job| job.is_clear() && (job.hidden || hidden || old(job) > CLEAR_AGE) || job.is_playing() && old(job) > PLAY_AGE;
                 if self.jam.jobs.front().is_some_and(late) {
-                    self.jam.jobs.pop_front();
-                    self.say(words::FAILED);
+                    self.give_up(0);
                     return self.work();
                 }
                 match self.number() {

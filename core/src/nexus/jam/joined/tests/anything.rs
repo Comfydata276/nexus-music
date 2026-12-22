@@ -39,7 +39,8 @@ fn any_view(dice: &mut Dice, n: u64) -> View {
     }
 }
 
-fn any_press(dice: &mut Dice) -> Press {
+/// `rows`: rows are tapped too, whose jump may be made late. Without, every jump is a Play now's.
+fn any_press(dice: &mut Dice, rows: bool) -> Press {
     let title = dice.one(&TITLES);
     let when = dice.one(&[When::Later, When::Next, When::Now]);
     match dice.below(22) {
@@ -50,7 +51,8 @@ fn any_press(dice: &mut Dice) -> Press {
         4 => Press::Seek { song: id("Tune"), to_ms: dice.below(300_000) },
         5 => Press::Shuffle(dice.below(2) == 0),
         6 => Press::Repeat(dice.one(&[Repeat::Off, Repeat::All, Repeat::One])),
-        7 => Press::Jump(id(title)),
+        7 if rows => Press::Jump(id(title)),
+        7 => Press::Choose(handle(title)),
         8 => Press::Move { entry: id(title), after: Some(id(dice.one(&TITLES))).filter(|_| when != When::Now) },
         9 => Press::Remove(id(title)),
         10 => Press::TakeBack(id(title)),
@@ -71,6 +73,27 @@ struct Watch {
     frames: usize,
     since: Time,
     clear: Option<Time>,
+    /// The last tap that may play a song, and whether only such a one makes a jump.
+    tap: Option<Time>,
+    taps_only: bool,
+    /// The change that has no answer yet.
+    out: Option<u64>,
+}
+
+impl Watch {
+    /// Whatever was pressed until now is not to be done late.
+    fn away(&mut self, now: Time) {
+        (self.since, self.clear, self.tap) = (now, None, None);
+    }
+}
+
+fn number(said: &FromGuest) -> Option<u64> {
+    match said {
+        FromGuest::Add(it) => Some(it.n),
+        FromGuest::Withdraw(it) => Some(it.n),
+        FromGuest::Steer(it) => Some(it.n),
+        _ => None,
+    }
 }
 
 fn check(app: &App, watch: &mut Watch, at: &str) {
@@ -84,7 +107,7 @@ fn check(app: &App, watch: &mut Watch, at: &str) {
         assert_eq!(nth == 0, matches!(said, FromGuest::Join(_) | FromGuest::Resume(_)), "{at}: a hello, first and once");
     }
     if watch.seen != last {
-        (watch.seen, watch.frames, watch.clear) = (last, 0, None);
+        (watch.seen, watch.frames, watch.clear, watch.tap, watch.out) = (last, 0, None, None, None);
     }
     // A Clear only goes for a press since the last hide or loss, and within its half minute.
     let new = &socket.said[watch.frames..];
@@ -93,15 +116,20 @@ fn check(app: &App, watch: &mut Watch, at: &str) {
         let pressed = watch.clear.expect(at);
         assert!(pressed >= watch.since && app.now - pressed <= 30_000, "{at}: a Clear pressed {} ms ago", app.now - pressed);
     }
+    // Nor does a Play now start its song.
+    if watch.taps_only && new.iter().any(|said| matches!(said, FromGuest::Steer(Steer { r#do: Act::Jump(_), .. }))) {
+        let tapped = watch.tap.unwrap_or_else(|| panic!("{at}: a jump, and nothing was tapped since the last hide or loss"));
+        assert!(tapped >= watch.since && app.now - tapped <= 30_000, "{at}: a jump tapped {} ms ago", app.now - tapped);
+    }
+    // One change at a time.
+    for n in new.iter().filter_map(number) {
+        assert_eq!(watch.out.replace(n), None, "{at}: {n} goes and the last has no answer");
+    }
     // Numbers rise by one on a line, whatever became of the one before.
-    let numbers: Vec<u64> = socket.said.iter().filter_map(|said| match said {
-        FromGuest::Add(it) => Some(it.n),
-        FromGuest::Withdraw(it) => Some(it.n),
-        FromGuest::Steer(it) => Some(it.n),
-        _ => None,
-    }).collect();
+    let numbers: Vec<u64> = socket.said.iter().filter_map(number).collect();
     assert!(numbers.windows(2).all(|two| two[1] == two[0] + 1), "{at}: {numbers:?}");
     let shown = app.shown();
+    assert!(shown.message.is_none_or(|message| !message.words.is_empty()), "{at}: a message with nothing in it");
     if let Some(jam) = shown.jam {
         let can = jam.controls;
         let never_hidden = [can.play_pause, can.skip, can.back, can.shuffle, can.repeat, can.add];
@@ -121,7 +149,7 @@ fn whatever_happens_in_whatever_order_these_hold() {
     for seed in 1..=200u64 {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut app = App::steering().searched(&TITLES);
-        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None };
+        let mut watch = Watch { seen: 0, frames: 0, since: app.now, clear: None, tap: None, taps_only: seed % 2 == 0, out: None };
         let (mut n, mut hidden) = (2, false);
         for step in 0..250 {
             let at = format!("seed {seed}, step {step}");
@@ -141,9 +169,11 @@ fn whatever_happens_in_whatever_order_these_hold() {
             let ready = app.sockets[last].ready;
             match dice.below(20) {
                 0..=6 => {
-                    let press = any_press(&mut dice);
-                    if press == Press::Clear {
-                        watch.clear = Some(app.now);
+                    let press = any_press(&mut dice, !watch.taps_only);
+                    match press {
+                        Press::Clear => watch.clear = Some(app.now),
+                        Press::Choose(_) | Press::Add(_, When::Now) | Press::Own { when: When::Now, .. } => watch.tap = Some(app.now),
+                        _ => {}
                     }
                     app.press(press);
                 }
@@ -161,17 +191,20 @@ fn whatever_happens_in_whatever_order_these_hold() {
                         Some(FromGuest::Read(it)) if dice.below(2) == 0 => no(dice.one(&WHYS), it.n),
                         _ => beat(),
                     };
+                    if let ToGuest::Result(Told { n, .. }) | ToGuest::No(No { n: Some(n), .. }) = &back {
+                        watch.out.take_if(|out| *out == *n);
+                    }
                     app.told(back);
                 }
                 14 if dice.below(6) == 0 && ready == Ready::Open => {
                     app.closed();
-                    (watch.since, watch.clear) = (app.now, None);
+                    watch.away(app.now);
                 }
                 15 if hidden || dice.below(3) == 0 => {
                     hidden = !hidden;
                     if hidden {
+                        watch.away(app.now);
                         app.hide();
-                        watch.since = app.now;
                     } else {
                         app.look();
                     }

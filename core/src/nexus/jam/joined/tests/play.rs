@@ -253,11 +253,11 @@ fn a_jump_refused_leaves_the_song_next_and_says_so() {
         assert_eq!(app.steers().len(), 1);
     }
     // Asked for a few times while the host is busy, and then the same.
-    for why in [Outcome::Busy, Outcome::Changed] {
+    for why in [Outcome::Busy, Outcome::Changed, Outcome::TooFast] {
         let mut app = jumping();
         app.outcome(2, why);
         app.answered_by(60_000, |said, _| if let FromGuest::Steer(it) = said { vec![answer(it.n, why)] } else { Vec::new() });
-        assert_eq!((app.steers().len(), app.stands()[0]), (6, Stands::Added), "{why:?}");
+        assert_eq!((app.steers().len(), app.stands()[0], app.working().as_str()), (5, Stands::Added, ""), "{why:?}");
     }
     // What is truer than "up next" is said instead.
     for why in [Outcome::Gone, Outcome::Playing, Outcome::Unknown] {
@@ -278,6 +278,58 @@ fn a_jump_refused_leaves_the_song_next_and_says_so() {
     tap(&mut app, "One");
     app.pass(2 * GAP);
     assert_eq!((app.steers().len(), app.steers()[1].r#do.clone(), app.adds().len()), (2, jump("One"), 1));
+}
+
+/// Half a minute after the tap the host's song is not cut off any more, however busy the host was:
+/// with the add, or with the jump.
+#[test]
+fn a_play_now_is_for_the_moment_it_was_tapped_in() {
+    const HALF: Time = 30_000;
+    let slow = |seconds: Time| {
+        let mut app = tapped(&["One"]);
+        app.answered(seconds * 1_000);
+        app.view(with(3, "One"));
+        app.outcome(1, Outcome::Added);
+        app
+    };
+    assert_eq!(slow(28).acts(), [jump("One")]);
+    let mut app = slow(31);
+    assert_eq!((app.acts().len(), app.said().as_str(), app.stands()[0]), (0, UP_NEXT, Stands::Added));
+    // Of one that waits already it is only said that it does.
+    let mut app = tapped(&["Cloud"]);
+    app.answered(31_000);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    assert_eq!((app.acts().len(), app.said().as_str()), (0, "That song is already waiting to play."));
+    // The jump has the tap's time, and not its own: tried again as long as it may be, and no longer.
+    let mut app = tapped(&["One"]);
+    let tapped_at = app.now;
+    app.answered(20_000);
+    app.view(with(3, "One"));
+    app.outcome(1, Outcome::Added);
+    app.answered_by(60_000, |said, now| {
+        let FromGuest::Steer(it) = said else { return Vec::new() };
+        assert!(now - tapped_at <= HALF, "{}", now - tapped_at);
+        vec![answer(it.n, Outcome::Busy)]
+    });
+    assert!(app.steers().len() > 1, "{:?}", app.steers());
+    assert_eq!(app.working(), "");
+    // Nor does it go late for having waited its turn behind another press.
+    let mut app = App::steering().searched(&["One"]);
+    app.press(Press::Skip);
+    app.pass(GAP);
+    tap(&mut app, "c");
+    tap(&mut app, "One");
+    app.answered(31_000);
+    app.outcome(1, Outcome::Skipped);
+    app.pass(GAP);
+    app.view(with(3, "One"));
+    app.outcome(2, Outcome::Added);
+    assert_eq!((app.acts().len(), app.said().as_str()), (1, UP_NEXT), "the skip and no more");
+    // A row that was tapped is as patient as every other press.
+    let mut app = App::steering();
+    app.press(Press::Jump(id("Cloud")));
+    app.answered_by(90_000, |said, _| if let FromGuest::Steer(it) = said { vec![answer(it.n, Outcome::Busy)] } else { Vec::new() });
+    assert_eq!(app.steers().len(), 6);
 }
 
 #[test]
@@ -348,6 +400,91 @@ fn the_jump_is_dropped_when_the_line_was_lost_after_the_tap() {
     assert_eq!((app.reads(), app.steers().len()), (vec![Some(2)], 1));
     app.outcome(2, Outcome::Done);
     assert_eq!((app.working().as_str(), app.said() == UP_NEXT), ("", false));
+}
+
+/// The jump was heard, and the guest was away when it was refused: it is over, and not asked for
+/// again, on return or while nobody looks.
+#[test]
+fn a_jump_refused_after_the_guest_was_away_is_never_made_again() {
+    for why in [Outcome::Busy, Outcome::Changed, Outcome::TooFast] {
+        let mut lost = jumping();
+        lost.back("p2", 3);
+        lost.view(with(4, "One"));
+        lost.pass(3 * GAP);
+        assert_eq!(lost.reads(), [Some(2)]);
+        let mut put_away = jumping();
+        put_away.hide();
+        let mut and_back = jumping();
+        and_back.hide();
+        and_back.look();
+        for (mut app, at) in [(lost, "lost"), (put_away, "put away"), (and_back, "put away and back")] {
+            app.outcome(2, why);
+            assert_eq!((app.said().as_str(), app.working().as_str(), app.stands()[0]), (UP_NEXT, "", Stands::Added), "{why:?}, {at}");
+            app.answered(20_000);
+            app.look();
+            app.answered(60_000);
+            assert_eq!(app.steers().len(), 1, "{why:?}, {at}");
+        }
+        // Of one that waited already, "up next" is not said.
+        let mut app = tapped(&["Cloud"]);
+        app.outcome(1, Outcome::AlreadyWaiting);
+        app.pass(GAP);
+        app.back("p2", 3);
+        app.view(shared(4));
+        app.outcome(2, why);
+        assert_eq!(app.said(), if why == Outcome::Changed { "The queue changed. Have another look." } else { "That didn't go through. Try again." });
+        app.answered(60_000);
+        assert_eq!(app.steers().len(), 1);
+    }
+}
+
+/// With as many waiting as one may have, a Play now of a song of one's own goes straight to the
+/// one that waits: and is a Play now all the same.
+#[test]
+fn a_song_of_ones_own_among_five_waiting_is_not_played_late_either() {
+    let pressed = || {
+        let mut app = App::steering();
+        app.view(holding(3, five()));
+        own(&mut app, "c", "Band", When::Now);
+        assert_eq!(app.steers(), [sent(1, 13, jump("c"))]);
+        app
+    };
+    // Never heard.
+    let mut app = pressed();
+    app.back("p2", 1);
+    app.view(holding(4, five()));
+    app.answered(30_000);
+    assert_eq!((app.steers().len(), app.working().as_str()), (1, ""));
+    // Heard, and refused after the app was put away.
+    let mut app = pressed();
+    app.hide();
+    app.look();
+    app.outcome(1, Outcome::Busy);
+    app.answered(30_000);
+    assert_eq!(app.steers().len(), 1);
+}
+
+/// Two movements of one work, cut to the same few words: neither is played for the other.
+#[test]
+fn of_two_that_are_cut_alike_neither_is_jumped_to_and_it_is_said_that_the_song_waits() {
+    let long = |start: &str, end: &str| Text::new(&format!("{start} {}{end}", "очень длинное название ".repeat(4))).as_str().to_owned();
+    let titles: Vec<String> = ["первая часть", "вторая часть"].map(|end| long("симфония", end)).into_iter().chain((2..100).map(|n| long(&format!("{n:02}"), ""))).collect();
+    let entries = titles.iter().enumerate().map(|(n, title)| Entry { artist: Text::new(&titles[2]), entry: id(&format!("n{n}")), ..pick(title, if n < 5 { 1 } else { 2 }) });
+    let cut = holding(3, entries).fitted();
+    assert!(cut.queue[0].title == cut.queue[1].title && titles[0] != titles[1], "the two are cut alike");
+    for by_own in [false, true] {
+        let mut app = App::steering();
+        app.view(cut.clone());
+        if by_own {
+            own(&mut app, &titles[0], &titles[2], When::Now);
+        } else {
+            app.enter("long");
+            app.pass(GAP);
+            app.told(matches(FIRST, &[(titles[0].as_str(), &titles[2])]));
+            app.press(Press::Choose(app.jam().find.results[0].handle));
+        }
+        assert_eq!((app.said().as_str(), app.acts().len(), app.adds().len()), ("That song is already waiting to play.", 0, 0), "{by_own}");
+    }
 }
 
 #[test]

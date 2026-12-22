@@ -2,7 +2,7 @@
 //! of its answer. And Play now, which is an add and then a jump.
 
 use super::shown::{Can, Press, Stands, When};
-use super::{AGAIN, Joined, LATE, SLOW_START, Said, TOO_FAST, words};
+use super::{AGAIN, Joined, LATE, PLAY_AGE, SLOW_START, Said, TOO_FAST, words};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::app::{MoveTo, OnEntry, OnSong, RepeatTo, SeekTo, Switch};
 use crate::nexus::jam::form::Nothing;
@@ -27,6 +27,9 @@ pub(super) struct Job {
     retry: bool,
     /// The app was put away before it went.
     pub(super) hidden: bool,
+    /// The jump of a Play now that was out as the line was lost or the app put away: whatever
+    /// became of it then, it is not asked for again.
+    last: bool,
     /// The view there was as it went.
     seen: Option<u64>,
     /// When a start of the music went to a host that was silent.
@@ -60,7 +63,8 @@ pub(super) struct Adding {
 
 enum Play {
     No,
-    Now,
+    /// Tapped at that moment.
+    Now(Time),
     /// It was to be played, and the moment for it has passed.
     Late,
 }
@@ -118,7 +122,7 @@ impl Job {
 
     fn progress(&self) -> &'static str {
         match &self.what {
-            What::Add(Adding { play: Play::Now, .. }) => words::PLAYING,
+            What::Add(Adding { play: Play::Now(_), .. }) => words::PLAYING,
             What::Add(_) | What::Back { .. } => "",
             What::Steer { act, .. } => match act {
                 Act::Skip(_) => words::SKIPPING,
@@ -217,8 +221,9 @@ impl Joined {
         (all + adding >= PICKS).then(|| words::list_full(PICKS))
     }
 
-    /// The entry that is this song, whoever added it.
-    pub(super) fn that_waits(&self, title: &str, artist: &str) -> Option<SongId> {
+    /// The entries that are this song, whoever added them: none; the one it is; or, by titles that
+    /// were cut, some that cannot be told apart.
+    fn that_waits(&self, title: &str, artist: &str) -> Option<Option<SongId>> {
         let view = self.jam.view.as_ref()?;
         // A view that would be too long has its titles cut, all to one length (`app::fit`), and
         // then a title is known by what is left of it. A short one is never cut.
@@ -234,8 +239,27 @@ impl Joined {
             text.cut(bytes);
             text
         };
+        let whole = (title, artist);
         let (title, artist) = (left(title), left(artist));
-        view.entries().find(|item| alike(item.title.as_str(), title.as_str()) && alike(item.artist.as_str(), artist.as_str())).map(|item| item.entry)
+        let mut same = view.entries().filter(|item| alike(item.title.as_str(), title.as_str()) && alike(item.artist.as_str(), artist.as_str()));
+        let first = same.next()?.entry;
+        let sure = alike(title.as_str(), whole.0) && alike(artist.as_str(), whole.1);
+        Some(Some(first).filter(|_| sure || same.next().is_none()))
+    }
+
+    /// Plays the entry that is this song, if it waits. (Where it cannot be said which that is, it
+    /// is said that it does.)
+    pub(super) fn plays_waiting(&mut self, title: &str, artist: &str, tapped: Time) -> bool {
+        match self.that_waits(title, artist) {
+            None => return false,
+            Some(None) => self.say(words::outcome(Outcome::AlreadyWaiting)),
+            Some(Some(entry)) => self.play(entry, Jumped::Waiting, tapped),
+        }
+        true
+    }
+
+    fn play(&mut self, entry: SongId, playing: Jumped, tapped: Time) {
+        self.steer_as(Act::Jump(OnEntry { entry }), Some((playing, tapped)));
     }
 
     pub(super) fn working(&self) -> &'static str {
@@ -387,11 +411,12 @@ impl Joined {
         self.steer_as(act, None);
     }
 
-    fn steer_as(&mut self, act: Act, playing: Option<Jumped>) {
+    /// `playing`: it is the jump of a Play now that was tapped then.
+    fn steer_as(&mut self, act: Act, playing: Option<(Jumped, Time)>) {
         let (Some(pressed), Some(view)) = (self.target(), &self.jam.view) else { return };
         // The latest release supersedes a seek still waiting its turn, including a retry.
         if let Act::Seek(_) = act && let Some(job) = self.jam.jobs.iter_mut().find(|job| job.n == 0 && job.is_seek()) {
-            (job.what, job.pressed, job.wait, job.tries, job.retry) = (What::Steer { act, start: None, playing }, pressed, None, 0, false);
+            (job.what, job.pressed, job.wait, job.tries, job.retry) = (What::Steer { act, start: None, playing: None }, pressed, None, 0, false);
             return self.work();
         }
         if self.jam.jobs.iter().any(|job| job.act() == Some(&act)) {
@@ -401,7 +426,10 @@ impl Joined {
         // meant, including an empty waiting list.
         let start = matches!(act, Act::Play(OnSong { song: None })).then(|| (view.state, view.queue.first().map(|item| item.entry).filter(|_| view.state == State::Waiting)));
         let front = playing.is_some();
-        let job = self.job(What::Steer { act, start, playing }, pressed);
+        let mut job = self.job(What::Steer { act, start, playing: playing.map(|(playing, _)| playing) }, pressed);
+        if let Some((_, tapped)) = playing {
+            job.asked = tapped;
+        }
         // What a Play now has added is played before anything pressed since.
         if front && self.jam.jobs.front().is_none_or(|job| job.n == 0) {
             self.jam.sending.retain(|said| !matches!(said, Said::Job));
@@ -424,25 +452,24 @@ impl Joined {
             if when != When::Now {
                 return;
             }
-            if let Some(entry) = self.that_waits(&title, &artist) {
-                return self.steer_as(Act::Jump(OnEntry { entry }), Some(Jumped::Waiting));
+            if self.plays_waiting(&title, &artist, self.now) {
+                return;
             }
         }
-        self.add(handle, title, artist, when, false, None);
+        self.add(handle, title, artist, when, Some(self.now), None);
     }
 
-    /// `late`: the moment to play it has passed.
-    pub(super) fn add(&mut self, handle: Handle, title: String, artist: String, when: When, late: bool, own: Option<(u64, String)>) {
+    /// `tapped`: none if the moment to play it has passed.
+    pub(super) fn add(&mut self, handle: Handle, title: String, artist: String, when: When, tapped: Option<Time>, own: Option<(u64, String)>) {
         if let Some(full) = self.kept() {
-            return match self.that_waits(&title, &artist).filter(|_| when == When::Now && !late) {
-                Some(entry) => self.steer_as(Act::Jump(OnEntry { entry }), Some(Jumped::Waiting)),
-                None => self.say(full),
-            };
+            if !tapped.is_some_and(|at| when == When::Now && self.plays_waiting(&title, &artist, at)) {
+                self.say(full);
+            }
+            return;
         }
         self.jam.songs.insert(handle, Stands::Adding);
         let play = match when {
-            When::Now if late => Play::Late,
-            When::Now => Play::Now,
+            When::Now => tapped.map_or(Play::Late, Play::Now),
             _ => Play::No,
         };
         self.enqueue(What::Add(Adding { handle, title, artist, next: when != When::Later, play, before: HashSet::new(), own }));
@@ -455,7 +482,7 @@ impl Joined {
     }
 
     fn job(&self, what: What, pressed: Target) -> Job {
-        Job { what, pressed, asked: self.now, n: 0, tries: 0, wait: None, retry: false, hidden: false, seen: None, start_sent: None, slow_start: false }
+        Job { what, pressed, asked: self.now, n: 0, tries: 0, wait: None, retry: false, hidden: false, last: false, seen: None, start_sent: None, slow_start: false }
     }
 
     fn enqueue(&mut self, what: What) {
@@ -590,25 +617,29 @@ impl Joined {
     /// Those that would be wrong now are not made any more, and it is said.
     pub(super) fn retire(&mut self, late: impl Fn(&Job) -> bool) {
         for at in (0..self.jam.jobs.len()).rev() {
-            let job = &self.jam.jobs[at];
-            if !late(job) {
-                continue;
-            }
-            let words = match &job.what {
-                What::Steer { act, playing: Some(playing), .. } => self.not_played(act, *playing, words::FAILED),
-                _ => words::FAILED.to_owned(),
-            };
-            self.drop_job(at);
-            if !words.is_empty() {
-                self.say(words);
+            if late(&self.jam.jobs[at]) {
+                self.give_up(at);
             }
         }
     }
 
-    /// The line was lost, or the app put away: what is being added now is not played after all.
+    pub(super) fn give_up(&mut self, at: usize) {
+        let words = match &self.jam.jobs[at].what {
+            What::Steer { act, playing: Some(playing), .. } => self.not_played(act, *playing, words::FAILED),
+            _ => words::FAILED.to_owned(),
+        };
+        self.drop_job(at);
+        if !words.is_empty() {
+            self.say(words);
+        }
+    }
+
+    /// The line was lost, or the app put away: what is being added now is not played after all,
+    /// and what was asked to play is not asked again.
     pub(super) fn no_more_playing(&mut self) {
         for job in &mut self.jam.jobs {
-            if let What::Add(Adding { play: play @ Play::Now, .. }) = &mut job.what {
+            job.last = job.is_playing();
+            if let What::Add(Adding { play: play @ Play::Now(_), .. }) = &mut job.what {
                 *play = Play::Late;
             }
         }
@@ -663,7 +694,7 @@ impl Joined {
                 let own = refusal.is_none() && matches!(outcome, Outcome::Gone | Outcome::Playing);
                 let words = refusal.unwrap_or(words::outcome(outcome));
                 let words = if own { words.to_owned() } else { self.not_played(act, *playing, words) };
-                self.say(words);
+                if words.is_empty() { self.settled(Outcome::Done) } else { self.say(words) }
             }
             (Some(words), _) => self.say(words),
             (None, What::Back { title, .. }) if outcome == Outcome::Withdrawn => self.say(words::taken_back(title)),
@@ -717,6 +748,9 @@ impl Joined {
                 _ => words::FAILED,
             });
         }
+        if job.last {
+            return Some(if outcome == Outcome::Changed { words::CHANGED } else { words::FAILED });
+        }
         if let Some(stop) = self.blocked(&self.jam.jobs[0]) {
             return Some(stop);
         }
@@ -731,12 +765,17 @@ impl Joined {
     }
 
     fn answered_add(&mut self, add: &Adding, outcome: Outcome) {
-        match (outcome, &add.play) {
-            (Outcome::Added, Play::No) => self.say(words::added(&add.title)),
-            (Outcome::Added, play) => self.added_to_play(add, matches!(play, Play::Late)),
-            (Outcome::AlreadyWaiting | Outcome::FiveWaiting | Outcome::Full, Play::Now) => {
-                if let Some(entry) = self.that_waits(&add.title, &add.artist).filter(|_| self.stops(Need::Queue).is_none()) {
-                    return self.steer_as(Act::Jump(OnEntry { entry }), Some(Jumped::Waiting));
+        // Until when it may be played: the song playing is not cut off for a tap of long ago.
+        let tapped = match add.play {
+            Play::Now(at) if self.now - at <= PLAY_AGE => Some(at),
+            _ => None,
+        };
+        match (outcome, tapped) {
+            (Outcome::Added, _) if matches!(add.play, Play::No) => self.say(words::added(&add.title)),
+            (Outcome::Added, tapped) => self.added_to_play(add, tapped),
+            (Outcome::AlreadyWaiting | Outcome::FiveWaiting | Outcome::Full, Some(tapped)) => {
+                if self.stops(Need::Queue).is_none() && self.plays_waiting(&add.title, &add.artist, tapped) {
+                    return;
                 }
                 match self.jam.me.as_ref().filter(|_| outcome == Outcome::FiveWaiting).map(|me| me.picks_max) {
                     Some(most) => self.say(words::most_waiting(most)),
@@ -753,19 +792,19 @@ impl Joined {
 
     /// It is next now. The entry is the one of one's own that was not there as it went: the
     /// answer names none, and the title may have been cut.
-    fn added_to_play(&mut self, add: &Adding, late: bool) {
+    fn added_to_play(&mut self, add: &Adding, tapped: Option<Time>) {
         let Some(view) = &self.jam.view else { return };
         if view.now.as_ref().is_some_and(|now| self.is_me(now.by) && !add.before.contains(&now.song)) {
             return self.settled(Outcome::Done);
         }
         let new = || view.entries().filter(|item| self.is_me(item.by) && !add.before.contains(&item.entry));
         let entry = new().find(|item| item.title.as_str() == add.title).or_else(|| new().next()).map(|item| item.entry);
-        match entry {
-            None => self.say(words::added(&add.title)),
-            Some(_) if late || self.stops(Need::Queue).is_some() => self.say(words::UP_NEXT),
-            Some(entry) => {
+        match (entry, tapped.filter(|_| self.stops(Need::Queue).is_none())) {
+            (None, _) => self.say(words::added(&add.title)),
+            (_, None) => self.say(words::UP_NEXT),
+            (Some(entry), Some(tapped)) => {
                 self.settled(Outcome::Done);
-                self.steer_as(Act::Jump(OnEntry { entry }), Some(Jumped::Added));
+                self.play(entry, Jumped::Added, tapped);
             }
         }
     }
