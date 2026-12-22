@@ -1,5 +1,6 @@
 //! Place the core view in order, including its spoken labels. No calendar or counting logic.
 use nexus_core::nexus::events::december::{Block, ChartBar, ERROR_MESSAGE, ListSection, TargetKind, TITLE};
+use nexus_core::nexus::jam::joined::aims::Asked;
 use slint::{ModelRc, SharedString, VecModel};
 use crate::{pages::december::Content, ui};
 
@@ -83,7 +84,7 @@ impl Controller {
             Song => {
                 let tracks = self.december_tracks();
                 if let Some(at) = tracks.iter().position(|(i, s)| *i == row as usize && s.id == id) {
-                    self.play_songs(tracks.into_iter().map(|(_, song)| song).collect(), at, TITLE, false);
+                    self.play_songs(tracks.into_iter().map(|(_, song)| song).collect(), at, TITLE, Asked::Song);
                 }
                 return;
             }

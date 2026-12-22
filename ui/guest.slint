@@ -30,20 +30,41 @@ component GuestField inherits Field {
 
 // ----- Joining -------------------------------------------------------------------------------
 
+component DoorField inherits GuestField {
+    height: 40px;
+    gained => {
+        Jam.has-keys = true;
+        Guest.door-keys = true;
+    }
+    left => {
+        Jam.has-keys = false;
+        Guest.door-keys = false;
+    }
+    // (A refusal finds the keyboard where it was.)
+    accepted => { Guest.join(); }
+}
+
 component DoorPane inherits Rectangle {
     property <bool> joining: Guest.stage == 1;
+    property <int> to-link: Guest.to-link;
+    function take-keys() {
+        if self.to-link != Guest.to-link-had {
+            Guest.to-link-had = self.to-link;
+            link.focus();
+        }
+    }
+    changed to-link => { self.take-keys(); }
+    init => { self.take-keys(); }
     VerticalLayout {
         spacing: 10px;
         Scrolls {
             Heading { text: Say.jam-link; }
             HorizontalLayout {
                 spacing: 8px;
-                link := GuestField {
+                link := DoorField {
                     horizontal-stretch: 1;
-                    height: 40px;
                     text <=> Guest.link;
                     label: Say.jam-link;
-                    accepted => { Guest.join(); }
                 }
                 VerticalLayout {
                     alignment: center;
@@ -59,11 +80,9 @@ component DoorPane inherits Rectangle {
             if Guest.link-wrong != "": Wrong { text: Guest.link-wrong; }
             Rectangle { height: 6px; }
             Heading { text: Say.your-name; }
-            GuestField {
-                height: 40px;
+            DoorField {
                 text <=> Guest.name;
                 label: Say.your-name;
-                accepted => { Guest.join(); }
             }
             if Guest.name-wrong != "": Wrong { text: Guest.name-wrong; }
             if Guest.name-wrong == "": Note { text: Say.name-rule; }
@@ -93,7 +112,11 @@ component DoorPane inherits Rectangle {
             }
             if root.joining: JamButton {
                 text: Say.cancel;
-                clicked => { Guest.leave(); }
+                clicked => {
+                    Guest.leave();
+                    // (This button goes.)
+                    Guest.to-link += 1;
+                }
             }
         }
         if Guest.browser && !root.joining: HorizontalLayout {
@@ -127,6 +150,10 @@ component OverPane inherits Rectangle {
                 clicked => { Guest.join(); }
             }
         }
+        if Guest.wrong != "": Wrong {
+            font-size: 13px;
+            text: Guest.wrong;
+        }
         if Guest.ended-browser: HorizontalLayout {
             alignment: start;
             JamButton {
@@ -142,7 +169,11 @@ component OverPane inherits Rectangle {
                 height: 34px;
                 compact: true;
                 text: Say.join-a-jam;
-                clicked => { Guest.dismiss(); }
+                clicked => {
+                    Guest.dismiss();
+                    Guest.door-spent = false;
+                    Guest.to-link += 1;
+                }
             }
         }
     }
@@ -166,27 +197,30 @@ component Whose inherits Rectangle {
         font-size: 12px;
         overflow: elide;
     }
-    if root.whose == 1 || root.whose == 2: HorizontalLayout {
+    said := HorizontalLayout {
         alignment: start;
-        Text {
+        if root.whose == 1 || root.whose == 2: Text {
             text: Say.picked-by + " ";
             color: Theme.muted;
             font-size: 12px;
         }
-        Text {
+        if root.whose == 1 || root.whose == 2: Text {
             text: root.whose == 1 ? Say.you : Say.gone;
             color: root.whose == 1 ? Theme.accent-bright : Theme.faint;
             font-size: 12px;
             font-weight: 700;
             font-italic: root.whose == 2;
         }
-        Text {
-            max-width: max(0px, root.width - 150px);
-            text: root.artist == "" ? "" : " · " + root.artist;
-            color: Theme.muted;
-            font-size: 12px;
-            overflow: elide;
-        }
+    }
+    // In the room there is after that, or not at all: never only its dots.
+    if (root.whose == 1 || root.whose == 2) && root.artist != "" && root.width - said.preferred-width >= 52px: Text {
+        x: said.preferred-width;
+        width: root.width - self.x;
+        height: 100%;
+        text: " · " + root.artist;
+        color: Theme.muted;
+        font-size: 12px;
+        overflow: elide;
     }
     if root.whose == 3: Naming {
         width: 100%;
@@ -203,7 +237,8 @@ component SongRow inherits Rectangle {
     in property <length> list-top;
     in property <length> list-bottom;
     callback nudge(by: length);
-    property <bool> steers: Guest.can-rows == 2;
+    // (Grey ones are pressed too: core says why nothing comes of it.)
+    property <bool> steers: Guest.can-rows != 0;
     property <bool> lit: touch.has-hover || keys.has-focus;
     property <int> drag-order;
 
@@ -218,7 +253,7 @@ component SongRow inherits Rectangle {
     accessible-action-default => { if root.steers { Guest.jump(root.song.entry); } }
 
     reorder := Reorder {
-        enabled: root.steers && root.song.kind == 0;
+        enabled: Guest.can-rows == 2 && root.song.kind == 0;
         index: root.index;
         count: Guest.places;
         list-top: root.list-top;
@@ -227,19 +262,32 @@ component SongRow inherits Rectangle {
         nudge(by) => { root.nudge(by); }
     }
 
+    property <int> row-keys: Guest.row-keys;
+    changed row-keys => {
+        if Guest.to-row == root.index { keys.focus(); }
+    }
+
     keys := FocusScope {
-        focus-gained(reason) => { Jam.has-keys = true; }
-        focus-lost(reason) => { Jam.has-keys = false; }
+        focus-gained(reason) => {
+            Jam.has-keys = true;
+            Guest.keys-on = root.song.entry;
+        }
+        focus-lost(reason) => {
+            Jam.has-keys = false;
+            Guest.keys-on = "";
+        }
         key-pressed(event) => {
             if event.text == Key.Return && root.steers {
                 Guest.jump(root.song.entry);
                 return accept;
             }
-            if event.text == Key.Delete && root.song.take-back == 2 {
+            if event.text == Key.Delete && root.song.take-back != 0 {
+                Guest.put-out(root.song.entry);
                 Guest.take-back(root.song.entry);
                 return accept;
             }
             if event.text == Key.Delete && root.steers {
+                Guest.put-out(root.song.entry);
                 Guest.remove(root.song.entry);
                 return accept;
             }
@@ -287,6 +335,7 @@ component SongRow inherits Rectangle {
                     icon: Icons.play-fill;
                     icon-size: 14px;
                     tint: Theme.text;
+                    opacity: Guest.can-rows == 2 ? 1 : 0.35;
                     label: Say.play-now + ": " + root.song.title;
                     clicked => { Guest.jump(root.song.entry); }
                 }
@@ -662,6 +711,8 @@ export component GuestPanel inherits Rectangle {
                     clicked => {
                         Jam.open = false;
                         if Guest.stage == 3 { Guest.dismiss(); }
+                        // (As Cancel: nobody is brought into a Jam they have turned away from.)
+                        if Guest.stage == 1 { Guest.leave(); }
                     }
                 }
             }
@@ -717,7 +768,6 @@ component Control inherits IconButton {
 }
 
 export component GuestBar inherits Rectangle {
-    in property <bool> wide: true;
     property <length> side: max(220px, self.width * 0.28);
     height: 84px;
     opacity: Guest.line == 0 ? 1 : 0.6;
@@ -761,20 +811,36 @@ export component GuestBar inherits Rectangle {
                 min-width: 0px;
                 alignment: center;
                 spacing: 2px;
-                Text {
-                    text: Guest.has-song ? Guest.title : Guest.instead;
+                // What stands in a song's place is a sentence, and is read whole.
+                if !Guest.has-song: Text {
+                    text: Guest.instead;
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                if Guest.has-song: Text {
+                    text: Guest.title;
                     color: Theme.text;
                     font-size: 14px;
                     font-weight: 600;
                     overflow: elide;
                 }
+                // What a press is waiting for is said in the place of the last line, so that nothing moves.
                 if Guest.has-song: Text {
-                    text: Guest.artist;
-                    color: Theme.muted;
+                    text: Guest.working != "" && Guest.whose == 0 ? Guest.working : Guest.artist;
+                    color: Guest.working != "" && Guest.whose == 0 ? Theme.accent-bright : Theme.muted;
                     font-size: 12px;
                     overflow: elide;
                 }
-                if Guest.has-song && Guest.whose != 0: Whose {
+                if Guest.has-song && Guest.whose != 0 && Guest.working != "": Text {
+                    height: 16px;
+                    text: Guest.working;
+                    color: Theme.accent-bright;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                if Guest.has-song && Guest.whose != 0 && Guest.working == "": Whose {
                     whose: Guest.whose;
                     by: Guest.by;
                     by-mark: Guest.by-mark;
@@ -857,13 +923,12 @@ export component GuestBar inherits Rectangle {
                 alignment: center;
                 spacing: 8px;
                 height: 18px;
-                if Guest.working != "" || !Guest.has-song || Guest.can-seek == 0: Text {
+                if !Guest.has-song: Text {
                     text: Guest.working;
                     color: Theme.accent-bright;
                     font-size: 12px;
                     vertical-alignment: center;
                 }
-                // (There through a word about a press, so that what is held on it is not let go.)
                 if Guest.has-song && Guest.can-seek != 0: HorizontalLayout {
                     spacing: 8px;
                     Text {
@@ -875,13 +940,17 @@ export component GuestBar inherits Rectangle {
                         vertical-alignment: center;
                     }
                     seek := Slider {
-                        width: clamp(root.width - 2 * root.side - (Guest.working == "" ? 140px : 240px), 100px, 640px);
+                        width: clamp(root.width - 2 * root.side - 140px, 100px, 640px);
                         value: Guest.duration > 0 ? Guest.position / Guest.duration : 0;
                         enabled: Guest.can-seek == 2;
                         label: "Seek";
                         gesture-revision: Guest.seek-revision;
                         changed dragging => { Guest.seeking = self.dragging; }
                         released(value) => { Guest.seek(value * Guest.duration); }
+                        // (It only shows the place, and says so when it is pressed.)
+                        if Guest.can-seek == 1: TouchArea {
+                            clicked => { Guest.seek(self.mouse-x / self.width * Guest.duration); }
+                        }
                     }
                     Text {
                         width: 44px;

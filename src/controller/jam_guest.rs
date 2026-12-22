@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use nexus_core::nexus::jam::joined::aims::{self, Aim, Aims, Brief, Control, OwnMusic};
+use nexus_core::nexus::jam::joined::aims::{self, Aim, Aims, Asked, Brief, Control, OwnMusic};
 use nexus_core::nexus::jam::joined::shown::{Line, Press, Shown, Stage};
 use nexus_core::nexus::jam::joined::words;
 use slint::{ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer};
@@ -85,16 +85,13 @@ impl Controller {
         self.guest_takes(Control::Add { songs: &songs, next })
     }
 
-    /// Songs to be played: the chosen one, or `whole` as a list.
-    pub(crate) fn guest_plays(self: &Rc<Self>, songs: &[Song], start: usize, whole: bool, again: impl FnOnce(&Rc<Self>) + 'static) -> bool {
+    /// Songs to be played, opening on `start`.
+    pub(crate) fn guest_plays(self: &Rc<Self>, songs: &[Song], start: usize, asked: Asked, again: impl FnOnce(&Rc<Self>) + 'static) -> bool {
         if !self.in_a_jam() {
             return false;
         }
-        match songs.get(start) {
-            None => self.guest_takes(Control::NotInAJam),
-            Some(song) if !whole && song.radio_url.is_empty() => self.guest_takes(Control::Song(of(song))),
-            Some(_) => self.guest_takes_or(Control::List, again),
-        }
+        let opens = songs.get(start);
+        self.guest_takes_or(asked.control(opens.map(of), opens.is_some_and(|song| !song.radio_url.is_empty())), again)
     }
 
     pub(crate) fn guest_press(self: &Rc<Self>, press: Press) {
@@ -138,7 +135,7 @@ impl Controller {
         }
         if let Some(message) = now.message.as_ref().filter(|message| message.n > self.guest.said.get()) {
             self.guest.said.set(message.n);
-            self.toast_note(message.words.as_str());
+            self.toast_jam(message.words.as_str());
         }
         self.guest_screen(&was, &now);
         self.guest_paint(&was, &now);

@@ -173,7 +173,7 @@ fn in_a_window(run: impl FnOnce(&Rc<Controller>)) {
     let ctl = Controller::test_window(Paths::in_dir(&dir));
     ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
     ctl.wire_playback();
-    ctl.play_songs(["A", "B", "C"].map(song).to_vec(), 1, "", false);
+    ctl.play_songs(["A", "B", "C"].map(song).to_vec(), 1, "", Asked::Song);
     let stage = stage::set();
     SOUNDS.set(Some(true));
     run(&ctl);
@@ -319,7 +319,7 @@ fn what_a_person_presses_is_the_jams_and_nothing_here_moves() {
             assert!(sought.len() == 1 && sought[0].starts_with("seek ") && sought[0] != "seek 42000", "the newest alone: {sought:?}");
 
             // The song that was tapped, and never the rest of its page.
-            ctl.play_songs(pages.clone(), 2, "", false);
+            ctl.play_songs(pages.clone(), 2, "", Asked::Song);
             assert_eq!(server.presses(), ["search Title C Made up"]);
             assert_eq!(own(ctl), before);
         });
@@ -332,15 +332,12 @@ fn with_steering_off_a_press_says_why_and_a_guest_adds_all_the_same() {
         let mut server = Server::joined(ctl, false);
         SOUNDS.set(Some(false));
         let before = own(ctl);
-        for press in [&(|| ctl.toggle_play()) as &dyn Fn(), &|| ctl.next_track(), &|| ctl.previous_track(), &|| ctl.toggle_shuffle()] {
+        for press in [&(|| ctl.toggle_play()) as &dyn Fn(), &|| ctl.next_track(), &|| ctl.previous_track(), &|| ctl.toggle_shuffle(), &|| ctl.ui.global::<ui::Player>().invoke_seek_by(5.0), &|| ctl.seek(42.0)] {
             forget_toast(ctl);
             press();
             assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], words::NOT_ALLOWED));
             assert_eq!(own(ctl), before);
         }
-        forget_toast(ctl);
-        ctl.ui.global::<ui::Player>().invoke_seek_by(5.0);
-        assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], ""), "the bar only shows the place");
 
         ctl.enqueue(vec![song("D")], false);
         assert_eq!(server.presses(), ["search Title D Made up"]);
@@ -376,8 +373,8 @@ fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
         let before = own(ctl);
         let prompt = ctl.ui.global::<ui::Prompt>();
         let page = ["D", "E"].map(song).to_vec();
-        for (songs, whole) in [(page.clone(), true), (vec![station()], false)] {
-            ctl.play_songs(songs, 0, "", whole);
+        for (songs, what) in [(page.clone(), Asked::List), (page.clone(), Asked::Radio), (vec![station()], Asked::Song)] {
+            ctl.play_songs(songs, 0, "", what);
             assert!(asked(ctl));
             assert_eq!((prompt.get_confirm_label().as_str(), prompt.get_cancel_label().as_str(), prompt.get_danger()), (words::LEAVE_AND_PLAY, words::STAY, false));
             ctl.dismiss_prompt();
@@ -385,7 +382,7 @@ fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
         }
         // (Whatever device was followed before.)
         ctl.set_link_steering(true);
-        ctl.play_songs(page.clone(), 0, "", true);
+        ctl.play_songs(page.clone(), 0, "", Asked::List);
         ctl.prompt_confirmed("");
         assert!(!ctl.in_a_jam());
         assert!(server.is_let_go());
@@ -397,7 +394,7 @@ fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
         ctl.set_playing_here(false);
         ctl.guest_joins(LINK, "Sam");
         server.lets_in(true);
-        ctl.play_songs(page, 0, "", true);
+        ctl.play_songs(page, 0, "", Asked::List);
         assert!(asked(ctl));
         server.tells(ToGuest::Over(Over { why: nexus_core::nexus::jam::guest::Closing::Removed }));
         assert!(!prompt.get_open() && !own(ctl).1);
@@ -498,9 +495,13 @@ fn every_way_out_of_the_account_is_a_way_out_of_the_jam() {
         for (at, way) in ways.into_iter().enumerate() {
             let mut server = Server::joined(ctl, true);
             assert!(ctl.in_a_jam());
+            forget_toast(ctl);
             way();
             assert!(server.is_let_go(), "way {at}");
             assert!(!ctl.in_a_jam() && ctl.guest_brief().is_none(), "way {at}");
+            if at == 2 {
+                assert_eq!(toast(ctl), "You left the Jam.", "offline mode");
+            }
             ctl.set_offline_mode(false);
             signed_in(ctl, None);
         }

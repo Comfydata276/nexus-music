@@ -43,8 +43,19 @@ export global Guest {
     in-out property <bool> door-open;
     // 0 Queue, 1 Find a song, 2 People.
     in-out property <int> pane;
+    // That was the way to a Jam that has been: the next time the panel is opened it is as at first.
+    in-out property <bool> door-spent;
     // Rises when what the keyboard may be on goes from a list.
     in property <int> gone;
+    // The row of the queue that has the keyboard, by its entry.
+    in-out property <string> keys-on;
+    // Rises when the row `to-row` is to have it.
+    in property <int> row-keys;
+    in property <int> to-row;
+    // Rises when the link's box is to have it, and whether that box or the name's has.
+    in-out property <int> to-link;
+    in-out property <int> to-link-had;
+    in-out property <bool> door-keys;
 
     // ----- Joining, and how it ended
     in-out property <string> link;
@@ -57,6 +68,16 @@ export global Guest {
     in property <bool> again;
     in property <bool> ended-browser;
     callback join();
+    // The panel is about to be opened; `offered`: this PC can host one too, and its page is before this one.
+    public function opens(offered: bool) {
+        if self.stage == 0 && self.door-spent {
+            self.door-open = false;
+            self.door-spent = false;
+        }
+        if self.offered && self.stage == 0 && (self.door-open || !offered) {
+            self.to-link += 1;
+        }
+    }
     callback open-browser();
     callback dismiss();
 
@@ -115,6 +136,8 @@ export global Guest {
     callback jump(entry: string);
     callback remove(entry: string);
     callback take-back(entry: string);
+    // Delete was pressed on it.
+    callback put-out(entry: string);
     callback row-menu(entry: string, x: length, y: length);
     callback moved(from: int, by: int, order: int);
 
@@ -159,7 +182,6 @@ export global Say {
     in property <string> take-back;
     in property <string> taking-back;
     in property <string> play-now;
-    in property <string> remove;
     in property <string> clear-queue;
     in property <string> queue-empty;
     in property <string> find-a-song;

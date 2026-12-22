@@ -344,6 +344,7 @@ export component Sidebar inherits Rectangle {
                                 Jam.open = false;
                             } else {
                                 Linked.open = false;
+                                Guest.opens(Jam.offered);
                                 Jam.open = true;
                                 Jam.opened();
                             }
@@ -1908,6 +1909,7 @@ export component HostConnectPanel inherits Rectangle {
         if Jam.offered || Guest.offered: JamDoor {
             clicked => {
                 Linked.open = false;
+                Guest.opens(Jam.offered);
                 Jam.open = true;
                 Jam.opened();
             }
@@ -2033,7 +2035,7 @@ export component DeviceStrip inherits Rectangle {
 export component PlayerBar inherits Rectangle {
     // The window has room for the queue beside the page; otherwise it opens over the page.
     in property <bool> wide: true;
-    property <bool> jam-open: Jam.offered && Jam.open;
+    property <bool> jam-open: (Jam.offered || Guest.offered) && Jam.open;
     property <bool> queue-open: !Linked.open && !self.jam-open && (self.wide ? App.queue-open : App.queue-over);
     height: 84px;
 

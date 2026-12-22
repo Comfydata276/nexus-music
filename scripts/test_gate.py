@@ -735,6 +735,16 @@ fi
                 one_host = "-e NEXUS_MUSIC_ONE_HOST=" + ("1" if "--one-host" in args else "0")
                 self.assertTrue(build.split(" cargo ")[0].endswith(one_host), build)
 
+    def test_joining_a_jam_is_compiled_in_only_when_asked_for_and_says_so(self):
+        for args, on in (([], "0"), (["--one-host"], "0"), (["--jam-guest"], "1"), (["--one-host", "--jam-guest", "--version", "0.41.31"], "1")):
+            with self.subTest(args=args):
+                # (Nothing in the caller's environment has a say.)
+                p, calls = self.package(*args, NEXUS_MUSIC_JAM_GUEST="1", DX_DOCKER_ARGS="-e NEXUS_MUSIC_JAM_GUEST=1")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                said = [word for word in calls[0].split() if word.startswith("NEXUS_MUSIC_JAM_GUEST=")]
+                self.assertEqual(said[-1], "NEXUS_MUSIC_JAM_GUEST=" + on, calls[0])
+                self.assertEqual("JOIN PAGE COMPILED IN" in p.stdout, on == "1", p.stdout)
+
     def test_a_version_in_the_callers_environment_is_not_taken(self):
         # scripts/release gives no version: a stray variable never makes a Stable another number.
         p, calls = self.package(NEXUS_RELEASE_VERSION="0.41.99")

@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use nexus_core::nexus::jam::joined::aims::Asked;
 use slint::{ComponentHandle, ModelRc, VecModel, Model as _};
 
 use crate::controller::{Controller, Route, with};
@@ -1842,7 +1843,7 @@ impl Controller {
         let origin = crate::journal::radio_origin(&seed.id);
         let mut songs = vec![seed];
         songs.extend(similar.into_iter().filter(|song| song.id != songs[0].id).collect::<Vec<_>>());
-        self.play_songs_from_origin(songs, 0, &context, false, origin);
+        self.play_songs_from_origin(songs, 0, &context, Asked::Radio, origin);
     }
 
     pub fn play_card(self: &Rc<Self>, card: &ui::Card, playing: bool) {
@@ -1876,7 +1877,7 @@ impl Controller {
                 let list: Vec<String> = mix.songs.iter().map(|song| song.id.clone()).collect();
                 let rows = (0..mix.songs.len()).collect();
                 self.play_from.replace(Some(crate::playback::PlayFrom { key: format!("mix:{id}"), rows, list }));
-                return self.play_songs(mix.songs, 0, &mix.title, true);
+                return self.play_songs(mix.songs, 0, &mix.title, Asked::List);
             }
         };
         self.play_target(target, title);
@@ -1891,7 +1892,7 @@ impl Controller {
         };
         let choice = self.link_choice();
         // One song from its menu is that song, and not a list with one in it (a Jam knows them apart).
-        let whole = !matches!(target, Target::Song { .. });
+        let asked = if matches!(target, Target::Song { .. }) { Asked::Song } else { Asked::List };
         self.with_songs_or(
             target,
             move |ctl, all| {
@@ -1906,7 +1907,7 @@ impl Controller {
                 let songs: Vec<Song> = rows.iter().filter_map(|&row| all.get(row).cloned()).collect();
                 let list = all.iter().map(|song| song.id.clone()).collect();
                 ctl.play_from.replace(source.map(|key| crate::playback::PlayFrom { key, rows, list }));
-                ctl.play_songs(songs, 0, &name, whole)
+                ctl.play_songs(songs, 0, &name, asked)
             },
             move |ctl| { ctl.link_choice_done(choice); },
         );

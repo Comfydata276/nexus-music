@@ -365,7 +365,7 @@ export component MainWindow inherits Window {
     property <bool> guest-in: Guest.offered && Guest.stage == 2;
     // The panel is about another's Jam: the join page, one that is on, or how it ended.
     property <bool> guest-panel: Guest.offered && !self.jam-on && (Guest.stage != 0 || Guest.door-open || !Jam.offered);
-    property <bool> guest-strip: Guest.offered && !self.jam-on && (Guest.stage == 2 || (Guest.stage == 3 && !self.jam-open));
+    property <bool> guest-strip: Guest.offered && !self.jam-on && (Guest.stage == 2 || (Guest.stage == 3 && (!self.jam-open || self.connect-open)));
     property <bool> panel-open: self.connect-open || self.jam-open || (!self.guest-in && (self.wide ? App.queue-open : App.queue-over));
     property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
     // With a side panel open (beside the page, or lying over it in a narrow window), the
@@ -520,9 +520,10 @@ export component MainWindow inherits Window {
         }
     }
     // The same for another's Jam: its pages, its rows, its strip.
-    property <int> guest-shape: Guest.stage + Guest.pane * 10 + (self.guest-panel ? 100 : 0) + (Guest.again ? 200 : 0) + (self.guest-strip ? 400 : 0);
+    // (Joining is on the page it was begun on: its boxes stay.)
+    property <int> guest-shape: (Guest.stage == 1 ? 0 : Guest.stage) + Guest.pane * 10 + (self.guest-panel ? 100 : 0) + (Guest.again ? 200 : 0) + (self.guest-strip ? 400 : 0);
     changed guest-shape => {
-        if Jam.has-keys {
+        if Jam.has-keys && !(Guest.door-keys && Guest.stage < 2 && self.guest-panel && self.jam-open) {
             root.take-keys();
         }
     }
@@ -550,6 +551,7 @@ export component MainWindow inherits Window {
         KeyHome.on-offer = false;
         Jam.has-keys = false;
         Jam.strip-keys = false;
+        Guest.door-keys = false;
         View.period-keys = false;
         if !self.over { keys.focus(); }
     }
@@ -642,6 +644,8 @@ export component MainWindow inherits Window {
                     Jam.past-back();
                 } else {
                     Jam.open = false;
+                    // (As by its X.)
+                    if root.guest-panel && Guest.stage == 1 { Guest.leave(); }
                 }
                 return accept;
             }

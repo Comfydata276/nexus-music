@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
-use nexus_core::nexus::jam::joined::aims::{self, Control};
+use nexus_core::nexus::jam::joined::aims::{self, Asked, Control};
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
 use nexus_core::queue_keys::{Stands, row_of, stands};
 
@@ -644,14 +644,14 @@ pub struct LyricsState {
 impl Controller {
     // ---- starting playback ---------------------------------------------------------------------
 
-    /// Replaces the queue and starts playing from `start`. `any_start` says no particular
-    /// song was asked for, so a shuffled list may open with any of them.
-    pub fn play_songs(self: &Rc<Self>, songs: Vec<Song>, start: usize, context: &str, any_start: bool) {
-        self.play_songs_from_origin(songs, start, context, any_start, None);
+    /// Replaces the queue and starts playing from `start`. With no song but the list itself
+    /// `asked` for, a shuffled one may open with any of them.
+    pub fn play_songs(self: &Rc<Self>, songs: Vec<Song>, start: usize, context: &str, asked: Asked) {
+        self.play_songs_from_origin(songs, start, context, asked, None);
     }
 
     pub(crate) fn play_songs_from_origin(
-        self: &Rc<Self>, songs: Vec<Song>, start: usize, context: &str, any_start: bool,
+        self: &Rc<Self>, songs: Vec<Song>, start: usize, context: &str, asked: Asked,
         from: Option<journal::PlayedFrom>,
     ) {
         // Where these songs came from, if the caller said (see `play_from`).
@@ -666,13 +666,14 @@ impl Controller {
         if self.in_a_jam() {
             let (all, context, from) = (songs.clone(), context.to_owned(), from.clone());
             let played_from = (!source.is_empty()).then(|| PlayFrom { key: source.clone(), rows: origins.iter().flatten().copied().collect(), list: source_list.clone() });
-            if self.guest_plays(&songs, start, any_start, move |ctl| {
+            if self.guest_plays(&songs, start, asked, move |ctl| {
                 ctl.play_from.replace(played_from);
-                ctl.play_songs_from_origin(all, start, &context, any_start, from);
+                ctl.play_songs_from_origin(all, start, &context, asked, from);
             }) {
                 return;
             }
         }
+        let any_start = asked == Asked::List;
         let selected = if any_start && self.link_controls_remote() && self.ui.global::<ui::Player>().get_shuffle() && !songs.is_empty() {
             fastrand::usize(..songs.len())
         } else {
@@ -754,7 +755,7 @@ impl Controller {
     /// paused here, from the beginning of the song it was on.
     pub(crate) fn play_before_what_is_paused(self: &Rc<Self>, song: Song) {
         if self.playback.borrow().current().is_none() || self.is_offline() {
-            return self.play_songs(vec![song], 0, "", false);
+            return self.play_songs(vec![song], 0, "", Asked::Song);
         }
         if self.guest_takes(Control::Song(aims::Song { title: &song.title, artist: song.artist_label() }))
             || self.link_play(std::slice::from_ref(&song), 0, "", None)
@@ -1455,7 +1456,11 @@ impl Controller {
     pub fn toggle_page_shuffle(self: &Rc<Self>) {
         let Some(key) = self.current_route().map(|route| route.cache_key()) else { return };
         let playing_this = self.playback.borrow().source == key;
-        if playing_this {
+        if playing_this && self.in_a_jam() {
+            // This PC's own list, paused beside it: the Jam's order is not this page's.
+            let on = !self.playback.borrow().shuffle;
+            self.set_shuffle(on);
+        } else if playing_this {
             self.toggle_shuffle();
         } else {
             let on = !self.list_prefs(&key).shuffle;
@@ -2210,7 +2215,7 @@ impl Controller {
     pub fn play_radio(self: &Rc<Self>, song: Song, search: &str) {
         let context = format!("{} radio", song.title);
         let from = journal::search_origin(search);
-        self.play_songs_from_origin(vec![song], 0, &context, false, from);
+        self.play_songs_from_origin(vec![song], 0, &context, Asked::Song, from);
         // (In a Jam it was for that: this PC's own queue is not added to.)
         if !self.in_a_jam() {
             self.load_autoplay();
@@ -2816,7 +2821,7 @@ impl Controller {
     /// follows it is up to autoplay.
     fn play_history(self: &Rc<Self>, row: usize) {
         if let Some(song) = self.history_song(row) {
-            self.play_songs(vec![song], 0, "", false);
+            self.play_songs(vec![song], 0, "", Asked::Song);
         }
     }
 
@@ -3548,7 +3553,7 @@ impl Controller {
 
     /// Plays `songs` beginning with the one at `index`; with shuffle on, that song goes first.
     fn play_songs_from(self: &Rc<Self>, songs: Vec<Song>, index: usize, context: &str) {
-        self.play_songs(songs, index, context, false);
+        self.play_songs(songs, index, context, Asked::Song);
     }
 
     /// Whether the queue was started from the list with this route key.
@@ -3586,7 +3591,7 @@ impl Controller {
         match source {
             crate::pages::PlaySource::Songs => {
                 self.playing_from_page();
-                self.play_songs(songs, 0, &context, true)
+                self.play_songs(songs, 0, &context, Asked::List)
             }
             crate::pages::PlaySource::Albums(ids) => {
                 let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
@@ -3622,7 +3627,7 @@ impl Controller {
                         Ok(all) => {
                             // Played from this page, though its rows aren't these songs.
                             ctl.play_from.replace(Some(PlayFrom { key, rows: Vec::new(), list: Vec::new() }));
-                            ctl.play_songs(all, 0, &context, true)
+                            ctl.play_songs(all, 0, &context, Asked::List)
                         }
                         Err(e) => {
                             ctl.toast(e.to_string())
@@ -3743,7 +3748,7 @@ mod tests {
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-autoplay-none")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
         ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
-        ctl.play_songs(vec![named("A"), named("B")], 1, "", false);
+        ctl.play_songs(vec![named("A"), named("B")], 1, "", Asked::Song);
         let turn = {
             let mut pb = ctl.playback.borrow_mut();
             (pb.autoplay_seed, pb.autoplay_resume, pb.autoplay_loading) = ("B".into(), true, true);
@@ -3801,7 +3806,7 @@ mod tests {
         let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
         ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
         let long = |id: &str| Song { id: id.to_string(), duration: 600, ..Default::default() };
-        ctl.play_songs(vec![long("A"), long("B")], 0, "", false);
+        ctl.play_songs(vec![long("A"), long("B")], 0, "", Asked::Song);
         let asked = || ctl.playback.borrow().asked_after_silence;
         let fail = |silent: bool| {
             let token = ctl.playback.borrow().current_token;

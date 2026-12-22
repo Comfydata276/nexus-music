@@ -1,7 +1,7 @@
 //! Where a press outside the Jam's page goes while in one, and what it means that the own
 //! player sounds.
 
-use super::super::aims::{Aim, Aims, Control, OwnMusic, Song as Pressed, dragged, kept_from_hosting, kept_out};
+use super::super::aims::{Aim, Aims, Asked, Control, OwnMusic, Song as Pressed, dragged, kept_from_hosting, kept_out};
 use super::*;
 
 fn jam(app: &App) -> Jam {
@@ -45,16 +45,14 @@ fn the_players_controls_are_the_jams() {
 fn where_the_host_chooses_a_press_is_answered_with_why() {
     let mut app = App::steering();
     app.view(View { steer: false, ..shared(2) });
-    for control in [Control::Toggle, Control::Play(true), Control::Play(false), Control::Next, Control::Previous, Control::Shuffle, Control::Repeat] {
+    let seeks = [Control::Seek { to_ms: 5_000 }, Control::SeekBy { ms: 5_000 }, Control::SeekBy { ms: -5_000 }];
+    for control in [Control::Toggle, Control::Play(true), Control::Play(false), Control::Next, Control::Previous, Control::Shuffle, Control::Repeat].into_iter().chain(seeks) {
         let Aim::Jam(press) = aim(control, &app) else { panic!("nothing is said") };
         app.press(press);
         assert_eq!(app.said(), words::NOT_ALLOWED);
     }
     app.pass(5_000);
     assert!(app.steers().is_empty());
-    // The arrow keys do nothing there, and nothing is said of it.
-    assert_eq!(aim(Control::SeekBy { ms: 5_000 }, &app), Aim::Nothing);
-    assert_eq!(aim(Control::Seek { to_ms: 5_000 }, &app), Aim::Nothing);
 }
 
 #[test]
@@ -77,6 +75,21 @@ fn a_song_of_ones_own_is_looked_for_and_several_are_refused() {
     assert_eq!(aim(Control::Add { songs: &[tune], next: false }, &app), own("Tune", "", When::Later));
     assert_eq!(aim(Control::Add { songs: &[rain, tune], next: false }, &app), Aim::Say(words::ONE_AT_A_TIME));
     assert_eq!(aim(Control::Add { songs: &[], next: false }, &app), Aim::Nothing);
+}
+
+/// A tap on a song is that song; whatever is more than one asks, however it opens; and so does a station.
+#[test]
+fn only_what_was_asked_for_as_one_song_is_one() {
+    let app = App::steering();
+    let rain = Pressed { title: "Rain", artist: "Band" };
+    let asked = |asked: Asked, station| aim(asked.control(Some(rain), station), &app);
+    assert_eq!(asked(Asked::Song, false), aim(Control::Song(rain), &app));
+    for (what, station) in [(Asked::List, false), (Asked::Radio, false), (Asked::Song, true), (Asked::List, true)] {
+        assert_eq!(asked(what, station), Aim::AskToLeave, "{what:?}, a station: {station}");
+    }
+    for what in [Asked::Song, Asked::List, Asked::Radio] {
+        assert_eq!(aim(what.control(None, false), &app), Aim::Nothing, "{what:?} of nothing");
+    }
 }
 
 #[test]

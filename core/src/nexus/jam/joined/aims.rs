@@ -42,6 +42,29 @@ pub struct Song<'a> {
     pub artist: &'a str,
 }
 
+/// What was asked for of the songs that are about to be played. Whoever has them played says it
+/// by name: how the list then opens, or how many songs it has, tells nothing of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// The one song it opens on, which the rest of its page only follows.
+    Song,
+    /// The whole list, whichever of its songs it opens on.
+    List,
+    /// Songs like one, which itself opens them.
+    Radio,
+}
+
+impl Asked {
+    /// `opens`: the song it opens on, if there is one, and whether that is a station.
+    pub fn control(self, opens: Option<Song<'_>>, station: bool) -> Control<'_> {
+        match (self, opens) {
+            (_, None) => Control::NotInAJam,
+            (Asked::Song, Some(song)) if !station => Control::Song(song),
+            _ => Control::List,
+        }
+    }
+}
+
 /// Where it goes.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Aim {
@@ -144,12 +167,12 @@ impl Aims {
         }
     }
 
-    /// Not past the last second, as the own player has it. Where the bar only shows the position,
-    /// or is not there, a key does nothing.
+    /// Not past the last second, as the own player has it. Where the bar only shows the position it is
+    /// pressed all the same, and the machine says why; where it is not there, a key does nothing.
     fn seek(&mut self, jam: &Jam, to_ms: u64, now: Time) -> Aim {
-        let Some(song) = jam.song.as_ref().filter(|song| song.duration_ms > 0 && jam.controls.seek == Can::Yes) else { return Aim::Nothing };
+        let Some(song) = jam.song.as_ref().filter(|song| song.duration_ms > 0 && jam.controls.seek != Can::Hidden) else { return Aim::Nothing };
         let to_ms = to_ms.min(song.duration_ms.saturating_sub(1_000));
-        self.sought = Some((song.song, to_ms, now));
+        self.sought = (jam.controls.seek == Can::Yes).then_some((song.song, to_ms, now));
         Aim::Jam(Press::Seek { song: song.song, to_ms })
     }
 

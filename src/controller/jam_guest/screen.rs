@@ -34,6 +34,8 @@ pub(in crate::controller) struct Screen {
     opened: Cell<u64>,
     /// The two boxes of the join page are to be filled in anew.
     fill: Cell<bool>,
+    /// Where the row was that Delete was pressed on, until it has gone.
+    put_out: Cell<Option<(SongId, usize)>>,
 }
 
 macro_rules! say {
@@ -55,7 +57,7 @@ impl Controller {
             set_join_a_jam = JOIN_A_JAM, set_jam_link = JAM_LINK, set_paste = PASTE, set_your_name = YOUR_NAME, set_name_rule = NAME_RULE, set_where_it_plays = WHERE_IT_PLAYS,
             set_may_be_kept = MAY_BE_KEPT, set_join = JOIN, set_joining = JOINING, set_cancel = CANCEL, set_open_in_browser = OPEN_IN_BROWSER, set_join_again = JOIN_AGAIN,
             set_in_a_jam = IN_A_JAM, set_leave = LEAVE, set_here_now = HERE_NOW, set_host = HOST, set_host_does = HOST_DOES, set_you = YOU, set_gone = GONE, set_picked_by = PICKED_BY,
-            set_take_back = TAKE_BACK, set_taking_back = TAKING_BACK, set_play_now = PLAY_NOW, set_remove = REMOVE, set_clear_queue = CLEAR_QUEUE, set_queue_empty = QUEUE_EMPTY,
+            set_take_back = TAKE_BACK, set_taking_back = TAKING_BACK, set_play_now = PLAY_NOW, set_clear_queue = CLEAR_QUEUE, set_queue_empty = QUEUE_EMPTY,
             set_find_a_song = FIND_A_SONG, set_find_hint = FIND_HINT, set_try_again = TRY_AGAIN, set_add = ADD, set_adding = ADDING, set_added = ADDED,
         );
 
@@ -82,6 +84,12 @@ impl Controller {
         guest.on_jump(|entry| of_entry(&entry, Press::Jump));
         guest.on_remove(|entry| of_entry(&entry, Press::Remove));
         guest.on_take_back(|entry| of_entry(&entry, Press::TakeBack));
+        guest.on_put_out(|entry| {
+            with(|ctl| {
+                let at = ctl.guest.screen.queue.iter().position(|row| row.entry == entry);
+                ctl.guest.screen.put_out.set(SongId::from_hex(&entry).zip(at));
+            });
+        });
         guest.on_row_menu(|entry, x, y| { with(|ctl| ctl.guest_row_menu(&entry, x, y)); });
         guest.on_moved(|from, by, order| { with(|ctl| ctl.guest_moved(from, by, order)); });
 
@@ -138,16 +146,21 @@ impl Controller {
     fn guest_row_menu(&self, entry: &str, x: f32, y: f32) {
         let Some(entry) = SongId::from_hex(entry) else { return };
         let shown = self.guest.shown.borrow();
-        let Some(jam) = shown.jam.as_ref().filter(|jam| jam.line == Line::Steady) else { return };
+        // (Grey ones are there too, and say why when they are pressed.)
+        let Some(jam) = shown.jam.as_ref() else { return };
         let Some(row) = jam.queue.iter().chain(&jam.later).find(|row| row.entry == entry) else { return };
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = Vec::new();
-        if jam.controls.rows == Can::Yes {
+        if jam.controls.rows != Can::Hidden {
             entries.push(self.entry(&format!("{PLAY}{}", entry.to_hex()), words::PLAY_NOW, icons.get_play_fill()));
+            // (Those with a place are dragged.)
+            if jam.later.iter().any(|row| row.entry == entry) {
+                entries.push(self.entry(&format!("{PLAY_NEXT}{}", entry.to_hex()), words::PLAY_NEXT, icons.get_list_start()));
+            }
         }
         if row.take_back != Can::Hidden {
             entries.push(self.entry(&format!("{TAKE_BACK}{}", entry.to_hex()), words::TAKE_BACK, icons.get_x()));
-        } else if jam.controls.rows == Can::Yes {
+        } else if jam.controls.rows != Can::Hidden {
             entries.push(self.entry(&format!("{REMOVE}{}", entry.to_hex()), words::REMOVE, icons.get_x()));
         }
         if !entries.is_empty() {
@@ -158,7 +171,7 @@ impl Controller {
     fn guest_found_menu(&self, handle: &str, x: f32, y: f32) {
         let Some(handle) = Handle::from_hex(handle) else { return };
         let shown = self.guest.shown.borrow();
-        let Some(jam) = shown.jam.as_ref().filter(|jam| jam.line == Line::Steady) else { return };
+        let Some(jam) = shown.jam.as_ref() else { return };
         if !jam.find.results.iter().any(|found| found.handle == handle && found.stands != Stands::Adding) {
             return;
         }
@@ -178,6 +191,7 @@ impl Controller {
         let entry = |act: &str| id.strip_prefix(act).and_then(SongId::from_hex);
         let found = |act: &str| id.strip_prefix(act).and_then(Handle::from_hex);
         let press = entry(PLAY).map(Press::Jump)
+            .or_else(|| entry(PLAY_NEXT).map(|entry| Press::Move { entry, after: None }))
             .or_else(|| entry(REMOVE).map(Press::Remove))
             .or_else(|| entry(TAKE_BACK).map(Press::TakeBack))
             .or_else(|| found(FOUND_NOW).map(|handle| Press::Add(handle, When::Now)))
@@ -189,12 +203,12 @@ impl Controller {
         true
     }
 
-    /// A menu goes with the row it was opened on, and when nothing of it can be pressed.
+    /// A menu goes with the row it was opened on.
     fn guest_keeps_menu(&self, now: &Shown) {
         let menu = self.ui.global::<ui::Menu>();
         let first = menu.get_entries().row_data(0).map(|entry| entry.id).unwrap_or_default();
         let Some((_, of)) = first.starts_with(MENU).then(|| first.rsplit_once(':')).flatten() else { return };
-        let there = now.jam.as_ref().filter(|jam| jam.line == Line::Steady).is_some_and(|jam| {
+        let there = now.jam.as_ref().is_some_and(|jam| {
             SongId::from_hex(of).is_some_and(|entry| jam.queue.iter().chain(&jam.later).any(|row| row.entry == entry))
                 || Handle::from_hex(of).is_some_and(|handle| jam.find.results.iter().any(|found| found.handle == handle))
         });
@@ -250,6 +264,9 @@ impl Controller {
             None if was.jam.is_some() => self.guest_wipes(),
             None => {}
         }
+        if now.stage == Stage::In {
+            guest.set_door_spent(true);
+        }
         // (After what is in it, so that nothing of the last one is seen for a moment.)
         guest.set_stage(match now.stage {
             Stage::Door => 0,
@@ -257,8 +274,15 @@ impl Controller {
             Stage::In => 2,
             Stage::Over => 3,
         });
-        if let Some(ended) = ended.filter(|_| out && !self.ui.global::<ui::Jam>().get_open()) {
-            self.toast_note(ended.words.as_str());
+        // What is said there is said over the page where the panel is not in sight.
+        let linked = self.ui.global::<ui::Linked>();
+        if !self.ui.global::<ui::Jam>().get_open() || linked.get_has_connect() && linked.get_open() {
+            let refused = now.door.wrong.as_ref().or(now.door.link_wrong.as_ref()).or(now.door.name_wrong.as_ref());
+            if let Some(ended) = ended.filter(|_| out) {
+                self.toast_jam(ended.words.as_str());
+            } else if let Some(words) = refused.filter(|_| was.stage == Stage::Joining && now.stage == Stage::Door) {
+                self.toast_jam(words.as_str());
+            }
         }
     }
 
@@ -283,6 +307,10 @@ impl Controller {
             if guest.get_seeking() {
                 self.toast_note(words::SONG_ENDED);
             }
+        }
+        // (The bar goes with it, or where the host alone chooses, and so does what is held on it.)
+        if song.is_none() || jam.controls.seek == Can::Hidden {
+            guest.set_seeking(false);
         }
         guest.set_has_song(song.is_some());
         guest.set_title(song.map(|song| song.title.as_str()).unwrap_or_default().into());
@@ -332,8 +360,17 @@ impl Controller {
             rows.push(ui::GuestSong { kind: 1, title: words::more_after(now.more).into(), ..Default::default() });
         }
         rows.extend(now.later.iter().map(|row| song(row, 2, 0)));
+        // Delete goes on down the list: the keyboard is on the row that comes in the place of the one it took.
+        let put_out = screen.put_out.get().map(|(gone, at)| (gone.to_hex(), at)).filter(|(gone, _)| guest.get_keys_on() == gone.as_str() && !rows.iter().any(|row| row.entry == gone.as_str()));
+        let next = put_out.and_then(|(_, at)| next_row(&rows, at));
         if keep_rows(&screen.queue, rows, |a, b| a.kind == b.kind && a.entry == b.entry) {
-            guest.set_gone(guest.get_gone().wrapping_add(1));
+            if let Some(at) = next {
+                screen.put_out.set(None);
+                guest.set_to_row(at as i32);
+                guest.set_row_keys(guest.get_row_keys().wrapping_add(1));
+            } else {
+                guest.set_gone(guest.get_gone().wrapping_add(1));
+            }
         }
         guest.set_places(now.queue.len() as i32);
         let order: Vec<_> = now.queue.iter().map(|row| row.entry).collect();
@@ -380,7 +417,7 @@ impl Controller {
         let (guest, screen) = (self.ui.global::<ui::Guest>(), &self.guest.screen);
         (screen.people.set_vec(Vec::new()), screen.queue.set_vec(Vec::new()), screen.found.set_vec(Vec::new()));
         screen.order.borrow_mut().clear();
-        screen.song.set(None);
+        (screen.song.set(None), screen.put_out.set(None), guest.set_seeking(false));
         for unset in [
             ui::Guest::set_strip, ui::Guest::set_rule, ui::Guest::set_me, ui::Guest::set_title, ui::Guest::set_artist, ui::Guest::set_by, ui::Guest::set_by_mark,
             ui::Guest::set_instead, ui::Guest::set_working, ui::Guest::set_room, ui::Guest::set_box, ui::Guest::set_note,
@@ -395,6 +432,7 @@ impl Controller {
 /// How a menu's entries are told apart from every other's: each ends in the row it was opened on.
 const MENU: &str = "jam-guest-";
 const PLAY: &str = "jam-guest-play:";
+const PLAY_NEXT: &str = "jam-guest-play-next:";
 const REMOVE: &str = "jam-guest-remove:";
 const TAKE_BACK: &str = "jam-guest-take-back:";
 const FOUND_NOW: &str = "jam-guest-found-now:";
@@ -458,6 +496,11 @@ fn song(row: &Row, kind: i32, place: usize) -> ui::GuestSong {
         take_back: can(row.take_back),
         going: row.going,
     }
+}
+
+/// The row in the place of one that went, or the last before it; never the line between, which is none.
+fn next_row(rows: &[ui::GuestSong], at: usize) -> Option<usize> {
+    (at..rows.len()).chain((0..at.min(rows.len())).rev()).find(|&at| rows[at].kind != 1)
 }
 
 /// Makes `model` read as `rows`. A row that stays is painted anew in its place, so that the

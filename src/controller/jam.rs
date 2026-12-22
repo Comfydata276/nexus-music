@@ -855,7 +855,7 @@ mod tests {
         ctl.wire_jam();
         let stage = stage::set();
         ctl.jam_seat(Seat::Mine);
-        ctl.play_songs(vec![song("A"), song("B")], 0, "", false);
+        ctl.play_songs(vec![song("A"), song("B")], 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: vec![song("A"), song("B"), song("D")], view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
@@ -893,7 +893,7 @@ mod tests {
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
 
         // With no line for Jams none of it does anything.
-        ctl.play_songs(list(&["A", "B"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B"]), 0, "", Asked::Song);
         ctl.jam_player();
         ctl.jam_tick();
         ctl.jam_show();
@@ -921,7 +921,7 @@ mod tests {
         assert_eq!(server.adds("D"), Err(WhyNot::AlreadyWaiting));
 
         // Another album: the person's own list is theirs, and the request goes along.
-        ctl.play_songs(list(&["E", "F", "B"]), 0, "", false);
+        ctl.play_songs(list(&["E", "F", "B"]), 0, "", Asked::Song);
         assert_eq!(order(&ctl), "E D* F B");
         ctl.set_shuffle(true);
         assert!(order(&ctl).starts_with("E D* "));
@@ -964,7 +964,7 @@ mod tests {
         // just that: it goes along, once, and who asked is told that it was added.
         let b = server.searches("B");
         server.asks(b);
-        ctl.play_songs(list(&["E", "F"]), 0, "", false);
+        ctl.play_songs(list(&["E", "F"]), 0, "", Asked::Song);
         let b = server.answer().expect("added");
         assert_eq!(order(&ctl), "E B* F");
         ctl.jam.changing.set(false);
@@ -1049,7 +1049,7 @@ mod tests {
 
         // Started beside music that is paused: what is paused is not shown, the panel says what
         // guests see, and what is asked for is played before it, which is there afterwards.
-        ctl.play_songs(list(&["D", "E", "F"]), 1, "", false);
+        ctl.play_songs(list(&["D", "E", "F"]), 1, "", Asked::Song);
         ctl.enqueue_here(list(&["G"]), false);
         ctl.set_playing_here(false);
         ctl.jam_stands(Some(1), true);
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!((server.board(), jam.get_asked_for().as_str()), ((Some("Title E".into()), vec![]), ""), "the host's own again");
 
         // Shuffling and not shuffling leaves the rest to come, whatever its order.
-        ctl.play_songs(list(&["D", "E", "F"]), 1, "", false);
+        ctl.play_songs(list(&["D", "E", "F"]), 1, "", Asked::Song);
         ctl.set_playing_here(false);
         ctl.jam_seat(Seat::Nobody);
         let a = server.adds("A").expect("kept");
@@ -1104,7 +1104,7 @@ mod tests {
         assert!(matches!(said[..], [FromHost::End(_)]), "{said:?}");
         assert!(!jam.get_on() && jam.get_link().is_empty() && !crate::jam::is_on());
         assert_eq!((order(&ctl).as_str(), ctl.playback.borrow().playing), ("E F", true));
-        ctl.play_songs(list(&["E"]), 0, "", false);
+        ctl.play_songs(list(&["E"]), 0, "", Asked::Song);
         assert_eq!(order(&ctl), "E", "nobody's request any more");
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
@@ -1125,7 +1125,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
-        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
@@ -1170,7 +1170,7 @@ mod tests {
 
         // Clear: what was there when the guest pressed, the songs past the stretch too; what the
         // person queued after that stays.
-        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F", "G"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F", "G"]), 0, "", Asked::Song);
         ctl.jam.changing.set(false);
         server.board();
         ctl.enqueue_here(list(&["F"]), false);
@@ -1226,7 +1226,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
-        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B", "C", "D", "E", "F"]), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: list(&["A", "B", "C", "D", "E", "F", "G", "H", "I"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
@@ -1333,7 +1333,7 @@ mod tests {
         let _stage = stage::set();
         ctl.jam_seat(Seat::Mine);
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
-        ctl.play_songs(list(&["A", "B", "C"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B", "C"]), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: list(&["A", "B", "C", "D", "E"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
@@ -1377,7 +1377,7 @@ mod tests {
         let _stage = stage::set();
         ctl.jam_seat(Seat::Mine);
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
-        ctl.play_songs(list(&["A", "B", "C"]), 0, "", false);
+        ctl.play_songs(list(&["A", "B", "C"]), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: list(&["A", "B", "C", "D"]), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
@@ -1425,7 +1425,7 @@ mod tests {
                 link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
             };
             ctl.jam_seat(Seat::Mine);
-            ctl.play_songs(list(&["A", "B"]), 0, "", false);
+            ctl.play_songs(list(&["A", "B"]), 0, "", Asked::Song);
             server.starts();
             let d = server.adds("D").expect("added");
             assert_eq!(order(&ctl), "A D* B");
@@ -1480,7 +1480,7 @@ mod tests {
         // the station is next in the queue, and nothing of it is shown.
         let cloud = station(42, "Cloud Fm Made Up", "cloud.example.test");
         ctl.jam_seat(Seat::Mine);
-        ctl.play_songs(vec![cloud.clone()], 0, "Radio", false);
+        ctl.play_songs(vec![cloud.clone()], 0, "Radio", Asked::Song);
         ctl.set_playing_here(false);
         ctl.jam_seat(Seat::Nobody);
         server.starts_in(Mode::Waiting);
@@ -1510,7 +1510,7 @@ mod tests {
         // The Radio page's stations: the second is in the queue after the first.
         let (first, second) = (station(7, "First Made Up Fm", "first.example.test"), station(8, "Second Made Up Fm", "second.example.test"));
         server.heard.clear();
-        ctl.play_songs(vec![first.clone(), second.clone()], 0, "Radio", false);
+        ctl.play_songs(vec![first.clone(), second.clone()], 0, "Radio", Asked::Song);
         server.starts();
         ctl.jam.changing.set(false);
         server.board();
@@ -1535,7 +1535,7 @@ mod tests {
         let _stage = stage::set();
         ctl.jam_seat(Seat::Mine);
         let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
-        ctl.play_songs(songs.clone(), 0, "", false);
+        ctl.play_songs(songs.clone(), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: songs, view: None, record: None, op: 0, heard: String::new(), link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
@@ -1571,7 +1571,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let jam = ctl.ui.global::<ui::Jam>();
         let songs: Vec<_> = ["A", "B", "C"].iter().map(|id| song(id)).collect();
-        ctl.play_songs(songs.clone(), 0, "", false);
+        ctl.play_songs(songs.clone(), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: songs, view: None, record: None, op: 0, heard: String::new(), link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
@@ -1595,7 +1595,7 @@ mod tests {
             assert_eq!(noted > 0, at_start, "{noted}");
             assert!(!crate::jam::is_on());
             assert_eq!(ctl.keeps_jams(&ctl.settings.borrow()), after);
-            ctl.play_songs(server.library.clone(), 0, "", false);
+            ctl.play_songs(server.library.clone(), 0, "", Asked::Song);
         }
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
@@ -1619,7 +1619,7 @@ mod tests {
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
         };
         let paused = |server: &mut Server<'_>, ids: &[&str], at: usize| {
-            ctl.play_songs(list(ids), at, "", false);
+            ctl.play_songs(list(ids), at, "", Asked::Song);
             ctl.set_playing_here(false);
             ctl.jam_seat(Seat::Nobody);
             server.starts_in(Mode::Waiting);
@@ -1722,7 +1722,7 @@ mod tests {
         };
         let at = |ctl: &Controller| (ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default(), ctl.playback.borrow().position);
         let paused_at = |server: &mut Server<'_>, songs: Vec<Song>, on: usize, seconds: f64| {
-            ctl.play_songs(songs, on, "", false);
+            ctl.play_songs(songs, on, "", Asked::Song);
             ctl.seek_here(seconds);
             ctl.set_playing_here(false);
             ctl.jam_seat(Seat::Nobody);
@@ -1785,7 +1785,7 @@ mod tests {
         ctl.jam_seat(Seat::Mine);
         let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
         let all = ["A", "B", "C", "D", "E", "F", "G", "H"];
-        ctl.play_songs(list(&all[..6]), 0, "", false);
+        ctl.play_songs(list(&all[..6]), 0, "", Asked::Song);
         let mut server = Server {
             ctl: &ctl, library: list(&all), view: None, record: None, op: 0, heard: String::new(),
             link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),

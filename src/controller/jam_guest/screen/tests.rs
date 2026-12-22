@@ -6,6 +6,7 @@ use super::*;
 use nexus_core::nexus::jam::{Upto, app};
 use nexus_core::nexus::jam::guest::{Closing, Matches, Now, Over, State, ToGuest};
 use nexus_core::nexus::jam::joined::Heard;
+use nexus_core::nexus::jam::joined::aims::Asked;
 use nexus_core::nexus::jam::text::Shown as Text;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ComplexText, ItemRc, LogicalRect, SimpleText, WindowInner};
@@ -20,6 +21,14 @@ struct Said {
     text: String,
     at: LogicalRect,
     seen: LogicalRect,
+}
+
+/// For a person to look at, where they are asked for.
+fn shot(picture: &slint::SharedPixelBuffer<slint::Rgba8Pixel>, name: &str) {
+    if let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") {
+        let size = (picture.width(), picture.height());
+        image::save_buffer(format!("{folder}/guest-{name}-{}x{}.png", size.0, size.1), picture.as_bytes(), size.0, size.1, image::ColorType::Rgba8).unwrap();
+    }
 }
 
 struct Screens<'a> {
@@ -52,10 +61,7 @@ impl<'a> Screens<'a> {
     fn picture(&self, name: &str) -> Vec<u8> {
         self.settle();
         let picture = self.ctl.ui.window().take_snapshot().unwrap();
-        if let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") {
-            let size = (picture.width(), picture.height());
-            image::save_buffer(format!("{folder}/guest-{name}-{}x{}.png", size.0, size.1), picture.as_bytes(), size.0, size.1, image::ColorType::Rgba8).unwrap();
-        }
+        shot(&picture, name);
         picture.as_bytes().to_vec()
     }
 
@@ -412,11 +418,16 @@ fn the_bar_is_the_jams() {
         server.shows(|_| {}, false);
         screens.panel().set_open(true);
         assert!(screens.sees(words::NOT_ALLOWED), "beside the controls that are grey");
-        for (press, name) in &presses[..5] {
+        for (press, name) in &presses {
             forget_toast(ctl);
             press();
             assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], words::NOT_ALLOWED), "{name}");
         }
+        // The bar itself, where a finger would seek.
+        forget_toast(ctl);
+        let (from, to) = (screens.at(&crate::controller::clock(guest.get_position() as u32)), screens.at("3:20"));
+        screens.press(LogicalPosition::new((from.x + to.x) / 2.0, from.y), PointerEventButton::Left);
+        assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], words::NOT_ALLOWED));
         assert_eq!((guest.get_can_play(), guest.get_can_seek(), guest.get_can_rows(), guest.get_can_clear(), guest.get_can_next()), (1, 1, 0, 0, 0));
         assert_eq!(own(ctl), before);
         // The clock goes on by itself between two views.
@@ -713,7 +724,7 @@ fn a_song_of_ones_own_that_is_not_found_opens_the_search_once() {
         let mut server = Server::joined(ctl, false);
         SOUNDS.set(Some(false));
         screens.panel().set_open(false);
-        ctl.play_songs(vec![song("D")], 0, "", false);
+        ctl.play_songs(vec![song("D")], 0, "", Asked::Song);
         assert_eq!(server.presses(), ["search Title D Made up"]);
         assert!(!screens.panel().get_open());
         // (Then by its title alone.)
@@ -864,6 +875,90 @@ fn the_keyboard_is_never_lost_with_a_row_or_a_page() {
         assert_ne!(own(ctl).1, before, "this PC's own again");
         screens.key(Key::Escape);
         assert!(!screens.panel().get_open());
+    });
+}
+
+/// The texts that are hardest to draw, and the moments nobody waits for, at both sizes. The pictures are looked at by
+/// a person; here only that what must be read is there.
+#[test]
+fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
+    const NAME: &str = "Alexandria Montgomery (2)";
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::new(ctl);
+        let linked = ctl.ui.global::<ui::Linked>();
+        for size in SIZES {
+            screens.sized(size);
+            screens.panel().set_open(true);
+            assert_eq!(ctl.guest_joins(LINK, "Sam"), None);
+            server.lets_in(true);
+            SOUNDS.set(Some(false));
+            // A name of the longest with its number, one from right to left, somebody who left, no artist, and one's own.
+            let label = |text: &str| nexus_core::nexus::jam::text::Label::kept(text).expect("a name the server keeps");
+            let by = |title: &str, by: u64, name: Option<&str>| nexus_core::nexus::jam::guest::Entry { name: name.map(label), ..entry(title, Some(by)) };
+            let hard = |view: &mut nexus_core::nexus::jam::guest::View| {
+                view.queue = Upto::new(vec![
+                    by("Lanterns", 2, Some(NAME)), by("\u{5e9}\u{5d9}\u{5e8} \u{5e9}\u{5dc} \u{5dc}\u{5d9}\u{5dc}\u{5d4}", 3, Some("\u{5d3}\u{5e0}\u{5d9}\u{5d0}\u{5dc}")), by("Gone Song", 4, None),
+                    nexus_core::nexus::jam::guest::Entry { artist: Text::new(""), ..entry("No Artist", Some(1)) }, entry("Mine", Some(1)),
+                ]).unwrap();
+                view.people = Upto::new([(1, "Sam"), (2, NAME), (3, "\u{5d3}\u{5e0}\u{5d9}\u{5d0}\u{5dc}")].map(|(participant, name)| nexus_core::nexus::jam::guest::Person { participant, name: label(name) }).to_vec()).unwrap();
+                (view.more, view.later) = (12, Upto::new(vec![by("Far away", 2, Some(NAME)), entry("Mine too", Some(1))]).unwrap());
+            };
+            server.shows(hard, true);
+            screens.picture("hard-queue");
+            assert!(screens.sees("(2)") && screens.sees("Lanterns"), "{size:?}");
+            // What there is of one's own artist is a word of it, or nothing.
+            assert!(!screens.says().iter().any(|said| said.text.starts_with(" · ") && said.at.size.width < 40.0), "{size:?}");
+            screens.guest().set_pane(2);
+            screens.picture("hard-people");
+            assert!(screens.sees("(2)"), "{size:?}");
+
+            screens.guest().set_pane(FIND);
+            screens.guest().set_box("ember".into());
+            screens.guest().invoke_typed();
+            screens.guest().invoke_search();
+            assert_eq!(server.presses(), ["search ember"]);
+            screens.picture("find-searching");
+            server.tells(matches(server.search, &["Ember", "Embers in the Valley of Small Hours and Other Unfinished Business", "\u{5e9}\u{5d9}\u{5e8}", "Emberly"]));
+            screens.picture("find-found");
+            screens.click(words::ADD, 0);
+            assert!(screens.sees(words::ADDING), "{size:?}");
+            screens.picture("find-adding");
+            let n = server.hears(500).into_iter().find_map(|word| if let nexus_core::nexus::jam::guest::FromGuest::Add(add) = word { Some(add.n) } else { None }).expect("an add");
+            stage::hears(Heard::Message(format!(r#"{{"result":{{"n":{n},"outcome":"added"}}}}"#).as_bytes()));
+            ctl.guest_show();
+            screens.picture("find-added");
+            assert!(screens.sees(words::ADDED), "{size:?}");
+
+            screens.guest().set_pane(QUEUE);
+            server.shows(|view| view.queue = Upto::none(), true);
+            screens.picture("queue-empty");
+            assert!(screens.sees(words::QUEUE_EMPTY), "{size:?}");
+            // The bar with a request that plays, and a press on its way.
+            server.shows(|view| view.now = view.now.take().map(|now| Now { by: Some(2), name: Some(label(NAME)), ..now }), true);
+            ctl.next_track();
+            ctl.guest_show();
+            assert!(!screens.guest().get_working().is_empty());
+            screens.picture("bar-working");
+            assert!(screens.sees(&screens.guest().get_working()), "{size:?}");
+            assert_eq!(server.presses(), ["skip"]);
+            stage::hears(Heard::Closed);
+            ctl.guest_show();
+            assert!(screens.sees(words::RECONNECTING) && screens.sees("Tune"), "{size:?}");
+            screens.picture("reconnecting-with-a-song");
+            linked.set_has_connect(true);
+            linked.set_open(true);
+            screens.picture("connect-in-a-jam");
+            linked.set_open(false);
+
+            ctl.open_mini();
+            ctl.sync_mini();
+            ctl.tick();
+            shot(&ctl.mini.borrow().as_ref().unwrap().window().take_snapshot().unwrap(), "mini");
+            let mini = ctl.mini.borrow_mut().take();
+            mini.unwrap().hide().unwrap();
+            ctl.guest_press(Press::Leave);
+        }
     });
 }
 

@@ -538,7 +538,11 @@ component StartPane inherits Rectangle {
                 height: 34px;
                 compact: true;
                 text: Say.join-a-jam;
-                clicked => { Guest.door-open = true; }
+                clicked => {
+                    Guest.door-open = true;
+                    Guest.door-spent = false;
+                    Guest.to-link += 1;
+                }
             }
         }
     }

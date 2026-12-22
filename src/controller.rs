@@ -13,6 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
+use nexus_core::nexus::jam::joined::aims::Asked;
 use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::pages::{self, CardData, Kind, PageData};
@@ -1138,6 +1139,11 @@ impl Controller {
 
     pub(crate) fn toast_note(&self, text: impl Into<SharedString>) {
         self.show_toast(text.into(), "", Some(Duration::from_millis(5200)), true);
+    }
+
+    /// What a Jam this person is in says of itself, for as long as the rules let it stand.
+    pub(crate) fn toast_jam(&self, text: impl Into<SharedString>) {
+        self.show_toast(text.into(), "", Some(Duration::from_millis(9_000)), true);
     }
 
     /// A link press's outcome. One with a reason (a refusal) is kept until read (F16 second
@@ -2763,7 +2769,7 @@ impl Controller {
     fn play_suggestion(self: &Rc<Self>, song: &str) {
         let Some(found) = crate::search::current().and_then(|index| index.library.songs.iter().find(|known| known.id == song).cloned()) else { return };
         let title = found.title.clone();
-        self.play_songs(vec![found], 0, &title, false);
+        self.play_songs(vec![found], 0, &title, Asked::Song);
     }
 
     /// Adds a suggested song to the playlist on screen. The row is ticked at once; the

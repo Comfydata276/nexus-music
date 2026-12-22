@@ -39,6 +39,9 @@ target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
 # set, scripts/dx then builds without it. The gate, scripts/check and other dx runs keep it.
 # Joining a Jam in the app is the same: off unless asked for with --jam-guest, which no release
 # script does until it is accepted (JAM-W1; src/jam_guest.rs reads them for it).
+if [ "$jam_guest" = 1 ]; then
+  echo "THIS BUILD HAS THE JOIN PAGE COMPILED IN (--jam-guest): for walks only, never for a release."
+fi
 export NEXUS_SCCACHE=0
 echo "The release build does not use the shared compile cache."
 
