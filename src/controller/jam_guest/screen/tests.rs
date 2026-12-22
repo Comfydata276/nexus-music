@@ -882,7 +882,7 @@ fn the_keyboard_is_never_lost_with_a_row_or_a_page() {
 /// a person; here only that what must be read is there.
 #[test]
 fn hard_names_and_passing_moments_at_the_sizes_a_laptop_has() {
-    const NAME: &str = "Alexandria Montgomery (2)";
+    const NAME: &str = "Maximiliana Feathers (2)";
     with_window(|ctl| {
         let screens = Screens::new(ctl);
         let mut server = Server::new(ctl);

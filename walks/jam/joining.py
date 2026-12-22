@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -336,7 +337,7 @@ async def finding_and_adding(h):
 async def every_ending(h):
     """Clear, removed and in again, the link replaced, and the end: each said where the person looks."""
     pc, pc2 = h.pc, h.pc2
-    await h.begins()
+    link = await h.begins()
     pc2.press("Clear queue")
     assert wait_for(lambda: pc2.asks("Clear the whole queue"), 6, 0.5), "Clear did not ask"
     h.both_sizes(pc2, "w1-clear-question")
@@ -350,8 +351,10 @@ async def every_ending(h):
     pc2.hears("The host removed you")
     h.both_sizes(pc2, "w1-removed")
     pc2.resize(1143, 746)
-    pc2.press("Join again")
-    pc2.hears("In a Jam", seconds=20)
+    # (No way back in is offered to somebody the host removed; the link is still good, and lets in a new guest.)
+    assert not pc2.says("Join again"), "Join again, after a removal"
+    pc2.press("Join a Jam", box=(pc2.panel_at()[0], pc2.panel_at()[1] + 50, pc2.panel_at()[2], 200))
+    pc2.joins(link)
     began = time.time()
     pc.press("Replace link")
     h.agree(pc, "Replace link", "Replace the")
@@ -373,6 +376,18 @@ async def every_ending(h):
     pc2.resize(1143, 746)
     assert pc2.words("The Jam has ended"), "the end is not said"
     assert not pc2.sounding(1), "its own music began by itself"
+    # Ended behind Connect, which leaves the panel open under it: said all the same.
+    await h.begins()
+    pc2.key("Escape")
+    jam_open(h, pc2)
+    pc2.key("ctrl+shift+d", "Connect")
+    assert wait_for(lambda: pc2.says("Connect"), 8, 0.5), "no Connect"
+    h.both_sizes(pc2, "w1-connect-in-a-jam")
+    pc2.resize(1143, 746)
+    h.ends(pc)
+    assert until_true(lambda: pc2.words("The Jam has ended"), 8), "the end is not said beside Connect"
+    h.picture(pc2, "w1-ended-behind-connect")
+    pc2.key("Escape")
     return "cleared by a guest who was asked first; removed and in again; replaced; ended, said with the panel closed"
 
 
@@ -449,6 +464,160 @@ async def unseen_for_over_a_minute(h):
     jam_open(h, pc)
     h.ends(pc)
     return "in the Jam after 75 s unseen, its title the host's song; the mini player steers it"
+
+
+@scene
+async def by_the_keyboard(h):
+    """The join page by keys alone, with what is wrong said and the keys still in the box; the queue's button beside it,
+    on a server with no Jams of its own; and Delete going on down the queue."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    link = await h.starts(pc)
+    pc2.key("Escape")
+    if pc2.says("Jam link"):
+        pc2.side("Jam")
+        await asyncio.sleep(1)
+    for size, queue in (((820, 560), (666, 526)), ((1143, 746), None)):
+        pc2.resize(*size)
+        pc2.side("Jam")
+        assert until_true(lambda: pc2.says("Jam link"), 8), "no join page"
+        h.picture(pc2, "w1-before-queue")
+        if queue:
+            pc2.click(queue, "Queue, beside the join page")
+            assert until_true(lambda: not pc2.says("Jam link"), 6), "the queue's button does nothing beside the join page"
+            h.picture(pc2, "w1-queue-in-its-place")
+            pc2.click(queue, "Queue, away again")
+            await asyncio.sleep(1)
+    pc2.type("not a link")
+    pc2.key("Return")
+    pc2.hears("That isn't a Jam link", "That isn’t a Jam link")
+    pc2.key("ctrl+a")
+    pc2.type(link)
+    pc2.key("Return")
+    pc2.hears("In a Jam", seconds=20)
+    pc2.plays("Hour One")
+    # Delete, and Delete again: two rows of the queue, one after the other.
+    before = h.queue(pc)
+    place = wait_for(lambda: pc2.find(before[1]), 8, 0.5)
+    assert place, f"no row {before[1]!r}"
+    pc2.cmd("xdotool", "mousemove", *place, "click", "1")
+    pc2.key("Tab")
+    h.picture(pc2, "w1-keys-on-a-row")
+    pc2.key("Delete")
+    await until("one gone", lambda: len(h.queue(pc)) == len(before) - 1, 12)
+    await asyncio.sleep(1.5)
+    h.picture(pc2, "w1-keys-after-delete")
+    pc2.key("Delete")
+    await until("two gone", lambda: len(h.queue(pc)) == len(before) - 2, 12)
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return f"refused and joined by keys alone; the queue comes in the join page's place; two rows by two Deletes: {before} then {h.queue(pc)}"
+
+
+@scene
+async def a_page_of_its_own(h):
+    """A song's radio asks to leave; a page's Shuffle is this PC's; a row is dragged and one removed."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc2.play_album, "Glasswork")
+    await h.sounds(pc2, "Glass Harbour")
+    await h.begins()
+    h.silent(pc2, "its own music, in a Jam")
+    hosts, shuffled = h.queue(pc), pc.settings().get("shuffle")
+    await asyncio.to_thread(pc2.open_album, "Glasswork")
+    mine = pc2.settings().get("shuffle")
+    pc2.click((374, 296), "Shuffle, on its own page")
+    await asyncio.sleep(3)
+    h.picture(pc2, "w1-page-shuffle")
+    same((h.queue(pc), pc.settings().get("shuffle")), (hosts, shuffled), "the host's order, after a page's Shuffle")
+    assert pc2.settings().get("shuffle") != mine, "its own list's Shuffle did not change"
+    pc2.click((374, 296), "Shuffle, off again")
+    pc2.row_menu("Glass Lantern", "radio")
+    asks = wait_for(lambda: pc2.asks("Leave the Jam and play here") or pc2.words("No similar songs"), 15, 0.5)
+    h.picture(pc2, "w1-radio")
+    assert asks, "neither asked nor answered"
+    await asyncio.sleep(2)
+    assert pc.song() == "Hour One" and pc.sounding(1), f"a radio cut off the host's song: {pc.song()}"
+    asked = pc2.asks("Leave the Jam and play here")
+    if asked:
+        pc2.key("Escape", "Stay")
+    pc2.press("Queue")
+    first, third = wait_for(lambda: pc2.find(hosts[1]), 8, 0.5), wait_for(lambda: pc2.find(hosts[3]), 8, 0.5)
+    pc2.note(f"drag {hosts[1]} onto {hosts[3]}")
+    pc2.cmd("xdotool", "mousemove", *first, "mousedown", "1")
+    for step in range(1, 9):
+        pc2.cmd("xdotool", "mousemove", str(first[0]), str(int(first[1] + (third[1] - first[1] + 6) * step / 8)))
+        time.sleep(0.06)
+    pc2.cmd("xdotool", "mouseup", "1")
+    await h.queued(pc, [hosts[0], hosts[2], hosts[3], hosts[1]], "dragged by the guest")
+    pc2.row(hosts[2])
+    pc2.picks("Remove")
+    await h.queued(pc, [hosts[0], hosts[3], hosts[1]], "removed by the guest")
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return f"a page's Shuffle left the host's order alone; a radio {'asked' if asked else 'found nothing like it (NOT PROVED here)'}; dragged; removed"
+
+
+@scene
+async def the_host_away(h):
+    """The host's own line cut: said, nothing pressed comes of it, and why; and back by itself."""
+    pc, pc2 = h.pc, h.pc2
+    await h.begins()
+    refuse = h.run.controls / "refuse-pc"
+    refuse.touch()
+    subprocess.run(["systemctl", "--user", "restart", h.run.name("tap") + ".service"], check=True)
+    try:
+        pc2.hears("Waiting for the host", seconds=8)
+        h.picture(pc2, "w1-host-away")
+        pc2.out_of_the_panel()
+        pc2.key("space", "pause, with the host away")
+        assert until_true(lambda: pc2.words("The host is away"), 5), "no reason said"
+        h.picture(pc2, "w1-host-away-pressed")
+        assert pc.sounding(1), "the host's music stopped"
+    finally:
+        refuse.unlink()
+    pc2.hears("You can choose", seconds=25)
+    await asyncio.sleep(3)
+    assert pc.sounding(1), "a press made while it was away came late"
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return "the host's line cut: said, a press answered with why and never sent late, and back by itself"
+
+
+@scene
+async def offline_and_the_sleep_timer(h):
+    """Offline mode in a Jam: out at once, and what is said; no way in while it is on."""
+    pc, pc2 = h.pc, h.pc2
+    link = await h.begins()
+
+    def switch(on):
+        shown = lambda: pc2.words("Settings", box=(260, 40, 600, 130))
+        if not shown():
+            pc2.click((974, 32), "Settings")
+        assert wait_for(shown, 8, 0.5), "no Settings"
+        pc2.click((594, 154), "Storage")
+        time.sleep(1)
+        pc2.click((789, 231), "Offline mode")
+        assert until_true(lambda: pc2.settings().get("offline") is on, 10), "it did not switch"
+    await asyncio.to_thread(switch, True)
+    h.picture(pc2, "w1-offline-pressed")
+    said = [words for words in ("You left the Jam", "offline") if pc2.words(words)]
+    assert until_true(lambda: not pc2.says("In a Jam"), 5), "still in it"
+    jam_open(h, pc)
+    pc.press("People")
+    assert until_true(lambda: not pc.says("Sam"), 8), "the host still sees it"
+    pc2.key("Escape")
+    pc2.door()
+    pc2.fills("Jam link", link)
+    pc2.key("Return")
+    pc2.hears("Offline mode is on")
+    h.picture(pc2, "w1-offline-join")
+    await asyncio.to_thread(switch, False)
+    h.ends(pc)
+    return f"out at once; said: {said}; and no way in while it is on"
 
 
 async def main():
