@@ -53,8 +53,13 @@ component DoorPane inherits Rectangle {
             link.focus();
         }
     }
-    changed to-link => { self.take-keys(); }
-    init => { self.take-keys(); }
+    // Not as the page is made: a box given the keyboard then never says that it has it, and the
+    // window would not take it back when the page goes.
+    Timer {
+        interval: 1ms;
+        running: root.to-link != Guest.to-link-had;
+        triggered => { root.take-keys(); }
+    }
     VerticalLayout {
         spacing: 10px;
         Scrolls {
@@ -546,8 +551,12 @@ component FindPane inherits Rectangle {
             box.focus();
         }
     }
-    changed to-box => { self.take-keys(); }
-    init => { self.take-keys(); }
+    // (As on the Join page.)
+    Timer {
+        interval: 1ms;
+        running: root.to-box != Guest.to-box-had;
+        triggered => { root.take-keys(); }
+    }
     VerticalLayout {
         spacing: 8px;
         box := GuestField {

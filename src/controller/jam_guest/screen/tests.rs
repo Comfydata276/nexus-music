@@ -295,7 +295,7 @@ fn how_it_ended_is_said_until_it_is_pressed_away() {
 fn the_end_is_said_beside_connect_too() {
     with_window(|ctl| {
         let screens = Screens::new(ctl);
-        let mut server = Server::joined(ctl, true);
+        let _server = Server::joined(ctl, true);
         SOUNDS.set(Some(false));
         let linked = ctl.ui.global::<ui::Linked>();
         linked.set_on(true);
@@ -774,6 +774,26 @@ fn after_delete_the_keyboard_is_on_the_next_row() {
     });
 }
 
+/// The box of "Find a song" has the keyboard as it opens; when it goes, the window has it again.
+#[test]
+fn the_find_box_gives_the_keyboard_back() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        screens.panel().set_open(true);
+        screens.settle();
+        screens.click(words::FIND_A_SONG, 0);
+        assert!(screens.panel().get_has_keys());
+        "a b".chars().for_each(|letter| screens.key(letter.to_string()));
+        assert_eq!((screens.guest().get_box().as_str(), server.presses().len()), ("a b", 0));
+        screens.guest().set_pane(QUEUE);
+        screens.settle();
+        screens.key(" ");
+        assert_eq!(server.presses(), ["pause"]);
+    });
+}
+
 /// The join page opens with the keyboard in the link's box, and a refusal leaves it where it was.
 #[test]
 fn the_join_page_is_filled_in_with_the_keyboard_alone() {
@@ -783,6 +803,7 @@ fn the_join_page_is_filled_in_with_the_keyboard_alone() {
         let before = own(ctl);
         screens.sized(SIZES[1]);
         screens.click("Jam", 0);
+        assert!(screens.panel().get_has_keys(), "the window knows where the keyboard is");
         "not a link".chars().for_each(|letter| screens.key(letter.to_string()));
         assert_eq!(screens.guest().get_link(), "not a link");
         assert_eq!(own(ctl), before, "a space typed there is no press on the player");
