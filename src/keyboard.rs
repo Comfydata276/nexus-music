@@ -234,7 +234,7 @@ pub(crate) mod tests {
             self.settle();
         }
 
-        pub(super) fn click(&self, x: f32, y: f32) {
+        pub(crate) fn click(&self, x: f32, y: f32) {
             let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
             self.ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
             self.ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });

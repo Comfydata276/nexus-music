@@ -1,6 +1,7 @@
 use super::*;
 use slint::private_unstable_api::re_exports::LogicalRect;
 
+mod period_keys;
 mod ranks;
 mod stats_keys;
 
