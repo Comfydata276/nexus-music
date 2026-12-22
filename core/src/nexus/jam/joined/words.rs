@@ -1,6 +1,10 @@
 //! Every word of joining a Jam, for both apps. Where the guest page
-//! (`server/src/jam/page.html`) has a sentence for something it is this one, letter for letter;
+//! (`server/src/jam/page.html`) has a sentence for something it is this one, letter for letter
+//! (but for a link replaced while connected, where the page does not say to ask for a new one);
 //! what the page has no need of is under "The apps' own".
+//!
+//! Which of them a screen must paint for itself, because no [`super::shown::Shown`] carries them,
+//! is [`FIXED`]: they cross to the phone once, by these names.
 
 use super::shown::End;
 use crate::nexus::jam::guest::{Outcome, State};
@@ -64,7 +68,20 @@ pub const PLAY_NOW: &str = "Play now";
 pub const PLAY_NEXT: &str = "Play next";
 pub const REMOVE: &str = "Remove";
 pub const CLEAR_QUEUE: &str = "Clear queue";
+pub const QUEUE_EMPTY: &str = "The queue is empty.";
+pub const CLEAR: &str = "Clear";
+pub const CANCEL: &str = "Cancel";
 pub const CLEAR_QUESTION: &str = "Clear the whole queue? Songs from everyone go.";
+
+// What was pressed, until it is answered.
+pub const SKIPPING: &str = "Skipping…";
+pub const GOING_BACK: &str = "Going back…";
+pub const PAUSING: &str = "Pausing…";
+pub const PLAYING: &str = "Playing…";
+pub const MOVING: &str = "Moving…";
+pub const REMOVING: &str = "Removing…";
+pub const CLEARING: &str = "Clearing…";
+pub const WORKING: &str = "Working…";
 
 /// What stands where no song does.
 pub fn instead(state: State) -> &'static str {
@@ -165,10 +182,30 @@ pub const OPEN_IN_BROWSER: &str = "Open in browser";
 pub const LEAVE_QUESTION: &str = "Leave the Jam and play here?";
 pub const LEAVE_AND_PLAY: &str = "Leave and play";
 pub const STAY: &str = "Stay";
+/// The app refuses these three before it presses anything: the machine is told of none of them.
 pub const HOSTING: &str = "You're hosting a Jam. End it before you join another.";
+pub const IN_ONE: &str = "You're in a Jam. Leave it before you start one.";
+pub const OFFLINE: &str = "Offline mode is on. Turn it off to join a Jam.";
+pub const JOIN_AGAIN: &str = "Join again";
+pub const ADD_TO_QUEUE: &str = "Add to queue";
 pub const ONE_AT_A_TIME: &str = "Add songs to a Jam one at a time.";
 
 /// `here`: the guests there are, as the view counts them. The host is one more.
 pub fn strip(here: u64) -> String {
     format!("{IN_A_JAM} · {} people here", here.max(1) + 1)
 }
+
+/// [`in_as`] and [`more_after`], for an app that lays the name or the number out by itself.
+pub const IN_AS: &str = "You're in as {}.";
+pub const MORE_AFTER: &str = "and {} more after these";
+
+macro_rules! by_name {
+    ($($name:ident),+ $(,)?) => { &[$((stringify!($name), $name)),+] };
+}
+
+/// What a screen paints for itself, by name.
+pub const FIXED: &[(&str, &str)] = by_name!(
+    JOIN_A_JAM, JAM_LINK, PASTE, YOUR_NAME, NAME_RULE, WHERE_IT_PLAYS, MAY_BE_KEPT, JOIN, JOINING, CANCEL, OFFLINE, HOSTING, IN_ONE, OPEN_IN_BROWSER, JOIN_AGAIN, IN_A_JAM, IN_AS, LEAVE, HERE_NOW,
+    HOST, HOST_DOES, YOU, GONE, PICKED_BY, TAKE_BACK, TAKING_BACK, PLAY_NOW, PLAY_NEXT, ADD_TO_QUEUE, REMOVE, CLEAR_QUEUE, CLEAR_QUESTION, CLEAR, QUEUE_EMPTY, MORE_AFTER, FIND_A_SONG, FIND_HINT, TRY_AGAIN,
+    ADD, ADDING, ADDED, LEAVE_QUESTION, LEAVE_AND_PLAY, STAY, ONE_AT_A_TIME,
+);

@@ -6,6 +6,16 @@
 //! Every text is ready to show: one line, with nothing in it that turns the direction of what is
 //! round it. Titles, artists and names were typed by strangers: show them as text and never as
 //! markup, and never write them to a log. Nothing here shows them in `Debug`.
+//!
+//! Paint it as it stands. Nothing moves at a press (the position, a dragged row, shuffle): it
+//! moves with the next view, and `working` says meanwhile what is on its way.
+//!
+//! What must be acted on once ([`Find::set`], [`Own::n`], [`Message::n`]) has a number that never
+//! starts again from 0 while the machine lives, in a second Jam either. The last ones acted on are
+//! kept beside the machine, for as long as it lives, never in a page.
+//!
+//! An `entry`, a `song` or a `handle` is kept for as long as the finger, drag or menu it belongs
+//! to, never longer. The machine answers for one that has gone.
 
 use super::super::Time;
 use super::super::app::Repeat;
@@ -23,7 +33,8 @@ pub struct Shown {
     pub jam: Option<Jam>,
     /// There while, and only while, `stage` is [`Stage::Over`].
     pub ended: Option<Ended>,
-    /// The last thing to say about what was pressed. It goes away by itself after nine seconds.
+    /// The last thing to say about what was pressed. It goes away by itself after nine seconds: the
+    /// machine takes it away, in the call it asks for ([`super::Joined::due`]).
     pub message: Option<Message>,
 }
 
@@ -32,13 +43,16 @@ pub enum Stage {
     /// In no Jam, and nothing on its way: the join page, whenever it is opened.
     #[default]
     Door,
-    /// Join was pressed and there is no answer yet. The own music is not touched.
+    /// Join was pressed and there is no answer yet. The own music is not touched. "Cancel" and Back
+    /// are [`Press::Leave`], which leads to [`Stage::Door`] with nothing said.
     Joining,
-    /// In the Jam, through a lost line too: the player and the queue are the Jam's. The own music
-    /// is paused as this begins, and not before.
+    /// In the Jam, through a lost line too: the player and the queue are the Jam's. It begins with
+    /// the first view, when there is something to show and what guests may do is known. The own
+    /// music is paused as this begins, and not before. Going to another page never leaves a Jam.
     In,
-    /// Out of the Jam: the own player is back, still paused, and `ended` says why. Until
-    /// [`Press::Dismiss`] or the next [`Press::Join`].
+    /// Out of the Jam: the own player is back, still paused, and `ended` says why, on the Jam page
+    /// until it is pressed away ([`Press::Dismiss`]) or Join is pressed again. (One who left goes
+    /// straight to [`Stage::Door`], with "You left the Jam." as `message`.)
     Over,
 }
 
@@ -75,7 +89,7 @@ pub struct Ended {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// The person pressed Leave, or the app did for them.
+    /// The person pressed Leave, or the app did for them. Never in `ended`: see [`Stage::Over`].
     Left,
     Ended,
     LinkReplaced,
@@ -217,20 +231,22 @@ pub struct Controls {
     /// The one Play / Pause button. A Play is [`Press::Play`] and a Pause [`Press::Pause`].
     pub play_pause: Can,
     /// Which of the two the button is: true, Pause. During a station the server does not say
-    /// whether it sounds, so that this is what the last answered press left it at.
+    /// whether it sounds, so that this is what the last answered press left it at; at first, Pause.
     pub sounding: bool,
     pub skip: Can,
     pub back: Can,
     /// `Grey`: the bar shows the position and cannot be moved. `Hidden`: no bar, for a station or
     /// a song whose length is not known.
+    /// Without a `song` there is no bar either.
     pub seek: Can,
     pub shuffle: Can,
     pub shuffle_on: bool,
     pub repeat: Can,
     pub repeat_is: Repeat,
-    /// "Clear queue", which asks first.
+    /// "Clear queue", which asks first. `Hidden` with nothing in the queue.
     pub clear: Can,
-    /// On every row: a tap plays it now, and Remove. On the rows of `queue` a drag moves it.
+    /// On every row: a tap plays it now, and Remove. On the rows of `queue` a drag moves it. (A row
+    /// whose `take_back` is not `Hidden` shows Take back and no Remove.)
     pub rows: Can,
     /// "Add to queue", for a search result and for a song of one's own.
     pub add: Can,
@@ -245,7 +261,7 @@ pub struct Row {
     pub artist: String,
     /// None: the host's own.
     pub by: Option<By>,
-    /// "Take back", on one's own.
+    /// "Take back", on one's own, in the place of Remove.
     pub take_back: Can,
     /// It is on its way out: "Taking back…".
     pub going: bool,
@@ -255,10 +271,11 @@ pub struct Row {
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Find {
-    /// What is searched for.
+    /// What the box holds, as typed.
     pub text: String,
-    /// Rises when the machine itself puts `text` in the box: then, and only then, the app writes
-    /// it there. What the person types comes back in `text` with this unchanged.
+    /// Rises when the machine itself puts `text` in the box. Write `text` into the box when the box
+    /// is made, and after that only when this rises. What the person types comes back in `text`
+    /// with this unchanged.
     pub set: u64,
     /// "Searching…", "No song like that here." and so on; empty when there is nothing to say.
     pub note: String,
@@ -295,11 +312,12 @@ pub struct Own {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Looked {
-    /// It is being looked for in the host's library.
+    /// It is being looked for in the host's library: `working` says "Searching…".
     Looking,
     /// Found and asked for, or refused: `message` and `working` say the rest.
     Settled,
-    /// Open "Find a song", which holds the search and its nearest results. Once for each `n`.
+    /// Open "Find a song", which holds the search and its nearest results; or, where the search was
+    /// refused or the host too busy for it, says so and goes on there. Once for each `n`.
     OpenFind,
 }
 
@@ -320,9 +338,9 @@ pub enum Press {
     /// Join, with the two boxes as they stand.
     Join { link: String, name: String },
     /// Out of the Jam, or out of joining it. Also what the app says when the own music starts
-    /// here, on signing out, and when offline mode is switched on.
+    /// here (once it was seen to stop), on signing out, and when offline mode is switched on.
     Leave,
-    /// `ended` has been seen.
+    /// `ended` was pressed away.
     Dismiss,
 
     Play,
