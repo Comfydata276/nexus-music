@@ -9,7 +9,7 @@
 use super::super::Time;
 use super::super::app::Repeat;
 use super::super::ids::SongId;
-use super::shown::{Can, Jam, Line, Press, When};
+use super::shown::{Can, Jam, Line, Press, Row, Stage, When};
 use super::words;
 
 /// Something pressed outside the Jam's own page.
@@ -59,6 +59,27 @@ pub enum OwnMusic {
     Pause,
     /// It sounds here again: the person has left, by whatever they pressed.
     Leave,
+}
+
+/// Why Join is not to be pressed, before the machine hears of it: no more than one Jam at a time
+/// (`hosting`: one is on or being started here), and none offline.
+pub fn kept_out(hosting: bool, offline: bool) -> Option<&'static str> {
+    if hosting { Some(words::HOSTING) } else { offline.then_some(words::OFFLINE) }
+}
+
+/// The same for starting one here.
+pub fn kept_from_hosting(stage: Stage) -> Option<&'static str> {
+    matches!(stage, Stage::Joining | Stage::In).then_some(words::IN_ONE)
+}
+
+/// A row dragged from one place among `queue` to `by` places further on (or back): what to press,
+/// or nothing, for one let go where it was.
+pub fn dragged(queue: &[Row], from: usize, by: i64) -> Option<Press> {
+    let entry = queue.get(from)?.entry;
+    let to = from.saturating_add_signed(isize::try_from(by).ok()?).min(queue.len() - 1);
+    // (Behind the row that is before that place once this one has gone from its own.)
+    let after = if to > from { Some(to) } else { to.checked_sub(1) };
+    (to != from).then(|| Press::Move { entry, after: after.map(|at| queue[at].entry) })
 }
 
 /// What the mini player, the tray, the taskbar, the window's title and the media card show.

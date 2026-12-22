@@ -727,6 +727,27 @@ fn leave_works_whatever_the_connection_is_doing() {
     assert!(matches!(&app.on_line()[sent..], [FromGuest::Leave(_)]));
 }
 
+/// Another account, no line at all, or the end of the app: what comes next would cut a goodbye
+/// that waits.
+#[test]
+fn parting_says_the_goodbye_at_once() {
+    for left in [false, true] {
+        let mut app = App::steering();
+        app.press(Press::Skip);
+        let sent = app.on_line().len();
+        if left {
+            app.press(Press::Leave);
+            assert_eq!(app.on_line().len(), sent, "a Leave waits its turn");
+        }
+        let todo = app.machine.part(app.now);
+        app.does(todo);
+        assert!(matches!(&app.on_line()[sent..], [FromGuest::Leave(_)]));
+        assert_eq!((app.at(0).closes, app.stage()), (1, Stage::Door));
+        app.pass(200_000);
+        assert_eq!((app.on_line().len(), app.sockets.len()), (sent + 1, 1), "once, and it does not come back");
+    }
+}
+
 /// Out, and into another by the next press: the goodbye is still said, on its own line.
 #[test]
 fn joining_another_at_once_does_not_cost_the_first_its_goodbye() {

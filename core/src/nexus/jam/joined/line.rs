@@ -74,6 +74,14 @@ impl Joined {
         self.goodbye();
     }
 
+    /// Every goodbye that is still owed, now: what the app does next cuts its lines or ends these
+    /// rules. (A server that finds one word too many in a second drops the line, which gives the
+    /// place back all the same, only later.)
+    pub(super) fn goodbye_now(&mut self) {
+        self.leaving.iter_mut().for_each(|(_, at)| *at = self.now);
+        self.goodbye();
+    }
+
     pub(super) fn goodbye(&mut self) {
         let now = self.now;
         let (due, wait) = self.leaving.drain(..).partition(|(_, at)| *at <= now);

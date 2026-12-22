@@ -261,6 +261,15 @@ impl Joined {
         self.done()
     }
 
+    /// Out of any Jam at once, because another account, no line at all or the end of the app is
+    /// next: unlike [`Press::Leave`] the goodbye does not wait its turn.
+    pub fn part(&mut self, now: Time) -> Vec<Do> {
+        self.at(now);
+        self.leave();
+        self.goodbye_now();
+        self.done()
+    }
+
     pub fn line(&mut self, line: u64, heard: Heard<'_>, now: Time) -> Vec<Do> {
         self.at(now);
         let gone = matches!(heard, Heard::Closed | Heard::Refused(_));

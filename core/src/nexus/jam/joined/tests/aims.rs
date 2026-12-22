@@ -1,7 +1,7 @@
 //! Where a press outside the Jam's page goes while in one, and what it means that the own
 //! player sounds.
 
-use super::super::aims::{Aim, Aims, Control, OwnMusic, Song as Pressed};
+use super::super::aims::{Aim, Aims, Control, OwnMusic, Song as Pressed, dragged, kept_from_hosting, kept_out};
 use super::*;
 
 fn jam(app: &App) -> Jam {
@@ -145,4 +145,40 @@ fn the_small_places_show_the_jams_song_and_when_they_steer() {
     app.closed();
     let lost = jam(&app).brief();
     assert_eq!((lost.title.as_str(), lost.playing, lost.steers), ("Tune", false, false));
+}
+
+#[test]
+fn there_is_one_jam_at_a_time_and_none_offline() {
+    assert_eq!(kept_out(false, false), None);
+    assert_eq!(kept_out(true, false), Some(words::HOSTING));
+    assert_eq!(kept_out(false, true), Some(words::OFFLINE));
+    // (What can be put right from the Jam page first.)
+    assert_eq!(kept_out(true, true), Some(words::HOSTING));
+    for (stage, not) in [(Stage::Door, None), (Stage::Joining, Some(words::IN_ONE)), (Stage::In, Some(words::IN_ONE)), (Stage::Over, None)] {
+        assert_eq!(kept_from_hosting(stage), not);
+    }
+}
+
+/// Every place of a queue to every other, done as the host does it: the row is where it was let go.
+#[test]
+fn a_dragged_row_lands_where_it_was_let_go() {
+    let row = |at: u8| Row { entry: SongId::from_bytes([at; 16]), title: String::new(), artist: String::new(), by: None, take_back: Can::Hidden, going: false };
+    let queue: Vec<Row> = (0..5).map(row).collect();
+    for from in 0..5usize {
+        for to in 0..5usize {
+            let press = dragged(&queue, from, to as i64 - from as i64);
+            let Some(Press::Move { entry, after }) = press else {
+                assert_eq!(from, to, "one let go where it was is no press");
+                continue;
+            };
+            let mut now: Vec<SongId> = queue.iter().map(|row| row.entry).filter(|there| *there != entry).collect();
+            let at = after.map_or(0, |after| now.iter().position(|there| *there == after).expect("not behind itself") + 1);
+            now.insert(at, entry);
+            assert_eq!(now[to], queue[from].entry, "{from} to {to}");
+        }
+    }
+    // Past either end is the end.
+    assert!(matches!(dragged(&queue, 3, -9), Some(Press::Move { after: None, .. })));
+    assert!(matches!(dragged(&queue, 3, 9), Some(Press::Move { after: Some(last), .. }) if last == queue[4].entry));
+    assert!(dragged(&queue, 5, -1).is_none() && dragged(&[], 0, 1).is_none());
 }

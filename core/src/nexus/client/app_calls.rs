@@ -272,6 +272,12 @@ fn app_answer<T>(
 }
 
 impl Client {
+    /// The name on the account of the app session: what a Jam's name box begins with.
+    pub fn account_name(&self) -> Option<&str> {
+        self.app_session()?;
+        self.live.as_ref()?.saved.as_ref().map(|saved| saved.name.as_str())
+    }
+
     /// The public identity of the app session. Send authority stays inside the machine.
     pub fn app_session(&self) -> Option<AppSession> {
         let live = self.live.as_ref()?;
