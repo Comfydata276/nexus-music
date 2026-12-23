@@ -533,6 +533,12 @@ export component MainWindow inherits Window {
             root.take-keys();
         }
     }
+    // And for the cover in its bar, which goes with the Jam.
+    changed guest-in => {
+        if !self.guest-in && Guest.cover-keys {
+            root.take-keys();
+        }
+    }
     property <bool> strip-there: !self.guest-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "");
     changed strip-there => {
         if !self.strip-there && (KeyHome.on-strip || KeyHome.on-offer) {
@@ -552,6 +558,7 @@ export component MainWindow inherits Window {
         Jam.has-keys = false;
         Jam.strip-keys = false;
         Guest.door-keys = false;
+        Guest.cover-keys = false;
         View.period-keys = false;
         if !self.over { keys.focus(); }
     }

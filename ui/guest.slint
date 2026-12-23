@@ -5,7 +5,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Player, App, Page, Linked } from "types.slint";
-import { Icon, IconButton, Field, Slider, ScrollThumb, Reorder } from "widgets.slint";
+import { Icon, IconButton, FocusRing, Field, Slider, ScrollThumb, Reorder } from "widgets.slint";
 import { Jam, JamButton, JamTab, Naming, Note, Scrolls } from "jam.slint";
 import { Guest, GuestPerson, GuestSong, GuestFound, Say } from "guest-types.slint";
 import { ListView } from "std-widgets.slint";
@@ -811,26 +811,61 @@ export component GuestBar inherits Rectangle {
                 Rectangle {
                     width: 56px;
                     height: 56px;
-                    border-radius: 6px;
-                    background: Theme.raised;
-                    clip: true;
-                    Icon {
-                        source: Icons.party-popper;
-                        size: 22px;
-                        tint: Theme.faint;
+
+                    // By the keyboard too, as the ordinary bar's (`PlayerBar`): a held key opens or
+                    // closes it once, and a change of page, which gives the keyboard back to the
+                    // window's shortcuts, brings it back here.
+                    cover-keys := FocusScope {
+                        key-pressed(event) => {
+                            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                                && (event.text == Key.Return || event.text == " ") {
+                                if !event.repeat {
+                                    expand.clicked();
+                                    keep-keys.running = true;
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        focus-gained(reason) => { Guest.cover-keys = true; }
+                        focus-lost(reason) => { if reason != FocusReason.window-activation { Guest.cover-keys = false; } }
                     }
-                    Image {
-                        width: 100%;
-                        height: 100%;
-                        source: Guest.picture;
+                    keep-keys := Timer {
+                        interval: 1ms;
+                        running: false;
+                        triggered => {
+                            self.running = false;
+                            cover-keys.focus();
+                        }
                     }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        accessible-role: button;
-                        accessible-label: App.page == Page.now-playing ? "Close Now Playing" : "Open Now Playing";
-                        accessible-action-default => { self.clicked(); }
-                        clicked => {
-                            if App.page == Page.now-playing { App.go-back(); } else { App.navigate("now-playing"); }
+                    if cover-keys.has-focus: FocusRing {
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        radius: 6px;
+                    }
+
+                    Rectangle {
+                        border-radius: 6px;
+                        background: Theme.raised;
+                        clip: true;
+                        Icon {
+                            source: Icons.party-popper;
+                            size: 22px;
+                            tint: Theme.faint;
+                        }
+                        Image {
+                            width: 100%;
+                            height: 100%;
+                            source: Guest.picture;
+                        }
+                        expand := TouchArea {
+                            mouse-cursor: pointer;
+                            accessible-role: button;
+                            accessible-label: App.page == Page.now-playing ? "Close Now Playing" : "Open Now Playing";
+                            accessible-action-default => { self.clicked(); }
+                            clicked => {
+                                if App.page == Page.now-playing { App.go-back(); } else { App.navigate("now-playing"); }
+                            }
                         }
                     }
                 }
