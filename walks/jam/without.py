@@ -74,6 +74,15 @@ def why_varies(what):
     return next((why for words, why in VARIES if all(word in what for word in words)), None)
 
 
+def jam_by_a_letter(copy):
+    """Every letter with Ctrl and with Ctrl+Shift but those that close it: none opens a Jam. What was seen of one."""
+    for letter in "bdegijkmnprtuy":
+        for with_ in ("ctrl+", "ctrl+shift+"):
+            copy.key(with_ + letter)
+    time.sleep(1)
+    return [copy.words("Start a Jam"), copy.words("Before you start")]
+
+
 def one(exe, what, image, shots):
     """One build's go: what it was seen to say."""
     slice_name = os.environ.get("NEXUS_SLICE", "jam") + "-no"
@@ -102,12 +111,7 @@ def one(exe, what, image, shots):
                 pc2.cmd("xdotool", "keyup", f"ctrl+{key}", check=False)
         pc.key("ctrl+Right", "next")
         assert until_true(lambda: pc.song() == "Copper Two", 20), f"plays {pc.song()}"
-        # Every letter with Ctrl and with Ctrl+Shift but those that close it: none opens a Jam.
-        for letter in "bdegijkmnprtuy":
-            for with_ in ("ctrl+", "ctrl+shift+"):
-                pc2.key(with_ + letter)
-        time.sleep(1)
-        seen += [pc2.words("Start a Jam"), pc2.words("Before you start")]
+        seen += jam_by_a_letter(pc2)
         pc2.key("Escape")
         # Connect is another place where a Jam may be offered: the panel and what is about it.
         panels = {}

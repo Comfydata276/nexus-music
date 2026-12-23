@@ -403,6 +403,27 @@ class Windows:
                 found.append((int(item["left"]) + x0, int(item["top"]) + y0, int(item["width"]), int(item["height"]), word))
         return self.rows(found)
 
+    def read_twice(self, place):
+        """The words in `place` (left, top, width, height on the screen), row by row: [(text, x, y, words)], read at
+        twice the size and in two ways: its scattered words, and as one page, which alone sees a main button's."""
+        left, top, width, height = place
+        rows = {}
+        image = self.cmd("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", "-colorspace", "Gray",
+                         "-negate", "-resize", "200%", "png:-", check=False).stdout
+        for way in ("11", "6"):
+            said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", way, "tsv"], input=image, capture_output=True).stdout.decode()
+            for word in csv.DictReader(io.StringIO(said), delimiter="\t"):
+                if (word.get("text") or "").strip() and float(word["conf"]) > 30:
+                    key = (way, word["block_num"], word["par_num"], word["line_num"])
+                    x, y, w, h = (int(word[k]) // 2 for k in ("left", "top", "width", "height"))
+                    rows.setdefault(key, []).append((x, y, w, h, word["text"].strip()))
+        found = []
+        for words in rows.values():
+            found.append((" ".join(w[4] for w in words), left + (words[0][0] + words[-1][0] + words[-1][2]) // 2,
+                          top + sum(w[1] + w[3] // 2 for w in words) // len(words), words))
+        found.sort(key=lambda row: row[2])
+        return found
+
     PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
 
     def window(self):

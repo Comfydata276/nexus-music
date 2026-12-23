@@ -223,6 +223,10 @@ def by_hand(folder, old, new):
     home.stop()
 
 
+def offers_no_jams(hello):
+    assert "jam" not in json.dumps(hello.get("has", [])), hello
+
+
 def put_back(folder, old, new):
     print("\n== The newer server's put-back, from the older one's nightly copy, Jams off ==", flush=True)
     home, _, wren, _, (first, _) = filled(folder / "put", old)
@@ -250,7 +254,7 @@ def put_back(folder, old, new):
     say(f"form and plays: {home.held()}")
     assert home.held() == (10, {"wren": 40, "rook": 25, "lark": 0}), home.held()
     status, hello = home.ask("hello")
-    assert "jam" not in json.dumps(hello.get("has", [])), hello
+    offers_no_jams(hello)
     wren = home.signed(WREN[0], WREN[2])
     say(f"Wren signs in again, and a new play: {home.plays(wren, first, 1, 50)[1]}")
     home.stop()

@@ -11,9 +11,7 @@ FAIL; what the host's line carried is in `<walk folder>/state/evidence/live.json
 import argparse
 import asyncio
 import contextlib
-import csv
 import datetime
-import io
 import json
 import os
 import re
@@ -70,24 +68,9 @@ class Copy(Windows):
         return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel((left + width // 2 - 220, top, 440, height)))
 
     def panel(self, place=None):
-        """The panel's words, row by row: [(text, x, y, words)], read at twice the size and in
-        two ways: its scattered words, and as one page, which alone sees the main button's."""
+        """The panel's words, row by row, as `read_twice` gives them."""
         left, top, width, height = place or self.panel_at()
-        rows = {}
-        image = self.cmd("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", "-colorspace", "Gray",
-                         "-negate", "-resize", "200%", "png:-", check=False).stdout
-        for way in ("11", "6"):
-            said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", way, "tsv"], input=image, capture_output=True).stdout.decode()
-            for word in csv.DictReader(io.StringIO(said), delimiter="\t"):
-                if (word.get("text") or "").strip() and float(word["conf"]) > 30:
-                    key = (way, word["block_num"], word["par_num"], word["line_num"])
-                    x, y, w, h = (int(word[k]) // 2 for k in ("left", "top", "width", "height"))
-                    rows.setdefault(key, []).append((x, y, w, h, word["text"].strip()))
-        found = []
-        for words in rows.values():
-            found.append((" ".join(w[4] for w in words), left + (words[0][0] + words[-1][0] + words[-1][2]) // 2,
-                          top + sum(w[1] + w[3] // 2 for w in words) // len(words), words))
-        found.sort(key=lambda row: row[2])
+        found = self.read_twice((left, top, width, height))
         if place is None and not any("code" in row[0].casefold() for row in found) and any("http" in row[0].casefold() for row in found):
             # (The squares of the code can spoil the reading of all about them: read without them.)
             found = self.panel((left, top, width, min(height, 275)))
@@ -382,6 +365,11 @@ async def a_change_of_music(h):
     return "two in order through an album put on here, one from the other PC and a shuffle; one taken back after; nothing private told"
 
 
+def told_of_what_waits(guest):
+    """What a guest is told of the host's paused album once a request plays before it."""
+    same([word for word in ("Hour One", "Hour Two", "Long Hours") if word in json.dumps([guest.said, guest.view])], [], "told of what waits")
+
+
 @scene
 async def begun_from_connect_beside_paused_music(h):
     """The host pauses an album, finds the way in at Connect's foot in a low window, and starts a Jam: guests are told of
@@ -422,7 +410,7 @@ async def begun_from_connect_beside_paused_music(h):
     await h.sounds(pc, "Copper Two")
     await h.shows(jo, ("playing", "Copper Two", []), "the first played")
     await h.queued(pc, ["Copper Two", "Hour One", "Hour Two", "Hour Three", "Hour Four"], "the paused album waits behind it")
-    same([word for word in ("Hour One", "Hour Two", "Long Hours") if word in json.dumps([jo.said, jo.view])], [], "told of what waits")
+    told_of_what_waits(jo)
     h.picture(pc, "22-played-first")
     pc.key("ctrl+Right", "next")
     await h.shows(jo, ("playing", "Hour One", []), "the host's own again, and told once it sounds")
@@ -727,6 +715,15 @@ async def the_window_held(h):
     return f"four asked for and added: with a question open, {'while dragged' if moved else 'with its title bar held (it did not move: no window manager here)'}, after 12 s of that, and after 12 s unseen"
 
 
+async def none_begun_offline(h, pc):
+    """"Start a Jam", pressed on the panel's start page while offline, begins none."""
+    place = pc.find("Past Jams")
+    pc.click((place[0] - 118, place[1]), "Start a Jam")   # (which is too dim to be read)
+    await asyncio.sleep(1)
+    h.picture(pc, "15-offline-start")
+    assert not pc.says("Requests"), "a Jam begun offline"
+
+
 @scene
 async def offline_mode(h):
     """Offline mode, pressed while a Jam is on: it is over here at once, and no way into one is offered."""
@@ -756,11 +753,7 @@ async def offline_mode(h):
     assert pc.says("Offline mode is on"), str([row[0] for row in pc.panel()])
     h.picture(pc, "15-offline-past")
     pc.click((pc.panel_at()[0] + 28, pc.panel_at()[1] + 30), "Back")
-    place = pc.find("Past Jams")
-    pc.click((place[0] - 118, place[1]), "Start a Jam")   # (which is too dim to be read)
-    await asyncio.sleep(1)
-    h.picture(pc, "15-offline-start")
-    assert not pc.says("Requests"), "a Jam begun offline"
+    await none_begun_offline(h, pc)
     pc.key("Escape")
     await asyncio.to_thread(switch, False)
     h.opens(pc)
@@ -1341,14 +1334,19 @@ async def search_by_the_whole_library(h):
     leaks = [word for word in (*PRIVATE, *ids, "/rest/", "stream", "getCoverArt", h.run.music_origin) if word in told]
     same(leaks, [], "told to a guest")
     h.figures["search"] = said
+    typed_nowhere_kept(h, pc)
+    h.ends(pc)
+    return json.dumps(said)
+
+
+def typed_nowhere_kept(h, pc):
+    """What the guests typed in the search is neither in the server's output nor in the app's logs."""
     logs = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True)
     said_out = (logs.stdout + logs.stderr).decode(errors="replace").casefold()
     in_logs = [text for text in ("copper th", "marrow", "zzzz", "glass meadow") if text in said_out]
     in_app = [path.name for path in (pc.home / "profile").rglob("*") if path.is_file() and path.suffix in (".log", ".txt", ".jsonl")
               and any(text in path.read_bytes().lower() for text in (b"copper th", b"zzzz", b"marrow"))]
     same((in_logs, in_app), ([], []), "a typed search in the server's output or the app's logs")
-    h.ends(pc)
-    return json.dumps(said)
 
 
 @scene
