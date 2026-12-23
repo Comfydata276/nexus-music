@@ -4876,7 +4876,9 @@ mod tests {
         // The lookup is out: what it posts is run until it has come back.
         let settled = || {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while ctl.link.lookup.get() {
+            // (Taking the offer has no such mark: it is over when it has played, or said why not.)
+            let offered = || OFFERED.get() && queue_ids(&ctl).0 == ["before"] && !ctl.ui.global::<ui::Toast>().get_visible();
+            while ctl.link.lookup.get() || offered() {
                 events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("the lookup's answer")();
             }
         };
@@ -4965,8 +4967,34 @@ mod tests {
         settled();
     }
 
-    /// The words here for "Play here", nothing where it loaded; else what the phone is told.
+    thread_local! {
+        /// The offer was taken, and what comes of it is waited for.
+        static OFFERED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    const OFFER: &str = "Play on this computer";
+
+    /// What was tapped for a device that is gone, played here because its offer was taken.
+    fn offer_taken(ctl: &Rc<Controller>, songs: &[&str], index: usize, settled: &dyn Fn()) {
+        let act = Act::new(7).unwrap();
+        ctl.link.host.offer_start.set(Some(act));
+        OFFERED.set(true);
+        ctl.link_offer_play(act, OfferPlay {
+            songs: songs.iter().map(|id| (*id).to_owned()).collect(), index, queued: 0, position: 0.0, context: "Evening".into(),
+        });
+        settled();
+        OFFERED.set(false);
+    }
+
+    /// The words here for "Play here" and for the offer, nothing where it loaded; else what the
+    /// phone is told.
     fn sent(ctl: &Rc<Controller>, how: &str, songs: &[&str], index: usize, settled: &dyn Fn()) -> String {
+        if how == OFFER {
+            let toast = ctl.ui.global::<ui::Toast>();
+            toast.set_visible(false);
+            offer_taken(ctl, songs, index, settled);
+            return if toast.get_visible() { toast.get_text().into() } else { String::new() };
+        }
         if how == "Play here" {
             let toast = ctl.ui.global::<ui::Toast>();
             toast.set_visible(false);
@@ -4979,7 +5007,11 @@ mod tests {
 
     /// What is said where the song to start with can't be had: words both apps have already.
     fn not_loaded(how: &str) -> String {
-        if how == "Play here" { words::could_not_load_here("Pocket", Here::Pc) } else { "cannot".into() }
+        match how {
+            "Play here" => words::could_not_load_here("Pocket", Here::Pc),
+            OFFER => "This computer couldn't do that.".into(),
+            _ => "cannot".into(),
+        }
     }
 
     /// X16: a song the server has and this PC's copy does not have yet plays all the same, in
@@ -5135,6 +5167,22 @@ mod tests {
         let events = crate::controller::test_loop::take();
         for how in ["play_this", "adopt", "Play here"] { with_too_many_missing_the_tapped_song_starts(&events, how); }
     }
+
+    /// The offer to play here what was tapped for a device that is gone goes by the same rule.
+    #[test]
+    fn offer_plays_the_tapped_song_though_the_copy_lacks_it() { a_song_missing_from_the_copy_plays(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_asks_for_nothing_when_the_copy_has_every_song() { songs_all_in_the_copy_ask_for_nothing(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_of_songs_nobody_has_is_refused() { songs_nobody_has_are_refused(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_of_a_tapped_song_nobody_has_starts_no_other() { a_tapped_song_nobody_has_is_refused(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_with_too_many_missing_starts_the_tapped_song() { with_too_many_missing_the_tapped_song_starts(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_does_not_wait_for_a_server_that_says_nothing() { a_server_that_says_nothing_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
+    #[test]
+    fn offer_does_not_wait_for_an_unproven_sign_in() { an_unproven_sign_in_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
 
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
     /// drawn at 12 s.
