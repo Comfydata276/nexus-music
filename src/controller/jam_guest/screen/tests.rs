@@ -924,6 +924,7 @@ fn tab_brings_each_take_back_into_sight() {
             // (The last of one's own has the heading of what comes later below it: the row under that brings only half of it.)
             server.shows(|view| {
                 view.queue = Upto::new(titles.iter().enumerate().map(|(at, title)| entry(title, (at % 4 == 3).then_some(1))).collect()).unwrap();
+                view.more = 9;   // (or there is no heading)
                 view.later = Upto::new((0..6).map(|at| entry(&format!("Copper {at}"), None)).collect()).unwrap();
             }, true);
             let stops = screens.all_in_sight();
