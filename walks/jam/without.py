@@ -20,6 +20,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "kit")]
+import homes  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
 from config import Run  # noqa: E402
@@ -145,7 +146,7 @@ def one(exe, what, image, shots):
         for copy in (pc, pc2):
             copy.close()
         rig.down(run)
-        shutil.rmtree(run.homes, ignore_errors=True)
+        print(homes.end_of_walk([("PC", run.homes)], run.slice, homes.Places()), flush=True)
 
 
 def main():

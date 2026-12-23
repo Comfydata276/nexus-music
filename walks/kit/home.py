@@ -22,6 +22,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import homes
 from image import Held
 
 FOLDER = "run-homes"
@@ -98,13 +99,10 @@ class HomeClaim:
                 self.file = None
 
 
-def remove_own(run):
-    """This run's home, and only it."""
-    if run.run_dir is not None:
-        shutil.rmtree(run.homes, ignore_errors=True)
-
-
 def remove_slice(run):
     """`--down`: the homes this slice's runs left (after its containers are gone)."""
     for home in homes_of_slice(run):
-        shutil.rmtree(home, ignore_errors=True)
+        # (`walk-*` is also what slice `walk-b` calls its homes: the label says whose it is.)
+        label = homes.read_label(home)
+        if label is None or label["slice"] == run.slice:
+            shutil.rmtree(home, ignore_errors=True)

@@ -29,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "kit")]
 import front  # noqa: E402
+import homes  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
 from config import NEXUS_HOST, Run  # noqa: E402
@@ -2723,6 +2724,7 @@ async def main():
     words.add_argument("--shots", type=Path)
     words.add_argument("--chromium", default="")
     words.add_argument("--keep", action="store_true", help="leave it all up (and --only again finds it so; the_line_away needs a rig of its own run: it restarts a server that lives on that run's Python)")
+    words.add_argument("--keep-homes", action="store_true", help="stop it all, but leave the copies' homes for three days")
     words.add_argument("--down", action="store_true")
     asked = words.parse_args()
     slice_name = os.environ.get("NEXUS_SLICE", "jam")
@@ -2737,7 +2739,10 @@ async def main():
         for copy in (house.pc, house.pc2):
             copy.close()
         rig.down(run)
-        shutil.rmtree(run.homes, ignore_errors=True)
+        ends("kept (--keep-homes)" if asked.keep_homes else "")
+
+    def ends(keep):
+        print(homes.end_of_walk([("PC", run.homes)], run.slice, homes.Places(), keep), flush=True)
     if asked.down:
         down()
         return 0
@@ -2786,7 +2791,9 @@ async def main():
         print(f"scenes: {rows.count(True)} passed, {rows.count(False)} failed, {rows.count('SKIP')} not run")
         print(f"the busiest second on a line, from the app: {busiest(run)} messages (all, the line's own, the Jam's)")
     finally:
-        if not asked.keep:
+        if asked.keep:
+            ends("left running (--keep)")
+        else:
             down()
     # Green only if every scene asked for was walked and passed: one not run is not a pass.
     return 0 if rows and all(row is True for row in rows) else 1

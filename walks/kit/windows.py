@@ -15,20 +15,25 @@ Wine home (below) and readiness checked from the profile, never assumed from a s
 The template Wine home: a new Wine home keeps its whole registry in memory until a save about
 30 s after Wine starts or a clean shutdown; a first run ended before that leaves every later
 start on a near-empty registry (no time zones: the app exits with `other:193`). So the kit makes
-one home once, shuts Wine down cleanly, checks `system.reg` is whole, and copies it per run."""
+one home once, shuts Wine down cleanly, checks `system.reg` is whole, and copies it per run. One
+for the whole machine (`~/.cache/nexus-walk-shared/`): it is copied, never started or written to."""
 import array
+import contextlib
 import csv
 import io
 import fcntl
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 
+import home
+import homes
 import library
 from config import MUSIC_HOST, NEXUS_HOST, PC_NAME, PEOPLE, Run
 
@@ -43,20 +48,53 @@ def sh(*args, check=True, **kw):
     return subprocess.run([str(a) for a in args], check=check, capture_output=True, **kw)
 
 
-def template_home(run: Run, say=print):
-    """A Wine home that Wine has started and shut down cleanly once (registry saved)."""
+KEEP_TEMPLATES = 2      # the Wine image in use and the one before it
+
+
+@contextlib.contextmanager
+def template_home(run: Run, say=print, places=None):
+    """A Wine home that Wine has started and shut down cleanly once (registry saved), to copy from while
+    in here: the lock is shared by those who copy, and had alone by who makes one or removes an old one."""
+    places = places or homes.Places()
     image_id = sh("docker", "image", "inspect", "--format", "{{.Id}}", run.wine_image).stdout.decode().strip()
-    template = run.cache / f"wine-template-{image_id.split(':')[-1][:12]}"
-    run.cache.mkdir(parents=True, exist_ok=True)
-    # Shared by every slice on this walks folder: made by one run at a time (another slice
-    # starting meanwhile waits here, then finds it made), never half-made under another's copy.
-    with open(run.cache / ".wine-template.lock", "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return make_template(run, template, say)
+    template = places.shared / f"wine-template-{image_id.split(':')[-1][:12]}"
+    places.shared.mkdir(parents=True, exist_ok=True)
+    with open(places.shared / ".wine-template.lock", "a+") as lock:
+        while True:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if whole(template):
+                break
+            # Alone, to make it: another slice starting meanwhile looks again until it finds it made. (It
+            # doesn't queue for the lock: it would then wait for the first one's copying too.)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.2)
+                continue
+            make_template(run, template, say)
+            old_templates(places, template)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        yield template
+
+
+def whole(template):
+    registry = template / "wine" / "system.reg"
+    return registry.exists() and registry.stat().st_size > 1_000_000
+
+
+def old_templates(places, now_made):
+    """All but the newest two go, when a new one is made (the lock had alone: nobody copies from one)."""
+    if homes.gate_running(places):
+        return
+    others = [path for path in places.shared.glob("wine-template-*") if re.fullmatch(r"wine-template-[0-9a-f]{12}", path.name)
+              and path != now_made and path.is_dir() and not path.is_symlink()]
+    for old in sorted(others, key=lambda path: path.stat().st_mtime, reverse=True)[KEEP_TEMPLATES - 1:]:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def make_template(run, template, say):
-    if (template / "wine" / "system.reg").exists() and (template / "wine" / "system.reg").stat().st_size > 1_000_000:
+    if whole(template):
         return template
     shutil.rmtree(template, ignore_errors=True)
     template.mkdir(parents=True)
@@ -198,6 +236,8 @@ class Windows:
         sh("docker", "rm", "-f", self.name, check=False)
         if not keep_home:
             self.make_home(say)
+        # (Labelled again at every start: its three days are counted from the last.)
+        homes.write_label(self.run.homes, "pc", self.run.slice, self.run.homes.name, [self.name], home.slice_lock(self.run), homes.Places())
         ca = self.home / "ca-certificates.crt"
         ca.write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (self.run.tls / "front.pem").read_text())
         w, h = SIZE
@@ -231,10 +271,10 @@ class Windows:
         raise WindowsError("the Windows copy's window did not draw in 90 s")
 
     def make_home(self, say=print):
-        template = template_home(self.run, say)
-        shutil.rmtree(self.home, ignore_errors=True)
-        self.home.mkdir(parents=True)
-        shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
+        with template_home(self.run, say) as template:
+            shutil.rmtree(self.home, ignore_errors=True)
+            self.home.mkdir(parents=True)
+            shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
         profile = self.home / "profile"
         settings = {}
         if self.seed:

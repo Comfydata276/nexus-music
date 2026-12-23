@@ -1,0 +1,175 @@
+"""The shared starting copy (kit/windows.py) and the ends of walks (kit/run.py, the Jam walks), in a made-up house."""
+import argparse
+import hashlib
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path[:0] = [str(Path(__file__).resolve().parent)]
+from house import House, homes  # noqa: E402
+import run as walk_run  # noqa: E402
+import windows  # noqa: E402
+from config import Run  # noqa: E402
+
+
+class StartingCopy(House):
+    def setUp(self):
+        super().setUp()
+        self.image, self.made = "0123456789ab", []
+        self.enterContext(mock.patch.object(windows, "sh", self.docker))
+
+    def docker(self, *words, **_):
+        words = [str(word) for word in words]
+        if words[:3] == ["docker", "image", "inspect"]:
+            return SimpleNamespace(stdout=f"sha256:{self.image}{'0' * 52}\n".encode())
+        if words[:2] == ["docker", "run"]:
+            template = Path(words[words.index("-v") + 1].split(":")[0])
+            time.sleep(0.2)
+            self.made.append(template.name)
+            self.write(template / "wine" / "system.reg", "r" * 1_100_000)
+            self.write(template / "wine" / "drive_c" / "file")
+        return SimpleNamespace(stdout=b"")
+
+    def use(self, slice_name="a"):
+        return windows.template_home(Run(slice=slice_name, root=self.p.cache / f"nexus-walks-{slice_name}"), lambda _: None, self.p)
+
+    def test_two_at_once_one_makes_it_and_both_copy(self):
+        seen, both = [], threading.Barrier(2, timeout=5)
+
+        def one(slice_name):
+            with self.use(slice_name) as template:
+                both.wait()                      # (both are in here together: copying is shared)
+                seen.append(template)
+        threads = [threading.Thread(target=one, args=(name,)) for name in "ab"]
+        [thread.start() for thread in threads]
+        [thread.join(10) for thread in threads]
+        self.assertEqual(self.made, ["wine-template-0123456789ab"])
+        self.assertEqual(seen, [self.p.shared / "wine-template-0123456789ab"] * 2)
+
+    def test_making_another_waits_for_who_copies_and_two_are_kept(self):
+        for n, image in enumerate(("aaaaaaaaaaaa", "bbbbbbbbbbbb")):
+            self.image = image
+            with self.use() as template:
+                os.utime(template, (n + 1, n + 1))
+        other = self.write(self.p.shared / "wine-template-notes" / "x")
+        self.image, done = "bbbbbbbbbbbb", []
+
+        def another():
+            self.image = "cccccccccccc"
+            with self.use("b"):
+                done.append(1)
+        with self.use():
+            thread = threading.Thread(target=another)
+            thread.start()
+            time.sleep(0.5)
+            self.assertEqual((done, len(self.made)), ([], 2))
+            self.assertTrue((self.p.shared / "wine-template-aaaaaaaaaaaa").exists())
+        thread.join(10)
+        self.assertEqual(done, [1])
+        self.assertEqual(sorted(path.name[-1] for path in self.p.shared.glob("wine-template-*")), ["b", "c", "s"])
+        self.assertTrue(other.exists())
+
+    def test_ten_copies_leave_it_as_it_was(self):
+        def sums(folder):
+            return {str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest() for path in folder.rglob("*") if path.is_file()}
+        with self.use() as template:
+            before = sums(template)
+        for n in range(10):
+            run = Run(slice="a", root=self.p.cache / "nexus-walks-a", run_dir=Path(f"r{n}"))
+            copy = windows.Windows(run, Path("none.exe"))
+            with mock.patch.object(windows.homes, "Places", lambda: self.p):
+                copy.make_home(lambda _: None)
+            (copy.home / "wine" / "system.reg").write_text("changed")
+        self.assertEqual(sums(self.p.shared / "wine-template-0123456789ab"), before)
+
+    def test_an_old_kits_copy_is_neither_used_nor_removed(self):
+        old = self.write(self.p.cache / "nexus-walks-a" / "cache" / "wine-template-0123456789ab" / "wine" / "system.reg", "r" * 1_100_000)
+        with self.use():
+            pass
+        self.assertEqual(len(self.made), 1)
+        self.assertTrue(old.exists())
+
+
+class Ends(House):
+    """run.py's tear-down, with stand-ins for the servers and the phone's own command."""
+
+    def setUp(self):
+        super().setUp()
+        self.order, self.lines = [], []
+        self.run_ = Run(slice="a", root=self.p.cache / "nexus-walks-a", run_dir=self.p.cache / "nexus-walks-a" / "runs" / "20261220-101010")
+        self.home = self.pc("nexus-walks-a")
+        self.phone_ = self.phone(self.p.cache / "nexus-walks-a" / "cache" / "emulator")
+        self.assertEqual(self.home, self.run_.homes)
+        self.write(self.home / "pc" / "wine.log", "said")
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("NEXUS_ANDROID_CACHE", None)
+        os.environ.pop("NEXUS_KEEP_EMULATOR", None)
+        for name, stand_in in (("take_out_all", lambda *_: None), ("say", self.lines.append),
+                               ("emulator", lambda repo, run, what: self.order.append(f"emulator {what}"))):
+            self.enterContext(mock.patch.object(walk_run, name, stand_in))
+        self.enterContext(mock.patch.object(walk_run.rig, "down", lambda *_, **__: self.order.append("servers down")))
+        self.enterContext(mock.patch.object(walk_run.homes, "Places", lambda: self.p))
+        self.walk = SimpleNamespace(
+            out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", close=lambda: self.order.append("PC closed")),
+            phone=SimpleNamespace(adb=lambda *words: self.order.append("phone log") or b"a line\n"))
+
+    def end(self, **words):
+        walk_run.tear_down(self.walk, self.run_, True, argparse.Namespace(phone_repo=None, keep_homes=words.get("keep_homes", False)))
+        return next(line for line in self.lines if "homes" in line)
+
+    def test_records_first_then_the_homes(self):
+        self.assertEqual(self.end(), "walk: homes deleted: PC, phone")
+        self.assertEqual(self.order, ["PC closed", "phone log", "phone log", "emulator down", "servers down"])
+        self.assertFalse(self.home.exists() or self.phone_.exists())
+        evidence = self.run_.run_dir / "evidence"
+        self.assertEqual(((evidence / "windows" / "wine.log").read_text(), (evidence / "phone" / "crashes.txt").read_text()), ("said", "a line\n"))
+
+    def test_records_that_cannot_be_copied_keep_the_homes(self):
+        def dead(*_):
+            raise RuntimeError("no phone")
+        self.walk.phone.adb = dead
+        self.assertIn("could not be copied", self.end())
+        self.assertTrue(self.home.exists() and self.phone_.exists())
+
+    def test_keep_homes_stops_everything_and_leaves_them(self):
+        self.assertIn("kept (--keep-homes), until", self.end(keep_homes=True))
+        self.assertTrue(self.home.exists() and self.phone_.exists())
+        self.assertIn("emulator down", self.order)
+
+    def test_one_phone_for_several_walks(self):
+        os.environ["NEXUS_KEEP_EMULATOR"] = "1"
+        self.assertIn("the phone stays for the next walk", self.end())
+        self.assertTrue(self.phone_.exists() and not self.home.exists())
+        self.assertNotIn("emulator down", self.order)
+
+    def test_the_nightlys_own_phone_stays(self):
+        nightly = self.phone(self.p.main / "walks" / "emulator", "walks", label=False)
+        os.environ["NEXUS_ANDROID_CACHE"] = str(nightly.parents[3])
+        walk_run.label_phone(self.run_)
+        self.assertIn("homes LEFT: phone", self.end())
+        self.assertTrue(nightly.exists() and not self.home.exists())
+
+    def test_the_label_of_a_phone_that_started(self):
+        (self.phone_ / homes.LABEL).unlink()
+        walk_run.label_phone(self.run_)
+        self.assertEqual(homes.read_label(self.phone_)["containers"], ["nexus-emu-a-phone"])
+
+    def test_down_leaves_another_slices_home(self):
+        other = self.pc("nexus-walks-a", "a-b")
+        walk_run.home.remove_slice(self.run_)
+        self.assertTrue(other.exists() and not self.home.exists())
+
+
+class Words(House):
+    def test_every_command_says_its_options(self):
+        walks = Path(__file__).resolve().parents[1]
+        for words in (["run", "--help"], ["jam/hosting.py", "--help"], ["line", "--help"]):
+            said = subprocess.run([str(walks / words[0]) if words[0] != "jam/hosting.py" else sys.executable, *([str(walks / words[0])] if "." in words[0] else []), words[1]],
+                                  capture_output=True, text=True, env={**os.environ, "HOME": str(self.p.user)}, timeout=60)
+            self.assertEqual(said.returncode, 0, said.stderr)
+            self.assertTrue(words[0] == "line" or "--keep-homes" in said.stdout)

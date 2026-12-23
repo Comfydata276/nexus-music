@@ -48,7 +48,9 @@ BOARD = Path(os.environ.get("NEXUS_BOARD", CACHE / "briefs" / "nexus-build-bulle
 BUILD_TURN = Path(os.environ.get("NEXUS_BUILD_TURN", CACHE / "bin" / "build-turn"))
 KIT = Path(__file__).resolve().parent            # this checkout's walks/kit
 sys.path.insert(0, str(KIT))
-from image import Held, ImageLock              # noqa: E402 - beside this file
+import cores                                   # noqa: E402 - beside this file
+import homes                                   # noqa: E402
+from image import Held, ImageLock              # noqa: E402
 SLICE = os.environ.get("NEXUS_LINE_SLICE", "walks")
 PORTS = os.environ.get("NEXUS_LINE_PORTS", "7300")   # apart from any engineer's walk on 7200
 EMU_PORT = os.environ.get("NEXUS_LINE_EMU_PORT", "5576")
@@ -565,6 +567,12 @@ def main(argv=None):
             tidy([c for c in (win, phone) if c])
         except Exception as why:  # noqa: BLE001 - tidying never changes the result
             log(f"tidying failed: {why}")
+        for name, work in (("old cores", lambda places: cores.tidy_cores(ROOT / "work" / "phone", lambda: homes.gate_running(places), say=log)),
+                           ("the sweep", lambda places: homes.sweep(places, say=log))):
+            try:
+                work(homes.Places())
+            except Exception as why:  # noqa: BLE001 - nor do these
+                log(f"{name} failed: {type(why).__name__}: {why}")
         lock.close()
 
 

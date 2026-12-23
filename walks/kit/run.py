@@ -12,6 +12,7 @@ missing: every missing input is named at once, before anything starts); 5 if the
 it would use is held by another walk or container (one line names both)."""
 import argparse
 import os
+import shutil
 import signal
 import sys
 import time
@@ -27,8 +28,9 @@ from checks.recap import recap_checks
 from checks.deeds import deeds_checks
 from checks.car import car_checks
 from checks.backend import backend_checks
-from image import HELD, Held, ImageLock, emulator_cache
+from image import HELD, LOCK as IMAGE_LOCK, Held, ImageLock, emulator_cache
 import home
+import homes
 from config import PC_NAME, PEOPLE, Run
 from breaks import BREAKS, put_in, scoped, take_out_all
 from walk import Walk, page, until
@@ -51,6 +53,8 @@ def main(argv=None):
                         "tools/carprobe build, or NEXUS_CAR_PROBE)")
     parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
+    parser.add_argument("--keep-homes", action="store_true", help="stop everything at the end, but leave the PC's and the "
+                        "phone's homes for three days, to look at a failed walk or to walk again soon")
     parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
     parser.add_argument("--skip", default="", help="leave these checks of the set out (C8)")
     parser.add_argument("--repeat", type=int, default=1, help="run the chosen checks this many times (rows #2, #3...)")
@@ -173,6 +177,7 @@ def main(argv=None):
     finally:
         if args.keep:
             note.append("Left running (--keep): tear down with `walks/run --down`.")
+            say("walk: " + homes.end_of_walk(own_homes(run, use_phone), run.slice, homes.Places(), "left running (--keep)"))
         else:
             tear_down(w, run, use_phone, args)
         if lock is not None:
@@ -270,7 +275,9 @@ def bring_up(w, run, args, use_phone, out):
     if use_phone:
         from phone import Phone
         w.phone = Phone(run.slice)
-        if w.gate("emulator", lambda: emulator(args.phone_repo, run, "up")):
+        up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up"))
+        label_phone(run)
+        if up:
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
             if args.which in ("linking", "presses", "all", "car") and w.gates.get("pc") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
@@ -393,24 +400,49 @@ def emulator(phone_repo, run, what):
 def tear_down(w, run, use_phone, args):
     say("walk: tearing down")
     take_out_all(w, args)                       # a paused backend resumed, before it is removed
+    copied = []                                 # the apps' own records, before any home is deleted
     for step in (lambda: w.pc and w.pc.close(),
-                 lambda: keep_windows_logs(w),
+                 lambda: (keep_windows_logs(w), copied.append("PC")),
+                 lambda: (use_phone and keep_phone_logs(w), copied.append("phone")),
                  # NEXUS_KEEP_EMULATOR=1: a sequence of runs keeps its one emulator (and its
                  # slot) from run to run; the caller stops it (walks/emulator down) at the end.
                  lambda: use_phone and not os.environ.get("NEXUS_KEEP_EMULATOR") and emulator(args.phone_repo, run, "down"),
                  lambda: rig.down(run, say=lambda *_: None),
-                 lambda: clear(run)):
+                 lambda: shutil.rmtree(run.controls, ignore_errors=True),
+                 lambda: say("walk: " + end_homes(run, use_phone, args, copied))):
         try:
             step()
         except Exception as error:  # noqa: BLE001 - tear down the rest whatever one did
             say(f"walk: tear-down step failed: {error}")
 
 
+def own_homes(run, use_phone):
+    """This walk's own homes: its Windows copy's, and the phone it started."""
+    return [("PC", run.homes)] + ([("phone", homes.phone_home(emulator_cache(run)))] if use_phone else [])
+
+
+def label_phone(run):
+    """The phone's home labelled, once it has started: from then on it's this walk's to delete. (Not where
+    phones are kept for everybody, the nightly's own among them: `homes.allowed`.)"""
+    cache = emulator_cache(run)
+    homes.write_label(homes.phone_home(cache), "phone", run.slice, run.homes.name, [f"nexus-emu-{run.slice}-phone"],
+                      Path(os.path.abspath(cache)) / IMAGE_LOCK, homes.Places())
+
+
+def end_homes(run, use_phone, args, copied):
+    """The homes deleted, or left with the reason, in one line."""
+    keep = "kept (--keep-homes)" if args.keep_homes else "" if len(copied) == 2 else "an app's records could not be copied out"
+    if keep or not os.environ.get("NEXUS_KEEP_EMULATOR"):
+        return homes.end_of_walk(own_homes(run, use_phone), run.slice, homes.Places(), keep)
+    # One phone for several walks in a row: it goes with the last, or with its label's time.
+    said = homes.end_of_walk(own_homes(run, False), run.slice, homes.Places())
+    return said + ("; the phone stays for the next walk (NEXUS_KEEP_EMULATOR)" if use_phone else "")
+
+
 def keep_windows_logs(w):
     """Windows' own records (its diagnostics record, crash log and Wine's output) into the
     evidence before its home is deleted: what to read when a check or a gate says something
     went wrong inside the app."""
-    import shutil
     if not w.pc:
         return
     into = w.out / "evidence" / "windows"
@@ -421,11 +453,14 @@ def keep_windows_logs(w):
             shutil.copy2(path, into / path.name)
 
 
-def clear(run):
-    """Controls removed, and this run's own Windows home deleted (never another run's: home.py)."""
-    import shutil
-    shutil.rmtree(run.controls, ignore_errors=True)
-    home.remove_own(run)
+def keep_phone_logs(w):
+    """The phone's own log and its list of crashes, before the emulator stops and its home goes."""
+    if not w.phone or w.gates.get("emulator", "not up") is not None:
+        return
+    into = w.out / "evidence" / "phone"
+    into.mkdir(parents=True, exist_ok=True)
+    for name, words in (("logcat.txt", ("logcat", "-d", "-t", "20000")), ("crashes.txt", ("logcat", "-b", "crash", "-d"))):
+        (into / name).write_bytes(w.phone.adb(*words))
 
 
 def say(line):
@@ -446,7 +481,11 @@ if __name__ == "__main__":
         repo = os.environ.get("NEXUS_PHONE_REPO")
         if repo and (Path(repo) / "walks" / "emulator").exists():
             emulator(Path(repo), r, "down")
-        clear(r)
+        shutil.rmtree(r.controls, ignore_errors=True)
         home.remove_slice(r)
+        say("walk: " + homes.end_of_walk([("phone", homes.phone_home(emulator_cache(r)))], r.slice, homes.Places()))
+        sys.exit(0)
+    if sys.argv[1:] in (["--sweep"], ["--sweep", "--dry-run"]):
+        homes.sweep(homes.Places(), dry=len(sys.argv) > 2)
         sys.exit(0)
     sys.exit(main())

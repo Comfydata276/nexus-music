@@ -7,6 +7,8 @@ It replaces the per-experiment copies (X13 to X16) that each walk used to make a
 ```
 walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
+walks/run --sweep [--dry-run]   # delete the homes whose time is over (or only list them)
+walks/homes make|delete|list    # the same for the homes of a script of your own
 walks/line [--windows <commit>] [--phone <commit>] [--set everything|...]   # build both heads, run every set
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
 ```
@@ -35,7 +37,9 @@ GitHub's API are all stand-ins or refusals on 127.0.0.1, under made-up names
    (PASS, FAIL or NOT RUN, one line of what was seen, its evidence folder), a summary line, the
    times of bring-up, checks and tear-down, and which readiness gates were reached.
 6. **Tear-down**, also after a failure, Ctrl+C, SIGTERM or SIGHUP: the Windows container, the
-   emulator, the units, the containers, the volumes, the Wine copy and the controls.
+   emulator, the units, the containers, the volumes, the controls, and the walk's own homes
+   (the Wine copy and the phone; see "Homes"). The last line says `homes deleted: ...` or
+   `homes LEFT: ...` with the reason: copy it into the hand-in.
 
 Exit status: 0 every check passed (a RECORD row, which only writes down what happened, is no
 failure); 1 any failed or could not run; 2 wrong command; 3 could not start (two emulators
@@ -64,6 +68,7 @@ and starts nothing.
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
+| `--keep-homes` | stop everything, but leave the PC's and the phone's homes for three days: to look at a failed walk, or to walk again soon. Never automatic |
 | `--only <ids>` | only these checks of the set, in its order (`--only L13,L14,L15,L16`) |
 | `--skip <ids>` | leave these checks of the set out (`--skip C8`) |
 | `--repeat <n>` | the chosen checks n times over (rows `L16#2`, `L16#3`, ...) |
@@ -263,8 +268,38 @@ tear-down only; `walks/run --down` removes only its own slice's. A run holds its
 same slice stops at once (exit 5), naming the first. Runs of different slices on one walks folder
 never touch each other's homes. (Until 7 Dec every slice's home was `<walks dir>/homes/pc` and
 every tear-down deleted `homes/`: two slices walking at once wiped each other's profile. Kits
-older than this still do that to `homes/`, which this kit no longer uses.) The template Wine home
-in `<walks dir>/cache` is shared, and made by one run at a time.
+older than this still do that to `homes/`, which this kit no longer uses.)
+
+**Homes: how long they stay.** A Windows home is 0.7 GB and a phone 1.2 to 1.9, so a walk ends by
+deleting its own, after the apps' records are copied into its evidence (`evidence/windows`,
+`evidence/phone`). If those can't be copied, the homes stay and the last line says so.
+- Each home has a label inside (`.nexus-home.json`): slice, run, containers, and **until when it may
+  stay, three days after its last start**. `--keep` and `--keep-homes` leave homes until then.
+- `NEXUS_KEEP_EMULATOR=1` leaves the phone for the next walk; it goes with the last, run without it.
+- The phone of `NEXUS_ANDROID_CACHE` is deleted at the end **even if it was there before the walk**.
+  Use `--keep-homes` for one you have prepared.
+- Only `home/.android/avd/nexus-phone.avd` in that folder goes. Its `shots`, `logs` and `sdk` (a link
+  to the shared SDK) stay. The nightly's own phone and the machine's shared ones are never deleted.
+- While a gate runs a phone is left to the sweep: a large delete slows the gate's timed tests.
+- **The sweep** runs at the end of the nightly walk, and by hand. It deletes a home only if all seven
+  are true: a readable label that is this home's; its time over; a real folder in a walks folder the kit
+  knows; its slice's lock free; no container, running or stopped, using it; nothing of it on the
+  resource manager's protect list (a list that can't be read means nothing goes); no gate running. It
+  never stops a container or a process. Homes from before 23 Dec 2026 have no label and are never swept.
+- A script of your own: `NEXUS_SLICE=<slice> walks/homes make <folder>`, then `walks/homes delete
+  <folder>`. The folder goes whole, so keep results beside it, not in it.
+- Never keep a home as evidence: copy the pictures, logs and records out.
+
+**One starting copy for the machine.** The template Wine home is in `~/.cache/nexus-walk-shared/`
+(`NEXUS_WALK_SHARED` changes it), made by one run at a time, copied by any number at once, never
+started or written to. The two newest are kept. (Older kits have one in each `<walks dir>/cache`: not
+used any more, and not removed by the kit.)
+
+**Old cores.** At its end the nightly keeps, in its own phone build (`<line dir>/work/phone`), the two
+newest folders of `nexus-core` and of `nexus-core-android` for each kind of machine, and the last built.
+If the last built can't be told, all stay.
+
+The tests of all this: `python3 -I -m unittest discover -s walks/tests` (seconds; made-up folders only).
 
 Two Windows copies busy at once (another walk's, or an emulator working beside it) make Wine's
 large-answer stall likelier: twice on 7 Dec, in about a dozen starts, a copy never took in the
@@ -304,6 +339,8 @@ walks/kit/
   checks/car.py            C1-C8 (the car, through the phone repository's car probe)
   image.py                 who holds an emulator image (the lock and the containers using it)
   home.py                  each run's own Windows home, and its slice's lock
+  homes.py                 labels on homes, who may delete one, the sweep, walks/homes
+  cores.py                 old copies of the shared core in the nightly's phone build
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
@@ -336,7 +373,7 @@ repository's `walks/`; the car probe in its `tools/carprobe`.
   on demand: L16 must then say NOT RUN (rig); `walks/faults` case 8 checks that.
 - **A new Wine home saves its registry only 30 to 40 s after its first start.** The kit makes a
   template home once per Wine image (`wineboot -i`, then `wineserver -w`, then checks the
-  registry is written) under `<walks dir>/cache/`, and copies it for every run.
+  registry is written) under `~/.cache/nexus-walk-shared/`, and copies it for every run.
 
 - **The window now and then sits 30 px lower than where Wine put it.** Every position the kit
   clicks assumes (4,30), so the driver moves it back before each screen read (and says so).

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# A walk's homes: make a labelled one, delete it, list them, sweep. See walks/README.md, "Homes".
+exec python3 "$(cd "$(dirname "$0")" && pwd)/kit/homes.py" "$@"
