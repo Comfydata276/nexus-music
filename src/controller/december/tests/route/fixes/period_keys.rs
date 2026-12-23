@@ -3,6 +3,7 @@
 //! chooses. The page's own keys, the queue's and the charts' are as they were.
 use super::*;
 use nexus_core::nexus::events::habits::{HabitBar, HabitChart};
+use slint::platform::WindowEvent;
 use slint::private_unstable_api::re_exports::AccessibleStringProperty;
 
 const PERIODS: [&str; 4] = crate::pages::STATS_PERIODS;
@@ -230,6 +231,41 @@ fn period_keys_an_empty_period_is_not_a_trap_and_f6_still_changes_lists() {
         assert!(!app.get_keys_in_queue());
         assert_eq!(page.period(), 0);
         page.nothing_else_happened();
+    }
+}
+
+/// Another program in front for a while, and back: the mark is where it was, and Left and Right go
+/// on from it. The last year is the hard one: with the chosen year back in sight it is out of it,
+/// and Slint takes the keyboard from what is out of sight at the next key, or as one is let go (the
+/// Alt of Alt+Tab).
+#[test]
+fn period_keys_another_program_and_back_leaves_the_mark_where_it_was() {
+    let _loop = test_loop::take();
+    let years = YEARS.map(|(name, _)| name);
+    for size in SIZES {
+        for (period, names, last) in [(0, &PERIODS[..], 2), (3, &years[..], 7)] {
+            let page = page(period, true, size);
+            page.tab_to(names, size.2);
+            for _ in 0..last { page.win.key(Key::RightArrow); }
+            assert_eq!(page.mark(names, size.2).as_deref(), Some(names[last]));
+            let window = page.win.ctl.ui.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: Key::Alt.into() });
+            window.dispatch_event(WindowEvent::WindowActiveChanged(false));
+            page.win.settle();
+            window.dispatch_event(WindowEvent::KeyReleased { text: Key::Alt.into() });
+            page.win.settle();
+            window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+            page.win.settle();
+            assert_eq!(page.mark(names, size.2).as_deref(), Some(names[last]), "{size:?}: {:?} has the keyboard", page.focused());
+            page.win.key(Key::LeftArrow);
+            // (By name: under the row's left fade the ring is drawn half as light, and `mark` misses it.)
+            assert_eq!(page.focused().map(|(name, _)| name).as_deref(), Some(names[last - 1]));
+            page.win.key(Key::Tab);
+            assert!(page.on_chart());
+            page.win.key(Key::Backtab);
+            assert_eq!(page.mark(names, size.2).as_deref(), Some(names[0]), "left without choosing");
+            page.nothing_else_happened();
+        }
     }
 }
 
