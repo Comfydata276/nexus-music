@@ -67,7 +67,9 @@ class Copy(Windows):
         where = ("import", "-window", "root", "-crop", f"{w}x{h}+{x}+{y}", "+repage")
         if shot:
             shot.write_bytes(self.cmd(*where, "png:-", check=False).stdout)
-        return self.cmd(*where, "-depth", "8", "rgb:-", check=False).stdout
+        pixels = self.cmd(*where, "-depth", "8", "rgb:-", check=False).stdout
+        assert len(pixels) == w * h * 3, f"Connect at {width}x{height} was not captured: {len(pixels)} bytes, not {w * h * 3}"
+        return pixels
 
 
 def why_varies(what):
