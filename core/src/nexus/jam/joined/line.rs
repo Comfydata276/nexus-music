@@ -1,7 +1,7 @@
 //! Joining, the line and its way back, being out of sight, and every way out.
 
 use super::shown::{End, Stage, Stands};
-use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, OneLine, PLAY_AGE, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, Wrong, words};
+use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, LOADS, OneLine, PLAY_AGE, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, Wrong, words};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::form::Nothing;
 use crate::nexus::jam::guest::{self, Closing, FromGuest, No, State, ToGuest, View, Welcome, Why};
@@ -437,6 +437,8 @@ impl Joined {
         if told.state != State::Radio {
             jam.silenced = false;
         }
+        jam.loading = jam.loads(&told, self.now);
+        jam.hushed &= !told.now.as_ref().is_some_and(|now| now.sounding);
         (jam.seen, jam.since, jam.view) = (Some(told.n), self.now, Some(told));
         // In begins with something to show, and with what guests may do known.
         if self.stage == Stage::Joining {
@@ -578,6 +580,22 @@ impl Joined {
         }
         self.tries = 0;
         self.come_back(true);
+    }
+}
+
+impl InJam {
+    /// Until when what `told` shows as silent counts as playing: the host says a song is silent
+    /// until its player has it, and that is no pause if the one before it played.
+    fn loads(&self, told: &View, now: Time) -> Option<Time> {
+        let song = told.now.as_ref().filter(|song| !song.sounding)?;
+        // (What came while the line was gone is not known.)
+        let was = self.view.as_ref().filter(|_| self.seen.is_some())?.now.as_ref()?;
+        let played = was.sounding && !self.hushed;
+        // One that is played over again keeps its number, and is at its beginning.
+        if song.song != was.song || played && song.position_ms == 0 {
+            return (played || self.loading.is_some()).then_some(now + LOADS);
+        }
+        self.loading.filter(|_| song.position_ms == 0)
     }
 }
 

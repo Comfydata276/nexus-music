@@ -59,6 +59,9 @@ const SLOW_START: Time = 2_000;
 const CLEAR_AGE: Time = 30_000;
 /// And a Play now for the moment it was tapped in.
 const PLAY_AGE: Time = 30_000;
+/// A song that comes silent after one that played is being loaded by the host's player, and is no
+/// pause, for so long at most.
+const LOADS: Time = 5_000;
 const READ_EVERY: Time = 1_100;
 /// Searches and changes are numbered apart, from one each, and a refusal names only the number.
 /// The server asks of a search's that it rises: so they begin where no change's will come.
@@ -193,6 +196,10 @@ struct InJam {
     art: Option<(SongId, Arc<[u8]>)>,
     /// What the last answered Play or Pause left a station at.
     silenced: bool,
+    /// The last answered press of a guest was Pause, and no state has said since that the song sounds.
+    hushed: bool,
+    /// The song shown is silent because it is still being loaded: until then it counts as playing.
+    loading: Option<Time>,
 
     sending: VecDeque<Said>,
     /// The next frame goes no sooner.
@@ -225,6 +232,7 @@ enum Timer {
     Ask,
     Unanswered,
     Message,
+    Loading,
 }
 
 impl Joined {
@@ -348,6 +356,7 @@ impl Joined {
         let single = [
             (self.leaving.iter().map(|(_, at)| *at).min(), Timer::Goodbye), (self.later, Timer::Later), (self.clock(), Timer::Clock), (self.hiding, Timer::Hiding), (flush, Timer::Flush),
             (jam.reading, Timer::Read), (find.later, Timer::Ask), (unanswered, Timer::Unanswered), (self.message_until.filter(|_| !self.hidden), Timer::Message),
+            (jam.loading, Timer::Loading),
         ];
         single.into_iter().filter_map(|(at, timer)| Some((at?, timer))).chain(jobs).min_by_key(|(at, _)| *at)
     }
@@ -374,6 +383,7 @@ impl Joined {
             Timer::Ask => self.find(),
             Timer::Unanswered => self.slower(),
             Timer::Message => self.say_nothing(),
+            Timer::Loading => self.jam.loading = None,
         }
     }
 

@@ -702,6 +702,10 @@ impl Joined {
                 if let (Act::Play(OnSong { song: None }) | Act::Pause(OnSong { song: None }), Outcome::Done) = (act, outcome) {
                     self.jam.silenced = matches!(act, Act::Pause(_));
                 }
+                if let (Act::Play(OnSong { song: Some(_) }) | Act::Pause(OnSong { song: Some(_) }), Outcome::Done) = (act, outcome) {
+                    self.jam.hushed = matches!(act, Act::Pause(_));
+                    self.jam.loading = self.jam.loading.filter(|_| !self.jam.hushed);
+                }
                 match outcome {
                     Outcome::Already if matches!(act, Act::Skip(_)) => self.say(words::SKIPPED),
                     Outcome::Cleared if self.jam.seen <= job.seen => self.jam.cleared = true,

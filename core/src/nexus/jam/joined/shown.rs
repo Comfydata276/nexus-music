@@ -230,7 +230,8 @@ pub enum Can {
 pub struct Controls {
     /// The one Play / Pause button. A Play is [`Press::Play`] and a Pause [`Press::Pause`].
     pub play_pause: Can,
-    /// Which of the two the button is: true, Pause. During a station the server does not say
+    /// Which of the two the button is: true, Pause. A song the host's player is still loading,
+    /// after one that played, is not paused. During a station the server does not say
     /// whether it sounds, so that this is what the last answered press left it at; at first, Pause.
     pub sounding: bool,
     pub skip: Can,

@@ -101,7 +101,7 @@ impl Joined {
         let room = self.kept().is_none();
         Controls {
             play_pause: if begins { self.can(Need::Steering) } else { Can::Grey },
-            sounding: song.map_or(is(State::Radio) && !self.jam.silenced, |now| now.sounding),
+            sounding: song.map_or(is(State::Radio) && !self.jam.silenced, |now| now.sounding || self.jam.loading.is_some()),
             skip: on_a_song,
             back: on_a_song,
             // There to be seen, where the host chooses.
