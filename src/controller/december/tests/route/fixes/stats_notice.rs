@@ -1,6 +1,7 @@
 //! "Your stats": the line that says a look has failed comes and goes with the page standing still
 //! (WIN-FIX4): at the top and further down, at both sizes.
 use super::*;
+use slint::private_unstable_api::re_exports::{Item, Orientation};
 use nexus_core::nexus::events::stats::{UNREACHABLE, partial};
 
 const FIGURE: &str = "Figure 1";
@@ -66,7 +67,7 @@ fn a_failed_looks_line_is_whole_between_the_title_and_the_figures() {
             let window = WindowInner::from_pub(win.ctl.ui.window());
             let item = item_with(&window.window_item_rc().unwrap(), notice).expect("drawn");
             let words = item.downcast::<ComplexText>().expect("it wraps");
-            let tall = words.as_pin_ref().layout_info(slint::private_unstable_api::re_exports::Orientation::Vertical, line.width(), &window.window_adapter(), &item);
+            let tall = words.as_pin_ref().layout_info(Orientation::Vertical, line.width(), &window.window_adapter(), &item);
             assert!(line.height() + 0.5 >= tall.preferred.max(tall.min), "{width}: cut off, {line:?} for {}", tall.preferred);
         }
     }

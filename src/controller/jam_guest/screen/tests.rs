@@ -826,6 +826,8 @@ fn gone_while_another_program_was_in_front_the_window_has_the_keyboard() {
             screens.settle();
             assert!(!screens.panel().get_has_keys());
             let before = own(ctl);
+            // (As the window has every key: `Screens::key` goes past that.)
+            crate::keyboard::key_comes(&ctl.ui);
             screens.key(" ");
             if ends {
                 assert_ne!(own(ctl), before, "Space is not the own player's again");
