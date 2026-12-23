@@ -174,7 +174,7 @@ class TwoBuilds(Check):
 
     def compared(self, new, old):
         """The walk's verdict on two builds that said these."""
-        one = lambda said: dict(seen=[], asked=Counter({"GET /a": 1}), headers=Counter({"names": 1}), said=Counter(said),
+        one = lambda said: dict(seen=[], asked=Counter({"GET /a": 1, "GET /rest/ping": said.get("up heartbeat", 1)}), headers=Counter({"names": 1}), said=Counter(said),
                                 words=Counter({words: 1 for words in said}), panels={(820, 560): b"a", (1143, 746): b"b"})
         both = iter((one(new), one(old)))
         with mock.patch.object(without, "one", lambda *_: next(both)), mock.patch.object(sys, "argv", ["without.py", "--windows", "a", "--against", "b"]), \
@@ -185,6 +185,7 @@ class TwoBuilds(Check):
         good, printed = self.compared({"down heartbeat": 6, "up heartbeat": 3}, {"down heartbeat": 5, "up heartbeat": 4})
         self.assertEqual(good, 0, printed)
         self.assertIn("6 times and 5", printed)
+        self.assertIn("3 times and 4, as", next(line for line in printed.splitlines() if "/rest/ping" in line))
 
     def test_none_in_one_of_them_is(self):
         self.assertEqual(self.compared({"down heartbeat": 6}, {"down heartbeat": 5, "up heartbeat": 1})[0], 1)
