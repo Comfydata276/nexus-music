@@ -553,6 +553,7 @@ class HistoryApp(App):
         super().__init__(test, folder)
         self.started, self.lost = False, {"every press lost": 999, "a press lost": 1}.get(wrong, 0)
         self.wrong, self.tab, self.page, self.asks, self.song_on, self.since, self.next_up, self.logged = wrong, "Queue", "Home", "", None, 0, [], True
+        self.due = None   # (when a delete that is under way is done)
         self.config = self.home / "profile" / "config"
         self.config.mkdir(parents=True)
         self.recent, self.log = self.config / "history-nexus-1-aa.json", self.config / "plays-1-aa.log"
@@ -566,6 +567,8 @@ class HistoryApp(App):
         self.recent.write_text(json.dumps([{"song": {"id": f"id of {title}", "title": title}}, *json.loads(self.recent.read_text())]))
 
     def time_passes(self):
+        if self.due and self.test.now >= self.due and self.asks.startswith("Confirm"):
+            self.keyed("Return")
         if self.song_on and not self.logged and self.test.now - self.since > 240 and self.wrong != "logs nothing":
             self.logged = True
             with open(self.log, "a") as file:
@@ -590,6 +593,8 @@ class HistoryApp(App):
             self.plays(self.next_up.pop(0))
         elif keys == "ctrl+comma":
             self.page = "Settings"
+        elif keys == "Return" and self.asks.startswith("Confirm") and self.wrong == "slow to delete" and not self.due:
+            self.due = self.test.now + 12
         elif keys == "Return" and self.asks:
             self.asks = {"Delete your listening history?": "Confirm your password"}.get(self.asks, "Your listening history was deleted.")
             if self.asks.startswith("Your"):
@@ -686,6 +691,10 @@ class DeletedInHand(Check):
 
     def test_nor_is_the_queue_read_for_it_a_fault_of_the_app(self):
         self.fails_as(deeds.NotRun, "every press lost", "Recently played", "Now playing")
+
+    def test_a_delete_that_takes_a_while_is_waited_for(self):
+        """(Its question stays till then, "Deleting…": taken for closed on the rig, 23 Dec, as it was not read.)"""
+        self.assertIn("the app: done 1", self.walk("slow to delete"))
 
     def test_a_press_lost_once_is_made_again(self):
         seen = self.walk("a press lost")
