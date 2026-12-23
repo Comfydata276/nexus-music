@@ -766,7 +766,11 @@ impl Controller {
         }
         let index = crate::search::current();
         let client = matches!(purpose, Find::Add).then(|| self.client()).flatten();
+        #[cfg(test)]
+        let on_line = TEST_LINE_PEER.get();
         self.api_pool.spawn(move || {
+            #[cfg(test)]
+            TEST_LINE_PEER.set(on_line);
             let unique: HashSet<_> = ids.iter().map(String::as_str).collect();
             let mut found: HashMap<String, Song> = index.as_ref().into_iter()
                 .flat_map(|index| index.library.songs.iter())
@@ -4775,6 +4779,235 @@ mod tests {
             }
             *ctl.mini.borrow_mut() = None;
         });
+    }
+
+    /// WIN-FIX2 B: this PC and the phone, with a music server that knows `there`; what it was
+    /// asked for is kept. This PC's own copy of the library has `copy`.
+    struct Missing { server: String, asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> }
+
+    impl Missing {
+        fn new(copy: &[&str], there: &[&str]) -> Self {
+            use crate::subsonic::fake;
+            let songs = copy.iter().map(|id| Song { id: (*id).into(), title: format!("Copy {id}"), ..Default::default() }).collect();
+            crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+            let there: Vec<String> = there.iter().map(|id| (*id).to_owned()).collect();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            let server = fake::server(move |target, _, stream| {
+                let Some(query) = target.strip_prefix("/rest/getSong?") else { return };
+                let id = query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap().to_owned();
+                let known = there.contains(&id);
+                seen.lock().unwrap().push(id.clone());
+                if id == "never" {
+                    std::thread::sleep(std::time::Duration::from_secs(9));
+                } else if known {
+                    fake::ok(stream, &format!(r#""song":{{"id":"{id}","title":"Server {id}"}}"#));
+                } else {
+                    use std::io::Write;
+                    let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":70,"message":"none"}}}"#;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                }
+            });
+            Self { server, asked }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            let mut asked = self.asked.lock().unwrap().clone();
+            asked.sort();
+            asked
+        }
+    }
+
+    impl Drop for Missing {
+        fn drop(&mut self) {
+            crate::search::set_current(None);
+            TEST_LINE_PEER.set(None);
+        }
+    }
+
+    /// A window whose lookups come back to it, with a song playing before.
+    fn with_lookup_window(events: &crate::controller::test_loop::Loop, missing: &Missing, run: impl FnOnce(&Rc<Controller>, &dyn Fn())) {
+        let dir = std::env::temp_dir().join(format!("nexus-lookup-{}", fastrand::u64(..)));
+        let ui = ui::MainWindow::new().unwrap();
+        ui.show().unwrap();
+        ui.global::<ui::App>().set_signed_in(true);
+        let mut ctl = Controller::assemble(ui, config::Paths::in_dir(&dir), None);
+        ctl.link.device = Some(LinkDevice::new(LiveDevice::one_host(Here::Pc, 1)));
+        let ctl = Rc::new(ctl);
+        ctl.install_test_window();
+        ctl.set_test_client(crate::subsonic::Client::new(&missing.server, "fixture", "fixture"));
+        ctl.replace_queue(vec![Song { id: "before".into(), ..Default::default() }], 0, 0.0);
+        // The lookup is out: what it posts is run until it has come back.
+        let settled = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while ctl.link.lookup.get() {
+                events.jobs.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("the lookup's answer")();
+            }
+        };
+        run(&ctl, &settled);
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn queue_ids(ctl: &Rc<Controller>) -> (Vec<String>, usize) {
+        let pb = ctl.playback.borrow();
+        (pb.order.iter().map(|&at| pb.queue[at].id.clone()).collect(), pb.cursor)
+    }
+
+    /// The phone's ask, as this PC's line gives it; what core does of it is done.
+    fn phone_asks(rig: &C50Window<'_>, number: u64, body: serde_json::Value) -> Vec<LiveEffect> {
+        use nexus_core::nexus::line;
+        let ask = line::ToPeer { to: rig.own.place, nonce: Nonce::from_bytes([number as u8 + 40; 16]), kind: line::PeerKind::Ask,
+            number: nexus_core::nexus::account::RequestId::new(number), payload: line::Payload::read(body.to_string().as_bytes()).unwrap() };
+        rig.ctl.link_with(&Songs::default(), |device, turn|
+            device.receive(MarkedPeer::at_ingress(rig.peer.line, ask.forward(&rig.host)), turn)).unwrap()
+    }
+
+    /// A song tapped on the phone with this PC the host (`play_this`), or the phone's queue
+    /// handed over to it (`adopt`, the phone the host).
+    fn sent_from_the_phone(ctl: &Rc<Controller>, what: &str, songs: &[&str], index: usize, settled: &dyn Fn()) {
+        use nexus_core::nexus::line;
+        let rig = C50Window::named(ctl, true, "Pocket");
+        TEST_LINE_PEER.set(Some(rig.peer));
+        let now = crate::nexus::link_now_ms();
+        if what == "play_this" {
+            rig.device.borrow_mut().host_heard(Heard::Word { line: rig.peer.line, word: line::Word {
+                n: 2, device: Some(rig.own.device), act: Act::new(2), away: false, car: false, seen: 0,
+            } }, now);
+        }
+        let speaks = rig.device.borrow().speaks_now();
+        let state = phone_asks(&rig, 1, serde_json::json!({"t": "look", "want": "brief", "speaks": speaks})).into_iter().find_map(|effect| match effect {
+            LiveEffect::Send { peer, .. } => serde_json::from_slice::<serde_json::Value>(peer.payload.bytes()).ok(),
+            _ => None,
+        }).expect("this PC's state");
+        let effects = phone_asks(&rig, 2, serde_json::json!({
+            "t": "do", "do": what, "speaks": speaks, "at": state["at"], "queue_number": state["queue_number"],
+            "with": {"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening"},
+        }));
+        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Work { .. })), "{what} was not taken: {effects:?}");
+        ctl.link_effects(effects);
+        settled();
+    }
+
+    /// "Play here" on this PC, the phone the host with `songs`.
+    fn played_here(ctl: &Rc<Controller>, songs: &[&str], settled: &dyn Fn()) {
+        let rig = C50Window::named(ctl, true, "Pocket");
+        TEST_LINE_PEER.set(Some(rig.peer));
+        use nexus_core::nexus::line;
+        let sent = |effects: Vec<LiveEffect>| effects.into_iter()
+            .find_map(|effect| match effect { LiveEffect::Send { peer, .. } => Some(peer), _ => None });
+        let answered = |ask: line::ToPeer, state: serde_json::Value| {
+            let reply = line::ToPeer { to: rig.own.place, nonce: ask.nonce, kind: line::PeerKind::Answer, number: ask.number,
+                payload: line::Payload::read(state.to_string().as_bytes()).unwrap() };
+            ctl.link_with(&Songs::default(), |device, turn|
+                device.receive(MarkedPeer::at_ingress(rig.peer.line, reply.forward(&rig.host)), turn)).unwrap()
+        };
+        // The press waits for a full look at the phone, and then asks for its queue.
+        let pressed = ctl.link_with(&Songs::default(), |device, turn|
+            device.play_here_with_bounded_wait(Nonce::from_bytes([60; 16]), turn)).unwrap();
+        assert!(sent(pressed).is_none());
+        let look = ctl.link_with(&Songs::default(), |device, turn|
+            device.ask(rig.peer, LiveAsk::Look(Want::Full), Nonce::from_bytes([61; 16]), turn)).unwrap().unwrap();
+        let mut state = rig.state(4, true);
+        state["full"] = serde_json::json!({
+            "now": {"id": songs[0], "title": "North Arcade", "artist": "Pine Atlas", "duration": 230},
+            "position": 0, "queue": [], "more": 0, "context": "Evening", "shuffle": false, "repeat": 0, "volume": 0.75
+        });
+        let ask = sent(answered(sent(vec![look]).unwrap(), state)).expect("the queue asked for");
+        let mut state = rig.state(4, true);
+        state["queue"] = serde_json::json!({"songs": songs, "queued": 0, "position": 0, "context": "Evening", "more": 0});
+        let effects = answered(ask, state);
+        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::LoadPull { .. })), "no queue came: {effects:?}");
+        ctl.link_effects(effects);
+        settled();
+    }
+
+    fn sent(ctl: &Rc<Controller>, how: &str, songs: &[&str], index: usize, settled: &dyn Fn()) {
+        if how == "Play here" { played_here(ctl, songs, settled) } else { sent_from_the_phone(ctl, how, songs, index, settled) }
+    }
+
+    /// X16: a song the server has and this PC's copy does not have yet plays all the same, in
+    /// its place, and only it is asked for.
+    fn a_song_missing_from_the_copy_plays(events: &crate::controller::test_loop::Loop, how: &str) {
+        let missing = Missing::new(&["one", "three"], &["one", "two", "three"]);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            let index = if how == "Play here" { 0 } else { 1 };
+            let songs: &[&str] = if index == 0 { &["two", "three"] } else { &["one", "two", "three"] };
+            sent(ctl, how, songs, index, settled);
+            assert_eq!(queue_ids(ctl), (songs.iter().map(|id| (*id).to_owned()).collect(), index), "{how}");
+            assert_eq!(ctl.playback.borrow().current().unwrap().title, "Server two", "{how}");
+        });
+        assert_eq!(missing.asked(), ["two"], "{how}");
+    }
+
+    fn songs_all_in_the_copy_ask_for_nothing(events: &crate::controller::test_loop::Loop, how: &str) {
+        let missing = Missing::new(&["one", "two"], &["one", "two"]);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            sent(ctl, how, &["one", "two"], 0, settled);
+            assert_eq!(queue_ids(ctl), (vec!["one".into(), "two".into()], 0), "{how}");
+        });
+        assert_eq!(missing.asked(), Vec::<String>::new(), "{how}");
+    }
+
+    fn songs_nobody_has_are_refused(events: &crate::controller::test_loop::Loop, how: &str) {
+        let missing = Missing::new(&["one"], &["one"]);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            sent(ctl, how, &["gone", "lost"], 0, settled);
+            assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}");
+        });
+    }
+
+    /// More missing than are asked for one by one (no copy at all): as before, and no request.
+    fn too_many_missing_are_not_asked_for(events: &crate::controller::test_loop::Loop, how: &str) {
+        let ids: Vec<String> = (0..150).map(|n| format!("s{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let missing = Missing::new(&[], &ids);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            sent(ctl, how, &ids, 0, settled);
+            assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}");
+        });
+        assert_eq!(missing.asked(), Vec::<String>::new(), "{how}");
+    }
+
+    /// A server that doesn't answer: what the copy has plays, inside the 10 s "Play here" has.
+    fn a_server_that_says_nothing_is_not_waited_for(events: &crate::controller::test_loop::Loop, how: &str) {
+        let missing = Missing::new(&["one"], &[]);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            let began = std::time::Instant::now();
+            sent(ctl, how, &["one", "never"], 0, settled);
+            assert_eq!(queue_ids(ctl), (vec!["one".into()], 0), "{how}");
+            assert!(began.elapsed() < std::time::Duration::from_secs(8), "{how}: {:?}", began.elapsed());
+        });
+    }
+
+    #[test]
+    fn x16_a_server_that_says_nothing_is_not_waited_for() {
+        a_server_that_says_nothing_is_not_waited_for(&crate::controller::test_loop::take(), "Play here");
+    }
+    #[test]
+    fn x16_a_song_tapped_on_the_phone_plays_though_the_copy_lacks_it() { a_song_missing_from_the_copy_plays(&crate::controller::test_loop::take(), "play_this"); }
+    #[test]
+    fn x16_a_queue_handed_over_plays_though_the_copy_lacks_a_song() { a_song_missing_from_the_copy_plays(&crate::controller::test_loop::take(), "adopt"); }
+    #[test]
+    fn x16_play_here_plays_though_the_copy_lacks_a_song() { a_song_missing_from_the_copy_plays(&crate::controller::test_loop::take(), "Play here"); }
+
+    #[test]
+    fn x16_nothing_is_asked_for_when_the_copy_has_every_song() {
+        let events = crate::controller::test_loop::take();
+        for how in ["play_this", "adopt", "Play here"] { songs_all_in_the_copy_ask_for_nothing(&events, how); }
+    }
+
+    #[test]
+    fn x16_songs_the_server_lacks_too_are_refused_as_before() {
+        let events = crate::controller::test_loop::take();
+        for how in ["play_this", "adopt", "Play here"] { songs_nobody_has_are_refused(&events, how); }
+    }
+
+    #[test]
+    fn x16_a_list_with_too_many_missing_is_refused_as_before_and_asks_for_none() {
+        let events = crate::controller::test_loop::take();
+        for how in ["play_this", "adopt", "Play here"] { too_many_missing_are_not_asked_for(&events, how); }
     }
 
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
