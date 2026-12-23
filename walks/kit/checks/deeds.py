@@ -518,25 +518,33 @@ def deeds_checks(w):
                         pass
             return found
 
+        presses = []
+
+        def opened():
+            return f"; Recently played open after {', '.join(map(str, presses))} presses of its tab"
+
         def recently_played(titles):
             """Recently played opened, and which of `titles` it shows. None of them is an answer only where
             the app itself says that it is empty (`ui/chrome.slint`), and the Queue is not taken for it: a
             press can be lost, and the two tabs' names are there whichever is open. (Its words are faint: the
-            panel's reader sees them, `words` never does.)"""
+            panel's reader sees them, `words` never does.) How many presses it took is told: a person would
+            notice one that does nothing."""
             empty, queue = "Songs you play show up here", ("Now playing", "Next from", "Nothing is playing")
             place = (839, 66 + pc.dy, 308, 614)
-            end, read = time.monotonic() + 12, []
+            end, read, pressed = time.monotonic() + 12, [], 0
             while time.monotonic() < end:
                 tab = until(lambda: pc.words("Recently played", box=PANEL), 8, 0.5)
                 if not tab:
                     raise NotRun("Recently played's tab was not read, so nothing can be said of what it shows")
                 pc.click(tab, "Recently played")
+                pressed += 1
                 time.sleep(1)
                 read = pc.seen_in(place, *titles, empty, *queue)
                 shown = [title for title in titles if title in read]
                 if not any(words in read for words in queue) and (shown or empty in read):
+                    presses.append(pressed)
                     return shown
-            raise NotRun(f"Recently played would not open, or was not read: of its words and the Queue's, {read or 'none'}")
+            raise NotRun(f"Recently played would not open, or was not read, after {pressed} presses of its tab: of its words and the Queue's, {read or 'none'}")
 
         # A notice that came after the sign-in's (a carried-over profile's start is longer) is
         # answered first: while it is open the window takes no shortcuts.
@@ -600,7 +608,7 @@ def deeds_checks(w):
         if what != "done":
             raise Fail("the delete was not said done: " + seen + repr(words[:100]))
         if right_after or still:
-            raise Fail("the history in hand was not cleared at once: " + seen)
+            raise Fail("the history in hand was not cleared at once: " + seen + opened())
 
         pc.key("ctrl+Right", "one more song")
         new = until(lambda: (h := history_file()[1]) and h[0]["song"]["id"] not in old and h, 20, 1)
@@ -626,7 +634,7 @@ def deeds_checks(w):
         # it may not be there. The song now in the player bar is not listed under Recently played.)
         seen += (f"one more: {new_title}; started again: file {ids}, play log has it in {new_logged or 'none'} "
                  f"(not yet counted as played), old ids in logs {old_logged or 'none'}; panel shows old "
-                 f"{shown_old or 'none'}; {new_title} on screen at {bar}")
+                 f"{shown_old or 'none'}; {new_title} on screen at {bar}" + opened())
         if ids != [new_id] or old_logged or shown_old or not bar:
             raise Fail(seen)
         return seen
