@@ -2,11 +2,14 @@
 folders, a pretend app and made-up time (pretend.py)."""
 import array
 import asyncio
+import contextlib
+import io
 import json
 import math
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -90,7 +93,7 @@ class ByALetter(Check):
 
     def setUp(self):
         super().setUp()
-        self.shown, self.capture = False, b"a picture"
+        self.shown, self.connect, self.deaf, self.capture = False, False, False, b"a picture"
         self.pc = without.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc2", "Kitchen")
         self.pc.cmd = self.cmd
         self.enterContext(mock.patch.object(windows.subprocess, "run", self.tesseract))
@@ -99,14 +102,17 @@ class ByALetter(Check):
     def cmd(self, *args, check=True):
         if args[0] == "import":
             return SimpleNamespace(stdout=self.capture and (b"panel" if "-crop" in args else b"whole"))
-        if args[:2] == ("xdotool", "key"):
+        if args[:2] == ("xdotool", "key") and not self.deaf:
+            self.connect = (args[-1] == "ctrl+shift+d") is not self.connect if args[-1] in ("ctrl+shift+d", "Escape") else self.connect
             self.shown = args[-1] in self.opens or self.shown and args[-1] not in self.shuts
         return SimpleNamespace(stdout=b"")
 
     def tesseract(self, words, input=b"", **_):  # noqa: A002 - its name
-        read = HERE / "readings" / f"start-{input.decode()}-{words[words.index('--psm') + 1]}.tsv"
-        text = read.read_bytes()
-        return SimpleNamespace(stdout=text if self.shown else text.split(b"\n")[0] + b"\n", returncode=0)
+        what = "start" if self.shown or input != b"panel" else "connect"
+        text = (HERE / "readings" / f"{what}-{input.decode()}-{words[words.index('--psm') + 1]}.tsv").read_bytes()
+        if what == "connect":   # (a server without Jams: the picture was taken with one that offers them)
+            text = b"\n".join(line for line in text.split(b"\n") if not line.endswith((b"\tStart", b"\ta", b"\tJam")))
+        return SimpleNamespace(stdout=text if self.shown or what == "connect" and self.connect else text.split(b"\n")[0] + b"\n", returncode=0)
 
     def seen(self):
         return [one for one in without.jam_by_a_letter(self.pc) if one]
@@ -129,8 +135,36 @@ class ByALetter(Check):
         self.capture = b""
         self.fails(self.seen, "could not be read")
 
+    def test_an_app_that_no_letter_reaches_is_not_one_without_a_jam(self):
+        self.deaf = True
+        self.fails(self.seen, "ctrl+shift+d", "Connect")
+
     def test_none_opened_none_said(self):
         self.assertEqual(self.seen(), [])
+
+
+class TwoBuilds(Check):
+    """without.py: what two builds said is compared, but for what the clock decides."""
+
+    def compared(self, new, old):
+        """The walk's verdict on two builds that said these."""
+        one = lambda said: dict(seen=[], asked=Counter({"GET /a": 1}), headers=Counter({"names": 1}), said=Counter(said),
+                                words=Counter({words: 1 for words in said}), panels={(820, 560): b"a", (1143, 746): b"b"})
+        both = iter((one(new), one(old)))
+        with mock.patch.object(without, "one", lambda *_: next(both)), mock.patch.object(sys, "argv", ["without.py", "--windows", "a", "--against", "b"]), \
+                contextlib.redirect_stdout(io.StringIO()) as printed:
+            return without.main(), printed.getvalue()
+
+    def test_a_heartbeat_more_or_less_is_no_difference_and_is_printed(self):
+        good, printed = self.compared({"down heartbeat": 6, "up heartbeat": 3}, {"down heartbeat": 5, "up heartbeat": 4})
+        self.assertEqual(good, 0, printed)
+        self.assertIn("6 times and 5", printed)
+
+    def test_none_in_one_of_them_is(self):
+        self.assertEqual(self.compared({"down heartbeat": 6}, {"down heartbeat": 5, "up heartbeat": 1})[0], 1)
+
+    def test_one_more_of_anything_else_is(self):
+        self.assertEqual(self.compared({"down heartbeat": 6, "up peer.kind": 3}, {"down heartbeat": 6, "up peer.kind": 2})[0], 1)
 
 
 class ConnectPixels(Check):
