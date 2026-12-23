@@ -788,28 +788,33 @@ def kept(run):
             return tuple(data.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("jams", "jam_people", "jam_events"))
 
 
-def keeps(h, pc, on):
-    """The setting, found and pressed if it is not so already."""
+def account_row(pc, row, seconds=60):
+    """Settings > Account, scrolled down until `row()` is read. Its rows about Jams come only once the server has answered,
+    and the page grows with them: on 21 Dec, just after a start, twelve turns of the wheel had gone by at the foot of the
+    short page. So it is looked for by the clock."""
     def there():
         return pc.words("Settings", box=(260, 40, 600, 130))
     if not there():
         pc.click((974, 32), "Settings")
     assert wait_for(there, 8, 0.5), "no Settings"
-
-    def row():
-        return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
     if not row():   # (else Settings is as it was left)
         place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
         # (Not read when it is the tab chosen already, light on dark: Settings opens on the tab it was left on.)
         if place:
             pc.click(place, "Account")
             time.sleep(1)
-    for _ in range(12):
-        if row():
-            break
+    end = time.monotonic() + seconds
+    while not row():
+        assert time.monotonic() < end, f"no such setting in {seconds} s of scrolling: {pc.text()[:600]}"
         pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
         time.sleep(0.4)
-    assert row(), "no such setting"
+
+
+def keeps(h, pc, on):
+    """The setting, found and pressed if it is not so already."""
+    def row():
+        return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
+    account_row(pc, row)
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
     def is_on():
@@ -2401,25 +2406,9 @@ async def guests_steer_the_pc(h):
 
 def steer_setting(h, pc, on):
     """Settings > Account's "Guests can steer", found and pressed if it is not so already."""
-    def there():
-        return pc.words("Settings", box=(260, 40, 600, 130))
-    if not there():
-        pc.click((974, 32), "Settings")
-    assert wait_for(there, 8, 0.5), "no Settings"
-
     def row():
         return pc.words("Guests can steer", box=(260, 130, 840, 700))
-    if not row():
-        place = wait_for(lambda: pc.words("Account", box=(260, 130, 1100, 180)), 8, 0.5)
-        assert place, "no Account in Settings"
-        pc.click(place, "Account")
-        time.sleep(1)
-    for _ in range(14):
-        if row():
-            break
-        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
-        time.sleep(0.4)
-    assert row(), "no such setting"
+    account_row(pc, row)
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
 
