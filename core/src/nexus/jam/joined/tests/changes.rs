@@ -411,6 +411,31 @@ fn skipped_past_or_begun_again_it_is_on_its_way_too() {
     assert!(!app.controls().sounding);
 }
 
+/// The host's own song, paused part way before a request was played, goes on from there: silent until its player has
+/// it, and no pause for that, whatever else the host says meanwhile.
+#[test]
+fn one_that_goes_on_from_where_it_was_left_is_on_its_way_too() {
+    let from = |sounding, position_ms, n| View { now: Some(Now { sounding, position_ms, ..song("Rain") }), ..shared(n) };
+    let mut app = App::steering();
+    app.view(from(false, 30_000, 3));
+    assert!(app.controls().sounding);
+    app.answered(500);
+    app.view(from(false, 30_000, 4));
+    assert!(app.controls().sounding, "said once more, as another request comes in");
+    app.answered(LOADS - 400);
+    assert!(!app.controls().sounding, "and that gives it no longer");
+    // A pause is one at once: after it was heard, and where only its place says that it was.
+    for heard in [true, false] {
+        let mut app = App::steering();
+        app.view(from(false, 30_000, 3));
+        if heard {
+            app.view(from(true, 30_000, 4));
+        }
+        app.view(from(false, 31_000, 5));
+        assert!(!app.controls().sounding, "heard: {heard}");
+    }
+}
+
 #[test]
 fn one_that_never_comes_is_silent_after_a_little() {
     let mut app = App::steering();

@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -1856,6 +1857,74 @@ async def a_browsers_page_follows_the_host(h):
     h.ends(pc)
     assert not wrong, f"{'; '.join(wrong)}. {seen}"
     return f"{seen}"
+
+
+@scene
+async def back_to_a_paused_song(h):
+    """The host's own song is paused part way; a guest's request is played by the press, and then the host's song goes on
+    from where it was, kept back by the music server a second, while another request comes in: the guest's button is ❚❚ all
+    through. Then the host picks another album, and it is ❚❚ then too."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(h.emptied, pc)
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    await asyncio.sleep(8)
+    pc.key("space", "pause")
+    h.silent(pc, "paused part way")
+    link = await h.starts(pc)
+    pc2.joins(link)
+    pc2.plays("Hour One")
+    h.steers()
+    jo = await h.guest(link, "Jo")
+    same(await h.wants(jo, "Copper Two"), "added", "asked for")
+    pc.press("Requests")
+    pc.press("Play first request")
+    await h.sounds(pc, "Copper Two")
+    pc2.plays("Copper Two")
+    pc.key("Escape")
+    face = await Face(h).learns()
+    # (Not from what the app keeps of it: it is waited for.)
+    shutil.rmtree(pc.profile() / "cache" / "songs", ignore_errors=True)
+    hold = kept_back(h, "Hour One")["Hour One"]
+    wrong, seen = [], h.figures.setdefault("back to a paused song", {})
+
+    def judged(what, looks, since):
+        plays = [ms for ms, play in looks if play]
+        seen[what] = {"looks": len(looks), "of them ▶": len(plays), "from-to ms": plays[:1] + plays[-1:],
+                      "Jo was told (song, sounding, place)": [((v["now"] or {}).get("title"), (v["now"] or {}).get("sounding"), (v["now"] or {}).get("position_ms"))
+                                                              for _, word, v in jo.said[since:] if word == "view"]}
+        if plays:
+            wrong.append(f"{what}: ▶ in {len(plays)} of {len(looks)} looks, {plays[0]} to {plays[-1]} ms after the press")
+    try:
+        async def goes_on():
+            pc.key("ctrl+Right", "next, at the host")
+            await asyncio.sleep(0.3)
+            asking = asyncio.create_task(h.wants(jo, "Copper Three"))
+            await asyncio.sleep(1.2)
+            seen["silent meanwhile"] = not pc.sounding(0.5)
+            hold.unlink()
+            same(await asking, "added", "asked for meanwhile")
+        since = len(jo.said)
+        looks = await face.watched(8, goes_on)
+        judged("back to the paused song", looks, since)
+        await h.sounds(pc, "Copper Three" if pc2.title().startswith("Copper Three") else "Hour One")
+        h.picture(pc2, "f4-back-to-the-paused-song")
+        await asyncio.to_thread(pc.open_album, "Glasswork")
+
+        async def another():
+            pc.click((322, 296), "Play Glasswork")
+        since = len(jo.said)
+        judged("another album", await face.watched(5, another), since)
+        await h.sounds(pc, "Glass Harbour")
+        pc2.plays("Glass Harbour")
+        h.picture(pc2, "f4-another-album")
+    finally:
+        hold.unlink(missing_ok=True)
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    assert not wrong, f"{'; '.join(wrong)}. {seen}"
+    return f"❚❚ all through: {seen}"
 
 
 @scene
