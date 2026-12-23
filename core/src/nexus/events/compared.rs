@@ -92,8 +92,8 @@ impl Period {
 /// Whether the period is over everywhere, whatever a device's offset. Until it is, the server
 /// reads nobody's plays and answers [`Answer::None`].
 pub fn may_be_answered(period: Period, now_ms: u64) -> bool {
-    let _ = (period, now_ms);
-    false
+    let (_, over_everywhere_ms) = period.query(0).utc_bounds();
+    now_ms >= over_everywhere_ms
 }
 
 wire::object! {
@@ -130,8 +130,10 @@ pub struct Standing {
 /// The one rule for who may be compared. Ask it before reading the person's plays: nothing of
 /// somebody who left is ever read. Whether they have enough plays comes after, in [`compared`].
 pub fn may_be_compared(standing: Standing) -> bool {
-    let _ = standing;
-    false
+    standing.switched_on
+        && !standing.held
+        && matches!(standing.recording, Recording::Accepted | Recording::On)
+        && standing.in_comparisons
 }
 
 /// Somebody who may be compared, with their plays.
@@ -162,7 +164,58 @@ impl<'a> Person<'a> {
     }
 }
 
+/// How long a play that counts was heard: 30 seconds or more, and known.
+fn counted_ms(play: &Play) -> Option<u64> {
+    play.heard_ms.filter(|&heard| heard >= HEARD_THRESHOLD_MS).map(u64::from)
+}
+
+/// The offset for somebody who has none of their own: the one recorded on most of everybody's
+/// counted plays in the period, the lower of two equals, and UTC if nobody recorded any. It is
+/// found before anybody is left out for having too few plays.
+fn common_offset(people: &[Person<'_>], period: Period) -> i16 {
+    let mut plays_at: BTreeMap<i16, usize> = BTreeMap::new();
+    for play in people.iter().flat_map(|person| person.plays) {
+        let Some(local) = play.started_local else { continue };
+        if counted_ms(play).is_some() && period.holds(play, local.offset_min) {
+            *plays_at.entry(local.offset_min).or_default() += 1;
+        }
+    }
+    most_common_offset(&plays_at).unwrap_or(0)
+}
+
 // ---- One person's plays, brought down to counts -------------------------------------------------
+
+/// Names in order: ignoring capitals, then letter for letter.
+fn name_order(a: &str, b: &str) -> Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+}
+
+/// How many counted plays carry each spelling of one name.
+#[derive(Default)]
+struct Spellings(BTreeMap<String, u64>);
+
+impl Spellings {
+    fn add(&mut self, text: &str, plays: u64) {
+        let text = text.trim();
+        if !text.is_empty() {
+            *self.0.entry(text.to_owned()).or_default() += plays;
+        }
+    }
+
+    fn add_all(&mut self, others: &Self) {
+        for (text, plays) in &others.0 {
+            self.add(text, *plays);
+        }
+    }
+
+    /// The spelling on the most plays; of equals, the first in name order.
+    fn most(&self) -> &str {
+        self.0
+            .iter()
+            .min_by(|(a, a_plays), (b, b_plays)| b_plays.cmp(a_plays).then_with(|| name_order(a, b)))
+            .map_or("", |(text, _)| text)
+    }
+}
 
 /// One artist, whoever played them: by id or, for older plays whose name belongs to no one id,
 /// by the name without capitals and outer spaces.
@@ -170,6 +223,101 @@ impl<'a> Person<'a> {
 enum ArtistKey {
     Id(String),
     Name(String),
+}
+
+#[derive(Default)]
+struct ArtistCount {
+    plays: u64,
+    /// For card 7, in [`WHOLE_PLAY`]s.
+    shares: u128,
+    spellings: Spellings,
+}
+
+#[derive(Default)]
+struct SongCount {
+    plays: u64,
+    heard_ms: u64,
+    titles: Spellings,
+    artists: Spellings,
+    /// Of every start in the period, however short: what a copy of the song is known by.
+    recordings: BTreeSet<String>,
+    written: BTreeSet<(String, String)>,
+}
+
+struct Counts {
+    account: AccountId,
+    shown: Name,
+    plays: u64,
+    heard_ms: u64,
+    /// The first artists of the person's own page, in its order and its spelling: the id it
+    /// has there, if any, and the name.
+    page: Vec<(String, String)>,
+    artists_by_id: BTreeMap<String, ArtistCount>,
+    artists_by_name: BTreeMap<String, ArtistCount>,
+    /// By library id, every song started in the period.
+    songs: BTreeMap<String, SongCount>,
+}
+
+/// `None` for somebody with too few plays.
+fn count(person: &Person<'_>, period: Period, common_offset_min: i16) -> Option<Counts> {
+    let offset_min = person.usual_offset_min.unwrap_or(common_offset_min);
+    let mut counts = Counts {
+        account: person.account,
+        shown: person.shown.clone(),
+        plays: 0,
+        heard_ms: 0,
+        page: Vec::new(),
+        artists_by_id: BTreeMap::new(),
+        artists_by_name: BTreeMap::new(),
+        songs: BTreeMap::new(),
+    };
+    for play in person.plays.iter().filter(|play| period.holds(play, offset_min)) {
+        let song = counts.songs.entry(play.song_id.clone()).or_default();
+        if let Some(recording) = play.recording_mbid.as_ref().filter(|id| !id.trim().is_empty()) {
+            song.recordings.insert(recording.clone());
+        }
+        let (title, artist) = (norm_name(&play.title), norm_name(&play.artist));
+        if !title.is_empty() && !artist.is_empty() {
+            song.written.insert((title, artist.clone()));
+        }
+
+        let Some(heard_ms) = counted_ms(play) else { continue };
+        counts.plays += 1;
+        counts.heard_ms += heard_ms;
+        song.plays += 1;
+        song.heard_ms += heard_ms;
+        song.titles.add(&play.title, 1);
+        song.artists.add(&play.artist, 1);
+
+        // An artist credited twice on one play has one credit.
+        let mut credits: BTreeMap<&str, &str> = BTreeMap::new();
+        for credit in &play.artists {
+            credits.entry(&credit.id).or_insert(&credit.name);
+        }
+        let share = WHOLE_PLAY / (credits.len().max(1) as u128);
+        let credit_play = |artist: &mut ArtistCount, spelling: &str| {
+            artist.plays += 1;
+            artist.shares += share;
+            artist.spellings.add(spelling, 1);
+        };
+        if credits.is_empty() && !artist.is_empty() {
+            credit_play(counts.artists_by_name.entry(artist).or_default(), &play.artist);
+        }
+        for (id, name) in credits {
+            credit_play(counts.artists_by_id.entry(id.to_owned()).or_default(), name);
+        }
+    }
+    if counts.plays < PLAYS_NEEDED {
+        return None;
+    }
+    // Card 4 has to agree with the page above it, so the page's own count is asked.
+    counts.page = lookback::tally(person.plays, period.query(offset_min), None, 0, Some(offset_min))
+        .artists
+        .into_iter()
+        .take(TOP_ARTISTS)
+        .map(|row| (row.key, row.name))
+        .collect();
+    Some(counts)
 }
 
 // ---- Everybody together -----------------------------------------------------------------------
@@ -209,15 +357,339 @@ struct Artist {
 /// Works out who is compared and everything the answers need. The plays are not needed after.
 /// Hand in each person once.
 pub fn compared(people: &[Person<'_>], period: Period) -> Counted {
-    let _ = (people, period);
-    Counted { people: Vec::new(), artists: Vec::new(), server_song: None }
+    let common_offset_min = common_offset(people, period);
+    let mut everyone: Vec<Counts> =
+        people.iter().filter_map(|person| count(person, period, common_offset_min)).collect();
+    everyone.sort_by_key(|person| person.account);
+    if everyone.len() < 2 {
+        return Counted { people: Vec::new(), artists: Vec::new(), server_song: None };
+    }
+
+    let owners = name_owners(&everyone);
+    let artists = join_artists(&everyone, &owners);
+    let server_song = server_song(&everyone);
+    let mut only_you = only_you(&everyone).into_iter();
+    let people = everyone
+        .into_iter()
+        .map(|person| Compared {
+            account: person.account,
+            shown: person.shown,
+            plays: person.plays,
+            heard_ms: person.heard_ms,
+            top: person
+                .page
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, name))| !name.trim().is_empty())
+                .map(|(place, (id, name))| {
+                    let key = if id.is_empty() { artist_key(&norm_name(&name), &owners) } else { ArtistKey::Id(id) };
+                    TopArtist { place: place + 1, key, name }
+                })
+                .collect(),
+            only_you: only_you.next().flatten(),
+        })
+        .collect();
+    Counted { people, artists, server_song }
+}
+
+/// For every artist name in everybody's plays, the one id it belongs to; `None` when it
+/// belongs to several, and then an older play that has only the name is nobody's in particular.
+fn name_owners(everyone: &[Counts]) -> BTreeMap<String, Option<String>> {
+    let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (id, artist) in everyone.iter().flat_map(|person| &person.artists_by_id) {
+        for spelling in artist.spellings.0.keys() {
+            owners
+                .entry(norm_name(spelling))
+                .and_modify(|owner| {
+                    if owner.as_ref() != Some(id) {
+                        *owner = None;
+                    }
+                })
+                .or_insert_with(|| Some(id.clone()));
+        }
+    }
+    owners
+}
+
+fn artist_key(name: &str, owners: &BTreeMap<String, Option<String>>) -> ArtistKey {
+    match owners.get(name) {
+        Some(Some(id)) => ArtistKey::Id(id.clone()),
+        _ => ArtistKey::Name(name.to_owned()),
+    }
+}
+
+fn join_artists(everyone: &[Counts], owners: &BTreeMap<String, Option<String>>) -> Vec<Artist> {
+    #[derive(Default)]
+    struct Joined {
+        spellings: Spellings,
+        by: BTreeMap<usize, (u64, u128)>,
+    }
+    let mut joined: BTreeMap<ArtistKey, Joined> = BTreeMap::new();
+    for (person, counts) in everyone.iter().enumerate() {
+        let by_id = counts.artists_by_id.iter().map(|(id, artist)| (ArtistKey::Id(id.clone()), artist));
+        let by_name = counts.artists_by_name.iter().map(|(name, artist)| (artist_key(name, owners), artist));
+        for (key, artist) in by_id.chain(by_name) {
+            let joined = joined.entry(key).or_default();
+            joined.spellings.add_all(&artist.spellings);
+            let (plays, shares) = joined.by.entry(person).or_default();
+            *plays += artist.plays;
+            *shares += artist.shares;
+        }
+    }
+    joined
+        .into_iter()
+        .map(|(key, joined)| Artist {
+            id: match key {
+                ArtistKey::Id(id) => Some(id),
+                ArtistKey::Name(_) => None,
+            },
+            shown: joined.spellings.most().to_owned(),
+            by: joined.by,
+        })
+        .collect()
+}
+
+/// Card 5. Copies are separate songs here: only the library id counts.
+fn server_song(everyone: &[Counts]) -> Option<ServerSong> {
+    #[derive(Default)]
+    struct Together<'a> {
+        id: &'a str,
+        plays: u64,
+        people: usize,
+        heard_ms: u64,
+        titles: Spellings,
+        artists: Spellings,
+    }
+    let mut songs: BTreeMap<&str, Together<'_>> = BTreeMap::new();
+    for (id, song) in everyone.iter().flat_map(|person| &person.songs).filter(|(_, song)| song.plays > 0) {
+        let together = songs.entry(id).or_default();
+        together.id = id;
+        together.plays += song.plays;
+        together.people += 1;
+        together.heard_ms += song.heard_ms;
+        together.titles.add_all(&song.titles);
+        together.artists.add_all(&song.artists);
+    }
+    songs
+        .into_values()
+        .filter(|song| song.people >= 2)
+        .min_by(|a, b| {
+            (b.plays, b.people, b.heard_ms)
+                .cmp(&(a.plays, a.people, a.heard_ms))
+                .then_with(|| name_order(a.titles.most(), b.titles.most()))
+                .then_with(|| name_order(a.artists.most(), b.artists.most()))
+                .then_with(|| a.id.cmp(b.id))
+        })
+        .map(|song| ServerSong {
+            song_id: song.id.to_owned(),
+            title: song.titles.most().to_owned(),
+            artist: song.artists.most().to_owned(),
+        })
+}
+
+/// Which library ids are the same song on card 6: those that share a recording id, or a title
+/// and artist, and so on along a chain.
+struct Copies<'a> {
+    number: BTreeMap<&'a str, usize>,
+    /// Each song's way to the one that stands for all its copies.
+    toward: Vec<usize>,
+}
+
+impl<'a> Copies<'a> {
+    fn among(everyone: &'a [Counts]) -> Self {
+        let mut copies = Self { number: BTreeMap::new(), toward: Vec::new() };
+        let mut by_recording: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_written: BTreeMap<&(String, String), usize> = BTreeMap::new();
+        for (id, song) in everyone.iter().flat_map(|person| &person.songs) {
+            let next = copies.toward.len();
+            let number = *copies.number.entry(id).or_insert(next);
+            if number == next {
+                copies.toward.push(number);
+            }
+            for recording in &song.recordings {
+                let same = *by_recording.entry(recording).or_insert(number);
+                copies.join(number, same);
+            }
+            for written in &song.written {
+                let same = *by_written.entry(written).or_insert(number);
+                copies.join(number, same);
+            }
+        }
+        copies
+    }
+
+    fn stands_for(&mut self, mut song: usize) -> usize {
+        while self.toward[song] != song {
+            self.toward[song] = self.toward[self.toward[song]];
+            song = self.toward[song];
+        }
+        song
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.stands_for(a), self.stands_for(b));
+        self.toward[a] = b;
+    }
+}
+
+/// Card 6 for each person, in the same order: the counted songs that nobody else compared so
+/// much as started in the period, in any copy.
+fn only_you(everyone: &[Counts]) -> Vec<Option<OnlyYou>> {
+    let mut copies = Copies::among(everyone);
+    let mut song_of = |id: &str| {
+        let number = copies.number[id];
+        copies.stands_for(number)
+    };
+    let mut started_by: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (person, counts) in everyone.iter().enumerate() {
+        for id in counts.songs.keys() {
+            started_by.entry(song_of(id)).or_default().insert(person);
+        }
+    }
+
+    let mut answers = Vec::with_capacity(everyone.len());
+    for counts in everyone {
+        // The plays of all copies together, and the copy played most: of equals, the lower id.
+        let mut own: BTreeMap<usize, (u64, &str, &SongCount)> = BTreeMap::new();
+        for (id, song) in counts.songs.iter().filter(|(_, song)| song.plays > 0) {
+            let id = id.as_str();
+            let number = song_of(id);
+            if started_by[&number].len() > 1 {
+                continue;
+            }
+            own.entry(number)
+                .and_modify(|(plays, most_id, most)| {
+                    *plays += song.plays;
+                    if song.plays > most.plays {
+                        (*most_id, *most) = (id, song);
+                    }
+                })
+                .or_insert((song.plays, id, song));
+        }
+        let songs = own.len() as u64;
+        let mut top: Vec<OwnSong> = own
+            .into_values()
+            .map(|(plays, id, song)| OwnSong {
+                song_id: id.to_owned(),
+                title: song.titles.most().to_owned(),
+                artist: song.artists.most().to_owned(),
+                plays,
+            })
+            .collect();
+        // The order of the page's own list.
+        top.sort_by(|a, b| {
+            b.plays.cmp(&a.plays).then_with(|| {
+                (&a.title, &a.artist, &a.song_id).cmp(&(&b.title, &b.artist, &b.song_id))
+            })
+        });
+        top.truncate(ONLY_YOU_NAMED);
+        answers.push((songs > 0).then_some(OnlyYou { songs, top }));
+    }
+    answers
+}
+
+/// A part of a whole in percent, half a percent upwards, and never "0%" or "100%".
+fn percent(part: u128, whole: u128) -> u8 {
+    ((200 * part + whole) / (2 * whole)).clamp(1, 99) as u8
 }
 
 impl Counted {
+    /// The cards for one person, or [`Answer::None`] for somebody who is not compared. No
+    /// answer says why, and with fewer than two people nobody is compared.
     pub fn answer(&self, viewer: AccountId) -> Answer {
-        let _ = viewer;
-        Answer::None
+        let Some(me) = self.people.iter().position(|person| person.account == viewer) else {
+            return Answer::None;
+        };
+        let together: u128 = self.people.iter().map(|person| u128::from(person.heard_ms)).sum();
+        Answer::Ready(Box::new(Cards {
+            people: self.people.len() as u64,
+            share_percent: percent(self.people[me].heard_ms.into(), together),
+            top_listener: self.top_listener(me),
+            shared_artist: self.shared_artist(me),
+            server_song: self.server_song.clone(),
+            only_you: self.people[me].only_you.clone(),
+            closest: self.closest(me),
+        }))
     }
+
+    /// Everybody but the viewer, by place in `people`.
+    fn others(&self, me: usize) -> impl Iterator<Item = (usize, &Compared)> {
+        self.people.iter().enumerate().filter(move |(person, _)| *person != me)
+    }
+
+    /// Card 3: down the viewer's artists to the first they have strictly the most plays of,
+    /// five at least, and that somebody else played too. Whole plays, as on the page.
+    fn top_listener(&self, me: usize) -> Option<TopListener> {
+        self.artists
+            .iter()
+            .filter_map(|artist| {
+                let mine = artist.by.get(&me)?.0;
+                let next = artist.by.iter().filter(|(person, _)| **person != me).map(|(_, (plays, _))| *plays).max()?;
+                (mine >= TOP_LISTENER_PLAYS && mine > next && !artist.shown.is_empty()).then_some((mine, artist))
+            })
+            .min_by(|(a_plays, a), (b_plays, b)| {
+                b_plays.cmp(a_plays).then_with(|| (&a.shown, &a.id).cmp(&(&b.shown, &b.id)))
+            })
+            .map(|(_, artist)| TopListener { artist: artist.shown.clone(), artist_id: artist.id.clone() })
+    }
+
+    /// Card 4: the artist in the first five of both people's own pages with the lowest sum of
+    /// the two places. Then the viewer's own higher place, then the person's name.
+    fn shared_artist(&self, me: usize) -> Option<SharedArtist> {
+        let mine = &self.people[me].top;
+        self.others(me)
+            .flat_map(|(_, person)| person.top.iter().map(move |theirs| (person, theirs)))
+            .flat_map(|(person, theirs)| {
+                mine.iter().filter(move |own| own.key == theirs.key).map(move |own| (person, theirs, own))
+            })
+            .min_by(|(a_person, a_theirs, a_own), (b_person, b_theirs, b_own)| {
+                (a_own.place + a_theirs.place, a_own.place)
+                    .cmp(&(b_own.place + b_theirs.place, b_own.place))
+                    .then_with(|| person_order(a_person, b_person))
+            })
+            .map(|(person, _, own)| SharedArtist {
+                person: person.shown.clone(),
+                artist: own.name.clone(),
+                artist_id: match &own.key {
+                    ArtistKey::Id(id) => Some(id.clone()),
+                    ArtistKey::Name(_) => None,
+                },
+            })
+    }
+
+    /// Card 7: for each artist the smaller of the two people's shares of their own plays, added
+    /// up; the person with the most, judged on the exact figure. Left out if under 1%.
+    ///
+    /// Everything is a whole number. A person's share of an artist is `shares` over their plays
+    /// times [`WHOLE_PLAY`], so two people's smaller shares add up over the product of both
+    /// people's plays and [`WHOLE_PLAY`]. The largest product is three people's plays times
+    /// [`WHOLE_PLAY`], which fits for a hundred million plays each.
+    fn closest(&self, me: usize) -> Option<Closest> {
+        let my_plays = u128::from(self.people[me].plays);
+        let mut alike = vec![0u128; self.people.len()];
+        for artist in &self.artists {
+            let Some((_, mine)) = artist.by.get(&me) else { continue };
+            for (person, (_, theirs)) in &artist.by {
+                let their_plays = u128::from(self.people[*person].plays);
+                alike[*person] += (mine * their_plays).min(theirs * my_plays);
+            }
+        }
+        let (person, alike) = self.others(me).map(|(number, person)| (person, alike[number])).min_by(
+            |(a, a_alike), (b, b_alike)| {
+                // Each figure is over its own person's plays: multiply across.
+                (b_alike * u128::from(a.plays))
+                    .cmp(&(a_alike * u128::from(b.plays)))
+                    .then_with(|| person_order(a, b))
+            },
+        )?;
+        let whole = my_plays * u128::from(person.plays) * WHOLE_PLAY;
+        (alike * 100 >= whole).then(|| Closest { person: person.shown.clone(), percent: percent(alike, whole) })
+    }
+}
+
+/// People in order: by name, then the older account.
+fn person_order(a: &Compared, b: &Compared) -> Ordering {
+    name_order(a.shown.as_str(), b.shown.as_str()).then_with(|| a.account.cmp(&b.account))
 }
 
 // ---- The answer -------------------------------------------------------------------------------
@@ -468,9 +940,35 @@ pub mod words {
 
     /// The cards that are there, in order.
     pub fn lines(cards: &Cards) -> Vec<Line> {
-        let _ = cards;
-        Vec::new()
-}
+        let mut lines = Vec::new();
+        let mut line = |text: String, songs: Vec<SongRow>| lines.push(Line { text, songs });
+
+        line(format!("{} people on this server are compared here", grouped(cards.people)), Vec::new());
+        line(format!("You did {}% of the listening in December", cards.share_percent), Vec::new());
+        if let Some(top) = &cards.top_listener {
+            line(format!("You're the top listener of {} here", top.artist), Vec::new());
+        }
+        if let Some(shared) = &cards.shared_artist {
+            line(format!("You and {} both have {} in your top 5", shared.person.as_str(), shared.artist), Vec::new());
+        }
+        if let Some(song) = &cards.server_song {
+            let by = if song.artist.trim().is_empty() { String::new() } else { format!(" by {}", song.artist) };
+            line(format!("This server's song of December: {}{by}", title(&song.title)), Vec::new());
+        }
+        if let Some(only) = &cards.only_you {
+            let songs = if only.songs == 1 { "song" } else { "songs" };
+            let rows = only
+                .top
+                .iter()
+                .map(|song| SongRow { title: title(&song.title).to_owned(), artist: song.artist.clone() })
+                .collect();
+            line(format!("{} {songs} only you played", grouped(only.songs)), rows);
+        }
+        if let Some(closest) = &cards.closest {
+            line(format!("You and {} match {}% on artists", closest.person.as_str(), closest.percent), Vec::new());
+        }
+        lines
+    }
 }
 
 #[cfg(test)]
