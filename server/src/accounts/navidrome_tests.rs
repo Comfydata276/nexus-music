@@ -16,6 +16,8 @@ struct Upstream {
     users: Vec<Remote>,
     refused: bool,
     slow: bool,
+    /// When it was first asked something while it was slow.
+    asked: Option<Instant>,
     incompatible: bool,
     drop_create_reply: bool,
     writes: usize,
@@ -54,6 +56,7 @@ async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, ur
         if uri.path() == "/rest/getUser" { finish.notified().await; }
     }
     if slow {
+        upstream.lock().unwrap().asked.get_or_insert_with(Instant::now);
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
     let mut server = upstream.lock().unwrap();
@@ -358,9 +361,11 @@ fn dead_or_slow_navidrome_has_a_deadline_and_keeps_no_admin_login() {
     assert_eq!(dead.save("operator", &dead.admin_password.clone()), Some(NavidromeProblem::Unreachable));
     let mut slow = Rig::new("nav-slow", true);
     slow.server.lock().unwrap().slow = true;
-    let started = Instant::now();
     assert_eq!(slow.save("operator", &slow.admin_password.clone()), Some(NavidromeProblem::Unreachable));
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // From its being asked: that is what has the deadline. Before it the change is written down twice, and
+    // a disk that others keep busy can take seconds over that.
+    let asked = slow.server.lock().unwrap().asked.expect("it was asked");
+    assert!(asked.elapsed() < Duration::from_secs(3));
     assert!(slow.setting().name.is_none());
 }
 
