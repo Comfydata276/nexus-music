@@ -215,6 +215,12 @@ pub(crate) fn december_current(ctl: &Rc<Controller>) -> bool {
         && DISPLAYED.with_borrow(|slot| slot.as_ref().is_some_and(|d| matches!(d.key.page(), Page::December(_))))
 }
 
+fn december_clock() -> Arc<dyn Fn() -> Now + Send + Sync> {
+    #[cfg(test)]
+    if let Some((_, now)) = TEST_DECEMBER.get() { return Arc::new(move || now); }
+    Arc::new(crate::local_time::now)
+}
+
 fn loading(ctl: &Rc<Controller>) {
     ctl.apply_page(crate::pages::december::project(None, december::ViewState::loading(), None, &[]), 0.);
 }
@@ -233,7 +239,7 @@ pub(crate) fn show_december(ctl: &Rc<Controller>, force: bool) {
     DISPLAYED.set(None);
     loading(ctl);
     READS.with_borrow_mut(|w| w.open_december(live, ctl.playlists.borrow().clone(),
-        Arc::new(crate::local_time::now), |paint| post(move |ctl| {
+        december_clock(), |paint| post(move |ctl| {
             if !matches!(ctl.current_route(), Some(Route::December { .. }))
                 || !ctl.requests_window_visible() || !paint.accept() { return; }
             DISPLAYED.set(paint.displayed);
@@ -365,7 +371,7 @@ pub(crate) fn answer_held() {
     crate::nexus::open_held_question();
 }
 
-fn refresh_visible(ctl: &Rc<Controller>) {
+pub(crate) fn refresh_visible(ctl: &Rc<Controller>) {
     if !ctl.requests_window_visible() { return; }
     if matches!(ctl.current_route(), Some(Route::December { .. })) {
         recap_changed(ctl);
@@ -717,6 +723,10 @@ pub(crate) fn fixture_paint(key: Want, day: chrono::NaiveDate) {
 pub(crate) fn fixture_has_december() -> bool {
     DISPLAYED.with_borrow(|slot| slot.as_ref().is_some_and(|read| matches!(read.key.page(), Page::December(_))))
 }
+
+/// Everything the reads have begun so far is projected and handed to the window's loop.
+#[cfg(test)]
+pub(crate) fn fixture_reads_settled() { READS.with_borrow(reads::Window::counts); }
 
 #[cfg(test)]
 pub(crate) fn fixture_selected() -> bool {

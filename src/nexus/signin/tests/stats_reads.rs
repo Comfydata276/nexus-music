@@ -909,4 +909,169 @@ mod december {
             assert!(!queued.accept(), "the failed refresh cannot restore a withdrawn page");
         });
     }
+
+    /// WIN-FIX2 C: the page in the app's window, scrolled to its end, with the real reads.
+    struct Page<'a> { win: crate::keyboard::tests::Shown, events: &'a crate::controller::test_loop::Loop, rig: CallsRig, who: core::AppScope, december: bool,
+        /// A refusal came last: the sign-in checks the server again before the next read goes.
+        unsure: std::cell::Cell<bool> }
+
+    impl Page<'_> {
+        /// What the reads have begun is on the page.
+        fn arrive(&self) {
+            crate::listening::fixture_reads_settled();
+            while let Ok(job) = self.events.jobs.try_recv() { job(); }
+            self.win.settle();
+        }
+
+        fn sure(&self) { if self.unsure.replace(false) { reconfirm(&self.rig); } }
+
+        fn answered(&self) {
+            self.sure();
+            summary(&self.rig, self.who);
+            for _ in 0..if self.december { 1 } else { 2 } {
+                let ask = next(&self.rig, lookback::PATH);
+                grant(&ask).unwrap()();
+                success(ask, self.who);
+            }
+            deliver(&self.rig);
+            self.arrive();
+        }
+
+        /// The look asked for is out.
+        fn out(&self) -> Ask {
+            self.sure();
+            let ask = next(&self.rig, events::STATS_PATH);
+            grant(&ask).unwrap()();
+            ask
+        }
+
+        /// It is refused by a server that is otherwise well.
+        fn refuse(&self, ask: Ask) {
+            let refused = account::Reply::<events::StatsPage>::Refused(account::Refusal::NotDealtWith);
+            respond(ask, refused.status(), account::encode(&refused).unwrap().bytes());
+            deliver(&self.rig);
+            self.unsure.set(true);
+            self.arrive();
+        }
+
+        fn refused(&self) { self.refuse(self.out()); }
+
+        fn figures_stand(&self) -> bool {
+            let page = self.win.ctl.page.borrow();
+            page.december.as_ref().map_or(!page.stats.is_empty(), |page| !page.view.blocks.is_empty())
+        }
+
+        /// The page's own words of the failure, where it says them (its top).
+        fn notice(&self) -> String {
+            let page = self.win.ctl.page.borrow();
+            page.december.as_ref().map_or_else(|| page.notice.clone(), |page| page.view.notices.first().cloned().unwrap_or_default())
+        }
+
+        /// The message at the foot, if there is one; it is put away.
+        fn said(&self) -> Option<String> {
+            let toast = self.win.ctl.ui.global::<ui::Toast>();
+            let said = toast.get_visible().then(|| toast.get_text().to_string());
+            toast.set_visible(false);
+            said
+        }
+
+        fn scroll(&self) -> f32 { self.win.ctl.ui.global::<ui::View>().get_scroll_y() }
+    }
+
+    fn refresh_page(events: &crate::controller::test_loop::Loop, december: bool, test: impl FnOnce(&Page<'_>)) {
+        use crate::{keyboard::tests::Shown, listening};
+        use slint::platform::Key;
+        let (dir, _) = reset_profile("refresh-said");
+        let rig = CallsRig::offering(FEATURES);
+        let session = machine().client.app_session().unwrap();
+        app_calls::publish_for_stats_test(Some(session));
+        tell(Happened::Recap(RecapInput::Enable));
+        choice(&rig, session.scope, recap::Recording::On);
+        let win = Shown::new("refresh-said", 820., 560.);
+        win.ctl.wire();
+        win.ctl.open_stats_fixture(stats::ALL);
+        let page = Page { win, events, rig, who: session.scope, december, unsure: std::cell::Cell::new(false) };
+        let ctl = &page.win.ctl;
+        if december {
+            let live = crate::nexus::with_stats_access(|live| live.unwrap());
+            let time = chrono::DateTime::parse_from_rfc3339(OPEN).unwrap();
+            listening::TEST_DECEMBER.set(Some((live, chrono::DateTime::from_naive_utc_and_offset(time.naive_utc(), *time.offset()))));
+            ctl.navigate(listening::december_route(live));
+        } else {
+            listening::show(ctl, stats::ALL, 0., false);
+        }
+        page.answered();
+        assert!(page.figures_stand() && page.notice().is_empty());
+        ctl.ui.invoke_keys_to_window();
+        page.win.key(Key::End);
+        assert!(page.scroll() < -40., "the page is no longer than the window: this shows nothing");
+        page.said();
+        test(&page);
+        listening::TEST_DECEMBER.set(None);
+        listening::end_window_thread();
+        drop(page);
+        app_calls::publish_for_stats_test(None);
+        *WORKER.lock().unwrap() = None;
+        machine().client = Client::default();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn a_failed_refresh_is_said_at_the_foot(december: bool) {
+        refresh_page(&crate::controller::test_loop::take(), december, |page| {
+            let ctl = &page.win.ctl;
+            let at = page.scroll();
+            page.win.key(slint::platform::Key::F5);
+            page.refused();
+            page.win.picture(if december { "win-fix2-refresh-december" } else { "win-fix2-refresh-stats" });
+            assert!(page.figures_stand());
+            assert_eq!(page.scroll(), at, "the page moved");
+            let notice = page.notice();
+            assert!(!notice.is_empty());
+            if december { assert_eq!(notice, december::ERROR_MESSAGE); }
+            assert_eq!(page.said(), Some(notice), "the message at the foot, in the page's own words");
+            // The look that comes by itself fails too: nothing more is said, and nothing moves.
+            crate::listening::refresh_visible(ctl);
+            page.refused();
+            assert_eq!((page.said(), page.scroll()), (None, at));
+            // Pressed again, it says so again.
+            page.win.key(slint::platform::Key::F5);
+            page.refused();
+            assert_eq!((page.said(), page.scroll()), (Some(page.notice()), at));
+            // One that works says nothing.
+            page.win.key(slint::platform::Key::F5);
+            page.answered();
+            assert_eq!((page.said(), page.notice(), page.scroll()), (None, String::new(), at));
+        });
+    }
+
+    #[test]
+    fn december_a_failed_refresh_is_said_at_the_foot_of_the_window() { a_failed_refresh_is_said_at_the_foot(true); }
+
+    #[test]
+    fn stats_a_failed_refresh_is_said_at_the_foot_of_the_window() { a_failed_refresh_is_said_at_the_foot(false); }
+
+    /// Green before and after: a look nobody pressed for never raises a message, also when a
+    /// press comes while it is out; that press's own look then speaks for itself.
+    #[test]
+    fn only_a_look_pressed_for_is_said_at_the_foot() {
+        let events = crate::controller::test_loop::take();
+        for december in [true, false] {
+            refresh_page(&events, december, |page| {
+                let ctl = &page.win.ctl;
+                let at = page.scroll();
+                crate::listening::refresh_visible(ctl);
+                page.refused();
+                assert!(!page.notice().is_empty() && page.figures_stand());
+                assert_eq!((page.said(), page.scroll()), (None, at), "december: {december}");
+                crate::listening::refresh_visible(ctl);
+                let ask = page.out();
+                page.win.key(slint::platform::Key::F5);
+                page.arrive();
+                page.refuse(ask);
+                assert_eq!(page.said(), None, "the press's own look is still out, december: {december}");
+                page.answered();
+                assert_eq!((page.said(), page.notice(), page.scroll()), (None, String::new(), at), "december: {december}");
+            });
+        }
+    }
 }

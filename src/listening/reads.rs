@@ -491,7 +491,7 @@ impl Attempt {
 impl Window {
     // Await the actual selection and all projection jobs submitted before
     // this fence. Count Prepare at its source, even before a caller starts.
-    pub(super) fn counts(&self) -> (usize, u64) {
+    pub(crate) fn counts(&self) -> (usize, u64) {
         let (sender, done) = mpsc::channel();
         enqueue(move || { let _ = sender.send(()); });
         done.recv_timeout(Duration::from_secs(10)).expect("ordered stats worker");
