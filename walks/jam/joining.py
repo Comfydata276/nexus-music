@@ -1083,10 +1083,26 @@ async def cleared_twice(h):
     return f"two done; the third, {third} s after the first, said why and never came; nor did one confirmed with no line"
 
 
+def still_plays(copy, title, seconds=3):
+    """None if this song is what sounded for these seconds, and what was heard if not. By all the samples, and to within one
+    wave of each: Hour One's 220 Hz is 33 whole waves in a sample of 7,200 frames, and 32 (213 Hz, which the kit's `song` does
+    not know) for as long as one falls on the samples' edges."""
+    def named(frames, hertz):
+        best = min(library.songs(), key=lambda song: abs(song["hertz"] - hertz))
+        return best["title"] if abs(best["hertz"] - hertz) <= max(best["hertz"] * 0.03, 1.01 * 48000 / min(frames, 12000)) else None
+    recent = copy.sound.recent(seconds)
+    names = [named(frames, hertz) for _, frames, level, hertz in recent if level > 1e-3 and hertz]
+    others = any(one not in (None, title) and one == two for one, two in zip(names, names[1:]))
+    if copy.sounding(seconds) and len(names) >= 8 and names.count(title) >= 0.8 * len(names) and not others:
+        return None
+    return [(frames, round(level, 3), hertz and round(hertz)) for _, frames, level, hertz in recent]
+
+
 @scene
 async def play_now_and_the_line_cut(h):
     """Play now pressed once the line is gone: refused at once, and nothing comes of it later. And pressed on a line that
-    has died unnoticed, back after a minute: the host's song is not cut off, then or later, and where the song stands is said."""
+    has died unnoticed, back after a minute and after 20 s: the host's song is not cut off, then or later, and what became of the
+    press is said."""
     pc, pc2 = h.pc, h.pc2
     await h.begins()
     def pointed_at():
@@ -1108,31 +1124,33 @@ async def play_now_and_the_line_cut(h):
     await asyncio.sleep(10)
     same(h.queue(pc), before, "the host's queue, after a press refused")
     assert refused, "nothing was said of a press with no line"
-    # On its way as the line dies.
-    place = pointed_at()
-    h.relay.stall(h.run.nexus_front)
-    pc2.click(place, "Play now, on a line that is dying")
-    await asyncio.sleep(1)
-    h.relay.cut(h.run.nexus_front)
-    pc2.hears("Reconnecting", seconds=15)
-    await asyncio.sleep(60)
-    h.relay.mend(h.run.nexus_front)
-    assert until_true(lambda: not pc2.says("Reconnecting"), 45), "not back"
-    said = wait_for(lambda: next((one for one in ("up next", "go through") if pc2.message(one)), None), 9, 0.3)
-    h.picture(pc2, "w1-back-after-play-now")
-    upcoming = h.queue(pc)[1:2] == ["Copper Three"]
-    assert said == ("up next" if upcoming else "go through"), f"said: {said}; next at the host: {upcoming}"
-    for _ in range(12):
-        await asyncio.sleep(10)
-        assert pc.song() == "Hour One" and pc.sounding(1), f"the host's song was cut off: {pc.song()}"
-    waits = "Copper Three" in h.queue(pc)
+    # On its way as the line dies: back after a minute, when the server no longer keeps what was found, and then sooner.
+    for away, wanted, queued in ((60, "too old", False), (20, "up next", True)):
+        place = pointed_at()
+        h.relay.stall(h.run.nexus_front)
+        pc2.click(place, f"Play now, on a line that is dying, {away} s")
+        await asyncio.sleep(1)
+        h.relay.cut(h.run.nexus_front)
+        pc2.hears("Reconnecting", seconds=15)
+        await asyncio.sleep(away)
+        h.relay.mend(h.run.nexus_front)
+        assert until_true(lambda: not pc2.says("Reconnecting"), 45), "not back"
+        said = wait_for(lambda: next((one for one in ("too old", "up next", "go through") if pc2.message(one)), None), 12, 0.3)
+        h.picture(pc2, f"w1-back-after-play-now-{away}s")
+        upcoming = h.queue(pc)[1:2] == ["Copper Three"]
+        assert (said, upcoming) == (wanted, queued), f"after {away} s, said: {said}; next at the host: {upcoming}; the queue {h.queue(pc)}"
+        for _ in range(6 if queued else 4):   # (a Play now is dropped for good half a minute after its press)
+            await asyncio.sleep(10)
+            told = still_plays(pc, "Hour One")
+            assert told is None, f"the host's song was cut off: {told}"
+        assert ("Copper Three" in h.queue(pc)) == queued, f"after {away} s, later: {h.queue(pc)}"
     pc2.looks_for("Copper Three")
     pc2.row("Copper Three", "1")
     await h.sounds(pc, "Copper Three", 25)
     pc2.press("Leave")
     jam_open(h, pc)
     h.ends(pc)
-    return f"refused at once with no line; the host's song played on for two minutes after; the song waits: {waits}; said: {said}; tapped again, it plays"
+    return f"refused at once with no line; on a dying line, back after a minute, the results were too old and nothing was queued; back after 20 s it was next; the host's song played on both times; tapped again, it plays"
 
 
 @scene
@@ -1520,7 +1538,7 @@ async def the_sleep_timer(h):
 
 
 async def its_own_server_has_jams(h):
-    """(With --second-jams alone.) Hosting and joining refuse each other, in words; and joined from beside its own start."""
+    """(With --second-jams alone.) Joined from beside its own start page; in a Jam it offers no start, and hosting no way in."""
     pc, pc2 = h.pc, h.pc2
     await asyncio.to_thread(pc2.play_album, "Glasswork")
     await h.sounds(pc2, "Glass Harbour")
@@ -1537,19 +1555,24 @@ async def its_own_server_has_jams(h):
     h.ends(pc)
     pc2.key("Escape")
     pc2.side("Jam")
-    await h.starts(pc2)
-    link = f"{h.front.origin}/jam/{'0f' * 24}"
-    offered = pc2.find("Join a Jam")
-    if offered:
-        pc2.press("Join a Jam")
-        if pc2.says("Jam link"):
-            pc2.fills("Jam link", link)
-            pc2.key("Return")
-        assert until_true(lambda: pc2.sees("hosting a Jam"), 6), "joined, or nothing said, while hosting"
-        h.picture(pc2, "w1-join-while-hosting")
+    # (Not h.starts, which reads the new link where it passes the first server.)
+    assert until_true(lambda: pc2.says("Before you start"), 8), "not back at its own start page"
+    pc2.press("Start a Jam")
+    # (The code's squares spoil the reading of everything about them: read above them, then hidden.)
+    left, top, width, _ = pc2.panel_at()
+    assert until_true(lambda: pc2.says("Anyone you give this link", (left, top, width, 275)), 15), "its own Jam did not start"
+    pc2.press("Hide code", box=(left, top, width, 275))
+    time.sleep(0.5)
+    assert pc2.says("Anyone you give this link") and not pc2.says("Join a Jam"), "a way in beside its own Jam, or the panel could not be read"
+    h.picture(pc2, "w1-hosting-on-its-own")
+    pc2.key("ctrl+shift+d", "Connect")
+    assert wait_for(lambda: pc2.says("Connect"), 8, 0.5), "no Connect"
+    h.picture(pc2, "w1-connect-while-hosting")
+    assert not pc2.says("Join a Jam") and not pc2.says("Start a Jam"), "a way in from Connect while hosting"
+    pc2.key("Escape")
     jam_open(h, pc2)
     h.ends(pc2)
-    return f"joined from beside its own start page; while hosting the way in is {'there and refused in words' if offered else 'not offered at all'}"
+    return "joined from beside its own start page; while hosting no way in is offered, in the panel or in Connect"
 
 
 async def main():
