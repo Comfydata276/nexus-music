@@ -244,7 +244,7 @@ fn run(settings: Settings) -> ExitCode {
             match settings.public_origin.as_deref().filter(|_| settings.jams) {
                 Some(origin) => {
                     capabilities.push(HAS_JAMS);
-                    live::Config::with_jams(settings.live_lines, record::revisions, origin).expect("a public origin makes a link")
+                    live::Config::with_jams_and_app(settings.live_lines, record::revisions, origin, settings.jams_app).expect("a public origin makes a link")
                 }
                 None => live::Config::new(settings.live_lines, record::revisions),
             }

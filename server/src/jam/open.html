@@ -1,0 +1,22 @@
+<style>
+#app { align-items: center; border: 1px solid var(--line); border-radius: .7rem; color: inherit; display: flex; justify-content: center; min-height: max(48px, 3rem); padding: .5rem .9rem; text-align: center; text-decoration: none; }
+#app:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#join:disabled ~ #app { display: none; }
+</style>
+<a id="app" hidden>Open in Nexus Music</a>
+<p id="noapp" class="soft" role="status" hidden>If nothing opens, Nexus Music isn't on this phone or needs an update. You can join here.</p>
+<script>
+"use strict";
+// For a browser on Android, by what it says of itself, and not for a page shown inside another app
+// ("; wv)"): such an app may put an error in the page's place, and the way in here would be gone.
+// The address names our own app, so that no other is handed the link, and this very page to come
+// back to where there is none (or one that can't join). Nothing is opened but by a press.
+if (/Android/.test(navigator.userAgent) && !/; wv\)/.test(navigator.userAgent)) {
+  const app = document.getElementById("app"), line = document.getElementById("noapp"), here = "#here";
+  app.href = "intent://" + location.host + location.pathname + "#Intent;scheme=nexusmusic;package=org.medianexus.music;S.browser_fallback_url="
+    + encodeURIComponent("https://" + location.host + location.pathname + here) + ";end";
+  app.onclick = () => { line.hidden = false; };
+  app.hidden = false;
+  line.hidden = location.hash !== here;
+}
+</script>

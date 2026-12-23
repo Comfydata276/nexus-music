@@ -311,6 +311,49 @@ async fn the_page_is_the_same_for_every_jam_and_takes_no_place() {
     assert!(matches!(one.ask(FromHost::Read(app::Ask { ask: 7 })).await, ToHost::Mine(mine) if mine.jam.as_ref().unwrap().people.is_empty()));
 }
 
+/// "Open in Nexus Music", switched on: one more script and style, both named by the policy, and no
+/// other header, answer or line of the page is another. A link that is nobody's is offered nothing.
+#[tokio::test]
+async fn switched_on_the_page_offers_the_app_and_is_otherwise_the_same() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    let config = Config::with_jams_and_app(1, revisions, ORIGIN, true).unwrap();
+    let (off, on) = (Rig::with_jams("door-app-off", &[1]).await, Rig::with_config("door-app-on", &[1], false, Arc::new(|| NOW), Some(config), DATA_BUDGET_DEFAULT).await);
+    let mut pages = Vec::new();
+    for rig in [&off, &on] {
+        let mut host = rig.open_jam(0).await;
+        let started = host.start().await;
+        let page = get(rig, &path(started.link.invitation())).await;
+        assert_eq!((page.status, page.one("content-type")), (200, Some("text/html; charset=utf-8")));
+        page.is_a_jams();
+        let gone = get(rig, &path(unknown())).await;
+        pages.push((page, gone));
+    }
+    let [(off, off_gone), (on, on_gone)] = <[_; 2]>::try_from(pages).ok().unwrap();
+    assert_eq!((off_gone.status, &off_gone.body), (404, &on_gone.body));
+    let (plain, offers) = (String::from_utf8(off.body.clone()).unwrap(), String::from_utf8(on.body.clone()).unwrap());
+    assert!(!plain.contains("Open in Nexus Music") && offers.contains("Open in Nexus Music"));
+    let (at, more) = (offers.find("<style>\n#app").unwrap(), offers.len() - plain.len());
+    assert_eq!(format!("{}{}", &offers[..at], &offers[at + more..]), plain);
+    assert!(offers.len() <= 64 * 1024);
+    for (tag, rule) in [("script", "script-src"), ("style", "style-src")] {
+        let hashes = |text: &str| -> String {
+            text.split(&format!("<{tag}>")).skip(1).map(|rest| format!(" 'sha256-{}'", STANDARD.encode(Sha256::digest(rest.split(&format!("</{tag}>")).next().unwrap())))).collect()
+        };
+        let named = |page: &Answer| -> HashSet<String> {
+            let policy = page.one("content-security-policy").unwrap();
+            policy.split("; ").find(|part| part.starts_with(rule)).unwrap().split(' ').skip(1).map(str::to_owned).collect()
+        };
+        for (page, text, many) in [(&off, &plain, 1), (&on, &offers, 2)] {
+            let hashes: HashSet<_> = hashes(text).split_whitespace().map(str::to_owned).collect();
+            assert_eq!((hashes.len(), named(page)), (many, hashes), "{rule}");
+        }
+    }
+    let rest = |page: &Answer| page.headers.iter().filter(|(name, _)| !["content-security-policy", "content-length"].contains(&name.as_str())).cloned().collect::<Vec<_>>();
+    assert_eq!(rest(&off), rest(&on));
+}
+
 #[tokio::test]
 async fn a_link_unknown_ended_or_replaced_has_one_answer() {
     let rig = Rig::with_jams("door-gone", &[1]).await;

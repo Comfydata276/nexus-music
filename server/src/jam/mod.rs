@@ -119,13 +119,14 @@ fn host_frame(say: &ToHost) -> Option<Bytes> {
 }
 
 impl Jams {
-    /// None: no link can be made of `origin`.
-    pub(crate) fn new(origin: &str, lines: Arc<Registry>, feed: Arc<Feed>, clock: Clock) -> Option<Self> {
+    /// None: no link can be made of `origin`. `opens_app`: whether the guests' page offers to
+    /// open the phone's app.
+    pub(crate) fn new(origin: &str, opens_app: bool, lines: Arc<Registry>, feed: Arc<Feed>, clock: Clock) -> Option<Self> {
         let book = Arc::new(history::Book::default());
         let inner = Inner { hall: Hall::new(origin)?, hosts: HashMap::new(), guests: HashMap::new(), due: None, book: book.clone() };
         Some(Self {
             inner: Mutex::new(inner), lines, feed, clock, stopped: AtomicU64::new(0), conns: AtomicU64::new(0), timer: AtomicBool::new(false),
-            door: door::Door::new(origin), book,
+            door: door::Door::new(origin, opens_app), book,
         })
     }
 

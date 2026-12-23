@@ -39,13 +39,22 @@ const PAGE: &str = include_str!("page.html");
 const SCRIPT: &str = "sha256-Snq/1R7mKw4Py10w8rv/adUTqol04Q55Y20fOKDKgZI=";
 const STYLE: &str = "sha256-xTKTH+qUvmi7Vq7Yt19owhg7HXMyC+SeUQAdqZ2n2r8=";
 
+/// "Open in Nexus Music", for a phone that has the app: in the page only where the owner has
+/// switched it on (`NEXUS_JAMS_APP`), with a script and a style of its own.
+const OPEN: &str = include_str!("open.html");
+const OPEN_SCRIPT: &str = "sha256-YR34jemaSepWr4rXQJkVIQVR7uqVYZWKjEghoF3Muqs=";
+const OPEN_STYLE: &str = "sha256-sFcxEhvumElFNmgtuKvxgNW9CDzKv7Ia4ognW8f7wyM=";
+/// What it stands before, whether that line is shown or not.
+const AFTER_JOIN: &str = "<p id=\"kept\"";
+
 /// The line beside Join about a Jam that is recorded, as the page has it: there, and not shown.
 const KEPT: &str = "<p id=\"kept\" class=\"soft\" hidden>";
 
 /// The page: the same for every Jam, but that one that keeps a history says so before anybody
-/// joins.
-fn page(recorded: bool) -> Cow<'static, str> {
-    if recorded { PAGE.replacen(KEPT, "<p id=\"kept\" class=\"soft\">", 1).into() } else { PAGE.into() }
+/// joins; and, everywhere or nowhere, that it offers to open the app.
+fn page(recorded: bool, opens_app: bool) -> Cow<'static, str> {
+    let page: Cow<'static, str> = if recorded { PAGE.replacen(KEPT, "<p id=\"kept\" class=\"soft\">", 1).into() } else { PAGE.into() };
+    if opens_app { page.replacen(AFTER_JOIN, &format!("{OPEN}{AFTER_JOIN}"), 1).into() } else { page }
 }
 
 /// What every answer under `/jam/` carries, the policy aside: a refusal too.
@@ -84,19 +93,22 @@ const BYTES_PER_SECOND: usize = GUEST_FRAMES_PER_SECOND * (FROM_GUEST_MAX + 14);
 pub(super) struct Door {
     origin: String,
     policy: String,
+    opens_app: bool,
     lane: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
 }
 
 impl Door {
     /// `origin` is the server's public origin, `https://` and all, that links are made of.
-    pub fn new(origin: &str) -> Self {
+    /// `opens_app`: whether the page offers to open the phone's app.
+    pub fn new(origin: &str, opens_app: bool) -> Self {
         let socket = origin.replacen("https:", "wss:", 1);
+        let (script, style) = if opens_app { (format!("'{SCRIPT}' '{OPEN_SCRIPT}'"), format!("'{STYLE}' '{OPEN_STYLE}'")) } else { (format!("'{SCRIPT}'"), format!("'{STYLE}'")) };
         let policy = format!(
-            "default-src 'none'; script-src '{SCRIPT}'; style-src '{STYLE}'; connect-src {socket}; \
+            "default-src 'none'; script-src {script}; style-src {style}; connect-src {socket}; \
              base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
         );
-        Self { origin: origin.to_owned(), policy, lane: Arc::new(Semaphore::new(LANE)), sockets: Arc::new(Semaphore::new(SOCKETS)) }
+        Self { origin: origin.to_owned(), policy, opens_app, lane: Arc::new(Semaphore::new(LANE)), sockets: Arc::new(Semaphore::new(SOCKETS)) }
     }
 
     fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> {
@@ -170,7 +182,7 @@ pub(crate) async fn serve<R: Send>(jams: Arc<Jams>, target: Target, head: Head, 
         match target {
             Target::Page(invitation) => {
                 if let Some(recorded) = jams.recorded(&invitation) {
-                    return answer_bytes(stream, &door.answer(StatusCode::OK, &page(recorded)), false).await;
+                    return answer_bytes(stream, &door.answer(StatusCode::OK, &page(recorded, door.opens_app)), false).await;
                 }
                 shell.count(Refusal::NoSuchPath);
                 return answer_bytes(stream, &door.words(StatusCode::NOT_FOUND), false).await;
@@ -404,10 +416,34 @@ mod tests {
     /// is that the line is seen.
     #[test]
     fn the_line_about_a_record_is_shown_only_for_one() {
-        let (plain, recorded) = (page(false), page(true));
+        let (plain, recorded) = (page(false, false), page(true, false));
         let line = "Names and picks are kept in a history.</p>";
         assert!(plain.contains(&format!("{KEPT}{line}")));
         assert!(!recorded.contains(KEPT) && recorded.contains(&format!("<p id=\"kept\" class=\"soft\">{line}")));
         assert_eq!(plain.len() - recorded.len(), " hidden".len());
+    }
+
+    /// Not switched on, the page and its policy are what they were before there was such a thing.
+    /// Switched on, that one piece is put in after Join, once, and the policy names what is in it.
+    #[test]
+    fn the_app_is_offered_only_where_it_is_switched_on() {
+        let origin = "https://jams.example.org:8443";
+        let policy = |script: &str, style: &str| format!(
+            "default-src 'none'; script-src {script}; style-src {style}; connect-src wss://jams.example.org:8443; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
+        );
+        assert_eq!(page(false, false), PAGE);
+        assert_eq!(Door::new(origin, false).policy, policy(&format!("'{SCRIPT}'"), &format!("'{STYLE}'")));
+        for word in ["intent:", "nexusmusic", "Nexus Music", "Android"] {
+            assert!(!PAGE.contains(word) && !page(true, false).contains(word) && OPEN.contains(word), "{word}");
+        }
+        for recorded in [false, true] {
+            let (without, with) = (page(recorded, false), page(recorded, true));
+            assert_eq!(with.matches(OPEN).count(), 1);
+            assert_eq!(with.replacen(OPEN, "", 1), without);
+            let [join, open, kept] = ["id=\"join\"", "id=\"app\"", "id=\"kept\""].map(|id| with.find(id).unwrap());
+            assert!(join < open && open < kept);
+        }
+        assert_eq!(Door::new(origin, true).policy, policy(&format!("'{SCRIPT}' '{OPEN_SCRIPT}'"), &format!("'{STYLE}' '{OPEN_STYLE}'")));
     }
 }

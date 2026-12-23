@@ -8,6 +8,9 @@ import test from "node:test";
 import vm from "node:vm";
 
 const PAGE = readFileSync(new URL("../src/jam/page.html", import.meta.url), "utf8");
+// What the server puts before that line where `NEXUS_JAMS_APP` is on (`door.rs`, `page`).
+const OPEN = readFileSync(new URL("../src/jam/open.html", import.meta.url), "utf8");
+const OPEN_SCRIPT = OPEN.match(/<script>([\s\S]*)<\/script>/)[1];
 const SCRIPT = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
 const IDS = [...PAGE.matchAll(/ id="([a-z]+)"/g)].map(found => found[1]);
 const PATH = "/jam/" + "0a".repeat(24);
@@ -52,9 +55,10 @@ class Browser {
   /**
    * `kept`: what this browser holds for every tab, and `session` what this tab holds alone, before
    * the page was loaded. `refuses`: `true` for a browser that keeps nothing, `"local"` for one that
-   * keeps things for a tab alone. `luck`: what chance gives.
+   * keeps things for a tab alone. `luck`: what chance gives. `opens`: whether the server offers the
+   * app, `agent` what the browser says of itself, and `hash` what stands after the address.
    */
-  constructor({ kept = {}, session = {}, path = PATH, luck = 0.5, refuses = false } = {}) {
+  constructor({ kept = {}, session = {}, path = PATH, luck = 0.5, refuses = false, opens = false, agent = "", hash = "" } = {}) {
     this.now = 1_000_000;
     this.timers = new Map();
     this.sockets = [];
@@ -65,6 +69,7 @@ class Browser {
     this.session = session;
     this.active = null;
     this.at = Object.fromEntries(IDS.map(id => [id, new Element(id, this, id)]));
+    if (opens) for (const [, tag, id] of OPEN.matchAll(/<(\w+) id="([a-z]+)"[^>]* hidden>/g)) this.at[id] = Object.assign(new Element(tag, this, id), { hidden: true });
     this.at.jam.hidden = this.at.again.hidden = this.at.kept.hidden = true;
     const browser = this;
     class Socket {
@@ -98,9 +103,9 @@ class Browser {
       hidden: false, getElementById: id => this.at[id], createElement: tag => new Element(tag, this), addEventListener: listen,
       get activeElement() { return browser.active; },
     };
-    vm.runInNewContext(SCRIPT, {
+    const world = vm.createContext({
       document: this.document, addEventListener: listen,
-      location: { host: "jams.example.org", pathname: path },
+      location: { host: "jams.example.org", pathname: path, hash }, navigator: { userAgent: agent },
       localStorage: storage(kept, refuses !== false), sessionStorage: storage(session, refuses === true),
       WebSocket: Socket, TextEncoder, atob, JSON, Object,
       Math: Object.assign(Object.create(Math), { random: () => this.luck }),
@@ -108,6 +113,8 @@ class Browser {
       setTimeout: (act, ms) => timer(act, ms, false), clearTimeout: id => this.timers.delete(id),
       setInterval: (act, ms) => timer(act, ms, true), clearInterval: id => this.timers.delete(id),
     });
+    if (opens) vm.runInContext(OPEN_SCRIPT, world);
+    vm.runInContext(SCRIPT, world);
   }
 
   get line() { return this.sockets.at(-1); }
@@ -2579,6 +2586,8 @@ test("the phone page matches both digests in the server policy", () => {
   const digest = text => "sha256-" + createHash("sha256").update(text).digest("base64");
   assert.deepEqual([digest(SCRIPT), digest(PAGE.match(/<style>([\s\S]*)<\/style>/)[1])],
     ["SCRIPT", "STYLE"].map(name => door.match(new RegExp('const ' + name + ': &str = "(.*?)"'))[1]));
+  assert.deepEqual([digest(OPEN_SCRIPT), digest(OPEN.match(/<style>([\s\S]*)<\/style>/)[1])],
+    ["OPEN_SCRIPT", "OPEN_STYLE"].map(name => door.match(new RegExp('const ' + name + ': &str = "(.*?)"'))[1]));
 });
 
 test("steering revoked while another change is pending cancels unnumbered edits", () => {
@@ -3207,4 +3216,84 @@ test("reading back a successful earlier steer keeps the retired Clear notice for
   b.answered(200);
   assert.equal(b.said, "");
   assert.deepEqual(b.all("steer").map(it => it.do), [{ skip: { song: "s" } }]);
+});
+
+// ----- Open in Nexus Music ---------------------------------------------------------------------
+
+const PIXEL = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36";
+const ANDROID = [
+  PIXEL,
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (Android 15; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0",
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/29.0 Chrome/136.0.0.0 Mobile Safari/537.36",
+];
+const OTHERS = [
+  "",
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
+  // Shown inside another app, which may put an error in the page's place.
+  "Mozilla/5.0 (Linux; Android 15; Pixel 7 Build/AP4A.250105.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/145.0.0.0 Mobile Safari/537.36",
+];
+const FALLBACK = "https%3A%2F%2Fjams.example.org%2Fjam%2F" + "0a".repeat(24) + "%23here";
+
+test("an Android browser is offered the app, by an address for it alone, and nobody else is", () => {
+  for (const agent of ANDROID) {
+    const b = new Browser({ opens: true, agent });
+    assert.ok(b.atDoor && !b.at.app.hidden && b.at.noapp.hidden, agent);
+    assert.equal(b.at.app.href, "intent://jams.example.org" + PATH + "#Intent;scheme=nexusmusic;package=org.medianexus.music;S.browser_fallback_url=" + FALLBACK + ";end");
+  }
+  for (const agent of OTHERS) {
+    const b = new Browser({ opens: true, agent });
+    assert.ok(b.atDoor && b.at.app.hidden && b.at.noapp.hidden, agent);
+    assert.equal(b.at.app.href, undefined);
+  }
+});
+
+test("not switched on, there is nothing of the app in the page", () => {
+  assert.doesNotMatch(PAGE, /intent:|nexusmusic|Nexus Music|Android|"app"|"noapp"/);
+  const b = new Browser({ agent: PIXEL });
+  assert.ok(b.atDoor && b.at.app === undefined);
+});
+
+// Where nothing opens the person must not be left wondering: the line is there whichever browser.
+test("a press on it says what to do if nothing opens, joins nothing, and Join is as it was", () => {
+  const b = new Browser({ opens: true, agent: PIXEL });
+  b.at.name.value = "Sam";
+  b.at.app.onclick();
+  assert.ok(!b.at.noapp.hidden && !b.at.app.hidden);
+  b.pass(60_000);
+  assert.equal(b.sockets.length, 0);
+  assert.deepEqual(b.kept, {});
+  assert.ok(b.atDoor);
+  b.press("Sam");
+  b.welcomed();
+  assert.ok(b.inside);
+});
+
+test("come back to because nothing opened, the page says so and is otherwise the same", () => {
+  const b = new Browser({ opens: true, agent: PIXEL, hash: "#here" });
+  assert.ok(b.atDoor && !b.at.app.hidden && !b.at.noapp.hidden);
+  b.press("Sam");
+  assert.equal(b.line.address, "wss://jams.example.org" + PATH + "/live");
+  b.welcomed();
+  assert.ok(b.inside);
+  assert.deepEqual(Object.keys(b.kept), [SHELF]);
+  // For another browser it is an address like any other; and so is any other word there.
+  for (const about of [{ agent: OTHERS[1], hash: "#here" }, { agent: PIXEL, hash: "#elsewhere" }]) assert.ok(new Browser({ opens: true, ...about }).at.noapp.hidden);
+});
+
+// It is part of the door, and goes and comes with it; and not while a Join is on its way, or one
+// person might come in twice.
+test("the app is offered at the door alone", () => {
+  assert.match(PAGE.match(/<form id="door"[\s\S]*?<\/form>/)[0], /<button id="join" class="main">Join<\/button>\n<p id="kept"/);
+  assert.equal(PAGE.split('<p id="kept"').length, 2);
+  assert.match(OPEN, /#join:disabled ~ #app \{ display: none; \}/);
+  const b = new Browser({ opens: true, agent: PIXEL });
+  b.press("Sam");
+  assert.ok(b.at.join.disabled);
+  b.opened();
+  b.told(no("name"));
+  assert.ok(b.atDoor && !b.at.app.hidden, "refused, it is there again");
 });

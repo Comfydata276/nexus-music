@@ -36,6 +36,10 @@ pub struct Settings {
     /// Jams (`NEXUS_JAMS`): off unless given as on, and only with linking and the public
     /// origin, which their links are made of. Off, nothing of them is said or answered.
     pub jams: bool,
+    /// Whether the guests' page offers an Android phone to open the app (`NEXUS_JAMS_APP`):
+    /// off unless given as on. It says nothing where there is no page, so that Jams are switched
+    /// off without it.
+    pub jams_app: bool,
     /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
     pub live_lines: usize,
     /// Lidarr as this container reaches it (`NEXUS_LIDARR`, design 16; step 3), e.g.
@@ -133,13 +137,18 @@ impl Settings {
             Some("on") => true,
             Some(_) => return Err("NEXUS_JAMS is wrong: give on or off".into()),
         };
+        let jams_app = match get("NEXUS_JAMS_APP").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err("NEXUS_JAMS_APP is wrong: give on or off".into()),
+        };
         let live_lines = match setting("NEXUS_LIVE_LINES") {
             None => crate::bounds::LIVE_LINES_DEFAULT,
             Some(value) => value.parse::<usize>().ok()
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, live_lines, lidarr })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, jams_app, live_lines, lidarr })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -282,6 +291,7 @@ mod tests {
             recap_allowance: nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
             linking: true,
             jams: false,
+            jams_app: false,
             live_lines: crate::bounds::LIVE_LINES_DEFAULT,
             lidarr: None,
         };
@@ -316,6 +326,23 @@ mod tests {
         // A word that is neither: the setting and the two there are, and nothing else.
         for word in ["yes", "ON", "on ", "1", ""] {
             assert_eq!(read(&with(&[("NEXUS_JAMS", word), origin])).unwrap_err(), "NEXUS_JAMS is wrong: give on or off");
+        }
+    }
+
+    #[test]
+    fn the_page_offers_the_app_only_if_that_is_said() {
+        let origin = ("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
+        for (word, on) in [(None, false), (Some("off"), false), (Some("on"), true)] {
+            let app = word.map(|word| ("NEXUS_JAMS_APP", word));
+            // With Jams, and without: it keeps no server from starting.
+            for jams in ["on", "off"] {
+                let pairs: Vec<_> = [("NEXUS_JAMS", jams), origin].into_iter().chain(app).collect();
+                let settings = read(&with(&pairs)).unwrap();
+                assert_eq!((settings.jams, settings.jams_app), (jams == "on", on), "{word:?}, {jams}");
+            }
+        }
+        for word in ["yes", "ON", "on ", "1", ""] {
+            assert_eq!(read(&with(&[("NEXUS_JAMS_APP", word)])).unwrap_err(), "NEXUS_JAMS_APP is wrong: give on or off");
         }
     }
 

@@ -72,6 +72,7 @@ The server (`server/src/jam`) keeps locks, queues and wiring:
 | `outbox.rs` | what waits for one guest, bounded; the newest view takes the place of an unsent one, and the picture goes before the guest does |
 | `history.rs` | what waits to be written, the one task that has it written, and the host's three calls |
 | `door.rs` | the guests' page and socket: their lane at the request gate, their headers, the socket's own limits |
+| `open.html` | "Open in Nexus Music", put into the page only where that is switched on |
 | `page.html` | the page, whole: its one script and one style are named by their digests in its policy. The script's rules are tested in `server/tests/page.test.mjs` |
 
 A line's Jam slot is in `server/src/live/mailbox.rs`; the opening's `X-Nexus-Jam`, and which targets
@@ -451,6 +452,21 @@ rising sequence of its own.
 
 ### What the page does with it
 
+- **"Open in Nexus Music"** stands under Join where the server's `NEXUS_JAMS_APP` is `on`, for a browser
+  that says it is on Android, and at the door alone. It is off unless given; off, the page and its
+  policy are what they are without it (`open.html`, which `door.rs`, `page`, puts in; its script and
+  style have digests of their own). A press opens
+  `intent://<host>/jam/<code>#Intent;scheme=nexusmusic;package=org.medianexus.music;S.browser_fallback_url=<this page>#here;end`
+  (the last part escaped): our own Android app and no other, which puts the link in the box on its Join
+  page and joins nothing. **The scheme and the path are promised to installed apps.** The page opens
+  nothing by itself and says nothing over a line. With no app there, or one from before it could join,
+  the browser stays on this page or comes back to it, and the line "If nothing opens, …" is under the button
+  from the press on; `#here` shows that line and nothing else. Not in a page shown inside another app
+  (`; wv)` in what the browser says of itself), which may put an error in the page's place.
+- **A song on its way is not a pause.** The host says a song is silent until its player has it. After one
+  that played it counts as playing until it sounds, for 3 s at most (`LOADS`), by the app guest's rule
+  (`core/src/nexus/jam/joined/line.rs`, `loads`). A Pause answered here ends that at once. At the end of the
+  host's queue, where the host stands at its first song, stopped, "Paused" is so much late.
 - **Nothing before Join.** Loading it opens no socket and tells nobody; the name is sent when Join
   is pressed, and a name that is too long is refused in words and never cut. There is one button and
   no box to tick. The line "Names and picks are kept in a history" stands in the

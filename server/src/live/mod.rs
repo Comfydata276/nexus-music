@@ -46,12 +46,17 @@ impl Config {
     /// As [`Self::new`], with Jams whose links are at `origin`. None if no link can be made
     /// of it.
     pub fn with_jams(cap: usize, read_revisions: ReadRevisions, origin: &str) -> Option<Self> {
+        Self::with_jams_and_app(cap, read_revisions, origin, false)
+    }
+
+    /// As [`Self::with_jams`], and whether the guests' page offers to open the phone's app.
+    pub fn with_jams_and_app(cap: usize, read_revisions: ReadRevisions, origin: &str, opens_app: bool) -> Option<Self> {
         let feed = Arc::new(Feed::default());
         let mut registry = Registry::new(cap);
         registry.feed = Some(feed.clone());
         let clock = registry.clock;
         let registry = Arc::new(registry);
-        let jams = Jams::new(origin, registry.clone(), feed, clock)?;
+        let jams = Jams::new(origin, opens_app, registry.clone(), feed, clock)?;
         Some(Self { registry, read_revisions, jams: Some(Arc::new(jams)) })
     }
 }

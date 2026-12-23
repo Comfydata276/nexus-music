@@ -123,6 +123,7 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
         ("NEXUS_LIDARR", Some("lidarr:8686"), "NEXUS_LIDARR is wrong"),
         ("NEXUS_LINKING", Some("false"), "NEXUS_LINKING is wrong"),
         ("NEXUS_JAMS", Some("true"), "NEXUS_JAMS is wrong"),
+        ("NEXUS_JAMS_APP", Some("true"), "NEXUS_JAMS_APP is wrong"),
         ("NEXUS_JAMS", Some("on"), "NEXUS_JAMS is on and NEXUS_PUBLIC_ORIGIN is missing"),
         ("NEXUS_STATE", Some(inside.as_str()), "NEXUS_STATE is wrong"),
         ("NEXUS_DATA", Some(missing.as_str()), "NEXUS_DATA is wrong: there is no folder"),
