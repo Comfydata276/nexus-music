@@ -339,3 +339,70 @@ class ToldOfThePausedAlbum(Check):
 
     def test_one_that_tells_the_albums_name_fails(self):
         self.fails(lambda: self.told(self.ALBUM, more="Long Hours"), "Long Hours")
+
+
+class SettingsApp(App):
+    """Settings' Account page as the rig's pictures of 21 Dec have it: rows down the page, 503 px of it in the window, a
+    notch of the wheel 125 px. The rows of Jams come once the server has answered, and with them the page grows."""
+    ROWS = [("Device name", 309), ("Your devices", 435), ("Change password", 522), ("Listening history", 602), ("Keep a history of my Jams", 661),
+            ("Guests can steer", 782), ("Import playlists from Spotify", 906)]
+
+    def __init__(self, test, folder, answered=0, on_page=False, never=False):
+        super().__init__(test, folder)
+        self.answered, self.never, self.open, self.tab, self.down, self.off = test.now + answered, never, on_page, "Account" if on_page else "Appearance", 0, set()
+
+    def rows_now(self):
+        there = self.test.now >= self.answered
+        return [row for row in self.ROWS if row[1] < 602 or there and not (self.never and row[1] in (661, 782))]
+
+    def drawn(self):
+        foot = max(0, (self.rows_now()[-1][1] + 60) - 690)
+        self.down = min(self.down, foot)
+        lines = [("Nexus Music", 131, 93, "plain"), ("Queue", 885, 92, "plain")]
+        if self.open:
+            lines += [("Settings", 340, 100, "plain"), *((tab, x, 154, "dim" if tab == self.tab else "plain") for tab, x in (("Appearance", 344), ("Storage", 594), ("Account", 676)))]
+        if self.open and self.tab == "Account":
+            lines += [(line, 384, y - self.down, "plain") for line, y in self.rows_now() if 187 < y - self.down < self.size[1] - 56]
+        return lines
+
+    def scrolled(self, down):
+        self.down = max(0, self.down + 125 * down)
+
+    def settings(self):
+        return {name: True for name in self.off}
+
+    def pressed(self, x, y):
+        if (x, y) == (974, 32):
+            self.open = True
+        elif abs(x - 676) < 30 and abs(y - 154) < 10:
+            self.tab, self.down = "Account", 0
+        for line, name, below in (("Keep a history of my Jams", "jam_history_off", 36), ("Guests can steer", "jam_steer_off", 19)):
+            if x == 790 and dict(self.rows_now()).get(line, -999) - self.down + below == y:
+                self.off ^= {name}
+
+
+class FoundInSettings(Check):
+    """hosting.keeps and hosting.steer_setting: a setting is scrolled to, whenever its row comes."""
+
+    def switched(self, work, name, **how):
+        pc = SettingsApp(self, self.folder, **how)
+        work(house(pc), pc, False)
+        self.assertEqual(pc.off, {name})
+
+    def test_rows_that_come_with_the_servers_answer(self):
+        for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
+            with self.subTest(name):
+                self.switched(work, name, answered=40)
+
+    def test_the_page_open_already(self):
+        for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
+            with self.subTest(name):
+                self.switched(work, name, on_page=True, answered=20)
+
+    def test_from_the_top(self):
+        for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
+            with self.subTest(name):
+                self.switched(work, name)
+
+    def test_a_setting_that_is_not_there_is_said(self):
+        self.fails(lambda: self.switched(hosting.keeps, "", never=True), "no such setting")
