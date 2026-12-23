@@ -157,6 +157,15 @@ def read_label(path):
         return None
 
 
+def free_for(path, slice_name, places):
+    """Whether a walk of this slice may call this home its own: none is there yet, or it is the slice's own, or
+    another's whose time is over. One without a label was made by somebody's hand, or by an older kit: it stays."""
+    if not os.path.lexists(path):
+        return True
+    label = read_label(path)
+    return label is not None and (label["slice"] == slice_name or label["until"] <= places.now())
+
+
 def end_now(path, places):
     """Its time is over from now on: for a home that would be deleted, were no gate running."""
     label = read_label(path)
@@ -328,7 +337,7 @@ def end_of_walk(homes, slice_name, places, keep=""):
             shutil.rmtree(path, ignore_errors=True)
             why = "the delete failed" if os.path.lexists(path) else None
         elif why is None and label is None:
-            why = "no label: not one this kit may delete"
+            why = "it was not made by this walk (no label of the kit's in it)"
         elif why is None and label["slice"] != slice_name:
             why = f"it is slice {label['slice']}'s"
         elif why is None:

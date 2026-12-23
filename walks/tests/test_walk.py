@@ -95,8 +95,8 @@ class StartingCopy(House):
         self.assertTrue(old.exists())
 
 
-class Ends(House):
-    """run.py's tear-down, with stand-ins for the servers and the phone's own command."""
+class AWalk(House):
+    """One walk of run.py's, with stand-ins for the servers and the phone's own command."""
 
     def setUp(self):
         super().setUp()
@@ -122,6 +122,8 @@ class Ends(House):
         walk_run.tear_down(self.walk, self.run_, True, argparse.Namespace(phone_repo=None, keep_homes=words.get("keep_homes", False)))
         return next(line for line in self.lines if "homes" in line)
 
+
+class Ends(AWalk):
     def test_records_first_then_the_homes(self):
         self.assertEqual(self.end(), "walk: homes deleted: PC, phone")
         self.assertEqual(self.order, ["PC closed", "phone log", "phone log", "emulator down", "servers down"])
@@ -163,6 +165,52 @@ class Ends(House):
         other = self.pc("nexus-walks-a", "a-b")
         walk_run.home.remove_slice(self.run_)
         self.assertTrue(other.exists() and not self.home.exists())
+
+
+class BringUp(AWalk):
+    """run.py's `bring_up`: whose phone it is, looked at before the emulator starts, labelled whatever comes."""
+
+    def setUp(self):
+        super().setUp()
+        homes.delete(self.phone_, self.p, timed=False, held=True)
+        self.comes = lambda: self.phone(self.phone_.parents[3], label=False)
+        for name in ("up", "song_ids"):
+            self.enterContext(mock.patch.object(walk_run.rig, name, lambda *_, **__: None))
+        self.enterContext(mock.patch.object(walk_run, "put_in", lambda *_: None))
+        self.enterContext(mock.patch.object(walk_run, "emulator", lambda repo, run, what: self.comes() and None))
+        self.enterContext(mock.patch.object(walk_run, "Windows", lambda *_, **__: self.walk.pc))
+        self.enterContext(mock.patch.dict(sys.modules, {"phone": SimpleNamespace(Phone=lambda _: self.walk.phone)}))
+        self.walk.gates = {}
+        self.walk.gate = self.gate
+
+    def gate(self, name, test):
+        self.walk.gates[name] = test() if name in ("servers", "emulator") else "not in this test"
+        return self.walk.gates[name] is None
+
+    def bring_up(self):
+        walk_run.bring_up(self.walk, self.run_, argparse.Namespace(which="local", windows=None, seed=None, phone_repo=None, breaks=[], apk=None), True, self.run_.run_dir)
+
+    def test_a_phone_that_came_is_this_walks(self):
+        self.bring_up()
+        self.assertEqual(homes.read_label(self.phone_)["slice"], "a")
+        self.assertEqual(self.end(), "walk: homes deleted: PC, phone")
+
+    def test_a_phone_prepared_by_hand_stays(self):
+        self.phone(self.phone_.parents[3], label=False)
+        self.bring_up()
+        self.assertIn("homes LEFT: phone", self.end())
+        self.assertTrue(self.phone_.exists())
+
+    def test_a_phone_another_slice_kept_stays_theirs_until_its_time(self):
+        self.phone(self.phone_.parents[3], "b")
+        self.bring_up()
+        self.assertIn("slice b's", self.end())
+        self.assertEqual(homes.read_label(self.phone_)["slice"], "b")
+        self.later()
+        self.pc("nexus-walks-a")
+        self.lines.clear()
+        self.bring_up()
+        self.assertEqual(self.end(), "walk: homes deleted: PC, phone")
 
 
 class Words(House):

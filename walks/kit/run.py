@@ -275,8 +275,10 @@ def bring_up(w, run, args, use_phone, out):
     if use_phone:
         from phone import Phone
         w.phone = Phone(run.slice)
+        ours = homes.free_for(homes.phone_home(emulator_cache(run)), run.slice, homes.Places())
         up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up"))
-        label_phone(run)
+        if ours:
+            label_phone(run)
         if up:
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
             if args.which in ("linking", "presses", "all", "car") and w.gates.get("pc") is None and w.gates.get("phone") is None:
@@ -422,7 +424,8 @@ def own_homes(run, use_phone):
 
 
 def label_phone(run):
-    """The phone's home labelled, once it has started: from then on it's this walk's to delete. (Not where
+    """The phone's home labelled, once it has started: from then on it's this walk's to delete. Never one that was
+    there before and is somebody's (`homes.free_for`, asked before the start). (Not where
     phones are kept for everybody, the nightly's own among them: `homes.allowed`.)"""
     cache = emulator_cache(run)
     homes.write_label(homes.phone_home(cache), "phone", run.slice, run.homes.name, [f"nexus-emu-{run.slice}-phone"],

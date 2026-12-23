@@ -276,8 +276,8 @@ deleting its own, after the apps' records are copied into its evidence (`evidenc
 - Each home has a label inside (`.nexus-home.json`): slice, run, containers, and **until when it may
   stay, three days after its last start**. `--keep` and `--keep-homes` leave homes until then.
 - `NEXUS_KEEP_EMULATOR=1` leaves the phone for the next walk; it goes with the last, run without it.
-- The phone of `NEXUS_ANDROID_CACHE` is deleted at the end **even if it was there before the walk**.
-  Use `--keep-homes` for one you have prepared.
+- A phone that was in `NEXUS_ANDROID_CACHE` before the walk without a label (prepared by hand, or by an
+  older kit), or that another slice keeps, is used but never labelled or deleted: the last line says so.
 - Only `home/.android/avd/nexus-phone.avd` in that folder goes. Its `shots`, `logs` and `sdk` (a link
   to the shared SDK) stay. The nightly's own phone and the machine's shared ones are never deleted.
 - While a gate runs a phone is left to the sweep: a large delete slows the gate's timed tests.
