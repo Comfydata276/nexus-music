@@ -297,6 +297,7 @@ class EndOfWalk(House):
 
     def test_a_gate_leaves_the_phone_to_the_sweep(self):
         pc, phone = self.pc(), self.phone()
+        self.later(0.001)                        # (the files are of the real now: the walk ends after them, not in the same instant)
         gate = self.hold(self.p.gate_lock)
         self.assertIn("left to the sweep", self.end(pc, phone))
         self.assertTrue(phone.exists() and not pc.exists())
