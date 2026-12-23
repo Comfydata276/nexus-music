@@ -107,6 +107,19 @@ class StartingCopy(House):
         self.assertEqual(len({name for name, _ in self.ended}), 1)
         self.assertTrue(all(limit for _, limit in self.ended))       # (docker hanging would hold every slice)
 
+    def test_no_old_one_goes_while_a_gate_runs(self):
+        gate = self.hold(self.p.gate_lock)
+        for n, image in enumerate(("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc")):
+            self.image = image
+            with self.use() as template:
+                os.utime(template, (n + 1, n + 1))
+        self.assertEqual(len(list(self.p.shared.glob("wine-template-*"))), 3)
+        gate.close()
+        self.image = "dddddddddddd"
+        with self.use():
+            pass
+        self.assertEqual(sorted(path.name[-1] for path in self.p.shared.glob("wine-template-*")), ["c", "d"])
+
     def test_ten_copies_leave_it_as_it_was(self):
         def sums(folder):
             return {str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest() for path in folder.rglob("*") if path.is_file()}
