@@ -335,6 +335,14 @@ class Own(House):
         self.assertIn("working copy", self.said[0])
         self.assertTrue(home.exists())
 
+    def test_not_another_slices(self):
+        kept = self.pc("nexus-walks", "b")
+        self.assertEqual(self.run_it("delete", str(kept)), 1)
+        self.assertIn("slice b's", self.said[0])
+        self.assertTrue(kept.exists())
+        self.assertEqual(self.run_it("delete", str(kept), slice_name="b"), 0)
+        self.assertFalse(kept.exists())
+
     def test_wrong_words(self):
         for words in ((), ("delete",), ("make",), ("sweep", "--now"), ("list", "x")):
             self.assertEqual(self.run_it(*words), 2)

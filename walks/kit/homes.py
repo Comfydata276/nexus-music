@@ -12,7 +12,7 @@ counts as no. It never stops a container and never ends a process. A home withou
 before 23 Dec 2026) can't be swept at all.
 
     walks/homes make <folder> [<container> ...]   a labelled home of your own, for a script of yours
-    walks/homes delete <folder>                   delete it now, by the same questions but the time
+    walks/homes delete <folder>                   delete one of your slice's now, by the same questions but the time
     walks/homes list                              every labelled home, until when, and what holds it
     walks/homes sweep [--dry-run]                 as walks/run --sweep"""
 import contextlib
@@ -372,7 +372,10 @@ def main(words, places=None, say=print):
         say(f"homes: {path} may stay until {when(until)}" if until else f"homes: not made: {path} is behind a link")
         return 0 if until else 1
     if what == "delete" and len(rest) == 1:
-        why = delete(Path(os.path.abspath(rest[0])), places, timed=False)
+        path = Path(os.path.abspath(rest[0]))
+        label = read_label(path)
+        why = f"it is slice {label['slice']}'s (NEXUS_SLICE says who you are)" if label and label["slice"] != slice_name \
+            else delete(path, places, timed=False)
         say(f"homes LEFT: {rest[0]}, {why}" if why else f"homes deleted: {rest[0]}")
         return 1 if why else 0
     if what == "list" and not rest:
@@ -383,7 +386,7 @@ def main(words, places=None, say=print):
     if what == "sweep" and rest in ([], ["--dry-run"]):
         sweep(places, dry=bool(rest), say=say)
         return 0
-    say("walks/homes make <folder> [<container> ...] (needs NEXUS_SLICE) | delete <folder> | list | sweep [--dry-run]")
+    say("walks/homes make <folder> [<container> ...] | delete <folder> (both need NEXUS_SLICE) | list | sweep [--dry-run]")
     return 2
 
 
