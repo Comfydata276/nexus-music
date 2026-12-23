@@ -32,6 +32,7 @@ class Rig:
         self.port = port
         self.logs = []
         self.front = None
+        self.offers_app = None   # NEXUS_JAMS_APP, where it is given
 
     def name(self, part):
         return self.run.name(part)
@@ -47,6 +48,7 @@ class Rig:
     def env(self):
         return ["-e", f"NEXUS_PROXY={SUBNET}2", "-e", "NEXUS_MUSIC_SERVER=http://127.0.0.1:9",
                 "-e", f"NEXUS_PUBLIC_ORIGIN={self.run.nexus_origin}", "-e", "NEXUS_LINKING=on", "-e", "NEXUS_JAMS=on",
+                *(["-e", f"NEXUS_JAMS_APP={self.offers_app}"] if self.offers_app else []),
                 "-v", f"{self.name('data')}:/data", "-v", f"{self.name('store')}:/state", "--user", "65532:65532"]
 
     def backend_up(self):
