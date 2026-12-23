@@ -1136,7 +1136,9 @@ export component Chip inherits Rectangle {
             return reject;
         }
         focus-gained(reason) => { root.keys-gained(); }
-        focus-lost(reason) => { root.keys-lost(); }
+        // (Another program in front takes the keyboard from the window, not from the chip: it has
+        // it again when the window comes back.)
+        focus-lost(reason) => { if reason != FocusReason.window-activation { root.keys-lost(); } }
     }
 
     touch := TouchArea {
