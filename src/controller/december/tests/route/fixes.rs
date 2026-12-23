@@ -5,6 +5,7 @@ mod first_song;
 mod period_keys;
 mod ranks;
 mod stats_keys;
+mod stats_notice;
 
 // In the page and its scrollable children. The ranked song repeats the opening
 // card's title, so take the last instance in reading order.

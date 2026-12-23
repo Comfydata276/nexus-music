@@ -799,6 +799,43 @@ fn after_delete_the_keyboard_is_on_the_next_row() {
     });
 }
 
+/// What had the keyboard goes while another program is in front (its row, or the Jam): back here, the first key is the window's.
+#[test]
+fn gone_while_another_program_was_in_front_the_window_has_the_keyboard() {
+    for ends in [false, true] {
+        with_window(|ctl| {
+            let screens = Screens::new(ctl);
+            let mut server = Server::joined(ctl, true);
+            SOUNDS.set(Some(false));
+            screens.sized(SIZES[1]);
+            screens.panel().set_open(true);
+            screens.tabs_until(|| screens.panel().get_has_keys());
+            (0..4).for_each(|_| screens.key(Key::Tab));
+            assert!(screens.guest().get_keys_on() != "", "not on a row: this shows nothing");
+            let window = ctl.ui.window();
+            window.dispatch_event(WindowEvent::WindowActiveChanged(false));
+            screens.settle();
+            if ends {
+                stage::hears(Heard::Message(br#"{"over":{"why":"ended"}}"#));
+                ctl.guest_show();
+            } else {
+                server.shows(|view| view.queue = Upto::none(), true);
+            }
+            screens.settle();
+            window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+            screens.settle();
+            assert!(!screens.panel().get_has_keys());
+            let before = own(ctl);
+            screens.key(" ");
+            if ends {
+                assert_ne!(own(ctl), before, "Space is not the own player's again");
+            } else {
+                assert_eq!(server.presses(), ["pause"], "the first key is lost");
+            }
+        });
+    }
+}
+
 impl Screens<'_> {
     /// The keyboard to the window, and by Tab from there until `there` says so. How many it took.
     fn tabs_until(&self, there: impl Fn() -> bool) -> usize {
