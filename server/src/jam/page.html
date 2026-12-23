@@ -205,6 +205,8 @@ const SLOW_START = 2000;
 // pause, for so long at most. (At the end of its queue the host stands at its first song, stopped,
 // and says no more of it than that: the button is then so much late.)
 const LOADS = 3000;
+// How much nearer to each other two views may come than they were said.
+const UNEVEN = 500;
 const CLEAR_AGE = 30000;
 // Searches and changes are numbered apart, from one each, and a refusal names only the number. The
 // server asks of a search's that it rises: so they begin where no change's will come.
@@ -877,11 +879,14 @@ function loaded() {
 // keeps its number, and is at its beginning.)
 function load(now) {
   const was = seen ? view.now : null, played = was?.sounding && !hushed;
+  // Further on, by no more than there was time to hear: it was played, and is paused. Otherwise it was
+  // only put there (one that goes on from where it was left is said at 0 first), or is said once more.
+  const further = now && was && now.position_ms > was.position_ms && now.position_ms <= was.position_ms + Date.now() - since + UNEVEN;
   if (now && was && !now.sounding && (now.song !== was.song || played && now.position_ms === 0)) {
     const on = played || loading;
     loaded();
     if (on) loading = setTimeout(() => { loading = 0; drawNow(); }, LOADS);
-  } else if (!now || !was || now.sounding || now.position_ms !== 0) loaded();
+  } else if (!now || !was || now.sounding || further) loaded();
   if (now?.sounding) hushed = false;
 }
 
