@@ -192,7 +192,7 @@ component FirstSong inherits Rectangle {
         spacing: 4px;
         Note { text: root.card.heading; color: Theme.accent-bright; font-weight: 700; accessible-role: none; }
         Heading {
-            text: root.card.song; font-size: 23px; max-lines: 2; overflow: elide; accessible-role: none;
+            text: root.card.song; font-size: 23px; accessible-role: none;
         }
         if root.card.artist != "": Note { text: root.card.artist; color: Theme.text; accessible-role: none; }
         if root.card.album != "": Note { text: root.card.album; accessible-role: none; }
