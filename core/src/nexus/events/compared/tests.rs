@@ -1042,6 +1042,19 @@ fn c4_3_equal_sums_go_by_the_viewers_own_higher_place() {
     assert_eq!(shared(&cards(&everybody, "Priya")), Some(("Robin", "Old Copper")));
 }
 
+/// In C4-3 the name would choose the same person as the place does. Here it would not: Sam
+/// shares Robin's first artist (1 + 3), Priya Robin's second (2 + 2).
+#[test]
+fn c4_3_the_own_higher_place_comes_before_the_name() {
+    let [x, y, other] = ["X", "Y", "Z"].map(|artist| song("Any", &[artist]));
+    let house = [
+        robin().plays(30, &x).plays(20, &y),
+        sam().plays(20, &other).own(40).plays(10, &x),
+        priya().plays(20, &y).own(50),
+    ];
+    assert_eq!(shared(&cards(&house, "Robin")), Some(("Sam", "X")));
+}
+
 #[test]
 fn c4_4_each_top_five_is_that_persons_own_pages() {
     let house = House::a().v2_alex_joins().v5_lee_reaches_fifty();
@@ -1090,6 +1103,14 @@ fn c5_2_then_more_time() {
     let everybody: Vec<Who> =
         people_of(&House::a().v1_sam_leaves()).into_iter().map(|(_, who)| who).collect();
     assert_eq!(server_song_of(&cards(&everybody, "Robin")), Some(("Glass Lantern", "Juniper Static")));
+}
+
+/// In V1 the title would choose the same song as the time does. Here it would not.
+#[test]
+fn c5_2_time_comes_before_the_title() {
+    let (aster, birch) = (song("Aster", &["X"]), song("Birch", &["Y"]));
+    let play = |who: Who| who.plays(5, &aster).heard(5, &birch, Some(101_000)).own(50);
+    assert_eq!(server_song_of(&cards(&[play(robin()), play(sam())], "Robin")), Some(("Birch", "Y")));
 }
 
 /// Two songs with the same plays, people and time.
