@@ -163,9 +163,15 @@ class Ends(AWalk):
         self.assertEqual(homes.read_label(self.phone_)["containers"], ["nexus-emu-a-phone"])
 
     def test_down_leaves_another_slices_home(self):
-        other = self.pc("nexus-walks-a", "a-b")
+        others = [self.pc("nexus-walks-a", "a-b"), self.pc("nexus-walks-a", "a-c", label=False), self.pc("nexus-walks-a", "a-c", "state", label=False)]
+        mine = [self.home, self.pc("nexus-walks-a", run="20261207-101010", label=False), self.pc("nexus-walks-a", run="state", label=False)]
         walk_run.home.remove_slice(self.run_)
-        self.assertTrue(other.exists() and not self.home.exists())
+        self.assertEqual([home.exists() for home in others + mine], [True] * 3 + [False] * 3)
+
+    def test_down_leaves_a_protected_home(self):
+        self.p.protect.write_text(f"{self.home} 2027-01-31T00:00\n")
+        walk_run.home.remove_slice(self.run_)
+        self.assertTrue(self.home.exists())
 
 
 class BringUp(AWalk):

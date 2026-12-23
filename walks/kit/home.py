@@ -17,6 +17,7 @@ says the slice is taken:
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -102,7 +103,12 @@ class HomeClaim:
 def remove_slice(run):
     """`--down`: the homes this slice's runs left (after its containers are gone)."""
     for home in homes_of_slice(run):
-        # (`walk-*` is also what slice `walk-b` calls its homes: the label says whose it is.)
+        # (`walk-*` is also what slice `walk-b` calls its homes. The label says whose it is; without one, as
+        # an older kit leaves them, only a name that is this slice's and then a run's.)
         label = homes.read_label(home)
-        if label is None or label["slice"] == run.slice:
+        mine = label["slice"] == run.slice if label else re.fullmatch(r"\d{8}-\d{6}|state|none", home.name[len(run.slice) + 1:])
+        kept = mine and homes.protected(home, homes.Places())
+        if kept:
+            print(f"homes LEFT: {home}, {kept}", flush=True)
+        elif mine:
             shutil.rmtree(home, ignore_errors=True)
