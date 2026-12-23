@@ -12,6 +12,8 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "kit")]
 import homes  # noqa: E402
 
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"       # (nor by the commands the tests start)
 REAL = Path(os.path.expanduser("~")).resolve()
 DAY = 86400
 

@@ -1,5 +1,6 @@
 """The shared starting copy (kit/windows.py) and the ends of walks (kit/run.py, the Jam walks), in a made-up house."""
 import argparse
+import asyncio
 import contextlib
 import hashlib
 import os
@@ -12,7 +13,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
-from house import House, homes  # noqa: E402
+from house import DAY, House, homes  # noqa: E402
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "jam"))
+import hosting  # noqa: E402
+import line  # noqa: E402
 import run as walk_run  # noqa: E402
 import windows  # noqa: E402
 from config import Run  # noqa: E402
@@ -183,6 +187,11 @@ class Ends(AWalk):
         self.assertIn("could not be copied", self.end())
         self.assertTrue(self.home.exists() and self.phone_.exists())
 
+    def test_keep_homes_holds_for_a_phone_of_several_walks_too(self):
+        os.environ["NEXUS_KEEP_EMULATOR"] = "1"
+        self.assertIn("kept (--keep-homes), until", self.end(keep_homes=True))
+        self.assertTrue(self.home.exists() and self.phone_.exists())
+
     def test_keep_homes_stops_everything_and_leaves_them(self):
         self.assertIn("kept (--keep-homes), until", self.end(keep_homes=True))
         self.assertTrue(self.home.exists() and self.phone_.exists())
@@ -287,7 +296,103 @@ class BringUp(AWalk):
         self.assertIn(copy.run.homes, self.sweep())
 
 
+class Started(House):
+    def test_a_copy_started_again_in_its_home_has_three_days_again(self):
+        run = Run(slice="c", root=self.p.cache / "nexus-walks-c", run_dir=Path("20261220-111111"))
+        self.enterContext(mock.patch.object(windows.homes, "Places", lambda: self.p))
+        self.enterContext(mock.patch.object(windows, "Sound", mock.Mock()))
+        self.enterContext(mock.patch.object(windows, "sh", mock.Mock()))
+        self.write(run.tls / "front.pem")
+        copy = windows.Windows(run, self.write(self.p.user / "app.exe"))
+        self.enterContext(mock.patch.object(copy, "running", lambda: True))
+        self.enterContext(mock.patch.object(copy, "words", lambda _: True))
+        copy.home.mkdir(parents=True)
+        copy.start(keep_home=True)
+        self.assertEqual(homes.read_label(run.homes)["until"], self.clock + 3 * DAY)
+        self.later(2)
+        copy.start(keep_home=True)
+        self.assertEqual(homes.read_label(run.homes)["until"], self.clock + 3 * DAY)
+
+
+class Nightly(House):
+    """The end of walks/line."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(line, "ROOT", self.p.main / "walks"))
+        self.enterContext(mock.patch.object(line, "log", self.said.append))
+        release = line.ROOT / "work/phone/app/build/core/target/x86_64-linux-android/release"
+        for n in range(1, 5):
+            home = release / "build/nexus-core" / f"{n:016x}"
+            os.utime(self.write(home / "fingerprint/lib-nexus_core", (1000 + n).to_bytes(8, "little").hex()), (n, n))
+        neighbour = release / "build/nexus-core-android" / f"{9:016x}"
+        self.write(neighbour / "fingerprint/lib-x.json", '{"deps": [[1, "nexus_core", false, 1004]]}')
+        os.link(self.write(neighbour / "out/libnexus_core_android.so"), release / "libnexus_core_android.so")
+        self.cores = release / "build/nexus-core"
+        self.old = self.pc()
+        self.later()
+
+    def test_old_cores_and_old_homes_go(self):
+        line.tidy_homes(self.p)
+        self.assertEqual(len(list(self.cores.iterdir())), 2)
+        self.assertFalse(self.old.exists())
+
+    def test_nothing_goes_while_a_gate_runs_or_if_protected(self):
+        gate = self.hold(self.p.gate_lock)
+        line.tidy_homes(self.p)
+        gate.close()
+        self.p.protect.write_text(f"{self.p.cache}\n")
+        line.tidy_homes(self.p)
+        self.assertEqual(len(list(self.cores.iterdir())), 4)
+        self.assertTrue(self.old.exists())
+
+    def test_one_that_fails_stops_neither_the_other_nor_the_night(self):
+        with mock.patch.object(line.cores, "tidy_cores", side_effect=RuntimeError("no")):
+            line.tidy_homes(self.p)
+        self.assertFalse(self.old.exists())
+        self.assertTrue(any("old cores failed" in one for one in self.said))
+
+    def test_every_night_ends_with_it(self):
+        order = []
+        with mock.patch.multiple(line, tear_down=lambda *_: order.append("down"), tidy=lambda _: order.append("tidy"), board=lambda _: None,
+                                 page=lambda *_, **__: "page", ImageLock=mock.Mock(side_effect=line.Held("taken")), tidy_homes=lambda _: order.append("homes")):
+            self.assertEqual(line.main([]), 4)
+        self.assertEqual(order, ["down", "tidy", "homes"])
+
+
 class Words(House):
+    def house_of_an_old_home(self):
+        """A made-up house for a real command: its protect list, its gate's lock, and a home whose time is over."""
+        self.clock -= 10 * DAY
+        home = self.pc()
+        docker = self.write(self.p.user / "bin" / "docker", "#!/bin/sh\nexit 0\n")      # (no containers at all)
+        docker.chmod(0o755)
+        return home, {**os.environ, "HOME": str(self.p.user), "PATH": f"{docker.parent}:{os.environ['PATH']}"}
+
+    def test_the_sweeps_words(self):
+        for listing, doing in ((("run", "--sweep", "--dry-run"), ("run", "--sweep")), (("homes", "sweep", "--dry-run"), ("homes", "sweep"))):
+            home, env = self.house_of_an_old_home()
+            for words, there in ((listing, True), (doing, False)):
+                said = subprocess.run([str(Path(__file__).resolve().parents[1] / words[0]), *words[1:]], capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual((said.returncode, home.exists()), (0, there), said.stdout + said.stderr)
+                self.assertIn(("would delete " if there else "deleted ") + str(home), said.stdout)
+            self.clock += 10 * DAY
+
+    def test_the_jam_walks_keep_homes(self):
+        run = Run(slice="j", root=self.p.cache / "nexus-walk-hosting-j", run_dir=Path("state"))
+        self.enterContext(mock.patch.dict(os.environ, NEXUS_SLICE="j", HOME=str(self.p.user)))
+        self.enterContext(mock.patch.object(hosting.homes, "Places", lambda: self.p))
+        self.enterContext(mock.patch.object(hosting.front, "certificate", lambda _: None))
+        self.enterContext(mock.patch.object(hosting.rig, "down", lambda *_: None))
+        self.enterContext(mock.patch.object(hosting, "House", mock.Mock()))
+        self.enterContext(mock.patch("builtins.print"))
+        for words, there in ((["--down", "--keep-homes"], True), (["--down"], False)):
+            home = self.pc("nexus-walk-hosting-j", "j", "state")
+            self.assertEqual(home, run.homes)
+            with mock.patch.object(sys, "argv", ["hosting.py", *words]):
+                asyncio.run(hosting.main())
+            self.assertEqual(home.exists(), there)
+
     def test_every_command_says_its_options(self):
         walks = Path(__file__).resolve().parents[1]
         for words in (["run", "--help"], ["jam/hosting.py", "--help"], ["line", "--help"]):

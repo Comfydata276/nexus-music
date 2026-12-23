@@ -444,6 +444,19 @@ def tidy(keep_commits):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def tidy_homes(places):
+    """The end of the night: old copies of the shared core, then the homes whose time is over. Neither ever
+    changes the walk's result: a failure is one line in the log."""
+    def stays(path):
+        return homes.protected(path, places) or ("a gate is running" if homes.gate_running(places) else None)
+    for name, work in (("old cores", lambda: cores.tidy_cores(ROOT / "work" / "phone", stays, say=log)),
+                       ("the sweep", lambda: homes.sweep(places, say=log))):
+        try:
+            work()
+        except Exception as why:  # noqa: BLE001
+            log(f"{name} failed: {type(why).__name__}: {why}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/line", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", default=LINES["windows"], help="Windows commit or branch (default: the line)")
@@ -567,13 +580,7 @@ def main(argv=None):
             tidy([c for c in (win, phone) if c])
         except Exception as why:  # noqa: BLE001 - tidying never changes the result
             log(f"tidying failed: {why}")
-        for name, work in (("old cores", lambda places: cores.tidy_cores(
-                                ROOT / "work" / "phone", lambda path: homes.protected(path, places) or ("a gate is running" if homes.gate_running(places) else None), say=log)),
-                           ("the sweep", lambda places: homes.sweep(places, say=log))):
-            try:
-                work(homes.Places())
-            except Exception as why:  # noqa: BLE001 - nor do these
-                log(f"{name} failed: {type(why).__name__}: {why}")
+        tidy_homes(homes.Places())
         lock.close()
 
 

@@ -392,7 +392,8 @@ class Docker(unittest.TestCase):
 class TheTestsThemselves(unittest.TestCase):
     def test_no_real_folder_is_named(self):
         for file in Path(__file__).parent.glob("*.py"):
-            self.assertNotIn("/home" + "/jer", file.read_text(), file)
+            for name in ("/home" + "/", "Path.home" + "()", "expand" + "user"):
+                self.assertTrue(name not in file.read_text().replace("/home" + "/.android", "") or file.name == "house.py", f"{name} in {file.name}")
 
 
 if __name__ == "__main__":
