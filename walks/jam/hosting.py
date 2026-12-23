@@ -790,8 +790,8 @@ def kept(run):
 
 def account_row(pc, row, seconds=60):
     """Settings > Account, scrolled down until `row()` is read. Its rows about Jams come only once the server has answered,
-    and the page grows with them: on 21 Dec, just after a start, twelve turns of the wheel had gone by at the foot of the
-    short page. So it is looked for by the clock."""
+    and the page grows with them: on 21 Dec, just after a start, twelve turns of the wheel went by and the page stood (by its
+    picture) at the foot it has without them. So it is looked for by the clock."""
     def there():
         return pc.words("Settings", box=(260, 40, 600, 130))
     if not there():

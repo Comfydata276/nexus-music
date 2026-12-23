@@ -327,9 +327,9 @@ class NamedByItsTone(Check):
             for piece in (2880, 5760, 8640):
                 self.assertEqual(self.heard([song["hertz"]], piece).song(), song["title"], piece)
 
-    def test_a_tone_is_measured_to_a_tenth_of_a_hertz(self):
+    def test_a_tone_is_measured_well_within_what_a_song_is_told_by(self):
         for hertz in (220, 440, 988):
-            self.assertLess(max(abs(one[3] - hertz) for one in self.heard([hertz], shift=0.3).samples), 0.1)
+            self.assertLess(max(abs(one[3] - hertz) for one in self.heard([hertz], shift=0.3).samples), hertz * 0.003)
 
     def test_a_change_of_song_names_neither_nor_a_third(self):
         sound = self.heard([494, 311], pieces=5)

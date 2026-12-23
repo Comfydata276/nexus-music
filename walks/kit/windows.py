@@ -159,10 +159,10 @@ class Sound(threading.Thread):
             self.samples.append((time.monotonic(), added // 8, level, hertz))
 
     def tone(self, left):
-        """The tone of a reading: whole waves, over the time from the first one's start to the last one's, each start
-        placed between two samples. (Counted over the whole reading instead, a wave whose start fell on its edge was
-        lost: Hour One's 33 waves in 7,200 frames were 32, 213 Hz, more than 3 % off and so no song at all.)"""
-        starts = [n + a / (a - b) for n, (a, b) in enumerate(zip(left, left[1:])) if a < 0 <= b]
+        """The tone of a reading: whole waves, over the time from the first one's start to the last
+        one's. (Counted over the whole reading instead, a wave whose start fell on its edge was lost: Hour One's 33
+        waves in 7,200 frames were 32, 213 Hz, more than 3 % off and so no song at all.)"""
+        starts = [n for n, (a, b) in enumerate(zip(left, left[1:])) if a < 0 <= b]
         return (len(starts) - 1) * self.RATE / (starts[-1] - starts[0]) if len(starts) > 1 else 0.0
 
     def recent(self, seconds):

@@ -306,6 +306,10 @@ newest folders of `nexus-core` and of `nexus-core-android` for each kind of mach
 If the last built can't be told, all stay.
 
 The tests of all this: `python3 -I -m unittest discover -s walks/tests` (seconds; made-up folders only).
+`test_checks.py` gives the walks' own checks a pretend app (`pretend.py`) that does the wrong thing, and each must say so.
+**A check that something is *not* there** is worth what its reader can see: use one that has read the thing where it was
+(`Windows.seen_in`, which also stops at a window that gave no picture; `words` never sees a main button or a message), and
+add it there.
 
 Two Windows copies busy at once (another walk's, or an emulator working beside it) make Wine's
 large-answer stall likelier: twice on 7 Dec, in about a dozen starts, a copy never took in the
@@ -511,7 +515,7 @@ fails a scene that was right: its picture is in the folder. `--keep` leaves all 
 next call finds it; `--down` takes it away.
 
 `walks/jam/without.py --windows <portable exe> --against <an older one> --image <backend image>`
-runs both against a server that offers no Jams, and passes if nothing of a Jam is seen, sent or
+runs both against a server that offers no Jams, and passes if nothing of a Jam is seen (after each letter with Ctrl too), sent or
 asked for and both open the line with the same headers.
 
 ### The server's data brought to form 10: `walks/jam/form.py`
