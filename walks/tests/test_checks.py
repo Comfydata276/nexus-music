@@ -143,6 +143,32 @@ class ByALetter(Check):
         self.assertEqual(self.seen(), [])
 
 
+class NoPersonIsSoQuick(unittest.IsolatedAsyncioTestCase):
+    """hosting.House.guest: the server closes a guest that sends five messages in a second (`GUEST_FRAMES_PER_SECOND`)."""
+
+    async def test_a_heartbeat_among_a_scenes_messages_is_not_a_fifth_in_a_second(self):
+        sent = []
+
+        async def send(said):
+            sent.append(asyncio.get_running_loop().time())
+        guest = SimpleNamespace(line=SimpleNamespace(send=send))
+
+        async def join(name):
+            return guest
+        with mock.patch.object(hosting, "Guest", lambda *_: SimpleNamespace(join=join)):
+            await hosting.House.guest(SimpleNamespace(front=None, guests=[]), "a link", "Jo")
+
+        async def beat():
+            await asyncio.sleep(0.1)
+            await guest.line.send({"beat": {}})
+        beating = asyncio.create_task(beat())
+        for said in ("steer", "search", "add", "search"):
+            await guest.line.send(said)
+        await beating
+        self.assertEqual(len(sent), 5)
+        self.assertGreater(sent[4] - sent[0], 1, sent)
+
+
 class TwoBuilds(Check):
     """without.py: what two builds said is compared, but for what the clock decides."""
 
@@ -432,13 +458,16 @@ class SettingsApp(App):
     ROWS = [("Device name", 309), ("Your devices", 435), ("Change password", 522), ("Listening history", 602), ("Keep a history of my Jams", 661),
             ("Guests can steer", 782), ("Import playlists from Spotify", 906)]
 
-    def __init__(self, test, folder, answered=0, on_page=False, never=False):
+    def __init__(self, test, folder, answered=0, on_page=False, never=False, devices=9999):
         super().__init__(test, folder)
+        # (When the account's two devices come under "Your devices", 140 px, and the page's last row with them.)
+        self.devices, self.late = test.now + devices, devices != 9999
         self.answered, self.never, self.open, self.tab, self.down, self.off = test.now + answered, never, on_page, "Account" if on_page else "Appearance", 0, set()
 
     def rows_now(self):
         there = self.test.now >= self.answered
-        return [row for row in self.ROWS if row[1] < 602 or there and not (self.never and row[1] in (661, 782))]
+        pushed = 140 if self.test.now >= self.devices else 0
+        return [(line, y + pushed * (y > 435)) for line, y in self.ROWS if y < 602 or there and not (self.never and y in (661, 782) or self.late and not pushed and y == 906)]
 
     def drawn(self):
         foot = max(0, (self.rows_now()[-1][1] + 60) - 690)
@@ -498,6 +527,19 @@ class FoundInSettings(Check):
         for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
             with self.subTest(name):
                 self.switched(work, name)
+
+    def test_a_row_that_is_pushed_down_once_it_was_found(self):
+        """(On the rig, 23 Dec: the devices came just after it was read, and it stood below where it is looked for.)"""
+        for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
+            late = [devices / 4 for devices in range(60)]
+            wrong = {}
+            for devices in late:
+                try:
+                    self.switched(work, name, devices=devices)
+                except Exception as error:  # noqa: BLE001 - in whatever way it fails
+                    wrong[devices] = f"{type(error).__name__}: {error}"[:60]
+            with self.subTest(name):
+                self.assertEqual(wrong, {})
 
     def test_a_setting_that_is_not_there_is_said(self):
         self.fails(lambda: self.switched(hosting.keeps, "", never=True), "no such setting")
