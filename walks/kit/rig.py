@@ -294,6 +294,27 @@ def accounts(run, setup_output):
                  {"account": number, "name": user, "password": password})
 
 
+def another_account(run, who):
+    """Somebody else of PEOPLE on this server, with a music login of their own: as the admin's page makes one."""
+    person = PEOPLE[who]
+    (admin, admin_password), (user, password) = PEOPLE["wren"]["music"], person["music"]
+    music = f"http://127.0.0.1:{run.navidrome}"
+    token = post(music + "/auth/login", {"username": admin, "password": admin_password})["token"]
+    post(music + "/api/user", {"userName": user, "name": user, "password": password, "isAdmin": False}, {"X-ND-Authorization": "Bearer " + token})
+    _, *session = on_backend(run)
+    made = admin_change(run, session, "create-account", {"create_account": person["email"]}, {"email": person["email"], "name": person["name"]})
+    code = re.search(r"\b[A-Z0-9]{6}-?[A-Z0-9]{6}\b", json.dumps(made))
+    if not code:
+        raise RigError("the new account came with no code")
+    page = {**HEADERS, "Origin": run.nexus_origin}
+    first = post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
+                 {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": person["password"]}},
+                  "device_secret": secrets.token_hex(32), "device_name": "Walk kit", "device_kind": "pc", "app_version": "0.41.1",
+                  "speaks": [1, 1], "restore": None}, page)["done"]["result"]
+    number = first["person"]["id"]
+    admin_change(run, session, "set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
+
+
 def on_backend(run, name="Walk kit", kind="pc", admin=True):
     """Wren signed in on the backend directly, as the admin's page (or another device): result, head, headers."""
     page = {**HEADERS, **({"X-Nexus-Admin": "1", "Origin": run.nexus_origin} if admin else {})}

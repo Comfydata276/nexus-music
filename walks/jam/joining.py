@@ -311,6 +311,28 @@ class Guest(Own):
         self.key("Return")
         time.sleep(1.5)
 
+    def frames(self, x, y, seconds, side=24):
+        """A small square of the screen, again and again: [(ms, its pixels)]."""
+        said = self.cmd("bash", "-c", f"end=$(($(date +%s%3N) + {int(seconds * 1000)})); while now=$(date +%s%3N); [ $now -lt $end ]; do echo $now; "
+                        f"import -window root -crop {side}x{side}+{x - side // 2}+{y - side // 2} +repage -depth 8 rgb:-; done", check=False).stdout
+        size, seen, at = side * side * 3, [], 0
+        while at + 14 + size <= len(said):
+            seen.append((int(said[at:at + 13]), said[at + 14:at + 14 + size]))
+            at += 14 + size
+        assert seen, "the button could not be read at all"
+        return seen
+
+    def cover_has_keys(self):
+        """The light ring about the bar's cover, by the line down its left side."""
+        left, top = self.PLACE
+        image = self.cmd("import", "-window", "root", "-crop", f"2x40+{left + 9}+{top + self.size[1] - 84}", "+repage", "-depth", "8", "rgb:-", check=False).stdout
+        return len(image) == 240 and sum(image) / 240 > 150
+
+    def page_shown(self):
+        """The middle of the window, as it is: to tell one page from another."""
+        left, top = self.PLACE
+        return self.cmd("import", "-window", "root", "-crop", f"240x240+{left + 290}+{top + 60}", "+repage", "-depth", "8", "rgb:-", check=False).stdout
+
     def out_of_the_panel(self):
         """The keyboard to the window, where Space is the player's: a press on the side bar's empty foot."""
         self.click((130, 650), "the side bar's empty foot")
@@ -1482,21 +1504,7 @@ async def signed_out_and_closed(h):
     same(held, [], "files that hold the link or the name")
     pc2.joins(link, name)
     assert until_true(lambda: pc.says(name), 8), "the host does not see it"
-    pc2.key("Escape")
-    settings_tab(pc2, "Account")
-    out = None
-    for _ in range(12):
-        out = pc2.words("Sign out", box=(260, 130, 1143, 700))
-        if out:
-            break
-        pc2.cmd("xdotool", "mousemove", "700", "420", "click", "5")
-        time.sleep(0.4)
-    assert out, "no Sign out"
-    pc2.click(out, "Sign out")
-    await asyncio.sleep(1)
-    h.picture(pc2, "w1-sign-out-asked")
-    pc2.key("Tab")
-    pc2.key("Return", "Sign out (the question)")
+    await asyncio.to_thread(signs_out, pc2)
     assert until_true(lambda: not pc.says(name), 10), "the host still sees it, ten seconds after it signed out"
     await asyncio.to_thread(pc2.sign_in)   # (the same person: the kit makes one on each server)
     pc2.door()
@@ -1535,6 +1543,298 @@ async def the_sleep_timer(h):
     jam_open(h, pc)
     h.ends(pc)
     return "the host played on without a gap; still in the Jam, quiet; quiet after leaving"
+
+
+@scene
+async def tab_goes_everywhere(h):
+    """By Tab alone, at both sizes: to the last row of a queue longer than the panel, each row in sight as it is come to;
+    to the last song found; and to the bar's cover, where Return opens Now Playing and closes it."""
+    pc, pc2 = h.pc, h.pc2
+    pc.key("Escape")
+    pc.side("Songs")
+    await asyncio.sleep(2)
+    pc.play_row("Copper Five")
+    await h.sounds(pc, "Copper Five")
+    link = await h.starts(pc)
+    pc2.joins(link)
+    h.steers()
+    waiting, missing, took = h.queue(pc)[1:], [], {}
+    assert len(waiting) >= 10, f"NOT PROVED: only {len(waiting)} waiting"
+    alike = lambda one, two: sum(abs(a - b) > 24 for a, b in zip(one, two)) < len(one) * 0.05
+    lowest, found, (left, top) = None, [song["title"] for song in library.songs() if song["title"].startswith("Copper")], pc2.PLACE
+    for size in ((1143, 746), (820, 560)):
+        pc2.resize(*size)
+        pc2.press("Queue")
+        pc2.out_of_the_panel()
+        try:
+            took[f"queue {size[0]}"] = pc2.tabs_to(waiting[-1])
+        except AssertionError as error:
+            missing.append(f"{size[0]}: {error}")
+        h.picture(pc2, "f3-tab-end-of-queue")
+        pc2.looks_for("copper")
+        # (The last one found is below the fold at 820x560: in sight once Tab is at its buttons.)
+        lowest = lowest or max((place[1], title) for title in found if (place := pc2.find(title, box=(left, top + 160, pc2.size[0], 400))))[1]
+        came = next((count for count in range(31) if pc2.find(lowest, box=(left, top + 160, pc2.size[0], 400)) or pc2.key("Tab")), None)
+        took[f"found {size[0]}"] = came
+        if came is None:
+            missing.append(f"{size[0]}: {lowest!r}, the last one found, never comes into sight by Tab")
+        h.picture(pc2, "f3-tab-end-of-found")
+        pc2.press("Queue")
+        pc2.out_of_the_panel()
+        if not next((True for _ in range(80) if pc2.key("Tab") or pc2.cover_has_keys()), False):
+            missing.append(f"{size[0]}: the bar's cover is never come to by Tab")
+            continue
+        h.picture(pc2, "f3-cover-keys")
+        before = pc2.page_shown()
+        pc2.key("Return", "the cover")
+        await asyncio.sleep(1.5)
+        h.picture(pc2, "f3-cover-opened")
+        assert not alike(before, pc2.page_shown()), "Return on the cover opened nothing"
+        assert pc2.cover_has_keys(), "the keyboard left the cover"
+        pc2.key("Return", "the cover, again")
+        await asyncio.sleep(1.5)
+        assert alike(before, pc2.page_shown()), "Return on the cover did not close Now Playing"
+        assert pc.sounding(1), "the host's music stopped"
+    pc2.resize(1143, 746)
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    h.figures["presses of Tab"] = took
+    assert not missing, "; ".join(missing)
+    return f"presses of Tab: {took}; the cover opens Now Playing and closes it"
+
+
+@scene
+async def the_host_changes_song(h):
+    """What a guest's button shows while the host goes from one song to the next: read many times a second, in the bar
+    and in the mini player; and what a browser guest's page says meanwhile."""
+    pc, pc2 = h.pc, h.pc2
+    link = await h.begins()
+    left, top = pc2.PLACE
+    wrong, seen = [], h.figures.setdefault("a change of song", {})
+
+    async def watched(what, x, y):
+        near = lambda frame, one: sum(abs(a - b) for a, b in zip(frame, one))
+        shown = {}
+        for name in ("play", "pause"):
+            pc.key("space", "at the host")
+            assert until_true(lambda: pc.sounding(1) == (name == "pause"), 10), "the host did not " + name
+            await asyncio.sleep(2.5)
+            shown[name] = pc2.frames(x, y, 0.4)[-1][1]
+        assert near(shown["play"], shown["pause"]) > 5000, "NOT PROVED: the two buttons look alike"
+        for turn in (1, 2):
+            was = pc.song()
+            watching = asyncio.create_task(asyncio.to_thread(pc2.frames, x, y, 6))
+            await asyncio.sleep(1)
+            pc.key("ctrl+Right", "next, at the host")
+            frames = await watching
+            assert until_true(lambda: pc.song() not in (None, was), 10), "the host's song did not change"
+            plays = [ms - frames[0][0] for ms, frame in frames if near(frame, shown["play"]) < near(frame, shown["pause"])]
+            seen[f"{what} {turn}"] = {"frames": len(frames), "of them ▶": len(plays), "from-to ms": plays[:1] + plays[-1:]}
+            if plays:
+                wrong.append(f"{what}: ▶ in {len(plays)} of {len(frames)} looks")
+    async with phones(h, link, ["Jo"], allowed=("violates", "Content Security", "eval")) as (jo,):
+        await jo.page.evaluate("""() => { window.said = []; const at = document.getElementById("heard");
+            new MutationObserver(() => window.said.push([Math.round(performance.now()), at.textContent])).observe(at, {childList: true, characterData: true, subtree: true}); }""")
+        pc.key("Escape")
+        await watched("bar", left + pc2.size[0] // 2, top + pc2.size[1] - 75)
+        said = await jo.page.evaluate("window.said")
+        # (The first two are the pauses at the host, for what the buttons look like.)
+        seen["a browser's page"] = said
+        pc.play_album("Copper Rooms")
+        await h.sounds(pc, "Copper One")
+        pc2.plays("Copper One")
+        pc2.click((left + pc2.size[0] - 96, top + pc2.size[1] - 64), "Mini player")
+        little = wait_for(pc2.little, 8, 0.5)
+        assert little, "no mini player"
+        await asyncio.sleep(1)
+        pc.key("Escape")
+        await watched("mini player", little[1] + 247, little[2] + 96)
+        h.picture(pc2, "f3-mini")
+        pc2.full()
+        # A pause is one at once.
+        pc.key("space", "pause, at the host")
+        h.silent(pc, "paused")
+        await asyncio.sleep(1.5)
+        h.picture(pc2, "f3-host-paused")
+        pc.key("space", "play, at the host")
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    assert not wrong, f"{'; '.join(wrong)}. {seen}"
+    return f"❚❚ all through, in the bar and in the mini player; {seen}"
+
+
+@scene
+async def a_server_never_reached(h):
+    """A Jam's server that is not there: that is said, and not that a connection was lost; the link and the name stay."""
+    pc2 = h.pc2
+    words, was = "server can't be reached", "connection was lost"
+    dead = "/jam/" + "0f" * 24
+    said = {}
+    await asyncio.to_thread(pc2.play_album, "Glasswork")
+    await h.sounds(pc2, "Glass Harbour")
+
+    async def tries(what, link):
+        pc2.door()
+        pc2.fills("Jam link", link)
+        pc2.fills("Your name", "Sam")
+        pc2.key("Return")
+        said[what] = wait_for(lambda: next((one for one in (words, was) if pc2.says(one)), None), 20, 0.5)
+        h.both_sizes(pc2, "f3-unreached-" + what.replace(" ", "-"))
+        pc2.resize(1143, 746)
+        assert pc2.sounding(1), f"its own music stopped: {what}"
+        if said[what] == words:
+            assert pc2.says("Jam link"), "the boxes are gone"
+    await tries("no such name", "https://nowhere.example.org" + dead)
+    h.relay.cut(h.run.nexus_front)
+    try:
+        await tries("refused", h.front.origin + dead)
+    finally:
+        h.relay.mend(h.run.nexus_front)
+    rig.stop_backend(h.run)
+    try:
+        await tries("502", h.front.origin + dead)
+    finally:
+        rig.start_backend(h.run)
+    pc2.out_of_the_panel()
+    pc2.key("space", "pause its own")
+    same(said, dict.fromkeys(said, words), "what was said")
+    return f"said of all three: {list(said)}; its own music played on"
+
+
+@scene
+async def a_paused_host_with_a_song_waiting(h):
+    """Joined while the host's song is paused and one more waits. (One, so that the answer to joining is under the
+    1,000 bytes of which Wine holds a message until the next one comes; with three it cannot be walked here.)"""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(pc.play_album, "Long Hours")
+    await h.sounds(pc, "Hour One")
+    for title in ("Hour Two", "Hour Three"):
+        pc.key("ctrl+Right", "next")
+        await h.sounds(pc, title)
+    link = await h.starts(pc)
+    pc.key("Escape")
+    pc.key("space", "pause, at the host")
+    h.silent(pc, "paused at the host")
+    took = pc2.joins(link)
+    pc2.plays("Hour Three")
+    assert until_true(lambda: pc2.find("Hour Four"), 8), "what waits is not shown"
+    await asyncio.sleep(12)
+    assert pc2.inside() and not pc2.sees("connection was lost") and not pc.sounding(1), "not in, or the host was begun"
+    h.both_sizes(pc2, "f3-paused-host")
+    pc2.resize(1143, 746)
+    h.steers()
+    pc2.on_bar(0, "Play")
+    await h.sounds(pc, "Hour Three")
+    pc2.row("Hour Four", "1")
+    await h.sounds(pc, "Hour Four")
+    pc2.press("Leave")
+    jam_open(h, pc)
+    h.ends(pc)
+    return f"in after {took} s, the song and the one waiting shown; begun by the guest, and then the one that waited"
+
+
+@scene
+async def a_radio_asks_first(h):
+    """A song's radio from its own page, with songs like it on its own server: asked, Stay leaves the host alone, and
+    Leave and play plays it here. (The kit's Navidrome may ask nobody what is alike: the music gate answers.)"""
+    pc, pc2 = h.pc, h.pc2
+    songs = [song for song in rig.subsonic(h.second, "search3", query="Copper", songCount=20)["searchResult3"]["song"] if song["title"].startswith("Copper")]
+    answer = h.second.controls / "answer-getSimilarSongs2"
+    answer.write_text(json.dumps({"subsonic-response": {"status": "ok", "version": "1.16.1", "similarSongs2": {"song": songs}}}))
+    try:
+        await h.begins()
+        before = h.queue(pc)
+
+        async def radio():
+            await asyncio.to_thread(pc2.open_album, "Glasswork")
+            row = pc2.find_on_page("Glass Lantern", box=(280, 330, 830, 690))
+            assert row, "no Glass Lantern on the page"
+            pc2.cmd("xdotool", "mousemove", *pc2.at(row), "click", "3")
+            entry = wait_for(lambda: pc2.words("radio", box=(300, 130, 1100, 780)), 6, 0.5)
+            assert entry, "no radio in the song's menu"
+            pc2.click(entry, "the song's radio")
+            assert wait_for(lambda: pc2.asks("Leave the Jam and play here"), 15, 0.5), "not asked"
+        await radio()
+        h.both_sizes(pc2, "f3-radio-asks")
+        pc2.resize(1143, 746)
+        pc2.key("Escape", "Stay")
+        await asyncio.sleep(3)
+        assert pc2.inside() and pc.sounding(1) and not pc2.sounding(1), "Stay did not stay"
+        same(h.queue(pc), before, "the host's queue, after Stay")
+        await radio()
+        pc2.key("Tab", "Stay")
+        pc2.key("Tab")
+        pc2.key("Return", "Leave and play")
+        assert until_true(lambda: pc2.sounding(1), 20), "the radio did not begin here"
+        assert not pc2.inside(), "still in the Jam"
+        own = h.queue(pc2)
+        assert any(title.startswith("Copper") for title in own), f"not the radio's songs: {own}"
+        assert pc.sounding(1), "the host's music stopped"
+        same(h.queue(pc), before, "the host's queue, after it left")
+        h.picture(pc2, "f3-radio-here")
+        pc2.out_of_the_panel()
+        pc2.key("space", "pause its own")
+    finally:
+        answer.unlink()
+    jam_open(h, pc)
+    h.ends(pc)
+    return "asked; Stay changed nothing; Leave and play plays the radio here and leaves the host's music alone"
+
+
+def signs_out(copy):
+    """From Settings, and its question."""
+    copy.key("Escape")
+    settings_tab(copy, "Account")
+    out = None
+    for _ in range(12):
+        out = copy.words("Sign out", box=(260, 130, 1143, 700))
+        if out:
+            break
+        copy.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+        time.sleep(0.4)
+    assert out, "no Sign out"
+    copy.click(out, "Sign out")
+    time.sleep(1)
+    copy.key("Tab")
+    copy.key("Return", "Sign out (the question)")
+
+
+@scene
+async def another_person_signs_in(h):
+    """Signed out in a Jam, and somebody else signs in on the same PC: gone at the host at once; nothing of the last
+    person's Jam is theirs; and they join by the link as themselves."""
+    pc, pc2 = h.pc, h.pc2
+    rig.another_account(h.second, "gannet")
+    name = "Quillfeather"
+    link = await h.begins(name=name)
+    pc.press("People")
+    assert until_true(lambda: pc.says(name), 8), "the host does not see it"
+    await asyncio.to_thread(signs_out, pc2)
+    assert until_true(lambda: not pc.says(name), 10), "the host still sees it, ten seconds after it signed out"
+    await asyncio.to_thread(pc2.sign_in, "gannet")
+    try:
+        assert not pc2.inside() and not pc2.sounding(1), "in the Jam, or sounding, for the next person"
+        assert not pc2.sees("You left the Jam") and not pc2.sees("In a Jam"), "the last person's Jam is spoken of"
+        pc2.door()
+        h.both_sizes(pc2, "f3-door-another-person")
+        pc2.resize(1143, 746)
+        assert pc2.says("Gannet"), f"not their own name: {[row[0] for row in pc2.panel()]}"
+        assert not pc2.says("http") and not pc2.says(name) and not pc2.says("Wren"), f"the last person's: {[row[0] for row in pc2.panel()]}"
+        pc2.joins(link, "Gannet")
+        pc2.plays("Hour One")
+        assert until_true(lambda: pc.says("Gannet"), 8) and not pc.says(name), "the host does not see them as themselves"
+        h.picture(pc, "f3-host-sees-another-person")
+        assert not pc2.says("Take back"), "something waiting is said to be theirs"
+        await asyncio.to_thread(signs_out, pc2)
+        assert until_true(lambda: not pc.says("Gannet"), 10), "the host still sees them"
+    finally:
+        if pc2.words("Sign in to Nexus Music"):
+            await asyncio.to_thread(pc2.sign_in)
+    jam_open(h, pc)
+    h.ends(pc)
+    return "gone at the host at once; the next person's join page is their own, and they are in as themselves"
 
 
 async def its_own_server_has_jams(h):

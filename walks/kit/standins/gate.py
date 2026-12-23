@@ -1,12 +1,14 @@
 """The music gate: every request to the music server (Navidrome) passes here, from the phone's
 front and from the Wine copy's. It logs each (when, who, which method, which id: never the
-login's token) to `music.log`, and takes two faults from the control folder:
+login's token) to `music.log`, and takes these from the control folder:
 
 - `refuse-<id>`: a request naming that song or album id is answered 404, as a server that does
   not have it would ("give Windows a song the server does not have"); `refuse-<method>` or
   `refuse-<method>-<lane>` (for example `refuse-stream-phone`) answers every such request so;
 - `hold-<method>` or `hold-<method>-<lane>` (for example `hold-search3-pc`, Windows' fetch of
-  the whole library): such requests wait until the file goes.
+  the whole library): such requests wait until the file goes;
+- `answer-<method>` (for example `answer-getSimilarSongs2`, which Navidrome answers with nothing
+  when it may ask nobody outside): such requests are answered with the JSON in the file.
 
 Made from X15's `hold-relay.py` and `hold-lookup.py` (experiments/x15), which did one fault each.
 
@@ -56,6 +58,12 @@ async def relay(reader, writer):
     if any(r.exists() for r in refusals):
         outcome = "refused"
         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        await writer.drain()
+        writer.close()
+    elif (answer := CONTROLS / f"answer-{method}").exists():
+        outcome = "answered"
+        body = answer.read_bytes()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
         await writer.drain()
         writer.close()
     else:
