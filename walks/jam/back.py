@@ -224,7 +224,9 @@ def by_hand(folder, old, new):
 
 
 def offers_no_jams(hello):
-    assert "jam" not in json.dumps(hello.get("has", [])), hello
+    """(Every server says that it has accounts, at least: an answer without a list, or with an empty one, says nothing.)"""
+    assert hello.get("has"), f"the server does not say what it has: {hello}"
+    assert "jam" not in json.dumps(hello["has"]), hello
 
 
 def put_back(folder, old, new):
