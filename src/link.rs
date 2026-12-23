@@ -5059,6 +5059,15 @@ mod tests {
         });
     }
 
+    /// The device pressed on says "<PC> isn't answering" this long after the press (core's
+    /// `NO_ANSWER_MS`). A look-up that takes all its time leaves two seconds of it for the
+    /// press's way here and the answer's way back.
+    #[test]
+    fn x16_a_whole_look_up_ends_before_the_phone_says_this_pc_isnt_answering() {
+        let said = std::time::Duration::from_millis(nexus_core::link::host::NO_ANSWER_MS);
+        assert!(LOOK_UP_FOR + std::time::Duration::from_secs(2) <= said, "{LOOK_UP_FOR:?} of {said:?}");
+    }
+
     #[test]
     fn x16_a_server_that_says_nothing_is_not_waited_for() {
         a_server_that_says_nothing_is_not_waited_for(&crate::controller::test_loop::take(), "Play here");
