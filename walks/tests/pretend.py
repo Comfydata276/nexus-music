@@ -97,7 +97,7 @@ class App(hosting.Copy):
         args = [str(arg) for arg in args]
         if args[:2] == ["xdotool", "mousemove"]:
             self.at_last = int(args[2]), int(args[3])
-            for button in [args[at + 1] for at, arg in enumerate(args) if arg == "click"]:
+            for button in [args[at + 1] if args[at + 1] != "--repeat" else args[at + 3] for at, arg in enumerate(args) if arg == "click"]:
                 self.done.append((button, *self.at_last))
                 {"1": lambda: self.pressed(*self.at_last), "4": lambda: self.scrolled(-1), "5": lambda: self.scrolled(1)}[button]()
         elif args[:2] == ["xdotool", "key"]:

@@ -632,7 +632,7 @@ class HistoryApp(App):
             lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles)]
             lines += [] if titles else [("Songs you play show up here, newest first.", 984, 128, "button")]   # (as faint: the panel's reader alone)
         if self.page == "Settings":
-            lines += [("Settings", 340, 100, "plain"), ("Delete history…", 735, 466, "plain")]
+            lines += [("Settings", 340, 100, "plain"), ("Listening history", 350, 466, "plain"), ("Delete history…", 735, 466, "button")]   # (dark on red)
         return lines
 
     def cmd(self, *args, check=True):
