@@ -1734,7 +1734,7 @@ async def tab_goes_everywhere(h):
 async def the_host_changes_song(h):
     """What a guest's button shows while the host goes from one song to the next: read many times a second, in the bar
     and in the mini player, with a song the music server gives at once and with one it keeps back for a second (or a
-    fast PC would prove nothing); a pause, shown at once; and what a browser guest's page says meanwhile."""
+    fast PC would prove nothing); a pause, shown at once; and that a browser guest's page doesn't say Paused meanwhile."""
     pc, pc2 = h.pc, h.pc2
     await asyncio.to_thread(h.emptied, pc)   # (and nothing kept of the songs: one held back is really waited for)
     holds = kept_back(h, "Hour Three", "Glass Lantern")
@@ -1763,7 +1763,9 @@ async def the_host_changes_song(h):
                 new MutationObserver(() => window.said.push([Math.round(performance.now() - began), at.textContent])).observe(at, {childList: true, characterData: true, subtree: true}); }""")
             await goes_on(bar, "bar", "Hour Two")
             await goes_on(bar, "bar", "Hour Three")
-            seen["a browser's page over those two, (ms, words)"] = await jo.page.evaluate("window.said")
+            seen["a browser's page over those two, (ms, words)"] = words = await jo.page.evaluate("window.said")
+            if any(word == "Paused" for _, word in words):
+                wrong.append("a browser's page says Paused between them")
             # Another album at the host. (No song is shown meanwhile, and the button is grey: looked at, not judged.)
             await asyncio.to_thread(pc.open_album, "Glasswork")
 
