@@ -411,27 +411,34 @@ fn skipped_past_or_begun_again_it_is_on_its_way_too() {
     assert!(!app.controls().sounding);
 }
 
-/// The host's own song, paused part way before a request was played, goes on from there: silent until its player has
-/// it, and no pause for that, whatever else the host says meanwhile.
+/// The host's own song, paused part way before a request was played, goes on from there: it is said at 0, then where it
+/// was left, and is silent until its player has it. That is no pause, whatever else the host says meanwhile.
 #[test]
 fn one_that_goes_on_from_where_it_was_left_is_on_its_way_too() {
     let from = |sounding, position_ms, n| View { now: Some(Now { sounding, position_ms, ..song("Rain") }), ..shared(n) };
-    let mut app = App::steering();
-    app.view(from(false, 30_000, 3));
-    assert!(app.controls().sounding);
-    app.answered(500);
-    app.view(from(false, 30_000, 4));
-    assert!(app.controls().sounding, "said once more, as another request comes in");
-    app.answered(LOADS - 400);
-    assert!(!app.controls().sounding, "and that gives it no longer");
+    for left in [900, 15_120] {
+        let mut app = App::steering();
+        app.view(from(false, 0, 3));
+        app.answered(100);
+        app.view(from(false, left, 4));
+        assert!(app.controls().sounding, "put at {left}");
+        app.answered(1_000);
+        app.view(from(false, left, 5));
+        assert!(app.controls().sounding, "said once more, as another request comes in");
+        app.answered(LOADS - 1_200);
+        assert!(app.controls().sounding);
+        app.answered(200);
+        assert!(!app.controls().sounding, "and neither gives it longer");
+    }
     // A pause is one at once: after it was heard, and where only its place says that it was.
     for heard in [true, false] {
         let mut app = App::steering();
-        app.view(from(false, 30_000, 3));
+        app.view(from(false, 15_120, 3));
         if heard {
-            app.view(from(true, 30_000, 4));
+            app.view(from(true, 15_120, 4));
         }
-        app.view(from(false, 31_000, 5));
+        app.answered(1_000);
+        app.view(from(false, 16_300, 5));   // (its views came nearer to each other than they were said)
         assert!(!app.controls().sounding, "heard: {heard}");
     }
 }
