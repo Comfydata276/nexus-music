@@ -3,9 +3,11 @@
     python3 -I -m unittest discover -s walks/tests -v        (from the repository; about a second)"""
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from house import DAY, House, homes  # noqa: E402
@@ -286,9 +288,10 @@ class EndOfWalk(House):
         self.assertEqual(self.sweep(), [phone])
 
     def test_a_phone_this_walk_may_not_delete(self):
-        for home in (self.phone(self.p.main), self.phone(self.p.main / "walks" / "emulator"), self.phone(label=False)):
-            self.assertIn("no label", self.end(home))
-            self.assertTrue(home.exists())
+        self.assertIn("homes LEFT", self.end(mine := self.phone(label=False)))
+        for home in (self.phone(self.p.main), self.phone(self.p.main / "walks" / "emulator")):
+            self.assertEqual(self.end(home), "homes deleted: none were made; the phone stays, as it should (its folder is kept for good)")
+            self.assertTrue(home.exists() and mine.exists())
         theirs = self.phone(self.p.cache / "nexus-walks" / "cache" / "emulator", "b")
         self.assertIn("slice b's", self.end(theirs))
         self.assertTrue(theirs.exists())
@@ -356,6 +359,34 @@ class Own(House):
     def test_wrong_words(self):
         for words in ((), ("delete",), ("make",), ("sweep", "--now"), ("list", "x")):
             self.assertEqual(self.run_it(*words), 2)
+
+
+class Docker(unittest.TestCase):
+    """`docker_mounts` against docker's own form of answer."""
+    ANSWER = json.dumps([{"Name": "/nexus-a-pc", "State": {"Running": True}, "Mounts": [{"Type": "bind", "Source": "/x/pc", "Destination": "/walk"}, {"Type": "tmpfs", "Source": ""}]},
+                         {"Name": "/old", "State": {"Running": False}, "Mounts": []}])
+
+    def asked(self, *answers):
+        answers = list(answers)
+
+        def run(words, **_):
+            if words[1] == "ps":
+                self.assertIn("-aq", words)
+                return subprocess.CompletedProcess(words, 0, "1\n2\n")
+            one = answers.pop(0)
+            if one is None:
+                raise subprocess.CalledProcessError(1, words)
+            return subprocess.CompletedProcess(words, 0, one)
+        with mock.patch.object(homes.subprocess, "run", run):
+            return homes.docker_mounts()
+
+    def test_running_and_stopped(self):
+        self.assertEqual(self.asked(self.ANSWER), [("nexus-a-pc", True, ["/x/pc"]), ("old", False, [])])
+
+    def test_a_container_that_ended_between_the_two_questions(self):
+        self.assertEqual(len(self.asked(None, self.ANSWER)), 2)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.asked(None, None, None)
 
 
 class TheTestsThemselves(unittest.TestCase):

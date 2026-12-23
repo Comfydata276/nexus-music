@@ -198,7 +198,7 @@ class Ends(AWalk):
         nightly = self.phone(self.p.main / "walks" / "emulator", "walks", label=False)
         os.environ["NEXUS_ANDROID_CACHE"] = str(nightly.parents[3])
         walk_run.label_phone(self.run_)
-        self.assertIn("homes LEFT: phone", self.end())
+        self.assertEqual(self.end(), "walk: homes deleted: PC; the phone stays, as it should (its folder is kept for good)")
         self.assertTrue(nightly.exists() and not self.home.exists())
 
     def test_the_label_of_a_phone_that_started(self):

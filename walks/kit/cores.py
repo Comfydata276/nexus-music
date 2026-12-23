@@ -63,11 +63,12 @@ def old_cores(phone, say=print):
     return old
 
 
-def tidy_cores(phone, gate_running, dry=False, say=print):
-    """Removes them, each folder whole: half of one can make the next build believe it is done."""
+def tidy_cores(phone, stays, dry=False, say=print):
+    """Removes them, each folder whole: half of one can make the next build believe it is done. `stays`: asked of
+    each folder right before; the reason why nothing may go now (a gate, the protect list), or None."""
     old = old_cores(phone, say)
     gone = 0
-    if not dry and not gate_running():
+    if not dry and not stays(Path(phone)):
         # What an earlier night was cut off in.
         for target in TARGETS:
             for triple in TRIPLES:
@@ -76,8 +77,8 @@ def tidy_cores(phone, gate_running, dry=False, say=print):
                         shutil.rmtree(half, ignore_errors=True)
     for path in old:
         if not dry:
-            if gate_running():
-                say(f"old cores: a gate is running, {len(old) - gone} left for the next night")
+            if (why := stays(path)):
+                say(f"old cores: {why}, {len(old) - gone} left for the next night")
                 break
             # Out of cargo's sight in one step, then deleted: no half folder under its own name, ever.
             away = path.with_name(f".old-{path.name}")

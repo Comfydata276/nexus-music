@@ -35,10 +35,16 @@ IMAGE_LOCK = ".walks-image.lock"     # (image.py's)
 
 def docker_mounts():
     """Every container, running or stopped: [(name, running, [folders it mounts])]. Raises if docker can't say."""
-    ids = subprocess.run(["docker", "ps", "-aq", "--no-trunc"], capture_output=True, text=True, timeout=60, check=True).stdout.split()
-    if not ids:
-        return []
-    said = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True, timeout=60, check=True).stdout
+    for turn in range(3):
+        ids = subprocess.run(["docker", "ps", "-aq", "--no-trunc"], capture_output=True, text=True, timeout=60, check=True).stdout.split()
+        if not ids:
+            return []
+        try:
+            said = subprocess.run(["docker", "inspect", *ids], capture_output=True, text=True, timeout=60, check=True).stdout
+            break
+        except subprocess.CalledProcessError:      # (one of them ended in between: asked again)
+            if turn == 2:
+                raise
     return [(c["Name"].lstrip("/"), bool(c["State"]["Running"]), [m["Source"] for m in c["Mounts"] if m.get("Source")])
             for c in json.loads(said)]
 
@@ -331,10 +337,13 @@ def end_of_walk(homes, slice_name, places, keep=""):
     """The end of a walk: its own homes deleted, `homes` being [(what, path)]. `keep` says why they are left
     this time. Its Windows home goes as it always did, wherever the walks folder is; a phone, whose folder
     can be anybody's, only by the questions. Returns the one line a hand-in copies."""
-    gone, left = [], []
+    gone, left, stays = [], [], ""
     for what, path in homes:
         path = Path(path)
         if not os.path.lexists(path):
+            continue
+        if path.suffix == ".avd" and allowed(path, "phone", places):
+            stays = "; the phone stays, as it should (its folder is kept for good)"
             continue
         label = read_label(path)
         why = keep or None
@@ -357,7 +366,7 @@ def end_of_walk(homes, slice_name, places, keep=""):
             left.append(f"{what} at {path}, {why}" + (f", until {when(label['until'])}" if label else ""))
     said = [f"homes deleted: {', '.join(gone)}"] if gone else []
     said += [f"homes LEFT: {'; '.join(left)}"] if left else []
-    return "; ".join(said) or "homes deleted: none were made"
+    return ("; ".join(said) or "homes deleted: none were made") + stays
 
 
 def main(words, places=None, say=print):

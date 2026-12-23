@@ -567,7 +567,8 @@ def main(argv=None):
             tidy([c for c in (win, phone) if c])
         except Exception as why:  # noqa: BLE001 - tidying never changes the result
             log(f"tidying failed: {why}")
-        for name, work in (("old cores", lambda places: cores.tidy_cores(ROOT / "work" / "phone", lambda: homes.gate_running(places), say=log)),
+        for name, work in (("old cores", lambda places: cores.tidy_cores(
+                                ROOT / "work" / "phone", lambda path: homes.protected(path, places) or ("a gate is running" if homes.gate_running(places) else None), say=log)),
                            ("the sweep", lambda places: homes.sweep(places, say=log))):
             try:
                 work(homes.Places())

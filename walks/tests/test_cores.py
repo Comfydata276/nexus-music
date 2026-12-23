@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
-from house import House  # noqa: E402
+from house import House, homes  # noqa: E402
 import cores  # noqa: E402
 
 
@@ -39,7 +39,7 @@ class Cores(House):
 
     def tidy(self, gate=lambda: False, dry=False):
         self.said = []
-        return cores.tidy_cores(self.phone_repo, gate, dry, self.said.append)
+        return cores.tidy_cores(self.phone_repo, lambda path: homes.protected(path, self.p) or ("a gate is running" if gate() else None), dry, self.said.append)
 
     def left(self, target="target", triple=cores.TRIPLES[0], name=cores.CORE):
         return sorted(int(path.name, 16) for path in (self.phone_repo / "app/build/core" / target / triple / "release/build" / name).iterdir())
@@ -92,6 +92,21 @@ class Cores(House):
             self.assertFalse(list(self.phone_repo.rglob(f"{name}/.old-*")))
         self.assertEqual(sum(1 for path in self.phone_repo.rglob("fingerprint")), 2 * 3 * 2 * 13 - 3)
         self.assertIn("left for the next night", self.said[-2])
+
+    def test_a_protected_build_stays(self):
+        self.p.protect.write_text(f"{self.phone_repo}/app 2027-01-31T00:00\n")
+        before = self.everything()
+        self.tidy()
+        self.assertEqual(self.everything(), before)
+        self.assertIn("protect list", self.said[0])
+
+    def test_a_build_folder_behind_a_link_is_left_alone(self):
+        away = self.make(self.p.main / "trees" / "nexus-y", "target", cores.TRIPLES[0])
+        release = self.phone_repo / "app/build/core/target" / cores.TRIPLES[0] / "release"
+        release.rename(self.p.user / "was")
+        release.symlink_to(away)
+        self.tidy()
+        self.assertEqual(len(list((away / "build" / cores.CORE).iterdir())), 13)
 
     def test_listing_changes_nothing(self):
         before = self.everything()
