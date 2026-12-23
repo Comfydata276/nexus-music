@@ -232,6 +232,15 @@ class BegunOffline(Check):
         pc.drawn = lambda: [(line, pc.panel_at()[0] + 190 if line == "Past Jams" else x, y, how) for line, x, y, how in place()]
         self.fails(lambda: self.walk(pc), "not where", "Start a Jam")
 
+    def test_where_the_button_is_beside_past_jams_in_the_apps_own_picture(self):
+        pc = hosting.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc", "Porch", 0)
+        pc.cmd = lambda *_, **__: SimpleNamespace(stdout=b"a picture")
+        read = lambda words, **_: SimpleNamespace(stdout=(HERE / "readings" / f"start-panel-{words[4]}.tsv").read_bytes())
+        with mock.patch.object(windows.subprocess, "run", read):
+            button, beside = pc.find("Start a Jam"), pc.find("Past Jams")
+        self.assertLess(abs(beside[0] - 118 - button[0]), 20, (button, beside))   # (9: well within the button's 114)
+        self.assertLess(abs(beside[1] - button[1]), 4, (button, beside))
+
     def test_a_dim_button_that_begins_none_passes(self):
         pc = OfflineApp(self, self.folder)
         self.assertIn("none can be begun while offline", self.walk(pc))

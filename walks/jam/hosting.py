@@ -716,12 +716,20 @@ async def the_window_held(h):
 
 
 async def none_begun_offline(h, pc):
-    """"Start a Jam", pressed on the panel's start page while offline, begins none."""
+    """"Start a Jam", pressed on the panel's start page while offline, begins none: the page stays for three seconds.
+    Where it was pressed, for `offline_mode` to compare once the button can be read."""
     place = pc.find("Past Jams")
-    pc.click((place[0] - 118, place[1]), "Start a Jam")   # (which is too dim to be read)
-    await asyncio.sleep(1)
+    assert place, f"no start page to press on: {[row[0] for row in pc.panel()]}"
+    pressed = (place[0] - 118, place[1])
+    pc.click(pressed, "Start a Jam")   # (which is too dim to be read)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        await asyncio.sleep(0.5)
+        # (Read again if it is not so: a word can be missed, and a Jam that began stays.)
+        still = await asyncio.to_thread(until_true, lambda: pc.seen_in(pc.panel_at(), "Before you start", "Copy link", "Hide code") == ["Before you start"], 1.5)
+        assert still, f"a Jam begun offline, or the start page gone: {[row[0] for row in pc.panel()]}"
     h.picture(pc, "15-offline-start")
-    assert not pc.says("Requests"), "a Jam begun offline"
+    return pressed
 
 
 @scene
@@ -753,11 +761,14 @@ async def offline_mode(h):
     assert pc.says("Offline mode is on"), str([row[0] for row in pc.panel()])
     h.picture(pc, "15-offline-past")
     pc.click((pc.panel_at()[0] + 28, pc.panel_at()[1] + 30), "Back")
-    await none_begun_offline(h, pc)
+    pressed = await none_begun_offline(h, pc)
     pc.key("Escape")
     await asyncio.to_thread(switch, False)
     h.opens(pc)
     assert until_true(lambda: pc.says("Start a Jam"), 30), str([row[0] for row in pc.panel()])
+    button = pc.find("Start a Jam")   # (as wide as 114 px and 40 high: a press within these is on it)
+    assert button and abs(button[0] - pressed[0]) < 40 and abs(button[1] - pressed[1]) < 12, f"the press while offline was at {pressed}, not where "\
+        f"\"Start a Jam\" is: {button}"
     return f"the guests hear {max(told, 0):.0f} s after the press; none can be begun while offline; off again, one can"
 
 
