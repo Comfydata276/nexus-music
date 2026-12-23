@@ -426,6 +426,12 @@ class Windows:
         found.sort(key=lambda row: row[2])
         return found
 
+    def seen_in(self, place, *texts):
+        """Which of these words are in `place` just now (the reader loses a space now and then). A window that gives no
+        picture is an error, not an absence."""
+        rows = [row[0].casefold().replace(" ", "") for row in self.read_twice(place, must=True)]
+        return [text for text in texts if any(text.casefold().replace(" ", "") in row for row in rows)]
+
     PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
 
     def window(self):

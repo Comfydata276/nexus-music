@@ -1163,8 +1163,7 @@ async def asked(guest, text):
 
 def start_page(copy):
     """What is read of the Jam panel's start page, in its place."""
-    rows = [row[0].casefold().replace(" ", "") for row in copy.read_twice(copy.panel_at(), must=True)]
-    return [words for words in ("Friends open a link", "Before you start", "Start a Jam", "Past Jams") if any(words.casefold().replace(" ", "") in row for row in rows)]
+    return copy.seen_in(copy.panel_at(), "Friends open a link", "Before you start", "Start a Jam", "Past Jams")
 
 
 def still_open(copy, seconds=3):

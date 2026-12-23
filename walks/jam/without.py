@@ -75,12 +75,17 @@ def why_varies(what):
 
 
 def jam_by_a_letter(copy):
-    """Every letter with Ctrl and with Ctrl+Shift but those that close it: none opens a Jam. What was seen of one."""
+    """Every letter with Ctrl and with Ctrl+Shift but those that close it: none opens a Jam. What was seen of one, and
+    after which: looked for after each, as the next may shut it again, and with the reader that sees a main button."""
+    seen, there = [], []
     for letter in "bdegijkmnprtuy":
         for with_ in ("ctrl+", "ctrl+shift+"):
             copy.key(with_ + letter)
-    time.sleep(1)
-    return [copy.words("Start a Jam"), copy.words("Before you start")]
+            time.sleep(0.4)
+            before, there = there, copy.seen_in(copy.place(1143, 746), "Start a Jam", "Before you start", "Past Jams")
+            if there and not before:
+                seen.append(f"after {with_}{letter}: {', '.join(there)}")
+    return seen
 
 
 def one(exe, what, image, shots):
