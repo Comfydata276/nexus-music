@@ -104,3 +104,21 @@ class ByALetter(Check):
 
     def test_none_opened_none_said(self):
         self.assertEqual(self.seen(), [])
+
+
+class ConnectPixels(Check):
+    """without.py: the Connect panel is the same in both builds, pixel by pixel."""
+
+    def taken(self, picture):
+        pc = without.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc", "Porch")
+        pc.cmd = lambda *args, **_: SimpleNamespace(stdout=picture)
+        return pc.panel_pixels(820, 560)
+
+    def test_no_picture_is_no_panel(self):
+        self.fails(lambda: self.taken(b""), "0 bytes", "820x560")
+
+    def test_part_of_a_picture_is_no_panel(self):
+        self.fails(lambda: self.taken(b"\0" * 999), "999 bytes")
+
+    def test_a_whole_one_is(self):
+        self.assertEqual(len(self.taken(b"\7" * (308 * 428 * 3))), 308 * 428 * 3)
