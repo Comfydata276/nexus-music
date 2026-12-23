@@ -1,7 +1,8 @@
 """That the walks' own checks can fail: each is given an app that does the wrong thing, and must say so. Made-up
 folders, a pretend app and made-up time (pretend.py)."""
+import array
 import asyncio
-import io
+import math
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from pretend import App, JamApp, Timeless, house, nothing, words_of  # noqa: E402
 import back  # noqa: E402
 import hosting  # noqa: E402
+import library  # noqa: E402
 import windows  # noqa: E402
 import without  # noqa: E402
 from config import Run  # noqa: E402
@@ -260,3 +262,52 @@ class NoJamsOffered(Check):
 
     def test_one_with_other_things_passes(self):
         back.offers_no_jams({"has": ["accounts", "plays"]})
+
+
+class NamedByItsTone(Check):
+    """windows.Sound: which song sounds, from the file Wine's sound goes to, read in the pieces the rig has (7,200 frames
+    a tenth of a second, sometimes less or more)."""
+
+    def heard(self, tones, piece=7200, shift=0.0, pieces=9):
+        """The sound of these tones one after the other, `pieces` of each, as `Sound` reads it: a `Sound` with its samples."""
+        there = self.folder / "audio.raw"
+        there.write_bytes(b"")
+        sound = windows.Sound(there)
+        waiting, phase = [], shift
+        for hertz in tones:
+            for _ in range(pieces):
+                left = [0.3 * math.sin(2 * math.pi * (phase + n * hertz / 48000)) for n in range(piece)]
+                phase += piece * hertz / 48000
+                waiting.append(array.array("f", [value for one in left for value in (one, one)]).tobytes())
+
+        def tick(seconds):
+            self.pass_by(seconds)
+            if waiting:
+                with open(there, "ab") as file:
+                    file.write(waiting.pop(0))
+            else:
+                sound.stop = True
+        with mock.patch.object(windows.time, "sleep", tick):
+            sound.run()
+        sound.samples = [one for one in sound.samples if one[1]]   # (the last look found no more)
+        self.now = sound.samples[-1][0]
+        return sound
+
+    def test_hour_one_is_named_wherever_its_waves_fall(self):
+        for shift in (0.0, 0.25, 0.5, 0.75, 0.999):
+            sound = self.heard([220], shift=shift)
+            self.assertEqual((sound.song(), [round(one[3]) for one in sound.samples]), ("Hour One", [220] * 9), f"shifted by {shift} of a wave")
+
+    def test_every_song_is_named_in_every_size_of_piece(self):
+        for song in library.songs():
+            for piece in (2880, 5760, 8640):
+                self.assertEqual(self.heard([song["hertz"]], piece).song(), song["title"], piece)
+
+    def test_a_change_of_song_names_neither_nor_a_third(self):
+        sound = self.heard([494, 311], pieces=5)
+        self.assertEqual(sound.song(), None)
+        sound.samples[4:6] = [(at, frames, level, 360.0) for at, frames, level, _ in sound.samples[4:6]]   # (as once read)
+        self.assertEqual(sound.song(), None)
+
+    def test_a_tone_of_no_song_and_a_tone_beside_one_are_named_nothing(self):
+        self.assertEqual([self.heard([hertz]).song() for hertz in (150, 212, 229, 240)], [None] * 4)
