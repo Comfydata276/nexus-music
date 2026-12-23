@@ -138,8 +138,10 @@ def deeds_checks(w):
         return next(((x, y) for x, y, found in middle_tsv() if found.strip("|()") == word), None)
 
     def password_open():
+        # (Read in its own place: with the page around it, the reader took the whole box for a picture on 23 Dec.)
         text = screen_text()
-        return "Confirm your password" in text or "password to delete your listening history" in text
+        return "Confirm your password" in text or "password to delete your listening history" in text \
+            or bool(pc.seen_in((290, 281 + pc.dy, 572, 214), "Confirm your password"))
 
     def on_account(labels, what):
         """Settings (Ctrl+,), its Account section, and the first of `labels` found on it
