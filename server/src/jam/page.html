@@ -261,8 +261,8 @@ let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
 let jobs = [], nextChange = 1;
 let opened = null, clearing = false, seeking = null, cleared = false;
-// Until when the silent song shown counts as playing; and whether the last answered press here was
-// Pause, with no view since that says the song sounds.
+// The timer that runs while the silent song shown counts as playing; and whether the last answered
+// press here was Pause, with no view since that says the song sounds.
 let loading = 0, hushed = false;
 const late = new Map();
 const songs = new Map();                  // what each row of the search stands at, by its handle

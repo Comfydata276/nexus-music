@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     }));
     let settings = match Settings::read(|name| match std::env::var(name) {
         Ok(value) => Some(value),
-        Err(std::env::VarError::NotUnicode(_)) if matches!(name, "NEXUS_LINKING" | "NEXUS_JAMS") => Some(String::new()),
+        Err(std::env::VarError::NotUnicode(_)) if matches!(name, "NEXUS_LINKING" | "NEXUS_JAMS" | "NEXUS_JAMS_APP") => Some(String::new()),
         Err(_) => None,
     }) {
         Ok(settings) => settings,

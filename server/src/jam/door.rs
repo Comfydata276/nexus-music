@@ -36,7 +36,7 @@ use crate::serve::{Guarded, Refusal, Replay, Shell, answer_bytes, http1};
 
 const PAGE: &str = include_str!("page.html");
 /// The page's one script and one style, as the policy names them; a test holds them to the page.
-const SCRIPT: &str = "sha256-Snq/1R7mKw4Py10w8rv/adUTqol04Q55Y20fOKDKgZI=";
+const SCRIPT: &str = "sha256-899H21/onQ7S6S+0GgWa7NCoGi6RmcIWE7RIPEPbM+Q=";
 const STYLE: &str = "sha256-xTKTH+qUvmi7Vq7Yt19owhg7HXMyC+SeUQAdqZ2n2r8=";
 
 /// "Open in Nexus Music", for a phone that has the app: in the page only where the owner has
