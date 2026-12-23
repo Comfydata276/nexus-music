@@ -532,4 +532,4 @@ class DeletedInHand(Check):
         self.fails_as(deeds.NotRun, "tab unread at the end", "Recently played")
 
     def test_one_that_clears_all_passes(self):
-        self.assertIn("in the play log before", self.walk())
+        self.assertIn("in the play log before: 1,", self.walk())

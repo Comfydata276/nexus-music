@@ -507,12 +507,29 @@ def deeds_checks(w):
         def logs():
             return {p.name: p.read_text(errors="replace") for p in sorted(config.glob("plays*")) if p.is_file()}
 
-        def recently_played():
-            tab = pc.words("Recently played", box=PANEL)
-            if tab:
-                pc.click(tab, "Recently played")
-                time.sleep(1)
-            return tab
+        def logged_ids():
+            """The songs in the play log, whichever of its files they are in."""
+            found = []
+            for text in logs().values():
+                for line in text.splitlines():
+                    try:
+                        found.append(json.loads(line)[0])
+                    except (ValueError, IndexError, TypeError):
+                        pass
+            return found
+
+        def recently_played(titles):
+            """Recently played opened, and which of `titles` it shows. None of them is an answer only
+            from a reading that has the panel's own heading in it."""
+            tab = until(lambda: pc.words("Recently played", box=PANEL), 8, 0.5)
+            if not tab:
+                raise NotRun("Recently played's tab was not read, so nothing can be said of what it shows")
+            pc.click(tab, "Recently played")
+            time.sleep(1)
+            lines = until(lambda: (read := pc.ocr()) and pc.words("Recently played", box=PANEL, lines=read) and read, 8, 0.5)
+            if not lines:
+                raise NotRun("Recently played was not read once it was open")
+            return [title for title in titles if pc.words(title, box=PANEL, lines=lines)]
 
         # A notice that came after the sign-in's (a carried-over profile's start is longer) is
         # answered first: while it is open the window takes no shortcuts.
@@ -543,19 +560,23 @@ def deeds_checks(w):
             raise NotRun(f"three songs were not in Recently played's file 20 s on: {history_file()}")
         if not until(lambda: rows() > 0, 60, 2):
             raise NotRun("no listening rows on the server 60 s after the songs")
+        # The play log takes a song at half its length or four minutes (`src/plays.rs`): the third one
+        # plays on till it does (some 160 s on the rig), or the log is empty before the delete and
+        # nothing is shown by its being so after. (A carried-over profile brings songs in it.)
+        if not until(logged_ids, 300, 2):
+            raise NotRun("no song in the play log 300 s on, so a delete of it could not be seen")
         path, before = history_file()
         old = {e["song"]["id"]: e["song"]["title"] for e in before}
-        for log_text in logs().values():
-            for line in log_text.splitlines():
-                try:
-                    old.setdefault(json.loads(line)[0], "")
-                except (ValueError, IndexError, TypeError):
-                    pass
-        recently_played()
+        in_log_before = logged_ids()
+        for song in in_log_before:
+            old.setdefault(song, "")
+        titles = {title for title in old.values() if title}
+        shown_before = recently_played(titles)
         pc.shot(folder / "1-before.png")
-        shown_before = [title for title in set(old.values()) if title and pc.words(title, box=PANEL)]
+        if not shown_before:
+            raise NotRun(f"none of {sorted(titles)} was read in Recently played before the delete, so their going could not be seen")
         seen = (f"{'carried over (' + path.name + ')' if carried else 'fresh (' + (path.name if path else '?') + ')'}; "
-                f"{len(before)} in Recently played's file before, {len(old)} song ids in hand in all, "
+                f"{len(before)} in Recently played's file before, in the play log before: {len(set(in_log_before))}, {len(old)} song ids in hand in all, "
                 f"panel showing {len(shown_before)} of their titles; ")
 
         life_before = life()
@@ -565,9 +586,8 @@ def deeds_checks(w):
         pc.shot(folder / "2-said.png")
         close_dialog()
         _, right_after = history_file()
-        recently_played()
+        still = recently_played(titles)
         pc.shot(folder / "3-recently-played.png")
-        still = [title for title in set(old.values()) if title and pc.words(title, box=PANEL)]
         seen += (f"life {life_before} → {life()}; the app: {what} {took:.1f} s after the press; "
                  f"at once: file {len(right_after or [])}, panel shows {still or 'none of them'}; ")
         if what != "done":
@@ -587,14 +607,13 @@ def deeds_checks(w):
         if not until(lambda: pc.words("Albums"), 60, 1):
             raise NotRun(seen + "after starting again the app did not reach the library (sign-in not kept?)")
         time.sleep(3)
-        recently_played()
+        shown_old = recently_played(titles - {new_title})
         pc.shot(folder / "5-started-again.png")
         _, after = history_file()
         ids = [e["song"]["id"] for e in (after or [])]
         in_logs = {name: [i for i in old if i in text] for name, text in logs().items()}
         old_logged = {name: found for name, found in in_logs.items() if found}
         new_logged = [name for name, text in logs().items() if new_id in text]
-        shown_old = [title for title in set(old.values()) if title and title != new_title and pc.words(title, box=PANEL)]
         bar = pc.words(new_title)
         # (The play log takes a song once it counts as played, not as it starts: a few seconds of
         # it may not be there. The song now in the player bar is not listed under Recently played.)
