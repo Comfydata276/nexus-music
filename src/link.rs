@@ -783,10 +783,13 @@ impl Controller {
                 .map(|song| (song.id.clone(), song.clone())).collect();
             // Songs this PC's copy lacks (new on the server, or no copy yet) are asked for one by
             // one. A whole list is not a few songs picked to add: `MOST_LOOKED_UP`, `LOOK_UP_FOR`.
+            // Its first is the one to start with: if that can't be had, nothing is to start
+            // (`Player::carry_out`), and the rest are not asked for.
             let whole_list = !matches!(purpose, Find::Add);
             let mut seen = HashSet::new();
-            let missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
-            if let Some(client) = client.filter(|_| !whole_list || missing.len() <= MOST_LOOKED_UP) {
+            let mut missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
+            if whole_list { missing.truncate(MOST_LOOKED_UP); }
+            if let Some(client) = client {
                 let until = std::time::Instant::now() + LOOK_UP_FOR;
                 for key in missing {
                     let left = until.saturating_duration_since(std::time::Instant::now());
@@ -798,6 +801,8 @@ impl Controller {
                         && song.id == key && song.radio_url.is_empty()
                     {
                         found.insert(key.to_owned(), song);
+                    } else if whole_list && ids.first().is_some_and(|first| first == key) {
+                        break;
                     }
                 }
             }
@@ -2271,8 +2276,8 @@ fn song_of(entry: &Entry) -> Song {
 }
 
 /// The most songs of a list sent here (or taken by "Play here") that are asked of the music
-/// server one by one, where this PC's copy of the library lacks them. With more missing, none
-/// is: the list plays with what the copy has, or is refused.
+/// server one by one, where this PC's copy of the library lacks them: the one to start with,
+/// those after it, then those before it. With more missing, the list plays without the rest.
 const MOST_LOOKED_UP: usize = 100;
 /// How long all of those may take together: well inside the 10 s core gives "Play here" and the
 /// 30 s it gives a press from another device. What was found by then counts.
@@ -2393,6 +2398,13 @@ impl LivePlayer for Player<'_> {
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
         let ctl = self.ctl;
         if matches!(command, Command::Moved) && stop_refused_for_walks() {
+            return Carried::Refused;
+        }
+        // A list from elsewhere starts with the song it names or not at all: core leaves out what
+        // this PC doesn't have, and would start with a neighbour.
+        if let Command::Adopt(adopt) | Command::AdoptPaused(adopt) = command
+            && adopt.songs.get(adopt.index).is_none_or(|id| !self.songs.0.contains_key(id))
+        {
             return Carried::Refused;
         }
         let last = self.to_come().saturating_sub(1);
