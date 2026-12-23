@@ -1161,6 +1161,43 @@ fn c5_7_then_the_artist_and_then_the_lower_id() {
     assert_eq!(cards.server_song.unwrap().song_id, "1");
 }
 
+/// "aster" is before "Birch", though capitals come first letter for letter.
+#[test]
+fn c5_8_the_title_and_the_artist_go_by_name_whatever_their_capitals() {
+    let (aster, birch) = (song("aster", &["Y"]).id("2"), song("Birch", &["X"]).id("1"));
+    assert_eq!(server_song_of(&cards(&even(&birch, &aster), "Robin")), Some(("aster", "Y")));
+    let (by_xeno, by_yarrow) = (song("Aster", &["xeno"]).id("2"), song("Aster", &["Yarrow"]).id("1"));
+    assert_eq!(server_song_of(&cards(&even(&by_yarrow, &by_xeno), "Robin")), Some(("Aster", "xeno")));
+}
+
+/// One song under two spellings of its title and artist.
+fn spelled(title: &str, artist: &str) -> Song {
+    song(LANTERN, &["X"]).id("1").titled(title).credited("ar30", artist)
+}
+
+/// Shown as on the most of everybody's plays, not as on the viewer's own; of equals, the first
+/// in name order.
+#[test]
+fn c5_9_shown_in_the_spelling_on_the_most_plays() {
+    let (small, large) = (spelled("glass lantern", "the lanes"), spelled("Glass Lantern", "The Lanes"));
+    let house = |first: &Song, second: &Song, priyas: u64| {
+        [
+            robin().plays(5, first).own(50),
+            sam().plays(4, second).own(50),
+            priya().plays(priyas, second).own(50),
+        ]
+    };
+    let shown = |house: &[Who]| {
+        let song = cards(house, "Robin").server_song.unwrap();
+        (song.title, song.artist)
+    };
+    let as_in = |song: &Song| (song.title.clone(), song.artist.clone());
+    assert_eq!(shown(&house(&small, &large, 2)), as_in(&large));
+    assert_eq!(shown(&house(&large, &small, 2)), as_in(&small));
+    assert_eq!(shown(&house(&small, &large, 1)), as_in(&large));
+    assert_eq!(shown(&house(&large, &small, 1)), as_in(&large));
+}
+
 // ---- Card 6 -------------------------------------------------------------------------------------
 
 const LANTERN: &str = "Glass Lantern";
@@ -1276,6 +1313,18 @@ fn c6_14_somebody_else_started_one_of_the_two() {
     let (first, second) = (copy("a", "One title"), copy("b", "Another title"));
     assert_eq!(robins_copies(&[(&first, 3), (&second, 2)], Some(&first)).only_you, None);
     assert_eq!(robins_copies(&[(&first, 3), (&second, 2)], Some(&second)).only_you, None);
+}
+
+/// One song under two spellings is one, shown in the one on the most of the viewer's plays; of
+/// equals, the first in name order.
+#[test]
+fn c6_15_shown_in_the_spelling_on_the_most_plays() {
+    let (small, large) = (spelled("glass lantern", "the lanes"), spelled("Glass Lantern", "The Lanes"));
+    for (smalls, larges, shown) in [(2, 3, &large), (3, 2, &small), (2, 2, &large)] {
+        let only = robins_copies(&[(&small, smalls), (&large, larges)], None).only_you.unwrap();
+        let top: Vec<_> = only.top.iter().map(|song| (song.title.as_str(), song.artist.as_str(), song.plays)).collect();
+        assert_eq!(top, [(shown.title.as_str(), shown.artist.as_str(), smalls + larges)]);
+    }
 }
 
 #[test]
