@@ -13,6 +13,8 @@ sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from pretend import App, JamApp, Timeless, house, nothing, words_of  # noqa: E402
 import hosting  # noqa: E402
 import windows  # noqa: E402
+import without  # noqa: E402
+from config import Run  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -57,3 +59,48 @@ class PanelByKeys(Check):
 
     def test_an_escape_that_closes_it_passes(self):
         self.assertEqual(self.walk(JamApp(self, self.folder)), {"1143: Escape closes it": True, "820: Escape closes it": True})
+
+
+class ByALetter(Check):
+    """without.py: no letter with Ctrl opens a Jam. What is read is what tesseract said of the app's own picture of
+    21 Dec (the start page at 1143x746, `readings/`): the whole screen as `words` reads it, and the panel in its two ways."""
+
+    def setUp(self):
+        super().setUp()
+        self.shown, self.capture = False, b"a picture"
+        self.pc = without.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc2", "Kitchen")
+        self.pc.cmd = self.cmd
+        self.enterContext(mock.patch.object(windows.subprocess, "run", self.tesseract))
+        self.opens, self.shuts = set(), set()
+
+    def cmd(self, *args, check=True):
+        if args[0] == "import":
+            return SimpleNamespace(stdout=self.capture and (b"panel" if "-crop" in args else b"whole"))
+        if args[:2] == ("xdotool", "key"):
+            self.shown = args[-1] in self.opens or self.shown and args[-1] not in self.shuts
+        return SimpleNamespace(stdout=b"")
+
+    def tesseract(self, words, input=b"", **_):  # noqa: A002 - its name
+        read = HERE / "readings" / f"start-{input.decode()}-{words[words.index('--psm') + 1]}.tsv"
+        text = read.read_bytes()
+        return SimpleNamespace(stdout=text if self.shown else text.split(b"\n")[0] + b"\n", returncode=0)
+
+    def seen(self):
+        return [one for one in without.jam_by_a_letter(self.pc) if one]
+
+    def test_the_main_button_is_read_where_one_is_open(self):
+        self.opens = {"ctrl+shift+y"}
+        self.assertIn("Start a Jam", str(self.seen()))
+
+    def test_one_opened_by_a_letter_and_shut_by_the_next_is_seen_and_the_letter_named(self):
+        self.opens, self.shuts = {"ctrl+j"}, {"ctrl+shift+j"}
+        said = str(self.seen())
+        self.assertIn("ctrl+j", said)
+        self.assertNotIn("shift", said)
+
+    def test_a_window_that_cannot_be_read_is_not_one_without_a_jam(self):
+        self.capture = b""
+        self.fails(self.seen, "could not be read")
+
+    def test_none_opened_none_said(self):
+        self.assertEqual(self.seen(), [])
