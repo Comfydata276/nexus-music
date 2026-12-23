@@ -643,7 +643,12 @@ class DeletedInHand(Check):
         self.fails_as(deeds.NotRun, "every press lost", "Recently played", "Now playing")
 
     def test_a_press_lost_once_is_made_again(self):
-        self.assertIn("panel shows none of them", self.walk("a press lost"))
+        seen = self.walk("a press lost")
+        self.assertIn("panel shows none of them", seen)
+        self.assertIn("Recently played open after 2, 1, 1 presses of its tab", seen)
+
+    def test_the_presses_are_told_with_a_failure_too(self):
+        self.fails_as(deeds.Fail, "still shown", "open after 1, 1 presses")
 
     def test_the_empty_tabs_own_words_are_read_in_the_apps_own_picture(self):
         pc = hosting.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc", "Porch", 0)
