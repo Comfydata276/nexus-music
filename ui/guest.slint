@@ -262,6 +262,8 @@ component SongRow inherits Rectangle {
     in property <length> list-top;
     in property <length> list-bottom;
     callback nudge(by: length);
+    // The keyboard came to it.
+    callback reached();
     // (Grey ones are pressed too: core says why nothing comes of it.)
     property <bool> steers: Guest.can-rows != 0;
     property <bool> lit: touch.has-hover || keys.has-focus;
@@ -296,6 +298,7 @@ component SongRow inherits Rectangle {
         focus-gained(reason) => {
             Jam.has-keys = true; Jam.keys-taken += 1;
             Guest.keys-on = root.song.entry;
+            root.reached();
         }
         focus-lost(reason) => {
             Jam.has-keys = false;
@@ -396,6 +399,7 @@ component SongRow inherits Rectangle {
                     text: root.song.going ? Say.taking-back : Say.take-back;
                     accessible-label: Say.take-back + ": " + root.song.title;
                     clicked => { if !root.song.going { Guest.take-back(root.song.entry); } }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; root.reached(); }
                 }
             }
             if root.song.take-back == 0 && root.steers: Rectangle {
@@ -470,6 +474,17 @@ component QueuePane inherits Rectangle {
                         nudge(by) => {
                             list.content-y = clamp(list.content-y + by, min(0px, list.visible-height - list.content-height), 0px);
                         }
+                        // With the row beyond it: only the rows in sight are made, and Tab goes to
+                        // none that is not.
+                        reached => {
+                            let over = self.list-top + 60px - self.absolute-position.y;
+                            let under = self.absolute-position.y + self.height + 60px - self.list-bottom;
+                            if over > 0px {
+                                self.nudge(over);
+                            } else if under > 0px {
+                                self.nudge(-under);
+                            }
+                        }
                     }
                 }
             }
@@ -488,6 +503,8 @@ component QueuePane inherits Rectangle {
 
 component FoundRow inherits Rectangle {
     in property <GuestFound> found;
+    // The keyboard came to a button of it.
+    callback reached();
     property <bool> plays: Guest.can-next != 0;
     height: 52px;
     border-radius: 6px;
@@ -518,7 +535,7 @@ component FoundRow inherits Rectangle {
                     opacity: Guest.can-next == 2 && root.found.stands != 1 ? 1 : 0.35;
                     label: Say.play-now + ": " + root.found.title;
                     clicked => { Guest.choose(root.found.handle); }
-                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; root.reached(); }
                     keys-lost => { Jam.has-keys = false; }
                 }
             }
@@ -557,6 +574,7 @@ component FoundRow inherits Rectangle {
                     text: Say.add;
                     accessible-label: Say.add + ": " + root.found.title;
                     clicked => { Guest.add(root.found.handle); }
+                    keys-gained => { Jam.has-keys = true; Jam.keys-taken += 1; root.reached(); }
                 }
             }
         }
@@ -608,8 +626,11 @@ component FindPane inherits Rectangle {
                 }
             }
         }
-        Scrolls {
-            for found in Guest.found: FoundRow { found: found; }
+        results := Scrolls {
+            for found in Guest.found: FoundRow {
+                found: found;
+                reached => { results.bring(self.absolute-position.y, self.height); }
+            }
         }
         Foot { }
     }

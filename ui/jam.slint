@@ -269,6 +269,16 @@ export component JamTab inherits Rectangle {
 
 // A list, or a page, that scrolls by itself under what stays put.
 export component Scrolls inherits Rectangle {
+    // Something in it, by its place in the window, wholly into sight.
+    public function bring(top: length, height: length) {
+        let over = scroll.absolute-position.y + 8px - top;
+        let under = top + height + 8px - scroll.absolute-position.y - scroll.visible-height;
+        if over > 0px {
+            scroll.content-y = min(0px, scroll.content-y + over);
+        } else if under > 0px {
+            scroll.content-y = max(min(0px, scroll.visible-height - scroll.content-height), scroll.content-y - under);
+        }
+    }
     vertical-stretch: 1;
     min-height: 0px;
     scroll := ScrollView {
