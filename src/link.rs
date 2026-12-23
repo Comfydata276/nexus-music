@@ -2279,9 +2279,11 @@ fn song_of(entry: &Entry) -> Song {
 /// server one by one, where this PC's copy of the library lacks them: the one to start with,
 /// those after it, then those before it. With more missing, the list plays without the rest.
 const MOST_LOOKED_UP: usize = 100;
-/// How long all of those may take together: well inside the 10 s core gives "Play here" and the
-/// 30 s it gives a press from another device. What was found by then counts.
-const LOOK_UP_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long all of those may take together. The device pressed on says "<PC> isn't answering" 5 s
+/// after its press (core's `NO_ANSWER_MS`), and the press and its answer each travel by the Nexus
+/// server, from mobile data too: they have the other 2 s. (Core itself gives "Play here" 10 s, and
+/// a press from another device 30 s.) What was found by then counts.
+const LOOK_UP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 enum Find {
