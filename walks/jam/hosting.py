@@ -366,21 +366,25 @@ async def a_change_of_music(h):
 
 
 async def told_of_what_waits(guest):
-    """What a guest is told of the host's paused album once a request plays before it: its songs, in order, and never the
-    album's name. The app says so itself: who has the link "sees what plays and everything queued until this Jam ends"
-    (ui/jam.slint); docs/JAMS.md has it that "nobody is told of any of that until it sounds", so not before."""
+    """What a guest is told of the host's paused album once a request plays before it: its songs, in order, never the
+    album's name, and nothing before that request sounds. The app says so itself: who has the link "sees what plays
+    and everything queued until this Jam ends" (ui/jam.slint); docs/JAMS.md has it that "nobody is told of any of that
+    until it sounds", so not before."""
     album = ["Hour One", "Hour Two", "Hour Three", "Hour Four"]
     with contextlib.suppress(AssertionError):
         await until("the queue shown", lambda: coming(guest) == album, 10)
     same(coming(guest), album, "shown of what waits, once something plays")
     same([word for word in PRIVATE if word in json.dumps([guest.said, guest.view])], [], "told of what waits")
+    early = [view for _, word, view in guest.said if word == "view" and view.get("state", "playing") != "playing"]
+    same([title for title in album if title in json.dumps(early)], [], "told of what waits, before it sounds")
 
 
 @scene
 async def begun_from_connect_beside_paused_music(h):
     """The host pauses an album, finds the way in at Connect's foot in a low window, and starts a Jam: guests are told of
-    no song. The first request plays before the paused album, which is all still there behind it, and shown to guests from then on. Then, again and again, an album is put on in the very
-    moment a song is asked for: the song is in the queue once, whichever came first."""
+    no song. The first request plays before the paused album, which is all still there behind it, and shown to guests
+    from then on. Then, again and again, an album is put on in the very moment a song is asked for: the song is in the
+    queue once, whichever came first."""
     pc = h.pc
     await asyncio.to_thread(pc.play_album, "Long Hours")
     await h.sounds(pc, "Hour One")
@@ -788,10 +792,13 @@ def kept(run):
             return tuple(data.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in ("jams", "jam_people", "jam_events"))
 
 
-def account_row(pc, row, seconds=60):
-    """Settings > Account, scrolled down until `row()` is read. Its rows about Jams come only once the server has answered,
-    and the page grows with them: on 21 Dec, just after a start, twelve turns of the wheel went by and the page stood (by its
-    picture) at the foot it has without them. So it is looked for by the clock."""
+def account_row(h, pc, words, box, seconds=60):
+    """Settings > Account, scrolled down until the row with these words is read, and how to read it again. Its rows
+    about Jams come only once the server has answered, and the page grows with them: on 21 Dec, just after a start,
+    twelve turns of the wheel went by and the page stood (by its picture) at the foot it has without them. So it is
+    looked for by the clock, and how long it took is in the figures: a person would see a slow one."""
+    def row():
+        return pc.words(words, box=box)
     def there():
         return pc.words("Settings", box=(260, 40, 600, 130))
     if not there():
@@ -803,18 +810,18 @@ def account_row(pc, row, seconds=60):
         if place:
             pc.click(place, "Account")
             time.sleep(1)
-    end = time.monotonic() + seconds
+    began = time.monotonic()
     while not row():
-        assert time.monotonic() < end, f"no such setting in {seconds} s of scrolling: {pc.text()[:600]}"
+        assert time.monotonic() < began + seconds, f"no such setting in {seconds} s of scrolling: {pc.text()[:600]}"
         pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
         time.sleep(0.4)
+    h.figures.setdefault("a setting found after, s", []).append((words, round(time.monotonic() - began, 1)))
+    return row
 
 
 def keeps(h, pc, on):
     """The setting, found and pressed if it is not so already."""
-    def row():
-        return pc.words("Keep a history of my Jams", box=(260, 180, 1143, 640))
-    account_row(pc, row)
+    row = account_row(h, pc, "Keep a history of my Jams", (260, 180, 1143, 640))
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
     def is_on():
@@ -1378,15 +1385,17 @@ async def search_by_the_whole_library(h):
 
 
 def typed_nowhere_kept(h, pc):
-    """What the guests typed in the search is neither in the server's output nor in the app's logs, of which there are
-    some: what was looked at is in the figures."""
+    """What the guests typed in the search is neither in the server's output nor in what the app prints (`wine.log`) nor
+    in its logs, of which there are some: what was looked at is in the figures."""
     logs = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True, check=True)
     said_out = (logs.stdout + logs.stderr).decode(errors="replace").casefold()
     assert said_out.strip(), "the server's output is empty: nothing was looked at"
     in_logs = [text for text in ("copper th", "marrow", "zzzz", "glass meadow") if text in said_out]
-    files = [path for path in sorted((pc.home / "profile").rglob("*")) if path.is_file() and path.suffix in (".log", ".txt", ".jsonl")]
+    printed = pc.home / "wine.log"
+    assert printed.is_file(), "what the app prints is not there: no wine.log"
+    files = [printed, *(path for path in sorted((pc.home / "profile").rglob("*")) if path.is_file() and path.suffix in (".log", ".txt", ".jsonl"))]
     # (The log of plays holds ids and times, never words: with it alone nothing was looked at.)
-    assert any(not path.name.startswith("plays") for path in files), f"no log of the app's to look in: {[path.name for path in files]}"
+    assert any(not path.name.startswith("plays") for path in files[1:]), f"no log of the app's to look in: {[path.name for path in files]}"
     in_app = [path.name for path in files if any(text in path.read_bytes().lower() for text in (b"copper th", b"zzzz", b"marrow"))]
     h.figures["searched for what was typed"] = {"the server's output, letters": len(said_out.strip()), "the app's logs": [path.name for path in files]}
     same((in_logs, in_app), ([], []), "a typed search in the server's output or the app's logs")
@@ -2406,9 +2415,7 @@ async def guests_steer_the_pc(h):
 
 def steer_setting(h, pc, on):
     """Settings > Account's "Guests can steer", found and pressed if it is not so already."""
-    def row():
-        return pc.words("Guests can steer", box=(260, 130, 840, 700))
-    account_row(pc, row)
+    row = account_row(h, pc, "Guests can steer", (260, 130, 840, 700))
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
 
