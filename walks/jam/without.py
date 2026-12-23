@@ -41,6 +41,7 @@ VARIES = [
     (("stream",), "the song after the one that plays is fetched ahead, if the next album is not there first"),
     (("getAlbum",), "a card under the pointer for 90 ms has its album read ahead, and Home may be drawn under it"),
     (("getArtist",), "the same"),
+    (("heartbeat",), "one every thirty seconds, and how long the screen takes to be read is the machine's"),
 ]
 # What a PC says of its player has these words or not by the moment it is said in: its whole queue
 # if that was asked for, where in the song it is once the song sounds, and, when the sound breaks
@@ -78,15 +79,18 @@ def why_varies(what):
 
 def jam_by_a_letter(copy):
     """Every letter with Ctrl and with Ctrl+Shift but those that close it: none opens a Jam. What was seen of one, and
-    after which: looked for after each, as the next may shut it again, and with the reader that sees a main button."""
-    seen, there = [], []
+    after which: looked for after each, as the next may shut it again, and with the reader that sees a main button. One
+    of them, Ctrl+Shift+D, opens Connect: read after it, or no letter came to the app and nothing was looked at."""
+    place, seen, there = copy.place(1143, 746), [], []
     for letter in "bdegijkmnprtuy":
         for with_ in ("ctrl+", "ctrl+shift+"):
             copy.key(with_ + letter)
             time.sleep(0.4)
-            before, there = there, copy.seen_in(copy.place(1143, 746), "Start a Jam", "Before you start", "Past Jams")
+            before, there = there, copy.seen_in(place, "Start a Jam", "Before you start", "Past Jams")
             if there and not before:
                 seen.append(f"after {with_}{letter}: {', '.join(there)}")
+            if (with_, letter) == ("ctrl+shift+", "d"):
+                assert until_true(lambda: copy.seen_in(place, "This computer"), 4), "ctrl+shift+d opened no Connect: do the letters reach the app?"
     return seen
 
 
