@@ -155,12 +155,14 @@ class House:
     # ---- who is there --------------------------------------------------------------------------
     async def guest(self, link, name):
         guest = await Guest(self.front, link).join(name)
-        send = guest.line.send
+        send, turn = guest.line.send, asyncio.Lock()
 
         async def unhurried(said):
-            """(A fifth message in a second would close it: no person is so quick.)"""
-            await asyncio.sleep(0.3)
-            await send(said)
+            """(A fifth message in a second would close it: no person is so quick. Its heartbeat takes its turn too:
+            on 23 Dec one fell among a scene's four, and Jo was gone.)"""
+            async with turn:
+                await asyncio.sleep(0.3)
+                await send(said)
         guest.line.send = unhurried
         self.guests.append(guest)
         return guest
@@ -793,12 +795,24 @@ def kept(run):
 
 
 def account_row(h, pc, words, box, seconds=60):
-    """Settings > Account, scrolled down until the row with these words is read, and how to read it again. Its rows
+    """Settings > Account, scrolled down until the row with these words is read, and how to find it again. Its rows
     about Jams come only once the server has answered, and the page grows with them: on 21 Dec, just after a start,
     twelve turns of the wheel went by and the page stood (by its picture) at the foot it has without them. So it is
-    looked for by the clock, and how long it took is in the figures: a person would see a slow one."""
+    looked for by the clock, and how long it took is in the figures: a person would see a slow one. And it can move once
+    it is there: on 23 Dec the account's devices came above it, 140 px of them. So it is
+    found afresh before it is pressed."""
     def row():
         return pc.words(words, box=box)
+
+    def found():
+        """Where the row is now, scrolled to again if it went."""
+        began = time.monotonic()
+        while not (place := row()):
+            assert time.monotonic() < began + seconds, f"no such setting in {seconds} s of scrolling: {pc.text()[:600]}"
+            pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
+            time.sleep(0.4)
+        return place
+
     def there():
         return pc.words("Settings", box=(260, 40, 600, 130))
     if not there():
@@ -811,17 +825,14 @@ def account_row(h, pc, words, box, seconds=60):
             pc.click(place, "Account")
             time.sleep(1)
     began = time.monotonic()
-    while not row():
-        assert time.monotonic() < began + seconds, f"no such setting in {seconds} s of scrolling: {pc.text()[:600]}"
-        pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")
-        time.sleep(0.4)
+    found()
     h.figures.setdefault("a setting found after, s", []).append((words, round(time.monotonic() - began, 1)))
-    return row
+    return found
 
 
 def keeps(h, pc, on):
     """The setting, found and pressed if it is not so already."""
-    row = account_row(h, pc, "Keep a history of my Jams", (260, 180, 1143, 640))
+    found = account_row(h, pc, "Keep a history of my Jams", (260, 180, 1143, 640))
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
     def is_on():
@@ -831,7 +842,7 @@ def keeps(h, pc, on):
     if is_on() is not on:
         # (Its switch is at the end of the row, which the queue beside it makes shorter.)
         beside = pc.words("Queue", box=(842, 70, 930, 115))
-        pc.click((790 if beside else 1095, row()[1] + 36), "Keep a history of my Jams")
+        pc.click((790 if beside else 1095, found()[1] + 36), "Keep a history of my Jams")
         assert until_true(lambda: is_on() is on, 10), "it did not switch"
         time.sleep(0.5)
         pc.resize(820, 560)
@@ -2415,7 +2426,7 @@ async def guests_steer_the_pc(h):
 
 def steer_setting(h, pc, on):
     """Settings > Account's "Guests can steer", found and pressed if it is not so already."""
-    row = account_row(h, pc, "Guests can steer", (260, 130, 840, 700))
+    found = account_row(h, pc, "Guests can steer", (260, 130, 840, 700))
     pc.cmd("xdotool", "mousemove", "700", "420", "click", "5")   # (its sentence too)
     time.sleep(0.6)
 
@@ -2426,7 +2437,7 @@ def steer_setting(h, pc, on):
         # (Its switch is at the end of the row, beside its two lines; the queue or the Jam panel
         # beside it makes the row shorter.)
         beside = pc.words("Queue", box=(842, 70, 930, 115)) or pc.words("Jam", box=(842, 70, 930, 115))
-        pc.click((790 if beside else 1095, row()[1] + 19), "Guests can steer")
+        pc.click((790 if beside else 1095, found()[1] + 19), "Guests can steer")
         assert until_true(lambda: is_on() is on, 10), "it did not switch"
         time.sleep(0.5)
         h.picture(pc, f"87-setting-steer-{'on' if on else 'off'}")
