@@ -1,5 +1,6 @@
 //! Adding, taking back and steering: what is sent, when it is sent again, and what is said of it.
 
+use super::super::aims::{Aim, Aims, Control};
 use super::*;
 
 const HOST_CHOOSES: &str = "The host is choosing what plays. You can still add songs.";
@@ -361,7 +362,97 @@ fn transport_names_the_song_and_only_a_view_changes_what_is_playing() {
         app.outcome(1, outcome);
         assert_eq!((app.controls().sounding, app.jam().song.unwrap().title.as_str()), (sounding, "Tune"));
         app.view(View { now: Some(Now { sounding: !sounding, ..song("Rain") }), ..shared(3) });
+        // (A song that comes silent after one that played is on its way: `on_its_way` below.)
+        app.answered(LOADS);
         assert_eq!((app.controls().sounding, app.jam().song.unwrap().title.as_str()), (!sounding, "Rain"));
+    }
+}
+
+/// How long a silent song may be on its way.
+const LOADS: Time = 5_000;
+
+/// The next song as the host says it while that is being loaded: silent, from its beginning.
+fn on_its_way(title: &str, n: u64) -> View {
+    View { now: Some(Now { sounding: false, position_ms: 0, ..song(title) }), ..shared(n) }
+}
+
+#[test]
+fn a_song_on_its_way_after_one_that_played_is_not_paused() {
+    let mut app = App::steering();
+    app.view(on_its_way("Rain", 3));
+    assert!(app.controls().sounding && app.jam().brief().playing);
+    app.answered(1_000);
+    assert_eq!((app.controls().sounding, app.position()), (true, 0), "and nothing of it has been heard");
+    // What is pressed then is what the button shows.
+    assert_eq!(Aims::default().aim(Control::Toggle, &app.jam(), app.now), Aim::Jam(Press::Pause));
+    app.view(View { now: Some(Now { position_ms: 200, ..song("Rain") }), ..shared(4) });
+    app.answered(20_000);
+    assert_eq!((app.controls().sounding, app.position()), (true, 20_200));
+    app.view(View { now: Some(Now { sounding: false, position_ms: 20_300, ..song("Rain") }), ..shared(5) });
+    assert!(!app.controls().sounding, "a pause is one at once");
+}
+
+#[test]
+fn skipped_past_or_begun_again_it_is_on_its_way_too() {
+    let mut app = App::steering();
+    app.view(on_its_way("Rain", 3));
+    app.answered(LOADS - 500);
+    app.view(on_its_way("Hail", 4));
+    app.answered(LOADS - 500);
+    assert!(app.controls().sounding, "each has its own time");
+    // The same song over again keeps its number.
+    app.view(View { now: Some(song("Hail")), ..shared(5) });
+    app.view(on_its_way("Hail", 6));
+    assert!(app.controls().sounding);
+    app.answered(LOADS);
+    assert!(!app.controls().sounding);
+}
+
+#[test]
+fn one_that_never_comes_is_silent_after_a_little() {
+    let mut app = App::steering();
+    app.view(on_its_way("Rain", 3));
+    app.answered(LOADS - 100);
+    assert!(app.controls().sounding);
+    app.answered(200);
+    assert!(!app.controls().sounding);
+    // The host says the same again: it does not begin anew.
+    app.view(on_its_way("Rain", 4));
+    assert!(!app.controls().sounding);
+}
+
+#[test]
+fn a_song_that_comes_silent_where_nothing_played_is_paused() {
+    // The host was paused.
+    let mut app = App::steering_in(View { now: Some(Now { sounding: false, ..song("Tune") }), ..shared(2) });
+    app.view(on_its_way("Rain", 3));
+    assert!(!app.controls().sounding);
+    // A guest had it paused, and no state said so yet.
+    let mut app = App::steering();
+    app.press(Press::Pause);
+    app.pass(GAP);
+    app.outcome(1, Outcome::Done);
+    app.view(on_its_way("Rain", 3));
+    assert!(!app.controls().sounding);
+    // Paused by a guest while it is on its way: at once.
+    let mut app = App::steering();
+    app.view(on_its_way("Rain", 3));
+    app.press(Press::Pause);
+    app.pass(GAP);
+    assert!(app.controls().sounding);
+    app.outcome(1, Outcome::Done);
+    assert!(!app.controls().sounding);
+    // What came while the line was gone may have been anything.
+    let mut app = App::steering();
+    app.back("p2", 1);
+    app.view(on_its_way("Rain", 1));
+    assert!(!app.controls().sounding);
+    // Nothing plays, or something else does: there is nothing on its way.
+    for state in [State::Waiting, State::HostAway, State::Changing] {
+        let mut app = App::steering();
+        app.view(View { state, now: None, ..shared(3) });
+        app.view(on_its_way("Rain", 4));
+        assert!(!app.controls().sounding, "{state:?}");
     }
 }
 
