@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from pretend import App, JamApp, Timeless, house, nothing, words_of  # noqa: E402
+import back  # noqa: E402
 import hosting  # noqa: E402
 import windows  # noqa: E402
 import without  # noqa: E402
@@ -245,3 +246,17 @@ class BegunOffline(Check):
         pc = OfflineApp(self, self.folder)
         self.assertIn("none can be begun while offline", self.walk(pc))
         self.assertEqual(len(pc.tried), 1)
+
+
+class NoJamsOffered(Check):
+    """back.offers_no_jams: the older server put back offers no Jams."""
+
+    def test_an_answer_that_does_not_say_what_it_has_fails(self):
+        self.fails(lambda: back.offers_no_jams({"nexus": "0.1"}), "does not say")
+        self.fails(lambda: back.offers_no_jams({"has": []}), "does not say")
+
+    def test_one_with_jams_fails(self):
+        self.fails(lambda: back.offers_no_jams({"has": ["plays", "jam_host"]}), "jam_host")
+
+    def test_one_with_other_things_passes(self):
+        back.offers_no_jams({"has": ["accounts", "plays"]})
