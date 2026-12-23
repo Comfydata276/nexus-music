@@ -116,6 +116,19 @@ class Copy(Windows):
         self.click(place, text)
         time.sleep(0.6)
 
+    def message(self, *words):
+        """These words are in the message that stands over the page: dark words on a light pill, in a band above the bar,
+        read by themselves. (The kit's own reading is for light words on dark, and misses it.)"""
+        left, top = self.PLACE
+        width, height = self.size
+        # (Two steps: "import" by itself knows neither -threshold nor -draw, and then gives nothing at all.)
+        image = self.cmd("sh", "-c", f"import -window root -crop {width - 240}x90+{left + 240}+{top + height - 190} +repage png:- | convert png:- -colorspace Gray "
+                         "-resize 200% -threshold 62% -bordercolor black -border 4 -fill white -draw 'color 0,0 floodfill' png:-", check=False).stdout
+        assert image, "the window's message could not be read at all"
+        said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6"], input=image, capture_output=True).stdout.decode()
+        said = "".join(said.split()).casefold().replace("‘", "'").replace("’", "'")
+        return any("".join(one.split()).casefold() in said for one in words)
+
     def look(self, path):
         self.shot(path)
 
@@ -2707,6 +2720,162 @@ async def steers_not_kept_with_history_off(h):
     same(set(off.values()) <= {"result: done", "result: removed", "result: skipped"}, True, f"steered with history off: {off}")
     same(unkept, after, "nothing kept with history off")
     return json.dumps({"off": off, "rows": unkept})
+
+
+
+LATE_ALBUM = ("Tin Orchard", "Late Arrivals", 2026, [("Late Lantern", 240, 1250), ("Late Meadow", 240, 1410), ("Late Harbour", 240, 1590)])
+
+
+@contextlib.contextmanager
+def an_album_the_copies_lack(h):
+    """On the music server, and in neither PC's own copy of its library, which is not fetched again meanwhile."""
+    run, had = h.run, library.ALBUMS[:]
+    hold, folder = run.controls / "hold-search3-pc", run.library / "music" / LATE_ALBUM[0]
+    try:
+        library.ALBUMS[:] = [LATE_ALBUM]
+        made = library.make(run.root / "library-late")
+        library.ALBUMS[:] = [*had, LATE_ALBUM]
+        hold.touch()
+        shutil.copytree(made / LATE_ALBUM[0], folder, dirs_exist_ok=True)
+        rig.subsonic(run, "startScan")
+        assert until_true(lambda: rig.scanned(run), 60, 1), "the album was not scanned"
+        yield
+    finally:
+        library.ALBUMS[:] = had
+        shutil.rmtree(folder, ignore_errors=True)
+        rig.subsonic(run, "startScan")
+        until_true(lambda: rig.scanned(run), 60, 1)
+        hold.unlink(missing_ok=True)
+
+
+def play_here_offered(copy):
+    """Where "Play on this computer" is, on the strip under the bar, or None. (Its pill is too small for the reading of
+    the whole window: the strip alone is read, enlarged, as in the linking set's `offer_point`.)"""
+    copy.pin()
+    image = copy.cmd("sh", "-c", "import -window root -crop 560x34+590+748 +repage png:- | convert png:- -resize 300% -colorspace Gray -negate png:-", check=False).stdout
+    said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7"], input=image, capture_output=True).stdout.decode(errors="replace").casefold()
+    return (1063, 765 - copy.dy) if "this computer" in said or "play on" in said else None
+
+
+@scene
+async def play_here_when_the_other_is_gone(h):
+    """A song pressed for the other PC, which does not answer, and "Play on this computer": this PC's copy of the library
+    lacks the song. Nobody has it, or the server says nothing for its three seconds: that it couldn't, and nothing
+    plays. Had, it plays, and its list with it. (The other PC stands still, as one that went to sleep.)"""
+    pc, pc2 = h.pc, h.pc2
+    tapped, took = "Late Meadow", {}
+    with an_album_the_copies_lack(h):
+        had = pc2.library_copy()[0]
+        ident = rig.song_ids(h.run)[tapped]
+        await asyncio.to_thread(pc.play_album, "Long Hours")
+        await h.sounds(pc, "Hour One")
+        pc2.key("Escape")
+        home = pc2.words("Home", box=(0, 120, 260, 220))
+        assert home, "no Home in the side bar"
+        pc2.click(home, "Home")
+        pc2.key("F5", "Home, again")
+        card = pc2.find_on_page("Late Arrivals", 20)
+        assert card, "the new album is not on Home"
+        pc2.click(card, "Late Arrivals")
+        assert pc2.find_on_page(tapped, 15, box=(280, 330, 830, 690)), "its page did not open"
+        for what, control in (("nobody has it", f"refuse-{ident}"), ("a slow server", "hold-getSong-pc"), ("had", None)):
+            fault = control and h.run.controls / control
+            if fault:
+                fault.touch()
+            subprocess.run(["docker", "pause", pc.name], check=True, capture_output=True)
+            try:
+                await asyncio.to_thread(pc2.play_row, tapped)
+                offer = await asyncio.to_thread(wait_for, lambda: play_here_offered(pc2), 25)
+                h.picture(pc2, "f3-offer-" + what.replace(" ", "-"))
+                assert offer, f"no offer to play here: {what}"
+                pc2.click(offer, "Play on this computer")
+                began = time.monotonic()
+                if fault:
+                    assert await asyncio.to_thread(until_true, lambda: pc2.message("couldn't do that"), 9), f"not said that it couldn't: {what}"
+                    took[what] = round(time.monotonic() - began, 1)
+                    h.picture(pc2, "f3-offer-refused-" + what.replace(" ", "-"))
+                    await asyncio.sleep(2)
+                    assert not pc2.sounding(1.5), f"{pc2.song()!r} plays, and {tapped!r} was pressed: {what}"
+                else:
+                    await h.sounds(pc2, tapped, 12)
+                    took[what] = round(time.monotonic() - began, 1)
+                    h.picture(pc2, "f3-offer-taken")
+                    same((pc2.queue() or ([], 0))[0], [title for title, *_ in LATE_ALBUM[3]], "its list")
+                    same(pc2.library_copy()[0], had, "songs in its own copy of the library")
+                    pc2.key("space", "pause")
+            finally:
+                if fault:
+                    fault.unlink(missing_ok=True)
+                subprocess.run(["docker", "unpause", pc.name], check=True, capture_output=True)
+            if fault:   # (the press reaches the other PC now, late: whatever it makes of it, it is there again)
+                assert await asyncio.to_thread(until_true, lambda: pc.sounding(1), 25), "the other PC is quiet after it came back"
+                await asyncio.sleep(6)
+        await asyncio.sleep(3)
+        if pc.sounding(1):
+            pc.key("Escape")
+            pc.key("space", "pause")
+    return f"refused twice and nothing played; then {tapped!r} played here with its list; seconds after the press on the offer: {took}"
+
+
+@scene
+async def another_program_and_back(h):
+    """Your stats at 820x560, the keyboard on 2023 in the row of years: another program is brought in front, and back. The
+    mark is on 2023 still, and an arrow goes on from there."""
+    pc, year = h.pc, 365 * 86_400_000
+    now = int(time.time() * 1000)
+    events = [{"id": f"{n:032x}", "at_ms": now - n * year, "event": {
+        "kind": "start", "song_id": "a", "title": "Hour One", "artist": "Slow Signal", "album": "Long Hours", "genres": ["Ambient"],
+        "from": {"kind": "queue"}, "began": "pressed_here", "sound": "streamed", "position_ms": 0}, "sequence": n} for n in (1, 2, 3)]
+    rig.edit_account(h.run, "INSERT OR IGNORE INTO listening_events (account, device, event_id, at_ms, is_start, line, raw_event, received_ms) "
+                     "SELECT number, 99, json_extract(value, '$.id'), json_extract(value, '$.at_ms'), 1, value, NULL, json_extract(value, '$.at_ms') + 500 "
+                     "FROM accounts, json_each(?) WHERE email = 'wren@example.org'", (json.dumps(events),))
+    pc.key("Escape")
+    pc.resize(820, 560)
+    try:
+        left, top = pc.PLACE
+        pc.open_stats()
+        time.sleep(2)
+        pc.click((left + 291, top + 100), "Today")
+        time.sleep(1)
+        pc.cmd("xdotool", "mousemove", str(left + 170), str(top + 30))   # (away from the rows)
+        row = lambda: (time.sleep(0.8), pc.cmd("import", "-window", "root", "-crop", f"536x36+{left + 256}+{top + 122 + pc.dy}", "+repage", "-depth", "8", "rgb:-").stdout)[1]
+        pc.key("Tab")
+        for _ in range(3):
+            pc.key("Right")
+        pc.key("Return", "All time")
+        assert until_true(lambda: pc.words("Last 3 months"), 10), "no row of years"
+        time.sleep(1)
+        pc.key("Tab")
+        bare = row()
+        for _ in range(7):
+            pc.key("Right")
+            time.sleep(0.2)
+        on_2023 = row()
+        h.picture(pc, "f3-ring-on-2023")
+        pc.key("Left")
+        on_2024 = row()
+        pc.key("Right")
+        assert len({bare, on_2023, on_2024}) == 3 and row() == on_2023, "NOT PROVED: the mark does not go along the years by the arrows"
+        ours = str(pc.window()[0])
+        pc.cmd("bash", "-c", "(xmessage -geometry 200x80+1000+700 other & echo $! > /tmp/other) > /dev/null 2>&1")
+        try:
+            other = wait_for(lambda: pc.cmd("xdotool", "search", "--name", "xmessage", check=False).stdout.split(), 8)
+            assert other, "no other program"
+            pc.cmd("xdotool", "windowfocus", other[0].decode())
+            time.sleep(1)
+            same(pc.cmd("xdotool", "getwindowfocus").stdout.split()[0], other[0], "the program in front")
+            pc.cmd("xdotool", "windowfocus", ours)
+            time.sleep(1)
+            h.picture(pc, "f3-ring-after-another-program")
+            assert row() == on_2023, "back from another program the mark on 2023 is gone, or elsewhere"
+            pc.key("Left")
+            assert row() == on_2024, "the arrow does not go on from 2023"
+            h.picture(pc, "f3-ring-goes-on")
+        finally:
+            pc.cmd("bash", "-c", "kill $(cat /tmp/other)", check=False)
+    finally:
+        pc.resize(1143, 746)
+    return "the mark on 2023 is there after another program was in front, and goes on from there"
 
 
 

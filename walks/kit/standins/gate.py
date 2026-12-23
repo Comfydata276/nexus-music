@@ -6,7 +6,8 @@ login's token) to `music.log`, and takes these from the control folder:
   not have it would ("give Windows a song the server does not have"); `refuse-<method>` or
   `refuse-<method>-<lane>` (for example `refuse-stream-phone`) answers every such request so;
 - `hold-<method>` or `hold-<method>-<lane>` (for example `hold-search3-pc`, Windows' fetch of
-  the whole library): such requests wait until the file goes;
+  the whole library): such requests wait until the file goes; `hold-<id>` holds what names that
+  song or album;
 - `answer-<method>` (for example `answer-getSimilarSongs2`, which Navidrome answers with nothing
   when it may ask nobody outside): such requests are answered with the JSON in the file.
 
@@ -67,7 +68,8 @@ async def relay(reader, writer):
         await writer.drain()
         writer.close()
     else:
-        holds = (CONTROLS / f"hold-{method}", CONTROLS / f"hold-{method}-{lane}")
+        holds = [CONTROLS / f"hold-{method}", CONTROLS / f"hold-{method}-{lane}"]
+        holds += [CONTROLS / f"hold-{ident}"] if ident else []
         if any(h.exists() for h in holds):
             outcome = "held"
             while any(h.exists() for h in holds):
