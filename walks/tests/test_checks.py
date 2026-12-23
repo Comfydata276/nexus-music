@@ -582,11 +582,11 @@ class HistoryApp(App):
             lines.append(("Recently played", 989, 93, "plain"))
         if self.song_on:
             lines.append((self.song_on, 114, 715, "plain"))
-        if self.tab == "Recently played" and self.wrong != "titles unread":
+        if self.tab == "Recently played" and self.wrong != "titles unread" and not (self.wrong == "nothing read after a start" and self.started):
             titles = [one["song"]["title"] for one in json.loads(self.recent.read_text())]
             if self.wrong == "still shown" and "deleted" in self.asks or "shown after a start" in self.wrong and self.started:
                 titles = ["Hour One", "Hour Two"]
-            titles = [title for title in titles if title != self.song_on]
+            titles = [title for title in titles if title != self.song_on and self.wrong != "always empty"]
             lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles)]
             lines += [] if titles else [("Songs you play show up here, newest first.", 984, 128, "button")]   # (as faint: the panel's reader alone)
         if self.page == "Settings":
@@ -657,6 +657,12 @@ class DeletedInHand(Check):
 
     def test_with_the_titles_never_read_it_is_not_run(self):
         self.fails_as(deeds.NotRun, "titles unread", "Recently played")
+
+    def test_nor_with_nothing_read_in_it_after_a_start(self):
+        self.fails_as(deeds.NotRun, "nothing read after a start", "would not open, or was not read")
+
+    def test_an_app_that_never_lists_them_shows_nothing_by_an_empty_list(self):
+        self.fails_as(deeds.NotRun, "always empty", "before the delete", "Hour Two")
 
     def test_with_the_tab_not_read_it_is_not_run(self):
         self.fails_as(deeds.NotRun, "tab unread", "Recently played")
