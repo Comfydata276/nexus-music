@@ -380,3 +380,27 @@ fn period_keys_a_row_is_one_stop_wherever_the_ring_was_moved() {
         }
     }
 }
+
+/// WIN-FIX2 D (N7): the ring moved to the last year scrolls the chosen "Everything" wholly out
+/// of sight; left by one Tab, the row is still one Shift+Tab back, at "Everything".
+#[test]
+fn period_keys_the_chosen_year_scrolled_out_of_sight_is_still_the_way_back() {
+    let _loop = test_loop::take();
+    let names = YEARS.map(|(name, _)| name);
+    for size in [SIZES[0], (1105., 746., 792.), SIZES[1]] {
+        let page = page(3, true, size);
+        page.tab_to(&names, size.2);
+        let home = last_text(&page.win, "Everything").min_x();
+        for _ in 1..YEARS.len() { page.win.key(Key::RightArrow); }
+        assert_eq!(page.mark(&names, size.2).as_deref(), Some("2023"));
+        assert!(last_text(&page.win, "Everything").max_x() < home, "Everything never left sight at {size:?}: this shows nothing");
+        page.win.key(Key::Tab);
+        assert!(page.on_chart(), "one Tab leaves the row at {size:?}");
+        page.win.key(Key::Backtab);
+        assert_eq!(page.mark(&names, size.2).as_deref(), Some("Everything"), "Shift+Tab at {size:?}");
+        assert_eq!(page.period(), 3);
+        page.win.key(Key::Backtab);
+        assert_eq!(page.mark(&PERIODS, size.2).as_deref(), Some("All time"), "one Shift+Tab leaves it at {size:?}");
+        page.nothing_else_happened();
+    }
+}
