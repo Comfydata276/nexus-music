@@ -1,6 +1,7 @@
 //! Windows owns route lifetimes, clocks and delivery. Core owns the single
 //! slot, all retries and the publication sequence. The window only invalidates
 //! an atomic ticket and sends work. It never takes the reducer lock.
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -70,6 +71,8 @@ struct Screen {
     #[cfg(test)]
     projections: AtomicU64,
     candidates: AtomicU64,
+    // The refresh a person pressed for has failed, and the window has not said so yet.
+    unsaid: AtomicBool,
     clock: Clock,
     deliver: Arc<dyn Fn(Paint) + Send + Sync>,
 }
@@ -112,6 +115,8 @@ struct State {
     candidates: u64,
     playlists: Arc<Vec<Playlist>>,
     timer: Option<(u64, mpsc::Sender<()>)>,
+    // A person pressed Refresh, and that read has not ended yet.
+    pressed: bool,
 }
 
 impl State {
@@ -131,9 +136,13 @@ pub(super) struct Window {
     // Only the year hint from an accepted paint survives a chip change.
     first: Option<(AppScope, u64)>,
     current: Option<(Arc<Owner>, Arc<Screen>)>,
+    pressed: Cell<bool>,
 }
 
 impl Window {
+    /// The refresh about to be asked for is one a person pressed for.
+    pub fn pressed(&self) { self.pressed.set(self.subscribed()); }
+
     pub fn subscribed(&self) -> bool {
         self.current.as_ref().is_some_and(|(_, screen)| screen.active.load(SeqCst))
     }
@@ -180,17 +189,19 @@ impl Window {
             owner
         });
         self.first = self.first.filter(|(scope, _)| *scope == access.session.scope);
+        self.pressed.set(false);
         let screen = Arc::new(Screen {
             first: self.first, accepted: AtomicU64::new(0),
             account: key, destination, active: AtomicBool::new(true), paint: AtomicU64::new(0),
             #[cfg(test)]
             projections: AtomicU64::new(0),
-            candidates: AtomicU64::new(0), clock, deliver: Arc::new(deliver),
+            candidates: AtomicU64::new(0), unsaid: AtomicBool::new(false), clock, deliver: Arc::new(deliver),
         });
         self.current = Some((owner.clone(), screen.clone()));
         enqueue(move || owner.step(|state, access| {
             if !screen.active.load(SeqCst) { return Effects::default(); }
             state.screen = Some(screen);
+            state.pressed = false;
             state.candidates = 0;
             state.playlists = Arc::new(playlists);
             let fresh = state.fresh(access);
@@ -222,8 +233,10 @@ impl Window {
 
     pub fn check(&self, refresh: Option<bool>) {
         let Some((owner, screen)) = self.current.clone() else { return };
+        let pressed = self.pressed.take();
         enqueue(move || owner.step(|state, access| {
             if !screen.active.load(SeqCst) { return Effects::default(); }
+            state.pressed |= pressed;
             let generation = state.queue.generation();
             let fresh = state.fresh(access);
             if state.queue.selected().is_none() && fresh.is_some() {
@@ -260,9 +273,16 @@ pub(super) struct Paint {
     first_ms: Option<u64>,
     pub page: crate::pages::PageData,
     library: Option<u64>,
+    // What the page says of a read that failed.
+    failure: Option<&'static str>,
 }
 
 impl Paint {
+    /// The page's own words, once, where the refresh a person pressed for is what failed.
+    pub fn to_say(&self) -> Option<&'static str> {
+        self.failure.filter(|_| self.screen.unsaid.swap(false, SeqCst))
+    }
+
     // Only the window can acknowledge a paint, after its final freshness check.
     pub fn accept(&self) -> bool {
         if !self.current() { return false; }
@@ -320,9 +340,15 @@ impl Owner {
             });
         }
         if let Some(version) = effects.show {
+            // (Shown again for new library matches, it is the same publication: nothing ended.)
+            let ended = version != state.version && effects.prepare.is_none();
             state.version = version;
             if let Some(screen) = state.screen.clone()
                 && let Some((status, data)) = state.queue.view(version) {
+                if ended && matches!(status, Status::Ready | Status::RetryNextTick | Status::Error(_)) {
+                    let failed = matches!(status, Status::Error(_));
+                    if std::mem::take(&mut state.pressed) || !failed { screen.unsaid.store(failed, SeqCst); }
+                }
                 let revision = screen.paint.fetch_add(1, SeqCst) + 1;
                 let candidates = state.candidates;
                 let playlists = state.playlists.clone();
@@ -374,9 +400,14 @@ impl Owner {
                             (displayed, first_ms, page)
                         }
                     };
+                    let failure = match (status, screen.destination) {
+                        (Status::Error(_), Destination::December { .. }) => Some(december::ERROR_MESSAGE),
+                        (Status::Error(words), Destination::Stats(_)) => Some(words),
+                        _ => None,
+                    };
                     #[cfg(test)]
                     screen.projections.fetch_add(1, SeqCst);
-                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, first_ms, page, library };
+                    let paint = Paint { screen: screen.clone(), revision, candidates, displayed, first_ms, page, library, failure };
                     if paint.current() { (screen.deliver)(paint); }
                 });
             }

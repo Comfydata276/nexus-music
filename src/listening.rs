@@ -242,8 +242,10 @@ pub(crate) fn show_december(ctl: &Rc<Controller>, force: bool) {
         december_clock(), |paint| post(move |ctl| {
             if !matches!(ctl.current_route(), Some(Route::December { .. }))
                 || !ctl.requests_window_visible() || !paint.accept() { return; }
+            let say = paint.to_say();
             DISPLAYED.set(paint.displayed);
             ctl.apply_page(paint.page, ctl.ui.global::<ui::View>().get_scroll_y());
+            if let Some(words) = say { ctl.toast(words); }
         })));
     arm_midnight();
     crate::nexus::december_wanted(true);
@@ -371,6 +373,10 @@ pub(crate) fn answer_held() {
     crate::nexus::open_held_question();
 }
 
+/// The person pressed Refresh, F5 or Ctrl+R: should it fail, the page's words of that are also
+/// said at the foot of the window, as the page itself may be scrolled past them.
+pub(crate) fn refresh_pressed() { READS.with_borrow(reads::Window::pressed); }
+
 pub(crate) fn refresh_visible(ctl: &Rc<Controller>) {
     if !ctl.requests_window_visible() { return; }
     if matches!(ctl.current_route(), Some(Route::December { .. })) {
@@ -417,8 +423,10 @@ fn update(ctl: &Rc<Controller>, period: usize, scroll: f32, refresh: Option<bool
                             || !ctl.requests_window_visible() || !paint.accept() { return; }
                         let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
                         READS.with_borrow_mut(|window| window.remember(&paint));
+                        let say = paint.to_say();
                         DISPLAYED.with_borrow_mut(|slot| Displayed::install(slot, paint.displayed, &mut paint.page));
                         ctl.apply_page(paint.page, scroll);
+                        if let Some(words) = say { ctl.toast(words); }
                     });
                 })
             });

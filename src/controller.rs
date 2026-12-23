@@ -5667,6 +5667,7 @@ impl Controller {
         app.on_refresh(|| {
             with(|ctl| {
                 ctl.person_waits();
+                crate::listening::refresh_pressed();
                 ctl.refresh();
             });
         });
