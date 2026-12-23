@@ -271,10 +271,14 @@ every tear-down deleted `homes/`: two slices walking at once wiped each other's 
 older than this still do that to `homes/`, which this kit no longer uses.)
 
 **Homes: how long they stay.** A Windows home is 0.7 GB and a phone 1.2 to 1.9, so a walk ends by
-deleting its own, after the apps' records are copied into its evidence (`evidence/windows`,
-`evidence/phone`). If those can't be copied, the homes stay and the last line says so.
+deleting its own, after the apps' records are copied into its evidence (`evidence/windows`;
+`evidence/phone`: the phone's log and crashes, the app's diagnostics and car record, `/data/anr`). If those can't be copied, the homes stay and the last line says so.
 - Each home has a label inside (`.nexus-home.json`): slice, run, containers, and **until when it may
-  stay, three days after its last start**. `--keep` and `--keep-homes` leave homes until then.
+  stay, three days after its last start** (or after a file in it was last written, if it was used
+  without the kit). `--keep` and `--keep-homes` leave homes until then.
+- `walks/run --down` deletes the slice's homes, kept ones too, but for any on the protect list.
+- `walks/faults` runs a walk for each case, and each makes a new phone (about 65 s). Set
+  `NEXUS_KEEP_EMULATOR=1` for it, then stop and delete the phone with `walks/run --down`.
 - `NEXUS_KEEP_EMULATOR=1` leaves the phone for the next walk; it goes with the last, run without it.
 - A phone that was in `NEXUS_ANDROID_CACHE` before the walk without a label (prepared by hand, or by an
   older kit), or that another slice keeps, is used but never labelled or deleted: the last line says so.
@@ -293,7 +297,8 @@ deleting its own, after the apps' records are copied into its evidence (`evidenc
 
 **One starting copy for the machine.** The template Wine home is in `~/.cache/nexus-walk-shared/`
 (`NEXUS_WALK_SHARED` changes it), made by one run at a time, copied by any number at once, never
-started or written to. The two newest are kept. (Older kits have one in each `<walks dir>/cache`: not
+started or written to. It gets its name only when Wine has ended, so a half-made one is never copied.
+The two newest are kept. (Older kits have one in each `<walks dir>/cache`: not
 used any more, and not removed by the kit.)
 
 **Old cores.** At its end the nightly keeps, in its own phone build (`<line dir>/work/phone`), the two
