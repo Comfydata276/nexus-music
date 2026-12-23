@@ -1929,6 +1929,46 @@ test("skipped past or begun again a song is on its way too", () => {
   assert.equal(shows(b), "Paused");
 });
 
+// The host's own song, paused part way before a request was played, goes on from there: it is said at
+// 0, then where it was left, and is silent until its player has it.
+test("a song that goes on from where it was left is on its way too", () => {
+  const from = (n, position_ms, sounding = false) => shared(n, { now: playing({ song: "Rain", position_ms, sounding }) });
+  for (const left of [900, 15_120]) {
+    const b = steering();
+    b.told(from(3, 0));
+    b.answered(100);
+    b.told(from(4, left));
+    assert.equal(shows(b), "Now playing", `put at ${left}`);
+    b.answered(1_000);
+    b.told(from(5, left));
+    assert.equal(shows(b), "Now playing", "said once more, as another request comes in");
+    b.answered(LOADS - 1_200);
+    assert.equal(shows(b), "Now playing");
+    b.answered(200);
+    assert.equal(shows(b), "Paused", "and neither gives it longer");
+  }
+  // A pause is one at once: after it was heard, and where only its place says that it was.
+  for (const heard of [true, false]) {
+    const b = steering();
+    b.told(from(3, 15_120));
+    if (heard) b.told(from(4, 15_120, true));
+    b.answered(1_000);
+    b.told(from(5, 16_300)); // (its views came nearer to each other than they were said)
+    assert.equal(shows(b), "Paused", `heard: ${heard}`);
+  }
+  // So is this guest's own, as soon as it is answered.
+  const c = steering();
+  c.told(from(3, 0));
+  c.told(from(4, 15_120));
+  press(c, "pause");
+  c.pass(GAP);
+  assert.equal(shows(c), "Now playing");
+  c.told(result(1, "done"));
+  assert.equal(shows(c), "Paused", "pressed");
+  c.told(from(5, 15_120));
+  assert.equal(shows(c), "Paused", "and it stays so");
+});
+
 test("a song that never comes is silent after a little", () => {
   const b = steering();
   b.told(onItsWay(3, "Rain"));
