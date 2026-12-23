@@ -2,6 +2,7 @@
 folders, a pretend app and made-up time (pretend.py)."""
 import array
 import asyncio
+import json
 import math
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import back  # noqa: E402
 import hosting  # noqa: E402
 import library  # noqa: E402
 import windows  # noqa: E402
+from checks import deeds  # noqa: E402
 import without  # noqa: E402
 from config import Run  # noqa: E402
 
@@ -406,3 +408,128 @@ class FoundInSettings(Check):
 
     def test_a_setting_that_is_not_there_is_said(self):
         self.fails(lambda: self.switched(hosting.keeps, "", never=True), "no such setting")
+
+
+class HistoryApp(App):
+    """Songs played, Recently played beside them, the play log (a song once half of it or four minutes is heard), and
+    Settings' Delete history with its two questions. What it does wrong is said by `wrong`."""
+
+    def __init__(self, test, folder, wrong=""):
+        super().__init__(test, folder)
+        self.wrong, self.tab, self.page, self.asks, self.song_on, self.since, self.next_up, self.logged = wrong, "Queue", "Home", "", None, 0, [], True
+        self.config = self.home / "profile" / "config"
+        self.config.mkdir(parents=True)
+        self.recent, self.log = self.config / "history-nexus-1-aa.json", self.config / "plays-1-aa.log"
+        self.recent.write_text("[]")
+
+    # -- what it does ----
+    def plays(self, title):
+        self.song_on, self.since, self.logged = title, self.test.now, False
+        self.recent.write_text(json.dumps([{"song": {"id": f"id of {title}", "title": title}}, *json.loads(self.recent.read_text())]))
+
+    def time_passes(self):
+        if self.song_on and not self.logged and self.test.now - self.since > 240 and self.wrong != "logs nothing":
+            self.logged = True
+            with open(self.log, "a") as file:
+                file.write(json.dumps([f"id of {self.song_on}", int(self.test.now)]) + "\n")
+
+    def open_album(self, album):
+        self.page = album
+
+    def play_row(self, title):
+        titles = [song["title"] for song in library.songs() if song["album"] == self.page]
+        self.next_up = titles[titles.index(title) + 1:]
+        self.plays(title)
+
+    def sounding(self, seconds=0.6):
+        return bool(self.song_on)
+
+    def accept_notice(self, recap="accept"):
+        return False
+
+    def keyed(self, keys):
+        if keys == "ctrl+Right":
+            self.plays(self.next_up.pop(0))
+        elif keys == "ctrl+comma":
+            self.page = "Settings"
+        elif keys == "Return" and self.asks:
+            self.asks = {"Delete your listening history?": "Confirm your password"}.get(self.asks, "Your listening history was deleted.")
+            if self.asks.startswith("Your"):
+                self.recent.write_text("[]")
+                if self.wrong != "keeps the log":
+                    self.log.unlink(missing_ok=True)
+
+    def pressed(self, x, y):
+        self.asks = ""
+        if (x, y) == (989, 93):
+            self.tab = "Recently played"
+        elif self.page == "Settings" and abs(x - 735) < 50 and abs(y - 466) < 20:
+            self.asks = "Delete your listening history?"
+
+    def close(self):
+        pass
+
+    def start(self, say=print, keep_home=False):
+        self.tab, self.page, self.asks = "Queue", "Home", ""
+
+    # -- what it shows ----
+    def drawn(self):
+        lines = [("Nexus Music", 131, 93, "plain"), ("Albums", 89, 188, "plain"), ("Queue", 885, 92, "plain")]
+        if self.wrong != "tab unread" and not (self.wrong == "tab unread at the end" and "Four" in str(self.song_on)):
+            lines.append(("Recently played", 989, 93, "plain"))
+        if self.song_on:
+            lines.append((self.song_on, 114, 715, "plain"))
+        if self.tab == "Recently played" and self.wrong != "titles unread":
+            lines += [(one["song"]["title"], 950, 140 + 64 * n, "plain") for n, one in enumerate(json.loads(self.recent.read_text())) if one["song"]["title"] != self.song_on]
+        if self.page == "Settings":
+            lines += [("Settings", 340, 100, "plain"), ("Delete history…", 735, 466, "plain")]
+        return lines
+
+    def cmd(self, *args, check=True):
+        if args[0] == "import":
+            return SimpleNamespace(stdout=(self.asks or "Home").encode())
+        return super().cmd(*args, check=check)
+
+
+class DeletedInHand(Check):
+    """deeds F1: a delete clears Recently played, its file and the play log, and they stay so after a start."""
+    pc = None
+
+    def pass_by(self, seconds):
+        super().pass_by(seconds)
+        if self.pc:
+            self.pc.time_passes()
+
+    def walk(self, wrong=""):
+        self.pc = HistoryApp(self, self.folder, wrong)
+        w = SimpleNamespace(pc=self.pc, run=self.pc.run, out=self.folder / "out")
+
+        def tesseract(words, input=b"", **_):  # noqa: A002 - its name
+            rows = ["\t".join(map(str, (5, 1, 1, 1, 1, n, 60 * n, 100, 50, 20, 90, word))) for n, word in enumerate(input.decode().split())]
+            return SimpleNamespace(returncode=0, stdout="\n".join(["", *rows]).encode())
+        with mock.patch.object(deeds.subprocess, "run", tesseract), mock.patch.object(deeds, "backend_data", lambda *_: [[3]]):
+            return next(check for name, _, _, check in deeds.deeds_checks(w) if name == "F1")()
+
+    def fails_as(self, kind, wrong, *words):
+        with self.assertRaises(kind) as said:
+            self.walk(wrong)
+        for word in words:
+            self.assertIn(word, str(said.exception))
+
+    def test_a_play_log_that_is_kept_fails_it(self):
+        self.fails_as(deeds.Fail, "keeps the log", "id of Hour Three", "plays-1-aa.log")
+
+    def test_with_nothing_ever_in_the_play_log_it_is_not_run(self):
+        self.fails_as(deeds.NotRun, "logs nothing", "play log")
+
+    def test_with_the_titles_never_read_it_is_not_run(self):
+        self.fails_as(deeds.NotRun, "titles unread", "Recently played")
+
+    def test_with_the_tab_not_read_it_is_not_run(self):
+        self.fails_as(deeds.NotRun, "tab unread", "Recently played")
+
+    def test_nor_with_the_tab_not_read_at_the_end(self):
+        self.fails_as(deeds.NotRun, "tab unread at the end", "Recently played")
+
+    def test_one_that_clears_all_passes(self):
+        self.assertIn("in the play log before", self.walk())
