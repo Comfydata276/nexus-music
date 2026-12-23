@@ -502,7 +502,8 @@ fn every_way_out_of_the_account_is_a_way_out_of_the_jam() {
             if at == 2 {
                 assert_eq!(toast(ctl), "Offline mode: only downloaded songs will play", "said last, and so what is read");
             }
-            ctl.set_offline_mode(false);
+            // (By the way it went on: that switch is the whole process's, and the next test's too.)
+            ctl.switch_offline(false);
             signed_in(ctl, None);
         }
         // What a line of the last account's still says is for nobody.
