@@ -41,6 +41,7 @@ VARIES = [
     (("stream",), "the song after the one that plays is fetched ahead, if the next album is not there first"),
     (("getAlbum",), "a card under the pointer for 90 ms has its album read ahead, and Home may be drawn under it"),
     (("getArtist",), "the same"),
+    (("ping",), "the music server is looked at once a minute while music plays (`src/playback.rs`, `tick`)"),
     (("heartbeat",), "one every thirty seconds, and how long the screen takes to be read is the machine's"),
 ]
 # What a PC says of its player has these words or not by the moment it is said in: its whole queue
