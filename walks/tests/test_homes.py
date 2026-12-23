@@ -311,6 +311,16 @@ class Own(House):
         self.assertFalse(home.exists())
         self.assertTrue(results.exists() and (self.p.main / "sdk" / "system-images" / "system.img").exists())
 
+    def test_the_sweep_never_takes_one(self):
+        """`scripts/emu` puts its pictures in this very folder: only its maker knows what is in it."""
+        home = self.p.main / "experiments" / "a" / "emu"
+        self.run_it("make", str(home))
+        inside = self.phone(home)
+        self.later(10)
+        self.assertEqual(self.sweep(), [inside])          # (a walk's own phone in it goes by its own label)
+        self.assertTrue((home / "shots" / "one.png").exists())
+        self.assertIn("walks/homes delete", next(line for line in self.said if f"{home}:" in line))
+
     def test_not_made(self):
         full = self.write(self.p.main / "experiments" / "a" / "work" / "notes.md").parent
         for path in (full, self.p.main, self.p.main / "experiments" / "a", self.p.user, self.p.main / "trees" / "x", self.p.cache / "nexus-walks"):

@@ -5,6 +5,7 @@ Each gets a **label** (`.nexus-home.json`, inside the home) that says which slic
 which containers use it, and until when it may stay: three days after its last start. A walk that ends
 deletes its own. One that was killed, or kept on purpose (`--keep`, `--keep-homes`), leaves them, and
 the **sweep** (at the end of the nightly walk, or `walks/run --sweep`) removes those whose time is over.
+A home made by hand (`walks/homes make`) it only names: what else is in that folder, its maker knows.
 
 The sweep removes a home only if every one of seven questions says yes (`why_not`), and what can't be told
 counts as no. It never stops a container and never ends a process. A home without a label (every one made
@@ -208,6 +209,8 @@ def why_not(path, places, timed=True):
         return "its label is from later than now: the clock went back"                 # 2
     if timed and label["until"] > now:
         return f"it may stay until {when(label['until'])}"                            # 2
+    if timed and label["kind"] == "own":
+        return "its time is over, and only its maker knows what is in it: `walks/homes delete` it"
     wrong = allowed(path, label["kind"], places)
     if wrong:
         return wrong                                                                   # 3

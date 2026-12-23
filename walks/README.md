@@ -287,7 +287,8 @@ deleting its own, after the apps' records are copied into its evidence (`evidenc
   resource manager's protect list (a list that can't be read means nothing goes); no gate running. It
   never stops a container or a process. Homes from before 23 Dec 2026 have no label and are never swept.
 - A script of your own: `NEXUS_SLICE=<slice> walks/homes make <folder>`, then `walks/homes delete
-  <folder>`. The folder goes whole, so keep results beside it, not in it.
+  <folder>`. The folder goes whole, the `shots` and `logs` that `scripts/emu` puts there too: copy
+  them out first. The sweep never deletes such a folder, it only names it when its time is over.
 - Never keep a home as evidence: copy the pictures, logs and records out.
 
 **One starting copy for the machine.** The template Wine home is in `~/.cache/nexus-walk-shared/`

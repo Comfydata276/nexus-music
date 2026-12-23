@@ -4,6 +4,7 @@ import fcntl
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,7 +23,7 @@ class House(unittest.TestCase):
         self.addCleanup(self.there.cleanup)
         user = Path(self.there.name).resolve() / "user"
         assert REAL not in user.parents and user != REAL, "a test must never use the real house"
-        self.clock = 1_800_000_000.0
+        self.clock = time.time()         # (the files are of now, and `later` leaves them behind)
         self.containers = []
         self.p = homes.Places(user=user, mounts=lambda: self.containers, now=lambda: self.clock)
         self.write(self.p.protect, f"# kept\n{self.p.main}/trees/kept 2027-01-31T00:00  # [stale ok] somebody's\n")
