@@ -194,6 +194,7 @@ class TypedInASearch(Check):
         self.data = self.pc.home / "profile" / "data"
         self.data.mkdir(parents=True)
         self.h = house(self.pc)
+        (self.pc.home / "wine.log").write_text("what the app prints\n")
         self.docker("echo 'the server is up' >&2")
         self.record("title-bar.log", "drawn")
 
@@ -223,6 +224,17 @@ class TypedInASearch(Check):
     def test_an_app_with_no_logs_was_not_looked_at(self):
         (self.data / "title-bar.log").unlink()
         self.fails(self.look, "no log of the app's")
+
+    def test_with_what_the_app_prints_not_there_it_was_not_looked_at(self):
+        (self.pc.home / "wine.log").unlink()
+        self.fails(self.look, "wine.log")
+
+    def test_a_search_the_app_prints_or_keeps_is_found(self):
+        self.record("said.jsonl", '["zzzz"]')
+        self.fails(self.look, "said.jsonl")
+        (self.data / "said.jsonl").unlink()
+        (self.pc.home / "wine.log").write_text("looked for: marrow\n")
+        self.fails(self.look, "wine.log")
 
     def test_the_log_of_plays_alone_is_none(self):
         (self.data / "title-bar.log").unlink()
@@ -293,6 +305,12 @@ class BegunOffline(Check):
         pc.drawn = lambda: [(line, pc.panel_at()[0] + 190 if line == "Past Jams" else x, y, how) for line, x, y, how in place()]
         self.fails(lambda: self.walk(pc), "not where", "Start a Jam")
 
+    def test_nor_does_one_above_it(self):
+        pc = OfflineApp(self, self.folder)
+        pc.lower, place = -22, pc.drawn
+        pc.drawn = lambda: [(line, x, y + 22 if line == "Past Jams" else y, how) for line, x, y, how in place()]
+        self.fails(lambda: self.walk(pc), "not where", "Start a Jam")
+
     def test_where_the_button_is_beside_past_jams_in_the_apps_own_picture(self):
         pc = hosting.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc", "Porch", 0)
         pc.cmd = lambda *_, **__: SimpleNamespace(stdout=b"a picture")
@@ -356,6 +374,9 @@ class NamedByItsTone(Check):
             sound = self.heard([220], shift=shift)
             self.assertEqual((sound.song(), [round(one[3]) for one in sound.samples]), ("Hour One", [220] * 9), f"shifted by {shift} of a wave")
 
+    def test_no_song_is_named_by_fewer_than_four_readings(self):
+        self.assertEqual([self.heard([220], pieces=pieces).song() for pieces in (3, 4)], [None, "Hour One"])
+
     def test_every_song_is_named_in_every_size_of_piece(self):
         for song in library.songs():
             for piece in (2880, 5760, 8640):
@@ -380,13 +401,20 @@ class ToldOfThePausedAlbum(Check):
     title: what the app's own words say (ui/jam.slint, the Start notice; docs/JAMS.md, "While nothing plays")."""
     ALBUM = ["Hour One", "Hour Two", "Hour Three", "Hour Four"]
 
-    def told(self, titles, more=""):
+    def told(self, titles, more="", before=()):
         view = {"state": "playing", "queue": [{"entry": str(n), "title": title, "artist": "Slow Signal", "by": None} for n, title in enumerate(titles)], "more": 0}
-        guest = SimpleNamespace(view=view, said=[(0, "view", view), (0, "view", {"now": more})])
+        guest = SimpleNamespace(view=view, said=[*before, (0, "view", view), (0, "view", {"now": more})])
         asyncio.run(done(hosting.told_of_what_waits(guest)))
 
     def test_the_app_that_keeps_its_words_passes(self):
         self.told(self.ALBUM)
+
+    def test_one_that_tells_before_it_sounds_fails(self):
+        early = {"state": "changing", "queue": [{"entry": "1", "title": "Hour Two", "artist": "Slow Signal", "by": None}], "more": 0}
+        self.fails(lambda: self.told(self.ALBUM, before=[(0, "view", early)]), "Hour Two", "before it sounds")
+
+    def test_and_one_that_names_only_the_request_till_then_passes(self):
+        self.told(self.ALBUM, before=[(0, "view", {"state": "waiting", "queue": [], "picks": [{"title": "Copper Two"}]}), (0, "found", {"title": "Hour Two"})])
 
     def test_one_that_hides_what_is_queued_fails(self):
         self.fails(lambda: self.told([]), "Hour One")
@@ -443,13 +471,23 @@ class FoundInSettings(Check):
 
     def switched(self, work, name, **how):
         pc = SettingsApp(self, self.folder, **how)
-        work(house(pc), pc, False)
+        h = house(pc)
+        work(h, pc, False)
         self.assertEqual(pc.off, {name})
+        return h.figures
 
     def test_rows_that_come_with_the_servers_answer(self):
         for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
             with self.subTest(name):
                 self.switched(work, name, answered=40)
+
+    def test_how_long_it_took_to_come_is_in_the_figures(self):
+        for work, name, line in ((hosting.keeps, "jam_history_off", "Keep a history of my Jams"), (hosting.steer_setting, "jam_steer_off", "Guests can steer")):
+            for answered, least, most in ((40, 25, 41), (0, 0, 9)):
+                with self.subTest(name, answered=answered):
+                    (row, seconds), = self.switched(work, name, answered=answered)["a setting found after, s"]
+                    self.assertEqual(row, line)
+                    self.assertTrue(least <= seconds <= most, seconds)
 
     def test_the_page_open_already(self):
         for work, name in ((hosting.keeps, "jam_history_off"), (hosting.steer_setting, "jam_steer_off")):
@@ -477,6 +515,8 @@ class HistoryApp(App):
         self.config.mkdir(parents=True)
         self.recent, self.log = self.config / "history-nexus-1-aa.json", self.config / "plays-1-aa.log"
         self.recent.write_text("[]")
+        if wrong == "keeps an older play":
+            self.log.write_text('["id of long ago", 1]\n')
 
     # -- what it does ----
     def plays(self, title):
@@ -512,7 +552,9 @@ class HistoryApp(App):
             self.asks = {"Delete your listening history?": "Confirm your password"}.get(self.asks, "Your listening history was deleted.")
             if self.asks.startswith("Your"):
                 self.recent.write_text("[]")
-                if self.wrong != "keeps the log":
+                if self.wrong == "keeps an older play":
+                    self.log.write_text(self.log.read_text().splitlines()[0] + "\n")
+                elif self.wrong != "keeps the log":
                     self.log.unlink(missing_ok=True)
 
     def pressed(self, x, y):
@@ -584,6 +626,9 @@ class DeletedInHand(Check):
 
     def test_a_play_log_that_is_kept_fails_it(self):
         self.fails_as(deeds.Fail, "keeps the log", "id of Hour Three", "plays-1-aa.log")
+
+    def test_so_does_one_that_keeps_a_play_from_before_the_walk(self):
+        self.fails_as(deeds.Fail, "keeps an older play", "id of long ago", "plays-1-aa.log")
 
     def test_a_panel_that_goes_on_showing_them_fails_it(self):
         self.fails_as(deeds.Fail, "still shown", "at once", "Hour Two")
