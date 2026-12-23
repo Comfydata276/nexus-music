@@ -1,7 +1,7 @@
 //! Joining, the line and its way back, being out of sight, and every way out.
 
 use super::shown::{End, Stage, Stands};
-use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, LOADS, OneLine, PLAY_AGE, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, Wrong, words};
+use super::{AGAIN, BEAT, CLEAR_AGE, DEAD, Do, GAP, HELD, HIDDEN, InJam, Joined, LOADS, OneLine, PLAY_AGE, READ_EVERY, SEARCH_FROM, STALE, STOOD, Said, UNEVEN, Wrong, words};
 use crate::nexus::jam::Time;
 use crate::nexus::jam::form::Nothing;
 use crate::nexus::jam::guest::{self, Closing, FromGuest, No, State, ToGuest, View, Welcome, Why};
@@ -595,7 +595,10 @@ impl InJam {
         if song.song != was.song || played && song.position_ms == 0 {
             return (played || self.loading.is_some()).then_some(now + LOADS);
         }
-        self.loading.filter(|_| song.position_ms == 0)
+        // Further on, by no more than there was time to hear: it was played, and is paused. Otherwise it was
+        // only put there (one that goes on from where it was left is said at 0 first), or is said once more.
+        let heard = song.position_ms > was.position_ms && song.position_ms <= was.position_ms + (now - self.since) + UNEVEN;
+        self.loading.filter(|_| !heard)
     }
 }
 
