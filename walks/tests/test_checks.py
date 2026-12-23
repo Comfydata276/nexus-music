@@ -437,7 +437,7 @@ class HistoryApp(App):
 
     def __init__(self, test, folder, wrong=""):
         super().__init__(test, folder)
-        self.started = False
+        self.started, self.lost = False, {"every press lost": 999, "a press lost": 1}.get(wrong, 0)
         self.wrong, self.tab, self.page, self.asks, self.song_on, self.since, self.next_up, self.logged = wrong, "Queue", "Home", "", None, 0, [], True
         self.config = self.home / "profile" / "config"
         self.config.mkdir(parents=True)
@@ -483,7 +483,9 @@ class HistoryApp(App):
 
     def pressed(self, x, y):
         if (x, y) == (989, 93):
-            self.tab = "Recently played"
+            self.lost -= 1
+            if self.lost < 0 and not (self.started and "press lost after a start" in self.wrong):
+                self.tab = "Recently played"
         elif self.page == "Settings" and abs(x - 735) < 50 and abs(y - 466) < 20:
             self.asks = "Delete your listening history?"
 
@@ -496,15 +498,21 @@ class HistoryApp(App):
     # -- what it shows ----
     def drawn(self):
         lines = [("Nexus Music", 131, 93, "plain"), ("Albums", 89, 188, "plain"), ("Queue", 885, 92, "plain")]
+        if self.tab == "Queue" and self.song_on:
+            lines += [("Now playing", 897, 134, "plain"), (self.song_on, 959, 174, "plain")]
+        elif self.tab == "Queue":
+            lines.append(("Nothing is playing. Pick an album or playlist", 987, 128, "plain"))
         if self.wrong != "tab unread" and not (self.wrong == "tab unread at the end" and "Four" in str(self.song_on)):
             lines.append(("Recently played", 989, 93, "plain"))
         if self.song_on:
             lines.append((self.song_on, 114, 715, "plain"))
         if self.tab == "Recently played" and self.wrong != "titles unread":
             titles = [one["song"]["title"] for one in json.loads(self.recent.read_text())]
-            if self.wrong == "still shown" and "deleted" in self.asks or self.wrong == "shown after a start" and self.started:
+            if self.wrong == "still shown" and "deleted" in self.asks or "shown after a start" in self.wrong and self.started:
                 titles = ["Hour One", "Hour Two"]
-            lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles) if title != self.song_on]
+            titles = [title for title in titles if title != self.song_on]
+            lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles)]
+            lines += [] if titles else [("Songs you play show up here, newest first.", 984, 128, "button")]   # (as faint: the panel's reader alone)
         if self.page == "Settings":
             lines += [("Settings", 340, 100, "plain"), ("Delete history…", 735, 466, "plain")]
         return lines
@@ -548,6 +556,22 @@ class DeletedInHand(Check):
 
     def test_and_one_that_shows_them_again_after_a_start(self):
         self.fails_as(deeds.Fail, "shown after a start", "panel shows old", "Hour Two")
+
+    def test_the_queue_read_for_it_after_a_start_is_no_pass(self):
+        self.fails_as(deeds.NotRun, "shown after a start, press lost after a start", "Recently played", "Now playing")
+
+    def test_nor_is_the_queue_read_for_it_a_fault_of_the_app(self):
+        self.fails_as(deeds.NotRun, "every press lost", "Recently played", "Now playing")
+
+    def test_a_press_lost_once_is_made_again(self):
+        self.assertIn("panel shows none of them", self.walk("a press lost"))
+
+    def test_the_empty_tabs_own_words_are_read_in_the_apps_own_picture(self):
+        pc = hosting.Copy(Run(slice="made-up", root=self.folder, run_dir=self.folder / "state"), Path("none.exe"), "pc", "Porch", 0)
+        pc.cmd = lambda *_, **__: SimpleNamespace(stdout=b"a picture")
+        read = lambda words, **_: SimpleNamespace(stdout=(HERE / "readings" / f"recent-empty-{words[4]}.tsv").read_bytes())
+        with mock.patch.object(windows.subprocess, "run", read):
+            self.assertEqual(pc.seen_in(pc.panel_at(), "Songs you play show up here", "Now playing"), ["Songs you play show up here"])
 
     def test_with_nothing_ever_in_the_play_log_it_is_not_run(self):
         self.fails_as(deeds.NotRun, "logs nothing", "play log")
