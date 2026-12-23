@@ -236,8 +236,7 @@ class Windows:
         sh("docker", "rm", "-f", self.name, check=False)
         if not keep_home:
             self.make_home(say)
-        # (Labelled again at every start: its three days are counted from the last.)
-        homes.write_label(self.run.homes, "pc", self.run.slice, self.run.homes.name, [self.name], home.slice_lock(self.run), homes.Places())
+        self.label_home()                       # (again at every start: its three days are counted from the last)
         ca = self.home / "ca-certificates.crt"
         ca.write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (self.run.tls / "front.pem").read_text())
         w, h = SIZE
@@ -270,10 +269,14 @@ class Windows:
             time.sleep(1)
         raise WindowsError("the Windows copy's window did not draw in 90 s")
 
+    def label_home(self):
+        homes.write_label(self.run.homes, "pc", self.run.slice, self.run.homes.name, [self.name], home.slice_lock(self.run), homes.Places())
+
     def make_home(self, say=print):
         with template_home(self.run, say) as template:
             shutil.rmtree(self.home, ignore_errors=True)
             self.home.mkdir(parents=True)
+            self.label_home()                   # (before the copying: a walk killed in it leaves a home too)
             shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
         profile = self.home / "profile"
         settings = {}

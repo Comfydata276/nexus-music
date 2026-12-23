@@ -276,9 +276,11 @@ def bring_up(w, run, args, use_phone, out):
         from phone import Phone
         w.phone = Phone(run.slice)
         ours = homes.free_for(homes.phone_home(emulator_cache(run)), run.slice, homes.Places())
-        up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up"))
-        if ours:
-            label_phone(run)
+        try:
+            up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up"))
+        finally:                                # (Ctrl+C in that minute too: else nobody may ever delete it)
+            if ours:
+                label_phone(run)
         if up:
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
             if args.which in ("linking", "presses", "all", "car") and w.gates.get("pc") is None and w.gates.get("phone") is None:

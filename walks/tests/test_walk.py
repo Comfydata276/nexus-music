@@ -1,5 +1,6 @@
 """The shared starting copy (kit/windows.py) and the ends of walks (kit/run.py, the Jam walks), in a made-up house."""
 import argparse
+import contextlib
 import hashlib
 import os
 import subprocess
@@ -211,6 +212,30 @@ class BringUp(AWalk):
         self.lines.clear()
         self.bring_up()
         self.assertEqual(self.end(), "walk: homes deleted: PC, phone")
+
+
+    def cut_off(self):
+        self.phone(self.phone_.parents[3], label=False)
+        raise KeyboardInterrupt("Ctrl+C while the emulator starts")
+
+    def test_the_phone_of_a_start_cut_off_is_this_walks(self):
+        self.comes = self.cut_off
+        with self.assertRaises(KeyboardInterrupt):
+            self.bring_up()
+        self.assertEqual(homes.read_label(self.phone_)["slice"], "a")
+
+    def test_the_pc_home_is_labelled_before_the_copying(self):
+        copy = windows.Windows(Run(slice="c", root=self.p.cache / "nexus-walks-c", run_dir=Path("20261220-111111")), Path("none.exe"))
+        template = self.write(self.p.user / "template" / "wine" / "system.reg").parents[1]
+
+        def killed(*_, **__):
+            raise KeyboardInterrupt
+        with mock.patch.object(windows, "template_home", lambda *_: contextlib.nullcontext(template)), \
+                mock.patch.object(windows.shutil, "copytree", killed), self.assertRaises(KeyboardInterrupt):
+            copy.make_home(lambda _: None)
+        self.assertTrue(copy.run.homes.is_dir())
+        self.later()
+        self.assertIn(copy.run.homes, self.sweep())
 
 
 class Words(House):
