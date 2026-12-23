@@ -1085,8 +1085,7 @@ async def cleared_twice(h):
 
 def still_plays(copy, title, seconds=3):
     """None if this song is what sounded for these seconds, and what was heard if not. By all the samples, and to within one
-    wave of each: Hour One's 220 Hz is 33 whole waves in a sample of 7,200 frames, and 32 (213 Hz, which the kit's `song` does
-    not know) for as long as one falls on the samples' edges."""
+    wave of each (as the kit counted when this was written: Hour One was read as 213 Hz now and then; since 23 Dec it measures)."""
     def named(frames, hertz):
         best = min(library.songs(), key=lambda song: abs(song["hertz"] - hertz))
         return best["title"] if abs(best["hertz"] - hertz) <= max(best["hertz"] * 0.03, 1.01 * 48000 / min(frames, 12000)) else None

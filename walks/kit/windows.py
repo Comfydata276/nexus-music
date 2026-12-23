@@ -154,10 +154,16 @@ class Sound(threading.Thread):
                 if left:
                     level = math.sqrt(sum(v * v for v in left) / len(left))
                     if level > 1e-3 and len(left) > 2000:
-                        crossings = sum(1 for a, b in zip(left, left[1:]) if a < 0 <= b)
-                        hertz = crossings * self.RATE / len(left)
+                        hertz = self.tone(left)
             self.offset = size
             self.samples.append((time.monotonic(), added // 8, level, hertz))
+
+    def tone(self, left):
+        """The tone of a reading: whole waves, over the time from the first one's start to the last one's, each start
+        placed between two samples. (Counted over the whole reading instead, a wave whose start fell on its edge was
+        lost: Hour One's 33 waves in 7,200 frames were 32, 213 Hz, more than 3 % off and so no song at all.)"""
+        starts = [n + a / (a - b) for n, (a, b) in enumerate(zip(left, left[1:])) if a < 0 <= b]
+        return (len(starts) - 1) * self.RATE / (starts[-1] - starts[0]) if len(starts) > 1 else 0.0
 
     def recent(self, seconds):
         now = time.monotonic()
