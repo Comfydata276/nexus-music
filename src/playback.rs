@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
-use nexus_core::nexus::jam::joined::aims::{self, Asked, Control};
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
 use nexus_core::queue_keys::{Stands, row_of, stands};
 
@@ -20,6 +19,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape, SoundOutput};
 use crate::audio::engine::{Event, TrackRequest};
 use crate::config::{Durable, SavedQueue, Settings, VOLUME_LEVELS};
 use crate::controller::{Controller, Route, with};
+use crate::jam_guest::aims::{self, Asked, Control};
 use crate::journal::{self, Began, Sound, Stopped};
 use crate::subsonic::{ApiError, Lyrics, Song};
 use crate::ui;

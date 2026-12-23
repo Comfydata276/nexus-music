@@ -10,9 +10,9 @@ use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, M
 
 use crate::controller::{Controller, post};
 use crate::diagnostics::{self, Line, Note};
+use crate::jam_guest::aims::{Brief, Control};
 use crate::subsonic::Song;
 use nexus_core::link::view::Press;
-use nexus_core::nexus::jam::joined::aims::{Brief, Control};
 
 pub struct MediaKeys {
     controls: MediaControls,

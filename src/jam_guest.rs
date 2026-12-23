@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// Where a press goes, for those that play and so do not name the server's component themselves.
+pub(crate) use nexus_core::nexus::jam::joined::aims;
 use nexus_core::nexus::jam::joined::shown::{Press, Shown};
 use nexus_core::nexus::jam::joined::{Do, Heard, Joined};
 
