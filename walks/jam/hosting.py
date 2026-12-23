@@ -2829,22 +2829,30 @@ async def another_program_and_back(h):
     rig.edit_account(h.run, "INSERT OR IGNORE INTO listening_events (account, device, event_id, at_ms, is_start, line, raw_event, received_ms) "
                      "SELECT number, 99, json_extract(value, '$.id'), json_extract(value, '$.at_ms'), 1, value, NULL, json_extract(value, '$.at_ms') + 500 "
                      "FROM accounts, json_each(?) WHERE email = 'wren@example.org'", (json.dumps(events),))
-    pc.key("Escape")
-    pc.resize(820, 560)
+    def title_bar(standard):
+        """(Under Wine the window with the app's own title bar is not told that another program is in front: there the
+        old build passes this too. With Windows' title bar it is told, as on Windows.)"""
+        pc.close()
+        file = pc.profile() / "config" / "settings.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "standard_title_bar": standard}))
+        pc.start(keep_home=True)
+        assert until_true(lambda: pc.words("Albums"), 60), "not in after the start"
+    await asyncio.to_thread(title_bar, True)
     try:
+        pc.resize(820, 560)
+        pc.ocr()   # (where its content stands)
         left, top = pc.PLACE
         pc.open_stats()
         time.sleep(2)
-        pc.click((left + 291, top + 100), "Today")
+        pc.click((left + 291, 100), "Today")
         time.sleep(1)
         pc.cmd("xdotool", "mousemove", str(left + 170), str(top + 30))   # (away from the rows)
-        row = lambda: (time.sleep(0.8), pc.cmd("import", "-window", "root", "-crop", f"536x36+{left + 256}+{top + 122 + pc.dy}", "+repage", "-depth", "8", "rgb:-").stdout)[1]
+        row = lambda: (time.sleep(0.8), pc.cmd("import", "-window", "root", "-crop", f"536x36+{left + 256}+{122 + pc.dy}", "+repage", "-depth", "8", "rgb:-").stdout)[1]
         pc.key("Tab")
         for _ in range(3):
             pc.key("Right")
         pc.key("Return", "All time")
-        assert until_true(lambda: pc.words("Last 3 months"), 10), "no row of years"
-        time.sleep(1)
+        time.sleep(3)   # (the chips are not always read: that the years are there shows below)
         pc.key("Tab")
         bare = row()
         for _ in range(7):
@@ -2864,6 +2872,7 @@ async def another_program_and_back(h):
             pc.cmd("xdotool", "windowfocus", other[0].decode())
             time.sleep(1)
             same(pc.cmd("xdotool", "getwindowfocus").stdout.split()[0], other[0], "the program in front")
+            h.picture(pc, "f3-ring-while-away")
             pc.cmd("xdotool", "windowfocus", ours)
             time.sleep(1)
             h.picture(pc, "f3-ring-after-another-program")
@@ -2874,7 +2883,7 @@ async def another_program_and_back(h):
         finally:
             pc.cmd("bash", "-c", "kill $(cat /tmp/other)", check=False)
     finally:
-        pc.resize(1143, 746)
+        await asyncio.to_thread(title_bar, False)
     return "the mark on 2023 is there after another program was in front, and goes on from there"
 
 

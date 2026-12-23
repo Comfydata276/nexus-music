@@ -306,11 +306,10 @@ def another_account(run, who):
     code = re.search(r"\b[A-Z0-9]{6}-?[A-Z0-9]{6}\b", json.dumps(made))
     if not code:
         raise RigError("the new account came with no code")
-    page = {**HEADERS, "Origin": run.nexus_origin}
     first = post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
                  {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": person["password"]}},
                   "device_secret": secrets.token_hex(32), "device_name": "Walk kit", "device_kind": "pc", "app_version": "0.41.1",
-                  "speaks": [1, 1], "restore": None}, page)["done"]["result"]
+                  "speaks": [1, 1], "restore": None}, HEADERS)["done"]["result"]
     number = first["person"]["id"]
     admin_change(run, session, "set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
 
