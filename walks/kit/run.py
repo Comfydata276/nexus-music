@@ -459,13 +459,17 @@ def keep_windows_logs(w):
 
 
 def keep_phone_logs(w):
-    """The phone's own log and its list of crashes, before the emulator stops and its home goes."""
+    """The phone's log, its list of crashes, and the app's own records, before the emulator stops and its home goes."""
     if not w.phone or w.gates.get("emulator", "not up") is not None:
         return
     into = w.out / "evidence" / "phone"
     into.mkdir(parents=True, exist_ok=True)
-    for name, words in (("logcat.txt", ("logcat", "-d", "-t", "20000")), ("crashes.txt", ("logcat", "-b", "crash", "-d"))):
+    for name, words in (("logcat.txt", ("logcat", "-d")), ("crashes.txt", ("logcat", "-b", "crash", "-d"))):
         (into / name).write_bytes(w.phone.adb(*words))
+    from phone import DATA
+    # (Each only if it is there: the app's log, what the car asked, and where an app that didn't answer stood.)
+    for path in w.phone.sh(f"ls {DATA}/files/diagnostics.txt {DATA}/files/car-record.json /data/anr/* 2>/dev/null").split():
+        (into / Path(path).name).write_bytes(w.phone.adb("exec-out", "cat", path))
 
 
 def say(line):

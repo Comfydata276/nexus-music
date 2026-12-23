@@ -17,6 +17,8 @@ import run as walk_run  # noqa: E402
 import windows  # noqa: E402
 from config import Run  # noqa: E402
 
+DATA = "/data/data/made.up.app"
+
 
 class StartingCopy(House):
     def setUp(self):
@@ -141,9 +143,18 @@ class AWalk(House):
             self.enterContext(mock.patch.object(walk_run, name, stand_in))
         self.enterContext(mock.patch.object(walk_run.rig, "down", lambda *_, **__: self.order.append("servers down")))
         self.enterContext(mock.patch.object(walk_run.homes, "Places", lambda: self.p))
+        self.enterContext(mock.patch.dict(sys.modules, {"phone": SimpleNamespace(DATA=DATA, Phone=lambda _: self.walk.phone)}))
         self.walk = SimpleNamespace(
             out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", close=lambda: self.order.append("PC closed")),
-            phone=SimpleNamespace(adb=lambda *words: self.order.append("phone log") or b"a line\n"))
+            phone=SimpleNamespace(adb=self.adb, sh=self.adb_shell))
+        self.on_the_phone = {}
+
+    def adb(self, *words):
+        self.order.append("phone log")
+        return self.on_the_phone[words[2]] if words[:2] == ("exec-out", "cat") else b"a line\n"
+
+    def adb_shell(self, command):
+        return "\n".join(path for path in self.on_the_phone if command.startswith("ls ") and any(path.startswith(word.rstrip('*')) for word in command.split()[1:]))
 
     def end(self, **words):
         walk_run.tear_down(self.walk, self.run_, True, argparse.Namespace(phone_repo=None, keep_homes=words.get("keep_homes", False)))
@@ -157,6 +168,13 @@ class Ends(AWalk):
         self.assertFalse(self.home.exists() or self.phone_.exists())
         evidence = self.run_.run_dir / "evidence"
         self.assertEqual(((evidence / "windows" / "wine.log").read_text(), (evidence / "phone" / "crashes.txt").read_text()), ("said", "a line\n"))
+
+    def test_the_phone_apps_own_records(self):
+        self.on_the_phone = {f"{DATA}/files/diagnostics.txt": b"diagnostics", "/data/anr/anr_2026-12-23": b"stuck"}      # (and no car record)
+        self.end()
+        kept = self.run_.run_dir / "evidence" / "phone"
+        self.assertEqual({path.name: path.read_bytes() for path in kept.iterdir()},
+                         {"logcat.txt": b"a line\n", "crashes.txt": b"a line\n", "diagnostics.txt": b"diagnostics", "anr_2026-12-23": b"stuck"})
 
     def test_records_that_cannot_be_copied_keep_the_homes(self):
         def dead(*_):
@@ -212,7 +230,6 @@ class BringUp(AWalk):
         self.enterContext(mock.patch.object(walk_run, "put_in", lambda *_: None))
         self.enterContext(mock.patch.object(walk_run, "emulator", lambda repo, run, what: self.comes() and None))
         self.enterContext(mock.patch.object(walk_run, "Windows", lambda *_, **__: self.walk.pc))
-        self.enterContext(mock.patch.dict(sys.modules, {"phone": SimpleNamespace(Phone=lambda _: self.walk.phone)}))
         self.walk.gates = {}
         self.walk.gate = self.gate
 
