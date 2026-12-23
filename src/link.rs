@@ -690,7 +690,12 @@ impl Controller {
                     crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms });
                 }
                 LiveEffect::Work { id, command: Command::Add { ids, .. } } => self.link_find(id, ids, Find::Add),
-                LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
+                LiveEffect::Work { id, command: Command::Adopt(mut adopt) } => {
+                    // (The song to start with is looked for first.)
+                    let first = adopt.index.min(adopt.songs.len());
+                    adopt.songs.rotate_left(first);
+                    self.link_find(id, adopt.songs, Find::Adopt);
+                }
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
                 LiveEffect::ContinueSaved(id) => self.shared_queue_continued(id.nonce, true),
@@ -765,7 +770,7 @@ impl Controller {
             return self.link_apply(|device, turn| device.lookup_busy(id, turn));
         }
         let index = crate::search::current();
-        let client = matches!(purpose, Find::Add).then(|| self.client()).flatten();
+        let client = self.client();
         #[cfg(test)]
         let on_line = TEST_LINE_PEER.get();
         self.api_pool.spawn(move || {
@@ -776,13 +781,20 @@ impl Controller {
                 .flat_map(|index| index.library.songs.iter())
                 .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
                 .map(|song| (song.id.clone(), song.clone())).collect();
-            if let Some(client) = client {
-                for key in unique {
-                    if !authorized(id.peer, crate::nexus::link_now_ms()) {
+            // Songs this PC's copy lacks (new on the server, or no copy yet) are asked for one by
+            // one. A whole list is not a few songs picked to add: `MOST_LOOKED_UP`, `LOOK_UP_FOR`.
+            let whole_list = !matches!(purpose, Find::Add);
+            let mut seen = HashSet::new();
+            let missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
+            if let Some(client) = client.filter(|_| !whole_list || missing.len() <= MOST_LOOKED_UP) {
+                let until = std::time::Instant::now() + LOOK_UP_FOR;
+                for key in missing {
+                    let left = until.saturating_duration_since(std::time::Instant::now());
+                    if !authorized(id.peer, crate::nexus::link_now_ms()) || (whole_list && left.is_zero()) {
                         break;
                     }
-                    if !found.contains_key(key)
-                        && let Ok(song) = client.song(key)
+                    let song = if whole_list { client.song_within(key, left) } else { client.song(key) };
+                    if let Ok(song) = song
                         && song.id == key && song.radio_url.is_empty()
                     {
                         found.insert(key.to_owned(), song);
@@ -2257,6 +2269,14 @@ fn song_of(entry: &Entry) -> Song {
         cover_art: entry.id.clone(), ..Default::default()
     }
 }
+
+/// The most songs of a list sent here (or taken by "Play here") that are asked of the music
+/// server one by one, where this PC's copy of the library lacks them. With more missing, none
+/// is: the list plays with what the copy has, or is refused.
+const MOST_LOOKED_UP: usize = 100;
+/// How long all of those may take together: well inside the 10 s core gives "Play here" and the
+/// 30 s it gives a press from another device. What was found by then counts.
+const LOOK_UP_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 enum Find {

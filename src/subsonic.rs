@@ -1137,6 +1137,11 @@ impl Client {
         self.call("getSong", &[("id", id)], Some("song"))
     }
 
+    /// As `song`, waiting no longer than `limit` for it.
+    pub fn song_within(&self, id: &str, limit: Duration) -> ApiResult<Song> {
+        self.call_as(CLIENT_NAME, "getSong", &[("id", id)], Some("song"), limit)
+    }
+
     /// Saves the play queue on the server, where other devices can pick it up. `device`
     /// is recorded as who saved it. `position` is in milliseconds.
     pub fn save_play_queue(&self, device: &str, ids: &[String], current: &str, position: u64) -> ApiResult<()> {
