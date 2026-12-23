@@ -1217,6 +1217,9 @@ export component ChipRow inherits Rectangle {
     callback keys-lost();
     property <int> mark: root.selected;
     property <bool> has-keys;
+    // Put back at the chosen chip as the keyboard left it: at once, for the next Shift+Tab may be
+    // quicker than the slide. The mouse and the wheel slide it again.
+    property <bool> put-back;
     changed selected => { self.mark = self.selected; }
     // Left without choosing: back to the chosen one, but only once the keyboard has moved. At once,
     // the chosen chip would be the stop again and lie in Tab's way.
@@ -1260,6 +1263,7 @@ export component ChipRow inherits Rectangle {
         self.offset = min(self.offset, self.reach);
     }
     function move(by: length) {
+        self.put-back = false;
         self.offset = clamp(self.offset + by, 0px, self.reach);
     }
     // Brings a chip that's part-hidden wholly into view, clear of the arrows.
@@ -1292,7 +1296,7 @@ export component ChipRow inherits Rectangle {
                 // (At once for the keyboard: Slint takes the keys from a chip still out of sight
                 // when the next key comes, or when this one is let go.)
                 animate x {
-                    duration: root.arrows && root.has-keys ? 0ms : 180ms;
+                    duration: root.arrows && (root.has-keys || root.put-back) ? 0ms : 180ms;
                     easing: ease-out;
                 }
 
@@ -1303,6 +1307,15 @@ export component ChipRow inherits Rectangle {
                     tab-stop: !root.arrows || index == root.mark;
                     marked: root.arrows && root.has-keys && index == root.mark;
                     row-key(event) => { return root.row-key(event); }
+                    // The keyboard has left the row: its way back is the chosen chip, which the
+                    // mark may have scrolled out of sight. Tab passes over what is out of sight.
+                    property <bool> left: root.arrows && !root.has-keys;
+                    changed left => {
+                        if self.left && index == root.selected {
+                            root.put-back = true;
+                            root.reveal(self.x, self.width);
+                        }
+                    }
                     // A chip the keyboard comes to is brought wholly into view.
                     keys-gained => {
                         root.has-keys = true;
@@ -1315,6 +1328,7 @@ export component ChipRow inherits Rectangle {
                         root.keys-lost();
                     }
                     clicked => {
+                        root.put-back = false;
                         root.reveal(self.x, self.width);
                         if root.has-keys && root.arrows {
                             App.main-focus += 1;
