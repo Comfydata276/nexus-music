@@ -89,6 +89,16 @@ class Sweep(House):
         self.later(2)
         self.stays(home, "may stay until")
 
+    def test_2_used_by_hand_since(self):
+        """`scripts/emu start` and older kits use the same phone and renew no label."""
+        home = self.phone()
+        self.later(5)
+        used = home / "userdata-qemu.img.qcow2"
+        os.utime(used, (self.clock - DAY,) * 2)
+        self.stays(home, "used since")
+        self.later(2.1)
+        self.assertEqual(self.sweep(), [home])
+
     def test_2_the_clock_gone_back(self):
         home = self.pc()
         label = json.loads((home / homes.LABEL).read_text())

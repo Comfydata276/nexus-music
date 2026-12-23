@@ -171,7 +171,7 @@ def end_now(path, places):
     label = read_label(path)
     if label:
         now = places.now()
-        put(Path(path) / LABEL, json.dumps({**label, "until": now, "until_said": when(now)}, indent=1) + "\n")
+        put(Path(path) / LABEL, json.dumps({**label, "until": now, "until_said": when(now), "over": True}, indent=1) + "\n")
 
 
 # ---- the seven questions -------------------------------------------------------------------
@@ -218,6 +218,11 @@ def why_not(path, places, timed=True):
         return "its label is from later than now: the clock went back"                 # 2
     if timed and label["until"] > now:
         return f"it may stay until {when(label['until'])}"                            # 2
+    if timed and not label.get("over"):
+        # Used since without the kit (`scripts/emu start`, an older kit), which renews no label: that counts as a start.
+        used = max((item.lstat().st_mtime for item in path.iterdir() if item.name != LABEL and not item.is_dir()), default=0)
+        if used + DAYS * 86400 > now:
+            return f"used since its label was written: it may stay until {when(used + DAYS * 86400)}"              # 2
     if timed and label["kind"] == "own":
         return "its time is over, and only its maker knows what is in it: `walks/homes delete` it"
     wrong = allowed(path, label["kind"], places)
