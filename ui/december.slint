@@ -125,6 +125,11 @@ component RankedRow inherits Rectangle {
                 root.activate();
                 return accept;
             }
+            // The menu key, or Shift+F10: what right-clicking this song would offer.
+            if root.song && (event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift)) {
+                View.track-menu(root.index, root.absolute-position.x + 56px, root.absolute-position.y + root.height / 2);
+                return accept;
+            }
             return reject;
         }
     }

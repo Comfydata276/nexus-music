@@ -5794,8 +5794,9 @@ impl Controller {
         });
         view.on_select_all(|| {
             with(|ctl| {
-                let all = (0..ctl.tracks_model.row_count()).collect();
-                ctl.set_selection(all);
+                // (December's songs are its own list; its missing ones are never lit.)
+                let count = ctl.december_songs().map_or_else(|| ctl.tracks_model.row_count(), |songs| songs.rows.row_count());
+                ctl.set_selection((0..count).collect());
             });
         });
         view.on_clear_selection(|| {
