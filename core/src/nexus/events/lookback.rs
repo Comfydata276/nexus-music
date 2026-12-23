@@ -27,7 +27,7 @@ pub const HEARD_THRESHOLD_MS: u32 = 30_000;
 
 const FIRST_YEAR: i32 = 1000;
 const LAST_YEAR: i32 = 9999;
-const OFFSET_MIN_BOUND: i16 = 840;
+pub(super) const OFFSET_MIN_BOUND: i16 = 840;
 const MAX_OFFSET_MS: u64 = (OFFSET_MIN_BOUND as u64) * 60 * 1_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -206,7 +206,7 @@ impl fmt::Debug for Rank {
     }
 }
 
-fn read_text_field(fields: &Fields<'_>, key: &str, max_chars: usize) -> Result<String, BadMessage> {
+pub(super) fn read_text_field(fields: &Fields<'_>, key: &str, max_chars: usize) -> Result<String, BadMessage> {
     let raw = fields.0.get(key).ok_or(BadMessage::Form)?;
     wire::read_text(raw, |value| {
         (value.chars().take(max_chars + 1).count() <= max_chars
@@ -497,7 +497,7 @@ pub fn resolve_fallback_offset<'a>(
     most_common_offset(&all_offsets).unwrap_or(asker_offset_min)
 }
 
-fn most_common_offset(counts: &BTreeMap<i16, usize>) -> Option<i16> {
+pub(super) fn most_common_offset(counts: &BTreeMap<i16, usize>) -> Option<i16> {
     let mut best: Option<(i16, usize)> = None;
     for (&offset, &count) in counts {
         if best.is_none_or(|(_, best_count)| count > best_count) {
@@ -519,7 +519,7 @@ enum AlbumBucketKey<'a> {
     NameAndArtist(&'a str, &'a str),
 }
 
-fn norm_name(s: &str) -> String {
+pub(super) fn norm_name(s: &str) -> String {
     s.trim().to_lowercase()
 }
 

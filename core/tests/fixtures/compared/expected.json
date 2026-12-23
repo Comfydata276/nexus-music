@@ -1,0 +1,66 @@
+{
+ "about": "The answers for House A (cases 2.1) and for V1 to V6 (cases section 3), typed from the tables by hand and never saved from the code. Each is the exact text core writes.",
+ "house_a": {
+  "robin": {"state":"ready","people":3,"share_percent":41,"top_listener":{"artist":"Paper Harbour","artist_id":"ar2"},"shared_artist":{"person":"Sam","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":6,"top":[{"song_id":"s4","title":"Nine Candles","artist":"Paper Harbour, Juniper Static","plays":4},{"song_id":"s15","title":"Undertow","artist":"The Low Tides","plays":3},{"song_id":"s16","title":"Blue Shale","artist":"Velvet Quarry","plays":2},{"song_id":"s21","title":"Postcard Weather","artist":"Juniper Static","plays":2},{"song_id":"s22","title":"Kettle Hymn","artist":"Juniper Static","plays":1}]},"closest":{"person":"Sam","percent":66}},
+  "sam": {"state":"ready","people":3,"share_percent":49,"top_listener":{"artist":"The Low Tides","artist_id":"ar3"},"shared_artist":{"person":"Robin","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":2,"top":[{"song_id":"s13","title":"Last Stop","artist":"Night Bus Choir","plays":6},{"song_id":"s10","title":"Depot","artist":"Night Bus Choir","plays":4}]},"closest":{"person":"Robin","percent":66}},
+  "priya": {"state":"ready","people":3,"share_percent":10,"top_listener":{"artist":"Old Copper","artist_id":"ar4"},"shared_artist":{"person":"Robin","artist":"Old Copper","artist_id":"ar4"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":3,"top":[{"song_id":"s12","title":"Ash Glaze","artist":"Kiln Choir","plays":9},{"song_id":"s24","title":"Number Forty","artist":"Harrow Street","plays":7},{"song_id":"s23","title":"Bisque","artist":"Kiln Choir","plays":5}]},"closest":{"person":"Robin","percent":37}},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ },
+ "v1": {
+  "robin": {"state":"ready","people":2,"share_percent":80,"top_listener":{"artist":"Juniper Static","artist_id":"ar1"},"shared_artist":{"person":"Priya","artist":"Old Copper","artist_id":"ar4"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":10,"top":[{"song_id":"s2","title":"Slow Ferry","artist":"Juniper Static","plays":5},{"song_id":"s5","title":"Low Water","artist":"The Low Tides","plays":4},{"song_id":"s4","title":"Nine Candles","artist":"Paper Harbour, Juniper Static","plays":4},{"song_id":"s14","title":"Salt Road","artist":"The Low Tides","plays":3},{"song_id":"s15","title":"Undertow","artist":"The Low Tides","plays":3}]},"closest":{"person":"Priya","percent":37}},
+  "sam": {"state":"none"},
+  "priya": {"state":"ready","people":2,"share_percent":20,"top_listener":{"artist":"Old Copper","artist_id":"ar4"},"shared_artist":{"person":"Robin","artist":"Old Copper","artist_id":"ar4"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":4,"top":[{"song_id":"s12","title":"Ash Glaze","artist":"Kiln Choir","plays":9},{"song_id":"s24","title":"Number Forty","artist":"Harrow Street","plays":7},{"song_id":"s11","title":"Green Fronds","artist":"Fennel","plays":6},{"song_id":"s23","title":"Bisque","artist":"Kiln Choir","plays":5}]},"closest":{"person":"Robin","percent":37}},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ },
+ "v2": {
+  "robin": {"state":"ready","people":4,"share_percent":32,"top_listener":{"artist":"Paper Harbour","artist_id":"ar2"},"shared_artist":{"person":"Sam","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s5","title":"Low Water","artist":"The Low Tides"},"only_you":{"songs":5,"top":[{"song_id":"s4","title":"Nine Candles","artist":"Paper Harbour, Juniper Static","plays":4},{"song_id":"s16","title":"Blue Shale","artist":"Velvet Quarry","plays":2},{"song_id":"s21","title":"Postcard Weather","artist":"Juniper Static","plays":2},{"song_id":"s22","title":"Kettle Hymn","artist":"Juniper Static","plays":1},{"song_id":"s17","title":"Open Cut","artist":"Velvet Quarry","plays":1}]},"closest":{"person":"Sam","percent":66}},
+  "sam": {"state":"ready","people":4,"share_percent":38,"top_listener":{"artist":"Marrow Lane","artist_id":"ar5"},"shared_artist":{"person":"Robin","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s5","title":"Low Water","artist":"The Low Tides"},"only_you":{"songs":2,"top":[{"song_id":"s13","title":"Last Stop","artist":"Night Bus Choir","plays":6},{"song_id":"s10","title":"Depot","artist":"Night Bus Choir","plays":4}]},"closest":{"person":"Robin","percent":66}},
+  "priya": {"state":"ready","people":4,"share_percent":8,"top_listener":{"artist":"Old Copper","artist_id":"ar4"},"shared_artist":{"person":"Robin","artist":"Old Copper","artist_id":"ar4"},"server_song":{"song_id":"s5","title":"Low Water","artist":"The Low Tides"},"only_you":{"songs":3,"top":[{"song_id":"s12","title":"Ash Glaze","artist":"Kiln Choir","plays":9},{"song_id":"s24","title":"Number Forty","artist":"Harrow Street","plays":7},{"song_id":"s23","title":"Bisque","artist":"Kiln Choir","plays":5}]},"closest":{"person":"Robin","percent":37}},
+  "alex": {"state":"ready","people":4,"share_percent":22,"top_listener":{"artist":"The Low Tides","artist_id":"ar3"},"shared_artist":{"person":"Sam","artist":"The Low Tides","artist_id":"ar3"},"server_song":{"song_id":"s5","title":"Low Water","artist":"The Low Tides"},"only_you":{"songs":1,"top":[{"song_id":"s25","title":"Tally","artist":"Rook & Rye","plays":15}]},"closest":{"person":"Sam","percent":39}},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ },
+ "v3": {
+  "robin": {"state":"ready","people":2,"share_percent":45,"top_listener":{"artist":"Paper Harbour","artist_id":"ar2"},"shared_artist":{"person":"Sam","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":8,"top":[{"song_id":"s4","title":"Nine Candles","artist":"Paper Harbour, Juniper Static","plays":4},{"song_id":"s15","title":"Undertow","artist":"The Low Tides","plays":3},{"song_id":"s19","title":"Verdigris","artist":"Old Copper","plays":3},{"song_id":"s16","title":"Blue Shale","artist":"Velvet Quarry","plays":2},{"song_id":"s21","title":"Postcard Weather","artist":"Juniper Static","plays":2}]},"closest":{"person":"Sam","percent":66}},
+  "sam": {"state":"ready","people":2,"share_percent":55,"top_listener":{"artist":"The Low Tides","artist_id":"ar3"},"shared_artist":{"person":"Robin","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s1","title":"Glass Lantern","artist":"Juniper Static"},"only_you":{"songs":3,"top":[{"song_id":"s11","title":"Green Fronds","artist":"Fennel","plays":8},{"song_id":"s13","title":"Last Stop","artist":"Night Bus Choir","plays":6},{"song_id":"s10","title":"Depot","artist":"Night Bus Choir","plays":4}]},"closest":{"person":"Robin","percent":66}},
+  "priya": {"state":"none"},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ },
+ "v4": {
+  "robin": {"state":"none"},
+  "sam": {"state":"none"},
+  "priya": {"state":"none"},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ },
+ "v5": {
+  "robin": {"state":"ready","people":4,"share_percent":31,"top_listener":{"artist":"Paper Harbour","artist_id":"ar2"},"shared_artist":{"person":"Sam","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s8","title":"Quarry Song","artist":"Velvet Quarry"},"only_you":{"songs":6,"top":[{"song_id":"s4","title":"Nine Candles","artist":"Paper Harbour, Juniper Static","plays":4},{"song_id":"s15","title":"Undertow","artist":"The Low Tides","plays":3},{"song_id":"s16","title":"Blue Shale","artist":"Velvet Quarry","plays":2},{"song_id":"s21","title":"Postcard Weather","artist":"Juniper Static","plays":2},{"song_id":"s22","title":"Kettle Hymn","artist":"Juniper Static","plays":1}]},"closest":{"person":"Sam","percent":66}},
+  "sam": {"state":"ready","people":4,"share_percent":38,"top_listener":{"artist":"The Low Tides","artist_id":"ar3"},"shared_artist":{"person":"Robin","artist":"Juniper Static","artist_id":"ar1"},"server_song":{"song_id":"s8","title":"Quarry Song","artist":"Velvet Quarry"},"only_you":{"songs":2,"top":[{"song_id":"s13","title":"Last Stop","artist":"Night Bus Choir","plays":6},{"song_id":"s10","title":"Depot","artist":"Night Bus Choir","plays":4}]},"closest":{"person":"Robin","percent":66}},
+  "priya": {"state":"ready","people":4,"share_percent":8,"top_listener":{"artist":"Old Copper","artist_id":"ar4"},"shared_artist":{"person":"Robin","artist":"Old Copper","artist_id":"ar4"},"server_song":{"song_id":"s8","title":"Quarry Song","artist":"Velvet Quarry"},"only_you":{"songs":3,"top":[{"song_id":"s12","title":"Ash Glaze","artist":"Kiln Choir","plays":9},{"song_id":"s24","title":"Number Forty","artist":"Harrow Street","plays":7},{"song_id":"s23","title":"Bisque","artist":"Kiln Choir","plays":5}]},"closest":{"person":"Robin","percent":37}},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"ready","people":4,"share_percent":23,"top_listener":{"artist":"Velvet Quarry","artist_id":"ar6"},"shared_artist":null,"server_song":{"song_id":"s8","title":"Quarry Song","artist":"Velvet Quarry"},"only_you":null,"closest":{"person":"Robin","percent":8}},
+  "jo": {"state":"none"}
+ },
+ "v6": {
+  "robin": {"state":"none"},
+  "sam": {"state":"ready","people":2,"share_percent":83,"top_listener":{"artist":"Juniper Static","artist_id":"ar1"},"shared_artist":{"person":"Priya","artist":"Marrow Lane","artist_id":"ar5"},"server_song":{"song_id":"s7","title":"Winter Keys","artist":"Marrow Lane"},"only_you":{"songs":4,"top":[{"song_id":"s5","title":"Low Water","artist":"The Low Tides","plays":20},{"song_id":"s2","title":"Slow Ferry","artist":"Juniper Static","plays":8},{"song_id":"s13","title":"Last Stop","artist":"Night Bus Choir","plays":6},{"song_id":"s10","title":"Depot","artist":"Night Bus Choir","plays":4}]},"closest":{"person":"Priya","percent":34}},
+  "priya": {"state":"ready","people":2,"share_percent":17,"top_listener":{"artist":"Old Copper","artist_id":"ar4"},"shared_artist":{"person":"Sam","artist":"Marrow Lane","artist_id":"ar5"},"server_song":{"song_id":"s7","title":"Winter Keys","artist":"Marrow Lane"},"only_you":{"songs":5,"top":[{"song_id":"s12","title":"Ash Glaze","artist":"Kiln Choir","plays":9},{"song_id":"s24","title":"Number Forty","artist":"Harrow Street","plays":7},{"song_id":"s23","title":"Bisque","artist":"Kiln Choir","plays":5},{"song_id":"s8","title":"Quarry Song","artist":"Velvet Quarry","plays":2},{"song_id":"s19b","title":"Verdigris (Remastered)","artist":"Old Copper","plays":2}]},"closest":{"person":"Sam","percent":34}},
+  "alex": {"state":"none"},
+  "kim": {"state":"none"},
+  "lee": {"state":"none"},
+  "jo": {"state":"none"}
+ }
+}

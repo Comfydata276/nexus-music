@@ -13,6 +13,7 @@ pub use super::account::DeviceKind;
 use super::account::{self, AccountId, DeviceId, Reply, ReplyResult, RequestHead};
 use super::proto::{BackendId, Version};
 use super::wire::{self, BadMessage, Fields, WireBody};
+pub mod compared;
 pub mod continuation;
 pub mod december;
 pub mod habits;
