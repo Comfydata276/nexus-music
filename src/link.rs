@@ -15,10 +15,11 @@ use nexus_core::link::{
     command::{Command, SourceList},
     device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary, SummaryOverFull, KeptFull, WindowClock},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want},
+    message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want, Why},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
+    steer::Outcome,
     view::{Press, RemoteView},
     words::{self, Here},
 };
@@ -776,38 +777,7 @@ impl Controller {
         self.api_pool.spawn(move || {
             #[cfg(test)]
             TEST_LINE_PEER.set(on_line);
-            let unique: HashSet<_> = ids.iter().map(String::as_str).collect();
-            let mut found: HashMap<String, Song> = index.as_ref().into_iter()
-                .flat_map(|index| index.library.songs.iter())
-                .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
-                .map(|song| (song.id.clone(), song.clone())).collect();
-            // Songs this PC's copy lacks (new on the server, or no copy yet) are asked for one by
-            // one. A whole list is not a few songs picked to add: `MOST_LOOKED_UP`, `LOOK_UP_FOR`.
-            // Its first is the one to start with: if that can't be had, nothing is to start
-            // (`Player::carry_out`), and the rest are not asked for.
-            let whole_list = !matches!(purpose, Find::Add);
-            let mut seen = HashSet::new();
-            let mut missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
-            if whole_list { missing.truncate(MOST_LOOKED_UP); }
-            // (A whole list doesn't wait for the sign-in to be proven, which can take 20 s in the
-            // first moments after start-up: it goes with what the copy has.)
-            if let Some(client) = client.filter(|client| !whole_list || client.proven()) {
-                let until = std::time::Instant::now() + LOOK_UP_FOR;
-                for key in missing {
-                    let left = until.saturating_duration_since(std::time::Instant::now());
-                    if !authorized(id.peer, crate::nexus::link_now_ms()) || (whole_list && left.is_zero()) {
-                        break;
-                    }
-                    let song = if whole_list { client.song_within(key, left) } else { client.song(key) };
-                    if let Ok(song) = song
-                        && song.id == key && song.radio_url.is_empty()
-                    {
-                        found.insert(key.to_owned(), song);
-                    } else if whole_list && ids.first().is_some_and(|first| first == key) {
-                        break;
-                    }
-                }
-            }
+            let found = found_songs(index.as_ref(), client, &ids, !matches!(purpose, Find::Add), || authorized(id.peer, crate::nexus::link_now_ms()));
             post(move |ctl| {
                 ctl.link.lookup.set(false);
                 ctl.link_finish(id, purpose, Songs(found));
@@ -2286,6 +2256,42 @@ const MOST_LOOKED_UP: usize = 100;
 /// server, from mobile data too: they have the other 2 s. (Core itself gives "Play here" 10 s, and
 /// a press from another device 30 s.) What was found by then counts.
 const LOOK_UP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// These songs, from this PC's copy of the library and, for those it lacks (new on the server, or no
+/// copy yet), from the music server, one by one, for as long as they are `wanted`.
+///
+/// A whole list is not a few songs picked to add: `MOST_LOOKED_UP`, `LOOK_UP_FOR`. Its first is the
+/// one to start with: if that can't be had, nothing is to start, and the rest are not asked for.
+fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::subsonic::Client>, ids: &[String], whole_list: bool, wanted: impl Fn() -> bool) -> HashMap<String, Song> {
+    let unique: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let mut found: HashMap<String, Song> = index.into_iter()
+        .flat_map(|index| index.library.songs.iter())
+        .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
+        .map(|song| (song.id.clone(), song.clone())).collect();
+    let mut seen = HashSet::new();
+    let mut missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
+    if whole_list { missing.truncate(MOST_LOOKED_UP); }
+    // (A whole list doesn't wait for the sign-in to be proven, which can take 20 s in the
+    // first moments after start-up: it goes with what the copy has.)
+    if let Some(client) = client.filter(|client| !whole_list || client.proven()) {
+        let until = std::time::Instant::now() + LOOK_UP_FOR;
+        for key in missing {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if !wanted() || (whole_list && left.is_zero()) {
+                break;
+            }
+            let song = if whole_list { client.song_within(key, left) } else { client.song(key) };
+            if let Ok(song) = song
+                && song.id == key && song.radio_url.is_empty()
+            {
+                found.insert(key.to_owned(), song);
+            } else if whole_list && ids.first().is_some_and(|first| first == key) {
+                break;
+            }
+        }
+    }
+    found
+}
 
 #[derive(Clone, Copy)]
 enum Find {
@@ -6505,13 +6511,18 @@ impl Controller {
         self.link_host_step();
     }
 
-    /// Nothing to play here for the offer: nothing starts, and the start core made is dropped.
+    /// Nothing to play here for the offer.
     fn link_offer_empty(self: &Rc<Self>) {
+        self.link_offer_ends(words::nothing_to_play_on("this computer"));
+    }
+
+    /// Nothing starts for the offer, and the start core made is dropped. Why not.
+    fn link_offer_ends(self: &Rc<Self>, why: String) {
         if let Some(device) = &self.link.device {
             device.borrow_mut().host_ended();
         }
         self.link.host.offer_start.set(None);
-        self.toast_note(words::nothing_to_play_on("this computer"));
+        self.toast_note(why);
     }
 
     /// What was tapped, played here for the offer: the songs found as a command's are, then
@@ -6520,30 +6531,20 @@ impl Controller {
         let index = crate::search::current();
         let client = self.client();
         self.api_pool.spawn(move || {
-            let unique: HashSet<_> = play.songs.iter().map(String::as_str).collect();
-            let mut found: HashMap<String, Song> = index.as_ref().into_iter()
-                .flat_map(|index| index.library.songs.iter())
-                .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
-                .map(|song| (song.id.clone(), song.clone())).collect();
-            if let Some(client) = client {
-                for key in unique {
-                    if !found.contains_key(key) && let Ok(song) = client.song(key) && song.id == key {
-                        found.insert(key.to_owned(), song);
-                    }
-                }
-            }
+            // The tapped song first, then those after it, then those before it.
+            let (before, on) = play.songs.split_at(play.index.min(play.songs.len()));
+            let found = found_songs(index.as_ref(), client, &[on, before].concat(), true, || true);
             post(move |ctl| {
                 // Only while that start is still the one here.
                 if ctl.link.host.offer_start.get() != Some(act) {
                     return;
                 }
                 let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
-                if songs.is_empty() {
-                    ctl.link_offer_empty();
+                // The song that was tapped, or none: never another of its list.
+                let Some(begin) = play.songs.get(play.index).and_then(|id| songs.iter().position(|song| &song.id == id)) else {
+                    ctl.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
                     return ctl.link_host_step();
-                }
-                let begin = play.songs.get(play.index)
-                    .and_then(|id| songs.iter().position(|song| &song.id == id)).unwrap_or(0);
+                };
                 ctl.link.host.here_once.set(true);
                 ctl.link_adopt(songs, begin, play.queued, play.position, &play.context, true, None);
                 ctl.link.host.here_once.set(false);
