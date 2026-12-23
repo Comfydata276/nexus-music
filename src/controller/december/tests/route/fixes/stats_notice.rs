@@ -69,6 +69,9 @@ fn a_failed_looks_line_is_whole_between_the_title_and_the_figures() {
             let words = item.downcast::<ComplexText>().expect("it wraps");
             let tall = words.as_pin_ref().layout_info(Orientation::Vertical, line.width(), &window.window_adapter(), &item);
             assert!(line.height() + 0.5 >= tall.preferred.max(tall.min), "{width}: cut off, {line:?} for {}", tall.preferred);
+            // (14 px letters: one line is under 24 px high, two are over it.)
+            let wide = words.as_pin_ref().layout_info(Orientation::Horizontal, -1., &window.window_adapter(), &item).preferred;
+            assert_eq!(wide > line.width(), line.height() > 24., "{width}: {wide} of words in {line:?}");
         }
     }
 }
