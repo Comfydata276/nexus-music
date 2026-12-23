@@ -111,8 +111,11 @@ def deeds_checks(w):
             raise NotRun("no listening rows on the server 60 s after a song started")
 
     # The middle of the window (the page, its sheets and the toast), read at twice the size:
-    # the kit's usual whole-screen reading skips the password sheet's words altogether.
+    # the kit's usual whole-screen reading skips the password sheet's words altogether. And the
+    # sheet in its own place too: among the page around it, the reader took the whole of it for a
+    # picture on 23 Dec. (Its middle stays where it is as words come to it, 222 px high without.)
     MIDDLE = (150, 140, 850, 560)   # left, top, width, height on the screen
+    SHEET = (290, 257, 572, 262)
 
     def middle_tsv():
         pc.pin()
@@ -128,7 +131,9 @@ def deeds_checks(w):
             if len(cells) >= 12 and cells[11].strip():
                 left, top, w_, h_ = (int(c) for c in cells[6:10])
                 words.append((x + (left + w_ // 2) // 2, y + (top + h_ // 2) // 2 - pc.dy, cells[11].strip()))
-        return words
+        x, y, width, height = SHEET
+        return words + [(x + left + w_ // 2, y + top + h_ // 2, word)
+                        for *_, row in pc.read_twice((x, y + pc.dy, width, height)) for left, top, w_, h_, word in row]
 
     def screen_text():
         return " ".join(word for _, _, word in middle_tsv())
@@ -138,10 +143,8 @@ def deeds_checks(w):
         return next(((x, y) for x, y, found in middle_tsv() if found.strip("|()") == word), None)
 
     def password_open():
-        # (Read in its own place: with the page around it, the reader took the whole box for a picture on 23 Dec.)
         text = screen_text()
-        return "Confirm your password" in text or "password to delete your listening history" in text \
-            or bool(pc.seen_in((290, 281 + pc.dy, 572, 214), "Confirm your password"))
+        return "Confirm your password" in text or "password to delete your listening history" in text
 
     def on_account(labels, what):
         """Settings (Ctrl+,), its Account section, and the first of `labels` found on it
