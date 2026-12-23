@@ -2,6 +2,8 @@
 
 use super::*;
 
+const UNREACHED: &str = "The Jam's server can't be reached. Check the link and your connection, then try again.";
+
 // ----- Coming in -----------------------------------------------------------------------------
 
 #[test]
@@ -98,6 +100,29 @@ fn one_press_of_join_is_one_socket_and_refused_it_can_be_pressed_again() {
     assert_eq!(app.sockets.len(), 3);
 }
 
+/// Nothing there answers: no such name, a refusal, or no internet here.
+#[test]
+fn a_server_never_reached_is_said_to_be_so_and_not_a_connection_lost() {
+    let mut app = App::new();
+    app.join("Sam");
+    app.closed();
+    let door = app.shown().door;
+    assert_eq!((app.stage(), door.link_wrong, door.name_wrong), (Stage::Door, None, None));
+    assert_eq!(door.wrong.as_deref(), Some(UNREACHED));
+    assert_eq!((door.link.as_str(), door.name.as_str(), door.browser), (LINK, "Sam", None));
+    app.pass(60_000);
+    assert_eq!(app.sockets.len(), 1, "it is for the person to press again");
+    app.join("Sam");
+    assert_eq!((app.sockets.len(), app.shown().door.wrong), (2, None));
+    app.welcomed(welcome("p1", "Sam"));
+    app.view(view(1));
+    // With a place held it is a line lost, as any other.
+    app.closed();
+    app.next_line(2_000);
+    app.closed();
+    assert!(app.is_away());
+}
+
 #[test]
 fn an_opening_that_gave_way_is_tried_again_and_then_may_be_pressed_again() {
     fn gave_way(app: &mut App) {
@@ -134,14 +159,14 @@ fn an_opening_that_gave_way_is_tried_again_and_then_may_be_pressed_again() {
 
 #[test]
 fn a_line_that_opens_and_says_nothing_is_not_waited_for() {
-    for opens in [false, true] {
+    for (opens, words) in [(false, UNREACHED), (true, "The connection was lost. Join again.")] {
         let mut app = App::new();
         app.join("Sam");
         if opens {
             app.opened();
         }
         app.pass(15_000);
-        assert_eq!((app.stage(), app.shown().door.wrong.as_deref()), (Stage::Door, Some("The connection was lost. Join again.")));
+        assert_eq!((app.stage(), app.shown().door.wrong.as_deref()), (Stage::Door, Some(words)));
         assert_eq!((app.sockets.len(), app.line().closes), (1, 1));
     }
 }
@@ -178,7 +203,10 @@ fn each_status_at_the_door_has_its_words_and_with_a_place_held_each_is_a_line_lo
         (403, None, Some("This Jam can't be joined from the app."), true),
         (200, None, Some("The connection was lost. Join again."), false),
         (302, None, Some("The connection was lost. Join again."), false),
-        (502, None, Some("The connection was lost. Join again."), false),
+        (500, None, Some("The connection was lost. Join again."), false),
+        // What stands before the Jam's server answers, and that server does not.
+        (502, None, Some(UNREACHED), false),
+        (504, None, Some(UNREACHED), false),
     ] {
         let mut app = App::new();
         app.join("Sam");
