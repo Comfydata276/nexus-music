@@ -519,17 +519,24 @@ def deeds_checks(w):
             return found
 
         def recently_played(titles):
-            """Recently played opened, and which of `titles` it shows. None of them is an answer only
-            from a reading that has the panel's own heading in it."""
-            tab = until(lambda: pc.words("Recently played", box=PANEL), 8, 0.5)
-            if not tab:
-                raise NotRun("Recently played's tab was not read, so nothing can be said of what it shows")
-            pc.click(tab, "Recently played")
-            time.sleep(1)
-            lines = until(lambda: (read := pc.ocr()) and pc.words("Recently played", box=PANEL, lines=read) and read, 8, 0.5)
-            if not lines:
-                raise NotRun("Recently played was not read once it was open")
-            return [title for title in titles if pc.words(title, box=PANEL, lines=lines)]
+            """Recently played opened, and which of `titles` it shows. None of them is an answer only where
+            the app itself says that it is empty (`ui/chrome.slint`), and the Queue is not taken for it: a
+            press can be lost, and the two tabs' names are there whichever is open. (Its words are faint: the
+            panel's reader sees them, `words` never does.)"""
+            empty, queue = "Songs you play show up here", ("Now playing", "Next from", "Nothing is playing")
+            place = (839, 66 + pc.dy, 308, 614)
+            end, read = time.monotonic() + 12, []
+            while time.monotonic() < end:
+                tab = until(lambda: pc.words("Recently played", box=PANEL), 8, 0.5)
+                if not tab:
+                    raise NotRun("Recently played's tab was not read, so nothing can be said of what it shows")
+                pc.click(tab, "Recently played")
+                time.sleep(1)
+                read = pc.seen_in(place, *titles, empty, *queue)
+                shown = [title for title in titles if title in read]
+                if not any(words in read for words in queue) and (shown or empty in read):
+                    return shown
+            raise NotRun(f"Recently played would not open, or was not read: of its words and the Queue's, {read or 'none'}")
 
         # A notice that came after the sign-in's (a carried-over profile's start is longer) is
         # answered first: while it is open the window takes no shortcuts.
