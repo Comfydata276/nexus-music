@@ -4885,8 +4885,8 @@ mod tests {
     }
 
     /// A song tapped on the phone with this PC the host (`play_this`), or the phone's queue
-    /// handed over to it (`adopt`, the phone the host).
-    fn sent_from_the_phone(ctl: &Rc<Controller>, what: &str, songs: &[&str], index: usize, settled: &dyn Fn()) {
+    /// handed over to it (`adopt`, the phone the host). What the phone is answered.
+    fn sent_from_the_phone(ctl: &Rc<Controller>, what: &str, songs: &[&str], index: usize, settled: &dyn Fn()) -> serde_json::Value {
         use nexus_core::nexus::line;
         let rig = C50Window::named(ctl, true, "Pocket");
         TEST_LINE_PEER.set(Some(rig.peer));
@@ -4901,13 +4901,19 @@ mod tests {
             LiveEffect::Send { peer, .. } => serde_json::from_slice::<serde_json::Value>(peer.payload.bytes()).ok(),
             _ => None,
         }).expect("this PC's state");
-        let effects = phone_asks(&rig, 2, serde_json::json!({
+        let ask = serde_json::json!({
             "t": "do", "do": what, "speaks": speaks, "at": state["at"], "queue_number": state["queue_number"],
             "with": {"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening"},
-        }));
+        });
+        let effects = phone_asks(&rig, 2, ask.clone());
         assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Work { .. })), "{what} was not taken: {effects:?}");
         ctl.link_effects(effects);
         settled();
+        // The same ask heard twice is answered from what was kept: the answer it was given.
+        phone_asks(&rig, 2, ask).into_iter().find_map(|effect| match effect {
+            LiveEffect::Send { peer, .. } => serde_json::from_slice(peer.payload.bytes()).ok(),
+            _ => None,
+        }).expect("the answer to the phone")
     }
 
     /// "Play here" on this PC, the phone the host with `songs`.
@@ -4943,8 +4949,21 @@ mod tests {
         settled();
     }
 
-    fn sent(ctl: &Rc<Controller>, how: &str, songs: &[&str], index: usize, settled: &dyn Fn()) {
-        if how == "Play here" { played_here(ctl, songs, settled) } else { sent_from_the_phone(ctl, how, songs, index, settled) }
+    /// The words here for "Play here", nothing where it loaded; else what the phone is told.
+    fn sent(ctl: &Rc<Controller>, how: &str, songs: &[&str], index: usize, settled: &dyn Fn()) -> String {
+        if how == "Play here" {
+            let toast = ctl.ui.global::<ui::Toast>();
+            toast.set_visible(false);
+            played_here(ctl, songs, settled);
+            return if toast.get_visible() { toast.get_text().into() } else { String::new() };
+        }
+        let answer = sent_from_the_phone(ctl, how, songs, index, settled);
+        answer["refused"].as_str().map_or_else(|| { assert_eq!(answer["done"], true, "{answer}"); String::new() }, str::to_owned)
+    }
+
+    /// What is said where the song to start with can't be had: words both apps have already.
+    fn not_loaded(how: &str) -> String {
+        if how == "Play here" { words::could_not_load_here("Pocket", Here::Pc) } else { "cannot".into() }
     }
 
     /// X16: a song the server has and this PC's copy does not have yet plays all the same, in
@@ -4954,7 +4973,7 @@ mod tests {
         with_lookup_window(events, &missing, |ctl, settled| {
             let index = if how == "Play here" { 0 } else { 1 };
             let songs: &[&str] = if index == 0 { &["two", "three"] } else { &["one", "two", "three"] };
-            sent(ctl, how, songs, index, settled);
+            assert_eq!(sent(ctl, how, songs, index, settled), "", "{how}");
             assert_eq!(queue_ids(ctl), (songs.iter().map(|id| (*id).to_owned()).collect(), index), "{how}");
             assert_eq!(ctl.playback.borrow().current().unwrap().title, "Server two", "{how}");
         });
@@ -4964,7 +4983,7 @@ mod tests {
     fn songs_all_in_the_copy_ask_for_nothing(events: &crate::controller::test_loop::Loop, how: &str) {
         let missing = Missing::new(&["one", "two"], &["one", "two"]);
         with_lookup_window(events, &missing, |ctl, settled| {
-            sent(ctl, how, &["one", "two"], 0, settled);
+            assert_eq!(sent(ctl, how, &["one", "two"], 0, settled), "", "{how}");
             assert_eq!(queue_ids(ctl), (vec!["one".into(), "two".into()], 0), "{how}");
         });
         assert_eq!(missing.asked(), Vec::<String>::new(), "{how}");
@@ -4973,21 +4992,41 @@ mod tests {
     fn songs_nobody_has_are_refused(events: &crate::controller::test_loop::Loop, how: &str) {
         let missing = Missing::new(&["one"], &["one"]);
         with_lookup_window(events, &missing, |ctl, settled| {
-            sent(ctl, how, &["gone", "lost"], 0, settled);
+            assert_ne!(sent(ctl, how, &["gone", "lost"], 0, settled), "", "{how}");
             assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}");
         });
     }
 
-    /// More missing than are asked for one by one (no copy at all): as before, and no request.
-    fn too_many_missing_are_not_asked_for(events: &crate::controller::test_loop::Loop, how: &str) {
+    /// The song tapped is nowhere to be had, and this PC has others of its list: none of them
+    /// starts in its place, and it is refused, never "done".
+    fn a_tapped_song_nobody_has_is_refused(events: &crate::controller::test_loop::Loop, how: &str) {
+        let missing = Missing::new(&["one", "three"], &["one", "three"]);
+        with_lookup_window(events, &missing, |ctl, settled| {
+            let index = if how == "Play here" { 0 } else { 1 };
+            let songs: &[&str] = if index == 0 { &["gone", "three"] } else { &["one", "gone", "three"] };
+            let said = sent(ctl, how, songs, index, settled);
+            assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}: something else started");
+            assert_eq!(said, not_loaded(how), "{how}");
+        });
+        assert_eq!(missing.asked(), ["gone"], "{how}");
+    }
+
+    /// More missing than are asked for one by one (no copy at all): the tapped song starts, with
+    /// as many of those after it as the limit lets in, then of those before it.
+    fn with_too_many_missing_the_tapped_song_starts(events: &crate::controller::test_loop::Loop, how: &str) {
         let ids: Vec<String> = (0..150).map(|n| format!("s{n}")).collect();
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let missing = Missing::new(&[], &ids);
         with_lookup_window(events, &missing, |ctl, settled| {
-            sent(ctl, how, &ids, 0, settled);
-            assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}");
+            let index = if how == "Play here" { 0 } else { 120 };
+            assert_eq!(sent(ctl, how, &ids, index, settled), "", "{how}");
+            let (queue, cursor) = queue_ids(ctl);
+            assert_eq!(queue[cursor], ids[index], "{how}");
+            let wanted: Vec<&str> = if index == 0 { ids[..100].to_vec() } else { [&ids[..70], &ids[120..]].concat() };
+            assert_eq!(queue, wanted, "{how}");
+            assert_eq!(missing.asked.lock().unwrap()[0], ids[index], "{how}: the tapped song is asked for first");
         });
-        assert_eq!(missing.asked(), Vec::<String>::new(), "{how}");
+        assert_eq!(missing.asked().len(), 100, "{how}");
     }
 
     /// A server that doesn't answer: what the copy has plays, inside the 10 s "Play here" has.
@@ -4995,8 +5034,15 @@ mod tests {
         let missing = Missing::new(&["one"], &[]);
         with_lookup_window(events, &missing, |ctl, settled| {
             let began = std::time::Instant::now();
-            sent(ctl, how, &["one", "never"], 0, settled);
+            assert_eq!(sent(ctl, how, &["one", "never"], 0, settled), "", "{how}");
             assert_eq!(queue_ids(ctl), (vec!["one".into()], 0), "{how}");
+            assert!(began.elapsed() < std::time::Duration::from_secs(8), "{how}: {:?}", began.elapsed());
+        });
+        with_lookup_window(events, &missing, |ctl, settled| {
+            let began = std::time::Instant::now();
+            let said = sent(ctl, how, &["never", "one"], 0, settled);
+            assert_eq!(queue_ids(ctl), (vec!["before".into()], 0), "{how}: something else started");
+            assert_eq!(said, not_loaded(how), "{how}");
             assert!(began.elapsed() < std::time::Duration::from_secs(8), "{how}: {:?}", began.elapsed());
         });
     }
@@ -5025,9 +5071,15 @@ mod tests {
     }
 
     #[test]
-    fn x16_a_list_with_too_many_missing_is_refused_as_before_and_asks_for_none() {
+    fn x16_a_tapped_song_nobody_has_is_refused_and_no_other_starts() {
         let events = crate::controller::test_loop::take();
-        for how in ["play_this", "adopt", "Play here"] { too_many_missing_are_not_asked_for(&events, how); }
+        for how in ["play_this", "adopt", "Play here"] { a_tapped_song_nobody_has_is_refused(&events, how); }
+    }
+
+    #[test]
+    fn x16_with_more_missing_than_are_asked_for_the_tapped_song_starts() {
+        let events = crate::controller::test_loop::take();
+        for how in ["play_this", "adopt", "Play here"] { with_too_many_missing_the_tapped_song_starts(&events, how); }
     }
 
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
