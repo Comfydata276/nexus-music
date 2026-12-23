@@ -1806,6 +1806,59 @@ async def the_host_changes_song(h):
 
 
 @scene
+async def a_browsers_page_follows_the_host(h):
+    """The browser guest's own page, by its words and their times: a pause at the host and its end are there at once, twice;
+    and at the end of the host's queue "Paused" comes when a song on its way would have had its three seconds."""
+    pc = h.pc
+    await asyncio.to_thread(pc.open_album, "Glasswork")
+    pc.play_row("Glass Meadow")
+    await h.sounds(pc, "Glass Meadow")
+    link = await h.starts(pc)
+    pc.key("Escape")
+    seen, wrong = h.figures.setdefault("a browser's page", {}), []
+    async with phones(h, link, ["Jo"], allowed=("violates", "Content Security", "eval")) as (jo,):
+        await jo.shown("Glass Meadow")
+        await jo.page.evaluate("""() => { window.said = []; const [heard, told] = ["heard", "told"].map(id => document.getElementById(id));
+            const look = () => { const now = [heard.textContent, told.textContent], was = window.said.at(-1);
+                if (!was || was[1] !== now[0] || was[2] !== now[1]) window.said.push([Date.now(), ...now]); };
+            look(); new MutationObserver(look).observe(document.getElementById("playing"), {childList: true, characterData: true, subtree: true}); }""")
+
+        async def after(began, words, title, seconds):
+            """When the page said this of that song, in ms from `began`; None if it never did."""
+            def there(said):
+                return next((round(ms - began) for ms, heard, told in said if ms >= began and heard == words and told.startswith(title)), None)
+            end = time.monotonic() + seconds
+            while (ms := there(await jo.page.evaluate("window.said"))) is None and time.monotonic() < end:
+                await asyncio.sleep(0.2)
+            return ms
+        await asyncio.sleep(3)
+        for words, what in (("Paused", "a pause at the host"), ("Now playing", "its end")) * 2:
+            began = time.time() * 1000
+            pc.key("space", what)
+            ms = await after(began, words, "Glass Meadow", 6)
+            seen.setdefault(what + ", ms after the key", []).append(ms)
+            if ms is None or ms > 1500:
+                wrong.append(f"{what} on the page after {ms} ms")
+            await asyncio.sleep(4)
+        await jo.look("s1-page-playing")
+        began = time.time() * 1000
+        pc.nearly_over("Glass Meadow")
+        changed = await after(began, "Now playing", "Glass Harbour", 30)
+        assert changed is not None, f"the queue did not end: {await jo.page.evaluate('window.said')}"
+        paused = await after(began, "Paused", "Glass Harbour", 8)
+        late = seen["Paused after the first song is back, at the end of the queue, ms"] = paused and paused - changed
+        assert not pc.sounding(1), "NOT PROVED: the host plays on"
+        await jo.look("s1-page-end-of-the-queue")
+        if late is None or not 2_500 <= late <= 4_000:
+            wrong.append(f"Paused {late} ms after the end of the queue")
+        seen["all it said"] = [[round(ms - began), *rest] for ms, *rest in await jo.page.evaluate("window.said")]
+    jam_open(h, pc)
+    h.ends(pc)
+    assert not wrong, f"{'; '.join(wrong)}. {seen}"
+    return f"{seen}"
+
+
+@scene
 async def pressed_while_a_song_loads(h):
     """The host's next song is kept back by the music server: the host pauses it meanwhile, and then a guest does. It stays
     paused both times when it has come, the guest's button is ▶ within its few seconds, and one press then plays it."""

@@ -104,6 +104,20 @@ fn kept_id(state: &Path) -> String {
     std::fs::read_to_string(state.join("id")).unwrap().trim_end().to_string()
 }
 
+/// A switch whose value is not text at all is no "not given": it stops, as any other wrong word does.
+#[test]
+#[cfg(unix)]
+fn a_switch_that_is_not_text_is_named_and_it_stops() {
+    use std::os::unix::ffi::OsStrExt;
+    let folders = Folders::new("not-text");
+    let settings = settings_for(&folders, "127.0.0.1:9".parse().unwrap());
+    for name in ["NEXUS_LINKING", "NEXUS_JAMS", "NEXUS_JAMS_APP"] {
+        let output = command(&borrowed(&settings), &["health"]).env(name, std::ffi::OsStr::from_bytes(b"on\xff")).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.code() == Some(2) && said.starts_with(&format!("{name} is wrong")), "{name}: {:?}, {said}", output.status);
+    }
+}
+
 #[test]
 fn a_missing_or_wrong_setting_is_named_and_it_stops() {
     let folders = Folders::new("settings");
