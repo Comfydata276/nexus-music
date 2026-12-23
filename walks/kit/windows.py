@@ -403,13 +403,15 @@ class Windows:
                 found.append((int(item["left"]) + x0, int(item["top"]) + y0, int(item["width"]), int(item["height"]), word))
         return self.rows(found)
 
-    def read_twice(self, place):
+    def read_twice(self, place, must=False):
         """The words in `place` (left, top, width, height on the screen), row by row: [(text, x, y, words)], read at
-        twice the size and in two ways: its scattered words, and as one page, which alone sees a main button's."""
+        twice the size and in two ways: its scattered words, and as one page, which alone sees a main button's. A
+        check that something is *not* there asks with `must`: a window that gave no picture is then an error, not an absence."""
         left, top, width, height = place
         rows = {}
         image = self.cmd("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", "+repage", "-colorspace", "Gray",
                          "-negate", "-resize", "200%", "png:-", check=False).stdout
+        assert image or not must, "the window could not be read at all"
         for way in ("11", "6"):
             said = subprocess.run(["tesseract", "stdin", "stdout", "--psm", way, "tsv"], input=image, capture_output=True).stdout.decode()
             for word in csv.DictReader(io.StringIO(said), delimiter="\t"):

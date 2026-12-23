@@ -1161,6 +1161,23 @@ async def asked(guest, text):
     return await until(f"an answer to {text!r}", answered, 12)
 
 
+def start_page(copy):
+    """What is read of the Jam panel's start page, in its place."""
+    rows = [row[0].casefold().replace(" ", "") for row in copy.read_twice(copy.panel_at(), must=True)]
+    return [words for words in ("Friends open a link", "Before you start", "Start a Jam", "Past Jams") if any(words.casefold().replace(" ", "") in row for row in rows)]
+
+
+def still_open(copy, seconds=3):
+    """What is still read of the start page: nothing, once two readings one after the other have none of it."""
+    end, none = time.monotonic() + seconds, 0
+    while True:
+        found = start_page(copy)
+        none = 0 if found else none + 1
+        if none == 2 or found and time.monotonic() > end:
+            return found
+        time.sleep(0.5)
+
+
 def jam_open(h, copy):
     """The Jam panel open, whichever pane it is on (h.opens reads two words only, and a misreading
     closes the panel it meant to open: its side bar entry is a toggle)."""
@@ -2002,7 +2019,7 @@ async def the_panel_by_keys(h):
     """The panel by the keyboard alone: Tab after Tab from its opening, before a Jam and with one on, at both sizes;
     Enter on what has the keys, and Escape. Pictures at each step, to be judged by eye (where the keys are is not read)."""
     pc = h.pc
-    said = {}
+    said, left_open = {}, {}
     for size in ((1143, 746), (820, 560)):
         # (At 820x560 the side bar scrolls and "Jam" is below its fold: open the panel first, then shrink.)
         pc.resize(1143, 746)
@@ -2013,9 +2030,13 @@ async def the_panel_by_keys(h):
             pc.key("Tab")
             time.sleep(0.4)
             h.picture(pc, f"80-before-tab-{step}")
+        assert start_page(pc), f"the panel is not read at {size[0]}, so its closing could not be either"
         pc.key("Escape")
         time.sleep(0.6)
-        said[f"{size[0]}: Escape closes it"] = not any(w in " ".join(r[0] for r in pc.panel()).casefold() for w in ("before you start", "copy link"))
+        left_open[size[0]] = still_open(pc)
+        said[f"{size[0]}: Escape closes it"] = not left_open[size[0]]
+    h.figures["by keys"] = said
+    assert all(said.values()), f"Escape left the Jam panel open, still read by width: {left_open}"
     pc.resize(1143, 746)
     await asyncio.to_thread(pc.play_album, "Long Hours")
     link = await h.starts(pc)
@@ -2026,7 +2047,6 @@ async def the_panel_by_keys(h):
         pc.key("Tab")
         time.sleep(0.4)
         h.picture(pc, f"81-on-tab-{step}")
-    h.figures["by keys"] = said
     jam_open(h, pc)
     h.ends(pc)
     return json.dumps(said) + "; the pictures 80-* and 81-* show where the keys went"
