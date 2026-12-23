@@ -67,6 +67,19 @@ class PanelByKeys(Check):
         pc.keyed = lambda keys: (keyed(keys), keys == "Escape" and setattr(pc, "blind_till", self.now + 5))
         self.fails(lambda: self.walk(pc), "could not be read")
 
+    def test_a_panel_gone_before_the_escape_proves_nothing(self):
+        pc = JamApp(self, self.folder)
+        keyed = pc.keyed
+        pc.keyed = lambda keys: setattr(pc, "pane", None) if keys == "Tab" else keyed(keys)
+        self.fails(lambda: self.walk(pc), "not read at 1143")
+
+    def test_one_reading_that_misses_the_panel_is_not_its_closing(self):
+        pc = JamApp(self, self.folder, escape=False)
+        read, keyed, missed = pc.read_twice, pc.keyed, []
+        pc.keyed = lambda keys: (keyed(keys), keys == "Escape" and missed.append(1))
+        pc.read_twice = lambda place, must=False: [] if missed and missed.pop() else read(place, must)
+        self.fails(lambda: self.walk(pc), "Escape", "1143")
+
     def test_an_escape_that_closes_it_passes(self):
         self.assertEqual(self.walk(JamApp(self, self.folder)), {"1143: Escape closes it": True, "820: Escape closes it": True})
 
@@ -107,6 +120,10 @@ class ByALetter(Check):
         said = str(self.seen())
         self.assertIn("ctrl+j", said)
         self.assertNotIn("shift", said)
+
+    def test_one_that_stays_is_said_once_of_the_letter_that_opened_it(self):
+        self.opens = {"ctrl+j"}
+        self.assertEqual([one.split(":")[0] for one in self.seen()], ["after ctrl+j"])
 
     def test_a_window_that_cannot_be_read_is_not_one_without_a_jam(self):
         self.capture = b""
@@ -310,6 +327,10 @@ class NamedByItsTone(Check):
             for piece in (2880, 5760, 8640):
                 self.assertEqual(self.heard([song["hertz"]], piece).song(), song["title"], piece)
 
+    def test_a_tone_is_measured_to_a_tenth_of_a_hertz(self):
+        for hertz in (220, 440, 988):
+            self.assertLess(max(abs(one[3] - hertz) for one in self.heard([hertz], shift=0.3).samples), 0.1)
+
     def test_a_change_of_song_names_neither_nor_a_third(self):
         sound = self.heard([494, 311], pieces=5)
         self.assertEqual(sound.song(), None)
@@ -416,6 +437,7 @@ class HistoryApp(App):
 
     def __init__(self, test, folder, wrong=""):
         super().__init__(test, folder)
+        self.started = False
         self.wrong, self.tab, self.page, self.asks, self.song_on, self.since, self.next_up, self.logged = wrong, "Queue", "Home", "", None, 0, [], True
         self.config = self.home / "profile" / "config"
         self.config.mkdir(parents=True)
@@ -460,7 +482,6 @@ class HistoryApp(App):
                     self.log.unlink(missing_ok=True)
 
     def pressed(self, x, y):
-        self.asks = ""
         if (x, y) == (989, 93):
             self.tab = "Recently played"
         elif self.page == "Settings" and abs(x - 735) < 50 and abs(y - 466) < 20:
@@ -470,7 +491,7 @@ class HistoryApp(App):
         pass
 
     def start(self, say=print, keep_home=False):
-        self.tab, self.page, self.asks = "Queue", "Home", ""
+        self.tab, self.page, self.asks, self.started = "Queue", "Home", "", True
 
     # -- what it shows ----
     def drawn(self):
@@ -480,7 +501,10 @@ class HistoryApp(App):
         if self.song_on:
             lines.append((self.song_on, 114, 715, "plain"))
         if self.tab == "Recently played" and self.wrong != "titles unread":
-            lines += [(one["song"]["title"], 950, 140 + 64 * n, "plain") for n, one in enumerate(json.loads(self.recent.read_text())) if one["song"]["title"] != self.song_on]
+            titles = [one["song"]["title"] for one in json.loads(self.recent.read_text())]
+            if self.wrong == "still shown" and "deleted" in self.asks or self.wrong == "shown after a start" and self.started:
+                titles = ["Hour One", "Hour Two"]
+            lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles) if title != self.song_on]
         if self.page == "Settings":
             lines += [("Settings", 340, 100, "plain"), ("Delete history…", 735, 466, "plain")]
         return lines
@@ -518,6 +542,12 @@ class DeletedInHand(Check):
 
     def test_a_play_log_that_is_kept_fails_it(self):
         self.fails_as(deeds.Fail, "keeps the log", "id of Hour Three", "plays-1-aa.log")
+
+    def test_a_panel_that_goes_on_showing_them_fails_it(self):
+        self.fails_as(deeds.Fail, "still shown", "at once", "Hour Two")
+
+    def test_and_one_that_shows_them_again_after_a_start(self):
+        self.fails_as(deeds.Fail, "shown after a start", "panel shows old", "Hour Two")
 
     def test_with_nothing_ever_in_the_play_log_it_is_not_run(self):
         self.fails_as(deeds.NotRun, "logs nothing", "play log")
