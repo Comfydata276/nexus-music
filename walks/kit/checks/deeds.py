@@ -205,8 +205,12 @@ def deeds_checks(w):
 
     def open_delete():
         """Settings (Ctrl+,), its Account section, Delete history…, then the password typed."""
-        # The label ends in "…", which the reading keeps on the word (or reads as "...").
-        button = on_account(("Delete history…", "Delete history...", "Delete history"), "Delete history")
+        # The label ends in "…", which the reading keeps on the word (or reads as "..."). Dark on red, as
+        # it was on 23 Dec 2026, it is not read at all: then it is at the end of its row, 390 px from the
+        # row's heading (with the queue beside the page). The question that opens says that it was pressed.
+        button = on_account(("Delete history…", "Delete history...", "Delete history", "Listening history"), "Delete history")
+        if button[0] < 500:
+            button = (button[0] + 390, button[1])
         pc.click(button, "Delete history…")
         # First "Delete your listening history?" with its own Delete history, then the password.
         # ("history?": the "?" stays on the word.) Read whole, or in the middle at twice the size
