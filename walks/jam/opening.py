@@ -46,9 +46,10 @@ async def host_of(rig, account):
 async def served(rig, host, page, policy):
     """The page to the byte, and its policy; and every other header, for one server to be compared with another."""
     status, headers, body = await rig.front.ask("GET", "/jam/" + host.link.rsplit("/", 1)[1])
-    said = {name.lower(): value for name, value in (headers.items() if isinstance(headers, dict) else headers)}
+    said = dict(headers)
     assert status == 200 and body.decode() == page, f"HTTP {status}, {len(body)} bytes where {len(page.encode())} were awaited"
-    assert said.pop("content-security-policy").startswith(f"default-src 'none'; script-src {policy[0]}; style-src {policy[1]}; connect-src wss://")
+    [given] = said.pop("content-security-policy")
+    assert given.startswith(f"default-src 'none'; script-src {policy[0]}; style-src {policy[1]}; connect-src wss://")
     return {name: value for name, value in said.items() if name not in ("content-length", "date")}
 
 
@@ -131,9 +132,12 @@ async def offered(rig, account, browser, said, shots):
         assert page.url == host.link and await page.get_by_label("Your name").input_value() == "Sam", "the press took the page or the name away"
         if shots:
             await page.screenshot(path=f"{shots}/pressed-{size[0]}.png", full_page=True)
-        # Where Chrome goes when no app answers.
-        await page.goto(host.link + "#here")
-        await page.reload()
+        # (Chromium on a computer now asks whether to open some program, for any address it doesn't know, and
+        # lets nothing through to the page till then. A phone's has no such question.)
+        await page.context.close()
+        # Where Chrome on a phone goes when no app answers.
+        page = await phone(browser, host.link + "#here", said, size=size, scheme=scheme)
+        app = page.get_by_role("link", name="Open in Nexus Music")
         await page.get_by_text(LINE).wait_for()
         await joins(page, "Sam")
         assert not await app.is_visible() and not await page.get_by_text(LINE).is_visible(), "still offered in the Jam"
@@ -173,7 +177,8 @@ async def main():
     try:
         rig.up()
         await ready(rig)
-        _, accounts = await rig.accounts(1)
+        # One for every host: a Jam stays a while after its host has gone.
+        accounts = iter((await rig.accounts(5))[1])
         async with async_playwright() as play:
             browser = await play.chromium.launch(executable_path=asked.chromium, args=[
                 f"--host-resolver-rules=MAP {rig.front.host} 127.0.0.1, EXCLUDE localhost", "--no-sandbox"])
@@ -183,7 +188,7 @@ async def main():
                     rig.offers_app = setting
                     rig.backend_up()
                     await ready(rig)
-                host = await host_of(rig, accounts[0])
+                host = await host_of(rig, next(accounts))
                 if setting == "on":
                     marker = '<p id="kept"'
                     page, plain = page.replace(marker, tree("open.html") + marker, 1), (digests(door, "SCRIPT", "OPEN_SCRIPT"), digests(door, "STYLE", "OPEN_STYLE"))
@@ -192,7 +197,7 @@ async def main():
                 host.close()
                 passed(f"NEXUS_JAMS_APP {setting or 'not given'}: the page to the byte, its policy, and no other header changed")
                 if setting is None:
-                    wrong = await between_songs(rig, accounts[0], browser, said, asked.shots)
+                    wrong = await between_songs(rig, next(accounts), browser, said, asked.shots)
                     if asked.today:
                         assert {"a change of song", "a slow change of song"} <= set(wrong), f"NOT PROVED: today's page is right already: {wrong}"
                         passed("today's page says Paused between two songs")
@@ -200,7 +205,7 @@ async def main():
                         assert not wrong, f"wrong: {wrong}"
                         passed("a browser guest is not told Paused between two songs; at the end of the queue after 3 s; a pause at once")
             if not asked.today:
-                await offered(rig, accounts[0], browser, said, asked.shots)
+                await offered(rig, next(accounts), browser, said, asked.shots)
                 passed("offered at both sizes; the press takes nothing away; the way in here is as it was; nothing for an iPhone")
             await browser.close()
         strange = [line for line in said if "WebSocket connection" not in line]
