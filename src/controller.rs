@@ -5590,7 +5590,7 @@ impl Controller {
 
     // ---- callbacks from the interface ----------------------------------------------------------
 
-    fn wire(self: &Rc<Self>) {
+    pub(crate) fn wire(self: &Rc<Self>) {
         let app = self.ui.global::<ui::App>();
         // (Signing in and out are the Nexus server's component's: it sets `sign-in` and
         // `sign-out`, and calls `signed_in_with` and `sign_out` here.)

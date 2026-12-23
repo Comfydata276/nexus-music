@@ -241,7 +241,7 @@ pub(crate) mod tests {
             self.settle();
         }
 
-        pub(super) fn picture(&self, name: &str) {
+        pub(crate) fn picture(&self, name: &str) {
             let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") else { return };
             self.settle();
             let picture = self.ctl.ui.window().take_snapshot().unwrap();
