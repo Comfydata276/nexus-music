@@ -3,7 +3,8 @@
 **second server** that has no Jams, joins by the link; a guest's page in a real browser is there too.
 
     walks/jam/joining.py --windows <portable exe, --one-host --jam-guest> [--image <backend image>]
-        [--only <scene>,…] [--shots <folder>] --chromium <binary> [--second-jams] [--keep] | --down
+        [--only <scene>,…] [--shots <folder>] --chromium <binary> [--second-jams]
+        [--keep | --keep-homes] | --down
 
 The joined copy finds every Nexus name at a relay of this walk's (127.0.0.7), so that its line to the
 Jam can be cut while its own server stays. Every person, song and address is made up."""
@@ -11,7 +12,6 @@ import argparse
 import asyncio
 import json
 import os
-import shutil
 import socket
 import struct
 import subprocess
@@ -25,6 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "kit")]
 import front  # noqa: E402
+import homes  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
 from config import Run  # noqa: E402
@@ -1574,6 +1575,12 @@ async def its_own_server_has_jams(h):
     return "joined from beside its own start page; while hosting no way in is offered, in the panel or in Connect"
 
 
+def homes_end(runs, places, keep=""):
+    """The host's home and the joining copy's (each of its own server's run), deleted or left: the line for the hand-in."""
+    return "; ".join(homes.end_of_walk([(what, run.homes)], run.slice, places, keep)
+                     for what, run in zip(("the host's PC", "the joining PC"), runs, strict=True))
+
+
 async def main():
     words = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     words.add_argument("--windows", type=Path)
@@ -1582,7 +1589,8 @@ async def main():
     words.add_argument("--shots", type=Path)
     words.add_argument("--chromium", default="")
     words.add_argument("--second-jams", action="store_true", help="the joining copy's own server offers Jams too: that scene alone")
-    words.add_argument("--keep", action="store_true")
+    words.add_argument("--keep", action="store_true", help="leave it all up (and --only again finds it so)")
+    words.add_argument("--keep-homes", action="store_true", help="stop it all, but leave the copies' homes for three days")
     words.add_argument("--down", action="store_true")
     asked = words.parse_args()
     name = os.environ.get("NEXUS_SLICE", "jam-w1")
@@ -1599,7 +1607,10 @@ async def main():
             copy.close()
         for one in (run, second):
             rig.down(one)
-            shutil.rmtree(one.homes, ignore_errors=True)
+        ends("kept (--keep-homes)" if asked.keep_homes else "")
+
+    def ends(keep):
+        print(homes_end((run, second), homes.Places(), keep), flush=True)
     if asked.down:
         down()
         return 0
@@ -1653,7 +1664,9 @@ async def main():
         print(json.dumps(house.figures))
         print(f"scenes: {rows.count(True)} passed, {rows.count(False)} failed")
     finally:
-        if not asked.keep:
+        if asked.keep:
+            ends("left running (--keep)")
+        else:
             down()
         house.relay.close()
     return 0 if rows and all(rows) else 1

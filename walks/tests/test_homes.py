@@ -7,10 +7,12 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-sys.path[:0] = [str(Path(__file__).resolve().parent)]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / "jam")]
 from house import DAY, House, homes  # noqa: E402
+import joining  # noqa: E402
 
 
 class Sweep(House):
@@ -285,6 +287,16 @@ class EndOfWalk(House):
         self.assertFalse(pc.exists() or phone.exists())
         self.assertTrue((pc.parents[1] / "runs" / "20261220-101010" / "report.md").exists())
         self.assertTrue((self.p.main / "sdk" / "system-images" / "system.img").exists())
+
+    def test_a_walk_of_two_servers_ends_both_its_homes(self):
+        """jam/joining.py: the host's copy and the joining one are of two runs, each with its own slice's label."""
+        def runs():
+            return [SimpleNamespace(slice=name, homes=self.pc("nexus-walk-joining-a", name)) for name in ("a", "a-b")]
+        kept = runs()
+        self.assertEqual(joining.homes_end(kept, self.p, "kept (--keep-homes)").count("homes LEFT: "), 2)
+        self.assertTrue(all((run.homes / homes.LABEL).exists() for run in kept))
+        self.assertEqual(joining.homes_end(kept, self.p), "homes deleted: the host's PC; homes deleted: the joining PC")
+        self.assertFalse(any(run.homes.exists() for run in kept))
 
     def test_kept(self):
         pc, phone = self.pc(), self.phone()
