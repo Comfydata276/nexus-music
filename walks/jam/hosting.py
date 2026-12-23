@@ -80,11 +80,11 @@ class Copy(Windows):
         wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then)
         return any(wanted in row[0].casefold().replace(" ", "") for row in self.panel())
 
-    def find(self, text, nth=0, box=None):
+    def find(self, text, nth=0, box=None, rows=None):
         """Where these words stand in the panel (or in `box`, a part of it from its left edge)."""
         left = self.panel_at()[0]
         places = []
-        for _, _, y, words in (self.panel(box) if box else self.panel()):
+        for _, _, y, words in rows if rows is not None else self.panel(box):
             said = [w[4].casefold().strip(".,:()[]|") for w in words]
             wanted = text.casefold().replace(" ", "")   # (the reader loses a space now and then, and a tab's count is close to its word)
             for at in range(len(said)):
@@ -2829,18 +2829,21 @@ async def another_program_and_back(h):
     rig.edit_account(h.run, "INSERT OR IGNORE INTO listening_events (account, device, event_id, at_ms, is_start, line, raw_event, received_ms) "
                      "SELECT number, 99, json_extract(value, '$.id'), json_extract(value, '$.at_ms'), 1, value, NULL, json_extract(value, '$.at_ms') + 500 "
                      "FROM accounts, json_each(?) WHERE email = 'wren@example.org'", (json.dumps(events),))
-    def title_bar(standard):
-        """(Under Wine the window with the app's own title bar is not told that another program is in front: there the
-        old build passes this too. With Windows' title bar it is told, as on Windows.)"""
+    def told(bare):
+        """Wine's window takes a bare change of the focus for the front, as Alt+Tab gives it on Windows. (By itself it is
+        told that it lost the front, and that it has it again only by a press, which here is a choice left.)"""
         pc.close()
-        file = pc.profile() / "config" / "settings.json"
-        file.write_text(json.dumps({**json.loads(file.read_text()), "standard_title_bar": standard}))
+        with (pc.home / "wine" / "user.reg").open("a") as reg:
+            reg.write('\n[Software\\\\Wine\\\\X11 Driver] 1797770000\n"UseTakeFocus"="%s"\n' % ("N" if bare else "Y"))
         pc.start(keep_home=True)
         assert until_true(lambda: pc.words("Albums"), 60), "not in after the start"
-    await asyncio.to_thread(title_bar, True)
+    await asyncio.to_thread(told, True)
     try:
         pc.resize(820, 560)
         pc.ocr()   # (where its content stands)
+        ours = str(pc.window()[0])
+        pc.cmd("xdotool", "windowfocus", ours)
+        time.sleep(1)
         left, top = pc.PLACE
         pc.open_stats()
         time.sleep(2)
@@ -2864,7 +2867,6 @@ async def another_program_and_back(h):
         on_2024 = row()
         pc.key("Right")
         assert len({bare, on_2023, on_2024}) == 3 and row() == on_2023, "NOT PROVED: the mark does not go along the years by the arrows"
-        ours = str(pc.window()[0])
         pc.cmd("bash", "-c", "(xmessage -geometry 200x80+1000+700 other & echo $! > /tmp/other) > /dev/null 2>&1")
         try:
             other = wait_for(lambda: pc.cmd("xdotool", "search", "--name", "xmessage", check=False).stdout.split(), 8)
@@ -2873,9 +2875,12 @@ async def another_program_and_back(h):
             time.sleep(1)
             same(pc.cmd("xdotool", "getwindowfocus").stdout.split()[0], other[0], "the program in front")
             h.picture(pc, "f3-ring-while-away")
+            away = row()
             pc.cmd("xdotool", "windowfocus", ours)
             time.sleep(1)
             h.picture(pc, "f3-ring-after-another-program")
+            beside = lambda seen: [seen[at:at + 460 * 3] for at in range(0, len(seen), 536 * 3)]   # (all but 2023 itself)
+            assert beside(away) == beside(on_2023), "the row slid back while the other program was in front"
             assert row() == on_2023, "back from another program the mark on 2023 is gone, or elsewhere"
             pc.key("Left")
             assert row() == on_2024, "the arrow does not go on from 2023"
@@ -2883,7 +2888,7 @@ async def another_program_and_back(h):
         finally:
             pc.cmd("bash", "-c", "kill $(cat /tmp/other)", check=False)
     finally:
-        await asyncio.to_thread(title_bar, False)
+        await asyncio.to_thread(told, False)
     return "the mark on 2023 is there after another program was in front, and goes on from there"
 
 

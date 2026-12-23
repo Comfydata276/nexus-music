@@ -284,7 +284,9 @@ class Guest(Own):
 
     def has_keys(self, title):
         """Whether this row of the panel has the keyboard: the accent's line down its left edge."""
-        place = self.find(title)
+        # (The row with the keyboard shows its Remove as well: a long title is cut shorter there, at 820x560 within a word.)
+        rows, first = self.panel(), title.rfind(" ") + 2
+        place = next((place for end in range(len(title), first - 1 if first > 2 else len(title) - 1, -1) if (place := self.find(title[:end], rows=rows))), None)
         if not place:
             return False
         inside = 4 if self.size[0] >= 1100 else 25   # (the panel over the page is narrower)
@@ -1712,7 +1714,6 @@ async def tab_goes_everywhere(h):
         assert pc.sounding(1), "the host's music stopped"
     pc2.resize(1143, 746)
     h.figures["presses of Tab"] = took
-    assert not missing, "; ".join(missing)
     # The Jam ends while the keyboard is at the cover (which had it last, at 820x560): Space is this PC's own player's then.
     pc2.press("Queue")
     pc2.out_of_the_panel()
@@ -1725,6 +1726,7 @@ async def tab_goes_everywhere(h):
     await h.sounds(pc2, "Glass Harbour")
     pc2.key("space", "pause its own")
     h.silent(pc2, "paused by the same key")
+    assert not missing, "; ".join(missing)
     return f"presses of Tab: {took}; the wheel and a drag as before; the cover opens Now Playing and closes it; ended there, Space plays its own music"
 
 
