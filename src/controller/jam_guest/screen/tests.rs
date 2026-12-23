@@ -799,6 +799,157 @@ fn after_delete_the_keyboard_is_on_the_next_row() {
     });
 }
 
+impl Screens<'_> {
+    /// The keyboard to the window, and by Tab from there until `there` says so. How many it took.
+    fn tabs_until(&self, there: impl Fn() -> bool) -> usize {
+        let app = self.ctl.ui.global::<ui::App>();
+        app.set_main_focus(app.get_main_focus() + 1);
+        self.settle();
+        (1..300).find(|_| { self.key(Key::Tab); there() }).expect("never come to by Tab")
+    }
+
+    /// Whether what has the keyboard is all of it inside whatever holds it.
+    fn keys_in_sight(&self) -> bool {
+        /// `of`, and what is left of it in sight, from what holds it down.
+        fn look(item: &ItemRc, within: LogicalRect, of: &ItemRc) -> Option<(LogicalRect, LogicalRect)> {
+            let own = item.geometry();
+            let at = LogicalRect::new(item.map_to_window(own.origin), own.size);
+            if item == of {
+                return Some((at, at.intersection(&within).unwrap_or_default()));
+            }
+            let within = if item.borrow().as_ref().clips_children() { at.intersection(&within).unwrap_or_default() } else { within };
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(found) = look(&at, within, of) {
+                    return Some(found);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        self.settle();
+        let window = WindowInner::from_pub(self.ctl.ui.window());
+        let (root, item) = (window.window_item_rc().unwrap(), window.focus_item.borrow().upgrade().expect("something has the keyboard"));
+        let (at, seen) = look(&root, root.geometry(), &item).expect("it is in the window");
+        seen.size.height > at.size.height - 0.5
+    }
+}
+
+/// Tab goes down the whole queue, and back up, and each row it comes to is in sight.
+#[test]
+fn tab_brings_each_row_of_the_queue_into_sight() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let titles: Vec<String> = (0..24).map(|at| format!("Glass Lantern {at}")).collect();
+        let far = |view: &mut nexus_core::nexus::jam::guest::View| {
+            view.queue = Upto::new(titles[..20].iter().map(|title| entry(title, None)).collect()).unwrap();
+            view.more = 9;
+            view.later = Upto::new(titles[20..].iter().map(|title| entry(title, Some(2))).collect()).unwrap();
+        };
+        for size in SIZES {
+            screens.sized(size);
+            screens.panel().set_open(true);
+            server.shows(far, true);
+            let on = || screens.guest().get_keys_on().to_string();
+            // (The fixture's names are the first letters of the titles: told apart by the row's place.)
+            screens.tabs_until(|| !on().is_empty());
+            let mut seen = Vec::new();
+            while !on().is_empty() {
+                assert!(screens.keys_in_sight(), "{size:?}: the row after {} is out of sight", seen.len());
+                seen.push(on());
+                assert!(seen.len() <= 24, "{size:?}: round and round");
+                screens.key(Key::Tab);
+            }
+            assert_eq!(seen.len(), 24, "{size:?}: Tab left the queue early");
+            screens.picture("tab-end-of-queue");
+            // From "Clear queue" back up to the first.
+            let mut back = 0;
+            screens.key(Key::Backtab);
+            while !on().is_empty() {
+                assert!(screens.keys_in_sight(), "{size:?}: going up, {back} rows on");
+                back += 1;
+                assert!(back <= 24);
+                screens.key(Key::Backtab);
+            }
+            assert_eq!(back, 24, "{size:?}: Shift+Tab left the queue early");
+        }
+    });
+}
+
+/// The same for what was found: its Play now and its Add.
+#[test]
+fn tab_brings_each_song_found_into_sight() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let titles: Vec<String> = (0..10).map(|at| format!("{at} Ember")).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        for size in SIZES {
+            screens.sized(size);
+            screens.panel().set_open(true);
+            screens.guest().set_pane(FIND);
+            screens.guest().set_box("ember".into());
+            screens.guest().invoke_typed();
+            screens.guest().invoke_search();
+            server.presses();
+            server.tells(matches(server.search, &titles));
+            // From Leave, the first thing in the panel, on through all of it.
+            screens.tabs_until(|| screens.panel().get_has_keys());
+            let mut stops = 0;
+            while screens.panel().get_has_keys() {
+                assert!(screens.keys_in_sight(), "{size:?}: stop {stops} of the panel is out of sight");
+                stops += 1;
+                assert!(stops < 100);
+                screens.key(Key::Tab);
+            }
+            assert!(stops >= 2 * titles.len(), "{size:?}: {stops}");
+            screens.picture("tab-end-of-found");
+        }
+    });
+}
+
+/// The cover opens Now Playing and closes it, as the ordinary bar's does: a stop of its own, Enter
+/// or Space, and the keyboard stays on it. A held key is one press.
+#[test]
+fn the_bars_cover_is_come_to_by_tab() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let app = ctl.ui.global::<ui::App>();
+        app.on_navigate(|to| { with(|ctl| { assert_eq!(to, "now-playing"); ctl.ui.global::<ui::App>().set_page(ui::Page::NowPlaying); }); });
+        app.on_go_back(|| { with(|ctl| ctl.ui.global::<ui::App>().set_page(ui::Page::Home)); });
+        let on_it = |label: &str| {
+            let window = WindowInner::from_pub(ctl.ui.window());
+            let (Some(at), Some(item)) = (screens.button(label), window.focus_item.borrow().upgrade()) else { return false };
+            let own = item.geometry();
+            let place = LogicalRect::new(item.map_to_window(own.origin), own.size);
+            place.size.width == 56.0 && place.contains(slint::private_unstable_api::re_exports::LogicalPoint::new(at.x, at.y))
+        };
+        for (size, key) in SIZES.into_iter().zip([SharedString::from(" "), Key::Return.into()]) {
+            screens.sized(size);
+            screens.tabs_until(|| on_it("Open Now Playing"));
+            screens.picture("cover-keys");
+            screens.key(key.clone());
+            assert_eq!(app.get_page(), ui::Page::NowPlaying, "{size:?}");
+            slint::platform::update_timers_and_animations();
+            assert!(on_it("Close Now Playing"), "{size:?}: the keyboard is elsewhere");
+            screens.key(key);
+            assert_eq!(app.get_page(), ui::Page::Home, "{size:?}");
+            assert_eq!(server.presses(), Vec::<String>::new(), "Space there is no press on the host's player");
+        }
+        // The Jam over, its bar goes with the keyboard on it: the window has it again.
+        screens.tabs_until(|| on_it("Open Now Playing"));
+        let before = own(ctl).1;
+        server.tells(over(Closing::Ended));
+        screens.key(" ");
+        assert_ne!(own(ctl).1, before, "this PC's own music");
+    });
+}
+
 /// The same by way of its buttons: Tab past the boxes to Join, and Enter there.
 #[test]
 fn joined_by_the_button_from_the_keyboard_the_window_has_it_again() {
