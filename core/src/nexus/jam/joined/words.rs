@@ -182,6 +182,8 @@ pub const OPEN_IN_BROWSER: &str = "Open in browser";
 pub const LEAVE_QUESTION: &str = "Leave the Jam and play here?";
 pub const LEAVE_AND_PLAY: &str = "Leave and play";
 pub const STAY: &str = "Stay";
+/// Of a joining whose line never opened. (The page has come from that server.)
+pub const UNREACHED: &str = "The Jam's server can't be reached. Check the link and your connection, then try again.";
 /// The app refuses these three before it presses anything: the machine is told of none of them.
 pub const HOSTING: &str = "You're hosting a Jam. End it before you join another.";
 pub const IN_ONE: &str = "You're in a Jam. Leave it before you start one.";

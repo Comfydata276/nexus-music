@@ -232,11 +232,11 @@ impl Joined {
     }
 
     pub(super) fn line_gone(&mut self) {
-        let slow = self.line.take().is_some_and(|line| line.slow);
-        self.line_lost(slow);
+        let (slow, opened) = self.line.take().map_or((false, false), |line| (line.slow, line.open));
+        self.line_lost(slow, opened);
     }
 
-    fn line_lost(&mut self, slow: bool) {
+    fn line_lost(&mut self, slow: bool, opened: bool) {
         if self.proof.is_some() {
             // For as long as its place can be held, which is as long as the Jam may last; and,
             // after a sleep, a few times whatever the clock says.
@@ -249,7 +249,7 @@ impl Joined {
         // Another was let in to speak before this one had: it has joined nothing, and asks again.
         // Any other loss may have been a joining whose answer was lost, and is left to the person.
         if !slow {
-            return self.refuse(words::LOST);
+            return self.refuse(if opened { words::LOST } else { words::UNREACHED });
         }
         self.tries += 1;
         if self.tries > 3 {
@@ -270,12 +270,14 @@ impl Joined {
     pub(super) fn turned_away(&mut self, status: u16) {
         self.line = None;
         if self.proof.is_some() {
-            return self.line_lost(false);
+            return self.line_lost(false, false);
         }
         self.at_the_door(match status {
             404 => Wrong { link: Some(words::DEAD_LINK), ..Wrong::default() },
             429 | 503 => Wrong { other: Some(words::BUSY), ..Wrong::default() },
             400 | 403 => Wrong { other: Some(words::NOT_FROM_THE_APP), browser: true, ..Wrong::default() },
+            // What stands before the server answered: the server itself did not.
+            502 | 504 => Wrong { other: Some(words::UNREACHED), ..Wrong::default() },
             _ => Wrong { other: Some(words::LOST), ..Wrong::default() },
         });
     }
@@ -295,7 +297,7 @@ impl Joined {
     pub(super) fn ask_whether_it_is_there(&mut self) {
         let Some(line) = &self.line else { return };
         if !self.inside {
-            return self.line_lost(false);
+            return self.line_lost(false, line.open);
         }
         if !line.unanswered {
             return self.beat();
@@ -372,7 +374,7 @@ impl Joined {
         if self.proof.is_some() {
             return match why {
                 // Busy says nothing of a place already held: it is asked for again as after any loss.
-                Why::Busy => self.line_lost(false),
+                Why::Busy => self.line_lost(false, true),
                 Why::Unavailable => self.out(End::EndedOrReplaced),
                 _ => self.out(End::PlaceGone),
             };
