@@ -209,3 +209,103 @@ fn december_song_columns_stay_aligned_even_when_all_matches_disappear() {
         }
     });
 }
+
+/// `key` with `with` held, as the window gets it.
+fn held(win: &Shown, with: Key, key: impl Into<slint::SharedString>) {
+    let window = win.ctl.ui.window();
+    window.dispatch_event(WindowEvent::KeyPressed { text: with.into() });
+    win.key(key);
+    window.dispatch_event(WindowEvent::KeyReleased { text: with.into() });
+}
+
+fn lit(win: &Shown) -> Vec<String> {
+    win.ctl.december_songs().unwrap().rows.iter().filter(|row| row.track.selected).map(|row| row.name.into()).collect()
+}
+
+#[test]
+fn december_menu_keys_open_the_focused_songs_menu() {
+    ranked_window(|win| {
+        let ctl = &win.ctl;
+        let menu = ctl.ui.global::<ui::Menu>();
+        ctl.enqueue(vec![song("old", "Keep playing")], false);
+        // The one clicked before is not the one the keyboard is on.
+        press(win, "Glass Lantern", Left, 1);
+        ctl.ui.invoke_keys_to_window();
+        for _ in 0..4 { win.key(Key::Tab); } // Back, Refresh, Glass Lantern, Hour One
+        for shifted in [false, true] {
+            if shifted { held(win, Key::Shift, Key::F10) } else { win.key(Key::Menu) }
+            assert!(menu.get_open(), "no menu, Shift+F10: {shifted}");
+            assert_eq!(menu.get_title(), "Hour One", "Shift+F10: {shifted}");
+            assert_eq!(lit(win), ["Hour One"]);
+            // Beside its own song, and in the window.
+            let row = last_text(win, "Hour One");
+            assert!((row.min_y() - 30.0..row.max_y() + 30.0).contains(&menu.get_y()), "menu at {} for a song at {row:?}", menu.get_y());
+            win.key(Key::Escape);
+            assert!(!menu.get_open(), "Escape left the menu up");
+        }
+        // The song still has the keyboard, and the menu adds that song.
+        win.key(Key::Menu);
+        ctl.act_on_menu("add-queue");
+        queue(win, &["old", "second"], 0);
+    });
+}
+
+#[test]
+fn december_menu_keys_do_nothing_off_a_song() {
+    ranked_window(|win| {
+        let ctl = &win.ctl;
+        let menu = ctl.ui.global::<ui::Menu>();
+        ctl.ui.invoke_keys_to_window();
+        for at in ["the page", "Back", "Refresh"] {
+            win.key(Key::Menu);
+            held(win, Key::Shift, Key::F10);
+            assert!(!menu.get_open(), "a menu from {at}");
+            win.key(Key::Tab);
+        }
+        win.key(Key::Tab); // Hour One
+        win.key(Key::Tab); // Juniper Static, an artist
+        win.key(Key::Menu);
+        assert!(!menu.get_open(), "a menu from an artist");
+        for _ in 0..2 { held(win, Key::Shift, Key::Backtab); }
+        win.key(Key::Menu);
+        assert_eq!(menu.get_title(), "Glass Lantern");
+        win.key(Key::Escape);
+        // The song goes from the library with the keyboard on it.
+        let mut current = library();
+        current.songs.retain(|s| s.id != "song");
+        ctl.apply_page(ranks(Some(&current)), ctl.ui.global::<ui::View>().get_scroll_y());
+        search::set_current(Some(search::Index::new(current)));
+        win.settle();
+        win.key(Key::Menu);
+        held(win, Key::Shift, Key::F10);
+        assert!(!menu.get_open(), "a missing song opened a menu");
+    });
+}
+
+/// What Ctrl+A does on "Your stats" (`stats_select_all_lights_every_song_and_the_menu_takes_them`).
+#[test]
+fn december_select_all_lights_every_song_and_the_menu_takes_them() {
+    ranked_window(|win| {
+        let ctl = &win.ctl;
+        let menu = ctl.ui.global::<ui::Menu>();
+        let view = ctl.ui.global::<ui::View>();
+        ctl.ui.invoke_keys_to_window();
+        for _ in 0..4 { win.key(Key::Tab); }
+        for one_lit in [false, true] {
+            if one_lit {
+                press(win, "Glass Lantern", Left, 1);
+                assert_eq!(lit(win), ["Glass Lantern"]);
+            }
+            held(win, Key::Control, "a");
+            assert_eq!(lit(win), ["Glass Lantern", "Hour One"], "one lit before: {one_lit}");
+            assert_eq!(view.get_selection_count(), 2);
+            win.key(Key::Menu);
+            assert_eq!(menu.get_title(), "2 songs", "one lit before: {one_lit}");
+            win.key(Key::Escape);
+            assert_eq!(view.get_selection_count(), 2, "the menu's Escape");
+            win.key(Key::Escape);
+            assert_eq!(view.get_selection_count(), 0);
+            assert!(lit(win).is_empty());
+        }
+    });
+}

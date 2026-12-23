@@ -212,3 +212,44 @@ fn stats_keys_down_after_wheeling_song_21_out_selects_22() {
 fn stats_keys_up_after_wheeling_song_15_out_selects_14() {
     hidden_middle(&[Key::UpArrow, Key::PageUp], 14, -96., Key::UpArrow, 13);
 }
+
+/// The keys December's songs are to match: Ctrl+A with no song chosen, then with one.
+#[test]
+fn stats_select_all_lights_every_song_and_the_menu_takes_them() {
+    let _loop = test_loop::take();
+    let (win, _) = stats(1143., 746., 3);
+    let ctl = &win.ctl;
+    ctl.wire();
+    let (view, menu) = (ctl.ui.global::<ui::View>(), ctl.ui.global::<ui::Menu>());
+    let window = ctl.ui.window();
+    let held = |with: Key, key: slint::SharedString| {
+        window.dispatch_event(WindowEvent::KeyPressed { text: with.into() });
+        win.key(key);
+        window.dispatch_event(WindowEvent::KeyReleased { text: with.into() });
+    };
+    let lit = || view.get_tracks().iter().filter(|t| t.selected).map(|t| t.title.to_string()).collect::<Vec<_>>();
+    let all = ["Song 0", "Song 1", "Song 2"];
+    held(Key::Control, "a".into());
+    assert_eq!(lit(), all);
+    assert_eq!((view.get_selection_count(), view.get_cursor_row()), (3, -1));
+    // No song has the keyboard: no menu.
+    win.key(Key::Menu);
+    assert!(!menu.get_open());
+    win.key(Key::Escape);
+    assert_eq!((view.get_selection_count(), view.get_cursor_row()), (0, -1));
+
+    for _ in 0..2 { win.key(Key::DownArrow); }
+    assert_eq!(lit(), ["Song 1"]);
+    held(Key::Control, "a".into());
+    assert_eq!(lit(), all);
+    assert_eq!((view.get_selection_count(), view.get_cursor_row()), (3, 1));
+    for shifted in [false, true] {
+        if shifted { held(Key::Shift, Key::F10.into()) } else { win.key(Key::Menu) }
+        assert_eq!(menu.get_title(), "3 songs");
+        win.key(Key::Escape);
+        assert!(!menu.get_open());
+        assert_eq!(view.get_selection_count(), 3, "the menu's Escape");
+    }
+    win.key(Key::Escape);
+    assert_eq!((view.get_selection_count(), view.get_cursor_row()), (0, -1));
+}
