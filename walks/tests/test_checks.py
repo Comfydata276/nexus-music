@@ -22,6 +22,11 @@ from config import Run  # noqa: E402
 HERE = Path(__file__).resolve().parent
 
 
+async def done(what):
+    """(A check may have to wait, or not.)"""
+    return await what if asyncio.iscoroutine(what) else what
+
+
 class Check(Timeless):
     def setUp(self):
         super().setUp()
@@ -311,3 +316,26 @@ class NamedByItsTone(Check):
 
     def test_a_tone_of_no_song_and_a_tone_beside_one_are_named_nothing(self):
         self.assertEqual([self.heard([hertz]).song() for hertz in (150, 212, 229, 240)], [None] * 4)
+
+
+class ToldOfThePausedAlbum(Check):
+    """hosting.told_of_what_waits: once a request plays, guests see everything queued, the host's paused album too, by
+    title: what the app's own words say (ui/jam.slint, the Start notice; docs/JAMS.md, "While nothing plays")."""
+    ALBUM = ["Hour One", "Hour Two", "Hour Three", "Hour Four"]
+
+    def told(self, titles, more=""):
+        view = {"state": "playing", "queue": [{"entry": str(n), "title": title, "artist": "Slow Signal", "by": None} for n, title in enumerate(titles)], "more": 0}
+        guest = SimpleNamespace(view=view, said=[(0, "view", view), (0, "view", {"now": more})])
+        asyncio.run(done(hosting.told_of_what_waits(guest)))
+
+    def test_the_app_that_keeps_its_words_passes(self):
+        self.told(self.ALBUM)
+
+    def test_one_that_hides_what_is_queued_fails(self):
+        self.fails(lambda: self.told([]), "Hour One")
+
+    def test_one_that_tells_another_order_fails(self):
+        self.fails(lambda: self.told(self.ALBUM[::-1]), "Hour Four")
+
+    def test_one_that_tells_the_albums_name_fails(self):
+        self.fails(lambda: self.told(self.ALBUM, more="Long Hours"), "Long Hours")
