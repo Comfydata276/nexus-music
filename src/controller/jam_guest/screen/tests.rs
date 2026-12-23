@@ -921,9 +921,13 @@ fn tab_brings_each_take_back_into_sight() {
         for size in SIZES {
             screens.sized(size);
             screens.panel().set_open(true);
-            server.shows(|view| view.queue = Upto::new(titles.iter().enumerate().map(|(at, title)| entry(title, (at % 4 == 3).then_some(1))).collect()).unwrap(), true);
+            // (The last of one's own has the heading of what comes later below it: the row under that brings only half of it.)
+            server.shows(|view| {
+                view.queue = Upto::new(titles.iter().enumerate().map(|(at, title)| entry(title, (at % 4 == 3).then_some(1))).collect()).unwrap();
+                view.later = Upto::new((0..6).map(|at| entry(&format!("Copper {at}"), None)).collect()).unwrap();
+            }, true);
             let stops = screens.all_in_sight();
-            assert!(stops >= 25, "{size:?}: {stops}");
+            assert!(stops >= 31, "{size:?}: {stops}");
         }
     });
 }

@@ -60,8 +60,9 @@ const CLEAR_AGE: Time = 30_000;
 /// And a Play now for the moment it was tapped in.
 const PLAY_AGE: Time = 30_000;
 /// A song that comes silent after one that played is being loaded by the host's player, and is no
-/// pause, for so long at most.
-const LOADS: Time = 5_000;
+/// pause, for so long at most. (At the end of its queue the host stands at its first song, stopped, and
+/// says no more of it than that: the button is then so much late.)
+const LOADS: Time = 3_000;
 const READ_EVERY: Time = 1_100;
 /// Searches and changes are numbered apart, from one each, and a refusal names only the number.
 /// The server asks of a search's that it rises: so they begin where no change's will come.

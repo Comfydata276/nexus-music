@@ -362,14 +362,17 @@ fn transport_names_the_song_and_only_a_view_changes_what_is_playing() {
         app.outcome(1, outcome);
         assert_eq!((app.controls().sounding, app.jam().song.unwrap().title.as_str()), (sounding, "Tune"));
         app.view(View { now: Some(Now { sounding: !sounding, ..song("Rain") }), ..shared(3) });
-        // (A song that comes silent after one that played is on its way: `on_its_way` below.)
-        app.answered(LOADS);
+        // (A song that comes silent after one that played is on its way: `on_its_way` below. One that
+        // sounds is shown so at once.)
+        if sounding {
+            app.answered(LOADS);
+        }
         assert_eq!((app.controls().sounding, app.jam().song.unwrap().title.as_str()), (!sounding, "Rain"));
     }
 }
 
 /// How long a silent song may be on its way.
-const LOADS: Time = 5_000;
+const LOADS: Time = 3_000;
 
 /// The next song as the host says it while that is being loaded: silent, from its beginning.
 fn on_its_way(title: &str, n: u64) -> View {
@@ -427,6 +430,33 @@ fn one_that_never_comes_is_silent_after_a_little() {
     assert!(app.controls().sounding);
     app.answered(1_100);
     assert!(!app.controls().sounding);
+}
+
+/// The host at the end of its queue: back at its first song, or at its only one, stopped. No more
+/// than the few seconds of a song on its way, however often it is said; and pressed, at once.
+#[test]
+fn at_the_end_of_the_queue_it_is_stopped_after_a_little() {
+    for first in ["Rain", "Tune"] {
+        let ended = |n| View { queue: queue([]), ..on_its_way(first, n) };
+        let mut app = App::steering();
+        for n in 3..8 {
+            app.view(ended(n));
+            assert!(app.controls().sounding, "{first}, {n}");
+            app.answered(500);
+        }
+        app.answered(600);
+        assert!(!app.controls().sounding, "{first}");
+        assert_eq!(app.position(), 0);
+        app.view(ended(8));
+        assert!(!app.controls().sounding, "{first}: said once more");
+        // Pressed before that: a pause that is there already.
+        let mut app = App::steering();
+        app.view(ended(3));
+        app.press(Press::Pause);
+        app.pass(GAP);
+        app.outcome(1, Outcome::Done);
+        assert!(!app.controls().sounding, "{first}: pressed");
+    }
 }
 
 #[test]
