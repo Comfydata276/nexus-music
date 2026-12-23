@@ -122,3 +122,59 @@ class ConnectPixels(Check):
 
     def test_a_whole_one_is(self):
         self.assertEqual(len(self.taken(b"\7" * (308 * 428 * 3))), 308 * 428 * 3)
+
+
+class TypedInASearch(Check):
+    """hosting.typed_nowhere_kept: what a guest typed is neither in the server's output nor in the app's logs."""
+
+    def setUp(self):
+        super().setUp()
+        self.pc = JamApp(self, self.folder)
+        self.data = self.pc.home / "profile" / "data"
+        self.data.mkdir(parents=True)
+        self.h = house(self.pc)
+        self.docker("echo 'the server is up' >&2")
+        self.record("title-bar.log", "drawn")
+
+    def docker(self, does):
+        """A `docker` of the test's own, before the real one."""
+        there = self.folder / "bin"
+        there.mkdir(exist_ok=True)
+        (there / "docker").write_text(f"#!/bin/sh\n{does}\n")
+        (there / "docker").chmod(0o755)
+        self.enterContext(mock.patch.dict("os.environ", PATH=f"{there}:/usr/bin:/bin"))
+
+    def record(self, name, words):
+        (self.data / name).write_text(words + "\n")
+
+    def look(self):
+        hosting.typed_nowhere_kept(self.h, self.pc)
+
+    def test_a_server_whose_output_cannot_be_had_is_not_a_silent_one(self):
+        self.docker("echo 'no such container' >&2; exit 1")
+        with self.assertRaises(Exception):
+            self.look()
+
+    def test_a_server_that_said_nothing_at_all_was_not_looked_at(self):
+        self.docker("exit 0")
+        self.fails(self.look, "server's output")
+
+    def test_an_app_with_no_logs_was_not_looked_at(self):
+        (self.data / "title-bar.log").unlink()
+        self.fails(self.look, "no log of the app's")
+
+    def test_the_log_of_plays_alone_is_none(self):
+        (self.data / "title-bar.log").unlink()
+        self.record("plays.log", "an id")
+        self.fails(self.look, "no log of the app's")
+
+    def test_a_search_in_either_is_found(self):
+        self.record("crash.log", "Copper Th")
+        self.fails(self.look, "crash.log")
+        (self.data / "crash.log").unlink()
+        self.docker("echo 'searched: zzzz'")
+        self.fails(self.look, "zzzz")
+
+    def test_what_was_looked_at_is_said(self):
+        self.look()
+        self.assertEqual(self.h.figures["searched for what was typed"], {"the server's output, letters": 18, "the app's logs": ["title-bar.log"]})
