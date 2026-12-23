@@ -631,13 +631,16 @@ class HistoryApp(App):
             titles = [title for title in titles if title != self.song_on and self.wrong != "always empty"]
             lines += [(title, 950, 140 + 64 * n, "plain") for n, title in enumerate(titles)]
             lines += [] if titles else [("Songs you play show up here, newest first.", 984, 128, "button")]   # (as faint: the panel's reader alone)
+        if self.asks.startswith("Confirm"):
+            lines += [("Confirm your password", 454, 316, "button")]
         if self.page == "Settings":
             lines += [("Settings", 340, 100, "plain"), ("Listening history", 350, 466, "plain"), ("Delete history…", 735, 466, "button")]   # (dark on red)
         return lines
 
     def cmd(self, *args, check=True):
         if args[0] == "import":
-            return SimpleNamespace(stdout=(self.asks or "Home").encode())
+            # (The password's question is not read among the whole middle of the window, only in its own place.)
+            return SimpleNamespace(stdout=("Home" if self.asks.startswith("Confirm") else self.asks or "Home").encode())
         return super().cmd(*args, check=check)
 
 
