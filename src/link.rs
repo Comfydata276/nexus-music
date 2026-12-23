@@ -5059,6 +5059,35 @@ mod tests {
         });
     }
 
+    /// The first moments after start-up: the music sign-in is not proven yet (`Proof`), and its
+    /// server hangs. The proof is not waited for, and none is begun: what the copy has plays at
+    /// once, and a tapped song it lacks is refused at once.
+    fn an_unproven_sign_in_is_not_waited_for(events: &crate::controller::test_loop::Loop, how: &str) {
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = asked.clone();
+        let hangs = crate::subsonic::fake::server(move |_, _, _| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(9));
+        });
+        let missing = Missing::new(&["one"], &[]);
+        for (songs, said, queue) in [(["one", "new"], String::new(), "one"), (["new", "one"], not_loaded(how), "before")] {
+            with_lookup_window(events, &missing, |ctl, settled| {
+                ctl.set_test_client(crate::subsonic::Client::from_pair(&hangs, "fixture", &format!("unproven-{}-{queue}", how.replace(' ', "-")), "token"));
+                let began = std::time::Instant::now();
+                assert_eq!(sent(ctl, how, &songs, 0, settled), said, "{how}");
+                assert!(began.elapsed() < std::time::Duration::from_secs(5), "{how}: {:?}", began.elapsed());
+                assert_eq!(queue_ids(ctl), (vec![queue.into()], 0), "{how}");
+            });
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "{how}: something was asked");
+    }
+
+    #[test]
+    fn x16_an_unproven_sign_in_is_not_waited_for() {
+        let events = crate::controller::test_loop::take();
+        for how in ["play_this", "adopt", "Play here"] { an_unproven_sign_in_is_not_waited_for(&events, how); }
+    }
+
     /// The device pressed on says "<PC> isn't answering" this long after the press (core's
     /// `NO_ANSWER_MS`). A look-up that takes all its time leaves two seconds of it for the
     /// press's way here and the answer's way back.
