@@ -833,6 +833,38 @@ impl Screens<'_> {
         let (at, seen) = look(&root, root.geometry(), &item).expect("it is in the window");
         seen.size.height > at.size.height - 0.5
     }
+
+    /// From the first thing in the panel on by Tab through all of it, and back up: each stop is in sight. How many there are.
+    fn all_in_sight(&self) -> usize {
+        self.tabs_until(|| self.panel().get_has_keys());
+        let through = |key: Key| {
+            let mut stops = 0;
+            while self.panel().get_has_keys() {
+                assert!(self.keys_in_sight(), "{:?}: stop {stops} by {key:?} is out of sight", self.ctl.ui.window().size());
+                stops += 1;
+                assert!(stops < 100, "round and round");
+                self.key(key);
+            }
+            stops
+        };
+        let down = through(Key::Tab);
+        self.key(Key::Backtab);
+        assert_eq!(through(Key::Backtab), down, "as many back as there");
+        down
+    }
+
+    /// A key held down for a while.
+    fn holds(&self, text: impl Into<SharedString>) {
+        let (window, text) = (self.ctl.ui.window(), text.into());
+        window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.settle();
+        for _ in 0..3 {
+            window.dispatch_event(WindowEvent::KeyPressRepeated { text: text.clone() });
+            self.settle();
+        }
+        window.dispatch_event(WindowEvent::KeyReleased { text });
+        self.settle();
+    }
 }
 
 /// Tab goes down the whole queue, and back up, and each row it comes to is in sight.
@@ -878,6 +910,24 @@ fn tab_brings_each_row_of_the_queue_into_sight() {
     });
 }
 
+/// The same with songs of one's own among them, whose Take back is a stop too: from below it is the row's first.
+#[test]
+fn tab_brings_each_take_back_into_sight() {
+    with_window(|ctl| {
+        let screens = Screens::new(ctl);
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let titles: Vec<String> = (0..20).map(|at| format!("Glass Lantern {at}")).collect();
+        for size in SIZES {
+            screens.sized(size);
+            screens.panel().set_open(true);
+            server.shows(|view| view.queue = Upto::new(titles.iter().enumerate().map(|(at, title)| entry(title, (at % 4 == 3).then_some(1))).collect()).unwrap(), true);
+            let stops = screens.all_in_sight();
+            assert!(stops >= 25, "{size:?}: {stops}");
+        }
+    });
+}
+
 /// The same for what was found: its Play now and its Add.
 #[test]
 fn tab_brings_each_song_found_into_sight() {
@@ -896,15 +946,7 @@ fn tab_brings_each_song_found_into_sight() {
             screens.guest().invoke_search();
             server.presses();
             server.tells(matches(server.search, &titles));
-            // From Leave, the first thing in the panel, on through all of it.
-            screens.tabs_until(|| screens.panel().get_has_keys());
-            let mut stops = 0;
-            while screens.panel().get_has_keys() {
-                assert!(screens.keys_in_sight(), "{size:?}: stop {stops} of the panel is out of sight");
-                stops += 1;
-                assert!(stops < 100);
-                screens.key(Key::Tab);
-            }
+            let stops = screens.all_in_sight();
             assert!(stops >= 2 * titles.len(), "{size:?}: {stops}");
             screens.picture("tab-end-of-found");
         }
@@ -915,13 +957,19 @@ fn tab_brings_each_song_found_into_sight() {
 /// or Space, and the keyboard stays on it. A held key is one press.
 #[test]
 fn the_bars_cover_is_come_to_by_tab() {
+    /// As the app does: a page opened gives the keyboard back to the window.
+    fn opens(ctl: &Rc<Controller>, page: ui::Page) {
+        let app = ctl.ui.global::<ui::App>();
+        app.set_page(page);
+        app.set_main_focus(app.get_main_focus() + 1);
+    }
     with_window(|ctl| {
         let screens = Screens::new(ctl);
         let mut server = Server::joined(ctl, true);
         SOUNDS.set(Some(false));
         let app = ctl.ui.global::<ui::App>();
-        app.on_navigate(|to| { with(|ctl| { assert_eq!(to, "now-playing"); ctl.ui.global::<ui::App>().set_page(ui::Page::NowPlaying); }); });
-        app.on_go_back(|| { with(|ctl| ctl.ui.global::<ui::App>().set_page(ui::Page::Home)); });
+        app.on_navigate(|to| { with(|ctl| { assert_eq!(to, "now-playing"); opens(ctl, ui::Page::NowPlaying); }); });
+        app.on_go_back(|| { with(|ctl| opens(ctl, ui::Page::Home)); });
         let on_it = |label: &str| {
             let window = WindowInner::from_pub(ctl.ui.window());
             let (Some(at), Some(item)) = (screens.button(label), window.focus_item.borrow().upgrade()) else { return false };
@@ -933,9 +981,8 @@ fn the_bars_cover_is_come_to_by_tab() {
             screens.sized(size);
             screens.tabs_until(|| on_it("Open Now Playing"));
             screens.picture("cover-keys");
-            screens.key(key.clone());
+            screens.holds(key.clone());
             assert_eq!(app.get_page(), ui::Page::NowPlaying, "{size:?}");
-            slint::platform::update_timers_and_animations();
             assert!(on_it("Close Now Playing"), "{size:?}: the keyboard is elsewhere");
             screens.key(key);
             assert_eq!(app.get_page(), ui::Page::Home, "{size:?}");

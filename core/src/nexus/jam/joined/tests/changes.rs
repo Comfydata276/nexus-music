@@ -419,6 +419,27 @@ fn one_that_never_comes_is_silent_after_a_little() {
     // The host says the same again: it does not begin anew.
     app.view(on_its_way("Rain", 4));
     assert!(!app.controls().sounding);
+    // Nor in the middle of it: that ends nothing, and gives it no longer.
+    let mut app = App::steering();
+    app.view(on_its_way("Rain", 3));
+    app.answered(LOADS - 1_000);
+    app.view(on_its_way("Rain", 4));
+    assert!(app.controls().sounding);
+    app.answered(1_100);
+    assert!(!app.controls().sounding);
+}
+
+#[test]
+fn a_pause_long_over_has_no_say_in_the_next_song() {
+    let mut app = App::steering();
+    app.press(Press::Pause);
+    app.pass(GAP);
+    app.outcome(1, Outcome::Done);
+    app.view(View { now: Some(Now { sounding: false, ..song("Tune") }), ..shared(3) });
+    // The host goes on by itself.
+    app.view(shared(4));
+    app.view(on_its_way("Rain", 5));
+    assert!(app.controls().sounding);
 }
 
 #[test]
