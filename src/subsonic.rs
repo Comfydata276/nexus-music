@@ -676,6 +676,11 @@ impl Client {
         }
     }
 
+    /// Whether this login has been accepted this run: a request with it waits for no proof.
+    pub fn proven(&self) -> bool {
+        self.inner.gate.proof.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).proven
+    }
+
     /// The one request in flight with a login not yet accepted: a ping. What it finds is
     /// what everyone waiting is told.
     fn prove(&self) -> ApiResult<()> {

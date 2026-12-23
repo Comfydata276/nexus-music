@@ -789,7 +789,9 @@ impl Controller {
             let mut seen = HashSet::new();
             let mut missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
             if whole_list { missing.truncate(MOST_LOOKED_UP); }
-            if let Some(client) = client {
+            // (A whole list doesn't wait for the sign-in to be proven, which can take 20 s in the
+            // first moments after start-up: it goes with what the copy has.)
+            if let Some(client) = client.filter(|client| !whole_list || client.proven()) {
                 let until = std::time::Instant::now() + LOOK_UP_FOR;
                 for key in missing {
                     let left = until.saturating_duration_since(std::time::Instant::now());
