@@ -365,15 +365,21 @@ async def a_change_of_music(h):
     return "two in order through an album put on here, one from the other PC and a shuffle; one taken back after; nothing private told"
 
 
-def told_of_what_waits(guest):
-    """What a guest is told of the host's paused album once a request plays before it."""
-    same([word for word in ("Hour One", "Hour Two", "Long Hours") if word in json.dumps([guest.said, guest.view])], [], "told of what waits")
+async def told_of_what_waits(guest):
+    """What a guest is told of the host's paused album once a request plays before it: its songs, in order, and never the
+    album's name. The app says so itself: who has the link "sees what plays and everything queued until this Jam ends"
+    (ui/jam.slint); docs/JAMS.md has it that "nobody is told of any of that until it sounds", so not before."""
+    album = ["Hour One", "Hour Two", "Hour Three", "Hour Four"]
+    with contextlib.suppress(AssertionError):
+        await until("the queue shown", lambda: coming(guest) == album, 10)
+    same(coming(guest), album, "shown of what waits, once something plays")
+    same([word for word in PRIVATE if word in json.dumps([guest.said, guest.view])], [], "told of what waits")
 
 
 @scene
 async def begun_from_connect_beside_paused_music(h):
     """The host pauses an album, finds the way in at Connect's foot in a low window, and starts a Jam: guests are told of
-    no song. The first request plays before the paused album, which is all still there behind it. Then, again and again, an album is put on in the very
+    no song. The first request plays before the paused album, which is all still there behind it, and shown to guests from then on. Then, again and again, an album is put on in the very
     moment a song is asked for: the song is in the queue once, whichever came first."""
     pc = h.pc
     await asyncio.to_thread(pc.play_album, "Long Hours")
@@ -410,7 +416,7 @@ async def begun_from_connect_beside_paused_music(h):
     await h.sounds(pc, "Copper Two")
     await h.shows(jo, ("playing", "Copper Two", []), "the first played")
     await h.queued(pc, ["Copper Two", "Hour One", "Hour Two", "Hour Three", "Hour Four"], "the paused album waits behind it")
-    told_of_what_waits(jo)
+    await told_of_what_waits(jo)
     h.picture(pc, "22-played-first")
     pc.key("ctrl+Right", "next")
     await h.shows(jo, ("playing", "Hour One", []), "the host's own again, and told once it sounds")
@@ -439,7 +445,7 @@ async def begun_from_connect_beside_paused_music(h):
         await asyncio.sleep(max(0, 13 - time.monotonic() + began))   # (two changes of the ten a minute)
     h.opens(pc)
     h.ends(pc)
-    return f"nothing told of the paused album, which plays on behind the first request; ten asked for in the moment another album was put on: {', '.join(sorted(set(f'{told.count(word)} {word}' for word in told)))}, none twice in the queue"
+    return f"nothing told of the paused album till the first request played, then all of it, in order behind it; ten asked for in the moment another album was put on: {', '.join(sorted(set(f'{told.count(word)} {word}' for word in told)))}, none twice in the queue"
 
 
 @scene
