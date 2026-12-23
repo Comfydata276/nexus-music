@@ -178,3 +178,61 @@ class TypedInASearch(Check):
     def test_what_was_looked_at_is_said(self):
         self.look()
         self.assertEqual(self.h.figures["searched for what was typed"], {"the server's output, letters": 16, "the app's logs": ["title-bar.log"]})
+
+
+class OfflineApp(JamApp):
+    """With Settings, its Storage and the switch of offline mode, at the places the walk presses."""
+
+    def __init__(self, test, folder, late=None):
+        super().__init__(test, folder)
+        self.late, self.on_settings, self.told, self.tried = late, False, None, []
+
+    def drawn(self):
+        lines = super().drawn()
+        if self.offline and self.pane == "start":
+            left, top, _, height = self.panel_at()
+            lines.append(("Offline mode is on. A Jam needs your server.", left + 143, top + height - 56, "plain"))
+        return lines + ([("Settings", 340, 100, "plain")] if self.on_settings else [])
+
+    def settings(self):
+        return {"offline": self.offline}
+
+    def pressed(self, x, y):
+        super().pressed(x, y)
+        if (x, y) == (974, 32):
+            self.on_settings = True
+        elif (x, y) == (789, 231):
+            self.offline = not self.offline
+            self.told.closed = True
+            self.pane = None
+
+    def start_pressed(self):
+        self.tried.append(self.test.now)
+        if self.late is not None:
+            self.begins = self.test.now + self.late
+
+
+class BegunOffline(Check):
+    """hosting.offline_mode: no Jam can be begun while offline."""
+
+    def walk(self, pc):
+        async def guest(*_):
+            pc.told = SimpleNamespace(closed=False)
+            return pc.told
+        h = house(pc, guest=guest, opens=lambda copy: None if copy.pane else copy.side("Jam"))
+        return asyncio.run(hosting.offline_mode(h))
+
+    def test_one_that_begins_two_seconds_after_the_press_is_seen(self):
+        self.fails(lambda: self.walk(OfflineApp(self, self.folder, late=2)), "begun offline")
+
+    def test_a_press_beside_the_button_proves_nothing(self):
+        pc = OfflineApp(self, self.folder)
+        pc.button = lambda: (JamApp.button(pc)[0] - 70, JamApp.button(pc)[1])
+        place = pc.drawn
+        pc.drawn = lambda: [(line, pc.panel_at()[0] + 190 if line == "Past Jams" else x, y, how) for line, x, y, how in place()]
+        self.fails(lambda: self.walk(pc), "not where", "Start a Jam")
+
+    def test_a_dim_button_that_begins_none_passes(self):
+        pc = OfflineApp(self, self.folder)
+        self.assertIn("none can be begun while offline", self.walk(pc))
+        self.assertEqual(len(pc.tried), 1)
