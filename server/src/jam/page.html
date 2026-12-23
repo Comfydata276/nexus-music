@@ -201,6 +201,10 @@ const NAME = [24, 96], TEXT = [64, 192], SEARCHES = 12, MINUTE = 60000, LIST = 4
 // How long before the same is asked for again, while the host's player is busy.
 const AGAIN = [2000, 4000, 8000, 8000, 8000];
 const SLOW_START = 2000;
+// A song that comes silent after one that played is being loaded by the host's player, and is no
+// pause, for so long at most. (At the end of its queue the host stands at its first song, stopped,
+// and says no more of it than that: the button is then so much late.)
+const LOADS = 3000;
 const CLEAR_AGE = 30000;
 // Searches and changes are numbered apart, from one each, and a refusal names only the number. The
 // server asks of a search's that it rises: so they begin where no change's will come.
@@ -257,6 +261,9 @@ let readAt = 0, readFor = null, readTries = 0, reading = 0;
 let sending = [], pump = 0;
 let jobs = [], nextChange = 1;
 let opened = null, clearing = false, seeking = null, cleared = false;
+// Until when the silent song shown counts as playing; and whether the last answered press here was
+// Pause, with no view since that says the song sounds.
+let loading = 0, hushed = false;
 const late = new Map();
 const songs = new Map();                  // what each row of the search stands at, by its handle
 let want = "", owed = false, ask = null, nextSearch = 1, askTries = 0, askLater = 0, askTimes = [], found = null;
@@ -517,10 +524,12 @@ function drawPeople() {
   });
 }
 
+const sounds = () => Boolean(view?.now?.sounding || loading);
+
 function drawNow() {
   const now = view && view.now;
   drawTransport(now);
-  at("heard").textContent = !live() ? "Was playing" : now && !now.sounding ? "Paused" : "Now playing";
+  at("heard").textContent = !live() ? "Was playing" : now && !sounds() ? "Paused" : "Now playing";
   at("playing").setAttribute("aria-busy", String(!live()));
   at("song").hidden = !now;
   at("gone").hidden = !now?.duration_ms || !at("seek").hidden;
@@ -562,8 +571,8 @@ function drawTransport(now) {
   const visible = view?.steer, mode = modes.indexOf(view?.repeat);
   at("policy").textContent = view && !visible ? CHANGE.not_allowed : "";
   at("transport").hidden = !visible;
-  at("play").hidden = !visible || Boolean(now?.sounding);
-  at("pause").hidden = !visible || !(radio() || now?.sounding);
+  at("play").hidden = !visible || sounds();
+  at("pause").hidden = !visible || !(radio() || sounds());
   at("back").hidden = at("skip").hidden = !showEdits() || !now;
   at("shuffle").hidden = at("repeat").hidden = !showEdits();
   at("shuffle").textContent = view?.shuffle ? "Shuffle on" : "Shuffle off";
@@ -858,10 +867,29 @@ function welcome(told) {
   if (owed) find();
 }
 
+function loaded() {
+  clearTimeout(loading);
+  loading = 0;
+}
+
+// The host says that a song is silent until its player has it, and that is no pause if the one
+// before it played. (What came while the line was gone is not known. One that is played over again
+// keeps its number, and is at its beginning.)
+function load(now) {
+  const was = seen ? view.now : null, played = was?.sounding && !hushed;
+  if (now && was && !now.sounding && (now.song !== was.song || played && now.position_ms === 0)) {
+    const on = played || loading;
+    loaded();
+    if (on) loading = setTimeout(() => { loading = 0; drawNow(); }, LOADS);
+  } else if (!now || !was || now.sounding || now.position_ms !== 0) loaded();
+  if (now?.sounding) hushed = false;
+}
+
 function show(told) {
   if (told.n < seen) return;
   if (!Array.isArray(told.queue)) told.queue = [];
   if (!Array.isArray(told.later)) told.later = [];
+  load(told.now);
   [seen, view, since] = [told.n, told, Date.now()];
   if (cleared) { cleared = false; say(CHANGE.cleared); }
   prune();
@@ -1090,6 +1118,10 @@ function changed(n, outcome) {
   }
   if (outcome === "unavailable" || outcome === "unknown") read(null);
   if (outcome === "search_again" && want) { [askTries, owed] = [0, true]; find(); }
+  if (outcome === "done" && job.change?.pause && job.change.pause.song !== null) {
+    hushed = true;
+    loaded();
+  }
   const done = { added: "Added: ", withdrawn: "Taken back: " }[outcome];
   if (outcome === "already") say(job.change?.skip ? "Already skipped." : "Somebody else was first.");
   else if (outcome === "cleared" && seen <= job.seen) cleared = true;

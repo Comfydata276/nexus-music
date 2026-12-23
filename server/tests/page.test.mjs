@@ -1866,6 +1866,188 @@ test("transport names the song, and only a view changes what is playing", () => 
   assert.ok(silent.at.back.hidden && silent.at.skip.hidden && silent.at.seek.hidden);
 });
 
+// ----- A song on its way ----------------------------------------------------------------------
+
+// The host says a song is silent until its player has it. After one that played that is no pause,
+// for so long at most. The same rule as the app's guest, `core/src/nexus/jam/joined/tests/changes.rs`.
+const LOADS = 3_000;
+const onItsWay = (n, song, extra = {}) => shared(n, { now: playing({ song, title: song, position_ms: 0, sounding: false }), ...extra });
+const shows = b => {
+  assert.ok(b.at.play.hidden !== b.at.pause.hidden, "one button of the two");
+  assert.equal(b.at.heard.textContent, b.at.play.hidden ? "Now playing" : "Paused");
+  return b.at.heard.textContent;
+};
+
+test("a song on its way after one that played is not paused", () => {
+  const b = steering();
+  b.told(onItsWay(3, "Rain"));
+  assert.equal(shows(b), "Now playing");
+  b.answered(1_000);
+  assert.equal(shows(b), "Now playing");
+  assert.equal(b.at.seek.value, 0, "and nothing of it has been heard");
+  b.told(shared(4, { now: playing({ song: "Rain", position_ms: 200 }) }));
+  b.answered(20_000);
+  assert.equal(shows(b), "Now playing");
+  b.told(shared(5, { now: playing({ song: "Rain", position_ms: 20_300, sounding: false }) }));
+  assert.equal(shows(b), "Paused", "a pause is one at once");
+  // What is pressed while it is on its way is what the button shows.
+  const c = steering();
+  c.told(onItsWay(3, "Rain"));
+  press(c, "pause");
+  c.pass(GAP);
+  assert.deepEqual(c.all("steer").at(-1).do, { pause: { song: "Rain" } });
+});
+
+test("a guest who may not steer is not told Paused between two songs either", () => {
+  const b = steering({ steer: false });
+  b.told(onItsWay(3, "Rain", { steer: false }));
+  assert.equal(b.at.heard.textContent, "Now playing");
+  assert.ok(b.at.transport.hidden);
+  b.answered(LOADS);
+  assert.equal(b.at.heard.textContent, "Paused");
+});
+
+test("skipped past or begun again a song is on its way too", () => {
+  const b = steering();
+  b.told(onItsWay(3, "Rain"));
+  b.answered(LOADS - 500);
+  b.told(onItsWay(4, "Hail"));
+  b.answered(LOADS - 500);
+  assert.equal(shows(b), "Now playing", "each has its own time");
+  // The same song over again keeps its number.
+  b.told(shared(5, { now: playing({ song: "Hail" }) }));
+  b.told(onItsWay(6, "Hail"));
+  assert.equal(shows(b), "Now playing");
+  b.answered(LOADS);
+  assert.equal(shows(b), "Paused");
+});
+
+test("a song that never comes is silent after a little", () => {
+  const b = steering();
+  b.told(onItsWay(3, "Rain"));
+  b.answered(LOADS - 100);
+  assert.equal(shows(b), "Now playing");
+  b.answered(200);
+  assert.equal(shows(b), "Paused");
+  // The host says the same again: it does not begin anew.
+  b.told(onItsWay(4, "Rain"));
+  assert.equal(shows(b), "Paused");
+  // Nor in the middle of it: that ends nothing, and gives it no longer.
+  const c = steering();
+  c.told(onItsWay(3, "Rain"));
+  c.answered(LOADS - 1_000);
+  c.told(onItsWay(4, "Rain"));
+  assert.equal(shows(c), "Now playing");
+  c.answered(1_100);
+  assert.equal(shows(c), "Paused");
+  // Stopped further on in it, it is not on its way any more.
+  const d = steering();
+  d.told(onItsWay(3, "Rain"));
+  d.told(shared(4, { now: playing({ song: "Rain", position_ms: 400, sounding: false }) }));
+  assert.equal(shows(d), "Paused");
+});
+
+// Back at its first song, or at its only one, stopped: no more than the few seconds of a song on
+// its way, however often it is said; and pressed, at once.
+test("at the end of the host's queue it is stopped after a little", () => {
+  for (const first of ["Rain", "s"]) {
+    const b = steering();
+    for (let n = 3; n < 8; n++) {
+      b.told(onItsWay(n, first, { queue: [] }));
+      assert.equal(shows(b), "Now playing", `${first}, ${n}`);
+      b.answered(500);
+    }
+    b.answered(600);
+    assert.equal(shows(b), "Paused", first);
+    assert.equal(b.at.seek.value, 0);
+    b.told(onItsWay(8, first, { queue: [] }));
+    assert.equal(shows(b), "Paused", `${first}: said once more`);
+    // Pressed before that: a pause that is there already.
+    const c = steering();
+    c.told(onItsWay(3, first, { queue: [] }));
+    press(c, "pause");
+    c.pass(GAP);
+    c.told(result(1, "done"));
+    assert.equal(shows(c), "Paused", `${first}: pressed`);
+  }
+});
+
+test("a pause long over has no say in the next song", () => {
+  const b = steering();
+  press(b, "pause");
+  b.pass(GAP);
+  b.told(result(1, "done"));
+  b.told(shared(3, { now: playing({ sounding: false }) }));
+  // The host goes on by itself.
+  b.told(shared(4));
+  b.told(onItsWay(5, "Rain"));
+  assert.equal(shows(b), "Now playing");
+});
+
+test("a song that comes silent where nothing played is paused", () => {
+  // The host was paused.
+  let b = steering({ now: playing({ sounding: false }) });
+  b.told(onItsWay(3, "Rain"));
+  assert.equal(shows(b), "Paused");
+  // A guest had it paused, and no view said so yet.
+  b = steering();
+  press(b, "pause");
+  b.pass(GAP);
+  b.told(result(1, "done"));
+  b.told(onItsWay(3, "Rain"));
+  assert.equal(shows(b), "Paused");
+  // Paused by a guest while it is on its way: at once.
+  b = steering();
+  b.told(onItsWay(3, "Rain"));
+  press(b, "pause");
+  b.pass(GAP);
+  assert.equal(shows(b), "Now playing");
+  b.told(result(1, "done"));
+  assert.equal(shows(b), "Paused");
+  // One that was refused paused nothing.
+  b = steering();
+  b.told(onItsWay(3, "Rain"));
+  press(b, "pause");
+  b.pass(GAP);
+  b.told(result(1, "ended"));
+  assert.equal(shows(b), "Now playing");
+  // What came while the line was gone may have been anything.
+  b = steering();
+  b.closed();
+  b.nextLine();
+  b.welcomed("p2");
+  b.told(onItsWay(1, "Rain"));
+  assert.equal(shows(b), "Paused");
+  // Nothing plays, or something else does: there is nothing on its way.
+  for (const state of ["waiting", "host_away", "changing", "radio"]) {
+    b = steering();
+    b.told(shared(3, { state, now: null }));
+    b.told(onItsWay(4, "Rain"));
+    assert.equal(shows(b), "Paused", state);
+  }
+});
+
+test("nothing of a song on its way is left for the next Jam", () => {
+  const b = steering();
+  b.told(onItsWay(3, "Rain"));
+  b.at.leave.onclick();
+  b.press();
+  b.welcomed("p2");
+  b.told(shared(1, { now: playing({ sounding: false }) }));
+  assert.equal(shows(b), "Paused");
+  // Nor of a Pause.
+  const c = steering();
+  press(c, "pause");
+  c.pass(GAP);
+  c.told(result(1, "done"));
+  c.at.leave.onclick();
+  c.press();
+  c.welcomed("p2");
+  c.told(shared(1));
+  c.told(onItsWay(2, "Rain"));
+  assert.equal(shows(c), "Now playing");
+});
+
 test("a silent start shows just the waiting requests and starts the first or the one chosen", () => {
   const queue = [pick("Cloud", 2), pick("Dawn")];
   for (const index of [0, 1]) {
