@@ -101,6 +101,22 @@ class Sweep(House):
         self.later(2.1)
         self.assertEqual(self.sweep(), [home])
 
+    def test_2_used_by_hand_after_a_gate_left_it_to_the_sweep(self):
+        home = self.phone()
+        homes.end_now(home, self.p)
+        used = home / "userdata-qemu.img.qcow2"
+        self.clock += DAY
+        os.utime(used, (self.clock - 60,) * 2)
+        self.stays(home, "used since")
+
+    def test_another_slices_phone_used_by_hand_since_is_still_theirs(self):
+        home = self.phone()
+        self.later(5)
+        self.assertTrue(homes.free_for(home, "b", self.p))
+        os.utime(home / "userdata-qemu.img.qcow2", (self.clock - DAY,) * 2)
+        self.assertFalse(homes.free_for(home, "b", self.p))
+        self.assertTrue(homes.free_for(home, "a", self.p))
+
     def test_2_the_clock_gone_back(self):
         home = self.pc()
         label = json.loads((home / homes.LABEL).read_text())
@@ -292,6 +308,8 @@ class EndOfWalk(House):
         for home in (self.phone(self.p.main), self.phone(self.p.main / "walks" / "emulator")):
             self.assertEqual(self.end(home), "homes deleted: none were made; the phone stays, as it should (its folder is kept for good)")
             self.assertTrue(home.exists() and mine.exists())
+        stray = self.phone(self.p.main / "trees" / "x" / "emu", label=False)
+        self.assertIn("homes LEFT", self.end(stray))
         theirs = self.phone(self.p.cache / "nexus-walks" / "cache" / "emulator", "b")
         self.assertIn("slice b's", self.end(theirs))
         self.assertTrue(theirs.exists())

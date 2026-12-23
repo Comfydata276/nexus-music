@@ -163,13 +163,20 @@ def read_label(path):
         return None
 
 
+def used_until(path, label):
+    """Until when it may stay for a use since its label without the kit (`scripts/emu start`, an older kit),
+    which renews no label: that counts as a start. 0 if there was none, as after a walk that ended it."""
+    used = max((item.lstat().st_mtime for item in path.iterdir() if item.name != LABEL and not item.is_dir()), default=0)
+    return 0 if label.get("over") and used <= label["until"] else used + DAYS * 86400
+
+
 def free_for(path, slice_name, places):
     """Whether a walk of this slice may call this home its own: none is there yet, or it is the slice's own, or
     another's whose time is over. One without a label was made by somebody's hand, or by an older kit: it stays."""
     if not os.path.lexists(path):
         return True
     label = read_label(path)
-    return label is not None and (label["slice"] == slice_name or label["until"] <= places.now())
+    return label is not None and (label["slice"] == slice_name or max(label["until"], used_until(path, label)) <= places.now())
 
 
 def end_now(path, places):
@@ -224,11 +231,8 @@ def why_not(path, places, timed=True):
         return "its label is from later than now: the clock went back"                 # 2
     if timed and label["until"] > now:
         return f"it may stay until {when(label['until'])}"                            # 2
-    if timed and not label.get("over"):
-        # Used since without the kit (`scripts/emu start`, an older kit), which renews no label: that counts as a start.
-        used = max((item.lstat().st_mtime for item in path.iterdir() if item.name != LABEL and not item.is_dir()), default=0)
-        if used + DAYS * 86400 > now:
-            return f"used since its label was written: it may stay until {when(used + DAYS * 86400)}"              # 2
+    if timed and (used := used_until(path, label)) > now:
+        return f"used since its label was written: it may stay until {when(used)}"    # 2
     if timed and label["kind"] == "own":
         return "its time is over, and only its maker knows what is in it: `walks/homes delete` it"
     wrong = allowed(path, label["kind"], places)
@@ -342,7 +346,7 @@ def end_of_walk(homes, slice_name, places, keep=""):
         path = Path(path)
         if not os.path.lexists(path):
             continue
-        if path.suffix == ".avd" and allowed(path, "phone", places):
+        if path in (phone_home(places.main), phone_home(places.main / "walks" / "emulator")):
             stays = "; the phone stays, as it should (its folder is kept for good)"
             continue
         label = read_label(path)
