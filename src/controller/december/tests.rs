@@ -2,7 +2,7 @@ use nexus_core::nexus::events::{
     december::{self as core_page, Block, DecemberView, Policy, RecordingState, ViewState},
     lookback::{self, DayTotal, FirstPlay, LibraryCandidates, LocalDate, Lookback, Rank},
 };
-use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, SimpleText, WindowInner};
+use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, LogicalRect, SimpleText, WindowInner};
 use slint::{ComponentHandle, Model};
 use crate::{pages::{CardData, PageData, december}, search::Library, subsonic::{Playlist, Song}, ui};
 
@@ -280,8 +280,12 @@ fn december_unchanged_answer_keeps_the_drawn_models() {
     win.hide().unwrap();
 }
 
+/// A first song named at absurd length (WIN-FIX2 F): the whole title, and below it the artist and
+/// the time, clear of each other and reached by scrolling. (Until then the title was cut at two
+/// lines, and this asked for the time in sight without scrolling: a title never cut, about 24
+/// lines here, puts it below the window. Titles people have are in `fixes/first_song.rs`.)
 #[test]
-fn december_keeps_time_and_spoken_peaks() {
+fn december_keeps_an_endless_title_the_time_under_it_and_spoken_peaks() {
     let _loop = crate::controller::test_loop::take();
     let mut answer = two_dates(example(3));
     let title = "Glass Lantern on a very long winter night ".repeat(24);
@@ -290,7 +294,7 @@ fn december_keeps_time_and_spoken_peaks() {
         let win = window(width, height);
         let shown = draw(&win, &PageData::default(), &page(&answer));
         assert!(shown.blocks.row_count() > 0, "missing first-song card at {width}x{height}");
-        let mut first = shown.blocks.row_data(0).unwrap();
+        let first = shown.blocks.row_data(0).unwrap();
         assert!(first.spoken.contains(title.as_str()));
         assert_eq!(first.time.as_str(), "Tue 1 Dec, about 7:42 am");
         let core = core_page::view(Some(&answer), &LibraryCandidates::default(), ViewState::default());
@@ -307,15 +311,30 @@ fn december_keeps_time_and_spoken_peaks() {
         let last = shown.blocks.row_data(core.blocks.len() - 1).unwrap();
         assert_eq!(last.heading.as_str(), habits.heading.as_str());
         assert_eq!(last.spoken.as_str(), habits.spoken.as_str());
-        let snapshot = || {
-            win.window().take_snapshot().unwrap();
-            win.window().take_snapshot().unwrap()
+        let place = |wanted: &str| {
+            let item = word_items(&win).into_iter().find(|(text, _)| text == wanted).unwrap_or_else(|| panic!("no {wanted}")).1;
+            let r = item.geometry();
+            LogicalRect::new(item.map_to_window(r.origin), r.size)
         };
-        let full = snapshot();
-        // Change only the last glyph. The title above must leave the whole time visible.
-        first.time = "Tue 1 Dec, about 7:42 ax".into();
-        shown.blocks.set_row_data(0, first);
-        assert!(snapshot().as_bytes() != full.as_bytes(), "time cut at {width}x{height}");
+        let card = || (place(&title), place("Juniper Static"), place(&first.time));
+        let (name, artist, time) = card();
+        // The least it can take: letters of this face at this size average over 9 px, a line over 23.
+        let least = (title.len() as f32 * 9.0 / name.width()).ceil() * 23.0;
+        assert!(name.height() >= least, "{} of {least} px at {width}: the title is cut", name.height());
+        assert!(name.max_y() <= artist.min_y() && artist.max_y() <= time.min_y(), "{name:?} {artist:?} {time:?} at {width}");
+        // By the wheel, as a person gets there: the artist and the time stand whole in the page.
+        let page = 60.0..height - 84.0;
+        let seen = |r: &LogicalRect| page.contains(&r.min_y()) && page.contains(&r.max_y());
+        let reached = (0..60).any(|_| {
+            win.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(500., 300.), delta_x: 0., delta_y: -60.,
+            });
+            slint::platform::update_timers_and_animations();
+            let (name, artist, time) = card();
+            assert!(name.max_y() <= artist.min_y() && artist.max_y() <= time.min_y(), "at {width}, scrolled");
+            seen(&artist) && seen(&time)
+        });
+        assert!(reached, "the time can't be scrolled to at {width}x{height}: {:?}", card());
         win.hide().unwrap();
     }
 }
