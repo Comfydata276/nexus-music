@@ -1029,6 +1029,9 @@ export component StackPage inherits Rectangle {
     init => { View.period-keys = false; }
     property <bool> kinds-keys;
     property <bool> sub-keys;
+    // Over figures that are there already, a word on the last look stands in the room below the
+    // title, so that nothing moves as it comes and goes. (With a button beside it, it has a line.)
+    property <bool> note-under: App.route == "stats" && View.notice != "" && View.notice-action == "" && View.stats.length > 0;
     function periods-have-keys() {
         App.keys-in-queue = false;
         View.period-keys = true;
@@ -1113,29 +1116,43 @@ export component StackPage inherits Rectangle {
             if root.hero: Hero { }
             if root.hero: ActionBar { }
 
-            if !root.hero && View.title != "": HorizontalLayout {
-                padding-left: Theme.page-pad;
-                padding-right: Theme.page-pad;
-                padding-top: 8px;
-                padding-bottom: 12px;
-                spacing: 16px;
-                Text {
-                    horizontal-stretch: 1;
-                    text: View.title;
-                    color: Theme.text;
-                    font-family: Theme.display;
-                    font-size: 34px;
-                    font-weight: 800;
-                    overflow: elide;
-                }
-
-                if View.action != "": VerticalLayout {
-                    alignment: center;
-                    TextButton {
-                        primary: true;
-                        text: View.action;
-                        clicked => { View.action-clicked(); }
+            if !root.hero && View.title != "": Rectangle {
+                heading := HorizontalLayout {
+                    padding-left: Theme.page-pad;
+                    padding-right: Theme.page-pad;
+                    padding-top: 8px;
+                    padding-bottom: 12px + (root.note-under ? max(0px, under.preferred-height - 20px) : 0px);
+                    spacing: 16px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: View.title;
+                        color: Theme.text;
+                        font-family: Theme.display;
+                        font-size: 34px;
+                        font-weight: 800;
+                        overflow: elide;
                     }
+
+                    if View.action != "": VerticalLayout {
+                        alignment: center;
+                        TextButton {
+                            primary: true;
+                            text: View.action;
+                            clicked => { View.action-clicked(); }
+                        }
+                    }
+                }
+                // (In the 12 px left under the title, the 8 between rows, and the title's own foot.)
+                under := Text {
+                    visible: root.note-under;
+                    x: Theme.page-pad;
+                    y: heading.height + 4px - self.height;
+                    width: parent.width - 2 * Theme.page-pad;
+                    height: self.preferred-height;
+                    text: root.note-under ? View.notice : "";
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
                 }
             }
 
@@ -1238,7 +1255,7 @@ export component StackPage inherits Rectangle {
             }
 
             // How something long-running on this page stands, and what can be done about it.
-            if !root.hero && View.notice != "": HorizontalLayout {
+            if !root.hero && !root.note-under && View.notice != "": HorizontalLayout {
                 padding-left: Theme.page-pad;
                 padding-right: Theme.page-pad;
                 padding-bottom: 8px;
