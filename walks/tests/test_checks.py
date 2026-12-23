@@ -177,4 +177,4 @@ class TypedInASearch(Check):
 
     def test_what_was_looked_at_is_said(self):
         self.look()
-        self.assertEqual(self.h.figures["searched for what was typed"], {"the server's output, letters": 18, "the app's logs": ["title-bar.log"]})
+        self.assertEqual(self.h.figures["searched for what was typed"], {"the server's output, letters": 16, "the app's logs": ["title-bar.log"]})

@@ -1356,12 +1356,17 @@ async def search_by_the_whole_library(h):
 
 
 def typed_nowhere_kept(h, pc):
-    """What the guests typed in the search is neither in the server's output nor in the app's logs."""
-    logs = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True)
+    """What the guests typed in the search is neither in the server's output nor in the app's logs, of which there are
+    some: what was looked at is in the figures."""
+    logs = subprocess.run(["docker", "logs", h.run.name("backend")], capture_output=True, check=True)
     said_out = (logs.stdout + logs.stderr).decode(errors="replace").casefold()
+    assert said_out.strip(), "the server's output is empty: nothing was looked at"
     in_logs = [text for text in ("copper th", "marrow", "zzzz", "glass meadow") if text in said_out]
-    in_app = [path.name for path in (pc.home / "profile").rglob("*") if path.is_file() and path.suffix in (".log", ".txt", ".jsonl")
-              and any(text in path.read_bytes().lower() for text in (b"copper th", b"zzzz", b"marrow"))]
+    files = [path for path in sorted((pc.home / "profile").rglob("*")) if path.is_file() and path.suffix in (".log", ".txt", ".jsonl")]
+    # (The log of plays holds ids and times, never words: with it alone nothing was looked at.)
+    assert any(not path.name.startswith("plays") for path in files), f"no log of the app's to look in: {[path.name for path in files]}"
+    in_app = [path.name for path in files if any(text in path.read_bytes().lower() for text in (b"copper th", b"zzzz", b"marrow"))]
+    h.figures["searched for what was typed"] = {"the server's output, letters": len(said_out.strip()), "the app's logs": [path.name for path in files]}
     same((in_logs, in_app), ([], []), "a typed search in the server's output or the app's logs")
 
 
