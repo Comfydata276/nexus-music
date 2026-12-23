@@ -96,18 +96,24 @@ def old_templates(places, now_made):
 def make_template(run, template, say):
     if whole(template):
         return template
+    # Under another name until Wine has ended: its registry is there long before it is done. One name for
+    # every slice's maker, so that one left behind by a killed walk is ended before the next begins.
+    making = template.with_name(template.name + ".making")
+    name = "nexus-walk-shared-template"
+    sh("docker", "rm", "-f", name, check=False, timeout=60)
+    for half in template.parent.glob("wine-template-*.making"):
+        shutil.rmtree(half, ignore_errors=True)
     shutil.rmtree(template, ignore_errors=True)
-    template.mkdir(parents=True)
+    making.mkdir(parents=True)
     say("windows: making the template Wine home (once, about a minute)")
-    name = run.name("wine-template")
-    sh("docker", "rm", "-f", name, check=False)
     sh("docker", "run", "--rm", "--init", "--name", name, "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
-       "-v", f"{template}:/walk", "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64",
+       "-v", f"{making}:/walk", "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64",
        "-e", "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d", "-e", "WINEDEBUG=-all",
        run.wine_image, "bash", "-c", "/usr/lib/wine/wine64 wineboot -i && /usr/lib/wine/wineserver -w", timeout=300)
-    size = (template / "wine" / "system.reg").stat().st_size
+    size = (making / "wine" / "system.reg").stat().st_size
     if size < 1_000_000:
         raise WindowsError(f"the template Wine home's registry is {size} bytes: Wine did not save it")
+    making.rename(template)
     return template
 
 

@@ -21,17 +21,19 @@ from config import Run  # noqa: E402
 class StartingCopy(House):
     def setUp(self):
         super().setUp()
-        self.image, self.made = "0123456789ab", []
+        self.image, self.made, self.ended = "0123456789ab", [], []
         self.enterContext(mock.patch.object(windows, "sh", self.docker))
 
-    def docker(self, *words, **_):
+    def docker(self, *words, **how):
         words = [str(word) for word in words]
+        if words[:3] == ["docker", "rm", "-f"]:
+            self.ended.append((words[3], how.get("timeout")))
         if words[:3] == ["docker", "image", "inspect"]:
             return SimpleNamespace(stdout=f"sha256:{self.image}{'0' * 52}\n".encode())
         if words[:2] == ["docker", "run"]:
             template = Path(words[words.index("-v") + 1].split(":")[0])
             time.sleep(0.2)
-            self.made.append(template.name)
+            self.made.append(template.name.removesuffix(".making"))
             self.write(template / "wine" / "system.reg", "r" * 1_100_000)
             self.write(template / "wine" / "drive_c" / "file")
         return SimpleNamespace(stdout=b"")
@@ -74,6 +76,30 @@ class StartingCopy(House):
         self.assertEqual(done, [1])
         self.assertEqual(sorted(path.name[-1] for path in self.p.shared.glob("wine-template-*")), ["b", "c", "s"])
         self.assertTrue(other.exists())
+
+    def test_a_maker_killed_halfway_leaves_nothing_to_copy_from(self):
+        """Wine writes its registry half a minute into the making: its size alone says nothing."""
+        def killed(*words, **_):
+            self.docker(*words)
+            if [str(word) for word in words[:2]] == ["docker", "run"]:
+                raise KeyboardInterrupt
+            return self.docker(*words) if "inspect" in words else SimpleNamespace(stdout=b"")
+        with mock.patch.object(windows, "sh", killed), self.assertRaises(KeyboardInterrupt), self.use():
+            pass
+        self.assertFalse((self.p.shared / "wine-template-0123456789ab").exists())
+        with self.use("b") as template:
+            self.assertEqual(template, self.p.shared / "wine-template-0123456789ab")
+        self.assertEqual(self.made, [self.made[0]] * 2)
+        self.assertEqual([path.name for path in self.p.shared.glob("wine-template-*")], ["wine-template-0123456789ab"])
+
+    def test_who_makes_it_ends_a_maker_left_behind_by_any_slice(self):
+        for image, slice_name in (("aaaaaaaaaaaa", "a"), ("bbbbbbbbbbbb", "b")):
+            self.image = image
+            with self.use(slice_name):
+                pass
+        self.assertEqual(len(self.ended), 2)
+        self.assertEqual(len({name for name, _ in self.ended}), 1)
+        self.assertTrue(all(limit for _, limit in self.ended))       # (docker hanging would hold every slice)
 
     def test_ten_copies_leave_it_as_it_was(self):
         def sums(folder):
