@@ -1,7 +1,8 @@
 //! The same file under a new id. The music server names a song by its tags until it has matched it
 //! to MusicBrainz. Of a recording that is on several albums, the lowest-numbered one whose file is
 //! there has the plain `song:` id and the others one with their album's number: when that album
-//! goes, or its disk is away for a day, **the plain id passes to another album's file**. A download
+//! goes, or its disk is away for a day, **the plain id passes to another album's file**, and stays
+//! there; so does an id with the number of an album that has gone. A download
 //! is kept by the id: with this it is given the one that its file has now, and is not fetched again.
 //!
 //! So that an id is still in the library says nothing by itself: the question is always whether it
@@ -104,15 +105,14 @@ impl NewIds {
 /// The name for the file of a new download. `stem`: made of its id by the app; `ending`: without the
 /// dot. `taken`: whether **another** download names that file, or it may not be replaced: after
 /// [`renamed`] a file can have the name that another id would give it, and belongs to the download
-/// that names it.
-pub fn file_name(stem: &str, ending: &str, taken: impl Fn(&str) -> bool) -> String {
-    let mut name = format!("{stem}.{ending}");
-    let mut number = 1;
-    while taken(&name) {
-        number += 1;
-        name = format!("{stem}.{number}.{ending}");
-    }
-    name
+/// that names it. It goes by the app's list and by what is being fetched now, and never says yes
+/// because of an error, as with a folder that cannot be read.
+///
+/// None: a hundred names are taken, which no list comes to. Then this fetch has failed, as over a
+/// file that cannot be written: no file is ever replaced for it.
+pub fn file_name(stem: &str, ending: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let numbered = (2..=100).map(|number| format!("{stem}.{number}.{ending}"));
+    std::iter::once(format!("{stem}.{ending}")).chain(numbered).find(|name| !taken(name))
 }
 
 /// The downloads that get another id: asked each time the app has a new, whole and settled copy of
@@ -359,10 +359,22 @@ mod tests {
     #[test]
     fn a_new_file_never_has_the_name_of_another_downloads() {
         let named = |names: &'static [&'static str]| file_name("5f", "flac", |name| names.contains(&name));
-        assert_eq!(named(&[]), "5f.flac");
-        assert_eq!(named(&["5f.mp3", "6a.flac"]), "5f.flac");
-        assert_eq!(named(&["5f.flac"]), "5f.2.flac");
-        assert_eq!(named(&["5f.2.flac", "5f.flac"]), "5f.3.flac");
+        assert_eq!(named(&[]).as_deref(), Some("5f.flac"));
+        assert_eq!(named(&["5f.mp3", "6a.flac"]).as_deref(), Some("5f.flac"));
+        assert_eq!(named(&["5f.flac"]).as_deref(), Some("5f.2.flac"));
+        assert_eq!(named(&["5f.2.flac", "5f.flac"]).as_deref(), Some("5f.3.flac"));
+    }
+
+    #[test]
+    fn looking_for_a_free_name_ends_and_gives_none_that_is_taken() {
+        let asked = std::cell::Cell::new(0);
+        let always = |_: &str| {
+            asked.set(asked.get() + 1);
+            assert!(asked.get() <= 100, "it goes on asking");
+            true
+        };
+        assert_eq!(file_name("5f", "flac", always), None);
+        assert_eq!(asked.get(), 100);
     }
 
     #[test]
