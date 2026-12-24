@@ -413,7 +413,6 @@ impl Rig {
         bench::signed_in(&self.bench.sign_in_at_the_page(bench::with_password(self.made[0].email, NEXUS_PASSWORD), 9))
     }
 
-    /// The sound a ticket is for: the status, two of the headers, and what came.
     /// What the admin's page is answered.
     fn listed(&self, page: &SignedIn, call: listed::Call) -> listed::Answer {
         let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call }).unwrap();
@@ -421,6 +420,7 @@ impl Rig {
         match admin::read_reply::<listed::Answer>(status, &bytes).unwrap() { admin::Reply::Done(answer) => answer, admin::Reply::Refused(why) => panic!("{why:?}") }
     }
 
+    /// The sound a ticket is for: the status, two of the headers, and what came.
     fn hear(&self, ticket: &str, range: Option<&str>) -> (u16, Option<String>, Option<String>, Vec<u8>) {
         let mut request = Request::get(asks::SOUND_PATH).header(asks::SOUND_HEADER, ticket);
         if let Some(range) = range { request = request.header("range", range); }
@@ -1417,6 +1417,22 @@ fn a_held_file_is_heard_with_a_ticket_and_by_nobody_else() {
     assert_eq!(rig.hear(&ticket, None).0, 404, "and so is the request");
 }
 
+/// Good tickets, wrong ones and old ones, in a process of its own: it writes nothing at all.
+#[test]
+fn hearing_a_held_file_writes_nothing_in_the_log() {
+    for test in ["a_held_file_is_heard_with_a_ticket_and_by_nobody_else", "only_the_newest_few_of_a_persons_tickets_are_good"] {
+        let name = format!("asks::tests::{test}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads", "1", "--color", "never"]).output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success() && said.contains("1 passed"), "{said}");
+        let own: Vec<&str> = said.lines().filter(|line| {
+            !(line.is_empty() || *line == "running 1 test" || *line == format!("test {name} ... ok") || line.starts_with("test result: ok. 1 passed"))
+        }).collect();
+        assert_eq!((own, String::from_utf8(output.stderr).unwrap()), (Vec::new(), String::new()), "{test}");
+    }
+}
+
 #[test]
 fn only_the_newest_few_of_a_persons_tickets_are_good() {
     let (rig, this) = with_a_held_file("tickets");
@@ -1432,15 +1448,20 @@ fn a_held_file_that_is_kept_is_here_at_once_and_one_that_is_not_is_looked_for_ag
     let other = This { found_ms: 78, ..this.clone() };
     assert_eq!(rig.call(1, Call::Keep { this: other }), Answer::Refused { reason: Refusal::NotNow }, "not the file that was heard");
     assert_eq!(rig.world().jobs[0].status, "blocked");
+    let ticket = rig.ticket(1, &this);
+    assert_eq!(rig.hear(&ticket, None).0, 200);
     rig.world().calls.clear();
     let Answer::Row { row } = rig.call(1, Call::Keep { this: this.clone() }) else { panic!() };
+    assert_eq!(rig.hear(&ticket, None).0, 404, "the ticket was for the file while it was held");
     assert_eq!((row.state, row.held.len(), row.may_decide, row.arrived_ms.is_some()), (State::Here, 0, false, true));
     let who: Vec<_> = rig.world().calls.iter().filter(|(_, _, path)| path.ends_with("/approve")).map(|(who, _, _)| who.clone()).collect();
     assert_eq!(who, ["ana"], "it is hers to say");
     assert_eq!(rig.call(1, Call::Another { this }), Answer::Refused { reason: Refusal::NotNow }, "said once already");
 
     let (rig, this) = with_a_held_file("another");
+    let ticket = rig.ticket(1, &this);
     let Answer::Row { row } = rig.call(1, Call::Another { this }) else { panic!() };
+    assert_eq!(rig.hear(&ticket, None).0, 404);
     assert_eq!((row.state, row.why, row.held.len()), (State::Waiting, None, 0));
     assert_eq!(rig.world().jobs[0].status, "pending");
 }

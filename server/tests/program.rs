@@ -408,8 +408,21 @@ fn its_log_holds_no_address_header_target_or_body() {
         let _ = stream.read_to_end(&mut answer);
         assert_eq!(!answer.is_empty(), answered, "{from}: {}", String::from_utf8_lossy(&answer));
     }
+    // A ticket for a held file, which this server never gave.
+    let ticket = "feedface".repeat(8);
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+    socket.connect(&at.into()).unwrap();
+    let mut stream: TcpStream = socket.into();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(stream, "GET {} HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\n{}: {ticket}\r\nConnection: close\r\n\r\n",
+        nexus_core::nexus::asks::SOUND_PATH, nexus_core::nexus::asks::SOUND_HEADER).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.starts_with("HTTP/1.1 404 ") && !answer.contains(&ticket), "{answer}");
     let written = stop(child);
-    for secret in ["127.0.0.3", "127.0.0.2:", "marker"] {
+    for secret in ["127.0.0.3", "127.0.0.2:", "marker", &ticket, nexus_core::nexus::asks::SOUND_PATH] {
         assert!(!written.contains(secret), "the log holds {secret:?}: {written}");
     }
     // What it does say: that it started, and with which settings.

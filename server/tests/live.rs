@@ -529,6 +529,9 @@ async fn every_registered_http_route_stamps_what_reaches_its_service() {
         assert_eq!(head.backend(), Some(id), "{method} {route} returned {}", head.status);
         if method == "POST" {
             assert!((400..500).contains(&head.status), "{route} accepted an incomplete unauthenticated request");
+        } else if route == nexus_core::nexus::asks::SOUND_PATH {
+            // The one GET that wants something of the caller: nothing is there without a ticket.
+            assert_eq!(head.status, 404, "{route} without a ticket");
         } else {
             assert!((200..400).contains(&head.status), "{method} {route} returned {}", head.status);
         }
