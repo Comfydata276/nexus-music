@@ -331,6 +331,14 @@ impl Client {
         )
     }
 
+    /// Whether it also has suggestions and 30 seconds of a song ([`asks::MORE_CAPABILITY`]).
+    pub fn asks_more_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|_| self.asks_supported()) else { return false };
+        self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.asks_more_hello.iter().any(|(origin, backend)| *origin == saved.nexus && *backend == session.scope.backend)
+        )
+    }
+
     /// The current online session has a confirmed origin offering lyric search.
     /// Never ask for a hello just to service an optional typeahead lookup.
     pub fn lyrics_search_supported(&self) -> bool {
@@ -356,6 +364,10 @@ impl Client {
         self.asks_hello.retain(|(at, _)| at != origin);
         if hello.does(asks::CAPABILITY) {
             self.asks_hello.push((origin.to_owned(), hello.id));
+        }
+        self.asks_more_hello.retain(|(at, _)| at != origin);
+        if hello.does(asks::MORE_CAPABILITY) {
+            self.asks_more_hello.push((origin.to_owned(), hello.id));
         }
         self.lookback_hello.retain(|(at, _)| at != origin);
         if hello.does(events::lookback::CAPABILITY) {

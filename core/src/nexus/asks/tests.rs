@@ -31,9 +31,12 @@ fn number(n: u64) -> RowId {
 fn row(n: u64, state: State) -> Row {
     Row {
         row: number(n), what: What::Song(song()), picture: picture(), asked_ms: 1_798_077_868_285, arrived_ms: None, state, why: None, here: 0, of: 1, percent: None,
-        may_take_back: false, may_try_again: false,
+        held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
     }
     .with_buttons()
+}
+fn held(doubts: Vec<Doubt>) -> Held {
+    Held { held: HeldId::new("42").unwrap(), found_ms: 1_798_077_900_000, title: text("Isobar"), doubts }
 }
 fn message(call: Call) -> Message {
     Message { head: RequestHead { speaks: SPEAKS, restore: 2 }, call }
@@ -65,6 +68,11 @@ fn every_call_is_read_as_it_was_written() {
         Call::Mine { before: Some(number(7)), which: Which::All },
         Call::TakeBack { row: number(7) },
         Call::Again { row: number(7) },
+        Call::Suggest,
+        Call::Clip { song: song() },
+        Call::Listen { this: held(Vec::new()).this(number(7)) },
+        Call::Keep { this: held(Vec::new()).this(number(7)) },
+        Call::Another { this: held(Vec::new()).this(number(7)) },
     ] {
         let asked = message(call);
         let body = write_call(&asked).unwrap();
@@ -111,6 +119,7 @@ fn what_is_not_a_call_is_refused() {
         r#"{"ask":"ask_many","request_id":1,"what":[]}"#.to_owned(),
         r#"{"ask":"take_back","row":0}"#.to_owned(),
         r#"{"ask":"begin"}"#.to_owned(),
+        r#"{"ask":"keep","this":{"row":1,"held":"../jobs","found_ms":1}}"#.to_owned(),
         r#"{"ask":"take_back","row":1,"row":2}"#.to_owned(),
     ] {
         assert!(read_call(format!(r#"{{{head},"call":{call}}}"#).as_bytes()).is_err(), "{call}");
@@ -127,7 +136,15 @@ fn every_answer_is_read_as_it_was_written() {
     for answer in [
         Answer::Status { on: true, reachable: false },
         Answer::Found { looked: false, songs: vec![found.clone()], albums: vec![release.clone()], artists: vec![artist.clone()] },
-        Answer::Artist { artist, albums: vec![release.clone()] },
+        Answer::Artist { artist: artist.clone(), albums: vec![release.clone()], beside: Beside::default() },
+        Answer::Artist {
+            artist: artist.clone(), albums: Vec::new(),
+            beside: Beside { popular: vec![found.clone()], similar: vec![artist.clone()], story: Story::new("Made up for this.") },
+        },
+        Answer::Suggested { artists: vec![Suggestion { artist, because: vec![text("Juniper Static")] }] },
+        Answer::Sound { sound: Sound::Clip(ClipAddress::new("https://audio.example.com/a.m4a").unwrap()) },
+        Answer::Sound { sound: Sound::Held(Ticket::new(&"0f".repeat(32)).unwrap()) },
+        Answer::Row { row: Row { held: vec![held(vec![Doubt::Longer])], ..row(7, State::Check) }.with_buttons() },
         Answer::Album { album: release, songs: vec![found] },
         Answer::Row { row: Row { why: Some(Why::NotFound), percent: Some(40), ..row(7, State::Failed) } },
         Answer::Taken { count: 499 },
@@ -190,6 +207,33 @@ fn the_longest_answers_fit() {
     let rows = fitted(rows, ROWS_MAX);
     assert_eq!(rows.len(), ROWS_MAX);
     write_reply(&done(Answer::Mine { rows, more: true })).unwrap();
+    // One request with as many held songs as a row names.
+    let full = Row { held: vec![Held { title: wide(1), ..held(vec![Doubt::Title]) }; HELD_MAX], ..row(7, State::Check) };
+    write_reply(&done(Answer::Row { row: full.clone() })).unwrap();
+    let over = Row { held: vec![held(Vec::new()); HELD_MAX + 1], ..full };
+    assert!(write_reply(&done(Answer::Row { row: over })).is_err());
+}
+
+/// An app that came before these reads the rest, and a server that came before them is read.
+#[test]
+fn what_an_artist_has_beside_the_albums_may_be_missing() {
+    let artist = FoundArtist { artist_id: mbid(ARTIST), name: text("Brindle Hollow"), about: None, picture: None };
+    let answer = Answer::Artist { artist, albums: Vec::new(), beside: Beside::default() };
+    let written = json!({"answer": "artist", "artist": {"artist_id": ARTIST, "name": "Brindle Hollow"}, "albums": []});
+    assert_eq!(serde_json::to_value(&answer).unwrap(), written);
+    assert_eq!(serde_json::from_value::<Answer>(written).unwrap(), answer);
+}
+
+#[test]
+fn a_held_song_says_why_and_who_may_decide() {
+    let doubts = vec![Doubt::Longer, Doubt::Title];
+    let one = Row { held: vec![held(doubts)], ..row(7, State::Check) }.with_buttons();
+    assert!(one.may_decide && one.may_take_back);
+    assert_eq!(one.line(), "Found something that may not be it: it's longer than the song, and its title isn't quite the same. If nobody checks it in three days, it's looked for again");
+    let whole = |state, held| Row { what: What::Album(album()), here: 4, of: 12, held, ..row(7, state) }.with_buttons();
+    assert_eq!(whole(State::Check, vec![held(Vec::new())]).line(), "1 song needs a check. If nobody checks in three days, it's looked for again");
+    assert_eq!(whole(State::Coming, vec![held(Vec::new()); 2]).line(), "Downloading, 4 of 12 here. 2 songs need a check");
+    assert!(!whole(State::Coming, Vec::new()).may_decide);
 }
 
 #[test]

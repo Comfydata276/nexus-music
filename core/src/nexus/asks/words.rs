@@ -1,13 +1,19 @@
 //! The sentence under a request, the same in both apps.
 
-use super::{Row, State, What, Why};
+use super::said::counted;
+use super::{Row, State, WHO_DECIDES, What, Why, held};
 
 impl Row {
     /// Fills in what may be done with it, from its state and why. (Asking again for what is
     /// not allowed, or cannot be told apart, would only end the same way.)
     pub fn with_buttons(self) -> Self {
         let pointless = self.state == State::Failed && matches!(self.why, Some(Why::NotAllowed | Why::Unclear));
-        Self { may_take_back: self.state.may_take_back(), may_try_again: self.state.may_try_again() && !pointless, ..self }
+        Self {
+            may_take_back: self.state.may_take_back(),
+            may_try_again: self.state.may_try_again() && !pointless,
+            may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty(),
+            ..self
+        }
     }
 
     /// When it came. (A server that does not say: when it was asked for.)
@@ -17,6 +23,18 @@ impl Row {
 
     /// How it is with this request, in words for the person who made it.
     pub fn line(&self) -> String {
+        // An album says how many; which they are, and why, is in the list of them.
+        if let (What::Album(_), held @ 1..) = (&self.what, self.held.len()) {
+            let check = format!("{} {} a check", counted(held, true), if held == 1 { "needs" } else { "need" });
+            return match self.state {
+                State::Check => format!("{check}. If nobody checks in three days, it's looked for again"),
+                _ => format!("{}. {check}", self.line_without()),
+            };
+        }
+        self.line_without()
+    }
+
+    fn line_without(&self) -> String {
         let songs = || format!("{} of {} here", self.here, self.of);
         let is_album = matches!(self.what, What::Album(_));
         match (self.state, self.why) {
@@ -25,7 +43,11 @@ impl Row {
             (State::Waiting, _) => "Looking for it".into(),
             (State::Coming, _) if is_album && self.of > 0 => format!("Downloading, {}", songs()),
             (State::Coming, _) => "Downloading".into(),
-            (State::Check, _) => "Found something that may not be it. If nobody checks it in three days, it's looked for again".into(),
+            (State::Check, _) => {
+                let doubts = self.held.first().map(|held| held::said(&held.doubts)).filter(|said| !said.is_empty());
+                let doubts = doubts.map(|said| format!(": {said}")).unwrap_or_default();
+                format!("Found something that may not be it{doubts}. If nobody checks it in three days, it's looked for again")
+            }
             (State::NotOut, _) => "Not released yet. It's looked for once it's out".into(),
             (State::Part, Some(Why::SourceFailed)) => format!("{}. The server has nowhere to download the rest from. Tell its admin", songs()),
             (State::Part, _) => format!("{}. The rest is looked for again every day", songs()),

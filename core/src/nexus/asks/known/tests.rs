@@ -1,6 +1,6 @@
 use super::*;
 use crate::nexus::asks::Went;
-use crate::nexus::asks::{Album, Mbid, Song, Text};
+use crate::nexus::asks::{Album, Held, HeldId, Mbid, Song, Text};
 
 const ON: u64 = 7;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -28,7 +28,7 @@ fn song(n: u64) -> What {
 fn row(n: u64, state: State) -> Row {
     Row {
         row: id(n), what: song(n), picture: None, asked_ms: n * DAY, arrived_ms: (state == State::Here).then_some(n * DAY), state, why: None, here: 0, of: 1, percent: None,
-        may_take_back: state.open(), may_try_again: state.missing(),
+        held: Vec::new(), may_decide: false, may_take_back: state.open(), may_try_again: state.missing(),
     }
 }
 
@@ -54,6 +54,10 @@ fn the_page_has_three_parts_with_the_newest_first() {
     let parts = known.parts(30 * DAY);
     assert_eq!(numbers(parts.arrived), [29, 16], "of the last 14 days");
     assert_eq!(numbers(parts.coming), [24, 30, 26, 3, 2], "what needs a check first, and however long ago it was asked for");
+    // An album of which one song needs it, while the rest is on its way.
+    let held = Held { held: HeldId::new("1").unwrap(), found_ms: 1, title: text("Song"), doubts: Vec::new() };
+    let one_held = self::known(vec![row(3, Coming), Row { held: vec![held], ..row(2, Coming) }, row(1, Asked)]);
+    assert_eq!(numbers(one_held.parts(DAY).coming), [2, 3, 1]);
     assert_eq!(numbers(parts.missing), [28, 25]);
     assert_eq!(known.on_their_way(), 5);
 }

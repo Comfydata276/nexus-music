@@ -101,7 +101,7 @@ impl Asks {
             }
             Call::Artist { artist_id } => {
                 let (artist, albums) = self.looked_up(person, login, async |own| self.aurral().artist(own, &artist_id).await).await?;
-                Ok(Answer::Artist { artist, albums: fitted(albums, LISTED_MAX) })
+                Ok(asks::artist_answer(artist, albums, asks::Beside::default()))
             }
             Call::Album { album_id } => {
                 let (album, songs) = self.looked_up(person, login, async |own| self.aurral().album_page(own, &album_id).await).await?;
@@ -131,6 +131,8 @@ impl Asks {
                 let kept = self.one_of(Some(person.account), row).await?;
                 Ok(Answer::Row { row: self.again(kept).await?.shown() })
             }
+            // (Not said to be there: `asks_more` is not in `hello`.)
+            Call::Suggest | Call::Clip { .. } | Call::Listen { .. } | Call::Keep { .. } | Call::Another { .. } => Err(Refusal::NotDealtWith),
         }
     }
 

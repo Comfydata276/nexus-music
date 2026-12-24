@@ -287,10 +287,10 @@ impl Known {
                 _ => parts.coming.push(row),
             }
         }
+        // What waits for a check is first: it is the one thing here a person can move on.
+        parts.coming.sort_by_key(|row| row.state != State::Check && row.held.is_empty());
         // (A song asked for last week can come after one of today's.)
         parts.arrived.sort_by_key(|row| std::cmp::Reverse((row.came_ms(), row.row)));
-        // What somebody has to look at is first.
-        parts.coming.sort_by_key(|row| row.state != State::Check);
         parts
     }
 

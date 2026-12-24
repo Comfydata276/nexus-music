@@ -121,7 +121,7 @@ mod tests {
             account: AccountId::new(4).unwrap(), name: Name::new("Wren").unwrap(),
             row: Row {
                 row: number(row), what: What::Album(album), picture: None, asked_ms: 1_800_000_000_000, arrived_ms: None, state: State::Part, why: Some(Why::NotFound),
-                here: 3, of: 12, percent: None, may_take_back: false, may_try_again: true,
+                here: 3, of: 12, percent: None, held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: true,
             },
         }
     }
