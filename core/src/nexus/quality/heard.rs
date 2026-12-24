@@ -95,12 +95,27 @@ fn rate(bitrate: u64) -> Option<u32> {
     RATES.into_iter().min_by_key(|rate| far(*rate)).filter(|rate| far(*rate) * 25 <= u64::from(*rate) * 1_000)
 }
 
+/// Whether so many bytes are about so many seconds at this rate: within a twenty-fifth, and a
+/// second more or less, as lengths are given in whole ones. With either unknown nothing speaks
+/// against it.
+fn bears_out(bytes: u64, seconds: u32, bitrate: u32) -> bool {
+    let (bits, rate, seconds) = (bytes.saturating_mul(8), u64::from(bitrate), u64::from(seconds));
+    bytes == 0 || seconds == 0 || bits.saturating_mul(25) <= rate * (seconds + 1) * 26 && bits.saturating_mul(25) >= rate * (seconds - 1) * 24
+}
+
 /// The rate of an MP3 that a song was converted to, in kbps, for [`super::words::converted`]: as
 /// the player reads it off the MP3; before that is opened, from the size of one that is on this
 /// device whole, in bytes and seconds. 0: not known yet. **Never the rate that was asked for:** the
 /// server's encoder goes lower where a song has few kHz.
+///
+/// Give both where both are known: a rate that the size does not bear out is not said. Such an MP3
+/// is no conversion, but an old copy of the song's file, with a rate that changes: its first frame
+/// says nothing of the rest. (What the server converts has no picture in it.)
 pub fn arriving(heard: Option<&Heard>, size: Option<(u64, u32)>) -> u32 {
     if let Some(heard) = heard.filter(|heard| heard.codec == Codec::Mp3 && heard.bitrate > 0) {
+        if size.is_some_and(|(bytes, seconds)| !bears_out(bytes, seconds, heard.bitrate)) {
+            return 0;
+        }
         return rate(heard.bitrate.into()).unwrap_or(heard.bitrate.saturating_add(500) / 1_000);
     }
     size.filter(|(_, seconds)| *seconds > 0).and_then(|(bytes, seconds)| rate(bytes.saturating_mul(8) / u64::from(seconds))).unwrap_or(0)
@@ -178,7 +193,20 @@ mod tests {
         assert_eq!(arriving(None, Some((4_812_000, 200))), 192);
         assert_eq!(arriving(None, Some((5_990_000, 200))), 0, "no rate is near: nothing is claimed");
         assert_eq!(arriving(None, Some((5_990_000, 0))), 0);
-        assert_eq!(arriving(Some(&mp3(160_000)), Some((4_812_000, 200))), 160);
+        assert_eq!(arriving(Some(&mp3(160_000)), Some((4_012_000, 200))), 160);
         assert_eq!(arriving(Some(&heard(Codec::Flac, 44_100, 16)), Some((4_812_000, 200))), 192, "of the song before");
+    }
+
+    /// An old copy of an MP3 whose own rate changes looks like a conversion: the server's file has
+    /// another size by now.
+    #[test]
+    fn a_rate_that_the_size_does_not_bear_out_is_not_said() {
+        // 245 kbps on the whole, with a quiet beginning; and the other way round.
+        assert_eq!(arriving(Some(&mp3(128_000)), Some((6_125_000, 200))), 0);
+        assert_eq!(arriving(Some(&mp3(320_000)), Some((6_125_000, 200))), 0);
+        // A real one, also a very short one whose length was rounded; and with nothing to hold it against.
+        for (bytes, seconds) in [(6_400_000, 200), (6_401_500, 200), (345_000, 10), (300_000, 10), (0, 200), (6_400_000, 0)] {
+            assert_eq!(arriving(Some(&mp3(256_000)), Some((bytes, seconds))), 256, "{bytes} in {seconds}");
+        }
     }
 }
