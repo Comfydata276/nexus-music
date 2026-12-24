@@ -119,9 +119,12 @@ pub(crate) fn artist(n: u64, name: &str) -> FoundArtist {
     FoundArtist { artist_id: mbid(n), name: text(name), about: None, picture: None }
 }
 
+/// (All of a test's are asked for at the same moment: their order is that of their numbers,
+/// however long making them takes.)
 pub(crate) fn row(n: u64, what: What, state: State) -> Row {
+    static NOW: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap());
     Row {
-        row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(), state,
+        row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: *NOW, state,
         why: None, arrived_ms: None, here: 0, of: 1, percent: None, held: Vec::new(), may_decide: false, may_take_back: state != State::Here, may_try_again: state == State::Failed,
     }
 }
