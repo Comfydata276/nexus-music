@@ -46,8 +46,6 @@ pub struct TrackRequest {
     /// When streaming: where to keep the file once it has all arrived, so it needn't be
     /// fetched again, and by what the whole song is known.
     pub keep: Option<(PathBuf, Least)>,
-    /// An internet radio stream: endless, with no seeking.
-    pub live: bool,
     pub url: String,
     /// True when the server sends the original file, which supports byte ranges.
     pub ranged: bool,

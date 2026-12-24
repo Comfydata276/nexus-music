@@ -800,7 +800,7 @@ pub(crate) fn started(
         COUNTERS.drop_event();
         return;
     };
-    let from = origin.cloned().unwrap_or_else(|| played_from(route, song));
+    let from = origin.cloned().unwrap_or_else(|| played_from(route));
     let facts = player.map(|player| start_facts(song, player, &from));
     let start = Kind::Start {
         song_id,
@@ -876,7 +876,7 @@ fn mix_id(id: &str) -> Option<String> {
     (id.chars().take(events::TEXT_CHARS + 1).count() <= events::TEXT_CHARS).then(|| id.to_owned())
 }
 
-fn played_from(route: &str, song: &crate::subsonic::Song) -> events::PlayedFrom {
+fn played_from(route: &str) -> events::PlayedFrom {
     use events::PlayedFrom;
     if route == "liked" {
         return PlayedFrom::LikedSongs;
@@ -1274,8 +1274,7 @@ pub(crate) mod tests {
     #[test]
     fn where_a_play_is_from_with_aurrals_ids_and_the_apps_own() {
         use events::PlayedFrom;
-        let song = crate::subsonic::Song::default();
-        let from = |route: &str| played_from(route, &song);
+        let from = played_from;
         assert!(from("mix:genre:Post Rock") == PlayedFrom::Mix { id: "genre:Post Rock".into() });
         assert!(from("mix:genre:Cançó") == PlayedFrom::Mix { id: "genre:Cançó".into() });
         assert!(from("album:album:release-group:7a") == PlayedFrom::Album { id: "album:release-group:7a".into() });
