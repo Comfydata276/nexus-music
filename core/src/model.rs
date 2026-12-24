@@ -189,10 +189,14 @@ pub struct Playlist {
     /// When it last changed, as the server writes it; the same in the list of playlists as in the
     /// playlist itself. **Only ever compared, and only for being the same**: it can go back.
     ///
-    /// The songs known of a playlist are still its songs, in their order, if `song_count`,
-    /// `duration` and this are as they were when the songs were read. All three are needed: this
-    /// moves with an edit, a new order among them, but not when a song's file goes. It also moves
-    /// when only the name or a picture did, which costs one reading for nothing.
+    /// A playlist whose `song_count`, `duration` and this are as they were when its songs were
+    /// read need not be read again. All three are asked: this moves with an edit, a new order among
+    /// them, but not when a song's file goes. It also moves when only the name or a picture did,
+    /// which costs one reading for nothing.
+    ///
+    /// **Two cases none of them shows:** a song exchanged for another copy with the same title and
+    /// artist, and a song that got another id. (For the second: read again what holds an id that a
+    /// new copy of the library hasn't.) Empty is not known, and never the same as anything.
     pub changed: String,
     #[serde(rename = "entry")]
     pub songs: Vec<Song>,
