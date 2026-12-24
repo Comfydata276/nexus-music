@@ -1,0 +1,220 @@
+use super::*;
+use nexus_core::nexus::account::RequestId;
+use nexus_core::nexus::asks::{Album, Mbid, Refusal, Song, Text};
+
+const ON: u64 = 7;
+
+fn text(text: &str) -> Text {
+    Text::new(text).unwrap()
+}
+
+fn mbid(n: u64) -> Mbid {
+    Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap()
+}
+
+fn song(n: u64, title: &str) -> FoundSong {
+    let song = Song {
+        recording_id: Some(mbid(n)), artist_id: Some(mbid(1)), album: Some(text("Cartography of Rain")), album_id: Some(mbid(100)), length_ms: Some(61_500),
+        track: Some(n as u16), ..Song::named(text(title), text("Brindle Hollow"))
+    };
+    FoundSong { song, have: false, year: Some(1998), picture: None }
+}
+
+fn album_of(n: u64, title: &str) -> FoundAlbum {
+    FoundAlbum {
+        album: Album { album_id: mbid(n), artist_id: mbid(1), title: text(title), artist: text("Brindle Hollow") },
+        single: false, have: false, here: None, of: None, year: Some(1998), picture: Picture::new("https://coverartarchive.org/release-group/x/front"),
+    }
+}
+
+fn artist_of(n: u64, name: &str) -> FoundArtist {
+    FoundArtist { artist_id: mbid(n), name: text(name), about: Some(text("the folk trio")), picture: None }
+}
+
+fn found(songs: Vec<FoundSong>, albums: Vec<FoundAlbum>, artists: Vec<FoundArtist>) -> Result<Found, Trouble> {
+    Ok(Found { looked: true, songs, albums, artists })
+}
+
+fn recording(n: u64) -> String {
+    format!("song:recording:{}", mbid(n).as_str())
+}
+
+fn release_group(n: u64) -> String {
+    format!("album:release-group:{}", mbid(n).as_str())
+}
+
+fn mine(id: String, title: &str) -> crate::subsonic::Song {
+    crate::subsonic::Song { id, title: title.into(), artist: "Brindle Hollow".into(), ..Default::default() }
+}
+
+/// The library has "Isobar" and the album "Lanterns".
+fn index() -> Index {
+    Index::new(crate::search::Library {
+        songs: vec![mine(recording(1), "Isobar"), mine(recording(2), "Halfway Tram")],
+        albums: vec![CardData { kind: Kind::Album, id: release_group(101), title: "Lanterns".into(), subtitle: "Brindle Hollow".into(), cover: "art-1".into() }],
+        ..Default::default()
+    })
+}
+
+fn row(n: u64, what: What, state: State) -> Row {
+    Row {
+        row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: 1_000, state, why: None, here: 0, of: 1, percent: None,
+        may_take_back: state != State::Here, may_try_again: state == State::Failed,
+    }
+}
+
+fn known(rows: Vec<Row>) -> Known {
+    let mut known = Known::default();
+    known.select(ON);
+    let look = known.look().unwrap();
+    known.took(look, rows, false);
+    known
+}
+
+fn cards(page: &PageData) -> Vec<(&str, Vec<(&str, &str)>)> {
+    page.tail.iter().map(|shelf| (shelf.title.as_str(), shelf.cards.iter().map(|card| (card.title.as_str(), card.subtitle.as_str())).collect())).collect()
+}
+
+#[test]
+fn a_search_lays_out_songs_then_albums_then_artists() {
+    let mut page = searched(&PageData::default(), ON, found(vec![song(8, "Slow Rain")], vec![album_of(100, "Cartography of Rain")], vec![artist_of(5, "Saffron Pylon")]), None);
+    mark(&mut page, &known(Vec::new()));
+    assert_eq!((page.offers_title.as_str(), page.offers_note.as_str(), page.offers_retry), ("Not in your library", FOUND, false));
+    let offer = &page.offers[0];
+    assert_eq!((offer.title.as_str(), offer.about.as_str(), offer.seconds, offer.mark), ("Slow Rain", "Cartography of Rain • 1998", 62, Offered::Free));
+    assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "Brindle Hollow • 1998")]), ("Artists", vec![("Saffron Pylon", "the folk trio")])]);
+}
+
+/// "Couldn't look" is never shown as "nothing there".
+#[test]
+fn a_search_that_could_not_look_says_so_and_offers_to_try_again() {
+    let note = |found| {
+        let page = searched(&PageData::default(), ON, found, None);
+        assert!(page.beyond.unwrap().done);
+        (page.offers_note, page.offers_retry)
+    };
+    let could_not = (COULD_NOT_LOOK.to_owned(), true);
+    assert_eq!(note(Ok(Found::default())), could_not);
+    for trouble in [Trouble::NoAnswer, Trouble::Busy, Trouble::Refused(Refusal::Unreachable)] {
+        assert_eq!(note(Err(trouble)), could_not);
+    }
+    assert_eq!(note(Err(Trouble::Refused(Refusal::SwitchedOff))), (Refusal::SwitchedOff.sentence().to_owned(), false));
+    assert_eq!(note(found(Vec::new(), Vec::new(), Vec::new())), (String::new(), false), "it looked, and there is nothing");
+}
+
+#[test]
+fn what_the_results_above_show_is_not_offered_again() {
+    let base = PageData {
+        songs: vec![mine(recording(1), "Isobar")],
+        shelves: vec![ShelfData { title: "Albums".into(), cards: vec![index().library.albums[0].clone()], ..Default::default() }],
+        lead: vec![ShelfData {
+            title: "Artists".into(),
+            cards: vec![CardData { kind: Kind::Artist, id: format!("artist:mbid:{}", mbid(1).as_str()), title: "Brindle Hollow".into(), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let whole = FoundAlbum { have: true, ..album_of(101, "Lanterns") };
+    let answer = || found(
+        vec![song(1, "Isobar"), song(2, "Halfway Tram"), FoundSong { have: true, ..song(9, "Untagged") }, song(8, "Slow Rain")],
+        vec![whole.clone(), album_of(100, "Cartography of Rain")], vec![artist_of(1, "Brindle Hollow")],
+    );
+    let mut page = searched(&base, ON, answer(), Some(&index()));
+    mark(&mut page, &known(Vec::new()));
+    // What the library has and the results do not show stays, with a tick.
+    let own = page.offers.iter().map(|offer| (offer.title.as_str(), offer.own.clone(), offer.mark)).collect::<Vec<_>>();
+    assert_eq!(own, [("Halfway Tram", Some(recording(2)), Offered::Here), ("Untagged", Some(String::new()), Offered::Here), ("Slow Rain", None, Offered::Free)]);
+    assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "Brindle Hollow • 1998")])]);
+    let page = searched(&PageData::default(), ON, answer(), Some(&index()));
+    assert_eq!((page.tail[0].cards[0].kind, page.tail[0].cards[0].id.clone()), (Kind::Album, release_group(101)), "not shown above: it opens as the library's own");
+}
+
+#[test]
+fn marks_follow_the_requests_without_another_search() {
+    let part = FoundAlbum { here: Some(4), of: Some(12), ..album_of(102, "Tides") };
+    let mut page = searched(&PageData::default(), ON, found(vec![song(8, "Slow Rain")], vec![album_of(100, "Cartography of Rain"), part], Vec::new()), None);
+    let laid_out = page.offers.len();
+    let mut requests = known(Vec::new());
+    let what = What::Song(song(8, "Slow Rain").song);
+    let whole = What::Album(album_of(100, "").album);
+    requests.press(what.clone(), RequestId::new(1).unwrap());
+    requests.press(whole.clone(), RequestId::new(2).unwrap());
+    mark(&mut page, &requests);
+    assert_eq!(page.offers[0].mark, Offered::Asking);
+    assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "Brindle Hollow • Asking…"), ("Tides", "Brindle Hollow • 4 of 12 here")])]);
+    requests.pressed(ON, RequestId::new(1).unwrap(), row(1, what, State::Asked));
+    requests.pressed(ON, RequestId::new(2).unwrap(), row(2, whole, State::Asked));
+    mark(&mut page, &requests);
+    assert_eq!((page.offers[0].mark, page.offers.len()), (Offered::Requested, laid_out));
+    assert_eq!(page.tail[0].cards[0].subtitle, "Brindle Hollow • Requested");
+    // Another account's say nothing of it.
+    requests.select(ON + 1);
+    let before = page.clone();
+    mark(&mut page, &requests);
+    assert_eq!(page, before);
+}
+
+#[test]
+fn an_artist_offers_all_albums_at_once_but_not_the_singles() {
+    let single = FoundAlbum { single: true, ..album_of(103, "Isobar") };
+    let have = FoundAlbum { have: true, ..album_of(101, "Lanterns") };
+    let albums = vec![album_of(100, "Cartography of Rain"), have, album_of(102, "Tides"), single];
+    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), albums, Some(&index()));
+    mark(&mut page, &known(Vec::new()));
+    assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "1998"), ("Lanterns", "1998"), ("Tides", "1998")]), ("Singles and EPs", vec![("Isobar", "1998")])]);
+    assert_eq!((page.action.as_str(), page.meta.as_str()), ("Request all 2 albums", "the folk trio"));
+    let requests = known(vec![row(1, What::Album(album_of(102, "Tides").album), State::Waiting)]);
+    mark(&mut page, &requests);
+    assert_eq!((page.action.as_str(), page.tail[0].cards[2].subtitle.as_str()), ("", "1998 • Requested"), "one is asked for by its own button");
+    assert_eq!(to_ask(page.beyond.as_ref().unwrap(), &requests), [What::Album(album_of(100, "Cartography of Rain").album)]);
+}
+
+#[test]
+fn an_album_says_how_much_of_it_is_here_and_each_song_has_its_own_button() {
+    let part = FoundAlbum { here: Some(1), of: Some(9), ..album_of(100, "Cartography of Rain") };
+    let songs = [song(1, "Isobar"), song(8, "Slow Rain")];
+    let mut page = album(ON, part.clone(), &songs, Some(&index()));
+    mark(&mut page, &known(Vec::new()));
+    assert_eq!((page.meta.as_str(), page.action.as_str()), ("1998 • 1 of 9 here", "Request the rest (8)"));
+    assert_eq!(page.offers.iter().map(|offer| (offer.number.as_str(), offer.mark)).collect::<Vec<_>>(), [("1", Offered::Here), ("8", Offered::Free)]);
+    let whole = What::Album(part.album.clone());
+    mark(&mut page, &known(vec![row(1, whole.clone(), State::Coming)]));
+    assert_eq!(page.action, "Requested");
+    let mut none = album(ON, album_of(100, "Cartography of Rain"), &[], None);
+    mark(&mut none, &known(vec![row(1, whole, State::Failed)]));
+    assert_eq!((none.meta.as_str(), none.action.as_str()), ("1998 • Not in your library", "Try again"));
+    assert!(!none.empty.is_empty());
+    let second = FoundSong { song: Song { disc: Some(2), track: Some(3), ..song(8, "Slow Rain").song }, ..song(8, "Slow Rain") };
+    assert_eq!(album(ON, part, &[second], None).offers[0].number, "2-3");
+}
+
+#[test]
+fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do() {
+    let of = |n: u64, title: &str| What::Song(song(n, title).song);
+    let rows = vec![row(5, of(5, "Tide"), State::Failed), row(4, of(4, "Fog"), State::Coming), row(3, of(3, "Dew"), State::Asked), row(2, of(1, "Isobar"), State::Here), row(1, of(9, "Gone"), State::Here)];
+    let mut requests = known(rows);
+    let line = |row: &Row| row.state.words().to_owned();
+    let page = beyond_page(&requests, &line);
+    assert_eq!(page.songs.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Isobar", "Gone", "Fog", "Dew", "Tide"]);
+    assert_eq!(page.asked_sections, ["Arrived", "", "On their way (2)", "", "Couldn't get (1)"]);
+    assert_eq!(page.songs[2].artist, "Brindle Hollow • Downloading");
+    assert_eq!((page.asked[0].own.clone(), page.asked[1].own.clone()), (Some(recording(1)), None), "no button before this PC's copy has it");
+    assert_eq!((page.asked[4].may_take_back, page.asked[4].may_try_again), (true, true));
+    assert!(requests.change(page.asked[4].row));
+    let page = beyond_page(&requests, &line);
+    assert_eq!((page.asked[4].may_take_back, page.asked[4].may_try_again), (false, false), "not twice");
+}
+
+fn beyond_page(known: &Known, line: &dyn Fn(&Row) -> String) -> PageData {
+    requests(known, 2_000, Some(&index()), line).unwrap()
+}
+
+#[test]
+fn nothing_asked_for_is_said_once_it_is_known() {
+    let mut fresh = Known::default();
+    fresh.select(ON);
+    let line = |_: &Row| String::new();
+    assert!(requests(&fresh, 0, None, line).is_none());
+    assert_eq!(requests(&known(Vec::new()), 0, None, line).unwrap().empty, NOTHING_ASKED);
+    assert_eq!((entry(0), entry(3)), ("Requests".to_owned(), "Requests (3)".to_owned()));
+}

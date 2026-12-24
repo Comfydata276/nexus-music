@@ -12,6 +12,8 @@ use crate::ui;
 
 mod stats;
 pub(crate) mod december;
+#[allow(dead_code)] // Until the pages are drawn from it.
+pub(crate) mod beyond;
 mod outside_search;
 use outside_search::{OutsideSearch, begin_outside, search_update};
 pub(crate) use outside_search::{carry_search_changes, same_search_slots};
@@ -174,6 +176,17 @@ pub struct OfferData {
     /// Set when it's a song the library has, suggested for a playlist: the song's id. The
     /// album and artist ids are then the library's, and `requested` means it's been added.
     pub song: String,
+    /// Set when it's music that could be asked for: what is asked for by its button, how that
+    /// stands, and where the library has it (empty: it does, and this PC doesn't know where).
+    #[serde(skip)]
+    pub(crate) what: Option<nexus_core::nexus::asks::What>,
+    #[serde(skip)]
+    pub(crate) mark: beyond::Offered,
+    #[serde(skip)]
+    pub(crate) own: Option<String>,
+    /// Its place on the album whose page this is.
+    #[serde(skip)]
+    pub(crate) number: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -273,6 +286,14 @@ pub struct PageData {
     pub request_connection: u64,
     #[serde(skip)]
     pub request_page: bool,
+    /// What each row of the Requests page is, and the heading above it where a part begins.
+    #[serde(skip)]
+    pub(crate) asked: Vec<beyond::Asked>,
+    #[serde(skip)]
+    pub(crate) asked_sections: Vec<String>,
+    /// What the page shows that isn't in the library.
+    #[serde(skip)]
+    pub(crate) beyond: Option<beyond::Beyond>,
     /// Music that isn't in the library: the section's heading, songs that could be asked
     /// for, and the shelves beneath them.
     #[serde(skip)]
