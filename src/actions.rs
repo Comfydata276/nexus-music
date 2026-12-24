@@ -313,9 +313,9 @@ impl Controller {
         x: f32,
         y: f32,
     ) {
-        // A radio station isn't a song in the library: none of these actions apply to it.
-        // Nor is a row that only names a song an import couldn't find.
-        if !song.radio_url.is_empty() || song.id.is_empty() {
+        // A row that only names a song an import couldn't find isn't a song in the library: none
+        // of these actions apply to it.
+        if song.id.is_empty() {
             return;
         }
         let icons = self.ui.global::<ui::Icons>();
@@ -473,7 +473,7 @@ impl Controller {
             let songs: Vec<Song> = chosen
                 .into_iter()
                 .map(|(_, song)| song)
-                .filter(|s| s.radio_url.is_empty() && !s.id.is_empty())
+                .filter(|s| !s.id.is_empty())
                 .collect();
             if songs.len() > 1 {
                 return self.songs_menu(songs, playlist, x, y);
@@ -1966,9 +1966,6 @@ impl Controller {
         if song.id.is_empty() {
             // A row that only names a song (one an import couldn't find), not one in the library.
             return;
-        }
-        if !song.radio_url.is_empty() {
-            return self.toast("Radio stations can't be added to Liked songs");
         }
         if crate::ids::not_in_library(song) {
             return self.toast(crate::ids::NOT_IN_LIBRARY);

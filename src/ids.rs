@@ -12,7 +12,7 @@ pub use nexus_core::ids::{ok, one_of_each, recording, release_group, same};
 /// may be moved and taken out; it is never played, queued, downloaded, liked or added elsewhere
 /// (all of them would be answered 70 or 404).
 pub fn not_in_library(song: &crate::subsonic::Song) -> bool {
-    song.size == 0 && song.radio_url.is_empty() && ["shared-song:", "flow-song:"].iter().any(|kind| song.id.starts_with(kind))
+    song.size == 0 && ["shared-song:", "flow-song:"].iter().any(|kind| song.id.starts_with(kind))
 }
 
 /// `songs` without the entries that stand for no song of the library.
@@ -54,9 +54,8 @@ mod tests {
         let entry = |id: &str, size: u64| crate::subsonic::Song { id: id.into(), size, ..Default::default() };
         assert!(not_in_library(&entry("shared-song:6f0d2f2e:81c0a9f8", 0)));
         assert!(not_in_library(&entry("flow-song:6f0d2f2e:81c0a9f8", 0)));
-        // Matched since; a song whose size the server doesn't say; a station; a row with no id.
-        for there in [entry("shared-song:6f0d2f2e:81c0a9f8", 5), entry("song:recording:0f3b1c2d", 0), entry("", 0),
-            crate::subsonic::Song { radio_url: "http://station".into(), ..entry("shared-song:1", 0) }] {
+        // Matched since; a song whose size the server doesn't say; a row with no id.
+        for there in [entry("shared-song:6f0d2f2e:81c0a9f8", 5), entry("song:recording:0f3b1c2d", 0), entry("", 0)] {
             assert!(!not_in_library(&there), "{}", there.id);
         }
         let left = in_library(vec![entry("a", 1), entry("shared-song:p:1", 0), entry("b", 0)]);

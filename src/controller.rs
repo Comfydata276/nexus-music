@@ -4370,7 +4370,7 @@ impl Controller {
             return self.toast("That song has gone from the list meanwhile. Nothing was added.");
         };
         let songs: Vec<Song> = self.songs_on(&self.rows_for(row)).into_iter().map(|(_, song)| song).collect();
-        let songs: Vec<Song> = songs.into_iter().filter(|s| s.radio_url.is_empty() && !s.id.is_empty()).collect();
+        let songs: Vec<Song> = songs.into_iter().filter(|s| !s.id.is_empty()).collect();
         let picked = !songs.is_empty();
         let songs = crate::ids::in_library(songs);
         if songs.is_empty() {
@@ -4786,7 +4786,7 @@ impl Controller {
             album: song.album.as_str().into(),
             album_id: song.album_id.as_str().into(),
             cover: song.cover_art.as_str().into(),
-            // A radio station has no length.
+            // (The server may not say how long it is.)
             duration: if song.duration == 0 { SharedString::default() } else { clock(song.duration).into() },
             added: SharedString::default(),
             number: SharedString::default(),

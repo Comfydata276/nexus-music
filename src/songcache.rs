@@ -444,7 +444,7 @@ fn bring(want: &Wanted, transfer: &Transfer) {
         // Given up by itself when its connection brings nothing for IDLE (PD1b): by then the
         // watcher has walked away, and a connection that died without closing would otherwise
         // keep this thread and its socket until the app closes.
-        let (mut body, length) = want.client.open_stream_idle(&want.url, None, IDLE).ok()?;
+        let (mut body, length) = want.client.open_stream(&want.url, None, IDLE).ok()?;
         if !step(Arrival::Answered, &[]) {
             return None;
         }

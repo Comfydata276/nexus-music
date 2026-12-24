@@ -878,9 +878,6 @@ fn mix_id(id: &str) -> Option<String> {
 
 fn played_from(route: &str, song: &crate::subsonic::Song) -> events::PlayedFrom {
     use events::PlayedFrom;
-    if !song.radio_url.is_empty() {
-        return journal_id(&song.id).map_or(PlayedFrom::Queue, |id| PlayedFrom::Radio { id });
-    }
     if route == "liked" {
         return PlayedFrom::LikedSongs;
     }

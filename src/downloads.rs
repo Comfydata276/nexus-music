@@ -1014,7 +1014,7 @@ fn fetch(
     let temp = dir.join(format!("{stem}.{extension}.{}.part", STAGED.fetch_add(1, Ordering::Relaxed)));
     // Check the destination before asking for audio. An unplugged drive can affect a whole album.
     let mut out = fs::File::create(&temp).map_err(FetchFailure::write)?;
-    let (mut body, length) = match client.open_stream_idle(&url, None, IDLE) {
+    let (mut body, length) = match client.open_stream(&url, None, IDLE) {
         Ok(stream) => stream,
         Err(e) => {
             drop(out);
@@ -1287,7 +1287,7 @@ impl Controller {
             let wanted: Vec<Song> = songs
                 .into_iter()
                 .filter(|s| {
-                    s.radio_url.is_empty() && !crate::ids::not_in_library(s) && !downloads.has(&s.id) && !downloads.queued(&s.id)
+                    !crate::ids::not_in_library(s) && !downloads.has(&s.id) && !downloads.queued(&s.id)
                         && !downloads.cancelled.contains(&s.id) && seen.insert(s.id.clone())
                 })
                 .collect();

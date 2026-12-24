@@ -1481,73 +1481,12 @@ impl Client {
 
     /// Opens an audio stream, optionally starting at a byte offset (and ending at an inclusive
     /// end offset). Returns the body reader and the number of bytes the response will carry,
-    /// when the server knows it.
-    pub fn open_stream(
-        &self,
-        url: &str,
-        range: Option<(u64, Option<u64>)>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, range, 3, None, None)
-    }
-
-    /// The same as `open_stream`, given up by itself when the connection brings nothing for
+    /// when the server knows it. Given up by itself when the connection brings nothing for
     /// `idle` (each read: bytes arriving, however few, start it again; never a limit on the
     /// whole stream): a connection that died without closing is let go of (PD1b, PD1e).
-    pub fn open_stream_idle(
-        &self,
-        url: &str,
-        range: Option<(u64, Option<u64>)>,
-        idle: Duration,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, range, 3, None, Some(idle))
-    }
-
-    /// Opens an internet radio stream. Stations that announce what they're playing have
-    /// those announcements taken out of the audio and the latest written to `title`.
-    /// Given up by itself when the connection brings nothing for `idle`, as `open_stream_idle`.
-    pub fn open_live(
-        &self,
-        url: &str,
-        title: &std::sync::Arc<std::sync::Mutex<String>>,
-        idle: Duration,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, None, 3, Some(title), Some(idle))
-    }
-
-    /// `hops` is how many playlist files may be followed before giving up: radio stations
-    /// often publish a small playlist that points at the real stream.
-    fn open_stream_following(
-        &self,
-        url: &str,
-        range: Option<(u64, Option<u64>)>,
-        hops: u8,
-        live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
-        idle: Option<Duration>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        // (Only the music server's own addresses wait for, and prove, the sign-in: a radio
-        // station's stream does neither.)
-        let ours = url.starts_with(&self.inner.base);
-        if !ours {
-            self.check_online()?;
-            return self.open_stream_once(url, range, hops, live, idle);
-        }
+    pub fn open_stream(&self, url: &str, range: Option<(u64, Option<u64>)>, idle: Duration) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
         self.begin()?;
-        self.open_stream_once(url, range, hops, live, idle)
-    }
-
-    fn open_stream_once(
-        &self,
-        url: &str,
-        range: Option<(u64, Option<u64>)>,
-        hops: u8,
-        live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
-        idle: Option<Duration>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
         let mut request = self.inner.agent.get(url);
-        if live.is_some() {
-            // Asks the station to include "now playing" announcements in the stream.
-            request = request.header("Icy-MetaData", "1");
-        }
         if let Some((start, end)) = range {
             let value = match end {
                 Some(end) => format!("bytes={start}-{end}"),
@@ -1560,13 +1499,12 @@ impl Client {
         let response = request
             .config()
             .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_per_read(idle)
+            .timeout_per_read(Some(idle))
             .build()
             .call()
             .map_err(|e| ApiError::Network(network_hint(&e)))?;
         let status = response.status().as_u16();
-        // (A radio station's is its own, and no word of the music server's.)
-        if url.starts_with(&self.inner.base) && let Some(busy) = self.too_many(&response) {
+        if let Some(busy) = self.too_many(&response) {
             return Err(busy);
         }
         // A song whose file is gone, in Aurral's way (no Subsonic error, and not JSON).
@@ -1592,94 +1530,9 @@ impl Client {
         if range.is_some_and(|(start, _)| start > 0) && status != 206 {
             return Err(ApiError::Network("The server ignored a range request.".into()));
         }
-        let kind = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_lowercase();
-        if range.is_none() && (kind.contains("mpegurl") || kind.contains("scpls") || kind.contains("pls+xml")) {
-            let mut response = response;
-            let text = response
-                .body_mut()
-                .with_config()
-                .limit(256 * 1024)
-                .read_to_string()
-                .map_err(|e| ApiError::Network(e.to_string()))?;
-            return match (stream_in_playlist(&text), hops) {
-                (Some(target), 1..) => self.open_stream_following(&target, None, hops - 1, live, idle),
-                _ => Err(ApiError::Network("That station's playlist has no stream this app can play.".into())),
-            };
-        }
         let length = response.body().content_length();
-        let interval = response
-            .headers()
-            .get("icy-metaint")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0);
-        let body = response.into_body().into_reader();
-        Ok(match (live, interval) {
-            (Some(title), Some(interval)) => {
-                (Box::new(IcyReader { inner: body, interval, until_note: interval, title: title.clone() }), None)
-            }
-            _ => (Box::new(body), length),
-        })
+        Ok((Box::new(response.into_body().into_reader()), length))
     }
-}
-
-/// Reads a radio stream that has "now playing" announcements mixed in every `interval`
-/// bytes, passing on only the audio and keeping the latest announcement.
-struct IcyReader<R> {
-    inner: R,
-    interval: usize,
-    /// Audio bytes left before the next announcement.
-    until_note: usize,
-    title: std::sync::Arc<std::sync::Mutex<String>>,
-}
-
-impl<R: Read> Read for IcyReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.until_note == 0 {
-            // One byte gives the announcement's length in units of 16 bytes; usually zero.
-            let mut length = [0u8; 1];
-            self.inner.read_exact(&mut length)?;
-            let mut note = vec![0u8; length[0] as usize * 16];
-            self.inner.read_exact(&mut note)?;
-            if let Some(title) = stream_title(&String::from_utf8_lossy(&note)) {
-                *self.title.lock().unwrap() = title;
-            }
-            self.until_note = self.interval;
-        }
-        let want = buf.len().min(self.until_note);
-        let n = self.inner.read(&mut buf[..want])?;
-        self.until_note -= n;
-        Ok(n)
-    }
-}
-
-/// Picks the song title out of an announcement like `StreamTitle='Artist - Song';StreamUrl='';`.
-fn stream_title(note: &str) -> Option<String> {
-    let rest = note.split_once("StreamTitle='")?.1;
-    let title = rest.split_once("';").map(|(title, _)| title).unwrap_or(rest.trim_end_matches(['\0', '\'', ';']));
-    Some(title.trim().to_string())
-}
-
-/// The first stream address in an M3U or PLS playlist. (HLS playlists, which list short
-/// segments instead of one continuous stream, aren't supported.)
-fn stream_in_playlist(text: &str) -> Option<String> {
-    if text.contains("#EXT-X-TARGETDURATION") {
-        return None;
-    }
-    text.lines()
-        .map(str::trim)
-        .filter_map(|line| match line.split_once('=') {
-            // PLS: "File1=http://..."
-            Some((key, value)) if key.to_lowercase().starts_with("file") => Some(value.trim()),
-            _ => Some(line),
-        })
-        .find(|line| line.starts_with("http://") || line.starts_with("https://"))
-        .map(str::to_string)
 }
 
 fn network_hint(err: &ureq::Error) -> String {
@@ -1778,12 +1631,10 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
 
-    /// PD1b: which streams have an idle limit. A pause in the middle of a song longer than the
-    /// limit ends a fetch opened with `open_stream_idle` (as every song fetched or listened to
-    /// is, since PD1e), and never one opened with `open_stream`, which carries on and brings the
-    /// whole song.
+    /// PD1b: a pause in the middle of a song ends the fetch only if it is longer than the idle
+    /// limit; after a shorter one the whole song comes.
     #[test]
-    fn only_a_stream_opened_with_an_idle_limit_gives_up_on_a_pause() {
+    fn a_stream_gives_up_on_a_pause_longer_than_its_idle_limit() {
         use std::io::{Read, Write};
         let body: Arc<Vec<u8>> = Arc::new((0..200_000u32).map(|i| (i % 211) as u8).collect());
         let theirs = body.clone();
@@ -1796,11 +1647,11 @@ mod tests {
         });
         let client = Client::new(&address, "walker", "fixture");
         let url = client.stream_url("p", 0, 0);
-        let (mut listened, _) = client.open_stream(&url, None).unwrap();
+        let (mut listened, _) = client.open_stream(&url, None, Duration::from_secs(10)).unwrap();
         let mut all = Vec::new();
         listened.read_to_end(&mut all).expect("the stream listened to carried on after the pause");
         assert_eq!(all, *body);
-        let (mut fetched, _) = client.open_stream_idle(&url, None, Duration::from_millis(400)).unwrap();
+        let (mut fetched, _) = client.open_stream(&url, None, Duration::from_millis(400)).unwrap();
         let mut got = Vec::new();
         assert!(fetched.read_to_end(&mut got).is_err(), "the fetch with an idle limit waited out the pause");
         assert!(got.len() < body.len());
@@ -1892,7 +1743,7 @@ mod tests {
         let clone = other.clone();
         other.retire();
         assert!(clone.ping().is_err());
-        assert!(clone.open_stream(&clone.stream_url("1", 0, 0), None).is_err());
+        assert!(clone.open_stream(&clone.stream_url("1", 0, 0), None, Duration::from_secs(10)).is_err());
         assert_eq!(asked.load(Ordering::SeqCst), sent, "a replaced login sent a request");
         assert!(!other.is(&client));
     }
@@ -1920,7 +1771,7 @@ mod tests {
             let client = client.clone();
             all.push(std::thread::spawn(move || match kind % 3 {
                 0 => client.ping().is_err(),
-                1 => client.open_stream(&client.stream_url("s1", 0, 0), None).is_err(),
+                1 => client.open_stream(&client.stream_url("s1", 0, 0), None, Duration::from_secs(10)).is_err(),
                 _ => client.fetch_bytes(&client.cover_url("c1", 64), 1 << 20).is_err(),
             }));
         }
@@ -1955,35 +1806,6 @@ mod tests {
         assert!(Client::from_pair(&address, "someone", "salt-proven", "token").ping().is_ok());
         let again = Client::from_pair(&address, "someone", "salt-proven", "token");
         assert!(again.inner.gate.proof.state.lock().unwrap().proven);
-    }
-
-    #[test]
-    fn finds_the_stream_in_station_playlists() {
-        let m3u = "#EXTM3U\n#EXTINF:-1,Some Station\nhttp://example.org/live.mp3\n";
-        assert_eq!(stream_in_playlist(m3u).as_deref(), Some("http://example.org/live.mp3"));
-        let pls = "[playlist]\nNumberOfEntries=1\nFile1=https://example.org/stream\nTitle1=Some Station\n";
-        assert_eq!(stream_in_playlist(pls).as_deref(), Some("https://example.org/stream"));
-        assert_eq!(stream_in_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:6\nhttp://x/seg1.ts\n"), None);
-        assert_eq!(stream_in_playlist("nothing here"), None);
-    }
-
-    #[test]
-    fn strips_announcements_from_a_radio_stream() {
-        // Four bytes of audio, then a 16-byte announcement, then four more bytes of audio.
-        let mut stream = b"AAAA".to_vec();
-        stream.push(2);
-        let mut note = b"StreamTitle='Band - Song';".to_vec();
-        note.resize(32, 0);
-        stream.extend_from_slice(&note);
-        stream.extend_from_slice(b"BBBB");
-        stream.push(0);
-        stream.extend_from_slice(b"CC");
-        let title = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let mut reader = IcyReader { inner: &stream[..], interval: 4, until_note: 4, title: title.clone() };
-        let mut audio = Vec::new();
-        reader.read_to_end(&mut audio).unwrap();
-        assert_eq!(audio, b"AAAABBBBCC");
-        assert_eq!(*title.lock().unwrap(), "Band - Song");
     }
 
     /// C78: how the stand-in answers core's check of a login: "ok", "40", a "503" asking to be

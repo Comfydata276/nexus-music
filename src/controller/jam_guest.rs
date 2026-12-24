@@ -76,12 +76,12 @@ impl Controller {
         true
     }
 
-    /// Songs for the queue: `next`, or at its end. (A station is no song to ask for.)
+    /// Songs for the queue: `next`, or at its end.
     pub(crate) fn guest_adds(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
         if !self.in_a_jam() {
             return false;
         }
-        let songs: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(of).collect();
+        let songs: Vec<_> = songs.iter().map(of).collect();
         self.guest_takes(Control::Add { songs: &songs, next })
     }
 
@@ -91,7 +91,7 @@ impl Controller {
             return false;
         }
         let opens = songs.get(start);
-        self.guest_takes_or(asked.control(opens.map(of), opens.is_some_and(|song| !song.radio_url.is_empty())), again)
+        self.guest_takes_or(asked.control(opens.map(of), false), again)
     }
 
     pub(crate) fn guest_press(self: &Rc<Self>, press: Press) {

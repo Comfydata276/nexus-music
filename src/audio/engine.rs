@@ -79,8 +79,6 @@ pub enum Event {
     /// `network` is whether fetching the track is what went wrong, as against playing it;
     /// `silent`, whether that was its connection going silent (`Download::went_silent`).
     Failed { token: u64, message: String, unsupported: bool, network: bool, silent: bool, shape: FaultShape },
-    /// A radio station announced what it's playing.
-    StreamTitle { token: u64, title: String },
     /// The output device was (re)opened: how it's being driven, in words.
     Output { status: String, exclusive: bool, kind: SoundOutput },
     /// There is nothing to play through.
@@ -389,7 +387,6 @@ impl Engine {
             bits_asked: 0,
             bits_given: 0,
             rate_switch: false,
-            stream_title: String::new(),
             watched: Instant::now(),
         };
         std::thread::Builder::new()
@@ -592,8 +589,6 @@ struct Worker {
     /// The next track needs the device at a different rate: wait for the current one to
     /// play out, then reopen.
     rate_switch: bool,
-    /// What the radio station last said it was playing.
-    stream_title: String,
     /// When the downloads were last checked for having gone quiet.
     watched: Instant,
 }
@@ -877,14 +872,6 @@ impl Worker {
                 if let Some(download) = &deck.download {
                     download.watch();
                 }
-            }
-        }
-
-        // Pass on what a radio station says it's playing.
-        if let Some(deck) = self.current.as_ref() {
-            if let Some(title) = deck.download.as_ref().map(|d| d.title()).filter(|t| *t != self.stream_title) {
-                self.stream_title = title.clone();
-                self.emit(Event::StreamTitle { token: deck.token, title });
             }
         }
 
@@ -1364,7 +1351,7 @@ fn run_resampler(rs: &mut ResamplerState, out: &mut Vec<f32>) {
 
 /// What a person is told when a song could not be opened (P2). When fetching it is what went
 /// wrong, the connection's own words, as when that happens later in a song ("The connection to
-/// the server went quiet.", "The connection dropped: …", "The station's stream went quiet."):
+/// the server went quiet.", "The connection dropped: …"):
 /// the decoder finds no format in a stream that stopped coming ("no suitable format reader
 /// found") only because it was given nothing more. Only a file that came and could not be read
 /// is said to be one.
@@ -1389,7 +1376,6 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
                 client,
                 request.url.clone(),
                 request.ranged,
-                request.live,
                 request.after_silence,
                 dir,
                 request.keep.clone(),
@@ -1844,7 +1830,6 @@ mod tests {
             token,
             local: Some(path),
             keep: None,
-            live: false,
             url: String::new(),
             ranged: true,
             suffix: name.rsplit('.').next().unwrap().to_string(),
@@ -2003,15 +1988,15 @@ mod tests {
         assert!(frames.len() > 100_000, "{} frames came out", frames.len());
     }
 
-    /// Opens a song (or a station, `live`) from a server whose every connection `answer` writes,
+    /// Opens a song from a server whose every connection `answer` writes,
     /// asked for as the file itself (`ranged`, Lossless) or as a conversion, and gives why it
     /// could not be opened.
-    fn open_failure(name: &str, live: bool, ranged: bool, answer: impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static) -> OpenError {
+    fn open_failure(name: &str, ranged: bool, answer: impl Fn(&mut std::net::TcpStream) + Send + Sync + 'static) -> OpenError {
         let address = crate::subsonic::fake::server(move |_, _, stream| answer(stream));
         let client = Client::new(&address, "someone", "secret");
-        let url = if live { format!("{address}/station") } else { client.stream_url("song-1", if ranged { 0 } else { 320 }, 0) };
+        let url = client.stream_url("song-1", if ranged { 0 } else { 320 }, 0);
         let request = TrackRequest {
-            local: None, url, live, ranged, suffix: "mp3".into(), duration_secs: 240.0,
+            local: None, url, ranged, suffix: "mp3".into(), duration_secs: 240.0,
             ..track(1, &format!("{name}.mp3"), MP3)
         };
         let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-{name}", std::process::id()));
@@ -2041,20 +2026,17 @@ mod tests {
     /// being opened, is said to have gone quiet, in the words the app says it with later in a
     /// song: not "This file couldn't be read: unsupported feature: core (probe): no suitable format
     /// reader found", which is only the decoder having been given nothing. The same for a
-    /// conversion (a quality below Lossless) and, in its own words, for a station.
+    /// conversion (a quality below Lossless).
     #[test]
     fn a_connection_that_goes_quiet_as_a_song_opens_is_said_to_have_gone_quiet() {
-        let file = open_failure("quiet-file", false, true, goes_quiet(
+        let file = open_failure("quiet-file", true, goes_quiet(
             "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 50000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"));
-        let conversion = open_failure("quiet-conversion", false, false, goes_quiet(
+        let conversion = open_failure("quiet-conversion", false, goes_quiet(
             "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n"));
         for (case, error) in [("file", &file), ("conversion", &conversion)] {
             assert_eq!(error.message, "The connection to the server went quiet.", "{case}");
             assert!(error.network && error.silent && !error.unsupported, "{case}: the connection's doing, not the file's");
         }
-        let station = open_failure("quiet-station", true, false, goes_quiet("HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n"));
-        assert_eq!(station.message, "The station's stream went quiet.");
-        assert!(station.network && !station.unsupported);
     }
 
     /// P2: a connection that drops while the song is being opened (closed short of what it said
@@ -2062,7 +2044,7 @@ mod tests {
     /// read. (A conversion: a file as stored is asked for again from where it stopped first.)
     #[test]
     fn a_connection_that_drops_as_a_song_opens_is_said_to_have_dropped() {
-        let error = open_failure("dropped", false, false, |stream| {
+        let error = open_failure("dropped", false, |stream| {
             use std::io::Write;
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 50000\r\nConnection: close\r\n\r\n");
             let _ = stream.write_all(&not_a_song(1_000));
@@ -2075,7 +2057,7 @@ mod tests {
     /// couldn't be read, and is one the server may be asked to convert.
     #[test]
     fn a_file_that_came_whole_and_is_not_audio_is_still_said_to_be_unreadable() {
-        let error = open_failure("unreadable", false, true, |stream| {
+        let error = open_failure("unreadable", true, |stream| {
             use std::io::Write;
             let body = not_a_song(5_000);
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", body.len());

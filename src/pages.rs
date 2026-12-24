@@ -929,7 +929,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
     let listed: std::collections::HashSet<_> = page.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
     // The same song from another album is no suggestion either, nor another recording of it.
     let named: std::collections::HashSet<(String, String)> = page.songs.iter().map(|song| (plain(&song.title), plain(&song.artist))).collect();
-    let mut seeds: Vec<&Song> = page.songs.iter().filter(|song| song.radio_url.is_empty() && !crate::ids::not_in_library(song)).collect();
+    let mut seeds: Vec<&Song> = page.songs.iter().filter(|song| !crate::ids::not_in_library(song)).collect();
     fastrand::shuffle(&mut seeds);
     seeds.truncate(3);
     let similar: Vec<Vec<Song>> = std::thread::scope(|scope| {

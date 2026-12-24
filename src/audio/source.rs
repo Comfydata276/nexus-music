@@ -10,7 +10,6 @@
 //! started again from where it had got to, and whoever is waiting for bytes waits in short
 //! steps, so the audio engine can be told to do something else in the meantime.
 
-use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -32,11 +31,11 @@ const SIDE_CHUNK_MAX: u64 = 4 * 1024 * 1024;
 /// again from where it stopped, this many times before giving up.
 const STALL_RESTART: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const STALL_RESTARTS: u32 = 3;
-/// How long a stream that can't be picked up part-way (a conversion, a radio station, a small
-/// out-of-order fetch) may bring nothing before it's given up on.
+/// How long a stream that can't be picked up part-way (a conversion, a small out-of-order
+/// fetch) may bring nothing before it's given up on.
 const STALL_GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// How long a connection may bring nothing before it is let go of by itself (PD1e): bytes
-/// arriving, however few, start it again, so it never limits a whole song or station. It is
+/// arriving, however few, start it again, so it never limits a whole song. It is
 /// well above the two limits above, so those still decide what a listener hears; this one only
 /// ends a try that has already been given up on, whose connection died without closing, so its
 /// thread and connection are not held until the far side closes them.
@@ -44,11 +43,6 @@ const IDLE: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 60 });
 const _: () = assert!(STALL_RESTART.as_secs() < STALL_GIVE_UP.as_secs() && STALL_GIVE_UP.as_secs() < IDLE.as_secs());
 /// How often something waiting for bytes looks up to see whether it should stop waiting.
 const WAIT_STEP: Duration = Duration::from_millis(50);
-/// How much of a live stream is held ahead of the decoder before the download waits, and how
-/// much already-played audio is kept behind it.
-const LIVE_AHEAD: usize = 2 * 1024 * 1024;
-const LIVE_BEHIND: u64 = 256 * 1024;
-
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 /// A way to tell the audio engine's thread to stop waiting for a download. It waits for bytes
@@ -111,14 +105,9 @@ struct State {
     /// How much had arrived when the try was ended for going quiet. If the same connection
     /// then brings more and closes cleanly, the song arrived after all.
     ended_at: Option<u64>,
-    /// What a read that gave up by itself said (a station gone quiet, a far-off part given up
-    /// on), which is not the download's own `error`: so a song that could not be opened is said
+    /// What a read that gave up by itself said (a far-off part given up on), which is not the download's own `error`: so a song that could not be opened is said
     /// in those words, not the decoder's (P2).
     said: Option<String>,
-    /// For a live stream: the stretch of it currently held in memory, and where in the
-    /// stream that stretch begins. (A live stream never ends, so it can't go in a file.)
-    held: VecDeque<u8>,
-    held_from: u64,
 }
 
 struct Shared {
@@ -126,9 +115,6 @@ struct Shared {
     url: String,
     /// Raw files can be range-requested; transcoded streams can't.
     ranged: bool,
-    /// An internet radio stream: endless, kept in memory, and it may announce song titles.
-    live: bool,
-    title: Arc<Mutex<String>>,
     path: PathBuf,
     /// Where to keep a copy once the whole track has arrived, if it's to be kept, and by
     /// what the whole track is known (for a conversion, whose length isn't announced).
@@ -157,7 +143,7 @@ impl Shared {
     /// anything else is given up on so that whoever plays it can start it over.
     fn watch(self: &Arc<Self>, state: &mut State) {
         let quiet = state.progressed.elapsed();
-        if !state.opened || state.done || state.error.is_some() || self.live || quiet < STALL_RESTART {
+        if !state.opened || state.done || state.error.is_some() || quiet < STALL_RESTART {
             return;
         }
         // A connection that has brought nothing at all since it answered is as good as dropped:
@@ -206,7 +192,6 @@ impl Download {
         client: Client,
         url: String,
         ranged: bool,
-        live: bool,
         after_silence: bool,
         dir: &std::path::Path,
         keep: Option<(PathBuf, Least)>,
@@ -218,8 +203,6 @@ impl Download {
             client,
             url,
             ranged,
-            live,
-            title: Arc::new(Mutex::new(String::new())),
             path,
             keep,
             state: Mutex::new(State {
@@ -234,8 +217,6 @@ impl Download {
                 brought: false,
                 ended_at: None,
                 said: None,
-                held: VecDeque::new(),
-                held_from: 0,
             }),
             progress: Condvar::new(),
             cancel: AtomicBool::new(false),
@@ -248,7 +229,7 @@ impl Download {
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("download".into())
-            .spawn(move || if worker.live { live_loop(&worker) } else { download_loop(&worker, 0) })
+            .spawn(move || download_loop(&worker, 0))
             .expect("failed to start a download thread");
         Download { shared }
     }
@@ -296,11 +277,6 @@ impl Download {
         self.shared.seek_held.store(false, Ordering::Relaxed);
     }
 
-    /// What a radio station says it's playing; empty if it hasn't said.
-    pub fn title(&self) -> String {
-        self.shared.title.lock().unwrap().clone()
-    }
-
     pub fn reader(&self) -> io::Result<SourceReader> {
         // The file is created by the download thread; wait for that before opening it.
         let mut state = self.shared.state.lock().unwrap();
@@ -312,7 +288,7 @@ impl Download {
         }
         drop(state);
         Ok(SourceReader {
-            file: if self.shared.live { None } else { Some(File::open(&self.shared.path)?) },
+            file: File::open(&self.shared.path)?,
             shared: self.shared.clone(),
             pos: 0,
             file_pos: 0,
@@ -370,7 +346,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
             return finish(shared, attempt, Some(format!("Couldn't buffer the track: {e}")));
         }
         let range = (offset > 0).then_some((offset, None));
-        let (mut body, length) = match shared.client.open_stream_idle(&shared.url, range, IDLE) {
+        let (mut body, length) = match shared.client.open_stream(&shared.url, range, IDLE) {
             Ok(v) => v,
             Err(e) => {
                 failures += 1;
@@ -436,42 +412,6 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
     }
 }
 
-/// Feeds a live stream into memory, pausing whenever the decoder falls far enough behind.
-fn live_loop(shared: &Shared) {
-    let (mut body, _) = match shared.client.open_live(&shared.url, &shared.title, IDLE) {
-        Ok(v) => v,
-        Err(e) => return finish(shared, 0, Some(e.to_string())),
-    };
-    {
-        let mut state = shared.state.lock().unwrap();
-        state.opened = true;
-        state.progressed = Instant::now();
-        shared.progress.notify_all();
-    }
-    let mut buf = vec![0u8; 16 * 1024];
-    loop {
-        match body.read(&mut buf) {
-            // A station doesn't end. This one went away, and is rejoined by whoever plays it.
-            Ok(0) => return finish(shared, 0, Some("The station's stream ended.".into())),
-            Ok(n) => {
-                let mut state = shared.state.lock().unwrap();
-                while state.held.len() > LIVE_AHEAD && !shared.cancel.load(Ordering::Relaxed) {
-                    let (next, _) = shared.progress.wait_timeout(state, Duration::from_millis(250)).unwrap();
-                    state = next;
-                }
-                if shared.cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                state.held.extend(&buf[..n]);
-                state.downloaded += n as u64;
-                state.brought = true;
-                shared.progress.notify_all();
-            }
-            Err(e) => return finish(shared, 0, Some(format!("The station's stream dropped: {e}"))),
-        }
-    }
-}
-
 /// Whether a read failed because the connection's idle limit ran out: it went silent.
 fn timed_out(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::TimedOut
@@ -516,7 +456,7 @@ fn finish_as(shared: &Shared, attempt: u64, error: Option<String>, silent: bool)
                 && (shared.ranged || state.downloaded >= least);
             state.done = true;
             state.total = Some(state.downloaded);
-            if let (true, false, Some((keep, _))) = (whole, shared.live, &shared.keep) {
+            if let (true, Some((keep, _))) = (whole, &shared.keep) {
                 crate::songcache::adopt(&shared.path, keep);
             }
         }
@@ -550,7 +490,7 @@ struct SideData {
 fn fetch_side(shared: &Shared, side: &Side) {
     let end = side.start + side.len - 1;
     let result = (|| -> Result<(), String> {
-        let (mut body, _) = shared.client.open_stream_idle(&shared.url, Some((side.start, Some(end))), IDLE).map_err(|e| e.to_string())?;
+        let (mut body, _) = shared.client.open_stream(&shared.url, Some((side.start, Some(end))), IDLE).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             if side.dropped.load(Ordering::Relaxed) || shared.cancel.load(Ordering::Relaxed) {
@@ -579,8 +519,7 @@ fn fetch_side(shared: &Shared, side: &Side) {
 
 pub struct SourceReader {
     shared: Arc<Shared>,
-    /// `None` for a live stream, which is read from memory.
-    file: Option<File>,
+    file: File,
     pos: u64,
     /// Where the file handle's cursor currently is, to skip redundant seeks.
     file_pos: u64,
@@ -655,39 +594,16 @@ impl Read for SourceReader {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut waited_since: Option<Instant> = None;
         let mut state = self.shared.state.lock().unwrap();
         loop {
-            if self.shared.live && self.pos < state.downloaded {
-                if self.pos < state.held_from {
-                    return Err(io::Error::other("that part of the live stream is gone"));
-                }
-                let skip = (self.pos - state.held_from) as usize;
-                let n = buf.len().min(state.held.len() - skip);
-                for (slot, byte) in buf[..n].iter_mut().zip(state.held.iter().skip(skip)) {
-                    *slot = *byte;
-                }
-                self.pos += n as u64;
-                // Let go of what has been played, and wake the download if it was waiting.
-                let stale = (self.pos - state.held_from).saturating_sub(LIVE_BEHIND) as usize;
-                if stale > 0 {
-                    state.held.drain(..stale);
-                    state.held_from += stale as u64;
-                    self.shared.progress.notify_all();
-                }
-                return Ok(n);
-            }
             if self.pos < state.downloaded {
-                let Some(file) = self.file.as_mut() else {
-                    return Err(io::Error::other("no buffer file"));
-                };
                 let available = (state.downloaded - self.pos) as usize;
                 drop(state);
                 if self.file_pos != self.pos {
-                    file.seek(SeekFrom::Start(self.pos))?;
+                    self.file.seek(SeekFrom::Start(self.pos))?;
                 }
                 let want = buf.len().min(available);
-                let n = file.read(&mut buf[..want])?;
+                let n = self.file.read(&mut buf[..want])?;
                 self.pos += n as u64;
                 self.file_pos = self.pos;
                 return Ok(n);
@@ -713,22 +629,9 @@ impl Read for SourceReader {
                     return self.read_side(buf, total);
                 }
             }
-            let before = state.downloaded;
             state = self.shared.progress.wait_timeout(state, WAIT_STEP).unwrap().0;
             // Out of bytes to hand over: see that the download hasn't gone quiet.
             self.shared.watch(&mut state);
-            if state.downloaded != before {
-                waited_since = None;
-            } else if self.shared.live {
-                let since = *waited_since.get_or_insert_with(Instant::now);
-                // A station that has sent nothing since it answered: as good as dropped (PD1e).
-                if since.elapsed() > if state.brought { STALL_GIVE_UP } else { STALL_RESTART } {
-                    self.shared.trouble.store(true, Ordering::Relaxed);
-                    let words = "The station's stream went quiet.";
-                    state.said = Some(words.into());
-                    return Err(io::Error::other(words));
-                }
-            }
         }
     }
 }
@@ -841,7 +744,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, ranged, false, false, &dir, keep, interrupt), dir)
+        (Download::start(client, url, ranged, false, &dir, keep, interrupt), dir)
     }
 
     #[test]
@@ -936,10 +839,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// PD1e: a station that goes silent is given up on as before ("went quiet", after
-    /// STALL_GIVE_UP), and its connection is then let go of by itself.
+    /// PD1e: a conversion that goes silent is given up on ("went quiet", after STALL_GIVE_UP),
+    /// and its connection is then let go of by itself.
     #[test]
-    fn a_station_given_up_on_lets_go_of_its_silent_connection() {
+    fn a_conversion_given_up_on_lets_go_of_its_silent_connection() {
         let (tx, let_go) = std::sync::mpsc::channel();
         let tx = Mutex::new(tx);
         let url = server(move |index, range, stream| {
@@ -950,13 +853,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        let download = Download::start(client, url, false, true, false, &dir, None, Arc::default());
+        let download = Download::start(client, url, false, false, &dir, None, Arc::default());
         let mut reader = download.reader().unwrap();
         let mut got = vec![0u8; 20_000];
         reader.read_exact(&mut got).unwrap();
         let error = reader.read(&mut got).unwrap_err();
         assert!(error.to_string().contains("went quiet"), "{error}");
-        let (_, _, since) = let_go.recv_timeout(IDLE + Duration::from_secs(5)).expect("the station's silent connection was never let go of");
+        let (_, _, since) = let_go.recv_timeout(IDLE + Duration::from_secs(5)).expect("the conversion's silent connection was never let go of");
         assert!(since.elapsed() >= IDLE / 2, "let go after {:?}: sooner than the idle limit", since.elapsed());
         drop(reader);
         drop(download);
@@ -1048,44 +951,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// PD1e: a station that answers and sends nothing at all is given up on after
-    /// STALL_RESTART; one that has been playing and goes quiet keeps STALL_GIVE_UP.
-    #[test]
-    fn a_station_that_sends_nothing_is_given_up_on_sooner() {
-        let (tx, _let_go) = std::sync::mpsc::channel();
-        let tx = Mutex::new(tx);
-        let url = server(move |index, range, stream| {
-            let _ = write!(stream, "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n");
-            if index == 1 {
-                let _ = stream.write_all(&song(20_000));
-            }
-            hold(stream, index, range, &tx);
-        });
-        let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
-        fs::create_dir_all(&dir).unwrap();
-        let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        // The first connection: nothing at all.
-        let silent = Download::start(client.clone(), url.clone(), false, true, false, &dir, None, Arc::default());
-        let mut reader = silent.reader().unwrap();
-        let began = Instant::now();
-        let mut got = vec![0u8; 1000];
-        let error = reader.read(&mut got).unwrap_err();
-        assert!(error.to_string().contains("went quiet"), "{error}");
-        assert!(began.elapsed() < (STALL_RESTART + STALL_GIVE_UP) / 2, "took {:?}", began.elapsed());
-        // The second: it has played, then goes quiet.
-        let playing = Download::start(client, url, false, true, false, &dir, None, Arc::default());
-        let mut reader = playing.reader().unwrap();
-        let mut got = vec![0u8; 20_000];
-        reader.read_exact(&mut got).unwrap();
-        let began = Instant::now();
-        let error = reader.read(&mut got).unwrap_err();
-        assert!(error.to_string().contains("went quiet"), "{error}");
-        assert!(began.elapsed() >= STALL_GIVE_UP, "took {:?}", began.elapsed());
-        drop(reader);
-        drop((silent, playing));
-        let _ = fs::remove_dir_all(dir);
-    }
-
     /// Starts a conversion (no byte ranges), kept at `keep` once whole (at least `least` bytes).
     fn start_conversion(url: String, keep: Option<(PathBuf, Least)>) -> (Download, PathBuf) {
         start_conversion_as(url, keep, false)
@@ -1096,7 +961,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, false, false, after_silence, &dir, keep, Arc::default()), dir)
+        (Download::start(client, url, false, after_silence, &dir, keep, Arc::default()), dir)
     }
 
     /// Waits until the download's own thread has finished with it (only `download` and
@@ -1258,7 +1123,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), Least { seconds: 4, kbps: 100 })), Arc::default());
+            let download = Download::start(client, url, false, false, &dir, Some((keep.clone(), Least { seconds: 4, kbps: 100 })), Arc::default());
             let mut reader = download.reader().unwrap();
             // Some audio in hand: the reader is behind what has arrived.
             let mut got = vec![0u8; 5_000];
@@ -1385,7 +1250,7 @@ mod tests {
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
             // The whole song would come to at least 50,000 bytes.
-            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), Least { seconds: 5, kbps: 100 })), Arc::default());
+            let download = Download::start(client, url, false, false, &dir, Some((keep.clone(), Least { seconds: 5, kbps: 100 })), Arc::default());
             let mut got = Vec::new();
             download.reader().unwrap().read_to_end(&mut got).unwrap();
             assert!(got == content);

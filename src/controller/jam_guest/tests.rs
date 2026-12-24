@@ -343,8 +343,7 @@ fn with_steering_off_a_press_says_why_and_a_guest_adds_all_the_same() {
         assert_eq!(server.presses(), ["search Title D Made up"]);
         ctl.enqueue(vec![song("E"), song("F")], true);
         assert_eq!((server.presses(), toast(ctl).as_str()), (vec![], words::ONE_AT_A_TIME));
-        ctl.enqueue(vec![Song { radio_url: "http://radio.example.test".into(), ..song("G") }], false);
-        assert_eq!((server.presses(), own(ctl)), (vec![], before));
+        assert_eq!(own(ctl), before);
     });
 }
 
@@ -366,14 +365,13 @@ fn the_sleep_timer_pauses_only_this_pc() {
 
 #[test]
 fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
-    let station = || Song { radio_url: "http://radio.example.test".into(), ..song("R") };
     with_window(|ctl| {
         let mut server = Server::joined(ctl, true);
         SOUNDS.set(Some(false));
         let before = own(ctl);
         let prompt = ctl.ui.global::<ui::Prompt>();
         let page = ["D", "E"].map(song).to_vec();
-        for (songs, what) in [(page.clone(), Asked::List), (page.clone(), Asked::Radio), (vec![station()], Asked::Song)] {
+        for (songs, what) in [(page.clone(), Asked::List), (page.clone(), Asked::Radio)] {
             ctl.play_songs(songs, 0, "", what);
             assert!(asked(ctl));
             assert_eq!((prompt.get_confirm_label().as_str(), prompt.get_cancel_label().as_str(), prompt.get_danger()), (words::LEAVE_AND_PLAY, words::STAY, false));

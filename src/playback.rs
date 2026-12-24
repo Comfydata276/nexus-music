@@ -431,14 +431,13 @@ impl Playback {
     }
 
     /// A guest's Clear: takes out every entry ahead numbered at most `upto`, and those in
-    /// `also`, wherever they are; what came after is kept. A station is the host's alone, and
-    /// stays. Says how many went.
+    /// `also`, wherever they are; what came after is kept. Says how many went.
     pub(crate) fn clear_upto(&mut self, upto: u64, also: &[u64]) -> usize {
         let mut gone = 0;
         let mut at = self.cursor + 1;
         while at < self.order.len() {
-            let (entry, station) = self.queue.get(self.order[at]).map_or((0, false), |song| (song.entry, !song.radio_url.is_empty()));
-            if entry != 0 && !station && (entry <= upto || also.contains(&entry)) {
+            let entry = self.queue.get(self.order[at]).map_or(0, |song| song.entry);
+            if entry != 0 && (entry <= upto || also.contains(&entry)) {
                 self.drop_at(at);
                 gone += 1;
             } else {
@@ -535,8 +534,7 @@ impl Playback {
         }
         let place = self.order.get(self.cursor).copied().unwrap_or(self.queue.len());
         self.stamp();
-        // (A station has no place to carry on from.)
-        if let Some(entry) = self.queue.get(place).filter(|stood_on| stood_on.radio_url.is_empty() && self.position > 0.0).map(|stood_on| stood_on.entry) {
+        if let Some(entry) = self.queue.get(place).filter(|_| self.position > 0.0).map(|stood_on| stood_on.entry) {
             self.left.retain(|&(left, _)| left != entry);
             if self.left.len() == LEFT_KEPT {
                 self.left.remove(0);
@@ -874,27 +872,6 @@ impl Controller {
         });
         let gain = level_gain(&settings, song, album_run);
         let duration_secs = song.duration as f64;
-        if !song.radio_url.is_empty() {
-            journal::source(token, Sound::Streamed, token == pb.current_token);
-            // A live stream: no length, no seeking, and nothing to normalise against.
-            let address = song.radio_url.to_lowercase();
-            let suffix = ["aac", "ogg", "flac"].into_iter().find(|ext| address.contains(ext)).unwrap_or("mp3");
-            return TrackRequest {
-                token,
-                local: None,
-                keep: None,
-                live: true,
-                url: song.radio_url.clone(),
-                ranged: false,
-                suffix: suffix.into(),
-                gain: 1.0,
-                start_secs: 0.0,
-                base_secs: 0.0,
-                duration_secs: 0.0,
-                continues: false,
-                after_silence: false,
-            };
-        }
         if let Some(path) = self.downloads.borrow().path_of(&song.id).filter(|_| !pb.bad_downloads.contains(&song.id)) {
             journal::source(token, Sound::Download, token == pb.current_token);
             // A downloaded copy plays from disk, whatever the streaming quality is set to.
@@ -903,7 +880,6 @@ impl Controller {
                 token,
                 local: Some(path),
                 keep: None,
-                live: false,
                 url: String::new(),
                 ranged: true,
                 suffix,
@@ -925,7 +901,6 @@ impl Controller {
                 token,
                 local: Some(path.clone()),
                 keep: None,
-                live: false,
                 url: String::new(),
                 ranged: true,
                 suffix: kept_as,
@@ -944,7 +919,6 @@ impl Controller {
                 local: None,
                 // The server says how long the file is, so nothing shorter is kept.
                 keep: kept.map(|path| (path, Least::default())),
-                live: false,
                 url: client.stream_url(&song.id, 0, 0),
                 ranged: true,
                 suffix,
@@ -963,7 +937,6 @@ impl Controller {
                 local: None,
                 // Only a conversion that starts at the beginning is the whole song.
                 keep: kept.filter(|_| offset == 0.0).map(|path| (path, least(song, bitrate))),
-                live: false,
                 url: client.stream_url(&song.id, bitrate, offset as u32),
                 ranged: false,
                 suffix: "mp3".into(),
@@ -1021,7 +994,7 @@ impl Controller {
             let downloads = self.downloads.borrow();
             let upcoming = pb.order.iter().skip(pb.cursor).take(ahead + 1).filter_map(|&i| pb.queue.get(i));
             for (place, song) in upcoming.enumerate() {
-                if song.id.is_empty() || !song.radio_url.is_empty() || downloads.has(&song.id) {
+                if song.id.is_empty() || downloads.has(&song.id) {
                     continue;
                 }
                 let (path, bitrate) = self.kept_file(&pb, song);
@@ -1158,14 +1131,7 @@ impl Controller {
             }
             (pb.current_token != 0, pb.resume_at)
         };
-        let rejoin = {
-            let pb = self.playback.borrow();
-            pb.playing && pb.current().is_some_and(|s| !s.radio_url.is_empty())
-        };
-        if rejoin {
-            // A radio station carries on while paused: resuming joins it as it is now.
-            self.start_current(0.0);
-        } else if loaded {
+        if loaded {
             self.engine.set_playing(self.playback.borrow().playing);
             self.sync_transport();
         } else {
@@ -1248,8 +1214,7 @@ impl Controller {
                 return;
             }
             // Like a CD player: a few seconds in, "previous" restarts the track. That is a
-            // seek, and takes a seek's way in: where there is nothing to go back to (a
-            // radio station with nothing before it) it changes nothing, and so takes no
+            // seek, and takes a seek's way in: where there is nothing to go back to it changes nothing, and so takes no
             // place in the order of choices and claims nothing.
             if pb.position > 3.0 || pb.cursor == 0 {
                 drop(pb);
@@ -1276,10 +1241,6 @@ impl Controller {
         let (loaded, token, duration) = {
             let mut pb = self.playback.borrow_mut();
             let Some(duration) = pb.current().map(|s| s.duration as f64) else { return };
-            if pb.current().is_some_and(|s| !s.radio_url.is_empty()) {
-                // A live stream has no earlier or later to go to.
-                return;
-            }
             let seconds = seconds.clamp(0.0, (duration - 1.0).max(0.0));
             self.came_in(Who::Here, What::Playing);
             journal::seek(pb.position, seconds);
@@ -1812,7 +1773,6 @@ impl Controller {
                         self.toast("Sleep timer: paused");
                         return self.start_current(0.0);
                     }
-                    let radio = pb.current().is_some_and(|s| !s.radio_url.is_empty());
                     match pb.following() {
                         Some(cursor) => {
                             if cursor == pb.cursor {
@@ -1822,7 +1782,7 @@ impl Controller {
                             journal::beginning(pb.journal_next());
                             true
                         }
-                        None if self.settings.borrow().autoplay && !radio => {
+                        None if self.settings.borrow().autoplay => {
                             // Similar songs are on their way (or about to be asked for);
                             // carry on with them when they land.
                             pb.autoplay_resume = true;
@@ -1847,19 +1807,6 @@ impl Controller {
                     self.engine.set_playing(false);
                     self.engine.stop();
                     self.track_changed();
-                }
-            }
-            Event::StreamTitle { token, title } => {
-                let station = {
-                    let pb = self.playback.borrow();
-                    pb.current().filter(|s| token == pb.current_token && !s.radio_url.is_empty()).cloned()
-                };
-                if let Some(station) = station {
-                    // The station's name stays as the title; the song goes where the artist would.
-                    let player = self.ui.global::<ui::Player>();
-                    let mut track = player.get_track();
-                    track.artist = if title.is_empty() { station.artist_label().into() } else { title.into() };
-                    player.set_track(track);
                 }
             }
             Event::Output { status, exclusive, kind } => {
@@ -1969,7 +1916,7 @@ impl Controller {
         let player = self.ui.global::<ui::Player>();
         player.set_reconnecting(true);
         // Asked for too much at once (429): the server is there, and says how long it does nothing.
-        if song.radio_url.is_empty() && let Some(left) = self.client().and_then(|client| client.busy_for()) {
+        if let Some(left) = self.client().and_then(|client| client.busy_for()) {
             return self.wait_for_the_server(left);
         }
         // Asked for under a login that has since been renewed (it missed the renewal's edge):
@@ -1984,10 +1931,6 @@ impl Controller {
             return;
         }
         let title = song.title.clone();
-        if !song.radio_url.is_empty() {
-            // A radio station is somewhere else on the internet, not the music server.
-            return self.pass_over(&title, &message, shape);
-        }
         self.ping_music(
             move |ctl, answer| {
                 if ctl.playback.borrow().current_token != token {
@@ -2030,8 +1973,7 @@ impl Controller {
             pb.retry_after_silence = std::mem::take(&mut pb.ended_silent);
             pb.position
         };
-        let radio = self.playback.borrow().current().is_some_and(|song| !song.radio_url.is_empty());
-        self.restart_current(if radio { 0.0 } else { position });
+        self.restart_current(position);
         self.ui.global::<ui::Player>().set_reconnecting(true);
     }
 
@@ -2154,7 +2096,7 @@ impl Controller {
             pb.last_tick = seconds;
             // A play counts after half the track or four minutes, whichever comes first.
             let threshold = if duration > 0.0 { (duration / 2.0).min(240.0) } else { 240.0 };
-            let submit = (!pb.scrobbled && pb.listened >= threshold && song.radio_url.is_empty()).then(|| {
+            let submit = (!pb.scrobbled && pb.listened >= threshold).then(|| {
                 pb.scrobbled = true;
                 // A song playing as part of a playlist counts towards that playlist too; one
                 // put in the queue by hand, or played from anywhere else, doesn't.
@@ -2227,7 +2169,7 @@ impl Controller {
         if !self.settings.borrow().scrobble {
             return;
         }
-        let id = self.playback.borrow().current().filter(|s| s.radio_url.is_empty()).map(|s| s.id.clone());
+        let id = self.playback.borrow().current().map(|s| s.id.clone());
         if let Some(id) = id {
             self.request(move |client| client.scrobble(&id, false), |_, _| {});
         }
@@ -2426,12 +2368,6 @@ impl Controller {
     /// server is converting it, what it's converted to.
     pub fn show_format(&self) {
         let text = match self.playback.borrow().current() {
-            Some(song) if !song.radio_url.is_empty() => {
-                let player = self.ui.global::<ui::Player>();
-                player.set_format("Live stream".into());
-                player.set_lossless(false);
-                format!("“{}” is a live stream, played as the station sends it.", song.title)
-            }
             Some(song) => {
                 let mut parts = vec![song.suffix.to_uppercase()];
                 if song.sampling_rate > 0 {
@@ -3235,7 +3171,7 @@ impl Controller {
                 .skip(pb.cursor)
                 .take(AHEAD + 1)
                 .filter_map(|&i| pb.queue.get(i))
-                .filter(|song| !song.id.is_empty() && song.radio_url.is_empty())
+                .filter(|song| !song.id.is_empty())
                 .filter(|song| asked.insert(song.id.clone()))
                 .map(|song| song.id.clone())
                 .collect()
@@ -3365,7 +3301,7 @@ impl Controller {
                         (local.position, local.current().map_or(0.0, |song| f64::from(song.duration)))
                     }
                 };
-                // A radio station has no length to move about in.
+                // A song of unknown length has nowhere to move about in.
                 if duration > 0.0 {
                     ctl.seek((position + seconds as f64).clamp(0.0, (duration - 1.0).max(0.0)));
                 } else if crate::link::one_host() {
@@ -3437,7 +3373,7 @@ impl Controller {
                 }
                 let songs: Vec<Song> = {
                     let pb = ctl.playback.borrow();
-                    pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).filter(|s| s.radio_url.is_empty() && !s.id.is_empty()).cloned().collect()
+                    pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).filter(|s| !s.id.is_empty()).cloned().collect()
                 };
                 if !songs.is_empty() {
                     ctl.prompt_new_playlist(songs);
@@ -3480,7 +3416,7 @@ impl Controller {
         }
         let songs = self.visible_songs();
         // A row that only names a song (one an import couldn't find) has nothing to play.
-        if songs.get(index).is_some_and(|song| song.id.is_empty() && song.radio_url.is_empty()) {
+        if songs.get(index).is_some_and(|song| song.id.is_empty()) {
             return;
         }
         // From a search, what's wanted is that song and then more like it, not whatever else

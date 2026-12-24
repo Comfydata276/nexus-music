@@ -1143,7 +1143,7 @@ impl Controller {
         }
         #[cfg(test)]
         TEST_SENT.set(TEST_SENT.get() + 1);
-        let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
+        let ids: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
             |nonce| device.add(&ids, next, nonce, turn).unwrap_or_default(),
@@ -1160,9 +1160,7 @@ impl Controller {
         if !self.link_route_press() {
             return false;
         }
-        let ids: Vec<_> = songs.iter().map(|song| {
-            if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
-        }).collect();
+        let ids: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
             |nonce| device.play_from(&ids, start, context, list, nonce, turn).unwrap_or_default(),
@@ -2266,7 +2264,7 @@ fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::
     let unique: HashSet<_> = ids.iter().map(String::as_str).collect();
     let mut found: HashMap<String, Song> = index.into_iter()
         .flat_map(|index| index.library.songs.iter())
-        .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
+        .filter(|song| unique.contains(song.id.as_str()))
         .map(|song| (song.id.clone(), song.clone())).collect();
     // An id that has changed its form since is the same recording, kept under the id asked for:
     // the other device knows the song by that.
@@ -2291,7 +2289,7 @@ fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::
             }
             let song = if whole_list { client.song_within(key, left) } else { client.song(key) };
             if let Ok(song) = song
-                && crate::ids::same(&song.id, key) && song.radio_url.is_empty()
+                && crate::ids::same(&song.id, key)
             {
                 found.insert(key.to_owned(), Song { id: key.to_owned(), ..song });
             } else if whole_list && ids.first().is_some_and(|first| first == key) {
@@ -2385,11 +2383,11 @@ impl LivePlayer for Player<'_> {
 
     fn handed(&self) -> Handed {
         let pb = self.ctl.playback.borrow();
-        if pb.current().is_none_or(|song| !song.radio_url.is_empty()) {
+        if pb.current().is_none() {
             return Handed::default();
         }
         let ids: Vec<_> = pb.order.iter().skip(pb.cursor).filter_map(|&index| pb.queue.get(index))
-            .filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
+            .map(|song| song.id.clone()).collect();
         Handed::fitted(&ids, pb.queued_ahead(), pb.position, &pb.context)
     }
 
@@ -6454,9 +6452,7 @@ impl Controller {
             return false;
         }
         self.link.host.sent_to_host();
-        let ids: Vec<_> = songs.iter().map(|song| {
-            if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
-        }).collect();
+        let ids: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
         self.link_user_host_press("Play song", |device, turn, nonce| device.play_from(&ids, start, context, list, nonce, turn)
             .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
         true
@@ -6470,7 +6466,7 @@ impl Controller {
                 true
             }
             Goes::Host => {
-                let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
+                let ids: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
                 self.link_user_host_press("Add to queue", |device, turn, nonce|
                     device.add(&ids, next, nonce, turn).unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
                 true
