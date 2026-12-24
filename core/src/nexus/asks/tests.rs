@@ -230,7 +230,12 @@ fn a_held_song_says_why_and_who_may_decide() {
     let one = Row { held: vec![held(doubts)], ..row(7, State::Check) }.with_buttons();
     assert!(one.may_decide && one.may_take_back);
     assert_eq!(one.line(), "Found something that may not be it: it's longer than the song, and its title isn't quite the same. If nobody checks it in three days, it's looked for again");
+    // It had failed, and the file was found since.
+    let failed = Row { held: vec![held(vec![Doubt::Longer])], why: Some(Why::NotFound), ..row(7, State::Failed) }.with_buttons();
+    assert_eq!((failed.state, failed.why, failed.may_decide, failed.may_take_back, failed.may_try_again), (State::Check, Some(Why::NeedsReview), true, true, false));
+    assert!(failed.line().starts_with("Found something that may not be it: it's longer than the song."));
     let whole = |state, held| Row { what: What::Album(album()), here: 4, of: 12, held, ..row(7, state) }.with_buttons();
+    assert_eq!(whole(State::Part, vec![held(Vec::new())]).state, State::Part, "an album says both");
     assert_eq!(whole(State::Check, vec![held(Vec::new())]).line(), "1 song needs a check. If nobody checks in three days, it's looked for again");
     assert_eq!(whole(State::Coming, vec![held(Vec::new()); 2]).line(), "Downloading, 4 of 12 here. 2 songs need a check");
     assert!(!whole(State::Coming, Vec::new()).may_decide);

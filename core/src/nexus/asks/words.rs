@@ -6,12 +6,19 @@ use super::{Row, State, WHO_DECIDES, What, Why, held};
 impl Row {
     /// Fills in what may be done with it, from its state and why. (Asking again for what is
     /// not allowed, or cannot be told apart, would only end the same way.)
-    pub fn with_buttons(self) -> Self {
+    ///
+    /// A song with a file held for it waits for a check, whatever was known of it before: one
+    /// that had failed is looked for again every day, and the file is seen before its state is.
+    pub fn with_buttons(mut self) -> Self {
+        let goes_on = !matches!(self.state, State::Here | State::TakenBack);
+        if goes_on && matches!(self.what, What::Song(_)) && !self.held.is_empty() {
+            (self.state, self.why) = (State::Check, Some(Why::NeedsReview));
+        }
         let pointless = self.state == State::Failed && matches!(self.why, Some(Why::NotAllowed | Why::Unclear));
         Self {
             may_take_back: self.state.may_take_back(),
             may_try_again: self.state.may_try_again() && !pointless,
-            may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty() && !matches!(self.state, State::Here | State::TakenBack),
+            may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty() && goes_on,
             ..self
         }
     }
