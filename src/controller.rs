@@ -2325,6 +2325,8 @@ impl Controller {
         self.invalidate("stats");
         self.sync_history();
         app.set_signed_in(true);
+        // Said until the first sign-in: the old songs may have been downloaded again by a later one.
+        app.set_starts_fresh(false);
         *self.nav.borrow_mut() = Nav::default();
         self.cache.borrow_mut().clear();
         self.restore_queue();

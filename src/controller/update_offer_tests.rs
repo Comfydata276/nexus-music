@@ -100,3 +100,21 @@ fn the_word_to_open_settings_waits_until_they_can_be_opened() {
     ctl.show_update_offer(release("1.0.2", false));
     assert_eq!(told(), "1.0.2");
 }
+
+/// The first run can last for days, with the window in the tray: once somebody has signed in, its
+/// sign-in screen no longer says that the old songs must be downloaded again.
+#[test]
+fn that_it_starts_fresh_is_not_said_again_after_a_sign_in() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("nexus-fresh-once", 1143.0, 746.0);
+    let ctl = &shown.ctl;
+    let app = ctl.ui.global::<ui::App>();
+    app.set_signed_in(false);
+    app.set_starts_fresh(true);
+    // In Offline mode nothing is sent to the made-up music server.
+    ctl.settings.borrow_mut().offline = true;
+    ctl.enter(crate::subsonic::Client::from_pair("https://music.example.org", "ada", "salt", "token"), None, false);
+    assert!(app.get_signed_in() && !app.get_starts_fresh());
+    ctl.leave("");
+    assert!(!app.get_signed_in() && !app.get_starts_fresh(), "signed out in the same run");
+}

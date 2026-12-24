@@ -31,8 +31,8 @@ pub fn inside(chosen: &Path) -> PathBuf {
 /// What [`starts_fresh`] answers: found out as the folders are first made in this run.
 static STARTS_FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Whether this is 1.x's first run on a PC that had 0.x, as its sign-in screen then says (the
-/// whole run through, and in no later one, as on the phone).
+/// Whether this is 1.x's first run on a PC that had 0.x, as its sign-in screen then says until
+/// somebody has signed in (`Controller::enter`), and in no later run.
 pub fn starts_fresh() -> bool {
     STARTS_FRESH.get().copied().unwrap_or(false)
 }
