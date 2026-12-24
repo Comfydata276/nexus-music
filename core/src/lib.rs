@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 pub mod address;
-pub mod asked;
 pub mod chosen;
 pub mod cover;
 pub mod gate;
@@ -36,7 +35,6 @@ pub mod queue_keys;
 pub mod record;
 pub mod redirect;
 pub mod renamed;
-pub mod requests;
 pub mod search;
 pub mod step;
 pub mod sync;
