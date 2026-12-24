@@ -218,7 +218,7 @@ class TypedInASearch(Check):
     def setUp(self):
         super().setUp()
         self.pc = JamApp(self, self.folder)
-        self.data = self.pc.home / "profile" / "data"
+        self.data = self.pc.folder("data")
         self.data.mkdir(parents=True)
         self.h = house(self.pc)
         (self.pc.home / "wine.log").write_text("what the app prints\n")
@@ -555,7 +555,7 @@ class HistoryApp(App):
         self.started, self.lost = False, {"every press lost": 999, "a press lost": 1}.get(wrong, 0)
         self.wrong, self.tab, self.page, self.asks, self.song_on, self.since, self.next_up, self.logged = wrong, "Queue", "Home", "", None, 0, [], True
         self.due = None   # (when a delete that is under way is done)
-        self.config = self.home / "profile" / "config"
+        self.config = self.folder("config")
         self.config.mkdir(parents=True)
         self.recent, self.log = self.config / "history-nexus-1-aa.json", self.config / "plays-1-aa.log"
         self.recent.write_text("[]")

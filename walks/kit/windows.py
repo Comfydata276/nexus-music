@@ -38,6 +38,7 @@ import library
 from config import MUSIC_HOST, NEXUS_HOST, PC_NAME, PEOPLE, Run
 
 SIZE = (1143, 746)
+SERIES = "v1"       # the 1.x series' own folder in each of the profile's three
 
 
 class WindowsError(RuntimeError):
@@ -237,6 +238,7 @@ class Windows:
         self.home = run.homes / label
         self.display = f":{run.base // 10}"
         self.sound = None
+        self.extra = {}   # settings a set wants from the first start (the m1 set: a streaming quality)
         self.steps = []   # (time, what) of every press, for the evidence
 
     # -- start and stop -----------------------------------------------------------------
@@ -290,7 +292,7 @@ class Windows:
             self.home.mkdir(parents=True)
             self.label_home()                   # (before the copying: a walk killed in it leaves a home too)
             shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
-        profile = self.home / "profile"
+        self.old_series()
         settings = {}
         if self.seed:
             # A copy of the kept profile (never the kept one itself), its music server named as
@@ -299,17 +301,17 @@ class Windows:
             # are that server's, not the person's things.
             for part in ("config", "data"):
                 if (self.seed / part).is_dir():
-                    shutil.copytree(self.seed / part, profile / part, symlinks=True)
-            settings = json.loads((profile / "config" / "settings.json").read_text())
+                    shutil.copytree(self.seed / part, self.folder(part), symlinks=True)
+            settings = json.loads((self.folder("config") / "settings.json").read_text())
             settings["server"] = self.run.music_origin
             # Its own theme is left out: under another the kit's reading misses the words
             # inside dialogs, and how the app looks is not what a seeded walk is about.
             settings.pop("theme", None)
             settings.pop("theme_at", None)
-        config = profile / "config"
+        config = self.folder("config")
         config.mkdir(parents=True, exist_ok=True)
         settings.update(check_updates=False, close_to_tray=False, autoplay=False, sync=True,
-                        device_name=self.device_name, scrobble=False)
+                        device_name=self.device_name, scrobble=False, **self.extra)
         (config / "settings.json").write_text(json.dumps(settings))
         (self.home / ".asoundrc").write_text(ALSA)
         if getattr(self, "unmanaged", False):
@@ -321,8 +323,8 @@ class Windows:
         return out == "true"
 
     def crash(self):
-        log = self.home / "profile" / "data" / "crash.log"
-        for path in (log, self.home / "profile" / "config" / "crash.log"):
+        log = self.folder("data") / "crash.log"
+        for path in (log, self.folder("config") / "crash.log"):
             if path.exists():
                 return path.read_text(errors="replace")[-300:]
         return "no crash.log"
@@ -762,15 +764,47 @@ class Windows:
     def profile(self):
         return self.home / "profile"
 
+    def folder(self, part):
+        """The 1.x series' own folder in `part` (config, cache or data) of the profile."""
+        return self.profile() / part / SERIES
+
+    # Made-up files where 0.x keeps its own: 1.x never reads, changes or removes them.
+    OLD = {"config/settings.json": '{"device_name":"Old Porch","volume":0.11}', "config/queue-nexus-1-aa.json": '{"songs":[]}',
+           "config/history-nexus-1-aa.json": "[]", "config/plays-1-aa.log": '["old id", 1]\n', "cache/pages/old/library.json": '{"songs":[],"count":0}',
+           "cache/songs/old.mp3": "not music", "data/downloads/old/old.mp3": "not music", "data/crash.log": "an old one"}
+    OLD_TIME = 1_760_000_000
+
+    def old_series(self):
+        for name, text in self.OLD.items():
+            path = self.profile() / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            os.utime(path, (self.OLD_TIME, self.OLD_TIME))
+
+    def old_series_changed(self):
+        """What has become of those: a line for each that is not as it was, and for each file that is new there."""
+        said = []
+        for name, text in self.OLD.items():
+            path = self.profile() / name
+            if not path.is_file():
+                said.append(f"{name} is gone")
+            elif path.read_text(errors="replace") != text or int(path.stat().st_mtime) != self.OLD_TIME:
+                said.append(f"{name} was changed")
+        for path in sorted(self.profile().rglob("*")):
+            name = path.relative_to(self.profile()).as_posix()
+            if path.is_file() and name not in self.OLD and SERIES not in name.split("/")[:2]:
+                said.append(f"{name} is new, outside the series' own folder")
+        return said
+
     def settings(self):
         try:
-            return json.loads((self.profile() / "config" / "settings.json").read_text())
+            return json.loads((self.folder("config") / "settings.json").read_text())
         except (OSError, ValueError):
             return {}
 
     def library_copy(self):
         """(songs, count stamped) of the app's own copy of the library, or None."""
-        for path in sorted((self.profile() / "cache" / "pages").glob("*/library.json")):
+        for path in sorted((self.folder("cache") / "pages").glob("*/library.json")):
             try:
                 copy = json.loads(path.read_text())
             except (OSError, ValueError):
@@ -780,7 +814,7 @@ class Windows:
 
     def queue(self):
         """(titles in play order, place in it) from the saved queue, or None."""
-        config = self.profile() / "config"
+        config = self.folder("config")
         try:
             queue = json.loads(next(config.glob("queue-nexus-*.json")).read_text())
             place = json.loads(next(config.glob("queue-place-nexus-*.json")).read_text())
@@ -885,6 +919,32 @@ class Windows:
         if not entry:
             raise WindowsError(f"no {item!r} in the row's menu")
         self.click(entry, item)
+
+    def add_to_playlist(self, title, playlist):
+        """A song's row on the page shown: its menu, Add to playlist, then the playlist in the picker that takes its place."""
+        self.row_menu(title, "Add to playlist")
+        entry = wait_for(lambda: self.words(playlist, box=(280, 60, 1140, 740)), 6, 0.5)
+        if not entry:
+            self.key("Escape")
+            raise WindowsError(f"no {playlist!r} in the playlist picker")
+        self.click(entry, f"the picker's {playlist}")
+
+    def open_playlist(self, name):
+        """The side bar's playlist."""
+        self.key("Escape")
+        row = wait_for(lambda: self.words(name, box=(0, 250, 270, 740)), 10, 0.5)
+        if not row:
+            raise WindowsError(f"no playlist {name!r} in the side bar")
+        self.click(row, f"playlist {name}")
+        if not wait_for(lambda: self.words(name, box=(440, 120, 830, 260)), 15, 0.5):
+            raise WindowsError(f"the page of the playlist {name} did not open")
+
+    def colours(self, box):
+        """The pixels in `box` (left, top, right, bottom in the kit's layout), as (red, green, blue)."""
+        left, top, right, bottom = box
+        raw = self.cmd("import", "-window", "root", "-crop", f"{right - left}x{bottom - top}+{left}+{top + self.dy}", "+repage",
+                       "-depth", "8", "rgb:-", check=False).stdout
+        return list(zip(raw[0::3], raw[1::3], raw[2::3]))
 
     def play_album(self, album):
         """The album page's own Play button (left of shuffle, under the heading)."""

@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "kit"))
 import front as kit_front  # noqa: E402
-from config import NEXUS_HOST, Run  # noqa: E402
+from config import NEXUS_HOST, SPEAKS, Run  # noqa: E402
 from rig import HEADERS, NGINX_IMAGE, RigError, server_image, sh, wait  # noqa: E402,F401
 
 from wire import Front  # noqa: E402
@@ -131,7 +131,7 @@ http {{
 
     async def sign_in(self, credential, name, admin=False):
         done = (await self.post("signin", {"credential": credential, "device_secret": secrets.token_hex(32), "device_name": name,
-                                           "device_kind": "pc", "app_version": "0.41.30", "speaks": [1, 1], "restore": None},
+                                           "device_kind": "pc", "app_version": "1.0.0", "speaks": SPEAKS, "restore": None},
                                 self.page() if admin else ()))["done"]["result"]
         return {"session": done["session"], "restore": done["restore"], "device": done.get("device")}
 
@@ -153,7 +153,7 @@ http {{
         return [*self.page(), "Authorization: Bearer " + who["session"]]
 
     async def change(self, path, action, change, rid):
-        head = {"speaks": [1, 1], "restore": self.admin["restore"]}
+        head = {"speaks": SPEAKS, "restore": self.admin["restore"]}
         grant = (await self.post("admin/grant", {"head": head, "change": {"request_id": rid, "action": action}, "password": ADMIN[2]},
                                  self.signed(self.admin)))["done"]["grant"]
         return await self.post("admin/" + path, {"head": head, "request_id": rid, "change": change, "grant": grant}, self.signed(self.admin))

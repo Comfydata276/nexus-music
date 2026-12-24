@@ -1,13 +1,14 @@
-"""Bring-up and tear-down of the stand-in servers: Navidrome with the walk library, the Nexus
+"""Bring-up and tear-down of the stand-in servers: Aurral with the walk library, the Nexus
 backend (from the image built from this repository's `server/`), its accounts, the front
 proxy, the relay tap, the music gate and the Wine copy's pacer. Every one is a named container `nexus-<slice>-*` or a
 user unit `nexus-<slice>-*`, so that it can be stopped by name; nothing is stopped by a
 process id. Nothing here reaches anything off this machine.
 
-Made from X15's `rig.sh`, `configure-nav.py` and `admin.py` (experiments/x15).
+Made from X15's `rig.sh`, `configure-nav.py` (Navidrome's, gone with 1.x) and `admin.py` (experiments/x15).
 
     python3 rig.py up|down|status
 """
+import hashlib
 import json
 import re
 import secrets
@@ -19,15 +20,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import aurral
 import front
 import library
-from config import KIT, PEOPLE, Run
+from config import KIT, PEOPLE, SPEAKS, Run
 
-NAVIDROME_IMAGE = library.NAVIDROME_IMAGE
 NGINX_IMAGE = "nginx:alpine"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 UNITS = ("tap", "gate", "pacer", "deeds", "breaker")   # deeds: the deeds set's own; breaker: the backend set's
-CONTAINERS = ("front", "backend", "nav")
+CONTAINERS = ("front", "backend")     # and the music server, aurral-<slice> (aurral.py)
 
 
 class RigError(RuntimeError):
@@ -173,16 +174,13 @@ def up(run: Run, say=print, breaker=False):
     image = server_image(run)
     pem = front.certificate(run)
     music = library.make(run.library)
-    (run.state / "nav").mkdir(exist_ok=True)
     (run.state / "front.conf").write_text(front.config(run, breaker=breaker))
     say(f"servers: backend image {image}, library {sum(1 for _ in library.songs())} songs")
 
-    # Navidrome, scanning the walk library once at its start.
-    sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("nav"), "--network", "host",
-       "--user", uid(), "-e", "ND_ADDRESS=127.0.0.1", "-e", f"ND_PORT={run.navidrome}",
-       "-e", "ND_SCANSCHEDULE=0", "-e", "ND_ENABLEEXTERNALSERVICES=false", "-e", "ND_ENABLEINSIGHTSCOLLECTOR=false",
-       "-e", "ND_LOGLEVEL=warn", "-v", f"{music}:/music:ro", "-v", f"{run.state / 'nav'}:/data", NAVIDROME_IMAGE)
-    wait("Navidrome", lambda: get(f"http://127.0.0.1:{run.navidrome}/ping"), 60)
+    # Aurral, which scans the walk library once; then the two people's music users.
+    aurral.start(run, music)
+    aurral.add_user(run, *PEOPLE["wren"]["music"])
+    count = wait("Aurral's scan of the walk library", lambda: scanned(run), 90)
 
     # The backend's two folders, new for every run.
     for volume in ("data", "store"):
@@ -197,7 +195,7 @@ def up(run: Run, say=print, breaker=False):
     start_backend(run, image)
 
     # The stand-ins on the music and live paths, then the front.
-    units = [("gate", "gate.py", (run.state, run.gate, run.navidrome)),
+    units = [("gate", "gate.py", (run.state, run.gate, aurral.address(run))),
              ("pacer", "pacer.py", (run.state, PACER, run.nexus_front, run.music_front)),
              ("tap", "tap.py", (run.state, run.tap, run.backend))]
     if breaker:
@@ -209,10 +207,7 @@ def up(run: Run, say=print, breaker=False):
        NGINX_IMAGE, "nginx", "-g", "daemon off;", "-c", "/state/front.conf")
     wait("front proxy", lambda: tls_answers(run, run.nexus_front), 20)
 
-    # Accounts: Navidrome's first user, the backend's admin and its music server and login.
-    music_user, music_password = PEOPLE["wren"]["music"]
-    post(f"http://127.0.0.1:{run.navidrome}/auth/createAdmin", {"username": music_user, "password": music_password})
-    count = wait("Navidrome's scan of the walk library", lambda: scanned(run), 90)
+    # Accounts: the backend's admin, its music server and Aurral's admin sign-in, and Wren's music login.
     accounts(run, setup)
     (run.state / "ready.json").write_text(json.dumps({"songs": count, "image": image}))
     say(f"servers: up, {count} songs scanned, accounts made")
@@ -233,10 +228,16 @@ def tls_answers(run, port):
 
 
 def subsonic(run, method, **params):
-    from urllib.parse import urlencode
+    """One call as Wren."""
     user, password = PEOPLE["wren"]["music"]
-    query = urlencode(dict(u=user, p=password, v="1.16.1", c="walk", f="json", **params), doseq=True)
-    answer = json.loads(get(f"http://127.0.0.1:{run.navidrome}/rest/{method}?{query}"))["subsonic-response"]
+    salt = secrets.token_hex(8)            # (a password sent plainly is refused: Aurral's code 40)
+    return subsonic_as(run, dict(u=user, t=hashlib.md5((password + salt).encode()).hexdigest(), s=salt), method, **params)
+
+
+def subsonic_as(run, login, method, **params):
+    from urllib.parse import urlencode
+    query = urlencode(dict(**login, v="1.16.1", c="walk", f="json", **params), doseq=True)
+    answer = json.loads(get(f"http://{aurral.address(run)}/rest/{method}?{query}"))["subsonic-response"]
     if answer.get("status") != "ok":
         raise RigError(f"{method}: {answer.get('error')}")
     return answer
@@ -249,7 +250,7 @@ def scanned(run):
 
 
 def song_ids(run):
-    """Title -> Navidrome id, for every song of the walk library."""
+    """Title -> Aurral id, for every song of the walk library."""
     found = subsonic(run, "search3", query="", songCount=500, albumCount=0, artistCount=0)
     return {song["title"]: song["id"] for song in found["searchResult3"].get("song", [])}
 
@@ -286,32 +287,56 @@ def accounts(run, setup_output):
     # with it chooses the password.
     post(base + "signin", {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": wren["password"]}},
                            "device_secret": secrets.token_hex(32), "device_name": "Walk kit",
-                           "device_kind": "pc", "app_version": "0.41.1", "speaks": [1, 1], "restore": None}, page)
+                           "device_kind": "pc", "app_version": "1.0.0", "speaks": SPEAKS, "restore": None}, page)
     owner, *session = on_backend(run)
     admin_change(run, session, "set-music-server", {"set_music_server": run.music_origin}, {"public": run.music_origin})
+    keep_music_admin(run, session)
     number, (user, password) = owner["person"]["id"], wren["music"]
     admin_change(run, session, "set-music-login", {"set_music_login": number},
                  {"account": number, "name": user, "password": password})
 
 
+def music_change(run, session, what):
+    """One change to what Nexus does at Aurral (1.x's `change-music-admin`): `save`, `add`, `create`…"""
+    return admin_change(run, session, "change-music-admin", {"music": what}, what)
+
+
+def keep_music_admin(run, session):
+    """Aurral's admin sign-in given to the Nexus server, as its page does: with it the server makes people's
+    Aurral users and asks for music."""
+    name, password = aurral.ADMIN
+    said = music_change(run, session, {"save": {"name": name, "password": password}})
+    if '"music": null' not in json.dumps(said):
+        raise RigError(f"the Nexus server did not take Aurral's admin sign-in: {said}")
+
+
 def another_account(run, who):
     """Somebody else of PEOPLE on this server, with a music login of their own: as the admin's page makes one."""
     person = PEOPLE[who]
-    (admin, admin_password), (user, password) = PEOPLE["wren"]["music"], person["music"]
-    music = f"http://127.0.0.1:{run.navidrome}"
-    token = post(music + "/auth/login", {"username": admin, "password": admin_password})["token"]
-    post(music + "/api/user", {"userName": user, "name": user, "password": password, "isAdmin": False}, {"X-ND-Authorization": "Bearer " + token})
+    user, password = person["music"]
+    aurral.add_user(run, user, password)
     _, *session = on_backend(run)
     made = admin_change(run, session, "create-account", {"create_account": person["email"]}, {"email": person["email"], "name": person["name"]})
-    code = re.search(r"\b[A-Z0-9]{6}-?[A-Z0-9]{6}\b", json.dumps(made))
+    number = first_sign_in(run, made, person)["person"]["id"]
+    admin_change(run, session, "set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
+
+
+CODE = r"\b[A-Z0-9]{6}-?[A-Z0-9]{6}\b"
+
+
+def without_code(made):
+    return re.sub(CODE, "(a code)", json.dumps(made))
+
+
+def first_sign_in(run, made, person):
+    """A new person's first sign-in, with the one-time code in the admin's answer `made`: they choose their password."""
+    code = re.search(CODE, json.dumps(made))
     if not code:
         raise RigError("the new account came with no code")
-    first = post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
+    return post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
                  {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": person["password"]}},
-                  "device_secret": secrets.token_hex(32), "device_name": "Walk kit", "device_kind": "pc", "app_version": "0.41.1",
-                  "speaks": [1, 1], "restore": None}, HEADERS)["done"]["result"]
-    number = first["person"]["id"]
-    admin_change(run, session, "set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
+                  "device_secret": secrets.token_hex(32), "device_name": "Walk kit", "device_kind": "pc", "app_version": "1.0.0",
+                  "speaks": SPEAKS, "restore": None}, HEADERS)["done"]["result"]
 
 
 def on_backend(run, name="Walk kit", kind="pc", admin=True):
@@ -321,8 +346,8 @@ def on_backend(run, name="Walk kit", kind="pc", admin=True):
     done = post(f"http://127.0.0.1:{run.backend}/nexus/api/signin",
                 {"credential": {"password": {"email": wren["email"], "password": wren["password"]}},
                  "device_secret": secrets.token_hex(32), "device_name": name, "device_kind": kind,
-                 "app_version": "0.41.1", "speaks": [1, 1], "restore": None}, page)["done"]["result"]
-    return done, {"speaks": [1, 1], "restore": done["restore"]}, {**page, "Authorization": "Bearer " + done["session"]}
+                 "app_version": "1.0.0", "speaks": SPEAKS, "restore": None}, page)["done"]["result"]
+    return done, {"speaks": SPEAKS, "restore": done["restore"]}, {**page, "Authorization": "Bearer " + done["session"]}
 
 
 def admin_change(run, session, path, action, change):
@@ -364,14 +389,15 @@ def down(run: Run, say=print):
     names = [run.name(c) for c in CONTAINERS + ("setup", "init")]
     sh("docker", "rm", "-f", *names, check=False)
     sh("docker", "volume", "rm", "-f", run.name("data"), run.name("store"), check=False)
-    nav = run.state / "nav"
-    if nav.exists():
-        shutil.rmtree(nav, ignore_errors=True)
+    aurral.stop(run)
+    home = run.state / "aurral"
+    if home.exists():
+        shutil.rmtree(home, ignore_errors=True)
     say("servers: down")
 
 
 def status(run: Run):
-    return {**{c: running(run.name(c)) for c in CONTAINERS}, **{u: unit_active(run, u) for u in UNITS}}
+    return {"music": running(run.music_name), **{c: running(run.name(c)) for c in CONTAINERS}, **{u: unit_active(run, u) for u in UNITS}}
 
 
 if __name__ == "__main__":

@@ -144,7 +144,7 @@ def car_checks(w):
             until(lambda: not ph.sounding(), 5, .5)
 
     def nav(paused):
-        subprocess.run(["docker", "pause" if paused else "unpause", w.run.name("nav")], capture_output=True,
+        subprocess.run(["docker", "pause" if paused else "unpause", w.run.music_name], capture_output=True,
                        check=paused)
         ph.note(f"music server {'paused (out of reach)' if paused else 'let go'}")
 

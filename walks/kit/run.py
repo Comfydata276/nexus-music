@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set m1|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -20,6 +20,7 @@ from pathlib import Path
 
 import library
 import rig
+from checks import m1
 from checks.linking import linking_checks
 from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
@@ -43,7 +44,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
+    parser.add_argument("--set", default="all", choices=["m1", "local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
@@ -51,7 +52,7 @@ def main(argv=None):
                         help="the phone repository (its walks/ drives the phone); or NEXUS_PHONE_REPO")
     parser.add_argument("--probe", type=Path, help="the car probe APK (car set; default: the phone repository's "
                         "tools/carprobe build, or NEXUS_CAR_PROBE)")
-    parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
+    parser.add_argument("--no-phone", action="store_true", help="local and m1 sets: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     parser.add_argument("--keep-homes", action="store_true", help="stop everything at the end, but leave the PC's and the "
                         "phone's homes for three days, to look at a failed walk or to walk again soon")
@@ -65,9 +66,9 @@ def main(argv=None):
     skip = {c.strip() for c in args.skip.split(",") if c.strip()}
 
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "presses", "all", "car") or (args.which == "local" and not args.no_phone)
+    use_phone = args.which in ("linking", "presses", "all", "car") or (args.which in ("local", "m1") and not args.no_phone)
     if use_phone and not args.apk:
-        parser.error("--apk is needed for this set (or --set local --no-phone)")
+        parser.error("--apk is needed for this set (or --no-phone with --set local or m1)")
     missing = preflight(args, run, use_phone)
     if missing:
         # Every input that is missing, in one go, before anything has started (D).
@@ -124,10 +125,16 @@ def main(argv=None):
     try:
         say(f"walk: {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
             + (f", breaks {', '.join(args.breaks)}" if args.breaks else "") + f"; results in {out}")
+        began = time.time()
         bring_up(w, run, args, use_phone, out)
         lap("bring-up")
         put_in(w, args, "late")
         sets = []
+        w.began = began
+        if args.which == "m1":
+            sets.append(m1.server_checks(w) + m1.windows_checks(w))
+            if use_phone:
+                sets.append(m1.linked_checks(w))
         if args.which in ("local", "all"):
             sets.append(windows_checks(w))
         if args.which in ("linking", "all"):
@@ -155,7 +162,7 @@ def main(argv=None):
                         id = f"{id}#{turn}"
                     result = w.check(id, name, needs, body)
                     say(f"  {id:4} {result.status:7} {result.seen[:110]}")
-        if use_phone and args.which in ("local", "all") and not only:
+        if use_phone and args.which in ("local", "all", "m1") and (args.which == "m1" or not only):
             # The phone alone: the PC closed as a person would close it.
             lap("checks")
             if w.pc:
@@ -167,7 +174,9 @@ def main(argv=None):
                     pass
             lap("bring-up")
             w.wine_in = False
-            for id, name, needs, body in phone_checks(w):
+            for id, name, needs, body in m1.phone_checks(w) if args.which == "m1" else phone_checks(w):
+                if (only and id not in only) or id in skip:
+                    continue
                 result = w.check(id, name, needs, body)
                 say(f"  {id:4} {result.status:7} {result.seen[:110]}")
         lap("checks")
@@ -260,14 +269,18 @@ def bring_up(w, run, args, use_phone, out):
     if args.which == "car":
         # Liked songs and a playlist on the server before either app signs in.
         w.gate("car-library", lambda: setattr(w, "car_library", rig.car_library(run)))
+    if args.which == "m1":
+        w.gate("m1-playlist", lambda: m1.prepare(w))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
     w.pc = Windows(run, args.windows, seed=args.seed)
+    if args.which == "m1":
+        w.pc.extra = dict(bitrate=m1.KBPS)
     started = time.monotonic()
     if w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"
         w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks, "leave" if args.which == "recap" else "accept"))
-    if args.which in ("linking", "presses") and w.gates.get("pc") is None:
+    if args.which in ("linking", "presses", "m1") and w.gates.get("pc") is None:
         # The linking set starts with the PC playing: Long Hours, from its first song.
         w.gate("pc-playing", lambda: pc_plays(w.pc))
         if w.gates["pc-playing"] is not None:
@@ -283,7 +296,7 @@ def bring_up(w, run, args, use_phone, out):
                 label_phone(run)
         if up:
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
-            if args.which in ("linking", "presses", "all", "car") and w.gates.get("pc") is None and w.gates.get("phone") is None:
+            if args.which in ("linking", "presses", "all", "car", "m1") and w.gates.get("pc") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
             if args.which == "car" and w.gates.get("phone") is None:
                 w.gate("car", lambda: car_ready(w, args))
@@ -351,6 +364,8 @@ def pc_plays(pc):
 def phone_ready(w, apk, no_wait):
     ph = w.phone
     ph.install(apk)
+    if w.args.which == "m1":
+        m1.phone_settings(ph)
     person = PEOPLE["wren"]
     ph.sign_in(w.run.nexus_origin, person["email"], person["password"])
     ph.clear_notices()
@@ -452,7 +467,7 @@ def keep_windows_logs(w):
         return
     into = w.out / "evidence" / "windows"
     into.mkdir(parents=True, exist_ok=True)
-    data = w.pc.home / "profile" / "data"
+    data = w.pc.folder("data")
     for path in [w.pc.home / "wine.log", *data.glob("*.txt"), *data.glob("*.log")]:
         if path.is_file() and path.stat().st_size < 20 * 2**20:
             shutil.copy2(path, into / path.name)

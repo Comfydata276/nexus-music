@@ -401,15 +401,16 @@ def one_of_its_own(run):
     if ONLY_HERE.encode() in file.read_bytes()[:4096]:
         return
     subprocess.run(["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{file.parent}:/m", "--entrypoint", "sh",
-                    library.NAVIDROME_IMAGE, "-c", f"ffmpeg -loglevel error -y -i {library.sh_quote('/m/' + file.name)} -codec copy -id3v2_version 3 "
+                    library.FFMPEG_IMAGE, "-c", f"ffmpeg -loglevel error -y -i {library.sh_quote('/m/' + file.name)} -codec copy -id3v2_version 3 "
                     f"-metadata title={library.sh_quote(ONLY_HERE)} /m/new.mp3 && mv /m/new.mp3 {library.sh_quote('/m/' + file.name)}"], check=True)
 
 
 def a_cover(run):
-    """One album of the host's has a picture (the kit's library has none): a made-up one, four quarters of colour."""
+    """One album of the host's has a picture (the kit's own is one plain colour): a made-up one, four quarters of colour."""
     file = library.make(run.library) / Path(library.by_title("Copper Two")["path"]).parent / "cover.png"
     if file.exists():
         return
+    file.with_suffix(".jpg").unlink(missing_ok=True)
     side, colours = 256, ((0xE0, 0x7A, 0x2F), (0x2F, 0x9E, 0x8F), (0xF2, 0xD0, 0x5C), (0x7A, 0x2F, 0x5C))
     rows = b"".join(b"\0" + b"".join(bytes(colours[2 * (y >= side // 2) + (x >= side // 2)]) for x in range(side)) for y in range(side))
     chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -1886,7 +1887,7 @@ async def back_to_a_paused_song(h):
     pc.key("Escape")
     face = await Face(h).learns()
     # (Not from what the app keeps of it: it is waited for.)
-    shutil.rmtree(pc.profile() / "cache" / "songs", ignore_errors=True)
+    shutil.rmtree(pc.folder("cache") / "songs", ignore_errors=True)
     hold = kept_back(h, "Hour One")["Hour One"]
     wrong, seen = [], h.figures.setdefault("back to a paused song", {})
 
@@ -2167,7 +2168,7 @@ async def a_paused_host_with_a_song_waiting(h):
 @scene
 async def a_radio_asks_first(h):
     """A song's radio from its own page, with songs like it on its own server: asked, Stay leaves the host alone, and
-    Leave and play plays it here. (The kit's Navidrome may ask nobody what is alike: the music gate answers.)"""
+    Leave and play plays it here. (The kit's Aurral may ask nobody what is alike: the music gate answers.)"""
     pc, pc2 = h.pc, h.pc2
     songs = [song for song in rig.subsonic(h.second, "search3", query="Copper", songCount=20)["searchResult3"]["song"] if song["title"].startswith("Copper")]
     answer = h.second.controls / "answer-getSimilarSongs2"

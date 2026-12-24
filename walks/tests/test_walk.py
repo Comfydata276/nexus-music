@@ -162,7 +162,7 @@ class AWalk(House):
         self.enterContext(mock.patch.object(walk_run.homes, "Places", lambda: self.p))
         self.enterContext(mock.patch.dict(sys.modules, {"phone": SimpleNamespace(DATA=DATA, Phone=lambda _: self.walk.phone)}))
         self.walk = SimpleNamespace(
-            out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", close=lambda: self.order.append("PC closed")),
+            out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", folder=lambda part: self.home / "pc" / "profile" / part / "v1", close=lambda: self.order.append("PC closed")),
             phone=SimpleNamespace(adb=self.adb, sh=self.adb_shell))
         self.on_the_phone = {}
 

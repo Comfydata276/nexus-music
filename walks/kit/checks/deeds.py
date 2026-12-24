@@ -47,7 +47,7 @@ import time
 
 import rig
 from checks.recap import backend_data
-from config import PC_NAME, PEOPLE
+from config import PC_NAME, PEOPLE, SPEAKS
 from walk import Fail, NotRun, until
 from windows import SIZE
 
@@ -499,7 +499,7 @@ def deeds_checks(w):
         import json
         folder = w.out / "evidence" / "F1"
         folder.mkdir(parents=True, exist_ok=True)
-        config = pc.home / "profile" / "config"
+        config = pc.folder("config")
         decision = config / "nexus-legacy.json"
         carried = decision.exists() and bool(json.loads(decision.read_text()).get("carried_to"))
         kept = config / "history.json" if carried else next(iter(sorted(config.glob("history-nexus-*.json"))), None)
@@ -715,7 +715,7 @@ def deeds_checks(w):
             rig.post(f"http://127.0.0.1:{w.run.backend}/nexus/api/signin",
                      {"credential": {"password": {"email": email, "password": PEOPLE["wren"]["password"]}},
                       "device_secret": secrets.token_hex(32), "device_name": other, "device_kind": "phone",
-                      "app_version": "0.9.10", "speaks": [1, 1], "restore": None}, rig.HEADERS)
+                      "app_version": "1.0.0", "speaks": SPEAKS, "restore": None}, rig.HEADERS)
         except rig.RigError as error:
             raise NotRun(f"could not sign in another device: {error}")
         before = sessions_named(other)

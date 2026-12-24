@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set m1|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/run --sweep [--dry-run]   # delete the homes whose time is over (or only list them)
 walks/homes make|delete|list    # the same for the homes of a script of your own
@@ -20,13 +20,14 @@ GitHub's API are all stand-ins or refusals on 127.0.0.1, under made-up names
 ## What it does
 
 1. **Bring-up** (about 10 s for the servers): a self-signed front certificate; a library of
-   twelve made-up songs (three albums, each song a steady tone that names it); Navidrome
-   (`deluan/navidrome:0.64.2`) scanning it; the Nexus backend from an existing image (form 10,
-   `NEXUS_LINKING=on`), set up with an admin and the walk account; the gate, the pacer and the
+   twelve made-up songs (three albums, each song a steady tone that names it, each album a cover
+   of one colour; Glasswork is FLAC with made-up MusicBrainz IDs); Aurral 3.5.2 (`kit/aurral.py`:
+   the container and internal network `aurral-<slice>`, nothing published) scanning it; the Nexus
+   backend from an existing 1.x image (form 100, `NEXUS_LINKING=on`), with Aurral's admin sign-in, set up with an admin and the walk account; the gate, the pacer and the
    live-line tap as user units; the nginx front.
 2. **Windows**: a copy of a template Wine home, the exe started under Xvfb in a container with
    no way out but the stand-ins; signed in; ready only when its saved copy of the library holds
-   all twelve songs (`profile/cache/pages/*/library.json`), within 90 s.
+   all twelve songs (`profile/cache/v1/pages/*/library.json`), within 90 s.
 3. **The phone** (unless `--no-phone` or a Windows-only set): the phone repository's
    `walks/emulator up` (Google APIs image, walk certificate, every address but the stand-ins
    refused), the APK installed, signed in; ready only when its library copy (`copy.bin`, CRC
@@ -135,6 +136,19 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   - Fault: `recap-accept-lost` (the clicks on OK never arrive: R1 and R2 fail).
   - At an older server, which offers C53's Later / Accept notice instead, the three say NOT RUN
     and why. The set walked C53's notice until 21 Dec (git history).
+
+- **m1** ("it plays", 24 Dec; Windows alone with `--no-phone`): the 1.x apps against Aurral.
+  A1: a person added by the admin gets an Aurral user from the Nexus server, and a login that
+  finds the whole library. For each app (W1-W8, then P1-P8 with the PC closed): sign-in and a
+  whole library copy; each album's own cover on its page (by its colour, and by the gate's log);
+  Hour One asked for as it is (`format=raw`) and Glass Harbour converted (`mp3`, 128 kbps: both
+  apps start with that streaming quality), each of them sounding; search with a typing mistake;
+  a like and its taking back; a playlist added to and taken from; the queue. Likes and playlists are
+  judged by what Aurral holds for the person, streams by the gate's `evidence/music.jsonl`.
+  W9: the made-up files the kit puts where 0.x keeps its own are the same bytes and times.
+  L0-L4: the two see one another, then the linking set's first four.
+  Not covered: a song moved within a playlist, how the emulator's converted sound sounds.
+  `python3 kit/m1_servers.py <image>` tries the servers alone, with no app and no rig turn.
 
 - **deeds** (Windows only; C61): Delete history with the right password while the answers
   around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
@@ -331,11 +345,14 @@ walks/windows/wine.Dockerfile   the Wine image (build image + wine64)
 walks/kit/
   run.py                   options, bring-up and readiness gates, order, page, tear-down
   config.py                names, ports, accounts (fixtures only), folders
-  library.py               the twelve tone songs (made with Navidrome's ffmpeg)
+  library.py               the twelve tone songs (made with Aurral's ffmpeg)
   front.py                 front certificate and nginx config        (X15 nginx.conf)
   rig.py                   servers up and down, accounts, song ids   (X15 rig.sh, admin.py)
   windows.py               template Wine home, Windows driver, sound (X15 native_release.py, x6 DumpPcm)
   walk.py                  results, gates, evidence, the page
+  aurral.py                the music server: Aurral, its admin, users, scan
+  checks/m1.py             the 1.x series' first milestone: A1, W1-W9, L0-L4, P1-P8
+  m1_servers.py            the same set's servers without an app: A1-A5
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
   checks/linking_more.py   L11-L31
