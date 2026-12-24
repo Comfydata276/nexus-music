@@ -1735,7 +1735,7 @@ impl Controller {
             }
         }
         self.cancel_downloads(ids);
-        for id in asked.iter().filter(|id| !ids.contains(id)) {
+        for (id, _) in asked.iter().zip(ids).filter(|(asked, id)| asked != id) {
             self.mark_download(id);
         }
         true
