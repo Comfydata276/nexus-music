@@ -50,9 +50,10 @@ impl Window {
 
     /// The server's list has this of the file of [`song`].
     fn listed(&self, kind: Quality) {
-        self.ctl.sounds.borrow_mut().file = Some("here".into());
+        let file = self.dir.join("sounds.json");
+        self.ctl.sounds.borrow_mut().file = Some(file.clone());
         let (number, _) = self.ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
-        self.ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind)), 1);
+        self.ctl.sounds_answered(&file, number, Some(answer(1, false, kind)), 1);
     }
 
     fn hears(&self, token: u64, codec: Codec, hz: u32, bits: u8, bitrate: u32) {
@@ -73,6 +74,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.ctl.saver.flush();
         self.ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -86,11 +88,12 @@ fn the_line_says_what_the_file_holds() {
     let ctl = &window.ctl;
     window.plays(song("m4a", 2890), 7);
     assert_eq!(window.line(), ("M4A · 2890 kbps".into(), false), "nothing is known of it: nothing is claimed");
-    ctl.sounds.borrow_mut().file = Some("here".into());
+    let file = window.dir.join("sounds.json");
+    ctl.sounds.borrow_mut().file = Some(file.clone());
     let (number, _) = ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
     ctl.sounds_answered(Path::new("elsewhere"), number, Some(answer(1, false, kind("FLAC", 48_000, 16))), 1);
     assert_eq!(window.line().0, "M4A · 2890 kbps", "another account's answer");
-    ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind("ALAC", 96_000, 24))), 1);
+    ctl.sounds_answered(&file, number, Some(answer(1, false, kind("ALAC", 96_000, 24))), 1);
     assert_eq!(window.says(), (
         "M4A · 96 kHz · 24-bit".into(), true, "“Marsh Bell” is playing as stored: M4A, 96 kHz, 24-bit, 2890 kbps.".into(),
     ));
