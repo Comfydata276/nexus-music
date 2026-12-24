@@ -135,7 +135,6 @@ impl Asks {
     async fn looked_up<T>(&self, person: &Person, login: Option<OwnLogin>, ask: impl AsyncFnOnce(Who<'_>) -> Result<T, Trouble>) -> Result<T, Refusal> {
         let login = login.ok_or(Refusal::NotSetUp)?;
         let answer = ask(Who::Own(&login)).await;
-        self.shared.heard(&answer);
         if matches!(answer, Err(Trouble::Login)) { self.shared.turn_away(person.account, person.login_count, (self.accounts.clock)()); }
         answer.map_err(refused)
     }

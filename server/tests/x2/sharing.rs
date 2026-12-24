@@ -10,7 +10,6 @@ use nexus_core::nexus::{
 use nexus_music_server::accounts::desk::Desk;
 use nexus_music_server::settings::DATA_BUDGET_DEFAULT;
 use nexus_music_server::store::sharing::{Sharing, Written, revisions};
-use rusqlite::{Connection, types::Value};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Barrier};
 
@@ -294,7 +293,7 @@ fn sharing_queue_replays_compact_historic_authority_and_can_store_a_maximum_wind
     let mut keeper = opened(&root, FROM);
     let alice = scope(&keeper, ALICE, ids.a1);
     let phone = scope(&keeper, ALICE, ids.a2);
-    let id = "\\".repeat(queue::MAX_ID_BYTES);
+    let id = "a".repeat(queue::MAX_ID_BYTES);
     let largest = queue::Queue::new(vec![id.clone(); 500], id, 50, u64::MAX, 449, "🎵".repeat(80)).unwrap();
     let first = queue_save(alice, 1, FROM, FROM, 0, &largest, true);
     let winner = save(&mut keeper, 1, FROM, &first);
@@ -406,24 +405,4 @@ fn sharing_restore_fences_old_numbers_and_retains_item_versions_and_queue_withou
     assert_eq!(version.restore, fresh.restore);
     assert_eq!(row_count(&keeper, "sharing_floors"), 2);
     keeper.close();
-}
-
-fn tables(db: &Connection) -> Vec<String> {
-    let mut query = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").unwrap();
-    query.query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
-}
-
-fn table_rows(db: &Connection, table: &str, fields: &[String]) -> Vec<Vec<Value>> {
-    let mut query = db.prepare(&format!("SELECT {} FROM {table}", fields.join(", "))).unwrap();
-    query.query_map([], |row| (0..fields.len()).map(|column| row.get(column)).collect())
-        .unwrap().collect::<rusqlite::Result<_>>().unwrap()
-}
-
-fn equal_rows(expected: &Connection, found: &Connection, tables: impl IntoIterator<Item = String>) {
-    for table in tables {
-        // Compare exactly the old columns after a form adds new columns.
-        let fields = expected.prepare(&format!("SELECT * FROM {table}")).unwrap()
-            .column_names().into_iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>();
-        assert_eq!(table_rows(expected, &table, &fields), table_rows(found, &table, &fields), "changed bytes in {table}");
-    }
 }

@@ -608,7 +608,7 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
     let (mut on, mut unknown, mut off) = (Vec::new(), Vec::new(), Vec::new());
     let mut answers = std::collections::BTreeSet::new();
     let mut stranger = 0;
-    let mut timed = |email: &str, into: &mut Vec<f64>, answers: &mut std::collections::BTreeSet<Vec<u8>>| {
+    let timed = |email: &str, into: &mut Vec<f64>, answers: &mut std::collections::BTreeSet<Vec<u8>>| {
         let started = Instant::now();
         let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(with_password(email, "a guess that is not it"), 200, "A stranger", DeviceKind::Pc));
         into.push(started.elapsed().as_secs_f64() * 1000.0);

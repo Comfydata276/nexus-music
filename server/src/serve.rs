@@ -249,16 +249,6 @@ impl Shell {
         Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, asks: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
-    #[cfg(test)]
-    pub(crate) fn asks(&self) -> Option<Arc<crate::asks::Asks>> {
-        self.asks.clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available_request_answers(&self) -> usize {
-        self.request_answers.available_permits()
-    }
-
     /// How many HTTP connections are open now, turned-away ones included.
     pub fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)

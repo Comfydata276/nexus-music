@@ -1361,8 +1361,8 @@ mod listening {
         assert!(!member.person.admin);
         let at = clock.load(Ordering::SeqCst) - 1;
         let long = "🦊".repeat(200);
-        for first in (1..=8_000).step_by(200) {
-            let rows: Vec<_> = (first..first + 200).map(|n| {
+        for first in (1..=8_000).step_by(100) {
+            let rows: Vec<_> = (first..first + 100).map(|n| {
                 Record::new(id(n), at, Kind::Start {
                     genres: Vec::new(),
                     song_id: n.to_string(), title: format!("{n:05}{long}"),
@@ -1371,7 +1371,7 @@ mod listening {
                 }).unwrap().place(n).unwrap()
             }).collect();
             let sent = batch(&stamp, &rows);
-            assert_outcomes(send(&fixture, &member, &sent), &sent, &[Outcome::Taken; 200]);
+            assert_outcomes(send(&fixture, &member, &sent), &sent, &[Outcome::Taken; 100]);
         }
         let former_budget: i64 = fixture.db().query_row(
             "SELECT sum(length(cast(json_extract(line,'$.event.title') AS BLOB))
@@ -2130,7 +2130,7 @@ fn recap_upload_limits_hold_batches_whole_and_keep_legacy_open() {
 }
 
 #[test]
-fn recap_five_hundred_rows_at_the_batch_cap_and_a_row_at_eight_kib() {
+fn recap_five_hundred_rows_at_the_batch_cap_and_a_row_at_its_own() {
     let mut fixture = Fixture::new("recap-caps");
     let code = fixture.set_up();
     fixture.start();
@@ -2146,7 +2146,7 @@ fn recap_five_hundred_rows_at_the_batch_cap_and_a_row_at_eight_kib() {
     assert_eq!(json::<String>(&reply, "$.done.result.result.answers[#-1].outcome"), "taken");
     assert_eq!(count(&fixture, "listening_events"), 500);
     let (_, reply) = recap_upload(&fixture, &who, &stamp, &[
-        future_event(501, 8192), future_event(502, 8193),
+        future_event(501, events::recap::EVENT_LIMIT), future_event(502, events::recap::EVENT_LIMIT + 1),
     ]);
     assert_eq!(json::<String>(&reply, "$.done.result.result.answers[0].outcome"), "taken");
     assert_eq!(json::<String>(&reply, "$.done.result.result.answers[1].outcome"), "refused");

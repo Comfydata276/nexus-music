@@ -1,7 +1,7 @@
 //! The histories of Jams: what goes with what, and what comes back with a copy.
 
 use super::*;
-use rusqlite::{Connection, params};
+use rusqlite::params;
 
 const FROM: u64 = T0 + 5 * MINUTE;
 

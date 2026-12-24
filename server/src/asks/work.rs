@@ -2,7 +2,7 @@
 //! looking how it is doing. One of each at a time, for everybody.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::asks::{Mbid, Refusal, RowId, State, What, Why};
@@ -53,8 +53,6 @@ pub(super) struct Shared {
     send: Notify,
     look: Notify,
     watched: Mutex<Option<Instant>>,
-    /// Whether Aurral answered the last time it was asked anything.
-    answers: AtomicBool,
     /// Held while Aurral is told something that depends on who else wants the same: a row that
     /// is just being told may be about to share the job another gives up.
     turn: tokio::sync::Mutex<()>,
@@ -76,7 +74,7 @@ struct Seen {
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), answers: AtomicBool::new(true), turn: Default::default(), seen: Mutex::default(), away: Mutex::default(), quiet: Mutex::default() }
+        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), turn: Default::default(), seen: Mutex::default(), away: Mutex::default(), quiet: Mutex::default() }
     }
 }
 
@@ -97,12 +95,6 @@ impl Shared {
 
     pub(super) fn turned_away(&self, account: u64, login: u64, now: u64) -> bool {
         self.away.lock().unwrap().get(&account).is_some_and(|(refused, until)| *refused == login && now < *until)
-    }
-
-    pub(super) fn answers(&self) -> bool { self.answers.load(Ordering::Relaxed) }
-
-    pub(super) fn heard<T>(&self, result: &Result<T, Trouble>) {
-        self.answers.store(!matches!(result, Err(Trouble::Unreachable)), Ordering::Relaxed);
     }
 }
 
@@ -251,7 +243,6 @@ impl Asks {
         let told = self.tell(&row, &jobs, &own).await;
         let (account, count) = (own.account, own.count);
         drop(own);
-        self.shared.heard(&told);
         if told == Err(Trouble::Unreachable) {
             let _ = self.write(|tx, _| Ok(((), rows::unreachable(tx)?))).await;
             let wait = AWAY[(*away).min(AWAY.len() - 1)];
@@ -436,7 +427,6 @@ impl Asks {
         }).await?.ok_or(Refusal::NoSuchRow)?;
         if !row.may_take_back() { return Err(Refusal::NotNow); }
         let stopped = self.cancel(&cancel, by).await;
-        self.shared.heard(&stopped);
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
             self.shared.look.notify_one();
@@ -457,7 +447,6 @@ impl Asks {
         let quiet = self.shared.quiet.lock().unwrap().0 > now;
         if let Ok(followed) = followed && !followed.is_empty() && !quiet {
             let looked = self.look_at(followed).await;
-            self.shared.heard(&looked);
             let mut quiet = self.shared.quiet.lock().unwrap();
             let wait = match looked {
                 Ok(()) => None,

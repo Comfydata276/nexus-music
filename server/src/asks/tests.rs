@@ -124,6 +124,9 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         if world.lock().unwrap().away { return say(502, Value::Null); }
         return say(200, json!({"token": "0b".repeat(32), "expiresAt": 1_900_000_000_000u64, "user": {"id": 1, "username": "operator", "role": "admin", "permissions": {}}}));
     }
+    // How the admin's sign-in is found to be one, and how it ends.
+    if path == "/api/users" { return say(200, json!([{"id": 1, "username": "operator", "role": "admin", "permissions": {}, "status": "active"}])); }
+    if path == "/api/auth/logout" { return say(200, json!({"success": true})); }
     let said = headers["authorization"].to_str().unwrap();
     let who = match said.strip_prefix("Basic ") {
         Some(pair) => String::from_utf8(base64::engine::general_purpose::STANDARD.decode(pair).unwrap()).unwrap().split_once(':').unwrap().0.to_owned(),
@@ -310,7 +313,7 @@ impl Rig {
             account.rows().devices.iter().find(|(_, row)| row.session.as_ref().is_some_and(|session| session.hash == hash)).map(|(id, _)| *id).unwrap()
         })).unwrap();
         let caller = Caller { account: AccountId::new(number).unwrap(), device, session: session.session_id, kind };
-        let mut request = Request::post(path).header("authorization", session.session.authorization().as_str());
+        let mut request = Request::post(path).header("content-type", "application/json").header("authorization", session.session.authorization().as_str());
         if page { request = request.header("origin", ORIGIN).header("x-nexus-admin", "1"); }
         let router = self.router.clone().layer(Extension(caller));
         self.bench.runtime.block_on(async move {

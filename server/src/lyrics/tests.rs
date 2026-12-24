@@ -89,7 +89,7 @@ fn changes_are_atomic_and_restarts_resume_the_queue() {
 #[test]
 fn foreign_files_are_never_replaced() {
     let rig = Rig::new();
-    let file = rig.0.join("lyrics-index.db");
+    let file = rig.0.join("lyric-search.db");
     std::fs::write(&file, b"something else").unwrap();
     assert!(Index::open(&rig.0, "fixture").is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"something else");
@@ -252,7 +252,7 @@ fn the_word_index_is_rewritten_even_for_unchanged_text() {
     let mut index = rig.index();
     index.reconcile(&ids(&["a"]), shelf(1), 10).unwrap();
     index.put("a", Some("kite strings"), 11, 1000).unwrap();
-    let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
+    let db = rusqlite::Connection::open(rig.0.join("lyric-search.db")).unwrap();
     db.execute("DELETE FROM matches", []).unwrap();
     assert!(rig.find("kite strings").is_empty());
     index.rebuild().unwrap();
@@ -268,7 +268,7 @@ fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
         index.reconcile(&ids(&["a"]), shelf(1), 10).unwrap();
         index.put("a", Some("kite strings"), 11, 1000).unwrap();
         drop(index);
-        let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
+        let db = rusqlite::Connection::open(rig.0.join("lyric-search.db")).unwrap();
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert!(version > 0);
         db.pragma_update(None, "user_version", version ^ mask).unwrap();
@@ -285,7 +285,7 @@ fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
 #[tokio::test]
 async fn a_failed_search_cannot_leave_the_admin_status_current() {
     let (service, _rig) = prepared();
-    let path = service.location.as_ref().unwrap().0.join("lyrics-index.db");
+    let path = service.location.as_ref().unwrap().0.join("lyric-search.db");
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute("DROP TABLE matches", []).unwrap();
     drop(db);
@@ -303,7 +303,7 @@ async fn damage_stops_the_worker_without_replacing_the_file_or_contacting_the_re
     use super::{source::Reader, worker::{Shared, Worker}};
     use std::sync::Arc;
     let rig = Rig::new();
-    let file = rig.0.join("lyrics-index.db");
+    let file = rig.0.join("lyric-search.db");
     std::fs::write(&file, b"not a database").unwrap();
     let shared = Arc::new(Shared::new("starting"));
     let clock: crate::accounts::session::Clock = Arc::new(|| 0);
