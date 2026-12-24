@@ -3278,6 +3278,13 @@ impl Controller {
                             ctl.show_lyrics(found);
                         }
                     }
+                    // It was asked, and no longer knows the song (one a flow had last week): it has none.
+                    // What's kept stays all the same.
+                    Err(crate::subsonic::ApiError::Server { code: 70, .. }) => {
+                        if had.is_none() {
+                            ctl.show_lyrics(None);
+                        }
+                    }
                     // The server couldn't be asked: what's kept stays. With nothing kept that is
                     // what is said, and nothing of what the server has. (Lines on screen are not
                     // drawn anew for another look.)

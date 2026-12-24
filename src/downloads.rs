@@ -2335,9 +2335,14 @@ impl Controller {
             track.progress = progress;
             changed
         });
-        // With no server, whether it plays goes for the recording's rows on other albums too.
+        // With no server, whether it plays goes for the recording's rows on other albums too. (A kept
+        // copy is found by the song, which a row doesn't have.)
+        let kept = |id: &str| {
+            let (page, playback, history) = (self.page.borrow(), self.playback.borrow(), self.history.borrow());
+            page.songs.iter().chain(&playback.queue).chain(history.iter().map(|played| &played.song)).find(|song| song.id == id).is_some_and(|song| self.plays_offline(song))
+        };
         self.each_row_like(id, |track| {
-            let unavailable = offline && downloads.plays_for(&track.id, true).is_none();
+            let unavailable = offline && downloads.plays_for(&track.id, true).is_none() && !kept(&track.id);
             std::mem::replace(&mut track.unavailable, unavailable) != unavailable
         });
     }
