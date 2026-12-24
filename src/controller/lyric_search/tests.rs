@@ -519,25 +519,25 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Of a song it no longer has (downloaded from a flow, and gone from that) Aurral says what it says of
-/// one without lyrics: "ok", and none. The lyrics kept here stay; those of a song in the library go.
+/// Aurral says "ok", and none, of a song without lyrics; and just the same of one that has left the
+/// library, and of one it has but couldn't look up just then. The lyrics kept here stay.
 #[test]
-fn a_song_that_left_the_library_keeps_the_lyrics_that_are_here() {
+fn kept_lyrics_stay_when_the_server_says_there_are_none() {
     use crate::subsonic::fake;
     let events = test_loop::take();
-    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-left")));
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-stay")));
     let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
-    let none = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let says_none = none.clone();
+    let line = Arc::new(std::sync::Mutex::new("a made-up marmalade lighthouse"));
+    let told = line.clone();
     let address = fake::server(move |path, _, stream| {
-        let has = r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"a made-up marmalade lighthouse"}]}]}"#;
-        fake::ok(stream, if !path.contains("getLyricsBySongId") { "" } else if says_none.load(Ordering::Acquire) { r#""lyricsList":{}"# } else { has });
+        let sets = match *told.lock().unwrap() {
+            "" => String::new(),
+            line => format!(r#""structuredLyrics":[{{"synced":false,"line":[{{"value":"{line}"}}]}}]"#),
+        };
+        fake::ok(stream, &if path.contains("getLyricsBySongId") { format!(r#""lyricsList":{{{sets}}}"#) } else { String::new() });
     });
+    let server_has = |now: &'static str| *line.lock().unwrap() = now;
     ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
-    let holds = |songs: &[&str]| {
-        let songs = songs.iter().map(|id| song(id)).collect();
-        crate::search::set_current(Some(crate::search::Index::new(Library { songs, ..Default::default() })));
-    };
     let plays = |id: &str| {
         let mut pb = ctl.playback.borrow_mut();
         (pb.queue, pb.order, pb.cursor) = (vec![song(id)], vec![0], 0);
@@ -550,11 +550,12 @@ fn a_song_that_left_the_library_keeps_the_lyrics_that_are_here() {
         events.rest(&ctl);
         page.get_lines().row_data(0).map_or_else(|| page.get_note().to_string(), |line| line.text.to_string())
     };
-    let lyrics = ctl.lyrics_dir().unwrap();
-    let kept = |id: &str| crate::lyrics::kept(&lyrics, id).is_some_and(|kept| kept.lyrics.is_some());
+    let folder = ctl.lyrics_dir().unwrap();
+    // Whether there are any, if it is known.
+    let kept = |id: &str| crate::lyrics::kept(&folder, id).map(|kept| kept.lyrics.is_some());
     // Fetched ahead, as for a song coming up: again two days later.
     let ahead = |id: &str| {
-        for file in std::fs::read_dir(&lyrics).unwrap().flatten() {
+        for file in std::fs::read_dir(&folder).unwrap().flatten() {
             let file = std::fs::File::options().write(true).open(file.path()).unwrap();
             file.set_modified(std::time::SystemTime::now() - Duration::from_secs(48 * 3600)).unwrap();
         }
@@ -563,26 +564,25 @@ fn a_song_that_left_the_library_keeps_the_lyrics_that_are_here() {
         ctl.fetch_lyrics_ahead();
         events.rest(&ctl);
     };
-    holds(&["left", "here"]);
+    // (One of them is in the library.)
+    crate::search::set_current(Some(crate::search::Index::new(Library { songs: vec![song("here")], ..Default::default() })));
     for id in ["left", "here"] {
-        assert_eq!(opened(id), "a made-up marmalade lighthouse");
-        assert!(kept(id));
+        assert_eq!((opened(id).as_str(), kept(id)), ("a made-up marmalade lighthouse", Some(true)));
     }
-
-    none.store(true, Ordering::Release);
-    holds(&["here"]);
-    assert_eq!(opened("left"), "a made-up marmalade lighthouse");
-    assert!(kept("left"));
-    ahead("left");
-    assert!(kept("left"));
-    // Which songs the library has isn't known yet.
-    crate::search::set_current(None);
-    ahead("here");
-    assert!(kept("here"));
-    // It has the song, and that has none any more.
-    holds(&["here"]);
-    assert_eq!(opened("here"), "Your music server doesn't have any for it.");
-    assert!(!kept("here"));
+    server_has("");
+    for id in ["left", "here"] {
+        assert_eq!((opened(id).as_str(), kept(id)), ("a made-up marmalade lighthouse", Some(true)));
+        ahead(id);
+        assert_eq!(kept(id), Some(true));
+    }
+    // Nothing kept: that there are none is.
+    assert_eq!((opened("new").as_str(), kept("new")), ("Your music server doesn't have any for it.", Some(false)));
+    // Others come through, there too.
+    server_has("a second verse of driftwood");
+    for id in ["new", "here"] {
+        ctl.lyrics.take();
+        assert_eq!((opened(id).as_str(), kept(id)), ("a second verse of driftwood", Some(true)));
+    }
     crate::search::set_current(None);
     events.finish();
     ctl.release_test_window();

@@ -6,9 +6,10 @@
 //! what's kept at once, and the server is asked again in the background in case they've
 //! changed. It's a copy, cleared with the rest of the cache.
 //!
-//! Aurral answers the same, "none", for a song without lyrics and for one it no longer has: a
-//! download that has left its flow, or an id that has changed. So "none" replaces what is kept
-//! only for a song the library has.
+//! Aurral says "none" of a song without lyrics, and just the same of one it no longer has (a
+//! download that has left its flow, an id that has changed) and of one it couldn't look up just
+//! then: where it asks is slow or fails, or the song's file can't be read. So "none" never replaces
+//! lyrics that are kept. Lyrics taken off the server on purpose stay here until the cache is cleared.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -46,15 +47,11 @@ fn keep(dir: &Path, song: &str, lyrics: &Option<Lyrics>) {
 }
 
 /// Asks the server for a song's lyrics and keeps its answer (`dir`: where, if anywhere). Gives what
-/// there is now: for a song that isn't in this PC's copy of the library, as far as is known, what
-/// was kept stays if the server says there are none.
+/// there is now: the lyrics kept before, if the server says there are none.
 pub fn ask(client: &Client, dir: Option<&Path>, song: &str) -> ApiResult<Option<Lyrics>> {
     let found = client.lyrics(song)?;
     let Some(dir) = dir else { return Ok(found) };
-    if found.is_none()
-        && let Some(had) = kept(dir, song).and_then(|kept| kept.lyrics)
-        && crate::search::current().is_none_or(|index| !index.library.songs.iter().any(|listed| listed.id == song))
-    {
+    if found.is_none() && let Some(had) = kept(dir, song).and_then(|kept| kept.lyrics) {
         return Ok(Some(had));
     }
     keep(dir, song, &found);
