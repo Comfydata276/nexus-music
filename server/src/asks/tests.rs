@@ -1429,7 +1429,12 @@ fn hearing_a_held_file_writes_nothing_in_the_log() {
         let own: Vec<&str> = said.lines().filter(|line| {
             !(line.is_empty() || *line == "running 1 test" || *line == format!("test {name} ... ok") || line.starts_with("test result: ok. 1 passed"))
         }).collect();
-        assert_eq!((own, String::from_utf8(output.stderr).unwrap()), (Vec::new(), String::new()), "{test}");
+        // The bench takes its folder away at the end, before the thread that writes has stopped.
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let errors: Vec<&str> = errors.lines().filter(|line| {
+            !(line.starts_with("As the backend stopped, The store kept apart couldn't be written in ") && line.ends_with("/state (entity not found)."))
+        }).collect();
+        assert_eq!((own, errors), (Vec::new(), Vec::new()), "{test}");
     }
 }
 
