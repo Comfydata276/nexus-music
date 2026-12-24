@@ -303,6 +303,9 @@ pub struct PageData {
     /// note says so and "Try again" is offered. Such a page is never kept as fresh.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub offers_retry: bool,
+    /// The look beyond the library came to nothing. Such a page is looked for again by itself.
+    #[serde(skip)]
+    pub(crate) in_vain: Option<beyond::InVain>,
     /// What the songs among them are headed, if not "Songs".
     pub offers_heading: String,
     /// Where "Show all" (or `tracks_action`, if set) beside the songs leads, and the
@@ -478,6 +481,11 @@ pub(crate) fn search_wanted(generation: u64, key: &str) -> bool {
     SEARCHES.lock().map_or(true, |searches| searches.wanted(generation, key))
 }
 
+/// Whether the page opened as `generation` is still the one on screen.
+pub(crate) fn still_open(generation: u64) -> bool {
+    SEARCHES.lock().is_ok_and(|searches| searches.shown.0 == generation)
+}
+
 /// The kinds of thing a search can be narrowed to, as its chips name them.
 pub const SEARCH_FILTERS: [&str; 5] = ["All", "Songs", "Artists", "Albums", "Playlists"];
 /// How many songs each list shows before "Show all", and how many cards make a shelf worth
@@ -557,7 +565,8 @@ fn asking(label: &str) -> Result<(crate::requests::Connection, crate::asks::Clie
 fn no_answer(label: &str, trouble: nexus_core::nexus::asks::Trouble) -> PageData {
     PageData {
         label: label.into(), cover_round: label == "Artist", empty: trouble.sentence().into(), local: true,
-        action: if trouble.may_pass() { "Try again".into() } else { String::new() }, offers_retry: true, ..Default::default()
+        action: if trouble.may_pass() { "Try again".into() } else { String::new() }, offers_retry: true,
+        in_vain: Some(beyond::InVain(Some(trouble))), ..Default::default()
     }
 }
 
@@ -604,6 +613,22 @@ fn search_extras(query: &str, page: &PageData, wanted: &crate::requests::Wanted)
         return None;
     }
     Some(beyond::searched(page, connection.number, found, crate::search::current().as_deref()))
+}
+
+/// What is on `page`, opened as `generation`, looked for once more beyond the library, without a
+/// first drawing. None: nobody wants it any more, or requests went off.
+pub(crate) fn again(route: &Route, page: &PageData, generation: u64) -> Option<PageData> {
+    match route {
+        Route::OutsideArtist(id) => Some(outside_artist(id)),
+        Route::OutsideAlbum(id) => Some(outside_album(id)),
+        Route::Search(query) => {
+            let mut page = page.clone();
+            // (The connection may be another than the one it was looked for under.)
+            beyond::looking(&mut page, crate::requests::current()?.number);
+            search_extras(query, &page, &(std::sync::Arc::new(move || still_open(generation)) as crate::requests::Wanted))
+        }
+        _ => None,
+    }
 }
 
 /// Queue and import progress can be drawn before the access check returns.

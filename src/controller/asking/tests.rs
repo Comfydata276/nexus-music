@@ -890,6 +890,135 @@ fn a_page_with_no_answer_offers_to_try_again() {
     events.finish();
 }
 
+/// A link was pasted, or an album opened, while the server was away: it is looked for again by
+/// itself, at longer and longer times, and meanwhile what is on screen stays.
+#[test]
+fn what_could_not_be_looked_for_comes_by_itself() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-again");
+    let ctl = &page.ctl;
+    let away = std::sync::Arc::new(AtomicBool::new(true));
+    let calls = std::sync::Arc::new(AtomicU32::new(0));
+    let (gone, count) = (away.clone(), calls.clone());
+    let _scene = scene::server(move |call| {
+        if matches!(call, Call::Mine { .. }) { return Answer::Mine { rows: Vec::new(), more: false }; }
+        count.fetch_add(1, Ordering::Relaxed);
+        match call {
+            _ if gone.load(Ordering::Relaxed) => Answer::Refused { reason: asks::Refusal::Unreachable },
+            Call::Album { .. } => Answer::Album { album: scene::album(100, "Cartography of Rain"), songs: Vec::new() },
+            Call::Find { .. } => Answer::Found { looked: true, songs: Vec::new(), albums: vec![scene::album(100, "Cartography of Rain")], artists: Vec::new() },
+            other => panic!("{other:?}"),
+        }
+    });
+    ctl.asking_changed();
+    page.leave();
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    let view = ctl.ui.global::<ui::View>();
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", ctl.asking.again.get()))();
+        }
+    };
+    let failures = || ctl.asking.again.get().map(|again| again.failures);
+    let link = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
+    for there in [Route::OutsideAlbum(scene::mbid(100).as_str().into()), Route::Search(link.into())] {
+        away.store(true, Ordering::Relaxed);
+        calls.store(0, Ordering::Relaxed);
+        let calls = || calls.load(Ordering::Relaxed);
+        ctl.nav.borrow_mut().history[0].route = there.clone();
+        ctl.show(there.clone(), 0.0, false, None);
+        run("the first look", &|| ctl.page.borrow().in_vain.is_some());
+        let said = ctl.page.borrow().clone();
+        assert!(said.offers_retry);
+        let now = clock();
+        // Nothing before its time.
+        ctl.look_beyond_again(now);
+        ctl.look_beyond_again(now + 4_999);
+        assert_eq!((failures(), calls()), (Some(1), 1), "{there:?}");
+        // One look when it is due, however often it is asked meanwhile.
+        ctl.look_beyond_again(now + 5_000);
+        ctl.look_beyond_again(now + 5_250);
+        run("the second look", &|| failures() == Some(2));
+        assert_eq!((calls(), &*ctl.page.borrow()), (2, &said), "what is on screen stays");
+        let due = ctl.asking.again.get().unwrap().due.unwrap();
+        assert!((10_000..12_000).contains(&due.saturating_sub(now)), "twice as long: {due} after {now}");
+        // Offline, nobody looks.
+        ctl.settings.borrow_mut().offline = true;
+        ctl.look_beyond_again(due);
+        ctl.settings.borrow_mut().offline = false;
+        assert_eq!(calls(), 2);
+        // The server is back.
+        away.store(false, Ordering::Relaxed);
+        ctl.look_beyond_again(due);
+        run("it comes", &|| ctl.page.borrow().in_vain.is_none());
+        let shown = ctl.page.borrow().clone();
+        assert!(!shown.offers_retry && shown.beyond.as_ref().is_some_and(|beyond| beyond.done && beyond.albums.len() == 1), "{there:?}");
+        assert!(!view.get_offers_retry() && !view.get_loading());
+        ctl.look_beyond_again(due + 60_000);
+        assert_eq!((calls(), ctl.asking.again.get()), (3, None), "found: no more looks");
+        assert!(ctl.cached_page(&there.cache_key()).is_some_and(|(_, kept)| !kept.offers_retry), "and it is kept");
+    }
+    events.finish();
+}
+
+/// "Try again" begins from the beginning, an answer to a page that was left is nothing, and
+/// where the answer would be the same nobody looks again.
+#[test]
+fn a_look_by_itself_belongs_to_one_opening_of_a_page() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-again-one");
+    let ctl = &page.ctl;
+    let last = std::sync::Arc::new(std::sync::Mutex::new(asks::Refusal::Unreachable));
+    let refusal = last.clone();
+    let _scene = scene::server(move |call| match call {
+        Call::Find { .. } => Answer::Refused { reason: *refusal.lock().unwrap() },
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", ctl.asking.again.get()))();
+        }
+    };
+    let there = Route::Search("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC".into());
+    ctl.nav.borrow_mut().history[0].route = there.clone();
+    let open = |force: bool| {
+        ctl.show(there.clone(), 0.0, force, None);
+        run("looking", &|| ctl.page.borrow().beyond.as_ref().is_some_and(|beyond| !beyond.done));
+        ctl.look_beyond_again(clock());
+        assert_eq!(ctl.asking.again.get(), None, "it is on its way");
+        run("its answer", &|| ctl.page.borrow().in_vain.is_some());
+        ctl.look_beyond_again(clock());
+        ctl.asking.again.get().unwrap()
+    };
+    let first = open(false);
+    ctl.look_beyond_again(clock() + 5_000);
+    run("again", &|| ctl.asking.again.get().unwrap().failures == 2);
+    let second = open(true);
+    assert_eq!((first.failures, second.failures), (1, 1));
+    assert_ne!(first.generation, second.generation);
+    // An answer that comes late, to the opening before.
+    let late = PageData { title: "Late".into(), beyond: Some(Default::default()), ..Default::default() };
+    ctl.looked_beyond_again(&there, first.generation, late);
+    assert_eq!((ctl.asking.again.get(), ctl.page.borrow().title.as_str() == "Late"), (Some(second), false));
+    // There is nothing at that link: that is said, and it is the last look.
+    *last.lock().unwrap() = asks::Refusal::LinkNotFound;
+    ctl.look_beyond_again(clock() + 5_000);
+    run("the last word", &|| ctl.page.borrow().offers_note == asks::Refusal::LinkNotFound.sentence());
+    assert_eq!(ctl.asking.again.get().unwrap().due, None);
+    // Another page: nothing is counted for it.
+    page.leave();
+    ctl.look_beyond_again(clock());
+    assert_eq!(ctl.asking.again.get(), None);
+    events.finish();
+}
+
 /// A pasted link is never looked for in the library: with nobody to ask, the search says why.
 #[test]
 fn a_link_with_nobody_to_ask_says_why() {

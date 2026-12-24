@@ -17,7 +17,7 @@ use super::{Controller, Route, post};
 use crate::app_nexus_calls::{self as calls, Context};
 use crate::asks::{Client, Here};
 use crate::pages::{self, Kind, PageData};
-use crate::pages::beyond;
+use crate::pages::beyond::{self, InVain};
 use crate::ui;
 
 /// The clock that core's looks go by: it only goes on.
@@ -63,6 +63,25 @@ pub(super) struct Asking {
     /// The missing songs of an import were asked for before the list of requests was read: how
     /// many more looks at it the press waits for. 0: nothing waits.
     import_pressed: Cell<u8>,
+    again: Cell<Option<Again>>,
+}
+
+/// The page on screen could not be looked for beyond the library: when it is looked for again by
+/// itself (`asks::look_again_ms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Again {
+    /// The opening of the page this counts for. "Try again" is another.
+    generation: u64,
+    /// The looks that came to nothing, in a row.
+    failures: u32,
+    /// By [`clock`]. None: not by itself, or a look is out.
+    due: Option<u64>,
+}
+
+impl Again {
+    fn after(generation: u64, failures: u32, why: InVain, now: u64) -> Self {
+        Self { generation, failures, due: asks::look_again_ms(why.0, failures).map(|wait| now.saturating_add(wait)) }
+    }
 }
 
 impl Asking {
@@ -176,6 +195,49 @@ impl Controller {
         if due {
             self.look_at_requests();
         }
+        self.look_beyond_again(clock());
+    }
+
+    /// A search, a link, or the page of an artist or an album that is not here came to nothing:
+    /// it is looked for again when that is due. What is on screen stays until there is an answer.
+    fn look_beyond_again(self: &Rc<Self>, now: u64) {
+        let route = self.current_route().filter(|route| matches!(route, Route::Search(_) | Route::OutsideArtist(_) | Route::OutsideAlbum(_)));
+        let (Some(route), Some(why)) = (route, self.page.borrow().in_vain) else { return self.asking.again.set(None) };
+        // The page just opened, or asked for with "Try again", is still coming.
+        let coming = *self.asking.drawn.borrow() != Some(route.clone()) || self.ui.global::<ui::View>().get_loading();
+        if coming || self.settings.borrow().offline || self.asking_as().is_none() { return; }
+        let generation = self.nav.borrow().generation;
+        let again = match self.asking.again.get().filter(|again| again.generation == generation) {
+            Some(again) => again,
+            None => Again::after(generation, 1, why, now),
+        };
+        let due = again.due.is_some_and(|due| due <= now);
+        self.asking.again.set(Some(Again { due: again.due.filter(|_| !due), ..again }));
+        if !due { return; }
+        // Of a search, all that was found: the page is what its chip shows of it.
+        let whole = self.search_whole.borrow().clone();
+        let page = whole.unwrap_or_else(|| self.page.borrow().clone());
+        self.api_pool.spawn(move || {
+            let Some(found) = pages::again(&route, &page, generation) else { return };
+            post(move |ctl| ctl.looked_beyond_again(&route, generation, found));
+        });
+    }
+
+    fn looked_beyond_again(self: &Rc<Self>, route: &Route, generation: u64, found: PageData) {
+        let Some(again) = self.asking.again.get().filter(|again| again.generation == generation) else { return };
+        if self.nav.borrow().generation != generation { return; }
+        // (No page of it at all: requests went off meanwhile, and that says so itself.)
+        let why = found.in_vain.or_else(|| found.beyond.is_none().then_some(InVain(None)));
+        if let Some(why) = why {
+            let next = Again::after(generation, again.failures.saturating_add(1), why, clock());
+            self.asking.again.set(Some(next));
+            // Said only if it is the last word on it: until then what is on screen is as true.
+            if next.due.is_some() || why == InVain(Some(Trouble::Stopped)) { return; }
+        } else {
+            self.asking.again.set(None);
+            self.remember(&route.cache_key(), Instant::now(), found.clone());
+        }
+        self.apply_if_changed(found);
     }
 
     pub(super) fn look_at_requests(self: &Rc<Self>) {

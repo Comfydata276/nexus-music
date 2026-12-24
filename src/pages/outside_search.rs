@@ -19,6 +19,7 @@ impl super::Searches {
         }
         found.done = true;
         page.offers_retry = true;
+        page.in_vain = Some(beyond::InVain(Some(nexus_core::nexus::asks::Trouble::NoAnswer)));
         page.offers_note = nexus_core::nexus::asks::under(Err(nexus_core::nexus::asks::Trouble::NoAnswer), &crate::asks::Here::of(None), |_| false).words.into();
         Some(page)
     }

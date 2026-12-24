@@ -39,6 +39,11 @@ pub(crate) struct Beyond {
     here: usize,
 }
 
+/// A look beyond the library that came to nothing, and why. None: there was an answer, and it
+/// said that the server could not look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InVain(pub Option<Trouble>);
+
 /// Which page it is on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum On {
@@ -78,6 +83,7 @@ pub(crate) fn looking(page: &mut PageData, connection: u64) {
     page.offers_title = "Not in your library".into();
     page.offers_note = "Looking beyond your library…".into();
     page.offers_retry = false;
+    page.in_vain = None;
 }
 
 /// The answer to a search, put under what the library has. `index`: this PC's copy, for what is
@@ -88,6 +94,10 @@ pub(crate) fn searched(base: &PageData, connection: u64, found: Result<Found, Tr
     page.tail.clear();
     let above: Vec<&str> = base.songs.iter().map(|song| song.id.as_str())
         .chain(base.lead.iter().chain(&base.shelves).flat_map(|shelf| &shelf.cards).map(|card| card.id.as_str())).collect();
+    page.in_vain = match &found {
+        Ok(found) => (!found.looked).then_some(InVain(None)),
+        Err(trouble) => Some(InVain(Some(*trouble))),
+    };
     let under = asks::under(found, &Here::of(index), |id| above.iter().any(|shown| crate::ids::same(shown, id)));
     (page.offers_note, page.offers_retry) = (under.words.into(), under.try_again);
     let albums: Vec<CardData> = under.albums.iter().map(|album| album_card(album, index, false)).collect();
