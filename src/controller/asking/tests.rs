@@ -384,6 +384,25 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     page.leave();
     assert_eq!(shown(), [false; 3]);
 
+    // One far down a long album is scrolled to, once.
+    let long = |to: u64| {
+        ctl.seek(&there, &What::Song(song(to).song));
+        go(there.clone(), beyond::album(ON, scene::album(100, "Cartography of Rain"), &(1..=20).map(song).collect::<Vec<_>>(), None));
+        page.settle();
+        std::thread::sleep(Duration::from_millis(80));
+        page.settle();
+        page.scroll()
+    };
+    assert_eq!(long(1), 0.0, "in view already");
+    let down = long(18);
+    page.picture("asks-album-song");
+    assert!(down < -300.0, "{down}");
+    ctl.ui.global::<ui::View>().set_scroll_y(0.0);
+    ctl.asked_changed();
+    std::thread::sleep(Duration::from_millis(80));
+    page.settle();
+    assert_eq!(page.scroll(), 0.0, "the place is the person's after that");
+
     // The library's own album: the song has the keyboard's place.
     scene::library_songs(&[song(1).song, song(2).song]);
     let own = PageData { songs: crate::search::current().unwrap().library.songs.clone(), ..Default::default() };

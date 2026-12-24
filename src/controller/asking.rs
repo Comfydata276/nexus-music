@@ -52,6 +52,8 @@ pub(super) struct Asking {
     filling: Cell<bool>,
     /// The page last opened for one song, and that song.
     sought: RefCell<Option<(Route, What)>>,
+    /// It was scrolled to: after that the place is the person's.
+    shown: Cell<bool>,
 }
 
 impl Asking {
@@ -276,15 +278,25 @@ impl Controller {
     fn seek(&self, route: &Route, what: &What) {
         let song = matches!(what, What::Song(_)).then(|| (route.clone(), what.clone()));
         self.asking.sought.replace(song);
+        self.asking.shown.set(false);
     }
 
     /// The song that the library's own album was opened for has the keyboard's place there, and
-    /// is scrolled to. Once, when its rows are drawn: after that the place is the person's.
+    /// is scrolled to; on an album that is not here it is scrolled to. Once, when its rows are
+    /// drawn: after that the place is the person's.
     pub(super) fn mark_song_sought(&self) {
         let own = {
             let sought = self.asking.sought.borrow();
             let Some((route, what)) = sought.as_ref() else { return };
             if self.current_route().as_ref() != Some(route) { None } else {
+                if matches!(route, Route::OutsideAlbum(_)) && !self.page.borrow().offers.is_empty() && !self.asking.shown.replace(true) {
+                    // (The rows have their places once they were drawn.)
+                    let view = self.ui.as_weak();
+                    slint::Timer::single_shot(Duration::from_millis(60), move || if let Some(ui) = view.upgrade() {
+                        let view = ui.global::<ui::View>();
+                        view.set_reveal_tick(view.get_reveal_tick().wrapping_add(1));
+                    });
+                }
                 if !matches!(route, Route::Album(_)) || self.page.borrow().songs.is_empty() { return; }
                 self.library_ids(what).pop()
             }
