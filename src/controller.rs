@@ -833,6 +833,7 @@ impl Controller {
         config::mark_window_thread();
         let (mut settings, startup_note) = Settings::load_checked(&paths.settings);
         settings.settle_channel(crate::update::built_as_beta());
+        settings.settle_update(crate::version::VERSION);
         // What writes killed part-way left beside the app's files: cleared now, once, before
         // anything is written (`config::clear_leftovers`). An account's own are cleared when
         // it is entered, before anything of it is written (`load_account`).
@@ -2053,7 +2054,8 @@ impl Controller {
         page.set_update_download_failed(false);
         page.set_update_version(release.version.as_str().into());
         let named = if release.beta { "Beta" } else { "Version" };
-        page.set_update_status(format!("{named} {} is available.", release.version).into());
+        let again = if self.settings.borrow().update_started == release.version { " Installing it didn't work last time." } else { "" };
+        page.set_update_status(format!("{named} {} is available.{again}", release.version).into());
         app.set_update_available(true);
         // Mention each new version once; after that the dot on the cog is enough. Not while the
         // sign-in screen, or the one for no music sign-in, is up: the offer is on it, and
@@ -2172,7 +2174,9 @@ impl Controller {
                         return;
                     }
                 };
-                // The settings are on the disk first, as 0.40.10 had them.
+                // The settings are on the disk first, as 0.40.10 had them, with what is tried now:
+                // offered again, it didn't work (`show_update_offer`).
+                ctl.settings.borrow_mut().update_started = release.version;
                 ctl.save_settings();
                 // Started while the app is fully alive, so that however its end goes the
                 // installer is already running. The installer waits for the end (its saves,

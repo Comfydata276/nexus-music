@@ -102,6 +102,38 @@ fn the_word_to_open_settings_waits_until_they_can_be_opened() {
     assert_eq!(told(), "1.0.2");
 }
 
+/// An installer the app started ends without a word when it fails: the old version opens again and
+/// is offered the same one.
+#[test]
+fn a_version_offered_again_after_its_installer_was_started_says_it_did_not_work() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("nexus-update-failed-before", 820.0, 560.0);
+    let ctl = &shown.ctl;
+    let page = ctl.ui.global::<ui::Settings>();
+    ctl.ui.global::<ui::App>().set_signed_in(false);
+    ctl.settings.borrow_mut().update_started = "1.0.1".into();
+    for (beta, said) in [
+        (true, "Beta 1.0.1 is available. Installing it didn't work last time."),
+        (false, "Version 1.0.1 is available. Installing it didn't work last time."),
+    ] {
+        ctl.show_update_offer(release("1.0.1", beta));
+        assert_eq!(page.get_update_status(), said);
+        shown.picture(&format!("update-again-{beta}"));
+    }
+}
+
+#[test]
+fn another_version_than_the_one_that_was_started_is_offered_as_ever() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("nexus-update-other", 820.0, 560.0);
+    let ctl = &shown.ctl;
+    for (started, offered) in [("1.0.1", "1.0.2"), ("1.0.1", "1.0.10"), ("", "1.0.1")] {
+        ctl.settings.borrow_mut().update_started = started.into();
+        ctl.show_update_offer(release(offered, true));
+        assert_eq!(ctl.ui.global::<ui::Settings>().get_update_status(), format!("Beta {offered} is available.").as_str());
+    }
+}
+
 /// The first run can last for days, with the window in the tray: once somebody has signed in, its
 /// sign-in screen no longer says that the old songs must be downloaded again.
 #[test]

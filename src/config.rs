@@ -235,6 +235,9 @@ pub struct Settings {
     pub update_channel: String,
     /// The newest version the user has already been told about.
     pub update_notified: String,
+    /// The version whose installer the app last started. Offered once more, that version didn't go
+    /// in, which nothing else tells: a quiet installer has no word of its own.
+    pub update_started: String,
     /// The person has been told that the settings folder's drive can't make hard links
     /// (`no_links_note`).
     pub said_no_links: bool,
@@ -293,6 +296,7 @@ impl Default for Settings {
             check_updates: true,
             update_channel: String::new(),
             update_notified: String::new(),
+            update_started: String::new(),
             said_no_links: false,
             sign_in_address: String::new(),
             sign_in_email: String::new(),
@@ -456,6 +460,14 @@ impl Settings {
     pub fn settle_channel(&mut self, built_as_beta: bool) {
         if built_as_beta && self.update_channel.is_empty() {
             self.update_channel = UPDATE_CHANNELS[1].into();
+        }
+    }
+
+    /// The version whose installer was started is in once it runs, or a higher one does. Kept on,
+    /// it would be called failed to somebody who goes back to an older version by hand.
+    pub fn settle_update(&mut self, running: &str) {
+        if nexus_core::update::version(&self.update_started) <= nexus_core::update::version(running) {
+            self.update_started.clear();
         }
     }
 
@@ -1198,6 +1210,22 @@ mod tests {
         assert_eq!(chosen, plain);
         chosen["not_known_here"] = list;
         assert_eq!(read(&chosen.to_string()).volume, 0.3);
+    }
+
+    #[test]
+    fn an_update_that_was_started_is_forgotten_once_it_or_a_higher_one_runs() {
+        for (started, running, kept) in [
+            ("1.0.1", "1.0.0", "1.0.1"),
+            ("1.0.10", "1.0.9", "1.0.10"),
+            ("1.0.1", "1.0.1", ""),
+            ("1.0.9", "1.0.10", ""),
+            ("", "1.0.0", ""),
+            ("what?", "1.0.0", ""),
+        ] {
+            let mut settings = Settings { update_started: started.into(), ..Default::default() };
+            settings.settle_update(running);
+            assert_eq!(settings.update_started, kept, "{started} started, {running} running");
+        }
     }
 
     #[test]
