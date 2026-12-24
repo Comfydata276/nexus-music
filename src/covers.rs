@@ -4,6 +4,9 @@
 //! The interface asks for art from inside property bindings, so `get` must answer at once.
 //! A miss lends whatever copy is ready and starts a load. When the new picture arrives it bumps `Covers.rev`,
 //! which makes every binding that reads it ask again.
+//!
+//! A playlist that the server has no picture of gets one drawn from its songs' covers
+//! (`playlist_art`): held in memory like any other, and not kept on disk.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +20,7 @@ use nexus_core::cover::{CoverSize, FALLBACK_BUCKETS, MEDIUM};
 use slint::{Color, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::controller::{Controller, post};
+use crate::playlist_art::{self, Playlists};
 use crate::subsonic::{ApiError, Client};
 use crate::ui;
 
@@ -30,6 +34,9 @@ struct Entry {
     edge: u32,
     footprint: Footprint,
     used: u64,
+    /// Drawn from a playlist's covers as they stood at this turn (`playlist_art`), not the
+    /// server's own.
+    made: Option<u64>,
 }
 
 pub struct Covers {
@@ -40,8 +47,10 @@ pub struct Covers {
     clock: Cell<u64>,
     pending: RefCell<HashSet<Key>>,
     /// Pictures that couldn't be fetched, when, and why not: each is left alone for a while
-    /// (`Miss::rest`).
-    failed: RefCell<HashMap<Key, (Instant, Miss)>>,
+    /// (`Miss::rest`), a playlist's no longer than until its covers change.
+    failed: RefCell<HashMap<Key, (Instant, Miss, Option<u64>)>>,
+    /// What a playlist's picture is drawn from where the server has none.
+    playlists: Playlists,
     tints: RefCell<HashMap<String, Color>>,
     bump: slint::Timer,
     bump_queued: Cell<bool>,
@@ -87,6 +96,7 @@ impl Covers {
             clock: Cell::new(0),
             pending: RefCell::default(),
             failed: RefCell::default(),
+            playlists: Playlists::default(),
             tints: RefCell::default(),
             bump: slint::Timer::default(),
             bump_queued: Cell::new(false),
@@ -109,14 +119,15 @@ impl Covers {
         if ready {
             return picture;
         }
-        let resting = self.failed.borrow().get(&key).is_some_and(|(at, why)| at.elapsed() < why.rest());
+        let resting = self.failed.borrow().get(&key)
+            .is_some_and(|(at, why, turn)| at.elapsed() < why.rest() && *turn == self.playlists.turn(id));
         if !resting && let Some(client) = ctl.client()
             && self.pending.borrow_mut().insert(key.clone())
         {
-            let dir = self.dir.clone();
+            let (dir, playlists) = (self.dir.clone(), self.playlists.clone());
             ctl.art_pool.spawn(move || {
-                let loaded = load(&client, &dir, &key.0, size);
-                post(move |ctl| ctl.covers.finish(ctl, key, loaded));
+                let (turn, loaded) = load_any(&client, &dir, &key.0, size, &playlists);
+                post(move |ctl| ctl.covers.finish(ctl, key, turn, loaded));
             });
         }
         picture
@@ -124,7 +135,8 @@ impl Covers {
 
     fn remembered(&self, key: &Key, size: CoverSize, now: u64) -> (Image, bool) {
         let mut cache = self.cache.borrow_mut();
-        if let Some(entry) = cache.get_mut(key).filter(|entry| entry.edge >= size.edge()) {
+        let still = |made: Option<u64>| made.is_none() || self.playlists.turn(&key.0).is_none_or(|now| made == Some(now));
+        if let Some(entry) = cache.get_mut(key).filter(|entry| entry.edge >= size.edge() && still(entry.made)) {
             entry.used = now;
             return (entry.image.clone(), true);
         }
@@ -150,7 +162,7 @@ impl Covers {
         self.tints.borrow().get(id).copied().unwrap_or(Color::from_rgb_u8(0x3a, 0x30, 0x52))
     }
 
-    fn finish(&self, ctl: &Controller, key: Key, loaded: Result<Loaded, Miss>) {
+    fn finish(&self, ctl: &Controller, key: Key, turn: Option<u64>, loaded: Result<Loaded, Miss>) {
         self.pending.borrow_mut().remove(&key);
         match loaded {
             Ok(loaded) => {
@@ -161,12 +173,16 @@ impl Covers {
                     edge: loaded.edge,
                     footprint: loaded.footprint,
                     used: self.clock.get(),
+                    made: turn.filter(|_| loaded.made),
                 };
                 if loaded.upgrade_pending {
-                    self.failed.borrow_mut().insert(key.clone(), (Instant::now(), Miss::Later));
-                    slint::Timer::single_shot(RETRY_AFTER, || {
-                        crate::controller::with(|ctl| ctl.covers.redraw(ctl));
-                    });
+                    self.failed.borrow_mut().insert(key.clone(), (Instant::now(), Miss::Later, turn));
+                    // (Away from the server a playlist's is as good as it gets: `retry_failed`.)
+                    if !(loaded.made && ctl.is_offline()) {
+                        slint::Timer::single_shot(RETRY_AFTER, || {
+                            crate::controller::with(|ctl| ctl.covers.redraw(ctl));
+                        });
+                    }
                 } else {
                     self.failed.borrow_mut().remove(&key);
                 }
@@ -184,10 +200,48 @@ impl Covers {
                 }
             }
             Err(why) => {
-                self.failed.borrow_mut().insert(key, (Instant::now(), why));
+                if why == Miss::NoPicture {
+                    self.forget_made(&key.0);
+                }
+                self.failed.borrow_mut().insert(key, (Instant::now(), why, turn));
             }
         }
         self.redraw(ctl);
+    }
+
+    /// A picture that was drawn from a playlist's covers has nothing left to be drawn from.
+    fn forget_made(&self, id: &str) {
+        let mut usage = self.usage.get();
+        self.cache.borrow_mut().retain(|(of, _), entry| {
+            let gone = of == id && entry.made.is_some();
+            if gone {
+                usage.remove(entry.footprint);
+                self.tints.borrow_mut().remove(id);
+            }
+            !gone
+        });
+        self.usage.set(usage);
+    }
+
+    /// The server's list of playlists is in. Returns those not heard of before.
+    pub fn playlists_listed(&self, ctl: &Controller, playlists: &[crate::subsonic::Playlist]) -> Vec<String> {
+        let (new, changed) = self.playlists.listed(playlists);
+        if changed {
+            self.redraw(ctl);
+        }
+        new
+    }
+
+    /// The songs of the playlist `id`, as the server has them now (`fresh`) or as they were kept.
+    pub fn playlist_songs(&self, ctl: &Controller, id: &str, songs: &[crate::subsonic::Song], fresh: bool) {
+        if self.playlists.songs(id, songs, fresh) {
+            self.redraw(ctl);
+        }
+    }
+
+    /// The account is left.
+    pub fn forget_playlists(&self) {
+        self.playlists.clear();
     }
 
     /// The server is back: pictures that couldn't be fetched are asked for again, starting
@@ -270,6 +324,8 @@ struct Loaded {
     footprint: Footprint,
     edge: u32,
     upgrade_pending: bool,
+    /// Drawn here from a playlist's covers.
+    made: bool,
 }
 
 /// The most bytes a picture may have.
@@ -333,6 +389,61 @@ fn decode(client: &Client, dir: &Path, id: &str, source: u32) -> Result<image::D
     })
 }
 
+/// The picture `id`. The server is asked for its own first: what somebody gave a playlist there is
+/// the playlist's picture. Only where it has none is a playlist's drawn from its songs' covers,
+/// and from as many as can be had while it can't be asked. The turn is that of those covers.
+fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &Playlists) -> (Option<u64>, Result<Loaded, Miss>) {
+    let Some(mut own) = playlists.get(id) else { return (None, load(client, dir, id, size)) };
+    let mut later = false;
+    if !own.server_has_none(NONE_FOR) {
+        match load(client, dir, id, size) {
+            Err(Miss::NoPicture) => playlists.none(id),
+            Err(Miss::Later) => later = true,
+            theirs => return (Some(own.turn), theirs),
+        }
+    }
+    // (The copy of its songs kept on this PC may have been read meanwhile.)
+    own = playlists.get(id).unwrap_or(own);
+    if !later && !own.sure {
+        match client.playlist(&own.id) {
+            Ok(playlist) => own = playlists.read(id, own.turn, &playlist.songs).unwrap_or(own),
+            Err(ApiError::Server { code: 70, .. }) => return (Some(own.turn), Err(Miss::NoPicture)),
+            Err(_) => later = true,
+        }
+    }
+    let (mut tiles, mut first) = (Vec::new(), "");
+    for cover in &own.covers {
+        match decode(client, dir, cover, MEDIUM) {
+            Ok(tile) => {
+                if tiles.is_empty() {
+                    first = cover;
+                }
+                tiles.push(tile);
+            }
+            Err(Miss::NoPicture) => continue,
+            Err(Miss::Later) => later = true,
+        }
+        if tiles.len() == playlist_art::PLACES {
+            break;
+        }
+    }
+    let drawn = match tiles.len() {
+        0 => Err(if later { Miss::Later } else { Miss::NoPicture }),
+        // (As sharp as the album's own.)
+        1 => load(client, dir, first, size),
+        _ => Ok(finished(playlist_art::drawn(&tiles, size.edge()), size, false)),
+    };
+    let drawn = drawn.map(|mut loaded| {
+        loaded.made = true;
+        if later {
+            loaded.upgrade_pending = true;
+            loaded.edge = 0;
+        }
+        loaded
+    });
+    (Some(own.turn), drawn)
+}
+
 fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Result<Loaded, Miss> {
     let source = size.source();
     let old_source = size.old_source();
@@ -342,6 +453,11 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Result<Loaded
             (decode(client, dir, id, old_source)?, true),
         Err(why) => return Err(why),
     };
+    Ok(finished(decoded, size, fallback))
+}
+
+/// A picture as it is held in memory. `fallback`: from a smaller file than was wanted.
+fn finished(decoded: image::DynamicImage, size: CoverSize, fallback: bool) -> Loaded {
     let tint = dominant_colour(&decoded);
     let previous_bytes = size.previous_bytes(decoded.width(), decoded.height());
     let (width, height) = size.dimensions(decoded.width(), decoded.height());
@@ -365,7 +481,7 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Result<Loaded
     let footprint = Footprint { bytes: pixels.as_bytes().len(), previous_bytes };
     let upgrade_pending = fallback && width.min(height) < size.edge();
     let edge = if upgrade_pending { width.min(height) } else { size.edge() };
-    Ok(Loaded { pixels, tint, footprint, edge, upgrade_pending })
+    Loaded { pixels, tint, footprint, edge, upgrade_pending, made: false }
 }
 
 /// A cover as 64 by 64 plain colours, for a Jam's page: its middle, if it is not square.
@@ -446,7 +562,7 @@ mod tests {
         let key = ("album".to_owned(), MEDIUM);
         let pixels = SharedPixelBuffer::<Rgba8Pixel>::new(192, 192);
         covers.cache.borrow_mut().insert(key.clone(), Entry {
-            image: Image::from_rgba8(pixels), edge: 192, footprint: Footprint::default(), used: 0,
+            image: Image::from_rgba8(pixels), edge: 192, footprint: Footprint::default(), used: 0, made: None,
         });
         for (edge, ready) in [(190, true), (193, false), (180, true), (240, false)] {
             let size = CoverSize::new(edge, 200);
@@ -498,7 +614,7 @@ mod tests {
             let footprint = Footprint { bytes: edge as usize * edge as usize * 4, previous_bytes: 320 * 320 * 4 };
             for i in 0..164 {
                 covers.cache.borrow_mut().insert((i.to_string(), MEDIUM), Entry {
-                    image: image.clone(), edge, footprint, used: i,
+                    image: image.clone(), edge, footprint, used: i, made: None,
                 });
                 usage.bytes += footprint.bytes;
                 usage.previous_bytes += footprint.previous_bytes;
@@ -533,6 +649,7 @@ mod tests {
             edge: fallback.edge,
             footprint: fallback.footprint,
             used: 0,
+            made: None,
         });
         let (image, ready) = covers.remembered(&key, size, 1);
         assert_eq!(image.size().width, 640);
@@ -569,6 +686,113 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 3);
         assert!(Miss::NoPicture.rest() > Miss::Later.rest());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A music server with a playlist `mine` of songs with these covers, each a colour, and no
+    /// picture under any other name; and all it was asked.
+    fn with_playlist(covers: &'static [&'static str]) -> (Client, PathBuf, std::sync::Arc<Mutex<Vec<String>>>) {
+        use crate::subsonic::fake;
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let address = fake::server(move |target, _, stream| {
+            let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            seen.lock().unwrap().push(format!("{} {id}", target.split(['/', '?']).nth(2).unwrap_or_default()));
+            if target.starts_with("/rest/getPlaylist?") {
+                let songs: Vec<String> = covers.iter().enumerate().map(|(n, cover)| format!(r#"{{"id":"s{n}","title":"T","coverArt":"{cover}"}}"#)).collect();
+                return fake::ok(stream, &format!(r#""playlist":{{"id":"mine","name":"Mine","songCount":{},"entry":[{}]}}"#, songs.len(), songs.join(",")));
+            }
+            match colour(&id) {
+                Some(colour) => fake::picture(stream, colour),
+                None => fake::failed(stream, 70),
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-covers-playlist-{}-{}", std::process::id(), fastrand::u64(..)));
+        fs::create_dir_all(&dir).unwrap();
+        (Client::new(&address, "someone", "secret"), dir, asked)
+    }
+
+    fn colour(id: &str) -> Option<[u8; 3]> {
+        Some(match id {
+            "red" => [200, 0, 0],
+            "green" => [0, 200, 0],
+            "blue" => [0, 0, 200],
+            "grey" => [90, 90, 90],
+            "white" => [240, 240, 240],
+            _ => return None,
+        })
+    }
+
+    fn listed(cover: &str, songs: u32) -> Playlists {
+        let playlists = Playlists::default();
+        playlists.listed(&[crate::subsonic::Playlist { id: "mine".into(), cover_art: cover.into(), song_count: songs, ..Default::default() }]);
+        playlists
+    }
+
+    /// The colours top left, top right, bottom left and bottom right.
+    fn corners(loaded: &Loaded) -> [[u8; 3]; 4] {
+        let (width, height) = (loaded.pixels.width(), loaded.pixels.height());
+        let at = |x: u32, y: u32| {
+            let pixel = loaded.pixels.as_slice()[(y * width + x) as usize];
+            [pixel.r, pixel.g, pixel.b]
+        };
+        let (x, y) = (width / 4, height / 4);
+        [at(x, y), at(3 * x, y), at(x, 3 * y), at(3 * x, 3 * y)]
+    }
+
+    /// Navidrome made a playlist's picture of its covers. Aurral makes none.
+    #[test]
+    fn a_playlist_without_a_picture_gets_one_of_its_first_covers() {
+        let (client, dir, asked) = with_playlist(&["red", "red", "", "none", "green", "red", "blue", "grey", "white"]);
+        let playlists = listed("mine", 9);
+        let (turn, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
+        let drawn = drawn.unwrap();
+        assert!(drawn.made && !drawn.upgrade_pending && drawn.edge == 64);
+        assert_eq!(corners(&drawn), ["red", "green", "blue", "grey"].map(|name| colour(name).unwrap()));
+        assert_eq!(turn, playlists.turn("mine"));
+        assert_eq!(*asked.lock().unwrap(), [
+            "getCoverArt mine", "getPlaylist mine", "getCoverArt red", "getCoverArt none", "getCoverArt green", "getCoverArt blue", "getCoverArt grey",
+        ]);
+        // On its page, larger: only what the server has no cover of is asked for again.
+        let (_, page) = load_any(&client, &dir, "mine", CoverSize::new(232, 232), &playlists);
+        assert_eq!(page.unwrap().pixels.width(), 256);
+        assert_eq!(asked.lock().unwrap()[7..], ["getCoverArt none"]);
+        // Nothing of it is kept on disk but the songs' covers.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        // With the server gone it is drawn from those; and asked for again once it is back.
+        let gone = Client::new("http://127.0.0.1:9", "someone", "secret");
+        let kept = listed("mine", 9);
+        kept.songs("mine", &client.playlist("mine").unwrap().songs, false);
+        let (_, away) = load_any(&gone, &dir, "mine", CoverSize::new(64, 48), &kept);
+        let away = away.unwrap();
+        assert!(away.made && away.upgrade_pending && away.edge == 0);
+        assert_eq!(corners(&away), corners(&drawn));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_playlists_own_picture_wins_and_one_of_one_album_has_its_cover() {
+        // Somebody gave it one in Aurral: its songs are not even asked for.
+        let (client, dir, asked) = with_playlist(&["red", "green"]);
+        let (_, theirs) = load_any(&client, &dir, "white", CoverSize::new(64, 48), &listed("white", 2));
+        let theirs = theirs.unwrap();
+        assert!(!theirs.made);
+        assert_eq!(corners(&theirs), [colour("white").unwrap(); 4]);
+        assert_eq!(*asked.lock().unwrap(), ["getCoverArt white"]);
+        let _ = fs::remove_dir_all(&dir);
+
+        let (client, dir, asked) = with_playlist(&["blue", "blue", "blue"]);
+        let (_, one) = load_any(&client, &dir, "mine", CoverSize::new(400, 400), &listed("mine", 3));
+        assert_eq!(corners(&one.unwrap()), [colour("blue").unwrap(); 4]);
+        assert_eq!(asked.lock().unwrap().len(), 4, "the cover once more, in the size of an album's page");
+        let _ = fs::remove_dir_all(&dir);
+
+        // No songs, or none with a cover: the plain sign, as before.
+        for covers in [&[][..], &["", "none"][..]] {
+            let (client, dir, _) = with_playlist(covers);
+            let (_, nothing) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &listed("mine", covers.len() as u32));
+            assert_eq!(nothing.err(), Some(Miss::NoPicture));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

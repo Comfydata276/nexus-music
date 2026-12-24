@@ -38,6 +38,7 @@ mod pages;
 #[cfg(windows)]
 mod picker;
 mod playback;
+mod playlist_art;
 mod requests;
 mod playlists;
 mod pool;

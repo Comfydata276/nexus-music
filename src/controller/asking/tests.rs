@@ -1425,3 +1425,89 @@ fn whether_requests_are_there_is_asked_again_soon_after_no_answer() {
     assert!(took >= Duration::from_secs(4), "and not at once: {took:?}");
     events.finish();
 }
+
+/// Navidrome made every playlist a picture of its covers; Aurral has one only of a playlist that
+/// was given one there, and the others stood in the side bar with the plain sign.
+#[test]
+fn playlists_have_a_picture_of_their_first_covers() {
+    use crate::subsonic::{Playlist, fake};
+    let events = test_loop::take();
+    let page = Page::new("nexus-playlist-pictures");
+    let ctl = &page.ctl;
+    page.leave();
+    let colour = |id: &str| match id {
+        "red" => Some([190, 60, 50]),
+        "green" => Some([60, 140, 90]),
+        "blue" => Some([50, 90, 170]),
+        "sand" => Some([210, 180, 120]),
+        "art-playlist" => Some([120, 40, 140]),
+        _ => None,
+    };
+    let songs = |id: &str| match id {
+        "shared:winter" => &["red", "red", "green", "blue", "sand", "red"][..],
+        "flow:new" => &["green", "sand"][..],
+        "shared:one" => &["blue", "blue"][..],
+        _ => &[][..],
+    };
+    let entries = move |id: &str| songs(id).iter().enumerate()
+        .map(|(n, cover)| format!(r#"{{"id":"song:{n}","title":"Song {n}","artist":"Slow Signal","album":"Tides","duration":200,"size":1,"coverArt":"{cover}"}}"#)).collect::<Vec<_>>();
+    let music = fake::server(move |target, _, stream| {
+        let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().replace("%3A", ":");
+        if target.starts_with("/rest/getPlaylist?") {
+            let entries = entries(&id);
+            return fake::ok(stream, &format!(r#""playlist":{{"id":"{id}","name":"Winter","coverArt":"{id}","songCount":{},"entry":[{}]}}"#, entries.len(), entries.join(",")));
+        }
+        match colour(&id) {
+            Some(colour) if target.starts_with("/rest/getCoverArt") => fake::picture(stream, colour),
+            _ => fake::failed(stream, 70),
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&music, "fixture", "fixture"));
+    ctl.ui.global::<ui::Covers>().on_get(|id, edge, old, _| crate::controller::with(|ctl| ctl.covers.get(ctl, &id, edge, old)).unwrap_or_default());
+    let list = |given: &str| [("shared:winter", "Winter", "shared:winter"), ("flow:new", "New for you", "flow:new"), ("shared:one", "One album", "shared:one"), ("shared:none", "Nothing yet", "shared:none"), ("shared:given", "Given one", given)]
+        .map(|(id, name, cover)| Playlist { id: id.into(), name: name.into(), cover_art: cover.into(), song_count: songs(id).len() as u32, ..Default::default() }).to_vec();
+    ctl.playlists_arrived(list("art-playlist"));
+    // The colours in the four places, or nothing for the plain sign.
+    let shown = |id: &str| {
+        let picture = ctl.covers.get(ctl, id, 64, 48).to_rgba8()?;
+        let (width, height) = (picture.width(), picture.height());
+        Some([(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| {
+            let pixel = picture.as_slice()[(y * height / 4 * width + x * width / 4) as usize];
+            [pixel.r, pixel.g, pixel.b]
+        }))
+    };
+    let expected = |covers: [&str; 4]| Some(covers.map(|cover| colour(cover).unwrap()));
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}"))();
+        }
+    };
+    let winter = expected(["red", "green", "blue", "sand"]);
+    run("the pictures are drawn", &|| {
+        shown("shared:winter") == winter && shown("flow:new") == expected(["green", "sand", "sand", "green"])
+            && shown("shared:one") == expected(["blue"; 4]) && shown("art-playlist") == expected(["art-playlist"; 4])
+    });
+    assert_eq!(shown("shared:none"), None);
+
+    // On its page, and in the side bar beside it.
+    ctl.navigate(Route::Playlist("shared:winter".into()));
+    let view = ctl.ui.global::<ui::View>();
+    run("its page is read", &|| !view.get_loading() && view.get_title() == "Winter" && ctl.kept_list("playlist:shared:winter").is_some());
+    for _ in 0..4 {
+        page.settle();
+        while let Ok(job) = events.jobs.recv_timeout(Duration::from_millis(150)) { job(); }
+    }
+    page.picture("playlist-pictures");
+
+    // The songs that had the first cover are taken out here: it is drawn again, without a gap.
+    let red = [0, 1, 5].map(|n| (format!("song:{n}"), 0)).to_vec();
+    ctl.playlist_edited_here("shared:winter", crate::controller::own_lists::ListEdit::Remove(red));
+    assert_eq!(shown("shared:winter"), winter);
+    let without = expected(["green", "blue", "sand", "green"]);
+    run("it is drawn again", &|| { let now = shown("shared:winter"); assert!(now.is_some()); now == without });
+    // And the last ones: the plain sign.
+    ctl.playlist_edited_here("shared:winter", crate::controller::own_lists::ListEdit::Remove([2, 3, 4].map(|n| (format!("song:{n}"), 0)).to_vec()));
+    run("nothing is left to draw", &|| shown("shared:winter").is_none());
+    events.finish();
+}

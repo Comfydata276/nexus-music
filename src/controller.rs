@@ -2926,6 +2926,7 @@ impl Controller {
         self.replace_client(None);
         self.cache.borrow_mut().clear();
         self.playlists.borrow_mut().clear();
+        self.covers.forget_playlists();
         self.stars.borrow_mut().clear();
         let app = self.ui.global::<ui::App>();
         app.set_playlists(ModelRc::default());
@@ -4758,6 +4759,9 @@ impl Controller {
 
     /// The list of playlists has been read from the server, by [`Self::reload_playlists`].
     pub fn playlists_arrived(self: &Rc<Self>, playlists: Vec<Playlist>) {
+        for id in self.covers.playlists_listed(self, &playlists) {
+            self.playlist_picture(&format!("playlist:{id}"), false);
+        }
         *self.playlists.borrow_mut() = playlists;
         self.show_playlists();
         self.preload_playlists();

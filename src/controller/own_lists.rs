@@ -905,6 +905,7 @@ impl Controller {
                     Some((Duration::ZERO, data))
                 } else {
                     self.remember(key, Instant::now().checked_sub(age).unwrap_or_else(Instant::now), data.clone());
+                    self.playlist_picture(key, false);
                     Some((age, data))
                 }
             }
@@ -1173,6 +1174,7 @@ impl Controller {
             same
         });
         if unchanged {
+            self.playlist_picture(key, true);
             spare.map(let_go);
         } else {
             self.keep_list_spared(key, &page, spare);
@@ -1335,8 +1337,19 @@ impl Controller {
         self.write_kept(owner, dir, key, number);
     }
 
+    /// Where Aurral has no picture of a playlist it is drawn from its songs' covers: they are those
+    /// of the copy in memory, as the server has it now (`fresh`) or as it was kept on disk.
+    pub(crate) fn playlist_picture(&self, key: &str, fresh: bool) {
+        if let Some(id) = key.strip_prefix("playlist:")
+            && let Some((_, page)) = self.cache.borrow().get(key)
+        {
+            self.covers.playlist_songs(self, id, &page.songs, fresh);
+        }
+    }
+
     /// The copy of `key` in memory, handed over as `number`, is written to disk in its turn.
     fn write_kept(&self, owner: String, dir: PathBuf, key: &str, number: u64) {
+        self.playlist_picture(key, true);
         self.own_lists.writes.borrow_mut().insert((owner, key.to_string()), (dir.join(file_name(key)), number));
         if !self.own_lists.write_timer.running() {
             self.own_lists.write_due.set(Some(Instant::now() + Duration::from_millis(WRITE_AFTER_MS)));

@@ -1522,6 +1522,15 @@ pub(crate) mod fake {
         );
     }
 
+    /// Answers with a picture, all of one colour.
+    pub fn picture(stream: &mut TcpStream, colour: [u8; 3]) {
+        let mut body = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 64, image::Rgb(colour)).write_to(&mut body, image::ImageFormat::Png).unwrap();
+        let body = body.into_inner();
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(&body);
+    }
+
     /// Answers with a Subsonic error, as a success with a JSON body.
     pub fn failed(stream: &mut TcpStream, code: i64) {
         let body = format!(r#"{{"subsonic-response":{{"status":"failed","version":"1.16.1","error":{{"code":{code},"message":"No"}}}}}}"#);
