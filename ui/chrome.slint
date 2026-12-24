@@ -2457,9 +2457,7 @@ export component PlayerBar inherits Rectangle {
 
                 duration-clock := Text {
                     width: 44px;
-                    // A radio station has no length.
-                    text: !Player.has-track || !Linked.song-shown ? ""
-                        : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
+                    text: Player.has-track && Linked.song-shown && Player.duration > 0 ? Player.clock(Player.duration) : "";
                     color: Theme.muted;
                     font-size: 12px;
                     vertical-alignment: center;

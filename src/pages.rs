@@ -648,6 +648,20 @@ fn mix(id: &str) -> PageData {
     }
 }
 
+/// When each album was last heard, going by its songs: the server says it of a song and never
+/// of an album. An album nobody has played isn't in it.
+fn last_heard(songs: &[Song]) -> std::collections::HashMap<&str, i64> {
+    let mut heard = std::collections::HashMap::new();
+    for song in songs.iter().filter(|song| !song.album_id.is_empty()) {
+        let at = crate::added::parse_time(&song.played);
+        if at > 0 {
+            let last = heard.entry(song.album_id.as_str()).or_insert(at);
+            *last = at.max(*last);
+        }
+    }
+    heard
+}
+
 fn home(client: &Client) -> ApiResult<PageData> {
     // Four independent lists: ask for them all at once.
     let (recent, newest, frequent, random) = std::thread::scope(|scope| {
@@ -677,8 +691,10 @@ fn home(client: &Client) -> ApiResult<PageData> {
         }
     }
     // Lists put together from what's been played.
-    let mixes: Vec<CardData> = crate::search::current()
-        .map(|index| crate::mixes::all(&index))
+    let index = crate::search::current();
+    let mixes: Vec<CardData> = index
+        .as_deref()
+        .map(crate::mixes::all)
         .unwrap_or_default()
         .into_iter()
         .map(|mix| CardData {
@@ -692,12 +708,10 @@ fn home(client: &Client) -> ApiResult<PageData> {
     let made = (!mixes.is_empty()).then(|| ShelfData { title: "Made for you".into(), route: String::new(), wrap: false, cards: mixes });
     // Albums played a lot, but not for a while.
     let now = chrono::Utc::now().timestamp();
+    let heard = index.as_deref().map(|index| last_heard(&index.library.songs)).unwrap_or_default();
     let neglected: Vec<Album> = frequent
         .iter()
-        .filter(|album| {
-            let last = crate::added::parse_time(&album.played);
-            last > 0 && now - last > 45 * 24 * 3600
-        })
+        .filter(|album| heard.get(album.id.as_str()).is_some_and(|last| now - last > 45 * 24 * 3600))
         .take(12)
         .cloned()
         .collect();
@@ -1363,6 +1377,18 @@ fn genre(client: &Client, name: &str) -> ApiResult<PageData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_album_was_last_heard_when_the_newest_of_its_songs_was() {
+        let song = |album: &str, played: &str| Song { album_id: album.into(), played: played.into(), ..Default::default() };
+        let songs = [
+            song("a", "2026-09-02T10:00:00Z"), song("a", "2026-10-01T10:00:00.000Z"), song("a", ""),
+            song("b", ""), song("", "2026-12-01T10:00:00Z"),
+        ];
+        let heard = last_heard(&songs);
+        assert_eq!(heard.len(), 1, "an album nobody has played, and songs of no album, aren't in it");
+        assert_eq!(heard["a"], crate::added::parse_time("2026-10-01T10:00:00Z"));
+    }
 
     /// C98: the album goes from "Not in your library" to "Albums" in one step, and nothing
     /// else on the page changes.
