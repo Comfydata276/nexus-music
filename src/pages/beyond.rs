@@ -5,6 +5,8 @@
 //! on the window's thread each time a request changes, and only changes words and buttons: no
 //! search is repeated for it, and nothing on the page moves.
 
+use std::collections::HashMap;
+
 use nexus_core::nexus::asks::{FoundAlbum, FoundArtist, FoundSong, Picture, Row, RowId, State, What};
 
 use super::{CardData, Kind, OfferData, PageData, ShelfData};
@@ -31,6 +33,18 @@ pub(crate) enum Offered {
     Here,
 }
 
+impl Offered {
+    pub fn to_ui(self) -> crate::ui::Offered {
+        match self {
+            Self::Free => crate::ui::Offered::Free,
+            Self::Asking => crate::ui::Offered::Asking,
+            Self::Requested => crate::ui::Offered::Requested,
+            Self::Again => crate::ui::Offered::Again,
+            Self::Here => crate::ui::Offered::Here,
+        }
+    }
+}
+
 impl From<Mark> for Offered {
     fn from(mark: Mark) -> Self {
         match mark {
@@ -50,13 +64,36 @@ pub(crate) struct Beyond {
     pub connection: u64,
     pub done: bool,
     pub albums: Vec<FoundAlbum>,
-    /// The page is an artist's own: a card need not name them.
-    by_year: bool,
-    /// The page is this album's.
-    of_album: bool,
+    on: On,
+    /// How each album stands, as last marked.
+    marks: HashMap<String, Offered>,
+}
+
+/// Which page it is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum On {
+    #[default]
+    Search,
+    Artist,
+    Album,
+    /// The page of an artist the library has: a shelf of the rest.
+    Shelf,
 }
 
 impl Beyond {
+    pub fn of_search(&self) -> bool {
+        self.on == On::Search
+    }
+
+    /// A card need not name the artist whose page it is on.
+    fn by_year(&self) -> bool {
+        matches!(self.on, On::Artist | On::Shelf)
+    }
+
+    pub fn offered(&self, album: &str) -> Offered {
+        self.marks.get(album).copied().unwrap_or_default()
+    }
+
     pub fn album(&self, id: &str) -> Option<&FoundAlbum> {
         self.albums.iter().find(|album| album.album.album_id.as_str() == id)
     }
@@ -101,7 +138,7 @@ pub(crate) fn searched(base: &PageData, connection: u64, found: Result<Found, Tr
     let shown = |id: &str| base.songs.iter().any(|song| crate::ids::same(&song.id, id));
     let card = |id: &str| base.lead.iter().chain(&base.shelves).flat_map(|shelf| &shelf.cards).any(|card| card.id == id);
     page.offers = found.songs.iter().map(|song| song_row(song, index)).filter(|row| row.own.as_deref().is_none_or(|own| !shown(own))).collect();
-    let albums: Vec<CardData> = found.albums.iter().map(|album| album_card(album, index)).filter(|album| !card(&album.id)).collect();
+    let albums: Vec<CardData> = found.albums.iter().map(|album| album_card(album, index, false)).filter(|album| !card(&album.id)).collect();
     let artists: Vec<CardData> = found.artists.iter().filter(|artist| !card(&format!("artist:mbid:{}", artist.artist_id.as_str()))).map(artist_card).collect();
     for (title, cards) in [("Albums", albums), ("Artists", artists)] {
         if !cards.is_empty() {
@@ -121,7 +158,7 @@ fn passing(reason: nexus_core::nexus::asks::Refusal) -> bool {
 /// An artist as the wider world knows them: what they have released, the library's own opening
 /// as usual and the rest there to be asked for.
 pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlbum>, index: Option<&Index>) -> PageData {
-    let cards = |single: bool| -> Vec<CardData> { albums.iter().filter(|album| album.single == single).map(|album| album_card(album, index)).collect() };
+    let cards = |single: bool| -> Vec<CardData> { albums.iter().filter(|album| album.single == single).map(|album| album_card(album, index, true)).collect() };
     let shelves = [("Albums", cards(false)), ("Singles and EPs", cards(true))];
     PageData {
         label: "Artist".into(),
@@ -135,7 +172,7 @@ pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlb
         artist_id: artist.artist_id.as_str().into(),
         local: true,
         request_connection: connection,
-        beyond: Some(Beyond { connection, done: true, albums, by_year: true, of_album: false }),
+        beyond: Some(Beyond { connection, done: true, albums, on: On::Artist, ..Default::default() }),
         ..Default::default()
     }
 }
@@ -164,14 +201,22 @@ pub(crate) fn album(connection: u64, album: FoundAlbum, songs: &[FoundSong], ind
         artist_id: album.album.artist_id.as_str().into(),
         local: true,
         request_connection: connection,
-        beyond: Some(Beyond { connection, done: true, albums: vec![album], by_year: false, of_album: true }),
+        beyond: Some(Beyond { connection, done: true, albums: vec![album], on: On::Album, ..Default::default() }),
         ..Default::default()
     }
 }
 
-/// The shelf of what else an artist of the library has made, on their own page.
-pub(crate) fn not_here(albums: &[FoundAlbum], index: Option<&Index>) -> Vec<CardData> {
-    albums.iter().filter(|album| !album.have).map(|album| album_card(album, index)).filter(|card| card.kind == Kind::Request).collect()
+/// What else an artist of the library has made, as a shelf on their own page. `shown`: whether
+/// the page lists an album of that name already.
+pub(crate) fn shelf(page: &mut PageData, connection: u64, artist: &FoundArtist, albums: Vec<FoundAlbum>, index: Option<&Index>, shown: impl Fn(&str) -> bool) {
+    let missing: Vec<FoundAlbum> = albums.into_iter().filter(|album| !album.have && !album.single)
+        .filter(|album| here_words(album).is_some() || !shown(album.album.title.as_str())).collect();
+    let cards: Vec<CardData> = missing.iter().map(|album| album_card(album, index, true)).collect();
+    if !cards.is_empty() {
+        page.shelves.push(ShelfData { title: super::NOT_HERE.into(), route: format!("outside-artist:{}", artist.artist_id.as_str()), wrap: false, cards });
+        page.request_connection = connection;
+        page.beyond = Some(Beyond { connection, done: true, albums: missing, on: On::Shelf, ..Default::default() });
+    }
 }
 
 fn song_row(found: &FoundSong, index: Option<&Index>) -> OfferData {
@@ -196,7 +241,7 @@ fn song_row(found: &FoundSong, index: Option<&Index>) -> OfferData {
 }
 
 /// The library's own album where all of it is there; else a card that can be asked for.
-fn album_card(found: &FoundAlbum, index: Option<&Index>) -> CardData {
+fn album_card(found: &FoundAlbum, index: Option<&Index>, by_year: bool) -> CardData {
     let whole = index.filter(|_| found.have).and_then(|index| {
         let id = album_here(index, &found.album)?;
         index.library.albums.iter().find(|album| album.id == id)
@@ -208,7 +253,7 @@ fn album_card(found: &FoundAlbum, index: Option<&Index>) -> CardData {
             kind: Kind::Request,
             id: found.album.album_id.as_str().into(),
             title: found.album.title.as_str().into(),
-            subtitle: String::new(), // `mark`
+            subtitle: card_words(found, if found.have { Offered::Here } else { Offered::Free }, by_year),
             cover: address(found.picture.as_ref()),
         },
     }
@@ -226,6 +271,11 @@ fn artist_card(found: &FoundArtist) -> CardData {
 
 fn address(picture: Option<&Picture>) -> String {
     picture.map(|picture| picture.as_str().to_owned()).unwrap_or_default()
+}
+
+/// Whether the library has some of its songs and not the others.
+pub(crate) fn in_part(album: &FoundAlbum) -> bool {
+    here_words(album).is_some()
 }
 
 /// "4 of 12 here", where a part of it is.
@@ -247,21 +297,22 @@ pub(crate) fn offered(album: &FoundAlbum, known: &Known) -> Offered {
 
 /// Puts on the page how each thing on it stands now.
 pub(crate) fn mark(page: &mut PageData, known: &Known) {
-    let Some(beyond) = page.beyond.take() else { return };
+    let Some(mut beyond) = page.beyond.take() else { return };
     // Another account's requests say nothing of what this page found.
     if beyond.connection == known.connection() {
+        beyond.marks = beyond.albums.iter().map(|album| (album.album.album_id.as_str().to_owned(), offered(album, known))).collect();
         for offer in &mut page.offers {
             let Some(what) = &offer.what else { continue };
             offer.mark = if offer.own.is_some() { Offered::Here } else { known.mark(what).into() };
         }
         for card in page.tail.iter_mut().chain(&mut page.shelves).flat_map(|shelf| &mut shelf.cards).filter(|card| card.kind == Kind::Request) {
             if let Some(album) = beyond.album(&card.id) {
-                card.subtitle = card_words(album, offered(album, known), beyond.by_year);
+                card.subtitle = card_words(album, beyond.offered(&card.id), beyond.by_year());
             }
         }
-        if beyond.of_album {
+        if beyond.on == On::Album {
             page.action = beyond.albums.first().map(|album| album_action(album, offered(album, known))).unwrap_or_default();
-        } else if beyond.by_year {
+        } else if beyond.on == On::Artist {
             let open = to_ask(&beyond, known).len();
             page.action = if open > 1 { format!("Request all {open} albums") } else { String::new() };
         }

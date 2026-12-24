@@ -1,35 +1,47 @@
-//! Requests are available through the current verified Nexus session.
+//! Who may ask for music, and whether it can be asked for now: Requests are there through the
+//! current verified session of a Nexus server that has them on for this account. The calls are
+//! in `crate::asks`.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use nexus_core::lidarr::{Offers, RequestLidarr};
-pub(crate) use nexus_core::nexus::requests as wire;
-use wire::{AppRoute, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
+use nexus_core::nexus::asks::Refusal;
+use nexus_core::nexus::requests as wire;
+pub(crate) use wire::{APP_DISABLED, APP_REVOKED};
 
 use crate::app_nexus_calls::{self as calls, Context};
+use crate::asks::{Client, Trouble};
 
-pub(crate) mod batch;
-pub(crate) mod fill;
-pub(crate) mod queue;
-
-static SINGLES: AtomicBool = AtomicBool::new(true);
-
-pub(crate) fn set_singles(on: bool) {
-    SINGLES.store(on, Ordering::Relaxed);
+/// What the server says of this account's right to ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    On,
+    Off,
+    /// No answer: nothing is known of it.
+    Unavailable,
 }
 
-pub(crate) fn singles() -> bool {
-    SINGLES.load(Ordering::Relaxed)
+impl Route {
+    /// (A server that can't reach Aurral just now still takes requests, and passes them on.)
+    fn of(status: Result<(bool, bool), Trouble>) -> Self {
+        match status {
+            Ok((true, _)) => Self::On,
+            Ok((false, _)) | Err(Trouble::Refused(Refusal::SwitchedOff | Refusal::NotSetUp)) => Self::Off,
+            Err(_) => Self::Unavailable,
+        }
+    }
+
+    /// A temporary outage leaves the last decision about the account in force.
+    fn checked(self, previous: Option<Self>) -> Self {
+        if self == Self::Unavailable { previous.unwrap_or(self) } else { self }
+    }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Selection {
     session: Context,
-    route: Option<AppRoute>,
+    route: Option<Route>,
     unreachable: bool,
     number: u64,
-    offers: Arc<Offers>,
 }
 
 static SELECTED: Mutex<(Option<Selection>, u64)> = Mutex::new((None, 0));
@@ -46,87 +58,18 @@ fn may_probe(out: Option<(Context, std::time::Instant)>, session: Context, now: 
     out.is_none_or(|(owner, began)| !owner.same_session(session) || now.duration_since(began) >= PROBE_OUT_MAX)
 }
 
-#[derive(Clone)]
-pub(crate) enum Connection {
-    Server { context: Context, client: Arc<BackendLidarr<'static>>, number: u64, offers: Arc<Offers> },
-    // The legacy wire-order fixtures exercise the shared page projection.
-    #[cfg(test)]
-    Fixture(crate::lidarr::Lidarr),
+/// An account that may ask for music, on a server that has said so. A new number each time
+/// that is decided afresh: nothing found or asked for under one number is used under another.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Connection {
+    pub context: Context,
+    pub number: u64,
 }
 
 impl Connection {
-    pub(crate) fn lidarr(&self) -> &dyn RequestLidarr {
-        match self {
-            Self::Server { client, .. } => client.as_ref(),
-            #[cfg(test)]
-            Self::Fixture(lidarr) => lidarr,
-        }
-    }
-
-    /// The same connection with a client of its own for one search, whose waits for the
-    /// server's turn end once nobody wants the search.
-    pub(crate) fn for_search(&self, wanted: Wanted) -> Connection {
-        match self {
-            Self::Server { context, number, offers, .. } => Self::Server {
-                context: *context, client: Arc::new(backend_pausing(*context, Some(wanted.clone()), search_pause(wanted))), number: *number, offers: offers.clone(),
-            },
-            #[cfg(test)]
-            Self::Fixture(_) => self.clone(),
-        }
-    }
-
-    /// The last refusal its client was given, other than busy.
-    pub(crate) fn last_refusal(&self) -> Option<Refusal> {
-        match self {
-            Self::Server { client, .. } => client.last_refusal(),
-            #[cfg(test)]
-            Self::Fixture(_) => None,
-        }
-    }
-
-    pub(crate) fn offers(&self) -> &Offers {
-        match self {
-            Self::Server { offers, .. } => offers,
-            #[cfg(test)]
-            Self::Fixture(_) => crate::lidarr::offers(),
-        }
-    }
-
-    pub(crate) fn server(&self) -> Option<(Context, &Arc<BackendLidarr<'static>>, u64)> {
-        match self {
-            Self::Server { context, client, number, .. } => Some((*context, client, *number)),
-            #[cfg(test)]
-            Self::Fixture(_) => None,
-        }
-    }
-
-    /// The library identifies arrivals by matching the account's request history.
-    pub(crate) fn asked(&self) -> Vec<crate::asked::Asked> {
-        match self {
-            Self::Server { client, .. } => client.asked_history().map(project_history).unwrap_or_default(),
-            #[cfg(test)]
-            Self::Fixture(_) => crate::asked::shared(),
-        }
-    }
-
-    /// The same, for a search's "requested" marks: one try, so the search ends with its own
-    /// lookups even while the account's line at the server is full (W26).
-    pub(crate) fn asked_once(&self) -> Option<Vec<crate::asked::Asked>> {
-        match self {
-            Self::Server { client, .. } => client.asked_history_once().map(project_history).ok(),
-            #[cfg(test)]
-            Self::Fixture(_) => Some(crate::asked::shared()),
-        }
-    }
-
-    /// Ignore old worker results after the selected session or its access changes.
-    pub(crate) fn still_selected(&self) -> bool {
-        #[cfg(test)]
-        if matches!(self, Self::Fixture(_)) {
-            return crate::lidarr::current().is_some();
-        }
-        self.server().is_some_and(|(context, _, number)| selected()
-            .is_some_and(|choice| choice.number == number && choice.session.same_session(context) && choice.route == Some(AppRoute::Server)))
+    /// Whether it is still the one: the answer of a call made under it may be used.
+    pub fn still_selected(self) -> bool {
+        current().is_some_and(|now| now.number == self.number && now.context.same_session(self.context))
     }
 }
 
@@ -138,104 +81,10 @@ pub(crate) fn always_wanted() -> Wanted {
     Arc::new(|| true)
 }
 
-/// The pause of a search's own client: a wait for the server's turn ends, as stopped, once
-/// nobody wants the search (it is neither on screen nor the newest fetch of the words on
-/// screen). An accepted change's polling is never stopped by this.
-pub(crate) fn search_pause(wanted: Wanted) -> impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync {
-    move |wait, mode| {
-        if mode == wire::CallMode::Interruptible && !wanted() {
-            return Err(TransportError::Stopped);
-        }
-        std::thread::sleep(wait);
-        if mode == wire::CallMode::Interruptible && !wanted() {
-            return Err(TransportError::Stopped);
-        }
-        Ok(())
-    }
-}
-
-/// A search's call waits for room (C87) while the search is wanted; its marks and pictures never do.
-fn search_waits(body: &[u8], wanted: Wanted) -> Box<dyn Fn() -> bool> {
-    let optional = wire::read_call(body).is_ok_and(|asked| matches!(&asked.call, wire::Call::AskedHistory { .. })
-        || matches!(&asked.call, wire::Call::FindArtists { search, .. } if search.as_str().starts_with("lidarr:")));
-    Box::new(move || !optional && wanted())
-}
-
-pub(crate) fn removal_id(row: &PendingView) -> i64 {
-    if row.removable { row.id.get() } else { 0 }
-}
-
-pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result<(), RequestError> {
-    let (Some(id), Some(release)) = (LidarrNumber::new(id), MusicBrainzId::new(album)) else {
-        return Err(RequestError::Refused(Refusal::NoLongerListed));
-    };
-    client.cancel_release(id, release)
-}
-
-pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
-    backend_pausing(context, None, |wait, _| {
-        std::thread::sleep(wait);
-        Ok(())
-    })
-}
-
-fn backend_pausing(
-    context: Context,
-    search: Option<Wanted>,
-    pause: impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync + 'static,
-) -> BackendLidarr<'static> {
-    BackendLidarr::new(
-        context.head(),
-        move |path, body, _| {
-            if search.as_ref().is_some_and(|wanted| !wanted()) { return Err(TransportError::Stopped); }
-            calls::WAITS.set(search.clone().map(|wanted| search_waits(body, wanted)));
-            (calls::post(context, path, body), calls::WAITS.set(None)).0
-        },
-        move |receipt| {
-            // The driver has already processed the typed receipt. Keep the
-            // operation's account fence even between successful pages.
-            if receipt.stamp.backend != context.backend || receipt.stamp.account != context.account {
-                return Err(RequestError::UnexpectedAnswer);
-            }
-            calls::active(context).then_some(()).ok_or(TransportError::Stopped.into())
-        },
-        pause,
-        calls::new_id,
-    )
-}
-
-/// S19j: the history as last read for the Requests page (the connection's number, the read's
-/// turn, the rows), kept to be matched again against each new copy of the library. A name of
-/// its own so that the controller need not name the Nexus server's component.
-pub(crate) type HistoryRead = (u64, u64, Vec<nexus_core::nexus::requests::AskedRelease>);
-
-pub(crate) fn project_history(rows: Vec<nexus_core::nexus::requests::AskedRelease>) -> Vec<crate::asked::Asked> {
-    project_history_in(rows, crate::search::current().as_deref())
-}
-
-/// The history, each album matched against this copy of the library (none: nothing arrived).
-pub(crate) fn project_history_in(rows: Vec<nexus_core::nexus::requests::AskedRelease>, index: Option<&crate::search::Index>) -> Vec<crate::asked::Asked> {
-    project_history_with(rows, |title, artist| {
-        index.and_then(|index| nexus_core::requests::Library::same_album(index, title, artist))
-    })
-}
-
-fn project_history_with(
-    rows: Vec<nexus_core::nexus::requests::AskedRelease>,
-    album: impl Fn(&str, &str) -> Option<(String, String)>,
-) -> Vec<crate::asked::Asked> {
-    rows.into_iter().map(|row| {
-        let arrived = album(&row.title, &row.artist);
-        let at = i64::try_from(row.asked_ms / 1_000).unwrap_or(i64::MAX);
-        let (arrived, library_album, cover) = arrived.map_or((0, String::new(), row.cover), |(id, cover)| (at.max(1), id, cover));
-        crate::asked::Asked { album: row.release.into(), title: row.title, artist: row.artist, at, arrived, library_album, cover, ..Default::default() }
-    }).collect()
-}
-
 fn selected() -> Option<Selection> {
     let session = calls::current();
     let state = SELECTED.lock().ok()?;
-    state.0.as_ref().filter(|choice| usable(choice, session)).cloned()
+    state.0.filter(|choice| usable(choice, session))
 }
 
 fn usable(choice: &Selection, session: Option<Context>) -> bool {
@@ -243,19 +92,12 @@ fn usable(choice: &Selection, session: Option<Context>) -> bool {
 }
 
 pub(crate) fn current() -> Option<Connection> {
-    #[cfg(test)]
-    if crate::pins::entered() {
-        return crate::lidarr::current().map(Connection::Fixture);
-    }
-
-    let selected = selected().filter(|choice| choice.route == Some(AppRoute::Server))?;
-    let context = selected.session;
-    Some(Connection::Server { context, client: Arc::new(backend(context)), number: selected.number, offers: selected.offers })
+    selected().filter(|choice| choice.route == Some(Route::On)).map(|choice| Connection { context: choice.session, number: choice.number })
 }
 
 pub(crate) fn account_status() -> &'static str {
     match selected() {
-        Some(choice) if choice.route == Some(AppRoute::Disabled) => wire::APP_DISABLED,
+        Some(choice) if choice.route == Some(Route::Off) => wire::APP_DISABLED,
         Some(choice) if choice.unreachable => wire::APP_UNAVAILABLE,
         _ => "",
     }
@@ -283,7 +125,7 @@ pub(crate) fn switched_off(context: Context) {
     let Ok(mut state) = SELECTED.lock() else { return };
     if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(context)) { return; }
     state.1 = state.1.wrapping_add(1);
-    state.0 = Some(Selection { session: context, route: Some(AppRoute::Disabled), unreachable: false, number: state.1, offers: Arc::new(Offers::new()) });
+    state.0 = Some(Selection { session: context, route: Some(Route::Off), unreachable: false, number: state.1 });
     drop(state);
     crate::controller::post(|controller| controller.requests_source_changed(true));
 }
@@ -314,13 +156,13 @@ pub(crate) fn refresh() {
         let Ok(mut state) = SELECTED.lock() else { return };
         state.1 = state.1.wrapping_add(1);
         if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)) {
-            state.0 = Some(Selection { session, route: None, unreachable: false, number: state.1, offers: Arc::new(Offers::new()) });
+            state.0 = Some(Selection { session, route: None, unreachable: false, number: state.1 });
             crate::controller::post(|controller| controller.requests_source_changed(true));
         }
         state.1
     };
     std::thread::spawn(move || {
-        let route = wire::app_route(&backend(session).status());
+        let route = Route::of(Client::new(session).status());
         if let Ok(mut out) = PROBE_OUT.lock()
             && out.is_some_and(|(owner, began)| owner.same_session(session) && began == now)
         {
@@ -330,14 +172,13 @@ pub(crate) fn refresh() {
         let Ok(mut state) = SELECTED.lock() else { return };
         if state.1 != probe { return; }
         let Some(choice) = state.0.as_mut() else { return };
-        let unreachable = route == AppRoute::Unavailable;
+        let unreachable = route == Route::Unavailable;
         let route = route.checked(choice.route);
         let changed = choice.route != Some(route);
         choice.unreachable = unreachable;
         if changed {
             choice.route = Some(route);
             choice.number = probe;
-            choice.offers = Arc::new(Offers::new());
         }
         drop(state);
         crate::controller::post(move |controller| controller.requests_source_changed(changed));
@@ -357,17 +198,11 @@ pub(crate) fn probing() -> bool {
 fn still_asking(session: Option<Context>, selection: Option<&Selection>) -> bool {
     let Some(session) = session.filter(|session| session.verified && !session.offline) else { return false };
     selection.filter(|choice| choice.session.same_session(session))
-        .is_none_or(|choice| matches!(choice.route, None | Some(AppRoute::Unavailable)))
+        .is_none_or(|choice| matches!(choice.route, None | Some(Route::Unavailable)))
 }
 
 pub(crate) fn unreachable(context: Context) -> bool {
     selected().is_some_and(|choice| choice.session.same_session(context) && choice.unreachable)
-}
-
-/// The number of the connection the Requests page reads under, if it can be reached.
-pub(crate) fn reachable() -> Option<u64> {
-    let connection = current()?;
-    connection.server().filter(|(context, ..)| !unreachable(*context)).map(|(_, _, number)| number)
 }
 
 #[cfg(test)]
@@ -376,12 +211,12 @@ mod tests {
 
     #[test]
     fn unavailable_checks_do_not_restore_or_revoke_access() {
-        for route in [AppRoute::Server, AppRoute::Disabled] {
-            assert_eq!(AppRoute::Unavailable.checked(Some(route)), route);
+        for route in [Route::On, Route::Off] {
+            assert_eq!(Route::Unavailable.checked(Some(route)), route);
         }
-        assert_eq!(AppRoute::Unavailable.checked(None), AppRoute::Unavailable);
-        assert_eq!(AppRoute::Disabled.checked(Some(AppRoute::Server)), AppRoute::Disabled);
-        assert_eq!(AppRoute::Server.checked(Some(AppRoute::Disabled)), AppRoute::Server);
+        assert_eq!(Route::Unavailable.checked(None), Route::Unavailable);
+        assert_eq!(Route::Off.checked(Some(Route::On)), Route::Off);
+        assert_eq!(Route::On.checked(Some(Route::Off)), Route::On);
     }
 
     fn session(verified: bool) -> Context {
@@ -392,8 +227,8 @@ mod tests {
         }
     }
 
-    fn selection(session: Context, route: Option<AppRoute>) -> Selection {
-        Selection { session, route, unreachable: route == Some(AppRoute::Unavailable), number: 1, offers: Arc::new(Offers::new()) }
+    fn selection(session: Context, route: Option<Route>) -> Selection {
+        Selection { session, route, unreachable: route == Some(Route::Unavailable), number: 1 }
     }
 
     /// C34 (the review's MUST 1, the lead's M1): a verified session's Requests status is not yet
@@ -406,11 +241,11 @@ mod tests {
         let now = session(true);
         assert!(still_asking(Some(now), None), "no selection at all: the window was hidden");
         assert!(still_asking(Some(now), Some(&selection(now, None))), "asked, no answer yet");
-        assert!(still_asking(Some(now), Some(&selection(now, Some(AppRoute::Unavailable)))), "can't be reached");
+        assert!(still_asking(Some(now), Some(&selection(now, Some(Route::Unavailable)))), "can't be reached");
         let other = Context { session: nexus_core::nexus::account::SessionId::new(9).unwrap(), ..now };
-        assert!(still_asking(Some(now), Some(&selection(other, Some(AppRoute::Server)))), "another session's answer");
-        assert!(!still_asking(Some(now), Some(&selection(now, Some(AppRoute::Server)))), "available: the connection decides");
-        assert!(!still_asking(Some(now), Some(&selection(now, Some(AppRoute::Disabled)))), "switched off");
+        assert!(still_asking(Some(now), Some(&selection(other, Some(Route::On)))), "another session's answer");
+        assert!(!still_asking(Some(now), Some(&selection(now, Some(Route::On)))), "available: the connection decides");
+        assert!(!still_asking(Some(now), Some(&selection(now, Some(Route::Off)))), "switched off");
         assert!(!still_asking(Some(session(false)), None), "unverified: the other half of the rule");
         assert!(!still_asking(Some(Context { offline: true, ..now }), None), "Offline");
         assert!(!still_asking(None, None), "signed out");
@@ -428,7 +263,7 @@ mod tests {
         let verified = session(true);
         assert!(crate::controller::requests_kept_for(Some(verified), still_asking(Some(verified), None), &mine),
             "verified, hidden: no selection made, still kept");
-        let answered = selection(verified, Some(AppRoute::Server));
+        let answered = selection(verified, Some(Route::On));
         assert!(!crate::controller::requests_kept_for(Some(verified), still_asking(Some(verified), Some(&answered)), &mine),
             "restored and answered: the connection takes over");
     }
@@ -469,7 +304,7 @@ mod tests {
             session: SessionId::new(8).unwrap(),
             restore: 0, life: 8, offline: false, verified: true, checking: false,
         };
-        let choice = Selection { session, route: Some(AppRoute::Server), unreachable: false, number: 5, offers: Arc::new(Offers::new()) };
+        let choice = Selection { session, route: Some(Route::On), unreachable: false, number: 5 };
         assert!(usable(&choice, Some(session)));
         assert!(!usable(&choice, None));
         assert!(!usable(&choice, Some(Context { offline: true, ..session })));
@@ -478,93 +313,16 @@ mod tests {
     }
 
     #[test]
-    fn every_server_refusal_uses_the_shared_sentence() {
-        use Refusal::*;
-        let reasons = [
-            SwitchedOff, SearchAgain, Busy, NotAllowed, AskedByOthers, NotSignedIn, StartAgain, Malformed, Incompatible, TooLarge,
-            LidarrUnavailable, LidarrRefused, NotAmongReleases, WouldNotKeep, NoLongerListed, LidarrNotSetUp, LidarrNoProfiles,
-            LidarrSinglesProfileNoNumber, LidarrSoundtracksProfileNoNumber, LidarrBehindSignIn, LidarrSignInRejected,
-            LidarrKeyRefused, LidarrUnrecognized, LidarrCouldNotRestore, JobNotFound, NotDealtWith,
-        ];
-        for reason in reasons {
-            assert_eq!(RequestError::Refused(reason).to_string(), reason.app_sentence());
-            assert!(!reason.app_sentence().to_lowercase().contains("lidarr"));
+    fn only_an_answer_about_the_account_switches_requests_off() {
+        for (on, reachable) in [(true, true), (true, false)] {
+            assert_eq!(Route::of(Ok((on, reachable))), Route::On, "written down, and passed on once Aurral answers");
         }
-    }
-
-
-    #[test]
-    fn removal_action_depends_on_the_server_row() {
-        let mut row = PendingView {
-            id: LidarrNumber::new(14).unwrap(),
-            album: MusicBrainzId::new("cea5d1a3-baac-4978-9ff7-c9ce27576cd5").unwrap(),
-            title: "Title".into(), artist: "Artist".into(), removable: false, progress: None,
-        };
-        assert_eq!(removal_id(&row), 0);
-        row.removable = true;
-        assert_eq!(removal_id(&row), 14);
-    }
-
-
-    #[test]
-    fn server_history_includes_library_arrivals_and_other_asked_releases() {
-        use nexus_core::nexus::requests::AskedRelease;
-        let first = MusicBrainzId::new("cea5d1a3-baac-4978-9ff7-c9ce27576cd5").unwrap();
-        let second = MusicBrainzId::new("627fca7b-af0e-4471-9932-ee520b5e0f98").unwrap();
-        let history = project_history_with(vec![
-            AskedRelease { release: first.clone(), artist_id: second.clone(), title: "Arrived album".into(), artist: "Artist".into(), cover: "".into(), asked_ms: 5000 },
-            AskedRelease { release: second.clone(), artist_id: first, title: "Still on the way".into(), artist: "Artist".into(), cover: "".into(), asked_ms: 12000 },
-        ], |title, artist| {
-            (title == "Arrived album" && artist == "Artist").then(|| ("my-library-album".into(), "my-cover".into()))
-        });
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].library_album, "my-library-album");
-        assert_ne!(history[0].arrived, 0);
-        assert_eq!(history[1].album, second.as_str());
-        assert_eq!(history[1].arrived, 0);
-    }
-
-}
-
-#[cfg(test)]
-mod search_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn a_search_nobody_wants_gives_up_its_wait_at_once() {
-        let wanted = Arc::new(AtomicBool::new(true));
-        let still = wanted.clone();
-        let pause = search_pause(Arc::new(move || still.load(Ordering::Relaxed)));
-        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::Interruptible), Ok(()));
-        wanted.store(false, Ordering::Relaxed);
-        let began = Instant::now();
-        assert_eq!(pause(Duration::from_secs(1), wire::CallMode::Interruptible), Err(TransportError::Stopped));
-        assert!(began.elapsed() < Duration::from_millis(200), "waited {:?}", began.elapsed());
-        // An accepted change's polling is never stopped by this.
-        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::FinishChange), Ok(()));
-    }
-
-    /// C87: which of a search's calls wait for room in core: the search's own, while it is wanted;
-    /// never its "requested" marks, nor the pictures of the artists it found.
-    #[test]
-    fn a_searchs_marks_and_pictures_never_wait_for_room_and_the_rest_only_while_it_is_wanted() {
-        let wanted = Arc::new(AtomicBool::new(true));
-        let still = wanted.clone();
-        let still: Wanted = Arc::new(move || still.load(Ordering::Relaxed));
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let seen = bodies.clone();
-        // What core's own search asks, as it words it.
-        let client = BackendLidarr::new(
-            wire::RequestHead { speaks: nexus_core::nexus::proto::Speaks::new(1, 1).unwrap(), restore: 0 },
-            move |_, body, _| { seen.lock().unwrap().push(body.to_vec()); Err(TransportError::Unreachable) },
-            |_| Ok(()), |_, _| Ok(()), || Err(TransportError::Unreachable),
-        );
-        assert!(client.find_artists("the brass finches").is_err() && client.find_any("the brass finches").is_err());
-        assert!(client.find_artists_once("lidarr:5e1f0000-0000-4000-8000-000000000001").is_err() && client.asked_history_once().is_err());
-        let waits = || bodies.lock().unwrap().iter().map(|body| search_waits(body, still.clone())()).collect::<Vec<_>>();
-        assert_eq!(waits(), [true, true, false, false]);
-        wanted.store(false, Ordering::Relaxed);
-        assert_eq!(waits(), [false; 4]);
+        assert_eq!(Route::of(Ok((false, true))), Route::Off);
+        for reason in [Refusal::SwitchedOff, Refusal::NotSetUp] {
+            assert_eq!(Route::of(Err(Trouble::Refused(reason))), Route::Off);
+        }
+        for trouble in [Trouble::Stopped, Trouble::NoAnswer, Trouble::Busy, Trouble::Refused(Refusal::Unreachable), Trouble::Refused(Refusal::NotDealtWith)] {
+            assert_eq!(Route::of(Err(trouble)), Route::Unavailable);
+        }
     }
 }

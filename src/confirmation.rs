@@ -15,7 +15,6 @@ pub(crate) enum Message<'a> {
     DeletePreset(&'a str),
     ReplacePreset(&'a str),
     ReplaceCsv(&'a str),
-    CancelRequest(&'a str),
     ClearLinkedQueue { queued: bool, songs: usize },
     StopDownloads { pending: usize, keep_playlist: bool },
 }
@@ -56,7 +55,6 @@ impl Message<'_> {
             Self::DeletePreset(name) => format!("This deletes the saved preset “{name}”. This can't be undone. Your current equaliser settings stay."),
             Self::ReplacePreset(name) => format!("This replaces “{name}” with your current equaliser settings. The previous curve will be lost."),
             Self::ReplaceCsv(file) => format!("This replaces “{file}” with the playlist export. The playlist on your server stays."),
-            Self::CancelRequest(title) => format!("This cancels the request for “{title}”. Music already in your library stays, and you can request the album again."),
             Self::ClearLinkedQueue { queued, songs } => {
                 let part = if queued { "the queue" } else { "what’s next" };
                 format!("This removes {} from {part}. The song playing now stays.", count(songs as u32, "song"))
@@ -177,7 +175,6 @@ mod tests {
             (Message::DeletePreset("Paper"), "This deletes the saved preset “Paper”. This can't be undone. Your current equaliser settings stay."),
             (Message::ReplacePreset("Paper"), "This replaces “Paper” with your current equaliser settings. The previous curve will be lost."),
             (Message::ReplaceCsv("Paper.csv"), "This replaces “Paper.csv” with the playlist export. The playlist on your server stays."),
-            (Message::CancelRequest("Paper"), "This cancels the request for “Paper”. Music already in your library stays, and you can request the album again."),
             (Message::ClearLinkedQueue { queued: true, songs: 1 }, "This removes 1 song from the queue. The song playing now stays."),
             (Message::ClearLinkedQueue { queued: false, songs: 3 }, "This removes 3 songs from what’s next. The song playing now stays."),
             (Message::StopDownloads { pending: 2, keep_playlist: false }, "This stops 2 pending downloads and discards their progress. Completed downloads stay on this PC and you can start the downloads again."),

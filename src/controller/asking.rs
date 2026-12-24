@@ -18,7 +18,8 @@ use crate::app_nexus_calls::{self as calls, Context};
 use crate::asks::kept::{self, Due, Fill, Kept};
 use crate::asks::known::{Go, Known, Look, Mark};
 use crate::asks::{Client, Trouble, album_here, song_here};
-use crate::pages::{self, PageData, beyond};
+use crate::pages::beyond::{self, Offered};
+use crate::pages::{self, Kind, PageData};
 use crate::ui;
 
 /// How long a note with a button stands.
@@ -59,6 +60,15 @@ impl Asking {
     }
 }
 
+/// What was pressed on a row of the Requests page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowPress {
+    Open,
+    Play,
+    TakeOff,
+    TryNow,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
     TakeBack,
@@ -74,9 +84,7 @@ fn line(row: &Row) -> String {
 impl Controller {
     /// The account that can ask now, and the number of its connection.
     fn asking_as(&self) -> Option<(Context, u64)> {
-        let connection = crate::requests::current()?;
-        let (context, _, number) = connection.server()?;
-        Some((context, number))
+        crate::requests::current().map(|connection| (connection.context, connection.number))
     }
 
     /// The account, its server or its right to ask changed: what is known goes with it, and
@@ -222,6 +230,91 @@ impl Controller {
     }
 
     // ---- pressing --------------------------------------------------------------------------------
+
+    /// The button of a song or an album that a page shows.
+    pub(super) fn press_offer(self: &Rc<Self>, offer: pages::OfferData) {
+        match offer.mark {
+            Offered::Here => self.open_offer(&offer),
+            _ => if let Some(what) = offer.what { self.ask_for(what) },
+        }
+    }
+
+    /// The song itself: the library's own album, or the one it is on.
+    pub(super) fn open_offer(self: &Rc<Self>, offer: &pages::OfferData) {
+        let own = offer.own.as_deref().filter(|id| !id.is_empty()).and_then(|id| crate::search::current()?.song(id).cloned());
+        if let Some(song) = own.filter(|song| !song.album_id.is_empty()) {
+            let hint = pages::hint(Kind::Album, &song.album, &song.artist, &song.cover_art);
+            return self.navigate_with(Route::Album(song.album_id), hint);
+        }
+        // (Its own page is where it is shown already.)
+        let there = Route::OutsideAlbum(offer.album.clone());
+        if offer.album.is_empty() || self.current_route().as_ref() == Some(&there) {
+            return;
+        }
+        self.navigate_with(there, pages::hint(Kind::Request, &offer.album_title, &offer.artist, &offer.cover));
+    }
+
+    pub(crate) fn ask_for_album_card(self: &Rc<Self>, id: &str) {
+        let what = self.page.borrow().beyond.as_ref().and_then(|found| found.album(id)).filter(|found| !found.have).map(|found| What::Album(found.album.clone()));
+        match what {
+            Some(what) => self.ask_for(what),
+            // Its page knows what the page kept from the last time does not.
+            None if self.current_route() != Some(Route::OutsideAlbum(id.into())) => self.navigate(Route::OutsideAlbum(id.into())),
+            None => {}
+        }
+    }
+
+    pub(super) fn ask_for_album_shown(self: &Rc<Self>) {
+        if let Some(Route::OutsideAlbum(id)) = self.current_route() {
+            self.ask_for_album_card(&id);
+        }
+    }
+
+    /// `row` as shown, which a filter or a sort can put anywhere in the list.
+    pub(crate) fn asked_row(&self, row: usize) -> Option<beyond::Asked> {
+        let at = self.song_index(row)?;
+        self.page.borrow().asked.get(at).cloned()
+    }
+
+    pub(super) fn request_row(self: &Rc<Self>, row: i32, press: RowPress) {
+        let Some(asked) = usize::try_from(row).ok().and_then(|row| self.asked_row(row)) else { return };
+        match press {
+            RowPress::Play => self.play_arrived(&asked.what),
+            RowPress::TakeOff if asked.may_take_back => self.take_back(asked.row),
+            RowPress::TryNow if asked.may_try_again => self.ask_again(asked.row),
+            RowPress::TakeOff | RowPress::TryNow => {}
+            RowPress::Open => self.open_asked(&asked),
+        }
+    }
+
+    pub(crate) fn request_menu_chosen(self: &Rc<Self>, id: &str, connection: u64, asked: &beyond::Asked) {
+        // The menu of a page drawn for another account does nothing.
+        if self.asking.known.borrow().connection() != connection { return; }
+        match id {
+            "play-asked" => self.play_arrived(&asked.what),
+            "try-now" => self.ask_again(asked.row),
+            "take-off" => self.take_back(asked.row),
+            "open-asked" => self.open_asked(asked),
+            _ => {}
+        }
+    }
+
+    /// What arrived opens as the library's own; anything else on the page it can be asked for on.
+    fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
+        let own = asked.own.as_deref().and_then(|id| match &asked.what {
+            What::Album(_) => Some(id.to_owned()),
+            What::Song(_) => crate::search::current()?.song(id).map(|song| song.album_id.clone()),
+        });
+        let outside = match &asked.what {
+            What::Album(album) => Some(&album.album_id),
+            What::Song(song) => song.album_id.as_ref(),
+        };
+        if let Some(own) = own.filter(|id| !id.is_empty()) {
+            self.navigate(Route::Album(own));
+        } else if let Some(id) = outside {
+            self.navigate(Route::OutsideAlbum(id.as_str().into()));
+        }
+    }
 
     /// The button beside something that is not in the library.
     pub(crate) fn ask_for(self: &Rc<Self>, what: What) {
@@ -522,15 +615,15 @@ impl Controller {
         self.load_library();
     }
 
-    /// The library was looked at, and its copy is the newest there is.
-    pub(super) fn library_looked(self: &Rc<Self>, renewed: bool) {
+    /// The library was looked at: its copy is as new as when that look began.
+    pub(super) fn library_looked(self: &Rc<Self>) {
         self.draw_requests();
         let arrived = {
             let arrived = self.asking.arrived.borrow();
             arrived.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default()
         };
         // A look that began before they came says nothing of them: one more.
-        if !arrived.is_empty() && !renewed && arrived.iter().any(|row| self.library_ids(&row.what).is_empty()) && !self.asking.again.replace(true) {
+        if arrived.iter().any(|row| self.library_ids(&row.what).is_empty()) && !self.asking.again.replace(true) {
             return self.load_library();
         }
         self.asking.again.set(false);

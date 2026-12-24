@@ -39,9 +39,8 @@ pub enum Target {
     Album { id: String, title: String },
     Artist { id: String, name: String },
     Playlist { id: String, name: String },
-    /// An album on the Requests page: the Lidarr connection it was drawn under, Lidarr's
-    /// number for it, its MusicBrainz id, its title and its artist.
-    Request { connection: u64, id: i64, album: String, title: String, artist: String },
+    /// A row of the Requests page, drawn under this connection.
+    Request { connection: u64, asked: Box<crate::pages::beyond::Asked> },
 }
 
 impl Target {
@@ -79,10 +78,9 @@ pub enum PromptAction {
     DownloadsFolder,
     /// The folder for songs kept as they play was typed in.
     SongsFolder,
-    /// Ask Lidarr for an album (by its name for it), or for everything an import didn't find.
-    RequestAlbum { connection: crate::requests::Connection, album: String, title: String },
-    AddArtist { connection: crate::requests::Connection, artist: String, name: String },
-    RequestMissing(crate::requests::Connection),
+    /// Ask for several things at once, under this connection: an artist's albums, or the songs
+    /// an import didn't find, each with the playlist that waits for it.
+    RequestAll { connection: u64, wants: Vec<nexus_core::nexus::asks::What>, fills: Vec<crate::asks::kept::Fill> },
     RenamePlaylist(String),
 }
 
@@ -443,20 +441,16 @@ impl Controller {
             self.menu.borrow_mut().december = true;
             return;
         }
-        // On the Requests page a row is an album that's been asked for.
-        let request = {
-            let page = self.page.borrow();
-            self.song_index(row).and_then(|index| {
-                let (album, artist) = page.request_albums.get(index).cloned().unwrap_or_default();
-                let title = page.songs.get(index)?.title.clone();
-                let id = *page.request_ids.get(index)?;
-                if id == 0 { return None; }
-                Some((Target::Request { connection: page.request_connection, id, album, title: title.clone(), artist }, title))
-            })
-        };
-        if let Some((target, title)) = request {
-            let entries = vec![self.entry("cancel-request", "Take off the list", self.ui.global::<ui::Icons>().get_x())];
-            return self.open_menu(target, &title, entries, x, y);
+        // On the Requests page a row is something that's been asked for: its buttons, by name.
+        if let Some(asked) = self.asked_row(row) {
+            let icons = self.ui.global::<ui::Icons>();
+            let mut entries = Vec::new();
+            if asked.own.is_some() { entries.push(self.entry("play-asked", "Play", icons.get_play())); }
+            if asked.may_try_again { entries.push(self.entry("try-now", "Try now", icons.get_refresh_cw())); }
+            entries.push(self.entry("open-asked", if asked.own.is_some() { "Go to album" } else { "Open album" }, icons.get_disc_3()));
+            if asked.may_take_back { entries.push(self.entry("take-off", "Take off the list", icons.get_x())); }
+            let (title, connection) = (asked.what.title().to_owned(), self.page.borrow().request_connection);
+            return self.open_menu(Target::Request { connection, asked: Box::new(asked) }, &title, entries, x, y);
         }
         if self.page.borrow().request_page { return; }
         // Right-clicking inside a selection acts on all of it.
@@ -951,18 +945,7 @@ impl Controller {
             Target::Songs { songs, .. } => format!("{} songs", songs.len()),
             Target::Album { title, .. } => title.clone(),
             Target::Artist { name, .. } | Target::Playlist { name, .. } => name.clone(),
-            Target::Request { connection, id: number, album, title, artist } => {
-                if id == "cancel-request" {
-                    let (connection, number, album, title, artist) = (*connection, *number, album.clone(), title.clone(), artist.clone());
-                    self.confirm_action(
-                        "Take this request off the list?",
-                        &crate::confirmation::Message::CancelRequest(&title).text(),
-                        "Take off the list",
-                        move |ctl| ctl.cancel_request(connection, number, album, title, artist),
-                    );
-                }
-                return;
-            }
+            Target::Request { connection, asked } => return self.request_menu_chosen(id, *connection, asked),
             Target::None => return,
         };
         match (id, &target) {
@@ -1452,9 +1435,7 @@ impl Controller {
         let name = text.trim().to_string();
         match action {
             PromptAction::Confirm(action) => action.apply(self.turn.get(), self),
-            PromptAction::RequestAlbum { connection, album, title } => self.request_album(connection, album, title),
-            PromptAction::AddArtist { connection, artist, name } => self.add_artist(connection, artist, name),
-            PromptAction::RequestMissing(connection) => self.request_missing(connection),
+            PromptAction::RequestAll { connection, wants, fills } => self.request_all(connection, wants, fills),
             PromptAction::ImportPath => {
                 if !name.is_empty() {
                     self.run_import(vec![std::path::PathBuf::from(name.trim_matches('"'))]);
@@ -1916,8 +1897,7 @@ impl Controller {
             ui::CardKind::Genre | ui::CardKind::OutsideArtist => return,
             // The button on an album that isn't in the library asks for it.
             ui::CardKind::Request => {
-                let by = crate::requests::current().and_then(|connection| connection.offers().offered(&id)).map(|offer| offer.artist).unwrap_or_default();
-                return self.prompt_request(&id, &title, &by, "", "");
+                return self.ask_for_album_card(&id);
             }
             ui::CardKind::Mix => {
                 // Made on the spot from the app's copy of the library.

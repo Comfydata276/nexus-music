@@ -12,11 +12,9 @@ use crate::ui;
 
 mod stats;
 pub(crate) mod december;
-#[allow(dead_code)] // Until the pages are drawn from it.
 pub(crate) mod beyond;
 mod outside_search;
-use outside_search::{OutsideSearch, begin_outside, search_update};
-pub(crate) use outside_search::{carry_search_changes, same_search_slots};
+pub(crate) use outside_search::same_search_slots;
 pub(crate) use nexus_core::nexus::events::lookback::StatsData;
 pub(crate) use nexus_core::nexus::events::stats::PERIODS as STATS_PERIODS;
 
@@ -142,7 +140,8 @@ impl CardData {
     pub fn to_ui(&self) -> ui::Card {
         ui::Card {
             kind: self.kind.to_ui(),
-            requested: false,
+            offered: ui::Offered::Free,
+            part: false,
             id: self.id.as_str().into(),
             title: self.title.as_str().into(),
             subtitle: self.subtitle.as_str().into(),
@@ -274,13 +273,6 @@ pub struct PageData {
     pub lead: Vec<ShelfData>,
     /// The label of a button beside the title, if the page has something to offer.
     pub action: String,
-    /// On the Requests page: Lidarr's number for the album on each row.
-    pub request_ids: Vec<i64>,
-    /// And what the album is: its MusicBrainz id and its artist, to forget the note of it
-    /// once it's taken off the list. (Not among what the pins compare: the old code that
-    /// recorded them had no such thing.)
-    #[serde(skip)]
-    pub request_albums: Vec<(String, String)>,
     /// The number of the verified Requests connection that supplied the rows.
     #[serde(skip)]
     pub request_connection: u64,
@@ -294,13 +286,11 @@ pub struct PageData {
     /// What the page shows that isn't in the library.
     #[serde(skip)]
     pub(crate) beyond: Option<beyond::Beyond>,
-    /// Music that isn't in the library: the section's heading, songs that could be asked
-    /// for, and the shelves beneath them.
-    #[serde(skip)]
-    pub(crate) outside_search: Option<OutsideSearch>,
     /// Only on the view. Never write matched text into a page or song cache.
     #[serde(skip)]
     pub(crate) lyric_matches: std::collections::HashMap<String, String>,
+    /// Music that isn't in the library: the section's heading, songs that could be asked
+    /// for, and the shelves beneath them.
     pub offers_title: String,
     pub offers_note: String,
     /// What's beyond the library couldn't all be looked up (core's `Outside.failed`): the
@@ -399,10 +389,9 @@ pub fn load_with_downloads(client: &Client, route: &Route, downloads: &[Song]) -
 /// `wanted` says whether a search is still wanted (`search_wanted`); other pages ignore it.
 pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
     match route {
-        Route::Search(query) if !query.is_empty() => search_extras(query, page, publish, wanted),
+        Route::Search(query) if !query.is_empty() => search_extras(query, page, wanted),
         Route::Album(id) => album_extras(client, id, page),
         Route::Artist(id) => artist_extras(client, id, page, publish),
-        Route::OutsideArtist(id) => outside_artist_extras(id, page),
         Route::Playlist(_) => playlist_extras(client, page),
         _ => None,
     }
@@ -513,7 +502,7 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
                 }
             }
         }
-        outside_search::reserve(&mut page, 0);
+        outside_search::narrow(&mut page, 0);
         return page;
     }
     // Every card of the kind chosen, on as many rows as they need.
@@ -531,8 +520,8 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
         page.songs.clear();
         page.offers.clear();
     }
-    outside_search::reserve(&mut page, filter);
-    if page.outside_search.is_some() {
+    outside_search::narrow(&mut page, filter);
+    if page.beyond.is_some() {
         return page;
     }
     let outside = !page.offers.is_empty() || !page.tail.is_empty();
@@ -550,327 +539,66 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
     page
 }
 
-/// Update the search rows that represent an album whose request just changed.
-pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, subtitle: Option<&str>) -> Option<String> {
-    if let Some(state) = &mut page.outside_search {
-        state.changed(album, requested);
-    }
-    for offer in page.offers.iter_mut().filter(|offer| offer.album == album) {
-        offer.requested = requested;
-    }
-    // A recording can supply an album that Lidarr never offered. Use
-    // the same first matching song that supplied that card in core.
-    let subtitle = subtitle.map(str::to_owned).or_else(|| {
-        let song = page.offers.iter().find(|song| song.album == album)?;
-        Some(request_subtitle(&song.artist_name, &song.year, requested))
-    });
-    if let Some(label) = &subtitle {
-        for old in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards)
-            .filter(|old| old.kind == Kind::Request && old.id == album)
-        {
-            old.subtitle.clone_from(label);
-        }
-    }
-    subtitle
-}
-
-/// A song that could be asked for, as a row on a page.
-fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferData {
-    // An album or EP by its name; a single is named after the song, so it's just called
-    // what it is.
-    let on = match song.kind.as_str() {
-        "Single" => "Single".to_string(),
-        "EP" => format!("{} (EP)", song.album_title),
-        _ => song.album_title.clone(),
-    };
-    OfferData {
-        album: song.album.clone(),
-        album_title: song.album_title.clone(),
-        title: song.title.clone(),
-        artist: song.artist.clone(),
-        artist_id: song.artist_id.clone(),
-        artist_name: song.artist_name.clone(),
-        year: song.year.clone(),
-        about: if song.year.is_empty() { on } else { format!("{on} • {}", song.year) },
-        kind: song.kind.clone(),
-        cover: crate::musicbrainz::cover(&song.album),
-        seconds: song.seconds,
-        requested,
-        song: String::new(),
-    }
-}
-
-/// What's been found beyond the library so far, put onto a copy of the search page.
-fn with_outside(page: &PageData, found: &nexus_core::requests::Outside) -> PageData {
-    let mut page = page.clone();
-    if !(found.songs.is_empty() && found.artists.is_empty() && found.albums.is_empty()) {
-        page.empty.clear();
-    }
-    page.offers_title = "Not in your library".into();
-    page.offers_note = found.note.clone();
-    page.offers_retry = found.failed;
-    page.offers = found.songs.iter().map(|(song, requested)| offer_data(song, *requested)).collect();
-    page.tail.clear();
-    if !found.artists.is_empty() {
-        page.tail.push(ShelfData { title: "Artists".into(), route: String::new(), wrap: false, cards: found.artists.iter().map(outside_artist_card).collect() });
-    }
-    if !found.albums.is_empty() {
-        page.tail.push(ShelfData { title: "Albums".into(), route: String::new(), wrap: false, cards: found.albums.iter().map(request_card).collect() });
-    }
-    page
-}
-
-/// The services the requests pages ask, as the app has them.
-fn services(lidarr: &dyn nexus_core::lidarr::RequestLidarr) -> nexus_core::requests::Services<'_> {
-    nexus_core::requests::Services { lidarr, musicbrainz: crate::musicbrainz::service(), listenbrainz: crate::listenbrainz::service() }
-}
-
-/// The library as the requests pages ask it, as it is when they ask: the window's index, or
-/// nothing before it's in.
-fn library() -> std::sync::Arc<dyn nexus_core::requests::Library> {
-    match crate::search::current() {
-        Some(index) => index,
-        None => std::sync::Arc::new(nexus_core::requests::Snapshot::default()),
-    }
-}
-
-/// The submitted query owns one request history read. Leave local results
-/// alone when Requests is unavailable or the account has changed.
-fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
-    let connection = crate::requests::current()?.for_search(wanted.clone());
-    // The original direct-Lidarr fixtures pin the old entry point and wire order.
-    #[cfg(test)]
-    if matches!(connection, crate::requests::Connection::Fixture(_)) {
-        let found = nexus_core::requests::search(
-            services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, &|| connection.asked(), query,
-            &mut |stage| publish(with_outside(page, &stage)),
-        ).ok()?;
-        return Some(with_outside(page, &found));
-    }
-    if page.outside_search.is_none() || connection.server()?.2 != page.request_connection {
-        return None;
-    }
-    let live: crate::requests::Wanted = {
-        let selected = connection.clone();
-        let wanted = wanted.clone();
-        std::sync::Arc::new(move || wanted() && selected.still_selected())
-    };
-    let found = nexus_core::requests::search_progressive(
-        services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, &|| connection.asked_once(), live.clone(), query,
-        &mut |stage| {
-            if live() {
-                publish(search_update(page, &stage, false));
-            }
-        },
-    ).ok().filter(|_| live())?;
-    let mut page = search_update(page, &found, true);
-    // A lasting refusal is said for what it is, with nothing to try again; switched off or
-    // Lidarr not set up goes where the Requests page sends it.
-    use nexus_core::nexus::requests::Refusal;
-    match connection.last_refusal().filter(|_| found.outside.failed) {
-        Some(Refusal::SwitchedOff | Refusal::LidarrNotSetUp) => {
-            if let Some((context, ..)) = connection.server() {
-                crate::requests::switched_off(context);
-            }
-            return None;
-        }
-        Some(reason @ (Refusal::LidarrNoProfiles | Refusal::LidarrSinglesProfileNoNumber | Refusal::LidarrSoundtracksProfileNoNumber
-            | Refusal::LidarrBehindSignIn | Refusal::LidarrSignInRejected | Refusal::LidarrKeyRefused | Refusal::LidarrUnrecognized
-            | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain)) => {
-            page.offers_note = reason.app_sentence().into_owned();
-            page.offers_retry = false;
-        }
-        _ => {}
-    }
-    Some(page)
-}
-
-fn outside_artist_card(artist: &nexus_core::lidarr::ArtistOffer) -> CardData {
-    CardData {
-        kind: Kind::OutsideArtist,
-        id: artist.id.clone(),
-        title: artist.name.clone(),
-        subtitle: if artist.about.is_empty() { "Artist".into() } else { artist.about.clone() },
-        cover: artist.cover.clone(),
-    }
-}
-
 pub(crate) fn requests_off(title: &str) -> PageData {
     PageData { title: title.into(), empty: crate::requests::status_text().into(), ..Default::default() }
 }
 
-/// An artist as the wider world knows them: every studio album they've made, with the ones
-/// in the library opening as usual and the rest there to be asked for (see
-/// `nexus_core::requests::artist`).
+/// The call this page is made from, or the page that says why there is none.
+fn asking(label: &str) -> Result<(crate::requests::Connection, crate::asks::Client<'static>), PageData> {
+    let connection = crate::requests::current().ok_or_else(|| requests_off(label))?;
+    Ok((connection, crate::asks::Client::new(connection.context)))
+}
+
+fn no_answer(label: &str, trouble: crate::asks::Trouble) -> PageData {
+    PageData { label: label.into(), cover_round: label == "Artist", empty: trouble.sentence().into(), local: true, ..Default::default() }
+}
+
+/// An artist as the wider world knows them (`beyond::artist`).
 fn outside_artist(id: &str) -> PageData {
-    let Some(connection) = crate::requests::current() else { return requests_off("Artist") };
-    // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-    let Ok(found) = nexus_core::requests::artist(services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, id) else {
-        return PageData { label: "Artist".into(), cover_round: true, ..Default::default() };
-    };
-    if found.failed {
-        return PageData { label: "Artist".into(), title: found.name, cover_round: true, empty: found.empty, local: connection.server().is_some(), ..Default::default() };
-    }
-    let card = |release: &nexus_core::requests::Release| -> CardData {
-        match &release.library {
-            Some(mine) => CardData { kind: Kind::Album, id: mine.id.clone(), title: mine.title.clone(), subtitle: release.caption.clone(), cover: mine.cover.clone() },
-            None => CardData { subtitle: release.caption.clone(), ..request_card(&release.offer) },
-        }
-    };
-    let cards: Vec<CardData> = found.albums.iter().map(card).collect();
-    let smaller: Vec<CardData> = found.smaller.iter().map(card).collect();
-    PageData {
-        label: "Artist".into(),
-        title: found.name,
-        meta: found.about,
-        cover: found.cover,
-        cover_round: true,
-        action: if found.open > 0 { "Add artist".into() } else { String::new() },
-        empty: found.empty,
-        // Beneath the songs they're most played for, which arrive after (see
-        // `outside_artist_extras`); that's where the page puts `tail`.
-        tail: [("Albums", cards), ("Singles and EPs", smaller)]
-            .into_iter()
-            .filter(|(_, cards)| !cards.is_empty())
-            .map(|(title, cards)| ShelfData { title: title.into(), route: String::new(), wrap: true, cards })
-            .collect(),
-        artist_id: id.to_string(),
-        local: connection.server().is_some(),
-        ..Default::default()
+    let (connection, client) = match asking("Artist") { Ok(asking) => asking, Err(page) => return page };
+    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Artist", crate::asks::Trouble::NoAnswer) };
+    match client.artist(id) {
+        Ok((artist, albums)) => beyond::artist(connection.number, &artist, albums, crate::search::current().as_deref()),
+        Err(trouble) => no_answer("Artist", trouble),
     }
 }
 
-/// The songs an artist is most played for, for the top of their page. Found after the page
-/// itself, since it takes a few more questions.
-fn outside_artist_extras(id: &str, page: &PageData) -> Option<PageData> {
+/// An album that isn't in the library, or not all of it (`beyond::album`).
+fn outside_album(id: &str) -> PageData {
+    let (connection, client) = match asking("Album") { Ok(asking) => asking, Err(page) => return page };
+    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Album", crate::asks::Trouble::NoAnswer) };
+    match client.album(id) {
+        Ok((album, songs)) => beyond::album(connection.number, album, &songs, crate::search::current().as_deref()),
+        Err(trouble) => no_answer("Album", trouble),
+    }
+}
+
+/// What there is beyond the library for the words of a search, in one answer.
+fn search_extras(query: &str, page: &PageData, wanted: &crate::requests::Wanted) -> Option<PageData> {
     let connection = crate::requests::current()?;
-    if page.title.is_empty() || !page.offers.is_empty() {
+    if page.beyond.is_none() || page.request_connection != connection.number {
         return None;
     }
-    let popular = nexus_core::requests::artist_popular(
-        services(connection.lidarr()),
-        &library,
-        connection.offers(),
-        &crate::requests::singles,
-        &|| connection.asked(),
-        id,
-        &page.title,
-    )
-    .ok()??;
-    let mut page = page.clone();
-    page.local |= connection.server().is_some();
-    page.offers_heading = popular.heading;
-    page.offers = popular.songs.iter().map(|(song, requested)| offer_data(song, *requested)).collect();
-    Some(page)
-}
-
-/// An album that isn't in the library: what's on it, and a button to ask for it (see
-/// `nexus_core::requests::album`).
-fn outside_album(id: &str) -> PageData {
-    let Some(connection) = crate::requests::current() else { return requests_off("Album") };
-    // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-    let found = match nexus_core::requests::album(services(connection.lidarr()), connection.offers(), id) {
-        Ok(nexus_core::requests::AlbumPage::Found(found)) => found,
-        Ok(nexus_core::requests::AlbumPage::Unavailable(reason)) => return PageData { label: "Album".into(), empty: reason, ..Default::default() },
-        Err(_) => return PageData { label: "Album".into(), ..Default::default() },
+    let live: crate::requests::Wanted = {
+        let wanted = wanted.clone();
+        std::sync::Arc::new(move || wanted() && connection.still_selected())
     };
-    let offer = found.offer;
-    let discs = found.tracks.iter().map(|track| track.disc).max().unwrap_or(1);
-    PageData {
-        label: offer.kind().into(),
-        title: offer.title.clone(),
-        subtitle: offer.artist.clone(),
-        subtitle_route: if offer.artist_id.is_empty() { String::new() } else { format!("outside-artist:{}", offer.artist_id) },
-        meta: found.about,
-        cover: found.cover,
-        action: found.action,
-        songs: found
-            .tracks
-            .into_iter()
-            .map(|track| Song {
-                title: track.title,
-                artist: offer.artist.clone(),
-                track: track.number,
-                disc_number: track.disc,
-                duration: track.seconds,
-                ..Default::default()
-            })
-            .collect(),
-        show_number: true,
-        album_numbers: true,
-        disc_sections: discs > 1,
-        empty: found.tracks_failed,
-        artist_id: offer.artist_id,
-        local: connection.server().is_some(),
-        ..Default::default()
+    let words = nexus_core::nexus::asks::Words::new(query)?;
+    let found = crate::asks::Client::for_search(connection.context, live.clone()).find(words, nexus_core::nexus::asks::Kinds::All);
+    if !live() {
+        return None;
     }
-}
-
-fn request_subtitle(artist: &str, year: &str, requested: bool) -> String {
-    match (requested, year.is_empty()) {
-        (true, _) => format!("{artist} • Requested"),
-        (false, true) => artist.to_owned(),
-        (false, false) => format!("{artist} • {year}"),
+    use nexus_core::nexus::asks::Refusal;
+    if let Err(crate::asks::Trouble::Refused(Refusal::SwitchedOff | Refusal::NotSetUp)) = found {
+        crate::requests::switched_off(connection.context);
+        return None;
     }
-}
-
-pub fn request_card(offer: &nexus_core::offer::Offer) -> CardData {
-    CardData {
-        kind: Kind::Request,
-        id: offer.album.clone(),
-        title: offer.title.clone(),
-        subtitle: request_subtitle(&offer.artist, &offer.year, offer.requested),
-        cover: offer.cover.clone(),
-    }
+    Some(beyond::searched(page, connection.number, found, crate::search::current().as_deref()))
 }
 
 /// Queue and import progress can be drawn before the access check returns.
 pub(crate) fn opening_requests() -> PageData {
     PageData { title: "Requests".into(), request_page: true, local: true, empty: "Checking requests…".into(), ..Default::default() }
-}
-
-/// The Requests page with nothing but words.
-pub(crate) fn asked_for_words(connection: u64, words: &str) -> PageData {
-    PageData { request_connection: connection, empty: words.into(), ..opening_requests() }
-}
-
-/// The Requests page as it is known now (`None`: it is not ready to be drawn). The history,
-/// and what was last known of the rest, is shown while the first answer about what is still to
-/// arrive is waited for. Only that answer gives a right to remove.
-pub(crate) fn asked_for_page(connection: u64, known: &nexus_core::requests::AskedFor) -> Option<PageData> {
-    use nexus_core::requests::AskedRow;
-    if !known.ready() {
-        return None;
-    }
-    let mut page = asked_for_words(connection, known.words());
-    let arrived = known.arrived().map(|row| CardData {
-        kind: Kind::Album,
-        id: row.library_album.clone(),
-        title: row.title.clone(),
-        subtitle: row.artist.clone(),
-        cover: row.cover.clone(),
-    }).collect::<Vec<_>>();
-    if !arrived.is_empty() {
-        page.lead.push(ShelfData { title: "Arrived".into(), cards: arrived, wrap: true, ..Default::default() });
-    }
-    for row in known.rows() {
-        let (id, album, title, artist, state) = match row {
-            AskedRow::Asked(row) => (0, row.album, row.title, row.artist, "Asked".to_string()),
-            AskedRow::Coming(row) => {
-                let state = row.progress.map_or_else(|| "Being looked for".to_string(), |percent| format!("Downloading, {percent}%"));
-                (if known.checking() { 0 } else { crate::requests::removal_id(&row) }, row.album.into(), row.title, row.artist, state)
-            }
-        };
-        page.songs.push(Song { title, artist: format!("{artist} • {state}"), ..Default::default() });
-        page.request_ids.push(id);
-        page.request_albums.push((album, artist));
-    }
-    if !page.songs.is_empty() {
-        page.tracks_title = if known.checking() { "Asked for · Checking progress…" } else { "Asked for" }.into();
-    } else if page.lead.is_empty() && page.empty.is_empty() {
-        page.empty = nexus_core::nexus::requests::APP_EMPTY.into();
-    }
-    Some(page)
 }
 
 /// The page for one of the "Made for you" mixes.
@@ -1046,10 +774,8 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
         context: format!("“{query}”"),
         ..Default::default()
     };
-    if let Some(connection) = crate::requests::current()
-        && let Some((_, _, number)) = connection.server()
-    {
-        begin_outside(&mut page, number);
+    if let Some(connection) = crate::requests::current() {
+        beyond::looking(&mut page, connection.number);
     }
     Ok(page)
 }
@@ -1480,76 +1206,15 @@ pub(crate) fn with_library_albums(page: &PageData, now: PageData) -> PageData {
 /// Popular songs, biography and (with requests on) missing albums. The server gets popular
 /// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
 /// on screen long before.
-/// The studio albums by an artist that the library doesn't have, as a shelf to ask for them
-/// from. `mbid` is MusicBrainz's name for the artist if the server knows it; otherwise Lidarr
-/// is asked who goes by `name`.
-fn missing_albums(name: &str, mbid: &str, page: &PageData) -> Option<ShelfData> {
-    let connection = crate::requests::current()?;
-    let lidarr = connection.lidarr();
-    let artist = if mbid.is_empty() {
-        let found = lidarr.find_artists(name).ok()?;
-        let mut same = found.into_iter().filter(|artist| crate::musicbrainz::same_words(&artist.name, name));
-        // Of several by that name, the one of some note.
-        let first = same.next()?;
-        if first.cover.is_empty() { same.find(|artist| !artist.cover.is_empty()).unwrap_or(first) } else { first }
-    } else {
-        nexus_core::lidarr::ArtistOffer { id: mbid.to_string(), name: name.to_string(), ..Default::default() }
-    };
-    connection.offers().remember_artists(std::slice::from_ref(&artist));
-    let albums: Vec<(nexus_core::offer::Offer, bool)> = match lidarr.known_artist(&artist.id).ok().flatten() {
-        Some((number, known)) => lidarr.albums_of(number, &known).ok()?,
-        None => crate::musicbrainz::artist_albums(&artist.id).ok()?.1.into_iter().map(|album| (album, false)).collect(),
-    };
-    // What the page already lists is what the library has.
-    let missing: Vec<nexus_core::offer::Offer> = albums
-        .into_iter()
-        .filter(|(offer, arrived)| !arrived && !page.has_artist_album(&offer.title))
-        .map(|(offer, _)| offer)
-        .collect();
-    if missing.is_empty() {
-        return None;
-    }
-    connection.offers().remember(&missing);
-    Some(ShelfData {
-        title: "Not in your library".into(),
-        route: format!("outside-artist:{}", artist.id),
-        wrap: false,
-        cards: missing
-            .iter()
-            .map(|offer| CardData {
-                subtitle: match (offer.year.is_empty(), offer.requested) {
-                    (true, true) => "Requested".into(),
-                    (true, false) => "Album".into(),
-                    (false, true) => format!("{} • Requested", offer.year),
-                    (false, false) => offer.year.clone(),
-                },
-                ..request_card(offer)
-            })
-            .collect(),
-    })
-}
-
-/// The songs by an artist that the library has, most played in the world first.
-fn library_top(name: &str, mbid: &str) -> Vec<Song> {
-    let Some(index) = crate::search::current() else { return Vec::new() };
-    let Ok((_, releases)) = crate::musicbrainz::artist_releases(mbid, crate::requests::singles()) else { return Vec::new() };
-    // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-    let top = nexus_core::requests::top_of(crate::musicbrainz::service(), crate::listenbrainz::service(), mbid, &releases).unwrap_or_default();
-    let theirs: Vec<&Song> = index.library.songs.iter().filter(|song| plain(song.artist_label()) == plain(name)).collect();
-    let mut songs: Vec<Song> = Vec::new();
-    for wanted in &top {
-        let title = plain(crate::musicbrainz::base(&wanted.title));
-        if songs.iter().any(|song| plain(crate::musicbrainz::base(&song.title)) == title) {
-            continue;
-        }
-        if let Some(song) = theirs.iter().find(|song| plain(crate::musicbrainz::base(&song.title)) == title) {
-            songs.push((*song).clone());
-            if songs.len() == 5 {
-                break;
-            }
-        }
-    }
-    songs
+/// The albums by an artist that the library doesn't have, or not all of, as a shelf to ask for
+/// them from. `mbid` is MusicBrainz's name for the artist, by the server or by the artist's id;
+/// without one nobody can say whose albums they would be.
+fn missing_albums(id: &str, mbid: &str, page: &mut PageData) {
+    let Some(connection) = crate::requests::current() else { return };
+    let Some(artist_id) = [mbid, id.strip_prefix("artist:mbid:").unwrap_or_default()].into_iter().find_map(nexus_core::nexus::asks::Mbid::new) else { return };
+    let Ok((artist, albums)) = crate::asks::Client::new(connection.context).artist(artist_id) else { return };
+    let listed = page.clone();
+    beyond::shelf(page, connection.number, &artist, albums, crate::search::current().as_deref(), |title| listed.has_artist_album(title));
 }
 
 fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
@@ -1569,9 +1234,6 @@ fn artist_extras_with(
         (info.join().unwrap_or_default(), top.join().unwrap_or_default())
     });
     let about = plain_text(&info.biography);
-    // The server can only say what's popular if it has somewhere to ask. With requests
-    // switched on there's ListenBrainz, whose list is matched to the songs that are here.
-    let top = if top.is_empty() && asking && !info.music_brainz_id.is_empty() { library_top(&name, &info.music_brainz_id) } else { top };
     let tracks_title = if top.is_empty() { "Songs" } else { "Popular" };
     let tracks_route = format!("artist-songs:{id}");
     if top.is_empty() && about.is_empty() && !asking
@@ -1603,7 +1265,7 @@ fn artist_extras_with(
     // With requests switched on: what they've made that isn't here, which takes a moment
     // longer to find, so the rest is shown meanwhile.
     publish(page.clone());
-    page.shelves.extend(missing_albums(&name, &info.music_brainz_id, &page));
+    missing_albums(id, &info.music_brainz_id, &mut page);
     Some(page)
 }
 

@@ -22,7 +22,7 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
-mod asked_for;
+mod asking;
 mod habits;
 mod december;
 pub(crate) mod lyric_search;
@@ -553,6 +553,9 @@ const FRESH_FOR: Duration = Duration::from_secs(30);
 const MEMORY_PAGES: usize = 300;
 /// Cached pages bigger than this aren't written to disk.
 const DISK_PAGE_LIMIT: usize = 3 * 1024 * 1024;
+/// A search beyond the library that has no answer by then says so. (Its call goes on being
+/// asked for 12 s while the server is busy, and may take some seconds itself.)
+const SEARCH_WAIT: Duration = Duration::from_secs(20);
 
 #[cfg(any(windows, test))]
 #[derive(Clone, PartialEq, Eq)]
@@ -574,10 +577,8 @@ pub struct Controller {
     pub ui: ui::MainWindow,
     pub paths: Paths,
     pub api_pool: Pool,
-    /// For asking Lidarr to fetch things. One of those can take minutes, and mustn't hold
-    /// up loading pages.
+    /// For what a person asks for and takes back: a press never waits for a page to load.
     requests_pool: Pool,
-    submissions: RefCell<crate::requests::queue::Submissions>,
     /// For changes to playlists, one at a time and in the order they were made, so a later
     /// change is always applied to what an earlier one left.
     playlist_pool: Pool,
@@ -724,21 +725,14 @@ pub struct Controller {
     import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
     /// The copy of the library and the artist whose page could not be brought up to it (C98).
     arrived_in_vain: RefCell<Option<(u64, String)>>,
-    /// What the Requests page knows and is reading (C98).
-    asked_for: RefCell<nexus_core::requests::AskedFor>,
-    /// Where the person is in its rows (C99).
-    asked_place: RefCell<nexus_core::requests::Place>,
-    /// S19j: the history as the server gave it at the last read that was taken (its connection
-    /// and number), to be matched again when this PC's copy of the library comes or changes.
-    asked_read: RefCell<Option<crate::requests::HistoryRead>>,
+    /// What is known of the person's requests, and what of them is still to be told.
+    asking: asking::Asking,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
     /// Settings, Account, Device name: what is in the box and not yet kept (W-SMALL).
     device_name_typed: RefCell<Option<String>>,
     requests_check_ticks: Cell<u32>,
-    /// C83: the batch block last put on the Requests page, to say when it has been on screen.
-    batch_shown: RefCell<crate::requests::batch::View>,
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
@@ -845,7 +839,6 @@ impl Controller {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
         let (settings, startup_note) = Settings::load_checked(&paths.settings);
-        crate::requests::set_singles(settings.request_singles);
         // What writes killed part-way left beside the app's files: cleared now, once, before
         // anything is written (`config::clear_leftovers`). An account's own are cleared when
         // it is entered, before anything of it is written (`load_account`).
@@ -867,7 +860,6 @@ impl Controller {
             covers: Covers::new(paths.covers.clone()),
             api_pool: Pool::new("api", 4, false),
             requests_pool: Pool::new("requests", 2, false),
-            submissions: RefCell::default(),
             playlist_pool: Pool::new("playlists", 1, false),
             undo: RefCell::default(),
             quick_pool: Pool::new("quick", 1, true),
@@ -952,14 +944,11 @@ impl Controller {
             import_missing: RefCell::default(),
             import_fills: RefCell::default(),
             arrived_in_vain: Default::default(),
-            asked_for: Default::default(),
-            asked_place: Default::default(),
-            asked_read: Default::default(),
+            asking: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             device_name_typed: RefCell::new(None),
             requests_check_ticks: Cell::new(0),
-            batch_shown: RefCell::default(),
             search_whole: RefCell::new(None),
             lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
@@ -1182,6 +1171,7 @@ impl Controller {
     /// `shown_for`: None for a toast that stays until it is acted on (a kept link notice).
     fn show_toast(&self, text: SharedString, action: &str, shown_for: Option<Duration>, wrap: bool) {
         self.drop_queue_undo();
+        self.asking.forget_note();
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
         let was_link_outcome = toast.get_link_outcome();
@@ -1888,7 +1878,7 @@ impl Controller {
             self.requests_was_visible.set(true);
             self.requests_ticks.set(0);
             crate::requests::refresh();
-            crate::requests::queue::WORKER.wake();
+            self.look_when_due();
         }
         // Coming back to the app: see what's happened on other devices meanwhile.
         self.look_elsewhere();
@@ -2501,9 +2491,7 @@ impl Controller {
 
     pub(crate) fn requests_source_changed(self: &Rc<Self>, changed: bool) {
         let connection = crate::requests::current();
-        crate::requests::queue::WORKER.set_scope(connection.as_ref().and_then(|c| c.server().map(|(ctx, _, _)| ctx)), changed && self.requests_window_visible());
-        self.apply_queue_ui();
-        self.remember_requests(connection.is_some(), crate::requests::account_status() == crate::requests::wire::APP_DISABLED);
+        self.remember_requests(connection.is_some(), crate::requests::account_status() == crate::requests::APP_DISABLED);
         let kept = self.requests_kept();
         let app = self.ui.global::<ui::App>();
         app.set_requests(connection.is_some() || kept);
@@ -2513,38 +2501,25 @@ impl Controller {
                 self.invalidate(key);
             }
         }
-        crate::requests::batch::set_scope(connection.as_ref().and_then(|c| c.server().map(|(ctx, _, _)| ctx)), self.requests_folder());
+        if changed {
+            self.asking_changed();
+        }
         if connection.is_none() && self.current_route() == Some(Route::Requests) && !kept {
             return self.leave_requests();
         }
-        self.server_batch_changed();
         if changed && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
             self.show(route, scroll, true, None);
         }
-        self.reload_requests();
-    }
-
-    fn apply_queue_ui(&self) {
-        let (proj, err) = crate::requests::queue::WORKER.snapshot(crate::requests::queue::current_scope());
-        let rows = |list: Vec<crate::requests::wire::QueueRow>| ModelRc::new(VecModel::from(
-            list.into_iter().map(|r| ui::RequestQueueRow { title: r.title.into(), detail: r.detail.into() }).collect::<Vec<_>>()
-        ));
-        let view = self.ui.global::<ui::View>();
-        self.show_submissions(self.current_route().as_ref());
-        view.set_queue_rows(rows(proj.in_progress));
-        view.set_failed_queue_rows(rows(proj.failed));
-        view.set_queue_error(err.unwrap_or_default().into());
-        self.ui.global::<ui::App>().set_requests_status(proj.sidebar.into());
-    }
-    pub(crate) fn queue_changed(
-        self: &Rc<Self>, scope: Option<crate::app_nexus_calls::Context>, live_changed: bool, recovered: bool,
-    ) {
-        let cur = crate::requests::queue::current_scope();
-        if !crate::requests::queue::same_scope(cur, scope) { return; }
-        self.apply_queue_ui();
-        if live_changed && cur.is_some() { self.reload_requests(); }
-        if recovered && cur.is_some() { crate::requests::refresh(); }
+        if self.current_route() == Some(Route::Requests) {
+            if connection.is_some() {
+                self.draw_requests();
+            } else {
+                // Its words say why there is no list.
+                let scroll = self.ui.global::<ui::View>().get_scroll_y();
+                self.show(Route::Requests, scroll, true, None);
+            }
+        }
     }
 
     fn leave_requests(self: &Rc<Self>) {
@@ -2561,164 +2536,12 @@ impl Controller {
         if !self.requests_window_visible() {
             return;
         }
-        let note = if crate::requests::account_status() == crate::requests::wire::APP_DISABLED {
-            crate::requests::wire::APP_REVOKED
+        let note = if crate::requests::account_status() == crate::requests::APP_DISABLED {
+            crate::requests::APP_REVOKED
         } else {
             crate::requests::status_text()
         };
         self.show_toast(note.into(), "", Some(Duration::from_secs(8)), true);
-    }
-
-    pub(crate) fn server_batch_changed(&self) {
-        let view = self.ui.global::<ui::View>();
-        let batch = crate::requests::current()
-            .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
-            .unwrap_or_default();
-        batch.update(&view, &self.batch_shown.borrow());
-        *self.batch_shown.borrow_mut() = batch;
-        self.apply_queue_ui();
-    }
-
-    pub(crate) fn batch_error(self: &Rc<Self>, scope: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
-        if crate::requests::queue::same_scope(crate::requests::queue::current_scope(), Some(scope)) {
-            self.request_error(scope, reason);
-        }
-    }
-
-    fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
-        use crate::requests::wire::{Refusal, RequestError};
-        if reason == RequestError::Refused(Refusal::SwitchedOff) {
-            crate::requests::switched_off(context);
-        }
-        self.toast(reason.to_string());
-    }
-
-    /// Asks whether to request an album that isn't in the library. `song` is the song that
-    /// led here, if it was one: the album is what gets fetched, and that's said.
-    pub fn prompt_request(self: &Rc<Self>, album: &str, title: &str, by: &str, song: &str, kind: &str) {
-        if !self.page.borrow().can_request(album) {
-            return;
-        }
-        let Some(connection) = crate::requests::current() else { return };
-        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
-        if let Some((_, _, number)) = connection.server()
-            && let Some(id) = MusicBrainzId::new(album)
-            && self.submissions.borrow().pending(number, &Change::Request { offer: OfferName(id) })
-        {
-            return self.toast(nexus_core::requests::asking_for(title));
-        }
-        let (heading, text) = match nexus_core::requests::asking(connection.offers(), album, title, by, song, kind) {
-            nexus_core::requests::Asking::Already(said) => return self.toast(format!("{said} See Requests in the sidebar.")),
-            nexus_core::requests::Asking::Ask { heading, text } => (heading, text),
-        };
-        *self.prompt.borrow_mut() =
-            Some(crate::actions::PromptAction::RequestAlbum { connection, album: album.to_string(), title: title.to_string() });
-        self.open_prompt(&heading, &text, "Request", None, false);
-    }
-
-    /// Reloads the page on screen if it shows music that isn't in the library, after what's
-    /// been asked for has changed.
-    fn refresh_outside(self: &Rc<Self>) {
-        self.invalidate("search:");
-        self.invalidate("requests");
-        self.invalidate("outside-");
-        if let Some(route @ (Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_))) = self.current_route() {
-            let scroll = self.ui.global::<ui::View>().get_scroll_y();
-            self.show(route, scroll, true, None);
-        }
-    }
-
-    fn album_request_changed(self: &Rc<Self>, offers: &nexus_core::lidarr::Offers, album: &str, requested: bool) {
-        offers.mark(album, requested);
-        if !matches!(self.current_route(), Some(Route::Search(_))) {
-            self.refresh_outside();
-            return;
-        }
-
-        self.invalidate("search:");
-        self.invalidate("outside-");
-        let mut subtitle = offers.offered(album).as_ref().map(|o| pages::request_card(o).subtitle);
-        if let Some(whole) = self.search_whole.borrow_mut().as_mut() {
-            subtitle = pages::mark_search_album(whole, album, requested, subtitle.as_deref());
-        }
-        let subtitle = pages::mark_search_album(&mut self.page.borrow_mut(), album, requested, subtitle.as_deref());
-
-        let view = self.ui.global::<ui::View>();
-        let rows = view.get_offers();
-        for (index, mut row) in rows.iter().enumerate() {
-            if row.album == album && row.requested != requested {
-                row.requested = requested;
-                rows.set_row_data(index, row);
-            }
-        }
-        if let Some(subtitle) = subtitle {
-            for shelf in view.get_tail().iter() {
-                for (index, mut row) in shelf.cards.iter().enumerate() {
-                    if row.kind == ui::CardKind::Request && row.id == album {
-                        row.subtitle = subtitle.as_str().into();
-                        row.requested = requested;
-                        shelf.cards.set_row_data(index, row);
-                    }
-                }
-            }
-        }
-    }
-
-    fn show_submissions(&self, route: Option<&Route>) {
-        let view = self.ui.global::<ui::View>();
-        let messages = match route {
-            Some(Route::Requests | Route::Search(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_)) =>
-                crate::requests::queue::WORKER.messages(&self.submissions.borrow(), route == Some(&Route::Requests)),
-            _ => Vec::new(),
-        };
-        if !messages.is_empty() || view.get_sending_requests().row_count() != 0 {
-            view.set_sending_requests(ModelRc::new(VecModel::from(messages)));
-        }
-    }
-
-    fn send_hand(
-        self: &Rc<Self>, connection: crate::requests::Connection, change: crate::requests::wire::Change, words: String,
-        success: impl FnOnce(&Rc<Self>, &crate::requests::Connection) + Send + 'static,
-    ) {
-        if !connection.still_selected() { return; }
-        let Some((context, client, number)) = connection.server() else { return };
-        let client = client.clone();
-        self.toast(words.clone());
-        if !self.submissions.borrow_mut().start(number, &change, words) { return; }
-        self.apply_queue_ui();
-        let check = connection.clone();
-        let sent = change.clone();
-        slint::Timer::single_shot(Duration::from_millis(600), move || {
-            if check.still_selected() && with(|ctl| ctl.requests_window_visible() && ctl.submissions.borrow().pending(number, &sent)).unwrap_or(false) {
-                crate::requests::queue::WORKER.wake();
-            }
-        });
-        self.requests_pool.spawn(move || {
-            let finish = crate::requests::queue::Submissions::send(number, change, crate::app_nexus_calls::new_id(),
-                move |request, change| client.change(request, change));
-            post(move |ctl| {
-                let result = finish(&mut ctl.submissions.borrow_mut());
-                if !connection.still_selected() { return; }
-                ctl.apply_queue_ui();
-                if ctl.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
-                match result {
-                    Ok(_) => {
-                        success(ctl, &connection);
-                        ctl.reload_requests();
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
-                }
-            });
-        });
-    }
-
-    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
-        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
-        let Some(release) = MusicBrainzId::new(&album) else { return; };
-        self.send_hand(connection, Change::Request { offer: OfferName(release) }, nexus_core::requests::asking_for(&title), move |ctl, connection| {
-            ctl.album_request_changed(connection.offers(), &album, true);
-            ctl.toast(nexus_core::requests::asked_sentence(&title));
-        });
     }
 
     /// Plays a song that's suggested for the playlist on screen, by itself.
@@ -2748,200 +2571,6 @@ impl Controller {
         self.add_to_playlist(playlist, vec![found]);
     }
 
-    /// Asks whether to follow the artist whose page this is.
-    fn prompt_add_artist(self: &Rc<Self>, artist: String) {
-        let (name, albums) = {
-            let page = self.page.borrow();
-            let open = page
-                .shelves
-                .iter()
-                .chain(&page.tail)
-                .filter(|shelf| shelf.title == "Albums")
-                .flat_map(|shelf| &shelf.cards)
-                .filter(|card| card.kind == Kind::Request && !card.subtitle.ends_with("Requested") && !card.subtitle.ends_with("Arrived"))
-                .count();
-            (page.title.clone(), open)
-        };
-        if name.is_empty() || albums == 0 {
-            return;
-        }
-        let Some(connection) = crate::requests::current() else { return };
-        use crate::requests::wire::{Change, MusicBrainzId};
-        if let Some((_, _, number)) = connection.server()
-            && let Some(id) = MusicBrainzId::new(&artist)
-            && self.submissions.borrow().pending(number, &Change::AddArtist { artist: id })
-        {
-            return self.toast(nexus_core::requests::adding_now(&name));
-        }
-        let (heading, text) = nexus_core::requests::adding(&name, albums);
-        *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::AddArtist { connection, artist, name: name.clone() });
-        self.open_prompt(&heading, &text, "Add artist", None, false);
-    }
-
-    pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, name: String) {
-        use crate::requests::wire::{Change, MusicBrainzId};
-        let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
-        self.send_hand(connection, Change::AddArtist { artist: artist_id }, nexus_core::requests::adding_now(&name), move |ctl, _| {
-            ctl.refresh_outside();
-            ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
-        });
-    }
-
-    /// What to ask for to get the songs an import couldn't find: the album each is on, once,
-    /// with the songs wanted from it and the playlists they go into.
-    fn missing_wants(&self) -> Vec<nexus_core::bulk::Want> {
-        let name = |text: &str| crate::search::fold(text).split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut wants: Vec<nexus_core::bulk::Want> = Vec::new();
-        let mut places: HashMap<(String, String), usize> = HashMap::new();
-        // The two lists run side by side: a song, and where it goes when it arrives.
-        for (song, (_, fill)) in self.import_missing.borrow().iter().zip(self.import_fills.borrow().iter()) {
-            let Some(artist) = song.artists.first().filter(|artist| !artist.trim().is_empty()) else { continue };
-            let album = song.album.trim();
-            // A song whose album the file doesn't name is found by the song itself.
-            let key = (name(artist), if album.is_empty() { format!("\u{1}{}", name(&song.title)) } else { name(album) });
-            let at = *places.entry(key).or_insert_with(|| {
-                wants.push(nexus_core::bulk::Want { artist: artist.clone(), album: album.to_string(), ..Default::default() });
-                wants.len() - 1
-            });
-            if !wants[at].songs.contains(&song.title) {
-                wants[at].songs.push(song.title.clone());
-            }
-            if !wants[at].fills.contains(fill) {
-                wants[at].fills.push(fill.clone());
-            }
-        }
-        wants
-    }
-
-    /// Offers to ask for the albums that the songs an import couldn't find are on.
-    fn prompt_request_missing(self: &Rc<Self>) {
-        let albums = self.missing_wants().len();
-        let Some(connection) = crate::requests::current().filter(|_| albums > 0) else { return };
-        let (heading, text) = crate::requests::wire::app_batch_prompt(
-            self.import_missing.borrow().len(), albums, crate::requests::singles(),
-        );
-        *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestMissing(connection));
-        self.open_prompt(&heading, &text, "Request them", None, false);
-    }
-
-    /// Asks for everything the last import didn't find. It's handed over as one batch, which
-    /// is worked through in the background and shown on the Requests page.
-    pub(crate) fn request_missing(self: &Rc<Self>, connection: crate::requests::Connection) {
-        let wants = self.missing_wants();
-        if wants.is_empty() { return; }
-        let Some((context, _, _)) = connection.server().filter(|_| connection.still_selected()) else { return };
-        self.toast(crate::requests::wire::app_batch_starting(wants.len()));
-        crate::requests::batch::submit(context, self.requests_folder(), wants, crate::requests::singles());
-        self.invalidate("requests");
-        self.navigate(Route::Requests);
-    }
-
-    /// Draws the Requests page afresh if it's the one on screen.
-    fn reload_requests(self: &Rc<Self>) {
-        self.invalidate("requests");
-        if self.current_route() == Some(Route::Requests) {
-            let scroll = self.ui.global::<ui::View>().get_scroll_y();
-            self.show(Route::Requests, scroll, true, None);
-        }
-    }
-
-    fn fill_requested_playlists(
-        self: &Rc<Self>, arrivals: Vec<crate::asked::Arrival>, news: &str, now: i64,
-        settled: impl FnOnce(&Rc<Self>) + Send + 'static,
-    ) {
-        let news = news.to_string();
-        // The songs playlists were waiting for, gathered by playlist. A playlist that was
-        // never made (none of its songs were found at the time) is made now.
-        let mut by_list: Vec<(String, String, Vec<(String, i64)>)> = Vec::new();
-        for (playlist, name, song, added) in arrivals.into_iter().flat_map(|arrival| arrival.fills) {
-            let id = if playlist.is_empty() {
-                self.playlists.borrow().iter().find(|known| known.name == name).map(|known| known.id.clone()).unwrap_or_default()
-            } else {
-                playlist
-            };
-            match by_list.iter_mut().find(|(known, known_name, _)| *known == id && *known_name == name) {
-                Some((_, _, songs)) => songs.push((song, added)),
-                None => by_list.push((id, name, vec![(song, added)])),
-            }
-        }
-        if by_list.is_empty() {
-            return;
-        }
-        self.request(
-            move |client| {
-                let mut done: Vec<(String, String, Vec<(String, i64)>)> = Vec::new();
-                for (id, name, songs) in by_list {
-                    let ids: Vec<String> = songs.iter().map(|(song, _)| song.clone()).collect();
-                    let (id, songs) = if id.is_empty() {
-                        (crate::playlists::create(client, &name, &ids)?.id, songs)
-                    } else {
-                        // Not ones the playlist has already: gained some other way in the
-                        // meantime, or put there by an earlier go at this that was cut short.
-                        let put = crate::playlists::add(client, &id, None, &ids)?;
-                        let new = songs.into_iter().filter(|(song, _)| put.contains(song)).collect();
-                        (id, new)
-                    };
-                    done.push((id, name, songs));
-                }
-                Ok(done)
-            },
-            move |ctl, result| {
-                // If a playlist couldn't be saved, these stay marked as waiting and are tried
-                // again the next time the library is looked at.
-                let Ok(done) = result else { return };
-                settled(ctl);
-                let (mut songs, mut names) = (0, Vec::new());
-                for (id, name, added) in &done {
-                    // Dated as they were on the playlist they came from, where that's known.
-                    let dated: Vec<(String, i64)> = added.iter().map(|(song, at)| (song.clone(), if *at > 0 { *at } else { now })).collect();
-                    let id = id.clone();
-                    ctl.change_added(move |added| {
-                        added.record_at(&id, &dated, false, now);
-                        false
-                    });
-                    songs += added.len();
-                    if !added.is_empty() {
-                        names.push(name.clone());
-                    }
-                }
-                ctl.share_soon();
-                ctl.invalidate("playlist:");
-                ctl.sidebar_changed();
-                if songs == 0 {
-                    return;
-                }
-                ctl.link_playlist_settled(None);
-                let added = match names.as_slice() {
-                    [one] => format!("Added {} to “{one}”.", count(songs as u32, "song")),
-                    _ => format!("Added {} to {} playlists.", count(songs as u32, "song"), names.len()),
-                };
-                ctl.toast(if news.is_empty() { added } else { format!("{news} {added}") });
-            },
-        );
-    }
-
-    /// Remove an album that was drawn as removable under the current session.
-    pub fn cancel_request(self: &Rc<Self>, connection: u64, id: i64, album: String, title: String, artist: String) {
-        let Some(active) = crate::requests::current() else { return };
-        if !active.server().is_some_and(|(_, _, number)| number == connection) { return; }
-        self.requests_pool.spawn(move || {
-            let Some((context, client, _)) = active.server() else { return };
-            let result = crate::requests::cancel(client, id, &album);
-            post(move |ctl| {
-                if !active.still_selected() { return; }
-                match result {
-                    Ok(()) => {
-                        ctl.album_request_changed(active.offers(), &album, false);
-                        crate::requests::fill::cancel(ctl.requests_folder(), context, album, title.clone(), artist);
-                        ctl.reload_requests();
-                        ctl.toast(nexus_core::requests::off_the_list(&title));
-                    }
-                    Err(reason) => ctl.request_error(context, reason),
-                }
-            });
-        });
-    }
-
     pub(crate) fn requests_window_visible(&self) -> bool {
         let window = self.ui.window();
         window.is_visible() && !window.is_minimized()
@@ -2963,11 +2592,7 @@ impl Controller {
         }
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
-        let scope = crate::requests::queue::current_scope();
-        let (has_live, has_error) = crate::requests::queue::WORKER.activity(scope);
-        if !was_visible || crate::requests::queue::should_poll(true, scope.is_some(), has_live, has_error, self.requests_pool.busy(), crate::requests::batch::active(), on_requests, ticks) {
-            crate::requests::queue::WORKER.wake();
-        }
+        self.look_when_due();
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
             self.requests_ticks.set(0);
             crate::requests::refresh();
@@ -3141,9 +2766,6 @@ impl Controller {
         }
         // Offline, the copy on disk still serves; there's just no asking for a newer one.
         let online = !self.is_offline();
-        let nexus_requests = crate::requests::current()
-            .and_then(|connection| connection.server().map(|(context, _, _)| context));
-        let requests_folder = self.requests_folder();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -3154,7 +2776,7 @@ impl Controller {
                     renewed = true;
                     // S19j: the first copy after a start; the renewal below may take a while.
                     post(|ctl| {
-                        ctl.asked_for_library();
+                        ctl.draw_requests();
                         crate::listening::candidates_changed(ctl);
                     });
                 }
@@ -3172,30 +2794,11 @@ impl Controller {
                     crate::search::set_liked(found.songs.into_iter().map(|song| song.id).collect());
                 }
             }
-            // Has anything that was asked for turned up?
-            let now = chrono::Utc::now().timestamp();
-            let arrived = crate::search::current().map(|index| {
-                if let Some(context) = nexus_requests {
-                    crate::requests::fill::arrivals(&requests_folder, context, &index, now)
-                } else {
-                    Vec::new()
-                }
-            }).unwrap_or_default();
             post(move |ctl| {
                 ctl.library_busy.set(false);
                 ctl.look_for_arrived_albums();
-                ctl.asked_for_library();
-                if arrived.is_empty() {
-                    return;
-                }
-                if let Some(context) = nexus_requests {
-                    if online && crate::app_nexus_calls::active(context) {
-                        let done = arrived.clone();
-                        ctl.fill_requested_playlists(arrived, "", now, move |_| {
-                            crate::requests::fill::settled(requests_folder, context, done, now);
-                        });
-                    }
-                }
+                // Has anything that was asked for turned up?
+                ctl.library_looked();
             });
         });
     }
@@ -3247,10 +2850,6 @@ impl Controller {
         if query.is_empty() {
             self.cancel_preview();
             return self.close_preview();
-        }
-        // A search beyond the library is likely to follow: have the connection ready for it.
-        if crate::requests::current().is_some() {
-            crate::musicbrainz::warm();
         }
         let Some(client) = self.client() else { return };
         let show = move |found: Option<crate::search::Results>| {
@@ -3754,7 +3353,7 @@ impl Controller {
         let mut cache = self.cache.borrow_mut();
         // The first paint has no worker of its own. Back must start a new
         // lookup even if an earlier visit left a completed copy in memory.
-        if data.outside_search.as_ref().is_some_and(|state| !state.done) {
+        if data.beyond.as_ref().is_some_and(|found| !found.done) {
             if let Some((_, old)) = cache.remove(key) {
                 let_go(old);
             }
@@ -3840,7 +3439,6 @@ impl Controller {
         app.set_can_go_forward(index + 1 < len);
         self.lyrics_route(&route);
         app.set_route(route.key().into());
-        self.show_submissions(Some(&route));
         app.set_page(route.page());
         if let Route::Search(query) = &route {
             if app.get_search_text() != query.as_str() {
@@ -3879,14 +3477,13 @@ impl Controller {
             // (Kept while unverified, with no connection: drawn at once with its words, C34.)
             Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
-                if self.requests_window_visible() { crate::requests::queue::WORKER.wake(); }
-                self.open_asked_for(crate::requests::reachable(), scroll);
+                self.open_requests(scroll);
                 crate::requests::refresh();
                 return;
             }
             Route::Requests if crate::requests::current().is_some() => {
                 view.set_error("".into());
-                return self.read_asked_for();
+                return self.look_at_requests();
             }
             Route::Settings => {
                 view.set_loading(false);
@@ -3911,10 +3508,9 @@ impl Controller {
                     empty: "Nothing has been imported yet. Use the + beside Playlists in the sidebar.".into(),
                     ..Default::default()
                 });
-                page.action = if crate::requests::current().is_some() && !self.missing_wants().is_empty() {
-                    crate::requests::wire::APP_IMPORT_ACTION.into()
-                } else {
-                    String::new()
+                page.action = match self.import_wants().len() {
+                    missing if missing > 0 && crate::requests::current().is_some() => format!("Request the {}", count(missing as u32, "missing song")),
+                    _ => String::new(),
                 };
                 self.apply_page(page, scroll);
                 return;
@@ -3947,7 +3543,7 @@ impl Controller {
         // supply different identities in the same slots and stale marks.
         let cached = if force { None } else {
             self.cached_page(&key).filter(|(age, data)| !data.offers_retry
-                && data.outside_search.as_ref().is_none_or(|state| state.done && *age < FRESH_FOR && data.search_session_current()))
+                && data.beyond.as_ref().is_none_or(|found| found.done && data.search_session_current() && (*age < FRESH_FOR || !found.of_search())))
         };
         // Something to draw immediately: a stored copy, or failing that the hint.
         let shown = match cached {
@@ -3986,7 +3582,7 @@ impl Controller {
         if matches!(&route, Route::Search(query) if !query.is_empty()) {
             // The UI owns the backstop. A stuck transport, dropped completion
             // or lost worker cannot be responsible for ending its own page.
-            Self::search_deadline(key.clone(), generation, crate::requests::wire::READ_TURN_WAIT);
+            Self::search_deadline(key.clone(), generation, SEARCH_WAIT);
         }
         // Both a stale copy and a refresh can leave a complete artist on
         // screen. The latter bypasses the cache, so "shown" alone misses it.
@@ -4100,7 +3696,7 @@ impl Controller {
             // Only the newest fetch of a search's words keeps its page, and only a finished
             // one: a search that stopped (nobody wanted it) is still "Looking…", and coming
             // back to its words must look again, not show that with nothing in flight.
-            let unfinished = search && whole.outside_search.as_ref().is_some_and(|state| !state.done);
+            let unfinished = search && whole.beyond.as_ref().is_some_and(|found| !found.done);
             let keep = !search || (!unfinished && pages::search_current(&key, generation));
             if keep {
                 store_page(&file, &whole);
@@ -4109,11 +3705,7 @@ impl Controller {
                 if search && !pages::search_current(&key, generation) {
                     return;
                 }
-                let mut whole = whole;
                 let current = whole.search_session_current();
-                if let Some(old) = ctl.search_whole.borrow().as_ref() {
-                    pages::carry_search_changes(&mut whole, old);
-                }
                 note_search_results(search_ticket, &whole);
                 if search && (unfinished || !current) {
                     ctl.end_unanswered_search(&key, generation);
@@ -4177,7 +3769,8 @@ impl Controller {
     }
 
     /// Replaces the page on screen with a newer copy, unless nothing differs.
-    fn apply_if_changed(self: &Rc<Self>, data: PageData) {
+    fn apply_if_changed(self: &Rc<Self>, mut data: PageData) {
+        self.with_marks(&mut data);
         // A search on screen is a view of what was found: compare with that, not the view.
         if self.search_whole.borrow().as_ref() == Some(&data) {
             return;
@@ -4222,14 +3815,12 @@ impl Controller {
     }
 
     fn draw_page(self: &Rc<Self>, mut data: PageData, scroll: f32, updating: bool) {
+        self.with_marks(&mut data);
         let view = self.ui.global::<ui::View>();
         // A search is shown through whichever of its chips is chosen; everything it found is
         // kept, so choosing another needs no new search.
         let data = match self.current_route() {
             Some(Route::Search(query)) if !query.is_empty() => {
-                if let Some(old) = self.search_whole.borrow().as_ref() {
-                    pages::carry_search_changes(&mut data, old);
-                }
                 if *self.search_filter_query.borrow() != query {
                     self.search_filter.set(0);
                     self.search_filter_query.replace(query);
@@ -4368,7 +3959,7 @@ impl Controller {
                         title: shelf.title.as_str().into(),
                         route: shelf.route.as_str().into(),
                         wrap: shelf.wrap,
-                        cards: cards_model(&shelf.cards),
+                        cards: ModelRc::new(VecModel::from(shelf.cards.iter().map(|card| data.card_ui(card)).collect::<Vec<_>>())),
                     })
                     .collect::<Vec<_>>(),
             ))
@@ -4377,9 +3968,9 @@ impl Controller {
             view.set_shelves(shelves_model(&data.shelves));
         }
         view.set_action(data.action.as_str().into());
-        view.set_outside_search(data.outside_search.is_some());
-        view.set_looking_outside(data.outside_search.as_ref().is_some_and(|s| !s.done));
-        view.set_marks_pending(data.outside_search.as_ref().is_some_and(|s| !s.marks_ready));
+        let outside_search = data.beyond.as_ref().is_some_and(|found| found.of_search());
+        view.set_outside_search(outside_search);
+        view.set_looking_outside(data.beyond.as_ref().is_some_and(|found| !found.done));
         view.set_offers_first(data.offers_first);
         view.set_offers_title(data.offers_title.as_str().into());
         view.set_offers_heading(data.offers_heading.as_str().into());
@@ -4400,21 +3991,19 @@ impl Controller {
                     duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
                     requested: offer.requested,
                     song: offer.song.as_str().into(),
+                    mark: offer.mark.to_ui(),
+                    number: offer.number.as_str().into(),
                 })
                 .collect::<Vec<_>>();
             if !anchored || !update_slots(&view.get_offers(), &offers) {
                 view.set_offers(ModelRc::new(VecModel::from(offers)));
             }
         }
-        if data.outside_search.is_some() {
+        if outside_search {
             let tail = view.get_tail();
             let mut shelves = Vec::new();
             for (index, shelf) in data.tail.iter().enumerate() {
-                let cards = shelf.cards.iter().map(|card| {
-                    let mut row = card.to_ui();
-                    row.requested = card.kind == Kind::Request && data.requested(&card.id);
-                    row
-                }).collect::<Vec<_>>();
+                let cards = shelf.cards.iter().map(|card| data.card_ui(card)).collect::<Vec<_>>();
                 if anchored && let Some(mut old) = tail.row_data(index) {
                     if !update_slots(&old.cards, &cards) {
                         old.cards = ModelRc::new(VecModel::from(cards));
@@ -5460,9 +5049,6 @@ impl Controller {
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
-        page.set_request_singles(settings.request_singles);
-        page.set_request_singles_title(crate::requests::wire::APP_SINGLES_TITLE.into());
-        page.set_request_singles_detail(crate::requests::wire::APP_SINGLES_DETAIL.into());
         drop(settings);
     }
 
@@ -5642,7 +5228,7 @@ impl Controller {
         });
         self.ui.global::<ui::Toast>().on_acted(|| {
             // "OK" on a kept link notice reads it (F16 M2); otherwise the toast's "Undo".
-            with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else { ctl.undo_last() });
+            with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else if !ctl.note_pressed() { ctl.undo_last() });
         });
         let search = self.ui.global::<ui::Search>();
         search.on_edited(|text| {
@@ -5951,43 +5537,23 @@ impl Controller {
                 ctl.sync_tray();
             });
         });
-        settings.on_set_request_singles(|on| {
-            with(|ctl| {
-                ctl.change_setting(true, |s| s.request_singles = on);
-                crate::requests::set_singles(on);
-                ctl.invalidate("search:");
-                ctl.invalidate("outside-");
-            });
-        });
         settings.on_check_requests_source(crate::requests::refresh);
-        view.on_toggle_server_batch(|| {
-            with(|ctl| {
-                let view = ctl.ui.global::<ui::View>();
-                ctl.batch_shown.borrow().show(&view, !view.get_server_batch_expanded());
-            });
-        });
-        view.on_server_batch_seen(|| {
-            with(|ctl| {
-                if ctl.requests_window_visible() && ctl.current_route() == Some(Route::Requests)
-                    && let Some(scope) = crate::requests::queue::current_scope()
-                {
-                    crate::requests::batch::seen(scope, &ctl.batch_shown.borrow(), &ctl.saver);
-                }
-            });
-        });
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
-                Some(Route::Import) => ctl.prompt_request_missing(),
-                Some(Route::OutsideAlbum(album)) => {
-                    let (title, by) = {
-                        let page = ctl.page.borrow();
-                        (page.title.clone(), page.subtitle.clone())
-                    };
-                    ctl.prompt_request(&album, &title, &by, "", "");
-                }
-                Some(Route::OutsideArtist(artist)) => ctl.prompt_add_artist(artist),
+                Some(Route::Import) => ctl.prompt_request_missing_songs(),
+                Some(Route::OutsideAlbum(_)) => ctl.ask_for_album_shown(),
+                Some(Route::OutsideArtist(_)) => ctl.prompt_request_all(),
                 _ => {}
             });
+        });
+        view.on_take_off(|index| {
+            with(|ctl| ctl.request_row(index, asking::RowPress::TakeOff));
+        });
+        view.on_try_now(|index| {
+            with(|ctl| ctl.request_row(index, asking::RowPress::TryNow));
+        });
+        view.on_play_asked(|index| {
+            with(|ctl| ctl.request_row(index, asking::RowPress::Play));
         });
         view.on_open_december(|| { with(crate::listening::open_december); });
         view.on_december_activate(|slot, row| { with(|ctl| ctl.december_activate(slot, row)); });
@@ -6018,12 +5584,7 @@ impl Controller {
                     // A song suggested for a playlist: hear it.
                     return ctl.play_suggestion(&offer.song);
                 }
-                if offer.album.is_empty() {
-                    // One that couldn't be asked for by name: look for it by hand.
-                    return ctl.navigate(Route::Search(format!("{} {}", offer.title, offer.artist)));
-                }
-                let hint = pages::hint(Kind::Request, &offer.album_title, &offer.artist, &offer.cover);
-                ctl.navigate_with(Route::OutsideAlbum(offer.album), hint);
+                ctl.open_offer(&offer);
             });
         });
         view.on_offers_refresh(|| {
@@ -6038,10 +5599,7 @@ impl Controller {
                 if !offer.song.is_empty() {
                     return ctl.add_suggestion(index as usize);
                 }
-                if offer.album.is_empty() {
-                    return;
-                }
-                ctl.prompt_request(&offer.album, &offer.album_title, &offer.artist, &offer.title, if offer.kind.is_empty() { "Album" } else { &offer.kind });
+                ctl.press_offer(offer);
             });
         });
         settings.on_import_spotify(|| {
@@ -6189,7 +5747,7 @@ impl Controller {
             "Artist" => self.page.borrow().title.clone(),
             _ if card.kind == ui::CardKind::Album => card.subtitle.to_string(),
             _ if card.kind == ui::CardKind::Request => {
-                crate::requests::current().and_then(|connection| connection.offers().offered(&card.id)).map(|offer| offer.artist).unwrap_or_default()
+                self.page.borrow().beyond.as_ref().and_then(|found| found.album(&card.id)).map(|found| found.album.artist.as_str().into()).unwrap_or_default()
             }
             _ => String::new(),
         };
