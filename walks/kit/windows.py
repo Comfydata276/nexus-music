@@ -909,7 +909,8 @@ class Windows:
             raise WindowsError(f"no album {album!r} among the search results")
         self.click(card, f"album {album}")
         # (Up to 15 s: the page waits for the server's answer, slow through Wine.)
-        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)), 15, 0.5):
+        # (The heading is read by itself too: on Copper Rooms' green a reading of the whole screen passes it over.)
+        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)) or self.seen_in((440, 140 + self.dy, 390, 80), album), 15, 0.5):
             raise WindowsError(f"the album page of {album} did not open")
 
     def play_row(self, title):

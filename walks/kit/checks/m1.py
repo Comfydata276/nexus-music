@@ -313,7 +313,18 @@ def windows_checks(w):
             raise Fail("0.x's own files: " + "; ".join(changed[:4]))
         return f"{len(w.pc.OLD)} made-up files of 0.x are as they were, the same bytes and times, and all of 1.x is in its own folder"
 
-    return app_checks(w, Pc(w), "W", "Copper Two") + [("W9", "Windows: leaves 0.x's files alone", ["pc"], fresh)]
+    def side_bar():
+        # (Asked for as the sign-in ends; without an answer taken then, the next look is a minute later.)
+        took = until(lambda: w.pc.words(PLAYLIST, box=(0, 480, 270, 700)), 20, 1)
+        w.pc.shot(w.out / "evidence" / "W10" / "side-bar.png")
+        if not took:
+            raise Fail(f"{PLAYLIST}, on the server before the sign-in, is not in the side bar 20 s after the library is there; "
+                       + ("it says there are none" if w.pc.words("show up here", box=(0, 480, 270, 700)) else "and nothing is said of it"))
+        return f"{PLAYLIST}, made before the sign-in, is in the side bar"
+
+    checks = app_checks(w, Pc(w), "W", "Copper Two")
+    return checks[:1] + [("W10", "Windows: the playlists right after signing in", ["pc", "m1-playlist"], side_bar)] + checks[1:] + \
+        [("W9", "Windows: leaves 0.x's files alone", ["pc"], fresh)]
 
 
 def phone_checks(w):

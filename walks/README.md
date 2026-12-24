@@ -147,6 +147,7 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   a like and its taking back; a playlist added to and taken from; the queue. Likes and playlists are
   judged by what Aurral holds for the person, streams by the gate's `evidence/music.jsonl`.
   W9: the made-up files the kit puts where 0.x keeps its own are the same bytes and times.
+  W10 (right after W1): a playlist made before the sign-in is in the side bar within 20 s.
   L0-L4: the two see one another, then the linking set's first four.
   Not covered: a song moved within a playlist, how the emulator's converted sound sounds.
   `python3 kit/m1_servers.py <image>` tries the servers alone, with no app and no rig turn.
@@ -380,7 +381,7 @@ walks/kit/
   windows.py               template Wine home, Windows driver, sound (X15 native_release.py, x6 DumpPcm)
   walk.py                  results, gates, evidence, the page
   aurral.py                the music server: Aurral, its admin, users, scan
-  checks/m1.py             the 1.x series' first milestone: A1, W1-W9, L0-L4, P1-P8
+  checks/m1.py             the 1.x series' first milestone: A1, W1-W10, L0-L4, P1-P8
   checks/fresh.py          1.x installed over a real 0.9.x: F1-F12
   checks/fresh_pc.py       1.x started beside a real 0.41.x, and back: G1-G6
   old_servers.py, apk.py   the 0.x servers beside the 1.x ones; who signed an APK
