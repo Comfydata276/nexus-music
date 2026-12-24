@@ -2547,7 +2547,9 @@ fn c59_b5_dates_added_or_an_order_from_another_device_keep_the_view_and_the_sele
             let now = chrono::Utc::now().timestamp() + 60 + at as i64;
             let note = nexus_core::notes::Note { times: vec![now], at: now };
             let theirs: nexus_core::notes::Notes = [("p".to_string(), [(late, note)].into())].into();
-            assert!(ctl.added.borrow_mut().merge(&theirs), "taken in");
+            let mut kept = ctl.added.borrow().kept().clone();
+            assert!(kept.take(&theirs), "taken in");
+            *ctl.added.borrow_mut() = crate::added::Added::of(kept);
             ctl.redraw_keeping_view();
         },
         // Another device's order (the list reversed by title) arrives.

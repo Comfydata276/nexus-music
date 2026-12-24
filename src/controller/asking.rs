@@ -1219,7 +1219,6 @@ impl Controller {
                     let dated: Vec<(String, i64)> = new.into_iter().map(|(song, at)| (song, if at > 0 { at } else { now })).collect();
                     ctl.change_added(move |added| {
                         added.record_at(&id, &dated, false, now);
-                        false
                     });
                 }
                 if !names.is_empty() {

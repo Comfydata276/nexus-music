@@ -198,7 +198,7 @@ impl Session {
             None
         };
         pc.unreachable = ctl.unreachable.get();
-        pc.sharing = ctl.shared_enabled().unwrap_or_else(|| ctl.sync_on());
+        pc.sharing = ctl.shared_enabled().unwrap_or(false);
         pc.output = SOUND_OUTPUT.get();
         pc.library_songs = crate::search::current().map_or(0, |index| index.recordings as u64);
         pc.downloads = ctl.downloads.borrow().downloaded_count() as u64;

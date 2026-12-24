@@ -672,20 +672,6 @@ pub struct PlayFrom {
     pub list: Vec<String>,
 }
 
-/// A fingerprint of the queue and the place in it, to tell a change from a save of the
-/// same thing.
-pub fn queue_fingerprint(pb: &Playback) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    pb.cursor.hash(&mut hasher);
-    (pb.position as i64).hash(&mut hasher);
-    pb.order.hash(&mut hasher);
-    for song in &pb.queue {
-        song.id.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 #[derive(Default)]
 pub struct LyricsState {
     song_id: String,
@@ -2864,7 +2850,6 @@ impl Controller {
             }
         }
         self.sync_history();
-        self.share_soon();
         self.fetch_lyrics_ahead();
     }
 
@@ -2907,16 +2892,6 @@ impl Controller {
             return;
         }
         let pb = self.playback.borrow();
-        // Note when the queue last really changed, and pass the change on to other devices.
-        let fingerprint = queue_fingerprint(&pb);
-        if self.queue_sig.replace(fingerprint) != fingerprint && !self.queue_quiet.get() && self.shared_enabled().is_none() {
-            // The queue looks different from when it was last noted. Whose it is was said
-            // at the press that made it so, if a press did (`way_in`): here it is only a
-            // change to save, if the queue is this PC's own. (Timed by this PC's own clock,
-            // which is set beside the server's when it is compared with the time of another
-            // device's save: see `nexus_core::handover`.)
-            self.queue_moved_on();
-        }
         // Nobody's (nobody signed in yet, or the sign-in's owner not known): nothing is
         // written or cleared, and 0.40's queue stays as it was until an account owns it (W7c
         // item 6).

@@ -1473,10 +1473,6 @@ impl Controller {
                 if name.is_empty() {
                     return;
                 }
-                if let Some(kept) = nexus_core::playlists::kept_name(&name, false) {
-                    // A name the app keeps for a playlist of its own.
-                    return self.toast(kept);
-                }
                 let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
                 let label = name.clone();
                 let observed = crate::journal::ActionTime::now();
@@ -1497,7 +1493,6 @@ impl Controller {
                             ctl.link_playlist_settled(Some(&playlist.id));
                             ctl.change_added(move |added| {
                                 added.create(&playlist.id, &ids, at);
-                                true
                             });
                             ctl.toast(format!("Created “{label}”"));
                             ctl.sidebar_changed();
@@ -1513,10 +1508,6 @@ impl Controller {
                 // (Deleted elsewhere meanwhile: nothing to rename, and nothing said: D2.)
                 if name.is_empty() || self.list_is_gone(&format!("playlist:{id}")) {
                     return;
-                }
-                if let Some(kept) = nexus_core::playlists::kept_name(&name, false) {
-                    // A name the app keeps for a playlist of its own.
-                    return self.toast(kept);
                 }
                 let key = format!("playlist:{id}");
                 let prior_name = self.listening_playlist_name(&id);
@@ -1584,7 +1575,6 @@ impl Controller {
                         ctl.link_playlist_settled(Some(&id));
                         ctl.change_added(move |added| {
                             added.forget(&id);
-                            false
                         });
                     }
                     ctl.toast("Playlist deleted");
@@ -1710,7 +1700,6 @@ impl Controller {
                     let nothing = ids.is_empty();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
-                        true
                     });
                     ctl.link_playlist_settled(Some(&hinted));
                     // (Answered after the limit said it was not added: the server's truth is

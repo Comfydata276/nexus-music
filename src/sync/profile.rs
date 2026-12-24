@@ -1,4 +1,4 @@
-//! The checkpoint for one adopted Nexus profile. A reservation and its edit
+//! The checkpoint for one Nexus account's choices on this PC. A reservation and its edit
 //! survive together. The caller publishes a draft only after keeping it.
 
 use std::borrow::Cow;
@@ -33,24 +33,26 @@ pub(super) fn account_path(
     settings.with_file_name(format!("sharing-{person}.json"))
 }
 
-/// Whether the startup may use the released sync and queue schedules. A
-/// checkpoint that cannot be read still blocks a return to released writers.
+/// What may be shared, by whether this PC has already shared the account's choices (`kept`)
+/// and by what the server has said it offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
-    Released,
     AwaitHello,
     Shared,
     Paused,
 }
 
-pub(super) fn mode(kept: bool, development: bool, capability: Option<bool>) -> Mode {
-    match (kept, development, capability) {
-        (_, true, Some(true)) => Mode::Shared,
-        (true, _, _) | (false, true, Some(false)) => Mode::Paused,
-        (false, true, None) => Mode::AwaitHello,
-        _ => Mode::Released,
+pub(super) fn mode(kept: bool, capability: Option<bool>) -> Mode {
+    match (kept, capability) {
+        (_, Some(true)) => Mode::Shared,
+        (true, _) | (false, Some(false)) => Mode::Paused,
+        (false, None) => Mode::AwaitHello,
     }
 }
+
+/// Whose the choices made before the first sharing are, as `step::Choices` marks them. The
+/// file is one account's, so there is only ever the one.
+const TAG: &str = "local";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,8 +82,6 @@ pub(super) struct Profile {
     pub(super) choices: step::Choices,
     pub(super) added: notes::Kept,
     pub(super) enabled: bool,
-    released_tag: Option<String>,
-    pub(super) source_revision: Option<u64>,
     pub(super) import: Import,
     pub(super) holds: Vec<Held>,
 }
@@ -185,8 +185,6 @@ impl Clone for Profile {
             choices: self.choices.clone(),
             added: self.added.clone(),
             enabled: self.enabled,
-            released_tag: self.released_tag.clone(),
-            source_revision: self.source_revision,
             import: self.import.clone(),
             holds: self.holds.clone(),
         }
@@ -204,9 +202,6 @@ struct Saved<'a> {
     choices: &'a step::Choices,
     added: &'a notes::Kept,
     enabled: bool,
-    released_tag: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_revision: Option<u64>,
     import: &'a Import,
     complete: bool,
     holds: &'a [Held],
@@ -225,8 +220,9 @@ struct Read {
     choices: step::Choices,
     added: notes::Kept,
     enabled: bool,
-    released_tag: Option<String>,
-    source_revision: Option<u64>,
+    // Written by the first builds of 1.x, always empty.
+    #[serde(default, rename = "released_tag")]
+    _released_tag: Option<serde::de::IgnoredAny>,
     import: Import,
     complete: bool,
     holds: Vec<DiskHeld>,
@@ -255,7 +251,7 @@ fn invalid(data: impl std::fmt::Debug) -> io::Error {
 }
 
 impl Profile {
-    fn new(scope: Scope, choices: step::Choices, added: notes::Kept, enabled: bool) -> Self {
+    pub(super) fn new(scope: Scope, choices: step::Choices, added: notes::Kept, enabled: bool) -> Self {
         Self {
             writer: QueueWriter { stream: Stream::new(scope), queue: QueueState::default() },
             outbox: Outbox::new(scope),
@@ -263,41 +259,9 @@ impl Profile {
             choices,
             added,
             enabled,
-            released_tag: None,
-            source_revision: None,
             import: Import::default(),
             holds: Vec::new(),
         }
-    }
-
-    pub(super) fn inherits(
-        scope: Scope, folder: &str, decision: Option<&crate::config::Legacy>, released: &crate::config::Settings,
-    ) -> bool {
-        let who = crate::config::Legacy::who(&scope.backend.to_hex(), scope.account.get());
-        decision.is_some_and(|legacy| {
-            legacy.carried_to.as_deref() == Some(who.as_str()) && legacy.stem() == folder
-                && legacy.server == released.server && legacy.username == released.username
-        })
-    }
-
-    /// R1's kept decision proves ownership of the released files. The tag is
-    /// from the settings before handing the player the current music login.
-    pub(super) fn adopt(
-        scope: Scope,
-        folder: &str,
-        decision: Option<&crate::config::Legacy>,
-        released: &crate::config::Settings,
-        added: notes::Kept,
-    ) -> Self {
-        let tag = released.account();
-        if !Self::inherits(scope, folder, decision, released) {
-            return Self::new(scope, step::Choices::default(), notes::Kept::default(), true);
-        }
-        let mut choices = released.choices.clone();
-        choices.waiting.retain(|edit| edit.account == tag);
-        let mut profile = Self::new(scope, choices, added, true);
-        profile.released_tag = Some(tag);
-        profile
     }
 
     pub(super) fn read(path: &Path) -> io::Result<Self> {
@@ -329,7 +293,7 @@ impl Profile {
         }).collect::<io::Result<Vec<_>>>()?;
         let queue = disk.queue.restore(stream)?;
         Ok(Self { writer: QueueWriter { stream, queue }, outbox, replica, choices: disk.choices, added: disk.added,
-            enabled: disk.enabled, released_tag: disk.released_tag, source_revision: disk.source_revision, import: disk.import, holds })
+            enabled: disk.enabled, import: disk.import, holds })
     }
 
     fn rows(confirmed: Vec<DiskVersion>, scope: Scope) -> io::Result<BTreeMap<record::Key, Version>> {
@@ -364,8 +328,6 @@ impl Profile {
             choices: &self.choices,
             added: &self.added,
             enabled: self.enabled,
-            released_tag: self.released_tag.as_deref(),
-            source_revision: self.source_revision,
             import: &self.import,
             complete: self.import.complete(),
             holds: &self.holds,
@@ -373,7 +335,7 @@ impl Profile {
         }
     }
 
-    /// An already adopted profile can follow its own backend into a newer restore.
+    /// A profile already shared can follow its own backend into a newer restore.
     pub(super) fn carry(&mut self, scope: Scope) -> Result<(), wire::BadMessage> {
         if scope != self.writer.stream.scope() {
             self.outbox.carry(scope)?;
@@ -384,8 +346,8 @@ impl Profile {
         Ok(())
     }
 
-    /// Plan the import once, separately from completion. The local sources are
-    /// supplied only after adoption. Record their actual dates and pending edits.
+    /// Plan the import once, separately from completion. Record the
+    /// local choices' actual dates and pending edits.
     pub(super) fn plan(&mut self, now: i64) -> Result<bool, record::SeedError> {
         if self.import.planned || !self.enabled {
             return Ok(false);
@@ -397,7 +359,7 @@ impl Profile {
             added_owner: Some(owner),
             choices: &self.choices,
             added: &added,
-            legacy_account: Some(record::AdoptedLogin { owner, tag: self.released_tag.as_deref().unwrap_or("local") }),
+            legacy_account: Some(record::AdoptedLogin { owner, tag: TAG }),
             now,
         };
         let Some(_) = self.outbox.bootstrap(None, self.enabled, Some(source))? else {
@@ -408,10 +370,6 @@ impl Profile {
         self.choices = step::Choices::default();
         self.drop_duplicated_dates();
         Ok(true)
-    }
-
-    fn tag(&self) -> &str {
-        self.released_tag.as_deref().unwrap_or("local")
     }
 
     fn visible_outbox(&self) -> Cow<'_, Outbox> {
@@ -437,7 +395,7 @@ impl Profile {
 
     pub(super) fn shown(&self) -> step::Shown {
         if !self.import.planned {
-            return self.choices.shown(self.tag());
+            return self.choices.shown(TAG);
         }
         let outbox = self.visible_outbox();
         let items = outbox.visible_edits(&self.replica);
@@ -462,8 +420,7 @@ impl Profile {
 
     pub(super) fn choose(&mut self, change: step::Change, at: i64) -> Result<(), wire::BadMessage> {
         if !self.import.planned {
-            let tag = self.tag().to_owned();
-            self.choices.change(&tag, change);
+            self.choices.change(TAG, change);
         } else {
             let edit = self.visible_outbox().choice(&self.replica, change, at)?;
             if let Some(edit) = edit {
@@ -497,7 +454,7 @@ impl Profile {
         &mut self, change: impl FnOnce(&mut crate::added::Added),
     ) -> Result<bool, wire::BadMessage> {
         let before = self.visible_added();
-        let mut added = crate::added::Added::detached(before.clone());
+        let mut added = crate::added::Added::of(before.clone());
         change(&mut added);
         let after = added.into_kept();
         if before == after {

@@ -1,11 +1,10 @@
-//! Account adoption on the ordered disk worker. A local draft has no sharing
-//! authority until the app has verified the host and drained the old jobs.
+//! An account's shared choices, opened on the ordered disk worker. A local draft has no
+//! sharing authority until the app has verified the Nexus server.
 
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
@@ -21,7 +20,7 @@ use nexus_core::nexus::{
     write::Scope,
 };
 
-use crate::config::{self, Legacy, MusicLogin};
+use crate::config::{self, MusicLogin};
 use crate::controller::{Controller, post, with};
 
 use super::network::Session;
@@ -48,16 +47,7 @@ impl SharingWorkers {
 // separate account-call reserve stays untouched.
 static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(SharingWorkers::new);
 
-pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
-
-/// Whether the queue, its place and the rest may be shared through the music server itself (its
-/// saved play queue, and a playlist of the app's): **never in 1.x** (the contract, 2.1), where only
-/// the Nexus server is asked. The tests of that code run it until it is deleted (M2).
-pub(super) fn legacy_service_allowed() -> bool {
-    cfg!(test)
-        && (!crate::nexus::shared_state_enabled()
-            || crate::nexus::link_account().is_some_and(|(_, capability)| capability == Some(true)))
-}
+pub(crate) type Opened = Option<(Entry, io::Result<Projection>)>;
 
 fn sharing_capability_note(capability: Option<bool>) -> &'static str {
     match capability {
@@ -82,115 +72,35 @@ pub(crate) fn retry_queue_scrubs(settings: &Path) {
     }
 }
 
-
-/// Snapshot of the released files, kept before any opted-in handover can
-/// replace their login fields. Only the account owning the carried folder can
-/// import these bytes.
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
-struct Released {
-    #[serde(default)]
-    revision: u64,
-    server: String,
-    username: String,
-    choices: nexus_core::step::Choices,
-    added: nexus_core::notes::Kept,
-}
-
-impl Released {
-    fn take(settings: &config::Settings, added: &Path) -> io::Result<Self> {
-        Ok(Self {
-            revision: 0, server: settings.server.clone(), username: settings.username.clone(),
-            choices: settings.choices.clone(), added: crate::added::Added::read_released(added)?,
-        })
-    }
-
-    fn matches(&self, legacy: &Legacy) -> bool {
-        (self.server.as_str(), self.username.as_str()) == (legacy.server.as_str(), legacy.username.as_str())
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Entry {
     scope: Scope,
     life: u64,
     path: PathBuf,
-    legacy: Option<Legacy>,
     kept: bool,
 }
 
 impl Entry {
-    /// Probe on the sign-in worker, including when the development switch is
-    /// off. An inaccessible checkpoint is treated like an existing one.
-    pub(crate) fn inspect(settings: &Path, scope: Scope, life: u64, legacy: Option<Legacy>) -> Option<Self> {
+    /// Probe on the sign-in worker. An inaccessible checkpoint is treated like an existing one.
+    pub(crate) fn inspect(settings: &Path, scope: Scope, life: u64) -> Self {
         let path = profile::path(settings, scope);
         let kept = Store::queue_scrub_owed(&path) || !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        let draft = || std::fs::symlink_metadata(path.with_extension("local.json")).is_ok();
-        (kept || crate::nexus::shared_state_enabled() || draft()).then_some(Self { scope, life, path, legacy, kept })
+        Self { scope, life, path, kept }
     }
 
-    fn adopted(&self, folder: &str, settings: &config::Settings, notes: &Path, replace: bool) -> io::Result<Profile> {
-        let source = self.released_source(settings, notes)?.filter(|source| {
-            self.legacy.as_ref().is_some_and(|legacy| {
-                source.matches(legacy) && legacy.stem() == folder
-                    && legacy.carried_to.as_deref() == Some(config::Legacy::who(&self.scope.backend.to_hex(), self.scope.account.get()).as_str())
-            })
-        });
-        let revision = source.as_ref().map(|source| source.revision);
-        if !replace {
-            match Profile::read(&self.draft()) {
-                Ok(profile) if profile.source_revision == revision => return Ok(profile),
-                Ok(_) => {},
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
-                Err(error) => return Err(error),
-            }
+    /// What this PC holds for an account that has not been shared yet: its draft, or a new one.
+    fn drafted(&self) -> io::Result<Profile> {
+        match Profile::read(&self.draft()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            read => return read,
         }
-        let mut profile = match source {
-            Some(source) => {
-                let released = config::Settings {
-                    server: source.server, username: source.username, choices: source.choices,
-                    ..Default::default()
-                };
-                Profile::adopt(self.scope, folder, self.legacy.as_ref(), &released, source.added)
-            }
-            None => Profile::adopt(self.scope, folder, None, settings, Default::default()),
-        };
-        profile.source_revision = revision;
+        let profile = Profile::new(self.scope, Default::default(), Default::default(), true);
         profile.keep(&self.draft())?;
         Ok(profile)
     }
 
-    fn released_source(&self, settings: &config::Settings, notes: &Path) -> io::Result<Option<Released>> {
-        let Some(legacy) = self.legacy.as_ref() else { return Ok(None) };
-        let archive = self.path.with_file_name("sharing-released-source.json");
-        let exact = legacy.server == settings.server && legacy.username == settings.username;
-        let old = match std::fs::read(&archive) {
-            Ok(bytes) => Some(serde_json::from_slice::<Released>(&bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if !exact {
-            return Ok(old.transpose()?);
-        }
-        let old = old.and_then(Result::ok);
-        let mut current = Released::take(settings, notes)?;
-        current.revision = old.as_ref().map_or(0, |source| source.revision);
-        if old.as_ref() != Some(&current) {
-            current.revision = fastrand::u64(1..);
-            config::write_surely(&archive, &serde_json::to_vec(&current)?)?;
-        }
-        Ok(Some(current))
-    }
-
     fn draft(&self) -> PathBuf {
         self.path.with_extension("local.json")
-    }
-
-    fn refusal_path(&self) -> PathBuf {
-        self.path.with_extension("refused.json")
-    }
-
-    fn read_refusal(&self) -> Option<SeedRefusal> {
-        serde_json::from_slice(&std::fs::read(self.refusal_path()).ok()?).ok()
     }
 
     fn commit_cutover(&self, now: i64) -> io::Result<Cutover> {
@@ -200,14 +110,10 @@ impl Entry {
         }
         profile.enabled = true;
         if let Err(reason) = profile.plan(now) {
-            let words = reason.words().to_owned();
-            let refusal = SeedRefusal { source: profile.source_revision, words: words.clone() };
-            let _ = config::write_surely(&self.refusal_path(), &serde_json::to_vec(&refusal)?);
-            return Ok(Cutover::Refused(words));
+            return Ok(Cutover::Refused(reason.words().into()));
         }
         let projection = profile.projection();
         Store::initialize(&self.path, profile)?;
-        let _ = std::fs::remove_file(self.refusal_path());
         Ok(Cutover::Kept(projection))
     }
 
@@ -253,14 +159,13 @@ pub(crate) struct Sharing {
     phase: Cell<Phase>,
     enabled: Cell<bool>,
     settle: slint::Timer,
-    released_active: Cell<bool>,
     network: RefCell<Option<Session>>,
     network_serial: Cell<u64>,
     record_writing: Cell<bool>,
     record_waiting: Cell<bool>,
-    released_theme: RefCell<Option<String>>,
+    /// The theme of this PC with nobody signed in, while an account's own is shown.
+    own_theme: RefCell<Option<String>>,
     carrying: Cell<bool>,
-    source_healthy: RefCell<Arc<AtomicBool>>,
     seed_refusal: RefCell<Option<String>>,
     blocked_notice: BlockedNotice,
     player: player::PlayerSharing,
@@ -269,12 +174,15 @@ pub(crate) struct Sharing {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
+    /// Nobody's is open.
     #[default]
-    Released,
+    Closed,
     Opening,
     Local,
     Cutting,
     Kept,
+    /// Too much, or something that can't be shared: kept on this PC, and not tried again in
+    /// this run.
     Refused,
     Blocked,
 }
@@ -282,12 +190,6 @@ enum Phase {
 enum Cutover {
     Kept(Projection),
     Refused(String),
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SeedRefusal {
-    source: Option<u64>,
-    words: String,
 }
 
 #[derive(Default)]
@@ -300,9 +202,7 @@ impl BlockedNotice {
 }
 
 impl Controller {
-    /// Put the account's sources on the ordered worker before the handover can
-    /// replace the released music identity. When neither rollout nor a marker
-    /// applies, the released handover runs synchronously as before.
+    /// Opens the account's choices on the ordered worker, and enters the app with them.
     pub(crate) fn hand_profile(
         self: &Rc<Self>,
         entry: Option<Entry>,
@@ -316,41 +216,19 @@ impl Controller {
     ) {
         self.end_shared_profile();
         let serial = self.sharing.serial.get();
-        let entry = entry.filter(|entry| {
-            if entry.kept || crate::nexus::shared_state_enabled() {
-                return true;
-            }
-            let draft = entry.draft();
-            self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
-            false
-        });
         let Some(entry) = entry else {
-            self.legacy_sharing.open();
             return self.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, None, fresh_sign_in);
         };
-        self.fence_legacy_sharing();
         self.sharing.phase.set(Phase::Opening);
         *self.sharing.entry.borrow_mut() = Some(entry.clone());
-        *self.sharing.source_healthy.borrow_mut() = Arc::new(AtomicBool::new(true));
-        // Capture this before signed_in_with replaces either field. Reading the
-        // original dates here would be a second disk operation on the window.
-        let released = self.settings.borrow().clone();
-        *self.sharing.released_theme.borrow_mut() = Some(released.theme.clone());
-        let old_added = self.paths.added.clone();
-        let next_folder = folder.clone();
+        *self.sharing.own_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
         self.saver.transaction(move || {
-            let refusal = if entry.kept { None } else { entry.read_refusal() };
-            let mut same_refusal = false;
             let opened = if Store::queue_scrub_owed(&entry.path) {
                 Err(io::Error::other("The signed-out queue still needs to be removed"))
             } else if entry.kept {
                 Store::with(&entry.path, |store| Ok(store.profile.projection()))
             } else {
-                entry.adopted(&next_folder, &released, &old_added, false)
-                    .map(|profile| {
-                        same_refusal = refusal.as_ref().is_some_and(|refusal| refusal.source == profile.source_revision);
-                        profile.projection()
-                    })
+                entry.drafted().map(|profile| profile.projection())
             }.and_then(|projection| {
                 let held = projection.scope;
                 if (held.backend, held.account, held.device) != (entry.scope.backend, entry.scope.account, entry.scope.device)
@@ -360,7 +238,6 @@ impl Controller {
                 }
                 Ok(projection)
             });
-            let refusal = refusal.map(|refusal| (refusal.words, same_refusal));
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
@@ -368,19 +245,10 @@ impl Controller {
                 // signed_in_with may leave the previous player and clears its
                 // schedules. Publish the new projection in enter, before it draws.
                 if crate::nexus::music_hand_is_current(handed) {
-                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened, refusal)), fresh_sign_in);
+                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened)), fresh_sign_in);
                 }
             });
         });
-    }
-
-    pub(super) fn fence_legacy_sharing(&self) {
-        self.legacy_sharing.fence();
-        self.let_go();
-        self.sync_look_timer.stop();
-        self.sync_timer.stop();
-        self.queue_timer.stop();
-        self.withdraw_offer();
     }
 
     pub(crate) fn forget_shared_queue(
@@ -406,34 +274,26 @@ impl Controller {
         self.sharing.record_waiting.set(false);
         self.sharing.seed_refusal.borrow_mut().take();
         self.sharing.carrying.set(false);
-        if let Some(theme) = self.sharing.released_theme.borrow_mut().take() {
+        if let Some(theme) = self.sharing.own_theme.borrow_mut().take() {
             self.settings.borrow_mut().theme = theme;
             self.settings.borrow_mut().show();
             self.apply_theme();
         }
-        self.sharing.released_active.set(false);
-        self.sharing.phase.set(Phase::Released);
+        self.sharing.phase.set(Phase::Closed);
         self.sharing.entry.borrow_mut().take();
     }
 
     pub(crate) fn install_shared_profile(&self, profile: Opened) {
-        let Some((mut entry, opened, refusal)) = profile else {
-            if self.added.borrow().is_detached() {
-                *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
-            }
+        let Some((mut entry, opened)) = profile else {
+            *self.added.borrow_mut() = Default::default();
             return;
         };
-        let (refusal, same_refusal) = refusal.map_or((None, false), |(words, same)| (Some(words), same));
-        *self.sharing.seed_refusal.borrow_mut() = refusal;
-        if self.sharing.seed_refusal.borrow().is_some() {
-            self.sync_says("");
-        }
-        if self.sharing.released_theme.borrow().is_none() {
-            *self.sharing.released_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
+        self.sharing.seed_refusal.borrow_mut().take();
+        if self.sharing.own_theme.borrow().is_none() {
+            *self.sharing.own_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
         }
         self.sharing.phase.set(match &opened {
             Ok(_) if entry.kept => Phase::Kept,
-            Ok(_) if same_refusal => Phase::Refused,
             Ok(_) => Phase::Local,
             Err(_) => Phase::Blocked,
         });
@@ -444,14 +304,6 @@ impl Controller {
             self.draw_shared_profile(profile);
         }
         *self.sharing.entry.borrow_mut() = Some(entry);
-    }
-
-    pub(super) fn manage_shared_start(self: &Rc<Self>) -> bool {
-        if self.sharing.entry.borrow().is_none() || self.legacy_sharing.allowed() {
-            return false;
-        }
-        self.shared_session_changed();
-        true
     }
 
     pub(crate) fn shared_session_changed(self: &Rc<Self>) {
@@ -470,7 +322,7 @@ impl Controller {
         self.shared_recent_life(&entry, current.map(|now| now.life).unwrap_or(entry.life));
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
-        let mode = profile::mode(entry.kept, crate::nexus::shared_state_enabled(), cap);
+        let mode = profile::mode(entry.kept, cap);
         // An account notice can arrive while the profile is still opening. Wait
         // for its music login before a Recent page can be resolved into songs.
         if mode == Mode::Shared && !matches!(phase, Phase::Opening | Phase::Refused | Phase::Blocked)
@@ -481,28 +333,13 @@ impl Controller {
         }
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
-            Phase::Refused => {
-                if !self.legacy_sharing.allowed() {
-                    self.reopen_released(&entry, Phase::Refused);
-                }
-            }
-            Phase::Opening | Phase::Cutting => {}
+            // (The reason is what `sync_says` says, whatever it is given.)
+            Phase::Refused => self.sync_says(""),
+            Phase::Closed | Phase::Opening | Phase::Cutting => {}
             _ => match mode {
-                Mode::Released => {
-                    if phase != Phase::Released {
-                        self.reopen_released(&entry, Phase::Released);
-                    }
-                    self.sync_says(sharing_capability_note(cap));
-                }
-                Mode::AwaitHello => {
-                    if !self.sharing.released_active.get() {
-                        self.fence_legacy_sharing();
-                    }
-                    self.sync_says(sharing_capability_note(cap));
-                }
+                Mode::AwaitHello => self.sync_says(sharing_capability_note(cap)),
                 Mode::Paused => {
                     self.suspend_shared_network();
-                    self.fence_legacy_sharing();
                     use nexus_core::nexus::client::LineStatus;
                     self.sync_says(match cap {
                         Some(true) => LineStatus::Disabled.sharing_words(),
@@ -527,65 +364,17 @@ impl Controller {
         }
     }
 
-    fn reopen_released(self: &Rc<Self>, entry: &Entry, phase: Phase) {
-        self.suspend_shared_network();
-        self.sharing.phase.set(phase);
-        self.sharing.released_active.set(true);
-        let draft = entry.draft();
-        self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
-        let before = super::shown(&self.settings.borrow());
-        self.settings.borrow_mut().show();
-        let after = super::shown(&self.settings.borrow());
-        self.tell(&super::Told { pins: before.0 != after.0, theme: before.1 != after.1, lists: before.2 != after.2, save: false });
-        *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
-        self.legacy_sharing.open();
-        self.start_sync();
-        self.sync_says("");
-    }
-
     pub(super) fn shared_seed_refusal(&self) -> Option<String> {
         self.sharing.seed_refusal.borrow().clone()
     }
 
     fn begin_shared_cutover(self: &Rc<Self>, entry: Entry) {
-        if self.legacy_sharing.allowed() {
-            self.fence_legacy_sharing();
-            if self.sharing.released_active.replace(false) {
-                // Old work can return but cannot now change these sources.
-                // Queue the refresh before any subsequently arriving local edit.
-                let released = self.settings.borrow().clone();
-                let released_added = self.paths.added.clone();
-                let folder = self.account();
-                let serial = self.sharing.serial.get();
-                let source = entry.clone();
-                let healthy = self.sharing.source_healthy.borrow().clone();
-                self.saver.transaction(move || {
-                    let result = source.adopted(&folder, &released, &released_added, true);
-                    if result.is_err() {
-                        healthy.store(false, Ordering::Release);
-                        post(move |ctl| {
-                            if ctl.sharing.serial.get() == serial {
-                                ctl.sharing.phase.set(Phase::Blocked);
-                                ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
-                            }
-                        });
-                    }
-                });
-            }
-        }
-        if self.exchange.busy() || self.queue_save.busy() || self.legacy_sharing.queue_reads.get() != 0 {
-            self.sharing.settle.start(slint::TimerMode::SingleShot, Duration::from_millis(30), || {
-                with(|ctl| ctl.shared_session_changed());
-            });
-            return;
-        }
         self.sharing.phase.set(Phase::Cutting);
         let Some(scope) = crate::app_nexus_calls::current().map(|context| context.scope()) else {
             self.sharing.phase.set(Phase::Local);
             return;
         };
         let serial = self.sharing.serial.get();
-        let healthy = self.sharing.source_healthy.borrow().clone();
         self.saver.transaction(move || {
             let verified = crate::app_nexus_calls::current().is_some_and(|context| context.scope() == scope && context.verified && !context.offline)
                 && crate::nexus::sharing_supported(scope);
@@ -598,11 +387,7 @@ impl Controller {
                 });
                 return;
             }
-            let committed = if healthy.load(Ordering::Acquire) {
-                entry.commit_cutover(chrono::Utc::now().timestamp())
-            } else {
-                Err(io::Error::other("The released source couldn't be refreshed."))
-            };
+            let committed = entry.commit_cutover(chrono::Utc::now().timestamp());
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
@@ -611,8 +396,8 @@ impl Controller {
                     Ok(Cutover::Kept(profile)) => profile,
                     Ok(Cutover::Refused(words)) => {
                         *ctl.sharing.seed_refusal.borrow_mut() = Some(words);
-                        ctl.reopen_released(&entry, Phase::Refused);
-                        return;
+                        ctl.sharing.phase.set(Phase::Refused);
+                        return ctl.shared_session_changed();
                     }
                     Err(_) => {
                         ctl.sharing.phase.set(Phase::Blocked);
@@ -696,24 +481,26 @@ impl Controller {
         self.local_profile().then(|| self.sharing.enabled.get())
     }
 
-    pub(crate) fn with_released_settings(&self, save: impl FnOnce(&config::Settings)) {
+    /// The settings as they are kept: the account's own pins, lists and theme are kept with
+    /// its other choices (`profile`), and these are this PC's with nobody signed in.
+    pub(crate) fn with_own_settings(&self, save: impl FnOnce(&config::Settings)) {
         let current = self.settings.borrow();
-        if let Some(theme) = self.sharing.released_theme.borrow().as_ref().filter(|_| self.local_profile()) {
-            let mut released = current.clone();
-            released.theme.clone_from(theme);
-            released.show();
-            save(&released);
+        if let Some(theme) = self.sharing.own_theme.borrow().as_ref() {
+            let mut own = current.clone();
+            own.theme.clone_from(theme);
+            own.show();
+            save(&own);
         } else {
             save(&current);
         }
     }
 
     fn local_profile(&self) -> bool {
-        self.sharing.entry.borrow().is_some() && !self.legacy_sharing.allowed()
+        self.sharing.entry.borrow().is_some()
     }
 
-    /// A shared click is queued to the disk worker. The released callers draw
-    /// on true. For a scoped profile, the worker's acknowledgement draws.
+    /// A shared click is queued to the disk worker, whose acknowledgement draws it. False
+    /// with nobody's choices open: the caller keeps it.
     pub(super) fn choose_shared(&self, change: &nexus_core::step::Change) -> bool {
         self.choose_shared_then(change, |_| {})
     }
@@ -749,18 +536,12 @@ impl Controller {
         }, |_| {}, false);
     }
 
-    /// Use the per-profile dates for this account. The released default
-    /// retains its file and the original scheduling for user playlist edits.
-    pub(crate) fn change_added(
-        &self,
-        change: impl FnOnce(&mut crate::added::Added) -> bool + Send + 'static,
-    ) {
+    /// When songs were added, changed by an edit the person made and the server has taken.
+    pub(crate) fn change_added(&self, change: impl FnOnce(&mut crate::added::Added) + Send + 'static) {
         if self.local_profile() {
-            self.change_profile(move |profile| profile.edit_added(|added| { change(added); }).map_err(|error| io::Error::other(format!("{error:?}"))));
+            self.change_profile(move |profile| profile.edit_added(change).map_err(|error| io::Error::other(format!("{error:?}"))));
         } else {
-            if change(&mut self.added.borrow_mut()) {
-                self.share_soon();
-            }
+            change(&mut self.added.borrow_mut());
         }
     }
 
@@ -1004,13 +785,12 @@ impl Controller {
         }
         let added = profile.added;
         let dates = self.added.borrow().kept() != &added;
-        *self.added.borrow_mut() = crate::added::Added::detached(added);
+        *self.added.borrow_mut() = crate::added::Added::of(added);
         let after = super::shown(&self.settings.borrow());
         self.tell(&super::Told {
             pins: before.0 != after.0,
             theme: before.1 != after.1,
             lists: before.2 != after.2,
-            save: false,
         });
         if dates && matches!(self.current_route(), Some(crate::controller::Route::Playlist(_))) {
             // (The view and the selection kept: B5.)
@@ -1029,7 +809,6 @@ impl Controller {
         crate::nexus::sharing_waiting(scope, waiting);
     }
 }
-
 
 #[derive(Clone, Copy)]
 struct Fetch {
@@ -1059,8 +838,8 @@ mod tests {
 
     #[test]
     fn account_explains_missing_sharing_capability_for_new_and_kept_profiles() {
-        assert_eq!(profile::mode(false, true, Some(false)), Mode::Paused);
-        assert_eq!(profile::mode(true, true, Some(false)), Mode::Paused);
+        assert_eq!(profile::mode(false, Some(false)), Mode::Paused);
+        assert_eq!(profile::mode(true, Some(false)), Mode::Paused);
         assert_eq!(sharing_capability_note(Some(false)), "Sharing is unavailable. This server doesn't offer device linking.");
         assert!(sharing_capability_note(None).contains("waiting"));
         assert!(sharing_capability_note(Some(true)).is_empty());
@@ -1107,38 +886,33 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_seed_keeps_the_released_schedule_and_the_reason_for_restart() {
+    fn a_refused_seed_keeps_the_choices_on_this_pc_and_is_tried_again_at_a_restart() {
         use nexus_core::nexus::record::{MAX_ITEMS, SeedError};
         let root = std::env::temp_dir().join(format!("w12-refused-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
         let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
             device: DeviceId::new(1).unwrap(), restore: 0 };
         let cases = [
-            ((0..=MAX_ITEMS).map(|index| format!("p{index}")).collect(), SeedError::TooMany),
+            ((0..=MAX_ITEMS).map(|index| format!("p{index}")).collect::<Vec<_>>(), SeedError::TooMany),
             (vec![], SeedError::Invalid(nexus_core::nexus::wire::BadMessage::TooLarge)),
             (vec!["same".into(), "same".into()], SeedError::DuplicateKey),
         ];
         for (index, (pins, reason)) in cases.into_iter().enumerate() {
-            let mut settings = config::Settings { server: "https://music.example.org".into(), username: "wren".into(), ..Default::default() };
-            settings.choices.agreed.pins = pins;
-            settings.choices.agreed.pins_at = 10;
-            let mut legacy = Legacy::of(&settings);
-            legacy.carried_to = Some(Legacy::who(&scope.backend.to_hex(), scope.account.get()));
-            let folder = legacy.stem();
-            let entry = Entry { scope, life: 0, path: root.join(format!("case{index}")), legacy: Some(legacy), kept: false };
-            let mut draft = entry.adopted(&folder, &settings, &root.join("notes"), true).unwrap();
+            let entry = Entry { scope, life: 0, path: root.join(format!("case{index}")), kept: false };
+            let mut draft = entry.drafted().unwrap();
+            draft.choices.agreed.pins = pins.clone();
+            draft.choices.agreed.pins_at = 10;
             if index == 1 {
                 draft.added.lists.entry("p".into()).or_default().insert("s".into(), nexus_core::notes::Note {
                     times: vec![1234567890; 450], at: 10,
                 });
-                draft.keep(&entry.draft()).unwrap();
             }
-            assert!(draft.enabled);
-            assert!(matches!(entry.commit_cutover(20).unwrap(), Cutover::Refused(ref words) if words == reason.words()));
-            assert!(!entry.path.exists());
-            let kept = entry.read_refusal().unwrap();
-            assert_eq!((kept.words.as_str(), kept.source), (reason.words(), draft.source_revision));
-            assert!(Profile::read(&entry.draft()).unwrap().enabled);
+            draft.keep(&entry.draft()).unwrap();
+            for _start in 0..2 {
+                assert!(matches!(entry.commit_cutover(20).unwrap(), Cutover::Refused(ref words) if words == reason.words()));
+                assert!(!entry.path.exists());
+                assert_eq!(entry.drafted().unwrap().choices.agreed.pins, pins);
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1149,8 +923,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
             device: DeviceId::new(1).unwrap(), restore: 0 };
-        let entry = Entry { scope, life: 1, path: root.join("owner.json"), legacy: None, kept: true };
-        let mut profile = Profile::adopt(scope, "owner", None, &config::Settings::default(), Default::default());
+        let entry = Entry { scope, life: 1, path: root.join("owner.json"), kept: true };
+        let mut profile = Profile::new(scope, Default::default(), Default::default(), true);
         profile.enabled = false;
         let writer = profile.writer.clone();
         profile.choices.agreed.pins = vec!["fixture-pin".into()];
@@ -1182,22 +956,19 @@ mod tests {
     fn a_new_account_keeps_edits_in_its_draft_until_the_server_offers_sharing() {
         let root = std::env::temp_dir().join(format!("w19-paused-draft-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
-        let notes = root.join("playlist-added.json");
-        let settings = config::Settings::default();
         let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
             device: DeviceId::new(1).unwrap(), restore: 0 };
-        let entry = Entry { scope, life: 0, path: root.join("owner"), legacy: None, kept: false };
-        let folder = config::person_folder(&scope.backend.to_hex(), scope.account.get());
-        assert_eq!(profile::mode(entry.kept, true, Some(false)), Mode::Paused);
+        let entry = Entry { scope, life: 0, path: root.join("owner"), kept: false };
+        assert_eq!(profile::mode(entry.kept, Some(false)), Mode::Paused);
 
-        let mut draft = entry.adopted(&folder, &settings, &notes, false).unwrap();
+        let mut draft = entry.drafted().unwrap();
         draft.choose(nexus_core::step::Change::Theme("Rose".into()), 20).unwrap();
         draft.keep(&entry.draft()).unwrap();
         assert!(!entry.path.exists());
-        let reopened = entry.adopted(&folder, &settings, &notes, false).unwrap();
+        let reopened = entry.drafted().unwrap();
         assert_eq!(reopened.shown().theme, "Rose");
 
-        assert_eq!(profile::mode(entry.kept, true, Some(true)), Mode::Shared);
+        assert_eq!(profile::mode(entry.kept, Some(true)), Mode::Shared);
         let Cutover::Kept(profile) = entry.commit_cutover(25).unwrap() else { panic!("seed refused") };
         assert_eq!(profile.choices.theme, "Rose");
         Store::with(&entry.path, |store| {
@@ -1206,77 +977,6 @@ mod tests {
             )));
             Ok(())
         }).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_draft_cannot_seed_choices_older_than_the_released_writer() {
-        let root = std::env::temp_dir().join(format!("w12-fresh-{}-{}", std::process::id(), fastrand::u64(..)));
-        std::fs::create_dir_all(&root).unwrap();
-        let added = root.join("playlist-added.json");
-        let mut settings = config::Settings {
-            server: "https://music.example.org".into(), username: "wren".into(),
-            ..Default::default()
-        };
-        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
-            device: DeviceId::new(1).unwrap(), restore: 0 };
-        let mut legacy = Legacy::of(&settings);
-        legacy.carried_to = Some(Legacy::who(&scope.backend.to_hex(), scope.account.get()));
-        let folder = legacy.stem();
-        let entry = Entry { scope, life: 0, path: root.join("owner"), legacy: Some(legacy), kept: false };
-        settings.choices.agreed.pins = vec!["old".into()];
-        settings.choices.agreed.pins_at = 20;
-        entry.adopted(&folder, &settings, &added, false).unwrap();
-
-        settings.choices.agreed.pins = vec!["new".into()];
-        settings.choices.agreed.pins_at = 30;
-        settings.choices.agreed.theme = "Ocean".into();
-        settings.choices.agreed.theme_at = 30;
-        let mut cutover = entry.adopted(&folder, &settings, &added, false).unwrap();
-        cutover.plan(40).unwrap();
-        assert_eq!(cutover.shown().pins, ["new"]);
-        assert_eq!(cutover.shown().theme, "Ocean");
-        assert!(cutover.outbox.pending().iter().any(|edit| matches!(edit.item(), nexus_core::nexus::record::Item::Pin { key, .. } if key == "new")));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn the_released_sources_survive_an_unrelated_first_handover() {
-        let root = std::env::temp_dir().join(format!("w12-released-{}-{}", std::process::id(), fastrand::u64(..)));
-        std::fs::create_dir_all(&root).unwrap();
-        let added = root.join("playlist-added.json");
-        std::fs::write(&added, br#"{"lists":{"p":{"s":{"at":30,"times":[10,20]}}},"seen":["p"]}"#).unwrap();
-        let owner = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
-            device: DeviceId::new(1).unwrap(), restore: 0 };
-        let other = Scope { account: AccountId::new(2).unwrap(), ..owner };
-        let mut settings: config::Settings = serde_json::from_str(
-            r#"{"server":"https://music.example.org","username":"wren","sync":false}"#,
-        ).unwrap();
-        settings.choices.agreed.pins = vec!["p".into()];
-        settings.choices.agreed.pins_at = 20;
-        let mut legacy = Legacy::of(&settings);
-        let first = Entry { scope: other, life: 0, path: root.join("other"), legacy: Some(legacy.clone()), kept: false };
-        let other_profile = first.adopted("other", &settings, &added, false).unwrap();
-        assert!(other_profile.shown().pins.is_empty());
-        assert!(other_profile.added.lists.is_empty());
-        settings.username = "gannet".into();
-        settings.choices.agreed.pins = vec!["unrelated".into()];
-        legacy.carried_to = Some(Legacy::who(&owner.backend.to_hex(), owner.account.get()));
-        let folder = legacy.stem();
-        let first = Entry { scope: owner, life: 0, path: root.join("owner"), legacy: Some(legacy), kept: false };
-        let owner_profile = first.adopted(&folder, &settings, &added, false).unwrap();
-        assert_eq!(owner_profile.shown().pins, ["p"]);
-        assert_eq!(owner_profile.added.lists["p"]["s"].times, [10, 20]);
-        assert!(owner_profile.enabled);
-        assert!(serde_json::to_value(&settings).unwrap().get("sync").is_none());
-        // A checkpoint written by an older app can also contain the old preference.
-        let archive = root.join("sharing-released-source.json");
-        let mut released: serde_json::Value = serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
-        released["enabled"] = false.into();
-        std::fs::write(&archive, serde_json::to_vec(&released).unwrap()).unwrap();
-        let reopened = first.adopted(&folder, &settings, &added, true).unwrap();
-        assert!(reopened.enabled);
-        assert_eq!(reopened.shown().pins, ["p"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

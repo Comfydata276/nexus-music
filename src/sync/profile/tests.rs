@@ -342,44 +342,6 @@ fn opt_out_waits_and_restore_carries_the_pending_edit_only_within_its_owner() {
     assert!(!profile.import.complete());
 }
 
-#[test]
-fn the_released_choices_and_date_notes_follow_only_the_r1_owner() {
-    let mut settings = crate::config::Settings {
-        server: "https://music.example.org".to_string(),
-        username: "lantern".to_string(),
-        choices: draft(true).choices,
-        ..Default::default()
-    };
-    let tag = settings.account();
-    settings.choices.agreed.pins.push("playlist:lantern".into());
-    settings.choices.agreed.pins_at = 30;
-    settings.choices.change(&tag, step::Change::Unpin("playlist:lantern".into()));
-    settings.choices.change("https://music.example.org\nfern", step::Change::Theme("Fern".into()));
-    let mut added = notes::Kept::default();
-    added.added("lantern", &["dawn".to_owned(), "dawn".to_owned()], 32);
-    let decision = crate::config::Legacy {
-        server: settings.server.clone(),
-        username: settings.username.clone(),
-        decided: true,
-        carried_to: Some(crate::config::Legacy::who(&scope().backend.to_hex(), scope().account.get())),
-    };
-
-    let other = Scope { account: AccountId::new(9).unwrap(), ..scope() };
-    let mut fresh = Profile::adopt(other, &decision.stem(), Some(&decision), &settings, added.clone());
-    fresh.plan(100).unwrap();
-    assert!(fresh.outbox.pending().is_empty());
-    assert!(fresh.choices.agreed.theme.is_empty());
-    assert!(fresh.added.lists.is_empty());
-
-    let mut inherited = Profile::adopt(scope(), &decision.stem(), Some(&decision), &settings, added);
-    inherited.plan(100).unwrap();
-    let edits = inherited.outbox.pending();
-    assert_eq!(edits.len(), 3);
-    assert!(edits.iter().any(|edit| matches!(edit.item(), Item::Pin { key, rank: None } if key == "playlist:lantern")));
-    assert!(edits.iter().any(|edit| matches!(edit.item(), Item::Theme { name } if name == "Dusk")));
-    assert!(edits.iter().any(|edit| matches!(edit.item(), Item::Dates { dates, .. } if dates == &[32, 32])));
-}
-
 fn claim(profile: &mut Profile, shape: u64, generation: u64, now: i64) -> (u64, QueueClaim) {
     let mut claim = QueueClaim::default();
     claim.chose(nexus_core::ways::Owed { count: false, claim: true }, now, 7);
@@ -525,14 +487,14 @@ fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
 
 #[test]
 fn a_cutover_requires_verified_capability_and_is_permanent_for_that_profile() {
-    assert_eq!(mode(false, false, Some(true)), Mode::Released);
-    assert_eq!(mode(false, true, None), Mode::AwaitHello);
-    assert_eq!(mode(false, true, Some(false)), Mode::Paused);
-    assert_eq!(mode(false, true, Some(true)), Mode::Shared);
+    assert_eq!(mode(false, None), Mode::AwaitHello);
+    assert_eq!(mode(false, Some(false)), Mode::Paused);
+    assert_eq!(mode(false, Some(true)), Mode::Shared);
 
-    for capability in [None, Some(false), Some(true)] {
-        assert_eq!(mode(true, false, capability), Mode::Paused);
-    }
+    assert_eq!(mode(true, None), Mode::Paused);
+    assert_eq!(mode(true, Some(false)), Mode::Paused);
+    assert_eq!(mode(true, Some(true)), Mode::Shared);
+}
     assert_eq!(mode(true, true, None), Mode::Paused);
     assert_eq!(mode(true, true, Some(false)), Mode::Paused);
     assert_eq!(mode(true, true, Some(true)), Mode::Shared);

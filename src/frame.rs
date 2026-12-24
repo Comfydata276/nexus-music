@@ -145,9 +145,7 @@ unsafe extern "system" fn on_message(
         crate::controller::post(crate::listening::calendar_changed);
     }
     if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 {
-        if crate::nexus::shared_state_enabled() {
-            crate::controller::post(|ctl| ctl.refresh_shared());
-        }
+        crate::controller::post(|ctl| ctl.refresh_shared());
         // Liked songs or a playlist on screen is asked for again (C59).
         crate::controller::post(|ctl| ctl.came_to_front());
     }

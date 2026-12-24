@@ -642,14 +642,11 @@ pub struct Controller {
     pub move_standing: RefCell<nexus_core::moving::Standing>,
     /// The mix made to rules whose menu is open.
     pub menu_rule: Cell<Option<u64>>,
-    /// Legacy device-sync notices. Diagnostics drains these as typed counts on the window.
+    /// What sharing has said in Account (`sync_says`). Diagnostics drains these as typed counts
+    /// on the window.
     pub said: RefCell<std::collections::VecDeque<(i64, String)>>,
     /// Something to say once the window is up (the settings file was damaged, say).
     startup_note: RefCell<Option<String>>,
-    /// What another device was playing more recently than anything was done here.
-    /// What another device has been playing, on offer as "Continue here", with the server's
-    /// clock beside this PC's as the read that found it measured it.
-    pub elsewhere: RefCell<Option<(crate::subsonic::PlayQueue, nexus_core::time::Clock)>>,
     /// Songs that have been played, newest first, including the one playing now.
     pub history: RefCell<Vec<config::Played>>,
     pub(crate) history_cleared_at: Cell<i64>,
@@ -715,9 +712,6 @@ pub struct Controller {
     pub gateway_check_after_ms: Cell<u64>,
     /// Waits before asking again for a song whose stream stopped arriving.
     pub retry_timer: slint::Timer,
-    /// Sharing with other devices (see `sync`): the timers that pass changes on and look
-    /// for others', whether an exchange is under way (and another is wanted after it), and
-    /// the playlist that holds the shared data.
     /// Search: what's on offer under the search box, a count that tells a late answer from
     /// the current one, and the timer and flag for keeping the library copy up to date.
     /// How the last import of playlists went, as a page to show, and the songs it couldn't find.
@@ -757,32 +751,14 @@ pub struct Controller {
     preview_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     library_timer: slint::Timer,
     library_busy: Cell<bool>,
-    pub sync_timer: slint::Timer,
-    pub sync_look_timer: slint::Timer,
-    pub queue_timer: slint::Timer,
-    /// The exchange with the server, and the save of the queue: one of each at a time.
-    pub exchange: crate::sync::Turn,
-    pub(crate) legacy_sharing: crate::sync::LegacySharing,
+    /// Sharing with the person's other devices (see `sync`), and what is said in Account when
+    /// this PC isn't sharing as it should.
     pub(crate) sharing: crate::sync::shared::Sharing,
-    pub queue_save: crate::sync::Turn,
-    /// The server's clock minus this PC's, as the last exchange measured it; and what is
-    /// said under the setting when this PC isn't sharing as it should (see `sync`).
-    pub clock: Cell<nexus_core::time::Clock>,
     pub sync_note: RefCell<String>,
-    /// Which sign-in, with sharing on, is current: a number that moves on at every sign-in
-    /// and sign-out and whenever sharing is switched off. Whatever was asked of the server
-    /// under an earlier number is dropped when it arrives, and a worker about to send
-    /// looks at it once more.
-    pub session: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Songs in other devices' Recently played that the server said it doesn't have, so
-    /// they aren't asked for again this run.
-    pub history_missing: RefCell<std::collections::HashSet<String>>,
     /// Whose the queue in the player is (another device's, taken up and not touched here
-    /// since: kept with the queue's place between runs), and which queue a save was
-    /// prepared for.
+    /// since: kept with the queue's place between runs).
     pub queue_owner: crate::sync::QueueOwner,
-    /// When the queue last changed here (or, for one taken from another device, there), and
-    /// a fingerprint of it as last saved, to tell a real change from a save of the same thing.
+    /// When the queue last changed here (or, for one taken from another device, there).
     pub queue_stamp: Cell<i64>,
     /// The number of the queue that is in the player now, for a move of music that waits
     /// for the sound of the queue it put in and of no other (`link`). **It moves at one
@@ -791,7 +767,6 @@ pub struct Controller {
     /// or the server, the queue brought back at a start, the player emptied. Changing a
     /// queue in place (adding, removing, moving, shuffling, following its list) keeps it.
     pub queue_number: Cell<u64>,
-    pub queue_sig: Cell<u64>,
     /// The shape (see `config::queue_shape`) of the queue as last written to disk.
     pub queue_saved: Cell<u64>,
     /// While set, emptying the queue leaves the saved copy alone.
@@ -847,7 +822,7 @@ impl Controller {
         // it is entered, before anything of it is written (`load_account`).
         {
             if let Some(dir) = paths.settings.parent() {
-                config::clear_settings_leftovers(dir, &settings.account_file(), "");
+                config::clear_settings_leftovers(dir);
             }
             if let Some(dir) = paths.crash_log.parent() {
                 config::clear_data_leftovers(dir);
@@ -883,7 +858,7 @@ impl Controller {
             tracks_model: Rc::new(VecModel::default()),
             track_view: RefCell::default(),
             page_added: RefCell::default(),
-            added: RefCell::new(crate::added::Added::load(paths.added.clone())),
+            added: RefCell::default(),
             play_from: RefCell::new(None),
             selection: RefCell::default(),
             selection_anchor: Cell::new(None),
@@ -899,7 +874,6 @@ impl Controller {
             menu_rule: Cell::new(None),
             said: RefCell::default(),
             startup_note: RefCell::new(startup_note),
-            elsewhere: RefCell::default(),
             play_log: RefCell::new(None),
             history: RefCell::new(config::load_history(&paths.history)),
             history_cleared_at: Cell::new(0),
@@ -975,21 +949,11 @@ impl Controller {
             preview_latest: Default::default(),
             library_timer: slint::Timer::default(),
             library_busy: Cell::new(false),
-            sync_timer: slint::Timer::default(),
-            sync_look_timer: slint::Timer::default(),
-            queue_timer: slint::Timer::default(),
-            legacy_sharing: Default::default(),
             sharing: Default::default(),
-            exchange: Default::default(),
-            queue_save: Default::default(),
-            clock: Cell::new(nexus_core::time::Clock::Unmeasured),
             sync_note: RefCell::default(),
-            session: Default::default(),
-            history_missing: RefCell::default(),
             queue_owner: Default::default(),
             queue_stamp: Cell::new(0),
             queue_number: Cell::new(0),
-            queue_sig: Cell::new(crate::playback::queue_fingerprint(&Playback::new(&Settings::default()))),
             queue_quiet: Cell::new(false),
             queue_saved: Cell::new(0),
             keep_saved_queue: Cell::new(false),
@@ -1446,12 +1410,12 @@ impl Controller {
 
     /// Saves the settings after a change the person made: flushed to the disk.
     pub fn save_settings(&self) {
-        self.with_released_settings(|settings| settings.save(&self.paths.settings));
+        self.with_own_settings(|settings| settings.save(&self.paths.settings));
     }
 
-    /// Saves the settings in passing, as an exchange or a new queue starting does.
+    /// Saves the settings in passing, as a new queue starting does.
     pub fn save_settings_in_passing(&self) {
-        self.with_released_settings(|settings| settings.save_in_passing(&self.paths.settings));
+        self.with_own_settings(|settings| settings.save_in_passing(&self.paths.settings));
     }
 
     // ---- start-up and sign-in ----------------------------------------------------------------
@@ -1881,7 +1845,7 @@ impl Controller {
             self.look_when_due();
         }
         // Coming back to the app: see what's happened on other devices meanwhile.
-        self.look_elsewhere();
+        self.refresh_shared();
         self.came_to_front();
     }
 
@@ -1923,9 +1887,6 @@ impl Controller {
         // From the first moment of shutting down, nothing more is asked of the Nexus server:
         // no ask is granted its send, and what is running is ended.
         crate::nexus::quitting();
-        // Nothing more is sent to keep in step: a write about to be made is not, and an
-        // answer on its way is dropped.
-        self.let_go();
         self.save_queue();
         // (The settings are written once, waiting for the disk, as the app ends: `main`.)
         let _ = slint::quit_event_loop();
@@ -2672,10 +2633,8 @@ impl Controller {
             let (playlist, dated, fresh) = (report.playlist.clone(), report.dated.clone(), !report.existed);
             self.change_added(move |added| {
                 added.record_at(&playlist, &dated, fresh, now);
-                false
             });
         }
-        self.share_soon();
         self.invalidate("playlist:");
         self.sidebar_changed();
         if reports.iter().any(|report| report.added > 0) {
@@ -3051,7 +3010,6 @@ impl Controller {
         self.leave_player(message);
         // The queue starts from whatever the server has.
         self.queue_stamp.set(0);
-        self.settings.borrow_mut().sync_playlist.clear();
         self.save_settings();
     }
 
@@ -3062,10 +3020,7 @@ impl Controller {
         self.history_cleared_at.set(cleared);
         // The Jams went with it on the server.
         self.forget_past_jams();
-        // Fence released exchanges already on their way before clearing the local copy.
-        self.let_go();
         self.history.borrow_mut().clear();
-        self.history_missing.borrow_mut().clear();
         self.play_log.replace(None);
         crate::plays::release();
         // The log is written on this thread. Forget it before reopening the
@@ -4890,11 +4845,8 @@ impl Controller {
 
     // ---- sidebar -------------------------------------------------------------------------------
 
-    /// The list of playlists has been read from the server, by [`Self::reload_playlists`]
-    /// or by a look at what other devices have changed (which reads it anyway).
-    pub fn playlists_arrived(self: &Rc<Self>, mut playlists: Vec<Playlist>) {
-        // The playlist the app keeps its shared data in isn't one to listen to.
-        playlists.retain(|p| !nexus_core::playlists::unlisted(&p.name, false));
+    /// The list of playlists has been read from the server, by [`Self::reload_playlists`].
+    pub fn playlists_arrived(self: &Rc<Self>, playlists: Vec<Playlist>) {
         *self.playlists.borrow_mut() = playlists;
         self.show_playlists();
         self.preload_playlists();

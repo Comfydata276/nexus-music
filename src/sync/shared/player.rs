@@ -592,17 +592,14 @@ impl Controller {
         Some(format!("{} — {}", song.title, song.artist_label()))
     }
 
-    pub(crate) fn continue_shared_queue(self: &Rc<Self>) -> bool {
-        if self.shared_enabled().is_none() {
-            return false;
-        }
+    /// "Continue here" in the queue: the queue another device is on, taken up or asked for.
+    pub fn continue_here(self: &Rc<Self>) {
         if !self.sharing.network.borrow().as_ref().is_some_and(Session::active) {
-            self.clear_shared_offer();
-            return true;
+            return self.clear_shared_offer();
         }
         let player = &self.sharing.player;
         if player.continuing.get().is_some() {
-            return true;
+            return;
         }
         let offered = player.offer.borrow().as_ref().map(|offer| (offer.source, offer.revision));
         if let Some((source, revision)) = offered
@@ -614,7 +611,6 @@ impl Controller {
                 self.pickup_queue(offer);
             }
         }
-        true
     }
 
     pub(crate) fn shared_queue_continue_started(&self, nonce: Nonce, revision: u64) {

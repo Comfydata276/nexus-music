@@ -85,15 +85,6 @@ impl fmt::Display for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-/// An answer, with the server's clock as the answer gave it (its `Date`, in seconds since
-/// 1970; `None` if it gave none that can be read) and this PC's clock as it arrived.
-#[derive(Debug, Clone)]
-pub struct Timed<T> {
-    pub value: T,
-    pub date: Option<i64>,
-    pub received: i64,
-}
-
 // ---------------------------------------------------------------------------------------------
 // Models
 // ---------------------------------------------------------------------------------------------
@@ -103,9 +94,8 @@ pub struct Timed<T> {
 #[cfg(test)]
 pub use nexus_core::model::ReplayGain;
 use nexus_core::library::Stamp;
-pub use nexus_core::model::{Album, AlbumList, Artist, ArtistInfo, Credit, Found, Genre, LyricLine, Lyrics, PlayQueue, Playlist, ScanStatus, ServerInfo, Song};
+pub use nexus_core::model::{Album, AlbumList, Artist, ArtistInfo, Credit, Found, Genre, LyricLine, Lyrics, Playlist, ScanStatus, ServerInfo, Song};
 use nexus_core::model::shifted;
-pub use nexus_core::step::Stated;
 
 // ---------------------------------------------------------------------------------------------
 // Client
@@ -751,7 +741,7 @@ impl Client {
             }
         }
         let mut settle = Settle(&self.inner.gate, Some("The music server didn't answer.".into()));
-        let answer: ApiResult<serde_json::Value> = self.call_timed_once(CLIENT_NAME, "ping", &[], None, PROOF_TIMEOUT).map(|timed| timed.value);
+        let answer: ApiResult<serde_json::Value> = self.call_once("ping", &[], None, PROOF_TIMEOUT);
         match &answer {
             Ok(_) => settle.1 = None,
             Err(error) => settle.1 = Some(error.to_string()),
@@ -791,11 +781,6 @@ impl Client {
     }
 
     fn url(&self, endpoint: &str, params: &[(&str, &str)]) -> String {
-        self.url_as(CLIENT_NAME, endpoint, params)
-    }
-
-    /// `app` is the name the request gives for this app.
-    fn url_as(&self, app: &str, endpoint: &str, params: &[(&str, &str)]) -> String {
         let i = &self.inner;
         let mut url = format!(
             "{}/rest/{endpoint}?u={}&t={}&s={}&v={API_VERSION}&c={}&f=json",
@@ -803,7 +788,7 @@ impl Client {
             encode(&i.username),
             i.token,
             i.salt,
-            encode(app)
+            encode(CLIENT_NAME)
         );
         for (k, v) in params {
             url.push('&');
@@ -962,43 +947,30 @@ impl Client {
         params: &[(&str, &str)],
         field: Option<&str>,
     ) -> ApiResult<T> {
-        self.call_as(CLIENT_NAME, endpoint, params, field, API_TIMEOUT)
+        self.call_within(endpoint, params, field, API_TIMEOUT)
     }
 
     /// `limit` is how long to wait for the whole answer.
-    fn call_as<T: DeserializeOwned + Default>(
+    fn call_within<T: DeserializeOwned + Default>(
         &self,
-        app: &str,
         endpoint: &str,
         params: &[(&str, &str)],
         field: Option<&str>,
         limit: Duration,
     ) -> ApiResult<T> {
-        self.call_timed(app, endpoint, params, field, limit).map(|answer| answer.value)
-    }
-
-    /// As `call_as`, with the server's clock as the answer gave it.
-    fn call_timed<T: DeserializeOwned + Default>(
-        &self,
-        app: &str,
-        endpoint: &str,
-        params: &[(&str, &str)],
-        field: Option<&str>,
-        limit: Duration,
-    ) -> ApiResult<Timed<T>> {
         self.begin()?;
-        self.call_timed_once(app, endpoint, params, field, limit)
+        self.call_once(endpoint, params, field, limit)
     }
 
-    fn call_timed_once<T: DeserializeOwned + Default>(
+    /// As `call_within`, whatever the login's proof says: the proof itself is made with it.
+    fn call_once<T: DeserializeOwned + Default>(
         &self,
-        app: &str,
         endpoint: &str,
         params: &[(&str, &str)],
         field: Option<&str>,
         limit: Duration,
-    ) -> ApiResult<Timed<T>> {
-        let url = self.url_as(app, endpoint, params);
+    ) -> ApiResult<T> {
+        let url = self.url(endpoint, params);
         // A long list of song ids can outgrow what servers and proxies accept in an address,
         // so those go in the body of a POST instead (the OpenSubsonic "formPost" extension).
         let response = match url.split_once('?') {
@@ -1009,10 +981,6 @@ impl Client {
             return Err(busy);
         }
         let status = response.status().as_u16();
-        // The server's clock, and this PC's as the answer's headers arrived.
-        let date = response.headers().get("date").and_then(|date| date.to_str().ok()).and_then(nexus_core::time::http_date);
-        let received = chrono::Utc::now().timestamp();
-        let timed = |value: T| Timed { value, date, received };
         let reader = response.into_body().into_reader();
         let unexpected = || match status {
             502..=504 => ApiError::Gateway(status),
@@ -1039,12 +1007,11 @@ impl Client {
             Some(field) => match body.get_mut(field) {
                 Some(v) => v.take(),
                 // An empty library section is simply omitted from the response.
-                None => return Ok(timed(T::default())),
+                None => return Ok(T::default()),
             },
             None => body.take(),
         };
         serde_json::from_value(value)
-            .map(timed)
             .map_err(|e| ApiError::NotSubsonic(format!("Unexpected response from {endpoint}: {e}")))
     }
 
@@ -1248,54 +1215,10 @@ impl Client {
         self.call("getPlaylist", &[("id", id)], Some("playlist"))
     }
 
-    /// The playlists as the server states them, for keeping devices in step (see `sync`):
-    /// an owner or a comment the answer leaves out is `None`, not empty. With the server's
-    /// clock.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn playlists_stated(&self) -> ApiResult<Timed<Vec<Stated>>> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Wrap {
-            playlist: Vec<Stated>,
-        }
-        let answer = self.call_timed::<Wrap>(CLIENT_NAME, "getPlaylists", &[], Some("playlists"), API_TIMEOUT)?;
-        Ok(Timed { value: answer.value.playlist, date: answer.date, received: answer.received })
-    }
-
-    /// The list of playlists, **asked for once and read both ways**: as the server states
-    /// them ([`Client::playlists_stated`]) and as the app lists them
-    /// ([`Client::playlists`]). A look at what other devices have changed wants both, and
-    /// they are the same request. The second reading takes nothing from the first: if the
-    /// answer can't be read as the app lists playlists, that half is `None` and the stated
-    /// half stands, exactly as it would have asked by itself.
-    pub fn playlists_both(&self) -> ApiResult<(Option<Vec<Playlist>>, Timed<Vec<Stated>>)> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Wrap {
-            playlist: Vec<serde_json::Value>,
-        }
-        let answer = self.call_timed::<Wrap>(CLIENT_NAME, "getPlaylists", &[], Some("playlists"), API_TIMEOUT)?;
-        let all = serde_json::Value::Array(answer.value.playlist);
-        let stated: Vec<Stated> =
-            serde_json::from_value(all.clone()).map_err(|e| ApiError::NotSubsonic(format!("Unexpected response from getPlaylists: {e}")))?;
-        Ok((serde_json::from_value(all).ok(), Timed { value: stated, date: answer.date, received: answer.received }))
-    }
-
-    /// One playlist as the server states it, without its songs.
-    pub fn playlist_stated(&self, id: &str) -> ApiResult<Timed<Stated>> {
-        self.call_timed(CLIENT_NAME, "getPlaylist", &[("id", id)], Some("playlist"), API_TIMEOUT)
-    }
-
     pub fn create_playlist(&self, name: &str, song_ids: &[String]) -> ApiResult<Playlist> {
         let mut params = vec![("name", name)];
         params.extend(song_ids.iter().map(|id| ("songId", id.as_str())));
         self.call("createPlaylist", &params, Some("playlist"))
-    }
-
-    /// Replaces a playlist's comment, and keeps the playlist private.
-    pub fn set_playlist_comment(&self, id: &str, comment: &str) -> ApiResult<()> {
-        let params = [("playlistId", id), ("comment", comment), ("public", "false")];
-        self.call::<serde_json::Value>("updatePlaylist", &params, None).map(drop)
     }
 
     pub fn song(&self, id: &str) -> ApiResult<Song> {
@@ -1304,25 +1227,8 @@ impl Client {
 
     /// As `song`, waiting no longer than `limit` for it.
     pub fn song_within(&self, id: &str, limit: Duration) -> ApiResult<Song> {
-        self.call_as(CLIENT_NAME, "getSong", &[("id", id)], Some("song"), limit)
+        self.call_within("getSong", &[("id", id)], Some("song"), limit)
     }
-
-    /// Saves the play queue on the server, where other devices can pick it up. `device`
-    /// is recorded as who saved it. `position` is in milliseconds.
-    pub fn save_play_queue(&self, device: &str, ids: &[String], current: &str, position: u64) -> ApiResult<()> {
-        let position = position.to_string();
-        let mut params: Vec<(&str, &str)> = ids.iter().map(|id| ("id", id.as_str())).collect();
-        params.push(("current", current));
-        params.push(("position", &position));
-        self.call_as::<serde_json::Value>(device, "savePlayQueue", &params, None, API_TIMEOUT).map(drop)
-    }
-
-    /// The play queue last saved on the server (empty if there isn't one), with the server's
-    /// clock as this answer gives it: the time a saved queue changed is the server's, and is compared with this PC's.
-    pub fn play_queue_timed(&self) -> ApiResult<Timed<PlayQueue>> {
-        self.call_timed(CLIENT_NAME, "getPlayQueue", &[], Some("playQueue"), API_TIMEOUT)
-    }
-
 
     pub fn rename_playlist(&self, id: &str, name: &str) -> ApiResult<()> {
         self.call::<serde_json::Value>("updatePlaylist", &[("playlistId", id), ("name", name)], None)
@@ -1421,7 +1327,7 @@ impl Client {
 
     /// The same, waiting no longer than `limit` for the answer.
     pub fn scan_status_within(&self, limit: Duration) -> ApiResult<ScanStatus> {
-        self.call_as(CLIENT_NAME, "getScanStatus", &[], Some("scanStatus"), limit)
+        self.call_within("getScanStatus", &[], Some("scanStatus"), limit)
     }
 
     pub fn scrobble(&self, id: &str, submission: bool) -> ApiResult<()> {

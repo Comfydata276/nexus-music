@@ -39,7 +39,7 @@ use crate::ui;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::nexus::live_line_enabled() && crate::nexus::shared_state_enabled())
+    *ENABLED.get_or_init(|| crate::nexus::live_line_enabled())
 }
 
 /// The one switch (design D2, 5.6): one-host linking, off unless a build says otherwise.

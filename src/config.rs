@@ -51,8 +51,6 @@ pub struct Paths {
     pub songs: PathBuf,
     /// Songs saved for listening without the server.
     pub downloads: PathBuf,
-    /// When songs were added to playlists, as far as this app has seen.
-    pub added: PathBuf,
     /// Every play and when it happened (see `plays`).
     pub plays: PathBuf,
 }
@@ -114,7 +112,6 @@ impl Paths {
             diagnostics: data.join("diagnostics.txt"),
             history: config.join("history.json"),
             pending: config.join("pending.json"),
-            added: config.join("playlist-added.json"),
             covers: cache.join("covers"),
             pages: cache.join("pages"),
             buffers: cache.join("buffers"),
@@ -210,23 +207,12 @@ pub struct Settings {
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
-    /// A made-up name for this device, so it can tell its own saved queue from others'.
-    pub device_id: String,
-    /// The id of the playlist that holds what's shared between devices, once known.
-    pub sync_playlist: String,
-    /// When the pins and the theme that were last agreed with the server were chosen (see
-    /// `choices`; kept beside them so a version before this one reads the file as its own).
-    pub pins_at: i64,
-    pub theme_at: i64,
-    /// What this PC holds of the choices shared between devices (the pins, each list's
-    /// shuffle and sort, the theme): what was last agreed with the server, and the changes
-    /// made here since, each kept as the change (see `nexus_core::step`). What is shown,
-    /// and what the rest of the app reads, is the two together: `pinned_playlists`, `lists`
-    /// and `theme` above, brought up to date by `show`.
+    /// The pins, each list's shuffle and sort and the theme chosen here with nobody's shared
+    /// choices open: what was agreed, and the changes made since, each kept as the change (see
+    /// `nexus_core::step`). An account's own are kept with it (`sync::profile`). What is shown,
+    /// and what the rest of the app reads, is `pinned_playlists`, `lists` and `theme` above,
+    /// brought up to date by `show`.
     pub choices: nexus_core::step::Choices,
-    /// 1 once `choices` has been filled in. A file from a version that stamped whole values
-    /// has none: its choices are then agreed, at the times they have (see `arrange`).
-    pub in_step: u8,
     /// Offline mode: don't contact the server; play downloads only.
     pub offline: bool,
     /// Keep the title bar Windows draws, instead of the app's own.
@@ -297,12 +283,7 @@ impl Default for Settings {
             cache_ahead: 3,
             requests_account: String::new(),
             device_name: String::new(),
-            device_id: String::new(),
-            sync_playlist: String::new(),
-            pins_at: 0,
-            theme_at: 0,
             choices: Default::default(),
-            in_step: 0,
             offline: false,
             standard_title_bar: false,
             theme: THEMES[0].name.to_string(),
@@ -476,23 +457,7 @@ impl Settings {
 
     fn read(path: &Path) -> Option<Settings> {
         let bytes = fs::read(path).ok()?;
-        let mut settings: Settings = serde_json::from_slice(&bytes).ok()?;
-        settings.arrange();
-        Some(settings)
-    }
-
-    /// Brings a file from a version that stamped whole values (0.40.4 and before) under the
-    /// present arrangement: every choice already in it is "agreed", at the time it has, or
-    /// "long ago" where it has none. Nothing is lost and nothing is given a new time; what
-    /// is shown is what was. Done once (`in_step`).
-    fn arrange(&mut self) {
-        if self.in_step >= 1 {
-            return;
-        }
-        let agreed = nexus_core::step::Agreed::from_stamped(&self.pinned_playlists, self.pins_at, &self.theme, self.theme_at, &self.lists, THEMES[0].name);
-        self.choices = nexus_core::step::Choices { agreed, ..Default::default() };
-        self.in_step = 1;
-        self.show();
+        serde_json::from_slice(&bytes).ok()
     }
 
     /// The sign-in these settings hold: the server's address as the app keeps it, and the
@@ -502,25 +467,6 @@ impl Settings {
     /// can't run into each other.)
     pub fn account(&self) -> String {
         format!("{}\n{}", self.server, self.username)
-    }
-
-    /// That account as part of a file's name: as much of it as reads easily, and then a
-    /// short hash of exactly what it is, so that no two accounts share a file, on a disk
-    /// that ignores case either.
-    pub fn account_file(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let host = self.server.trim_start_matches("https://").trim_start_matches("http://");
-        let mut readable = String::new();
-        for c in format!("{host} {}", self.username).chars() {
-            match c.to_ascii_lowercase() {
-                c if c.is_ascii_lowercase() || c.is_ascii_digit() => readable.push(c),
-                _ if readable.ends_with('-') || readable.is_empty() => {}
-                _ => readable.push('-'),
-            }
-        }
-        let readable: String = readable.chars().take(40).collect();
-        let hash: String = Sha256::digest(self.account().as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-        format!("{}-{hash}", readable.trim_end_matches('-'))
     }
 
     /// Brings what is shown up to date with `choices`: what was agreed with the server,
@@ -533,8 +479,6 @@ impl Settings {
         if THEMES.iter().any(|theme| theme.name == shown.theme) {
             self.theme = shown.theme;
         }
-        self.pins_at = self.choices.agreed.pins_at;
-        self.theme_at = self.choices.agreed.theme_at;
     }
 
     /// Reads the settings when the app starts. A file that can't be read (cut short by a
@@ -548,14 +492,9 @@ impl Settings {
     /// `load_checked`, moving a damaged file aside by `aside_by` (a test's, to have it fail).
     fn load_checked_by(path: &Path, aside_by: fn(&Path, &Path) -> std::io::Result<()>) -> (Settings, Option<String>) {
         let backup = backup_of(path);
-        let fresh = || {
-            let mut settings = Settings::default();
-            settings.arrange();
-            settings
-        };
         if !path.exists() {
             // A first run, or the file was deleted to start afresh.
-            return (fresh(), None);
+            return (Settings::default(), None);
         }
         if let Some(settings) = Settings::read(path) {
             // Good: this is the copy to fall back on next time.
@@ -574,7 +513,7 @@ impl Settings {
             ),
             None => "Your settings file couldn't be read, there was no copy to fall back on, and it couldn't be moved aside. The app has started with its default settings, which will take its place when they are next saved.".to_string(),
         };
-        (fresh(), Some(note))
+        (Settings::default(), Some(note))
     }
 
     /// Saves the settings after a change the person made: flushed to the disk.
@@ -584,8 +523,7 @@ impl Settings {
         }
     }
 
-    /// Saves the settings in passing, as an exchange or a new queue starting does: not
-    /// waiting for the disk (`Durable::InPassing`).
+    /// Saves the settings in passing, as a new queue starting does: not waiting for the disk (`Durable::InPassing`).
     pub fn save_in_passing(&self, path: &Path) {
         if let Ok(json) = serde_json::to_vec_pretty(self) {
             let _ = write_in_passing(path, &json);
@@ -1023,32 +961,10 @@ pub(crate) fn clear_leftovers(dir: &Path, own: impl Fn(&str) -> bool, old: &[Str
     }
 }
 
-/// The settings folder's leftovers, for the account signed in: `account_file` as the kept
-/// copy of the shared record names it (`Settings::account_file`), `account_stem` as what
-/// waits to be sent does (`controller::account_stem`). Another account's are left: they
-/// are never read, and are cleared when it next starts the app.
-pub fn clear_settings_leftovers(dir: &Path, account_file: &str, account_stem: &str) {
-    const FILES: [&str; 8] = ["settings.json", "queue.json", "queue-place.json", "history.json", "playlist-added.json", "asked.json", "asking.json", "plays.log"];
-    let pending = format!("pending-{account_stem}.json");
-    let kept = format!("shared-record-kept-{account_file}-");
-    let own = |name: &str| {
-        // (The kept copy's version is digits and dots, and nothing else.)
-        let version = name.strip_prefix(kept.as_str()).and_then(|rest| rest.strip_suffix(".json"));
-        let kept_copy = version.is_some_and(|version| !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.'));
-        FILES.contains(&name) || (!account_stem.is_empty() && name == pending) || (!account_file.is_empty() && kept_copy)
-    };
-    // What 0.40.10 and the versions before it could leave: each file's stem with `.tmp`
-    // (written beside its place and renamed: the settings, the queue's two files, Recently
-    // played, when songs were added, the log of plays rewritten, what waits to be sent), the
-    // batch's `asking.json.part`, and the kept copy's `.tmp` from 0.40.8 to 0.40.10.
-    let mut old: Vec<String> = ["settings.tmp", "queue.tmp", "queue-place.tmp", "history.tmp", "playlist-added.tmp", "plays.tmp", "asking.json.part"].map(String::from).to_vec();
-    if !account_stem.is_empty() {
-        old.push(format!("pending-{account_stem}.tmp"));
-    }
-    if !account_file.is_empty() {
-        old.extend(["0.40.8", "0.40.9", "0.40.10"].map(|version| format!("shared-record-kept-{account_file}-{version}.tmp")));
-    }
-    clear_leftovers(dir, own, &old);
+/// The settings folder's leftovers, but for each account's (`clear_account_leftovers`).
+pub fn clear_settings_leftovers(dir: &Path) {
+    const FILES: [&str; 5] = ["settings.json", "queue.json", "queue-place.json", "history.json", "plays.log"];
+    clear_leftovers(dir, |name| FILES.contains(&name), &[]);
 }
 
 /// One account's own, when it is entered (before anything of it is written): its list of
@@ -1481,14 +1397,14 @@ mod tests {
         // What a killed run left beside it, half written, is never read; nor is it cleared
         // by a write in passing (it could be another write's, under way), only when the app
         // starts, before anything is written.
-        let left = [dir.join("queue.json.999999.0.tmp"), dir.join("queue.tmp")];
+        let left = [dir.join("queue.json.999999.0.tmp"), dir.join("queue.json.999999.1.tmp")];
         for left in &left {
             fs::write(left, "the new q").unwrap();
         }
         write_surely(&path, b"the new queue").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "the new queue");
         assert!(left.iter().all(|left| fs::read_to_string(left).unwrap() == "the new q"));
-        clear_settings_leftovers(&dir, "", "");
+        clear_settings_leftovers(&dir);
         assert_eq!(names_in(&dir), ["queue.json"]);
         // The power goes the moment the new file has its name: it is the whole new file,
         // because it was flushed before it was given the name. (Not flushed, as
@@ -1732,41 +1648,20 @@ mod tests {
                 fs::write(dir.join(name), "x").unwrap();
             }
         };
-        // The settings folder, for the account signed in ("acct-1a2b" in the kept copy's
-        // name, "server_ann" in the lists'): this version's names for its own files, and the
-        // exact names 0.40.10 and before could leave. Not another account's, nor anything
-        // else.
+        // The settings folder: this version's names for its own files, and nothing else.
         let settings = root.join("config");
-        let cleared = [
-            "settings.json.4242.0.tmp",
-            "plays.log.1.17.tmp",
-            "pending-server_ann.json.9.3.tmp",
-            "shared-record-kept-acct-1a2b-0.40.11.json.77.0.tmp",
-            "settings.tmp",
-            "queue.tmp",
-            "queue-place.tmp",
-            "history.tmp",
-            "playlist-added.tmp",
-            "plays.tmp",
-            "asking.json.part",
-            "pending-server_ann.tmp",
-            "shared-record-kept-acct-1a2b-0.40.10.tmp",
-        ];
+        let cleared = ["settings.json.4242.0.tmp", "plays.log.1.17.tmp"];
         let left = [
-            "asked.json",
             "notes.tmp",
-            "pending-server_bob.tmp",
             "pending-server_bob.json.9.3.tmp",
             "queue.json.12.tmp",
             "settings.json.x.0.tmp",
             "settings.json.4242.0.tmp.txt",
             "settingsx.tmp",
-            "shared-record-kept-acct-9f9f-0.40.10.tmp",
-            "shared-record-kept-acct-1a2b-notes.json.77.0.tmp",
         ];
         made(&settings, &cleared);
         made(&settings, &left);
-        clear_settings_leftovers(&settings, "acct-1a2b", "server_ann");
+        clear_settings_leftovers(&settings);
         let mut left = left.to_vec();
         left.sort();
         assert_eq!(names(&settings), left);
@@ -1791,8 +1686,8 @@ mod tests {
     fn everything_of_1x_is_in_folders_of_its_own() {
         let home = Path::new("home");
         let paths = Paths::own(&home.join("config"), &home.join("cache"), &home.join("data"));
-        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, plays } = &paths;
-        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, plays] {
+        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, plays } = &paths;
+        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, plays] {
             let own = ["config", "cache", "data"].iter().any(|dir| path.starts_with(home.join(dir).join(OWN)));
             assert!(own, "{} is not 1.x's own", path.display());
         }
@@ -1830,8 +1725,8 @@ mod tests {
         let table = include_str!("../docs/FILES.md");
         let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
         let folder = |path: &Path| format!("{}\\", name(path));
-        // Each named by what the app names it with, for an account and a version.
-        let (account, version) = ("<account>", "<version>");
+        // Each named by what the app names it with, for an account.
+        let account = "<account>";
         let pages = paths.pages.join("<sign-in>");
         let mut named = vec![
             name(&crash_seen(&paths)),
@@ -1839,7 +1734,6 @@ mod tests {
             name(&library_file(&pages)),
             name(&sounds_file(&pages)),
             folder(&lyrics_dir(&pages)),
-            name(&crate::sync::kept_file(&paths.settings, account, version)),
             name(&crate::downloads::index_file(&paths.downloads, account)),
             name(&crate::downloads::collections_file(&paths.downloads, account)),
             name(&crate::plays::log_file(&paths.plays)),
@@ -1871,10 +1765,9 @@ mod tests {
             buffers,
             songs,
             downloads,
-            added,
             plays,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &plays].map(|path| name(path)));
+        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &plays].map(|path| name(path)));
         named.extend([&exports, &covers, &buffers, &songs, &downloads].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]
@@ -1908,48 +1801,23 @@ mod tests {
     }
 
     #[test]
-    fn a_settings_file_from_a_version_that_stamped_its_choices_loses_and_redates_nothing() {
+    fn a_choice_made_with_nobodys_open_is_kept_as_the_change_and_on_the_disk() {
         use nexus_core::step::Change;
-        use nexus_core::sync::LONG_AGO;
         let dir = std::env::temp_dir().join(format!("nexus-settings-step-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        // As 0.40.4 wrote it: pins with their time, a theme chosen before sharing existed
-        // (no time), a list sorted at a known time and one shuffled before lists had times.
-        fs::write(
-            &path,
-            br#"{"server":"https://music.example.org","pinned_playlists":["p1","p2"],"pins_at":1700000000,"theme":"Ocean","theme_at":0,
-                "lists":{"liked":{"shuffle":false,"sort":2,"descending":true,"sort_chosen":true,"at":1700000500},"album:a":{"shuffle":true,"sort":0,"descending":false,"sort_chosen":false,"at":0}},
-                "sync":true,"device_id":"0badc0de","sync_playlist":"abc"}"#,
-        )
-        .unwrap();
+        // A first run has nothing agreed, and shows the usual theme.
         let (mut settings, note) = Settings::load_checked(&path);
         assert!(note.is_none());
-        // Everything it showed, it shows.
-        assert_eq!((settings.pinned_playlists.as_slice(), settings.theme.as_str()), (["p1".to_string(), "p2".to_string()].as_slice(), "Ocean"));
-        assert_eq!((settings.lists["liked"].sort, settings.lists["liked"].descending, settings.lists["album:a"].shuffle), (2, true, true));
-        // And each choice is agreed, at the time it had, or "long ago" where it had none.
-        let agreed = &settings.choices.agreed;
-        assert_eq!((agreed.pins.len(), agreed.pins_at, agreed.theme.as_str(), agreed.theme_at), (2, 1_700_000_000, "Ocean", LONG_AGO));
-        assert_eq!((agreed.lists["liked"].at, agreed.lists["album:a"].at), (1_700_000_500, LONG_AGO));
-        assert!(settings.choices.waiting.is_empty() && settings.in_step == 1);
-        // A change made now is kept as the change, puts no time on anything, and is on the
-        // disk before it is shown.
+        assert_eq!((settings.theme.as_str(), settings.choices.agreed.theme.as_str()), ("Violet", ""));
         assert!(settings.choices.change(&settings.account(), Change::Pin("p3".into())));
-        assert_eq!(settings.account(), "https://music.example.org\n");
+        assert!(settings.choices.change(&settings.account(), Change::Theme("Ocean".into())));
         settings.show();
         assert!(settings.save_surely(&path));
         let (again, _) = Settings::load_checked(&path);
-        assert_eq!(again.pinned_playlists, ["p1", "p2", "p3"]);
-        assert_eq!((again.pins_at, again.choices.agreed.pins.len(), again.choices.waiting.len()), (1_700_000_000, 2, 1));
-        // The usual theme, never chosen, is nobody's choice; and a first run has nothing agreed.
-        fs::write(&path, br#"{"theme":"Violet"}"#).unwrap();
-        assert_eq!(Settings::load_checked(&path).0.choices.agreed.theme_at, 0);
-        fs::remove_file(&path).unwrap();
-        let (fresh, _) = Settings::load_checked(&path);
-        let agreed = &fresh.choices.agreed;
-        assert_eq!((fresh.in_step, agreed.theme.as_str(), agreed.theme_at, agreed.pins_at, agreed.lists.len()), (1, "Violet", 0, 0, 0));
+        assert_eq!((again.pinned_playlists.as_slice(), again.theme.as_str()), (["p3".to_string()].as_slice(), "Ocean"));
+        assert_eq!((again.choices.agreed.pins.len(), again.choices.waiting.len()), (0, 2));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1970,15 +1838,6 @@ mod tests {
         assert_ne!(of(&long, "one").account(), of(&long, "two").account());
         // The same server and name are the same account, every time.
         assert_eq!(dot.account(), of(home, "alice.smith").account());
-        // In a file's name: no two accounts share one, on a disk that ignores case either;
-        // and it is made of nothing a file's name can't hold, and isn't long.
-        let all = [dot, under, of(home, "Alice"), of(home, "alice"), of(&long, "one"), of(&long, "two"), of("http://music.example.org", "alice"), of(home, "")];
-        let names: Vec<String> = all.iter().map(|settings| settings.account_file()).collect();
-        let folded: std::collections::HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
-        assert_eq!(folded.len(), names.len(), "{names:?}");
-        assert!(names.iter().all(|name| name.len() <= 64 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')), "{names:?}");
-        // Readable, as far as it goes.
-        assert!(names[0].starts_with("music-example-org-alice-smith-"), "{names:?}");
     }
 
     #[test]

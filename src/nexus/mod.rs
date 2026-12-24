@@ -269,11 +269,6 @@ pub(crate) fn sharing_line_place(scope: nexus_core::nexus::client::AppScope) -> 
     signin::sharing_line_place(scope)
 }
 
-pub(crate) fn shared_state_enabled() -> bool {
-    // Debug builds can switch off shared state with NEXUS_TEST_SHARED_STATE=0.
-    test_var("NEXUS_TEST_SHARED_STATE").as_deref() != Some("0")
-}
-
 pub(crate) fn sharing_supported(scope: nexus_core::nexus::client::AppScope) -> bool {
     signin::sharing_supported(scope)
 }

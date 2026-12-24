@@ -524,7 +524,7 @@ impl Controller {
         self.resume_waiting();
         self.ask_waiting();
         self.sync_collections();
-        self.look_elsewhere();
+        self.refresh_shared();
     }
 }
 

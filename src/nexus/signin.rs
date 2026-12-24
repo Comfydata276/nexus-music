@@ -1063,9 +1063,7 @@ pub fn install(ui: &ui::MainWindow) {
     if crate::link::one_host() {
         machine().client.host_jams();
     }
-    if super::shared_state_enabled() {
-        machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
-    }
+    machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
     boundaries::register();
     let _ = std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock);
     send_job(Job::Legacy(legacy));
@@ -2414,7 +2412,7 @@ fn shared_entry(paths: &config::Paths) -> Option<crate::sync::shared::Entry> {
         device: account::DeviceId::new(saved.device)?,
         restore: saved.restore,
     };
-    crate::sync::shared::Entry::inspect(&paths.settings, scope, saved.life, legacy_now().clone())
+    Some(crate::sync::shared::Entry::inspect(&paths.settings, scope, saved.life))
 }
 
 pub(super) fn music_hand_is_current(handed: (u64, u64)) -> bool {

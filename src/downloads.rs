@@ -4240,8 +4240,8 @@ mod tests {
         let mut downloads = Downloads::load(dir.clone(), "someone");
         let ids: Vec<String> = (0..20).map(|n| format!("s{n}")).collect();
         let before = flushes();
-        // In passing: a batch arriving and ending, Recently played, the settings saved by an
-        // exchange, when songs were added, the crash note's marker.
+        // In passing: a batch arriving and ending, Recently played, the settings saved by a
+        // new queue, the crash note's marker.
         for id in &ids {
             fs::write(dir.join(format!("{id}.flac")), b"x").unwrap();
             downloads.add(entry(id, &format!("{id}.flac"), 1));
@@ -4250,7 +4250,6 @@ mod tests {
         downloads.save_if_due(true);
         crate::config::save_history(&dir.join("history.json"), &[]);
         crate::config::Settings::default().save_in_passing(&dir.join("settings.json"));
-        crate::added::Added::load(dir.join("playlist-added.json")).record("p", &ids, 1_700_000_000);
         assert_eq!(flushes(), before, "a write in passing waited for the disk on the window's thread");
         // A press: twenty downloads removed at once, the list flushed once.
         downloads.remove_many(&ids);
