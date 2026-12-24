@@ -35,7 +35,7 @@ pub use kept::{Due, Fill, Kept, wants};
 pub use known::{ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Look, Mark, Parts};
 pub use many::Went;
 pub use page::{ARRIVED_LISTED, Page, Part, Section, Shown, entry};
-pub use said::{Button, NOTE_MS, Note, Question};
+pub use said::{Button, NOTE_MS, Note, OFFLINE, Question};
 pub use sample::{ClipAddress, SOUND_HEADER, SOUND_PATH, SampleDo, SampleMark, Sampled, Sampler, Setting, Sound, TICKET_MS, Ticket};
 pub use suggested::{
     BECAUSE_MAX, Beside, POPULAR_SHOWN, STORY_CHARS, SUGGESTED_SHOWN, SUGGESTED_TITLE, Story, Suggested, Suggestion, artist_answer,
@@ -195,6 +195,12 @@ pub struct Song {
 impl Song {
     pub fn named(title: Text, artist: Text) -> Self {
         Self { title, artist, recording_id: None, artist_id: None, album: None, album_id: None, length_ms: None, track: None, disc: None }
+    }
+
+    /// The album it is on, to be asked for whole. None: too little is known of it.
+    /// (Whether it can be asked for just now: [`Known::album_to_ask`].)
+    pub fn whole_album(&self) -> Option<Album> {
+        Some(Album { album_id: self.album_id.clone()?, artist_id: self.artist_id.clone()?, title: self.album.clone()?, artist: self.artist.clone() })
     }
 }
 

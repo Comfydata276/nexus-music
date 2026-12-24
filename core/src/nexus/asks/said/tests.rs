@@ -34,7 +34,7 @@ fn a_press_is_answered_in_words() {
     assert_eq!(said(Some(asked)), ("Asked for “Isobar”.".into(), "Take back"));
     let old = Note::asked(&row(song("Isobar"), State::TakenBack, 0));
     assert_eq!(said(Some(old)), ("Couldn't ask for “Isobar”. Try again.".into(), ""), "nothing was asked for");
-    let not = |trouble| said(Note::not_asked(&song("Isobar"), trouble)).0;
+    let not = |trouble| said(Note::not_asked(&song("Isobar"), trouble, false)).0;
     assert_eq!(not(Trouble::NoAnswer), "Couldn't ask for “Isobar”. Try again.");
     assert_eq!(not(Trouble::Busy { wait_ms: 5 }), "Couldn't ask for “Isobar”. Try again.");
     assert_eq!(not(Trouble::Refused { reason: Refusal::TooManyOpen }), Refusal::TooManyOpen.sentence());
@@ -52,8 +52,18 @@ fn a_change_is_answered_in_words() {
     assert_eq!(said(Note::changed(&row(album(), State::TakenBack, 3))), ("Took “Tides” off the list. What's already here stays.".into(), "Undo"));
     assert_eq!(said(Note::changed(&row(song("Isobar"), State::Asked, 0))), ("Looking for “Isobar” again.".into(), ""));
     assert_eq!(Note::changed(&row(song("Isobar"), State::Here, 1)), None);
-    assert_eq!(Note::not_changed(Trouble::Stopped), None);
-    assert_eq!(said(Note::not_changed(Trouble::Refused { reason: Refusal::NotNow })).0, Refusal::NotNow.sentence());
+    assert_eq!(said(Note::not_changed(Trouble::Refused { reason: Refusal::NotNow }, false)).0, Refusal::NotNow.sentence());
+}
+
+#[test]
+fn what_offline_mode_stopped_is_said_to_be_so() {
+    let went = Went { songs: true, taken: 0, total: 9, trouble: Some(Trouble::Stopped) };
+    let notes = |offline| [Note::not_asked(&song("Isobar"), Trouble::Stopped, offline), Note::not_changed(Trouble::Stopped, offline), went.note(offline)];
+    for note in notes(true) {
+        assert_eq!(said(note), (OFFLINE.into(), ""));
+    }
+    assert_eq!(notes(false), [None, None, None], "signed out: nobody waits to hear it");
+    assert_eq!(said(Note::not_changed(Trouble::NoAnswer, true)).0, Trouble::NoAnswer.sentence(), "it was sent before that");
 }
 
 #[test]
@@ -64,7 +74,7 @@ fn a_decision_is_answered_in_words() {
 
 #[test]
 fn several_are_answered_in_words() {
-    let went = |songs, taken, total, trouble| said(Went { songs, taken, total, trouble }.note());
+    let went = |songs, taken, total, trouble| said(Went { songs, taken, total, trouble }.note(false));
     assert_eq!(went(false, 9, 9, None), ("Asked for 9 albums.".into(), "Requests"));
     assert_eq!(went(true, 1, 1, None), ("Asked for 1 song.".into(), "Requests"));
     assert_eq!(went(true, 463, 500, None), ("463 were asked for. Ask for the rest when some have arrived.".into(), "Requests"));

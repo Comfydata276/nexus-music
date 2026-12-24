@@ -326,6 +326,62 @@ fn what_is_in_the_library_is_here_whatever_was_asked_for() {
     assert_eq!(known.to_ask(&albums), [What::Album(albums[0].album.clone())], "no single, nothing that is here or asked for");
 }
 
+/// Song 1, on this album.
+fn on_album(n: u64) -> Song {
+    let What::Song(one) = song(1) else { panic!() };
+    Song { album: Some(text("Tides")), album_id: Some(mbid(n)), artist_id: Some(mbid(2)), ..one }
+}
+
+fn album(n: u64) -> What {
+    What::Album(Album { album_id: mbid(n), artist_id: mbid(2), title: text("Tides"), artist: text("Saffron Pylon") })
+}
+
+#[test]
+fn a_song_of_an_album_that_is_asked_for_is_asked_for_with_it() {
+    use State::*;
+    let of_album = |state| Row { what: album(50), ..row(9, state) };
+    let song = What::Song(on_album(50));
+    for (state, mark) in [
+        (Asked, Mark::Requested(id(9))), (Waiting, Mark::Requested(id(9))), (Coming, Mark::Requested(id(9))), (Check, Mark::Requested(id(9))), (NotOut, Mark::Requested(id(9))),
+        // Then the song by itself may be had, or the album was asked for no longer.
+        (Failed, Mark::Free), (Part, Mark::Free), (TakenBack, Mark::Free),
+    ] {
+        let mut known = known(vec![of_album(state)]);
+        assert_eq!(known.mark(&song), mark, "{state:?}");
+        assert_eq!(known.press(song.clone(), request(1)).is_some(), mark == Mark::Free, "{state:?}");
+    }
+    assert_eq!(known(vec![of_album(Coming)]).mark(&What::Song(on_album(51))), Mark::Free, "on another album");
+    // The song has a request of its own: that one says how it stands, unless it couldn't be had.
+    assert_eq!(known(vec![of_album(Coming), row(1, Waiting)]).mark(&song), Mark::Requested(id(1)));
+    assert_eq!(known(vec![of_album(Coming), row(1, Failed)]).mark(&song), Mark::Requested(id(9)));
+    assert_eq!(known(vec![of_album(Part), row(1, Failed)]).mark(&song), Mark::TryAgain(id(1)));
+    // Pressed, and it came while the app was open.
+    let mut known = known(Vec::new());
+    known.press(album(50), request(1));
+    assert_eq!(known.mark(&song), Mark::Asking);
+    known.pressed(ON, request(1), of_album(Asked), 0);
+    let look = known.look(0).unwrap();
+    known.took(look, vec![of_album(Here)], false, 0);
+    assert_eq!(known.mark(&song), Mark::Here);
+}
+
+#[test]
+fn the_whole_album_of_a_song_can_be_asked_for_until_it_is() {
+    let song = on_album(50);
+    assert_eq!(song.whole_album().map(What::Album), Some(album(50)));
+    for less in [Song { album: None, ..song.clone() }, Song { album_id: None, ..song.clone() }, Song { artist_id: None, ..song.clone() }] {
+        assert_eq!(less.whole_album(), None);
+        assert_eq!(known(Vec::new()).album_to_ask(&less), None);
+    }
+    let mut none = known(Vec::new());
+    assert_eq!(none.album_to_ask(&song), Some(album(50)));
+    none.press(album(50), request(1));
+    assert_eq!(none.album_to_ask(&song), None);
+    for (state, may) in [(State::Coming, false), (State::Failed, true), (State::Part, true), (State::TakenBack, true)] {
+        assert_eq!(known(vec![Row { what: album(50), ..row(9, state) }]).album_to_ask(&song).is_some(), may, "{state:?}");
+    }
+}
+
 #[test]
 fn several_are_marked_until_their_rows_are_read() {
     let mut known = known(Vec::new());
@@ -345,11 +401,20 @@ fn several_are_marked_until_their_rows_are_read() {
     assert_eq!(known.many_call(), None);
     known.took(before, Vec::new(), false, 0);
     assert_eq!(known.mark(&song(2)), Mark::Asking);
+    // The next need not wait for the look.
+    assert!(known.press_many(vec![song(3)], &mut new_id));
+    let (third, wants) = known.many_call().unwrap();
+    assert_eq!((wants, known.mark(&song(2)), known.mark(&song(3))), (vec![song(3)], Mark::Asking, Mark::Asking));
     assert_eq!(known.look_in(0, false, false), Some(0), "looked at at once");
     let look = known.look(0).unwrap();
     known.took(look, vec![Row { what: song(2), ..row(8, State::Asked) }, Row { what: song(1), ..row(7, State::Asked) }], false, 0);
     assert_eq!((known.mark(&song(1)), known.mark(&song(2))), (Mark::Requested(id(7)), Mark::Requested(id(8))));
-    assert!(known.press_many(vec![song(3)], &mut new_id));
+    assert_eq!((known.mark(&song(3)), known.look_in(0, false, false)), (Mark::Asking, Some(LOOK_AFTER_MS)), "still being sent: no look at once for it");
+    assert_eq!(known.many_answered(ON, third, Ok(1), 0), Some(Went { songs: true, taken: 1, total: 1, trouble: None }));
+    assert_eq!((known.mark(&song(3)), known.look_in(0, false, false)), (Mark::Asking, Some(0)));
+    let look = known.look(0).unwrap();
+    known.took(look, Vec::new(), false, 0);
+    assert_eq!(known.mark(&song(3)), Mark::Free);
 }
 
 #[test]

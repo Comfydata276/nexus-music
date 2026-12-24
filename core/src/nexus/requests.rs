@@ -1860,7 +1860,7 @@ impl RequestError {
 
 pub const APP_DISABLED: &str = "Requests aren’t switched on for this account. The Nexus server admin decides who can make requests.";
 pub const APP_CHECKING: &str = "Checking whether requests are available…";
-pub const APP_OFFLINE: &str = "Turn off Offline mode to use Requests.";
+pub const APP_OFFLINE: &str = super::asks::OFFLINE;
 pub const APP_SIGN_IN: &str = "Sign in to Nexus Music to use Requests.";
 pub const APP_UNAVAILABLE: &str = "Requests can’t be reached right now. Nexus Music will retry.";
 pub const APP_REVOKED: &str = "Requests are no longer available for this account. The Nexus server admin manages access.";

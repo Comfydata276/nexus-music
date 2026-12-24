@@ -37,8 +37,8 @@ impl Many {
         self.calls.front().cloned()
     }
 
-    pub fn asks_for(&self, what: &What) -> bool {
-        self.wants.iter().any(|want| want.same(what))
+    pub fn asks_for(&self, it: impl Fn(&What) -> bool) -> bool {
+        self.wants.iter().any(it)
     }
 
     pub fn ended(&self) -> Option<u64> {

@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 /// How long a note with a button stands.
 pub const NOTE_MS: u64 = 8_000;
 
+/// Said of a press that Offline mode stopped, and on the Requests page.
+pub const OFFLINE: &str = "Turn off Offline mode to use Requests.";
+
 /// A sentence that passes, with one button at most.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Note {
@@ -80,10 +83,22 @@ impl Note {
         Self::with(format!("Asked for “{}”.", row.what.title()), Button::TakeBack(row.row))
     }
 
-    /// A press was not taken. None: nobody waits to hear it.
-    pub fn not_asked(what: &What, trouble: Trouble) -> Option<Self> {
+    /// A press was let go of ([`Trouble::Stopped`]). `offline`: Offline mode is on now, and so
+    /// that is why. Else nobody waits to hear it: they signed out.
+    fn stopped(offline: bool) -> Option<Self> {
+        offline.then(|| Self::plain(OFFLINE))
+    }
+
+    /// Several were asked for ([`super::Known::press_many`]) while those before were being sent.
+    pub fn still_asking() -> Self {
+        Self::plain("Still asking for the ones before. Try again in a moment.")
+    }
+
+    /// A press was not taken. `offline`: whether Offline mode is on now. None: nobody waits to
+    /// hear it.
+    pub fn not_asked(what: &What, trouble: Trouble, offline: bool) -> Option<Self> {
         match trouble {
-            Trouble::Stopped => None,
+            Trouble::Stopped => Self::stopped(offline),
             Trouble::NoAnswer | Trouble::Busy { .. } => Some(Self::plain(format!("Couldn't ask for “{}”. Try again.", what.title()))),
             Trouble::Refused { reason } => Some(Self::plain(reason.sentence())),
         }
@@ -120,9 +135,10 @@ impl Note {
         Self::plain(if kept { format!("Kept “{title}”.") } else { format!("Looking for another “{title}”.") })
     }
 
-    /// A row could not be taken off, tried again or decided: look at the list, too.
-    pub fn not_changed(trouble: Trouble) -> Option<Self> {
-        (trouble != Trouble::Stopped).then(|| Self::plain(trouble.sentence()))
+    /// A row could not be taken off, tried again or decided: look at the list, too. `offline`
+    /// and None as in [`Note::not_asked`].
+    pub fn not_changed(trouble: Trouble, offline: bool) -> Option<Self> {
+        if trouble == Trouble::Stopped { Self::stopped(offline) } else { Some(Self::plain(trouble.sentence())) }
     }
 
     /// What has come, from [`super::Kept::library_read`]. `filled`: the names of the playlists
@@ -150,12 +166,12 @@ impl Note {
 }
 
 impl Went {
-    /// None: nobody waits to hear it.
-    pub fn note(self) -> Option<Note> {
+    /// `offline` and None as in [`Note::not_asked`].
+    pub fn note(self, offline: bool) -> Option<Note> {
         let were = |taken: u32| if taken == 1 { "1 was".to_owned() } else { format!("{taken} were") };
         let what = |count: u32| counted(count as usize, self.songs);
         Some(match (self.taken, self.trouble) {
-            (0, Some(Trouble::Stopped)) => return None,
+            (0, Some(Trouble::Stopped)) => return Note::stopped(offline),
             (0, Some(Trouble::Refused { reason })) => Note::plain(reason.sentence()),
             (0, _) => Note::plain(format!("Couldn't ask for {}. Try again.", what(self.total))),
             (taken, Some(_)) => Note::with(format!("{} asked for. Couldn't ask for the rest. Try again.", were(taken)), Button::Requests),

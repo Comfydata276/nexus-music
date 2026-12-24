@@ -7,7 +7,7 @@
 //! what to send, when to look again, and what is shown meanwhile. (`now_ms` is the time of day.)
 
 use super::many::Many;
-use super::{FoundAlbum, FoundSong, Refusal, Row, RowId, State, Trouble, What};
+use super::{FoundAlbum, FoundSong, Refusal, Row, RowId, Song, State, Trouble, What};
 use crate::nexus::account::RequestId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,8 +102,10 @@ pub struct Known {
     presses: Vec<Press>,
     /// What the server had already when it was asked for: no request was made.
     had: Vec<What>,
-    /// Several asked for with one press.
+    /// Several asked for with one press, while calls of it are to be sent.
     many: Option<Many>,
+    /// Those before it, until their rows are read.
+    ended: Vec<Many>,
     /// Rows being taken off or tried again.
     changing: BTreeSet<RowId>,
     /// When the last look ended, and how many pages it read.
@@ -206,9 +208,7 @@ impl Known {
                 (self.failures, self.trouble) = (0, None);
                 self.after = self.after.filter(|after| *after > self.began);
                 // What was asked for with one press has its rows now.
-                if self.many.as_ref().is_some_and(|many| many.ended().is_some_and(|turn| turn < look.turn)) {
-                    self.many = None;
-                }
+                self.ended.retain(|many| many.ended().is_none_or(|turn| turn >= look.turn));
                 None
             }
         }
@@ -244,7 +244,7 @@ impl Known {
             return None;
         }
         let Some((ended, pages)) = self.looked else { return Some(self.held_until.saturating_sub(at_ms)) };
-        let every = if self.many.as_ref().is_some_and(|many| many.ended().is_some()) {
+        let every = if !self.ended.is_empty() {
             0
         } else if in_front {
             LOOK_MS.saturating_mul(pages.into()).min(LOOK_LONGEST_MS)
@@ -299,26 +299,37 @@ impl Known {
         self.rows().filter(|row| row.state.open()).count()
     }
 
+    /// A song of an album that is asked for is asked for with it.
     pub fn mark(&self, what: &What) -> Mark {
-        let pressed = self.presses.iter().any(|press| press.out && press.what.same(what));
-        if pressed || self.many.as_ref().is_some_and(|many| many.asks_for(what)) {
+        let alone = self.mark_of(|other| other.same(what));
+        let What::Song(Song { album_id: Some(album_id), .. }) = what else { return alone };
+        if !matches!(alone, Mark::Free | Mark::TryAgain(_)) {
+            return alone;
+        }
+        // (Where the album couldn't be had, or not all of it, the song can be asked for by itself.)
+        match self.mark_of(|other| matches!(other, What::Album(album) if album.album_id == *album_id)) {
+            Mark::Free | Mark::TryAgain(_) => alone,
+            with_album => with_album,
+        }
+    }
+
+    fn mark_of(&self, it: impl Fn(&What) -> bool) -> Mark {
+        let pressed = self.presses.iter().any(|press| press.out && it(&press.what));
+        if pressed || self.many.iter().chain(&self.ended).any(|many| many.asks_for(&it)) {
             return Mark::Asking;
         }
+        let without = || if self.had.iter().any(&it) { Mark::Here } else { Mark::Free };
         // The newest request for it says how it stands.
-        let Some(held) = self.rows.values().rev().find(|held| held.row.what.same(what)) else { return self.mark_without(what) };
+        let Some(held) = self.rows.values().rev().find(|held| it(&held.row.what)) else { return without() };
         let id = held.row.row;
         match held.row.state {
             State::TakenBack if self.changing.contains(&id) => Mark::Asking,
             State::Here if held.awaited => Mark::Here,
             // Taken off; or here long ago, by the row, and yet the search says it is not.
-            State::TakenBack | State::Here => self.mark_without(what),
+            State::TakenBack | State::Here => without(),
             state if state.missing() => if self.changing.contains(&id) { Mark::Asking } else { Mark::TryAgain(id) },
             _ => Mark::Requested(id),
         }
-    }
-
-    fn mark_without(&self, what: &What) -> Mark {
-        if self.had.iter().any(|had| had.same(what)) { Mark::Here } else { Mark::Free }
     }
 
     /// The same for something a search or a page found: what is in the library is here whatever
@@ -329,6 +340,12 @@ impl Known {
 
     pub fn mark_album(&self, found: &FoundAlbum) -> Mark {
         if found.have { Mark::Here } else { self.mark(&What::Album(found.album.clone())) }
+    }
+
+    /// "Request the whole album", in the menu of a song: what it asks for. None: no such entry,
+    /// as the album is here, asked for, or not known well enough.
+    pub fn album_to_ask(&self, song: &Song) -> Option<What> {
+        song.whole_album().map(What::Album).filter(|album| matches!(self.mark(album), Mark::Free | Mark::TryAgain(_)))
     }
 
     /// What "Request all 9 albums" asks for: the albums, not the singles and EPs, that are
@@ -416,8 +433,9 @@ impl Known {
     // ---- several at once ---------------------------------------------------------------------------
 
     /// All of an artist's albums, or a list of songs, asked for with one press. False: there is
-    /// nothing to ask for, or the press before is not done. Then send [`Known::many_call`],
-    /// and after each answer the next, until there is none.
+    /// nothing to ask for, or calls of the press before are still to be sent: say
+    /// [`super::Note::still_asking`]. Else send [`Known::many_call`], and after each answer the
+    /// next, until there is none.
     pub fn press_many(&mut self, wants: Vec<What>, new_id: impl FnMut() -> Option<RequestId>) -> bool {
         if self.many.is_some() {
             return false;
@@ -440,9 +458,7 @@ impl Known {
         let turn = self.turn;
         let many = self.many.as_mut().filter(|many| many.call().is_some_and(|(sent, _)| sent == id))?;
         let went = many.answered(answer, turn)?;
-        if went.taken == 0 {
-            self.many = None;
-        }
+        self.ended.extend(self.many.take().filter(|_| went.taken > 0));
         self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
         Some(went)
     }
