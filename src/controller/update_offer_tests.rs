@@ -8,6 +8,8 @@ use std::time::Duration;
 use slint::platform::Key;
 use slint::ComponentHandle;
 
+use crate::config::{Paths, Settings};
+use crate::controller::Controller;
 use crate::keyboard::{button_with_the_keyboard, tests::Shown};
 use crate::ui;
 use crate::update::Release;
@@ -150,6 +152,47 @@ fn that_it_starts_fresh_is_not_said_again_after_a_sign_in() {
     assert!(app.get_signed_in() && !app.get_starts_fresh());
     ctl.leave("");
     assert!(!app.get_signed_in() && !app.get_starts_fresh(), "signed out in the same run");
+}
+
+/// Who closes the app before signing in is told again at the next start, and at every one until
+/// somebody has signed in. After that at none, signed out or not.
+#[test]
+fn that_it_starts_fresh_is_said_at_every_start_until_somebody_has_signed_in() {
+    let _loop = crate::controller::test_loop::take();
+    let home = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-fresh-until")));
+    let paths = Paths::in_dir(&home);
+    let kept = || Settings::load_checked(&paths.settings).0.starts_fresh;
+    // One start of the app, to its end: whether it is said on the sign-in screen, before and after.
+    // It ends with nothing saved but what was saved on the way, as when it is killed.
+    let start = |sign_in: bool| {
+        let ctl = Controller::test_window(paths.clone());
+        let app = ctl.ui.global::<ui::App>();
+        let before = app.get_starts_fresh();
+        if sign_in {
+            // In Offline mode nothing is sent to the made-up music server.
+            ctl.settings.borrow_mut().offline = true;
+            ctl.enter(crate::subsonic::Client::from_pair("https://music.example.org", "ada", "salt", "token"), None, false);
+            ctl.leave("");
+        }
+        let after = app.get_starts_fresh();
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        (before, after)
+    };
+    assert_eq!(start(false), (false, false), "a PC that never had 0.x");
+
+    // The first run over 0.x, as it is found.
+    Settings::load_checked(&paths.settings).0.settle_fresh(true, &paths.settings);
+    assert!(kept(), "kept as soon as it is known");
+    // A later run finds nothing by itself, and takes nothing back.
+    Settings::load_checked(&paths.settings).0.settle_fresh(false, &paths.settings);
+    for again in ["the second start", "the third"] {
+        assert_eq!(start(false), (true, true), "{again}, nobody signed in yet");
+    }
+    assert_eq!(start(true), (true, false), "signed in, then out");
+    assert!(!kept());
+    assert_eq!(start(false), (false, false), "the start after it");
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 /// An update is looked for again when Offline mode ends, and not over and over. (In the tests a

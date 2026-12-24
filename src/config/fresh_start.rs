@@ -157,10 +157,11 @@ fn what_0x_left_is_there_after_1x_has_run_and_none_of_it_is_taken() {
     let _ = fs::remove_dir_all(&home);
 }
 
-/// That it starts fresh is said in 1.x's first run on a PC that had 0.x: not on a new PC, and not
-/// again, an update of 1.x or a time back on 0.x in between or not.
+/// 1.x's first run on a PC that had 0.x is known for one: not on a new PC, and not again, an update
+/// of 1.x or a time back on 0.x in between or not. (How long it is said:
+/// `controller::update_offer_tests`.)
 #[test]
-fn that_it_starts_fresh_is_said_in_the_first_run_over_0x_alone() {
+fn the_first_run_over_0x_is_known_and_no_other_is_taken_for_it() {
     let home = std::env::temp_dir().join(super::temp_for(Path::new("nexus-says-fresh")));
     let config = home.join("config");
     assert!(!first_over_an_older(&config), "a new PC");

@@ -845,6 +845,8 @@ impl Controller {
                 config::clear_data_leftovers(dir);
             }
         }
+        settings.settle_fresh(config::starts_fresh(), &paths.settings);
+        ui.global::<ui::App>().set_starts_fresh(settings.starts_fresh);
         let settings_songs_dir = settings.songs_dir.clone();
         crate::mixes::set_rules(settings.rule_mixes.clone());
         crate::audio::source::clean_stale(&paths.buffers);
@@ -1441,7 +1443,6 @@ impl Controller {
         let app = self.ui.global::<ui::App>();
         let beta = if crate::update::built_as_beta() { " (beta)" } else { "" };
         app.set_app_version(format!("{}{beta}", crate::version::VERSION).into());
-        app.set_starts_fresh(config::starts_fresh());
         let settings = self.settings.borrow().clone();
         app.set_server(settings.server.as_str().into());
         app.set_username(settings.username.as_str().into());
@@ -2354,6 +2355,10 @@ impl Controller {
         self.sync_history();
         app.set_signed_in(true);
         // Said until the first sign-in: the old songs may have been downloaded again by a later one.
+        if self.settings.borrow().starts_fresh {
+            self.settings.borrow_mut().starts_fresh = false;
+            self.save_settings_in_passing();
+        }
         app.set_starts_fresh(false);
         *self.nav.borrow_mut() = Nav::default();
         self.cache.borrow_mut().clear();

@@ -31,8 +31,8 @@ pub fn inside(chosen: &Path) -> PathBuf {
 /// What [`starts_fresh`] answers: found out as the folders are first made in this run.
 static STARTS_FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// Whether this is 1.x's first run on a PC that had 0.x, as its sign-in screen then says until
-/// somebody has signed in (`Controller::enter`), and in no later run.
+/// Whether this is 1.x's first run on a PC that had 0.x. What the sign-in screen says of it stays
+/// longer (`Settings::starts_fresh`).
 pub fn starts_fresh() -> bool {
     STARTS_FRESH.get().copied().unwrap_or(false)
 }
@@ -238,6 +238,10 @@ pub struct Settings {
     /// The version whose installer the app last started. Offered once more, that version didn't go
     /// in, which nothing else tells: a quiet installer has no word of its own.
     pub update_started: String,
+    /// 1.x has taken the place of 0.x on this PC and nobody has signed in since: the sign-in screen
+    /// says that it starts fresh. Set in the first run ([`starts_fresh`]), and cleared by the first
+    /// sign-in (`Controller::enter`), however often the app is started in between.
+    pub starts_fresh: bool,
     /// The person has been told that the settings folder's drive can't make hard links
     /// (`no_links_note`).
     pub said_no_links: bool,
@@ -297,6 +301,7 @@ impl Default for Settings {
             update_channel: String::new(),
             update_notified: String::new(),
             update_started: String::new(),
+            starts_fresh: false,
             said_no_links: false,
             sign_in_address: String::new(),
             sign_in_email: String::new(),
@@ -468,6 +473,15 @@ impl Settings {
     pub fn settle_update(&mut self, running: &str) {
         if nexus_core::update::version(&self.update_started) <= nexus_core::update::version(running) {
             self.update_started.clear();
+        }
+    }
+
+    /// Keeps that this first run is over 0.x, at once: no later run can tell, and this one may end
+    /// before the settings are next saved.
+    pub fn settle_fresh(&mut self, first_over_an_older: bool, path: &Path) {
+        if first_over_an_older {
+            self.starts_fresh = true;
+            self.save_in_passing(path);
         }
     }
 
