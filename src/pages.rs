@@ -553,8 +553,12 @@ fn asking(label: &str) -> Result<(crate::requests::Connection, crate::asks::Clie
     Ok((connection, crate::asks::Client::new(connection.context)))
 }
 
+/// (With "Try again" where that may help; and it is asked for again each time it is opened.)
 fn no_answer(label: &str, trouble: nexus_core::nexus::asks::Trouble) -> PageData {
-    PageData { label: label.into(), cover_round: label == "Artist", empty: trouble.sentence().into(), local: true, ..Default::default() }
+    PageData {
+        label: label.into(), cover_round: label == "Artist", empty: trouble.sentence().into(), local: true,
+        action: if trouble.may_pass() { "Try again".into() } else { String::new() }, offers_retry: true, ..Default::default()
+    }
 }
 
 /// An artist as the wider world knows them (`beyond::artist`).
@@ -568,7 +572,7 @@ fn outside_artist(id: &str) -> PageData {
 }
 
 /// An album that isn't in the library, or not all of it (`beyond::album`).
-fn outside_album(id: &str) -> PageData {
+pub(crate) fn outside_album(id: &str) -> PageData {
     let (connection, client) = match asking("Album") { Ok(asking) => asking, Err(page) => return page };
     let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Album", nexus_core::nexus::asks::Trouble::NoAnswer) };
     match client.album(id) {
@@ -730,11 +734,13 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
         };
         return Ok(PageData { title: "Search".into(), shelves, ..Default::default() });
     }
-    if let Some((connection, link)) = crate::requests::link(query) {
+    // (Nothing is looked for in the library by a link.)
+    if let Some(link) = nexus_core::nexus::asks::link(query) {
         let mut page = PageData { context: "that link".into(), ..Default::default() };
-        match link {
-            Ok(_) => beyond::looking(&mut page, connection.number),
-            Err(refusal) => page.empty = refusal.sentence().into(),
+        match (link, crate::requests::current()) {
+            (Err(refusal), _) => page.empty = refusal.sentence().into(),
+            (Ok(_), Some(connection)) => beyond::looking(&mut page, connection.number),
+            (Ok(_), None) => page.empty = crate::requests::status_text().into(),
         }
         return Ok(page);
     }

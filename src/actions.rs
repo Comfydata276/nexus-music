@@ -450,8 +450,11 @@ impl Controller {
             let mut entries = Vec::new();
             if asked.own.is_some() { entries.push(self.entry("play-asked", "Play", icons.get_play_fill())); }
             if asked.may_try_again { entries.push(self.entry("try-now", "Try now", icons.get_refresh_cw())); }
-            entries.push(self.entry("open-asked", if asked.own.is_some() { "Go to album" } else { "Open album" }, icons.get_disc_3()));
+            if let Some(page) = self.page_asked(&asked) {
+                entries.push(self.entry("open-asked", if matches!(page, crate::controller::Route::Album(_)) { "Go to album" } else { "Open album" }, icons.get_disc_3()));
+            }
             if asked.may_take_back { entries.push(self.entry("take-off", "Take off the list", icons.get_x())); }
+            if entries.is_empty() { return; }
             let (title, connection) = (asked.what.title().to_owned(), self.page.borrow().request_connection);
             return self.open_menu(Target::Request { connection, asked: Box::new(asked) }, &title, entries, x, y);
         }

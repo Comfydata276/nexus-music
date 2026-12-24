@@ -5,7 +5,8 @@
 use std::sync::{Arc, Mutex};
 
 use nexus_core::nexus::account::{AccountId, Receipt, Reply, SessionId, Stamp, StampTag};
-use nexus_core::nexus::asks::{self, Album, Answer, Call, FoundAlbum, Mbid, Row, RowId, Song, State, Text, What};
+use nexus_core::nexus::asks::{self, Album, Row, RowId, Song, State, Text, What};
+pub(crate) use nexus_core::nexus::asks::{Answer, Call, FoundAlbum, FoundArtist, Mbid};
 use nexus_core::nexus::proto::BackendId;
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 
@@ -112,6 +113,10 @@ pub(crate) fn album(n: u64, title: &str) -> FoundAlbum {
         album: Album { album_id: mbid(n), artist_id: mbid(1), title: text(title), artist: text("Brindle Hollow") },
         single: false, have: false, here: None, of: None, year: Some(1998), picture: None,
     }
+}
+
+pub(crate) fn artist(n: u64, name: &str) -> FoundArtist {
+    FoundArtist { artist_id: mbid(n), name: text(name), about: None, picture: None }
 }
 
 pub(crate) fn row(n: u64, what: What, state: State) -> Row {

@@ -35,6 +35,8 @@ pub(crate) struct Beyond {
     on: On,
     /// How each album stands, as last marked.
     marks: HashMap<String, Mark>,
+    /// Of an album's page: how many of its songs were here when it was read.
+    here: usize,
 }
 
 /// Which page it is on.
@@ -134,7 +136,7 @@ pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlb
 pub(crate) fn album(connection: u64, album: FoundAlbum, songs: &[FoundSong], index: Option<&Index>) -> PageData {
     let several = songs.iter().any(|song| song.song.disc.is_some_and(|disc| disc > 1));
     let own = Here::of(index);
-    let rows = songs.iter().map(|found| {
+    let rows: Vec<OfferData> = songs.iter().map(|found| {
         let number = match (found.song.disc.filter(|_| several), found.song.track) {
             (Some(disc), Some(track)) => format!("{disc}-{track}"),
             (None, Some(track)) => track.to_string(),
@@ -143,6 +145,7 @@ pub(crate) fn album(connection: u64, album: FoundAlbum, songs: &[FoundSong], ind
         // The page says which album it is.
         OfferData { number, about: String::new(), cover: String::new(), ..song_row(&UnderSong::of(found.clone(), &own)) }
     }).collect();
+    let here = here_of(&rows);
     PageData {
         label: if album.single { "Single or EP" } else { "Album" }.into(),
         title: album.album.title.as_str().into(),
@@ -155,7 +158,7 @@ pub(crate) fn album(connection: u64, album: FoundAlbum, songs: &[FoundSong], ind
         artist_id: album.album.artist_id.as_str().into(),
         local: true,
         request_connection: connection,
-        beyond: Some(Beyond { connection, done: true, albums: vec![album], on: On::Album, ..Default::default() }),
+        beyond: Some(Beyond { connection, done: true, albums: vec![album], on: On::Album, here, ..Default::default() }),
         ..Default::default()
     }
 }
@@ -225,14 +228,24 @@ fn address(picture: Option<&Picture>) -> String {
     picture.map(|picture| picture.as_str().to_owned()).unwrap_or_default()
 }
 
-/// Puts on the page how each thing on it stands now.
-pub(crate) fn mark(page: &mut PageData, known: &Known) {
+/// How many of these songs the library has.
+fn here_of(offers: &[OfferData]) -> usize {
+    offers.iter().filter(|offer| offer.own.is_some()).count()
+}
+
+/// Puts on the page how each thing on it stands now. `index`: this PC's copy of the library,
+/// which may have got since what the page found missing.
+pub(crate) fn mark(page: &mut PageData, known: &Known, index: Option<&Index>) {
     let Some(mut beyond) = page.beyond.take() else { return };
     // Another account's requests say nothing of what this page found.
     if beyond.connection == known.connection() {
         beyond.marks = beyond.albums.iter().map(|album| (album.album.album_id.as_str().to_owned(), known.mark_album(album))).collect();
+        let own = Here::of(index);
         for offer in &mut page.offers {
             let Some(what) = &offer.what else { continue };
+            if offer.own.as_ref().is_none_or(String::is_empty) && let Some(id) = what.own(&own) {
+                offer.own = Some(id);
+            }
             offer.mark = if offer.own.is_some() { Mark::Here } else { known.mark(what) };
         }
         for card in page.tail.iter_mut().chain(&mut page.shelves).flat_map(|shelf| &mut shelf.cards).filter(|card| card.kind == Kind::Request) {
@@ -240,13 +253,26 @@ pub(crate) fn mark(page: &mut PageData, known: &Known) {
                 card.subtitle = album.line(beyond.mark(&card.id), beyond.by_year());
             }
         }
-        if beyond.on == On::Album {
-            page.action = beyond.albums.first().and_then(|album| album.button(known.mark_album(album))).unwrap_or_default();
+        if let (On::Album, Some(album)) = (beyond.on, beyond.albums.first()) {
+            let mark = known.mark_album(album);
+            page.action = album.button(mark).unwrap_or_default();
+            // (It came while the page was open: the page is read again for the rest, `came_since`.)
+            page.meta = if mark == Mark::Here { FoundAlbum { have: true, ..album.clone() }.page_line() } else { album.page_line() };
         } else if beyond.on == On::Artist {
             page.action = asks::all_albums(known.to_ask(&beyond.albums).len()).unwrap_or_default();
         }
     }
     page.beyond = Some(beyond);
+}
+
+/// More of the album whose page this is came since the page was read: whether all of it did, by
+/// the list of requests, and how many of its songs this PC's copy of the library has. None:
+/// the page says it as it is.
+pub(crate) fn came_since(page: &PageData) -> Option<(bool, usize)> {
+    let beyond = page.beyond.as_ref().filter(|beyond| beyond.on == On::Album)?;
+    let album = beyond.albums.first().filter(|album| !album.have)?;
+    let now = (beyond.mark(album.album.album_id.as_str()) == Mark::Here, here_of(&page.offers));
+    (now.0 || now.1 > beyond.here).then_some(now)
 }
 
 // ---- the Requests page ----------------------------------------------------------------------------

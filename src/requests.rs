@@ -99,12 +99,6 @@ pub(crate) fn current() -> Option<Connection> {
     selected().filter(|choice| choice.route == Some(Route::On)).map(|choice| Connection { context: choice.session, number: choice.number })
 }
 
-/// The connection to look a pasted link up by, and the words to look with. None: these words
-/// are no link, or nobody here can ask.
-pub(crate) fn link(query: &str) -> Option<(Connection, Result<nexus_core::nexus::asks::Words, nexus_core::nexus::asks::Refusal>)> {
-    current().zip(nexus_core::nexus::asks::link(query))
-}
-
 pub(crate) fn account_status() -> &'static str {
     match selected() {
         Some(choice) if choice.route == Some(Route::Off) => wire::APP_DISABLED,

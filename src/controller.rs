@@ -2834,7 +2834,7 @@ impl Controller {
         self.preview_count.set(count);
         self.preview_latest.store(count, std::sync::atomic::Ordering::Relaxed);
         // (Nothing is looked for in the library by a link.)
-        if query.is_empty() || crate::requests::link(&query).is_some() {
+        if query.is_empty() || asking::is_link(&query) {
             self.cancel_preview();
             return self.close_preview();
         }
@@ -3495,10 +3495,7 @@ impl Controller {
                     empty: "Nothing has been imported yet. Use the + beside Playlists in the sidebar.".into(),
                     ..Default::default()
                 });
-                page.action = match self.import_wants().len() {
-                    missing if missing > 0 && crate::requests::current().is_some() => format!("Request the {}", count(missing as u32, "missing song")),
-                    _ => String::new(),
-                };
+                page.action = self.import_action();
                 self.apply_page(page, scroll);
                 return;
             }
@@ -3539,6 +3536,7 @@ impl Controller {
                 self.apply_page(data, scroll);
                 if age < FRESH_FOR {
                     self.look_for_arrived_albums();
+                    self.read_album_again();
                     return;
                 }
                 true
@@ -3716,6 +3714,22 @@ impl Controller {
         });
     }
 
+    /// The button under the page's title.
+    fn page_action(self: &Rc<Self>) {
+        match self.current_route() {
+            Some(Route::Import) => self.prompt_request_missing_songs(),
+            Some(route @ (Route::OutsideAlbum(_) | Route::OutsideArtist(_))) if self.page.borrow().offers_retry => self.show(route, 0.0, false, None),
+            Some(Route::OutsideAlbum(_)) => self.ask_for_album_shown(),
+            Some(Route::OutsideArtist(_)) => self.prompt_request_all(),
+            // "Find music": the cursor goes into the search box.
+            Some(Route::Requests) => {
+                let app = self.ui.global::<ui::App>();
+                app.set_search_focus(app.get_search_focus() + 1);
+            }
+            _ => {}
+        }
+    }
+
     fn search_deadline(key: String, generation: u64, delay: Duration) {
         slint::Timer::single_shot(delay, move || {
             with(|ctl| ctl.end_unanswered_search(&key, generation));
@@ -3806,6 +3820,7 @@ impl Controller {
 
     fn draw_page(self: &Rc<Self>, mut data: PageData, scroll: f32, updating: bool) {
         self.with_marks(&mut data);
+        self.asking.page_drawn(self.current_route());
         let view = self.ui.global::<ui::View>();
         // A search is shown through whichever of its chips is chosen; everything it found is
         // kept, so choosing another needs no new search.
@@ -5272,7 +5287,7 @@ impl Controller {
                 let on_search = matches!(ctl.current_route(), Some(Route::Search(_)));
                 if !query.is_empty() {
                     // (A pasted link is not a search for words, and is written down nowhere.)
-                    if crate::journal::recording() && nexus_core::nexus::asks::link(&query).is_none() {
+                    if crate::journal::recording() && !asking::is_link(&query) {
                         crate::journal::begin_search(&query, crate::requests::current().is_some());
                     }
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
@@ -5549,17 +5564,7 @@ impl Controller {
         });
         settings.on_check_requests_source(crate::requests::refresh);
         view.on_action_clicked(|| {
-            with(|ctl| match ctl.current_route() {
-                Some(Route::Import) => ctl.prompt_request_missing_songs(),
-                Some(Route::OutsideAlbum(_)) => ctl.ask_for_album_shown(),
-                Some(Route::OutsideArtist(_)) => ctl.prompt_request_all(),
-                // "Find music": the cursor goes into the search box.
-                Some(Route::Requests) => {
-                    let app = ctl.ui.global::<ui::App>();
-                    app.set_search_focus(app.get_search_focus() + 1);
-                }
-                _ => {}
-            });
+            with(|ctl| ctl.page_action());
         });
         view.on_take_off(|index| {
             with(|ctl| ctl.request_row(index, asking::RowPress::TakeOff));
@@ -5764,7 +5769,7 @@ impl Controller {
     }
 
     fn open_card(self: &Rc<Self>, card: &ui::Card) {
-        let Some(route) = card_route(card) else { return };
+        let Some(route) = self.own_album(card).or_else(|| card_route(card)) else { return };
         // The card already says enough to draw the page's header before the server answers.
         let subtitle = match self.page.borrow().label.as_str() {
             // On an artist's page the cards are captioned with years, not the artist.
@@ -6082,22 +6087,6 @@ mod person_waiting_tests {
         source[start..end].to_owned()
     }
 
-    #[test]
-    fn c95_album_and_artist_publish_once_before_sending_and_wake_the_queue_without_a_new_poll() {
-        let src = include_str!("controller.rs");
-        for name in ["request_album", "add_artist"] {
-            let caller = body(src, name);
-            assert_eq!(caller.matches("self.send_hand(").count(), 1, "{name}");
-            assert!(!caller.contains(".change("));
-        }
-        let send = body(src, "send_hand");
-        let order = ["start(", "self.apply_queue_ui()", "Timer::single_shot(", "self.requests_pool.spawn(", "client.change(", "finish("];
-        let at = order.map(|needle| send.find(needle).unwrap_or_else(|| panic!("{needle}")));
-        assert!(at.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(send.matches("client.change(").count(), 1);
-        assert_eq!(send.matches("WORKER.wake()").count(), 2, "once soon and once on the result");
-    }
-
     /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
     /// once), then what is local is written (and the queue's writer waited for) in the same
     /// turn of the window's thread; the wait for the line is a timer, so it comes after them,
@@ -6204,6 +6193,7 @@ mod person_waiting_tests {
         let controller = include_str!("controller.rs");
         let listening = include_str!("listening.rs");
         let requests = include_str!("requests.rs");
+        let asking = include_str!("controller/asking.rs");
         let signin = include_str!("nexus/signin.rs");
         let nexus = include_str!("nexus/mod.rs");
         let actions = include_str!("actions.rs");
@@ -6223,15 +6213,15 @@ mod person_waiting_tests {
         let at = signin.find("app_global.on_recap_accept(").unwrap();
         assert!(signin[at..at + 200].contains("person_waiting();"), "the recap notice's Accept");
         for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (controller, "requests_source_changed"),
-            (controller, "reload_requests"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
+            (asking, "asked_changed"), (asking, "look_at_requests"), (asking, "library_looked"), (asking, "read_album_again"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
         {
             let text = body(source, name);
             assert!(!text.contains("person_wait"), "{name} says the person is waiting");
         }
         // Every place that says it (with the two functions that pass it on), and no other.
         let held = include_str!("nexus/signin/held.rs");
-        let said: Vec<usize> = [app, listening, requests, signin, nexus, actions, held].iter().map(|source| source.matches("person_waiting()").count()).collect();
-        assert_eq!(said, [1, 0, 0, 5, 3, 1, 2], "person_waiting() is said somewhere new: check it is a press");
+        let said: Vec<usize> = [app, listening, requests, signin, nexus, actions, held, asking].iter().map(|source| source.matches("person_waiting()").count()).collect();
+        assert_eq!(said, [1, 0, 0, 5, 3, 1, 2, 0], "person_waiting() is said somewhere new: check it is a press");
     }
 
     /// C53: the recap notice's Later reaches core (a held Accept is dropped), and the dialog
@@ -6567,6 +6557,51 @@ fn outside_search_window_deadline_replaces_the_spinner_even_without_a_worker() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+#[test]
+fn a_search_gone_back_to_during_its_first_paint_starts_a_new_lookup_and_finishes() {
+    use crate::asks::scene::{Answer, Call};
+    let event_loop = test_loop::take();
+    let _scene = crate::asks::scene::server(|call| match call {
+        Call::Find { .. } => Answer::Found { looked: true, songs: Vec::new(), albums: vec![crate::asks::scene::album(9, "Rain")], artists: Vec::new() },
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    crate::asks::scene::library(&[]);
+    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("back-to-search")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.set_test_client(Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    ctl.asking_changed();
+    let route = Route::Search("Rain".into());
+    let key = route.cache_key();
+    let first = PageData { local: true, beyond: Some(Default::default()), ..Default::default() };
+    ctl.remember(&key, Instant::now(), first);
+    let cached_first_paint = ctl.cache.borrow().contains_key(&key);
+    {
+        let mut nav = ctl.nav.borrow_mut();
+        nav.history.push(HistoryEntry { route, scroll: 0. });
+        nav.history.push(HistoryEntry { route: Route::OutsideAlbum("rain".into()), scroll: 0. });
+        nav.index = 1;
+        nav.generation = 2;
+        pages::SEARCHES.lock().unwrap().started(&key, 1);
+    }
+    ctl.step(-1);
+    assert!(pages::search_current(&key, 3));
+    ctl.end_unanswered_search(&key, 1);
+    let until = Instant::now() + Duration::from_secs(5);
+    while pages::search_current(&key, 3) {
+        event_loop.jobs.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()();
+    }
+    {
+        let page = ctl.page.borrow();
+        assert!(page.tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == crate::asks::scene::mbid(9).as_str()));
+        assert!(!page.offers_retry && !page.offers_note.starts_with("Looking"));
+        assert!(!cached_first_paint, "the unfinished first paint was offered to Back");
+    }
+    event_loop.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 #[cfg(test)]
 mod artist_revisit {
     use super::*;
@@ -6760,7 +6795,7 @@ mod artist_revisit {
 
     fn check_refresh(force: bool) {
         let event_loop = test_loop::take();
-        use nexus_core::nexus::asks::{Answer, Call, FoundArtist, Mbid};
+        use crate::asks::scene::{Answer, Call, FoundArtist, Mbid};
         const ACACIA: &str = "acac1a00-0000-4000-a000-000000000001";
         let _scene = crate::asks::scene::server(|call| match call {
             Call::Artist { artist_id } if artist_id.as_str() == ACACIA => Answer::Artist {

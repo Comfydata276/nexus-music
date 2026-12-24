@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Look, Mark, Note, NOTE_MS, Question, Row, RowId, State, Trouble, Went, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, NOTHING_LEFT, Question, Row, RowId, State, Trouble, Went, What};
 use nexus_core::requests::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
@@ -54,12 +54,25 @@ pub(super) struct Asking {
     sought: RefCell<Option<(Route, What)>>,
     /// It was scrolled to: after that the place is the person's.
     shown: Cell<bool>,
+    /// The page that is drawn: until the one just opened has come, another's.
+    drawn: RefCell<Option<Route>>,
+    /// An album's page is being read again, as more of it is here.
+    reading: Cell<bool>,
+    /// The album it was last read again for, under which connection, and what was here then.
+    read_for: RefCell<Option<(String, u64, (bool, usize))>>,
+    /// The missing songs of an import were asked for before the list of requests was read: how
+    /// many more looks at it the press waits for. 0: nothing waits.
+    import_pressed: Cell<u8>,
 }
 
 impl Asking {
     /// A note took the place of the one before, whatever that one's button did.
     pub(super) fn forget_note(&self) {
         self.note.take();
+    }
+
+    pub(super) fn page_drawn(&self, route: Option<Route>) {
+        self.drawn.replace(route);
     }
 }
 
@@ -69,6 +82,11 @@ pub(super) struct ImportMissing {
     pub song: crate::import::Wanted,
     pub playlist: String,
     pub name: String,
+}
+
+/// What was typed is a link to a song or an album: nothing of it is looked for as words, or kept.
+pub(super) fn is_link(typed: &str) -> bool {
+    asks::link(typed).is_some()
 }
 
 /// What was pressed on a row of the Requests page.
@@ -176,20 +194,23 @@ impl Controller {
         self.api_pool.spawn(move || {
             let read = Client::new(context).mine(look.before);
             post(move |ctl| {
-                match read {
+                let ended = match read {
                     Ok((rows, more)) => {
                         let next = ctl.asking.known.borrow_mut().took(look, rows, more, clock());
                         match next {
                             Some(next) => ctl.read_requests(context, next),
                             None => ctl.look_for_arrivals(),
                         }
+                        next.is_none().then_some(None)
                     }
                     Err(trouble) => {
                         ctl.asking.known.borrow_mut().failed(look, trouble, clock());
                         ctl.refused(context, trouble);
+                        Some(Some(trouble))
                     }
-                }
+                };
                 ctl.asked_changed();
+                if let Some(trouble) = ended { ctl.import_looked(trouble); }
             });
         });
     }
@@ -211,15 +232,52 @@ impl Controller {
         if self.current_route() == Some(Route::Requests) {
             return self.draw_requests();
         }
+        // The page just opened is still coming, and what is on screen is the one before it.
+        if *self.asking.drawn.borrow() != self.current_route() { return; }
+        if self.current_route() == Some(Route::Import) {
+            let page = PageData { action: self.import_action(), ..self.page.borrow().clone() };
+            return self.apply_if_changed(page);
+        }
         let whole = self.search_whole.borrow().clone().or_else(|| Some(self.page.borrow().clone())).filter(|page| page.beyond.is_some());
         if let Some(page) = whole {
             self.apply_if_changed(page);
+            self.read_album_again();
         }
+    }
+
+    /// More of the album whose page is open is here than when that page was read: it is read
+    /// again, once for each time more came. (The server's list may say it first, or this PC's
+    /// copy of the library.)
+    pub(super) fn read_album_again(self: &Rc<Self>) {
+        let Some(route) = self.current_route() else { return };
+        let Route::OutsideAlbum(id) = &route else { return };
+        if self.asking.reading.get() || self.asking.drawn.borrow().as_ref() != Some(&route) { return; }
+        let Some(came) = beyond::came_since(&self.page.borrow()) else { return };
+        let Some((_, number)) = self.asking_as() else { return };
+        let read_for = (id.clone(), number, came);
+        if self.asking.read_for.borrow().as_ref() == Some(&read_for) { return; }
+        self.asking.reading.set(true);
+        let (id, key) = (id.clone(), route.cache_key());
+        self.api_pool.spawn(move || {
+            let page = pages::outside_album(&id);
+            post(move |ctl| {
+                ctl.asking.reading.set(false);
+                // (No answer: the next look tries again.)
+                if page.beyond.is_none() || !page.search_session_current() { return; }
+                ctl.asking.read_for.replace(Some(read_for));
+                ctl.remember(&key, Instant::now(), page.clone());
+                if ctl.current_route() == Some(route.clone()) && *ctl.asking.drawn.borrow() == Some(route) {
+                    ctl.apply_if_changed(page);
+                    // More may have come meanwhile.
+                    ctl.read_album_again();
+                }
+            });
+        });
     }
 
     /// Every page is drawn with the marks of the moment, also one that was kept.
     pub(super) fn with_marks(&self, page: &mut PageData) {
-        beyond::mark(page, &self.asking.known.borrow());
+        beyond::mark(page, &self.asking.known.borrow(), crate::search::current().as_deref());
         // And the song that an album's page was opened for, for as long as it is open.
         let sought = self.asking.sought.borrow();
         let here = sought.as_ref().filter(|(route, _)| self.current_route().as_ref() == Some(route));
@@ -295,7 +353,12 @@ impl Controller {
 
     /// The song itself was pressed: the album it is on, with the song marked there.
     pub(super) fn open_offer(self: &Rc<Self>, offer: &pages::OfferData) {
-        let (Some((route, hint)), Some(what)) = (self.page_of(offer), &offer.what) else { return };
+        let Some(what) = &offer.what else { return };
+        let Some((route, hint)) = self.page_of(offer) else {
+            // It is here, and this PC's copy of the library doesn't say where yet.
+            if offer.mark == Mark::Here { self.already_here(what); }
+            return;
+        };
         self.opened_for(&route, what);
         self.navigate_with(route, hint);
     }
@@ -352,7 +415,8 @@ impl Controller {
             let Some((beyond, album)) = page.beyond.as_ref().and_then(|found| Some((found, found.album(id)?))) else { return };
             (What::Album(album.album.clone()), beyond.mark(id), album.in_part().is_some())
         };
-        self.outside_menu(what, mark, Some(Route::OutsideAlbum(id.into())), part, x, y);
+        let page = self.own_album_of(id).map_or_else(|| Route::OutsideAlbum(id.into()), Route::Album);
+        self.outside_menu(what, mark, Some(page), part, x, y);
     }
 
     fn outside_menu(self: &Rc<Self>, what: What, mark: Mark, page: Option<Route>, part: bool, x: f32, y: f32) {
@@ -398,7 +462,20 @@ impl Controller {
         }
     }
 
+    /// An album that a page found missing, and that this PC's copy of the library has by now.
+    pub(super) fn own_album(&self, card: &ui::Card) -> Option<Route> {
+        if card.kind != ui::CardKind::Request { return None; }
+        self.own_album_of(&card.id).map(Route::Album)
+    }
+
+    fn own_album_of(&self, id: &str) -> Option<String> {
+        let page = self.page.borrow();
+        let found = page.beyond.as_ref().filter(|found| found.mark(id) == Mark::Here)?.album(id)?;
+        found.album.own(&Here::of(crate::search::current().as_deref()))
+    }
+
     pub(crate) fn ask_for_album_card(self: &Rc<Self>, id: &str) {
+        if let Some(own) = self.own_album_of(id) { return self.navigate(Route::Album(own)); }
         let what = self.page.borrow().beyond.as_ref().and_then(|found| found.album(id)).filter(|found| !found.have).map(|found| What::Album(found.album.clone()));
         match what {
             Some(what) => self.ask_for(what),
@@ -453,7 +530,8 @@ impl Controller {
     }
 
     /// What arrived opens as the library's own; anything else on the page it can be asked for on.
-    fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
+    /// None: it is a song by its name alone, with no album known (an imported one, say).
+    pub(crate) fn page_asked(&self, asked: &beyond::Asked) -> Option<Route> {
         let own = asked.own.as_deref().and_then(|id| match &asked.what {
             What::Album(_) => Some(id.to_owned()),
             What::Song(_) => crate::search::current()?.song(id).map(|song| song.album_id.clone()),
@@ -462,8 +540,11 @@ impl Controller {
             What::Album(album) => Some(&album.album_id),
             What::Song(song) => song.album_id.as_ref(),
         };
-        let route = own.filter(|id| !id.is_empty()).map(Route::Album).or_else(|| outside.map(|id| Route::OutsideAlbum(id.as_str().into())));
-        if let Some(route) = route {
+        own.filter(|id| !id.is_empty()).map(Route::Album).or_else(|| outside.map(|id| Route::OutsideAlbum(id.as_str().into())))
+    }
+
+    fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
+        if let Some(route) = self.page_asked(asked) {
             self.opened_for(&route, &asked.what);
             self.navigate(route);
         }
@@ -500,6 +581,7 @@ impl Controller {
             Some(Go::Ask(id, what)) => self.send_press(context, number, id, what),
             Some(Go::Again(row)) => self.send_change(context, number, row, Change::Again),
             None if matches!(mark, Mark::Requested(_)) => self.navigate(Route::Requests),
+            None if mark == Mark::Here => self.already_here(&what),
             None => {}
         }
         self.asked_changed();
@@ -601,19 +683,65 @@ impl Controller {
         }
     }
 
-    /// The songs an import didn't find, each for the playlist it was in.
+    /// The songs an import didn't find, each for the playlist it was in: those of them that are
+    /// neither on their way nor here by now.
     pub(super) fn prompt_request_missing_songs(self: &Rc<Self>) {
-        let fills = self.import_wants();
-        let wants = asks::wants(&fills);
-        if !wants.is_empty() {
-            self.prompt_many(Question::songs(wants.len(), &fills), wants, fills);
+        self.asking.import_pressed.set(0);
+        if self.asking_as().is_none() { return self.toast(crate::requests::status_text()); }
+        match self.import_left() {
+            Left::Songs(wants) if wants.is_empty() => self.toast(NOTHING_LEFT),
+            // (A playlist also waits for what was asked for elsewhere.)
+            Left::Songs(wants) => {
+                let index = crate::search::current();
+                let own = Here::of(index.as_deref());
+                let fills: Vec<Fill> = self.import_wants().into_iter().filter(|fill| fill.what.own(&own).is_none()).collect();
+                self.prompt_many(Question::songs(wants.len(), &fills), wants, fills);
+            }
+            Left::StillAsking => self.note(Some(Note::still_asking())),
+            Left::LookFirst => {
+                // (The look that is out may have begun before the last list was taken.)
+                self.asking.import_pressed.set(2);
+                self.look_at_requests();
+            }
         }
+    }
+
+    /// A look at the list of requests has ended, with `trouble` or without: a press that waited
+    /// for it goes on, on the page it was made on.
+    fn import_looked(self: &Rc<Self>, trouble: Option<Trouble>) {
+        let waits = self.asking.import_pressed.replace(0);
+        if waits == 0 || self.current_route() != Some(Route::Import) { return; }
+        match trouble {
+            Some(Trouble::Stopped) => {}
+            Some(trouble) => self.toast(trouble.sentence()),
+            None if matches!(self.import_left(), Left::LookFirst) => {
+                self.asking.import_pressed.set(waits - 1);
+                self.look_at_requests();
+            }
+            None => self.prompt_request_missing_songs(),
+        }
+    }
+
+    fn import_left(&self) -> Left {
+        let wants = asks::wants(&self.import_wants());
+        self.asking.known.borrow().left_of(&wants, &Here::of(crate::search::current().as_deref()))
     }
 
     fn prompt_many(self: &Rc<Self>, question: Question, wants: Vec<What>, fills: Vec<Fill>) {
         let Some((_, connection)) = self.asking_as() else { return self.toast(crate::requests::status_text()) };
         *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestAll { connection, wants, fills });
         self.open_prompt(&question.title, &question.detail, question.yes, None, false);
+    }
+
+    /// The button of an import's report. Empty: there is none. (Until the list of requests is
+    /// read, it counts all of them.)
+    pub(super) fn import_action(&self) -> String {
+        if crate::requests::current().is_none() { return String::new(); }
+        let missing = match self.import_left() {
+            Left::Songs(wants) => wants.len(),
+            Left::LookFirst | Left::StillAsking => asks::wants(&self.import_wants()).len(),
+        };
+        if missing > 0 { format!("Request the {}", super::count(missing as u32, "missing song")) } else { String::new() }
     }
 
     pub(super) fn import_wants(&self) -> Vec<Fill> {
@@ -762,7 +890,7 @@ impl Controller {
 
     /// The library was looked at: its copy is as new as when that look began.
     pub(super) fn library_looked(self: &Rc<Self>) {
-        self.draw_requests();
+        self.asked_changed();
         if self.asking_as().is_none() { return; }
         let index = crate::search::current();
         let own = Here::of(index.as_deref());

@@ -561,3 +561,255 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     assert_eq!(page.on().1, Vec::<String>::new(), "once");
     crate::search::set_current(None);
 }
+
+/// A server with one album of two songs, which it has or has not, and what it was asked.
+fn album_server() -> (scene::Scene, std::sync::Arc<std::sync::Mutex<(State, bool, Vec<&'static str>)>>) {
+    let state = std::sync::Arc::new(std::sync::Mutex::new((State::Coming, false, Vec::new())));
+    let kept = state.clone();
+    let scene = scene::server(move |call| {
+        let mut state = kept.lock().unwrap();
+        let whole = scene::album(100, "Cartography of Rain");
+        match call {
+            Call::Mine { .. } => Answer::Mine { rows: vec![scene::row(1, What::Album(whole.album), state.0)], more: false },
+            Call::Album { .. } => {
+                state.2.push("album");
+                let have = state.1;
+                let songs = [1, 2].map(|n| FoundSong { song: song(n, &format!("Song {n}")), have, year: None, picture: None }).to_vec();
+                Answer::Album { album: asks::FoundAlbum { have, ..whole }, songs }
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+    (scene, state)
+}
+
+/// An album arrives while its page is open: the page says so, and its songs open. Here the
+/// server's list says it before this PC has its new copy of the library.
+#[test]
+fn an_open_album_is_read_again_when_the_list_says_it_came() {
+    an_open_album_arrives(true);
+}
+
+/// And here this PC's copy has it before the list says so.
+#[test]
+fn an_open_album_is_read_again_when_the_library_has_it() {
+    an_open_album_arrives(false);
+}
+
+fn an_open_album_arrives(list_first: bool) {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-arrives");
+    let ctl = &page.ctl;
+    let (_scene, server) = album_server();
+    ctl.asking_changed();
+    page.leave();
+    let there = Route::OutsideAlbum(scene::mbid(100).as_str().into());
+    ctl.nav.borrow_mut().history[0].route = there.clone();
+    ctl.apply_page(pages::outside_album(scene::mbid(100).as_str()), 0.0);
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", ctl.page.borrow().meta))();
+        }
+    };
+    let line = || ctl.page.borrow().meta.clone();
+    let asked = || server.lock().unwrap().2.len();
+    let list = || {
+        ctl.look_at_requests();
+        run("the list", &|| ctl.asking.known.borrow().on_their_way() == 0);
+    };
+    ctl.look_at_requests();
+    run("on its way", &|| ctl.asking.known.borrow().on_their_way() == 1 && ctl.page.borrow().action == "Requested");
+    assert_eq!((line().as_str(), asked()), ("1998 • Not in your library", 1));
+    // It is all here now.
+    { let mut server = server.lock().unwrap(); (server.0, server.1) = (State::Here, true); }
+    if list_first {
+        list();
+        assert_eq!(line(), "1998 • In your library", "at once");
+        run("read again", &|| ctl.page.borrow().beyond.as_ref().unwrap().albums[0].have);
+        // Until this PC's copy has it, a press says that it is here.
+        let offer = ctl.page.borrow().offers[0].clone();
+        ctl.press_offer(offer);
+        assert!(page.note().0.contains("in your library"), "{:?}", page.note());
+        assert_eq!(ctl.current_route(), Some(there.clone()));
+        scene::library_songs(&[song(1, "Song 1"), song(2, "Song 2")]);
+        ctl.library_looked();
+    } else {
+        scene::library_songs(&[song(1, "Song 1"), song(2, "Song 2")]);
+        ctl.library_looked();
+        run("read again", &|| ctl.page.borrow().beyond.as_ref().unwrap().albums[0].have);
+        assert_eq!(line(), "1998 • In your library");
+        list();
+    }
+    ctl.asked_changed();
+    ctl.library_looked();
+    assert_eq!((line().as_str(), asked(), ctl.asking.reading.get()), ("1998 • In your library", 2, false), "read again once, {list_first}");
+    assert!(ctl.page.borrow().offers.iter().all(|offer| offer.mark == Mark::Here));
+    let offer = ctl.page.borrow().offers[1].clone();
+    assert_eq!(ctl.page_of(&offer).map(|(route, _)| route), Some(Route::Album("own".into())), "a song of it opens in the library's own album");
+    events.finish();
+}
+
+/// "Request album", then at once the artist's name: the answer comes while the next page is
+/// still being read, and the album's page is not drawn over it.
+#[test]
+fn an_answer_does_not_draw_the_page_left_over_the_one_being_opened() {
+    let _events = test_loop::take();
+    let page = Page::new("nexus-asks-late");
+    let ctl = &page.ctl;
+    page.read(Vec::new());
+    page.leave();
+    ctl.nav.borrow_mut().history[0].route = Route::OutsideAlbum(scene::mbid(100).as_str().into());
+    ctl.apply_page(beyond::album(ON, scene::album(100, "Cartography of Rain"), &[], None), 0.0);
+    let view = ctl.ui.global::<ui::View>();
+    assert_eq!(view.get_action(), "Request album");
+    // The next page is on its way.
+    ctl.nav.borrow_mut().history[0].route = Route::OutsideArtist(scene::mbid(1).as_str().into());
+    view.set_loading(true);
+    let rows = vec![scene::row(4, What::Album(scene::album(100, "Cartography of Rain").album), State::Coming)];
+    let look = { let mut known = ctl.asking.known.borrow_mut(); known.select(0); known.select(ON); known.look(clock()).unwrap() };
+    ctl.asking.known.borrow_mut().took(look, rows, false, clock());
+    ctl.asked_changed();
+    assert!(view.get_loading() && view.get_action() == "Request album", "nothing was drawn");
+    // The page itself comes with the marks of the moment.
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![scene::album(100, "Cartography of Rain")], None), 0.0);
+    assert!(!view.get_loading());
+    assert!(ctl.page.borrow().tail[0].cards[0].subtitle.ends_with("Requested"));
+}
+
+/// The songs an import didn't find are asked for once each. A list longer than the server
+/// takes at once is finished by pressing again; and a press before the list of requests was
+/// read waits for it.
+#[test]
+fn an_import_asks_for_its_missing_songs_once() {
+    use std::sync::{Arc, Mutex};
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-import");
+    let ctl = &page.ctl;
+    // What the server took, and how many it takes.
+    let server = Arc::new(Mutex::new((Vec::<What>::new(), 2_usize)));
+    let _scene = scene::server({
+        let server = server.clone();
+        move |call| {
+            let mut server = server.lock().unwrap();
+            match call {
+                Call::AskMany { what, .. } => {
+                    let room = server.1.saturating_sub(server.0.len()).min(what.len());
+                    server.0.extend(what[..room].iter().cloned());
+                    Answer::Taken { count: room as u32 }
+                }
+                Call::Mine { .. } => {
+                    let rows = server.0.iter().enumerate().rev().map(|(n, what)| scene::row(n as u64 + 1, what.clone(), State::Asked)).collect();
+                    Answer::Mine { rows, more: false }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    ctl.asking_changed();
+    page.leave();
+    let missing = |title: &str, artist: &str| ImportMissing {
+        song: crate::import::Wanted { title: title.into(), artists: vec![artist.into()], ..Default::default() }, playlist: "p1".into(), name: "Winter".into(),
+    };
+    // (One with no artist can't be asked for, and is not in the count.)
+    *ctl.import_missing.borrow_mut() = vec![missing("Fog", "Brindle Hollow"), missing("Dew", "Brindle Hollow"), missing("Tide", "Brindle Hollow"), missing("Nobody's", "")];
+    ctl.nav.borrow_mut().history[0].route = Route::Import;
+    ctl.show(Route::Import, 0.0, true, None);
+    let view = ctl.ui.global::<ui::View>();
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?} {:?}", view.get_action(), page.note()))();
+        }
+    };
+    let asked_about = || ctl.prompt.borrow().as_ref().map(|prompt| match prompt {
+        crate::actions::PromptAction::RequestAll { wants, fills, .. } => (wants.len(), fills.len()),
+        _ => panic!("another question"),
+    });
+    let yes = || {
+        let Some(crate::actions::PromptAction::RequestAll { connection, wants, fills }) = ctl.prompt.borrow_mut().take() else { panic!("nothing was asked") };
+        ctl.request_all(connection, wants, fills);
+    };
+    assert_eq!(view.get_action(), "Request the 3 missing songs");
+    // Nothing of the list was read yet: the press waits for it.
+    ctl.page_action();
+    assert_eq!(asked_about(), None);
+    run("the question", &|| asked_about().is_some());
+    assert_eq!(asked_about(), Some((3, 3)));
+    yes();
+    run("two are taken", &|| view.get_action() == "Request the 1 missing song");
+    assert_eq!(server.lock().unwrap().0.len(), 2);
+    server.lock().unwrap().1 = 9;
+    ctl.page_action();
+    assert_eq!(asked_about(), Some((1, 3)), "only the one that is left, and its playlist waits for all three");
+    yes();
+    run("all are taken", &|| view.get_action().is_empty());
+    assert_eq!(server.lock().unwrap().0.len(), 3);
+    ctl.show(Route::Import, 0.0, true, None);
+    assert_eq!(view.get_action(), "", "nor when the report is opened again");
+    ctl.page_action();
+    assert_eq!((asked_about(), page.note().0.as_str()), (None, asks::NOTHING_LEFT));
+    events.finish();
+}
+
+/// A song asked for from an import has no album known: "Open album" is not offered for it.
+#[test]
+fn open_album_is_offered_where_there_is_one() {
+    let _events = test_loop::take();
+    let page = Page::new("nexus-asks-no-album");
+    let ctl = &page.ctl;
+    let named = asks::Song::named(scene::text("Fog"), scene::text("Brindle Hollow"));
+    page.read(vec![scene::row(2, What::Song(named), State::Asked), asked(1, State::Asked)]);
+    let opens: Vec<Option<Route>> = (0..2).map(|row| ctl.page_asked(&ctl.asked_row(row).unwrap())).collect();
+    assert_eq!(opens, [None, Some(Route::OutsideAlbum(scene::mbid(100).as_str().into()))]);
+}
+
+/// A page that got no answer offers "Try again", and the press reads it.
+#[test]
+fn a_page_with_no_answer_offers_to_try_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-no-answer");
+    let ctl = &page.ctl;
+    let away = std::sync::Arc::new(AtomicBool::new(true));
+    let gone = away.clone();
+    let _scene = scene::server(move |call| match call {
+        Call::Album { .. } if gone.load(Ordering::Relaxed) => Answer::Refused { reason: asks::Refusal::Unreachable },
+        Call::Album { .. } => Answer::Album { album: scene::album(100, "Cartography of Rain"), songs: Vec::new() },
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    let there = Route::OutsideAlbum(scene::mbid(100).as_str().into());
+    ctl.nav.borrow_mut().history[0].route = there.clone();
+    let view = ctl.ui.global::<ui::View>();
+    let run = |action: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while view.get_action() != action {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{:?}", view.get_action()))();
+        }
+    };
+    ctl.show(there, 0.0, true, None);
+    run("Try again");
+    assert_eq!(view.get_empty(), asks::Refusal::Unreachable.sentence());
+    away.store(false, Ordering::Relaxed);
+    ctl.page_action();
+    run("Request album");
+    events.finish();
+}
+
+/// A pasted link is never looked for in the library: with nobody to ask, the search says why.
+#[test]
+fn a_link_with_nobody_to_ask_says_why() {
+    let _events = test_loop::take();
+    let nobody = crate::subsonic::Client::new("http://127.0.0.1:1", "fixture", "fixture");
+    let link = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
+    assert!(nexus_core::nexus::asks::link(link).is_some());
+    let page = pages::load(&nobody, &Route::Search(link.into())).unwrap();
+    assert_eq!((page.empty.as_str(), page.beyond.is_none()), (crate::requests::status_text(), true));
+    let _scene = scene::server(|call| panic!("{call:?}"));
+    let page = pages::load(&nobody, &Route::Search(link.into())).unwrap();
+    assert!(page.empty.is_empty() && page.beyond.is_some_and(|beyond| !beyond.done));
+}
