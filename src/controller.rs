@@ -2788,7 +2788,7 @@ impl Controller {
     /// C98: an album that came in while its artist's page is open goes to the albums there by
     /// itself. Looked at whenever this PC's copy of the library has been (once a minute while
     /// Requests is on): only when the copy has an album the page still says is missing is the
-    /// artist asked of the music server, once, and nothing of Lidarr.
+    /// artist asked of the music server, once, and nobody else anything.
     fn look_for_arrived_albums(self: &Rc<Self>) {
         let Some(Route::Artist(id)) = self.current_route() else { return };
         let Some((number, index)) = crate::search::numbered() else { return };

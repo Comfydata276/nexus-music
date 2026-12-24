@@ -1217,10 +1217,13 @@ impl PageData {
 }
 
 /// Whether the library now has an album this artist's page still shows as not in it (C98).
-pub(crate) fn an_album_came_in(page: &PageData, library: &dyn nexus_core::requests::Library) -> bool {
+pub(crate) fn an_album_came_in(page: &PageData, library: &crate::search::Index) -> bool {
     let offered: Vec<&str> = page.shelves.iter().filter(|shelf| shelf.title == NOT_HERE).flat_map(|shelf| &shelf.cards).map(|card| card.title.as_str()).collect();
     let listed: Vec<&str> = page.shelves.iter().flat_map(|shelf| &shelf.cards).filter(|card| card.kind == Kind::Album).map(|card| card.id.as_str()).collect();
-    !page.local && nexus_core::requests::came_in(library, &page.title, &offered, &listed)
+    !page.local && !offered.is_empty() && library.library.albums.iter().any(|album| {
+        !listed.contains(&album.id.as_str()) && offered.iter().any(|title| nexus_core::text::same_words(&album.title, title))
+            && nexus_core::text::same_credit(&album.subtitle, &page.title)
+    })
 }
 
 /// An artist's page with the albums the library has now, as `now` gives them, and everything
@@ -1406,10 +1409,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        let album = |id: &str, title: &str| nexus_core::requests::LibraryAlbum { id: id.into(), title: title.into(), artist: "Slow Signal".into(), ..Default::default() };
-        let mut library = nexus_core::requests::Snapshot { albums: vec![album("a1", "Long Hours"), album("a0", "First")], ..Default::default() };
-        assert!(!an_album_came_in(&page, &library));
-        library.albums.push(album("a2", "Tides"));
+        let library = |albums: &[(&str, &str)]| crate::search::Index::new(crate::search::Library {
+            albums: albums.iter().map(|(id, title)| CardData { subtitle: "Slow Signal".into(), ..card(Kind::Album, id, title) }).collect(), ..Default::default()
+        });
+        assert!(!an_album_came_in(&page, &library(&[("a1", "Long Hours"), ("a0", "First")])));
+        let library = library(&[("a1", "Long Hours"), ("a0", "First"), ("a2", "Tides")]);
         assert!(an_album_came_in(&page, &library));
 
         let now = PageData {
