@@ -20,7 +20,7 @@ from walk import Fail, NotRun, until
 KBPS = 128
 PLAYLIST, HELD = "Night Drive", ["Copper Three", "Hour Two", "Glass Meadow"]
 PLAIN, CONVERTED = ("Long Hours", "Hour One"), ("Glasswork", "Glass Harbour")
-PHONE_V1 = "/data/user/0/org.medianexus.music/files/v1"
+PHONE_DATA = "/data/user/0/org.medianexus.music"
 
 
 # ---- before the apps start ----------------------------------------------------------------
@@ -37,8 +37,9 @@ def phone_settings(ph):
     """The phone's streaming quality before its first start (as the PC's, in windows.py's `extra`)."""
     text = json.dumps(dict(bitrate=KBPS, mobileBitrate=KBPS))
     ph.sh("am force-stop org.medianexus.music")
-    ph.sh(f"mkdir -p {PHONE_V1} && echo '{text}' > {PHONE_V1}/settings.json && "
-          f"chown -R $(stat -c %u:%g {PHONE_V1}/..) {PHONE_V1} && restorecon -R {PHONE_V1}", check=True)
+    # (Made as root: owner and security label are then taken from the app's own folder, or it could not write there.)
+    ph.sh(f"cd {PHONE_DATA} && mkdir -p files/v1 && echo '{text}' > files/v1/settings.json && chown -R $(stat -c %u:%g .) files && "
+          "chcon -R $(ls -Zd . | cut -d' ' -f1) files", check=True)
 
 
 # ---- what Aurral and the gate say ---------------------------------------------------------
