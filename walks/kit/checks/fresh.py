@@ -362,12 +362,12 @@ def fresh_checks(w):
             time.sleep(8)
             if asked_outside(w, since):
                 raise Fail("in Offline mode a picture was asked for on the web")
+            since = time.time()                               # (Home asks for its covers the moment Offline mode goes off)
             ph.set_offline(False)
             w.offline = False
             ph.stop_app()
             ph.launch()
             ph.find("Home", 20)
-            since = time.time()
             ph.open_album(SONGS[0])
             drawn = until(lambda: m1.part_of(m1.Phone(w).picture(), YELLOW) > .03, 25, 2)
             rows = asked_outside(w, since)
@@ -498,11 +498,11 @@ def fresh_checks(w):
         ph.clear_notices()
         if not opened:
             raise NotRun("1.x did not open from the recent apps: " + first)
-        come = [line for line in ph.labels() if OLD_WORDS in line.lower()]
+        come = old_words(ph)
         ph.tap("Search")
         time.sleep(2)
         ph.shot(w.out / "evidence" / "F6" / "search.png")
-        come += [line for line in ph.labels() if OLD_WORDS in line.lower()]
+        come += old_words(ph)
         part = part_of_library(ph)
         w.gates["signed-in"] = None
         if part == "none marked" and not come:
@@ -560,6 +560,11 @@ def fresh_checks(w):
         ("F11", "1.x uninstalled: nothing left", ["over"], gone),
     ]
     return [(id, "Phone: " + name, needs, unharmed(body)) for id, name, needs, body in rows]
+
+
+def old_words(ph):
+    """The words typed in 0.9.x, where they stand by themselves on the screen. (Juniper Static's own name is on Home.)"""
+    return [line for line in ph.labels() if line.strip().lower() == OLD_WORDS]
 
 
 def part_of_library(ph):

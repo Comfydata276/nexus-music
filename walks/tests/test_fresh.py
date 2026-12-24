@@ -77,6 +77,10 @@ class Library(unittest.TestCase):
         with mock.patch.object(fresh.time, "sleep"):
             self.assertEqual(fresh.part_of_library(phone), "Artists")
 
+    def test_the_old_words_are_not_the_artist_they_begin(self):
+        for shown, come in ((["Juniper Static", "Glasswork"], []), (["Search", "juniper sta"], ["juniper sta"])):
+            self.assertEqual(fresh.old_words(SimpleNamespace(labels=lambda shown=shown: shown)), come)
+
 
 class Web(unittest.TestCase):
     def test_what_a_request_gives_away(self):
