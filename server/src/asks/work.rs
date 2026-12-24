@@ -345,10 +345,11 @@ impl Asks {
         let done = match step {
             Step::Again(job) => return aurral.retry_job(who, job).await.map(|()| true),
             Step::Stop(job) => {
-                let answer = aurral.cancel_job(who, job).await;
+                let mut answer = aurral.cancel_job(who, job).await;
                 // One that is held for somebody to look at is not stopped as it is.
-                if answer == Err(Trouble::TooLate) && aurral.deny_job(who, job).await.is_ok() { aurral.cancel_job(who, job).await } else { answer }
-            }.map(|()| true),
+                if answer == Err(Trouble::TooLate) && aurral.deny_job(who, job).await.is_ok() { answer = aurral.cancel_job(who, job).await; }
+                answer.map(|()| true)
+            }
             Step::StopAlbum(album) => aurral.cancel_album(who, album).await,
             Step::Unwatch(album) => aurral.unwatch_album(who, album).await.map(|()| true),
             Step::Lacks(album) => {
