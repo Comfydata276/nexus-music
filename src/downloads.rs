@@ -898,6 +898,8 @@ enum FetchFailure {
     Cancelled,
     /// The music server refused the login (or it was set aside): held, not failed.
     Held,
+    /// The server does no more for now (429): waited for, and asked again (`fetch_in_turn`).
+    Busy,
     Failed { shape: FaultShape, reason: String },
 }
 
@@ -931,6 +933,30 @@ const DROPPED: &str = "Peer disconnected";
 fn went_silent(error: &std::io::Error) -> bool {
     matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
         || error.get_ref().and_then(|inner| inner.downcast_ref::<ureq::Error>()).is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)))
+}
+
+/// `fetch`, waiting whenever the server says it does no more for this person for now: nothing
+/// has failed, and it goes on by itself. `told` runs as a wait begins and ends.
+fn fetch_in_turn(
+    client: &Client, dir: &Path, song: &Song, quality: u32, progress: &AtomicU32, cancel: &AtomicBool, told: &dyn Fn(),
+) -> Result<Fetched, FetchFailure> {
+    loop {
+        if client.busy_for().is_some() {
+            told();
+            // (A login let go of waits for nothing: `fetch` says what becomes of it.)
+            while client.busy_for().is_some() && !client.retired() && !client.refused() && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            told();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(FetchFailure::Cancelled);
+        }
+        match fetch(client, dir, song, quality, progress, cancel) {
+            Err(FetchFailure::Busy) => {}
+            result => return result,
+        }
+    }
 }
 
 fn whole(bytes: u64, known: u64) -> bool {
@@ -992,7 +1018,11 @@ fn fetch(
         Err(e) => {
             drop(out);
             let _ = fs::remove_file(&temp);
-            return Err(if client.refused() || client.retired() { FetchFailure::Held } else { FetchFailure::failed(diagnostics::connection_shape(&e), e) });
+            return Err(match e {
+                _ if client.refused() || client.retired() => FetchFailure::Held,
+                crate::subsonic::ApiError::Busy(_) => FetchFailure::Busy,
+                e => FetchFailure::failed(diagnostics::connection_shape(&e), e),
+            });
         }
     };
     let expected = length.filter(|n| *n > 0).unwrap_or(expected).max(1);
@@ -1329,11 +1359,7 @@ impl Controller {
             self.mark_download(&song.id);
             let (client, dir, covers) = (client.clone(), dir.clone(), covers.clone());
             self.download_pool.spawn(move || {
-                let result = if cancel.load(Ordering::Relaxed) {
-                    Err(FetchFailure::Cancelled)
-                } else {
-                    fetch(&client, &dir, &song, quality, &progress, &cancel)
-                };
+                let result = fetch_in_turn(&client, &dir, &song, quality, &progress, &cancel, &|| post(|ctl| ctl.sync_downloads()));
                 if result.is_ok() && !song.cover_art.is_empty() {
                     // Have the artwork on disk too, for when the server can't be reached.
                     let _ = crate::covers::ensure_file(&client, &covers, &song.cover_art);
@@ -1394,7 +1420,7 @@ impl Controller {
                 (Err(failure), Some(job)) => {
                     let reason = match failure {
                         FetchFailure::Cancelled => "cancelled".into(),
-                        FetchFailure::Held => unreachable!(),
+                        FetchFailure::Held | FetchFailure::Busy => unreachable!(),
                         FetchFailure::Failed { shape, reason } => {
                             diagnostics::fault(FaultPlace::Downloads, shape);
                             if reason == NO_ROOM { downloads.no_room.insert(job.song.id.clone()); }
@@ -2185,7 +2211,10 @@ impl Controller {
             String::new()
         } else {
             let at = (downloads.batch_done + downloads.batch_failed + 1).min(downloads.batch_total);
-            format!("Downloading {at} of {}", downloads.batch_total)
+            match self.client().and_then(|client| client.busy_for()) {
+                Some(_) => format!("Waiting for the server: {at} of {}", downloads.batch_total),
+                None => format!("Downloading {at} of {}", downloads.batch_total),
+            }
         };
         self.ui.global::<ui::App>().set_download_status(status.into());
         let settings = self.ui.global::<ui::Settings>();
@@ -3642,6 +3671,56 @@ mod tests {
             let_go.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{silent}: its connection was never let go"));
             assert!(names(&dir).is_empty(), "{silent}: left {:?}", names(&dir));
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// "Too many calls" (429) is no failure: the download waits as long as the server says and
+    /// goes on; covers aren't asked for meanwhile; what is cancelled in the wait ends at once.
+    #[test]
+    fn a_server_that_is_busy_is_waited_for() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = folder("busy");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (seen, covers) = (asked.clone(), Arc::new(AtomicUsize::new(0)));
+        let pictures = covers.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if target.contains("getCoverArt") {
+                pictures.fetch_add(1, Ordering::SeqCst);
+            }
+            // The first is refused for two seconds; "long" always, for a quarter of an hour.
+            let wait = if target.contains("id=long") { 900 } else { 2 };
+            if target.contains("/rest/stream") && (wait == 900 || seen.fetch_add(1, Ordering::SeqCst) == 0) {
+                let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {wait}\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nTry late");
+                return;
+            }
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345");
+        });
+        let client = Client::new(&address, "walker", "p");
+        let song = |id: &str| Song { size: 5, ..entry(id, "", 5).song };
+        let told = AtomicUsize::new(0);
+        let count = || { told.fetch_add(1, Ordering::SeqCst); };
+        // Before anything is known of it, `fetch` says it is busy and leaves nothing behind.
+        assert!(matches!(fetch(&client, &dir, &song("one"), 0, &AtomicU32::default(), &AtomicBool::default()), Err(FetchFailure::Busy)));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(client.busy_for().is_some());
+        assert!(matches!(client.cover("al-1", 200), Err(crate::subsonic::ApiError::Busy(_))));
+        assert_eq!(covers.load(Ordering::SeqCst), 0, "a cover was asked for in the wait");
+        let began = std::time::Instant::now();
+        let fetched = fetch_in_turn(&client, &dir, &song("one"), 0, &AtomicU32::default(), &AtomicBool::default(), &count).unwrap();
+        assert!(began.elapsed().as_millis() > 1000, "asked again too soon");
+        assert_eq!((fetched.entry.bytes, told.load(Ordering::SeqCst), asked.load(Ordering::SeqCst)), (5, 2, 2));
+        assert!(client.busy_for().is_none());
+
+        let cancel = Arc::new(AtomicBool::default());
+        let press = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            press.store(true, Ordering::Relaxed);
+        });
+        let began = std::time::Instant::now();
+        assert!(matches!(fetch_in_turn(&client, &dir, &song("long"), 0, &AtomicU32::default(), &cancel, &count), Err(FetchFailure::Cancelled)));
+        assert!(began.elapsed().as_secs() < 10);
+        assert!(crate::subsonic::ApiError::Busy(773).to_string().ends_with("Try again in 13 minutes."));
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -27,6 +27,9 @@ pub enum ApiError {
     /// The request went, and whether it was done isn't known; nor may it be sent again (a play:
     /// `Client::scrobble_at`).
     Lost,
+    /// The person's devices together asked for more than the server allows them (429), so this
+    /// was not done: nothing goes for that many seconds, and then it does again.
+    Busy(u64),
     /// The server understood the request and refused it.
     Server { code: i64, message: String },
 }
@@ -44,12 +47,21 @@ impl ApiError {
     }
 }
 
+/// A wait as it is said: "in a minute", "in 13 minutes".
+fn in_minutes(seconds: u64) -> String {
+    match seconds.div_ceil(60) {
+        0 | 1 => "in a minute".into(),
+        minutes => format!("in {minutes} minutes"),
+    }
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
             ApiError::Lost => write!(f, "The server didn't answer."),
+            ApiError::Busy(seconds) => write!(f, "Your music server has been asked for too much at once. Try again {}.", in_minutes(*seconds)),
             ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
                 write!(f, "That address didn't answer like a music server. {m}")
@@ -127,6 +139,8 @@ struct Gate {
     proof: Proof,
     /// The pair, for the process's list of logins proven this run.
     key: [u8; 32],
+    /// Until when the server said it does no more for this person (429).
+    busy: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Until a login has been accepted once this run, **exactly one request is in flight with
@@ -540,6 +554,7 @@ impl Client {
             identity: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             proof,
             key,
+            busy: Default::default(),
         });
         Client { inner: Arc::new(Inner { base, username: username.to_string(), salt: salt.to_string(), token: token.to_string(), agent: gated_agent(&gate), gate }) }
     }
@@ -817,6 +832,9 @@ impl Client {
     /// says where one is on the web (302): that is asked for with nothing of the sign-in, and
     /// not in Offline mode. **None at all is error 70**; any other is one that can't be had now.
     pub fn cover(&self, id: &str, size: u32) -> ApiResult<Vec<u8>> {
+        if let Some(left) = self.busy_for() {
+            return Err(ApiError::Busy(left.as_secs().max(1)));
+        }
         self.begin()?;
         let url = self.cover_url(id, size);
         let mut response = self
@@ -891,6 +909,9 @@ impl Client {
     /// small JSON body: told apart before anything is used as a picture, a refused sign-in
     /// among them (design 6.3).
     fn picture_in(&self, response: &mut ureq::http::Response<ureq::Body>, limit: u64) -> ApiResult<Vec<u8>> {
+        if let Some(busy) = self.too_many(response) {
+            return Err(busy);
+        }
         if !response.status().is_success() {
             return Err(ApiError::Network(format!("HTTP status {}.", response.status().as_u16())));
         }
@@ -899,6 +920,21 @@ impl Client {
             return Err(self.stream_error(response, "not a picture"));
         }
         response.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| ApiError::Network(e.to_string()))
+    }
+
+    /// The server's "too many calls" (429), kept for whatever can wait its turn (`busy_for`).
+    fn too_many<B>(&self, response: &ureq::http::Response<B>) -> Option<ApiError> {
+        let after = response.headers().get("retry-after").and_then(|after| after.to_str().ok());
+        let wait = nexus_core::nexus::music::wait_s(response.status().as_u16(), after)?;
+        *self.inner.gate.busy.lock().unwrap_or_else(|held| held.into_inner()) = Some(std::time::Instant::now() + Duration::from_secs(wait));
+        Some(ApiError::Busy(wait))
+    }
+
+    /// How much longer the server does nothing for this person, if it said so. **What plays asks
+    /// all the same**; pictures and downloads wait.
+    pub fn busy_for(&self) -> Option<Duration> {
+        let until = (*self.inner.gate.busy.lock().unwrap_or_else(|held| held.into_inner()))?;
+        until.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero())
     }
 
     /// The error a JSON body holds where sound or a picture was asked for.
@@ -961,6 +997,9 @@ impl Client {
             Some((address, form)) if url.len() > 1800 => self.post_form(address, form)?,
             _ => self.get(&url, Some(limit))?,
         };
+        if let Some(busy) = self.too_many(&response) {
+            return Err(busy);
+        }
         let status = response.status().as_u16();
         // The server's clock, and this PC's as the answer's headers arrived.
         let date = response.headers().get("date").and_then(|date| date.to_str().ok()).and_then(nexus_core::time::http_date);
@@ -1592,6 +1631,10 @@ impl Client {
             .call()
             .map_err(|e| ApiError::Network(network_hint(&e)))?;
         let status = response.status().as_u16();
+        // (A radio station's is its own, and no word of the music server's.)
+        if url.starts_with(&self.inner.base) && let Some(busy) = self.too_many(&response) {
+            return Err(busy);
+        }
         // A song whose file is gone, in Aurral's way (no Subsonic error, and not JSON).
         if status == 404 {
             return Err(ApiError::Server { code: 70, message: "stream unavailable".into() });
