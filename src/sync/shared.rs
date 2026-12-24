@@ -1129,7 +1129,7 @@ mod tests {
             let mut draft = entry.adopted(&folder, &settings, &root.join("notes"), true).unwrap();
             if index == 1 {
                 draft.added.lists.entry("p".into()).or_default().insert("s".into(), nexus_core::notes::Note {
-                    times: vec![1234567890; 150], at: 10,
+                    times: vec![1234567890; 450], at: 10,
                 });
                 draft.keep(&entry.draft()).unwrap();
             }

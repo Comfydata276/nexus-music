@@ -2085,7 +2085,7 @@ mod tests {
                 whole(stream, "404 Not Found", "", b"");
             }
         });
-        let client = Client::from_pair(&address, "someone", "salt", "token");
+        let client = Client::new(&address, "someone", "secret");
         let count = || asked.lock().unwrap().len();
         let code = |id: &str| match client.cover(id, 500) {
             Err(ApiError::Server { code, .. }) => Some(code),
@@ -2124,7 +2124,7 @@ mod tests {
                 _ => write!(stream, "{}", part("500 Internal Server Error")),
             };
         });
-        let client = Client::from_pair(&address, "someone", "salt", "token");
+        let client = Client::new(&address, "someone", "secret");
         assert!(client.scrobble_at("done", 5).is_ok());
         assert!(matches!(client.scrobble_at("away", 5), Err(ApiError::Server { code: 70, .. })));
         for id in ["silent", "504", "500"] {

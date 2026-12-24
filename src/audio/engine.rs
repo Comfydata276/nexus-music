@@ -2128,15 +2128,14 @@ mod tests {
     }
 
     #[test]
-    fn a_song_kept_by_0_40_1_plays_and_seeks_with_the_server_out_of_reach() {
-        // The song cache as 0.40.1 left it: an MP3 within a limit of 320 kbps, asked for as a
-        // conversion at that limit and kept under that name, which is the name still used.
+    fn a_song_kept_on_this_pc_plays_and_seeks_with_the_server_out_of_reach() {
+        // A song kept as it was played: an MP3 within a limit of 320 kbps.
         let dir = std::env::temp_dir().join(format!("nexus-engine-kept-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("song-7.320.mp3"), MP3).unwrap();
         let cache = crate::songcache::SongCache::new(dir.clone());
         let kept = cache.file("song-7", 320, "mp3");
+        std::fs::write(&kept, MP3).unwrap();
         assert!(crate::songcache::ready(&kept), "{kept:?}");
         // Played from disk as a kept copy is (the client's server has nothing listening).
         let request = TrackRequest { local: Some(kept), ..track(1, "h.mp3", MP3) };

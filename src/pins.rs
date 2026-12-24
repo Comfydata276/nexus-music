@@ -137,11 +137,6 @@ impl Scene {
         self
     }
 
-    pub fn artist(mut self, id: &str, name: &str) -> Scene {
-        self.library.artists.push(CardData { kind: Kind::Artist, id: id.into(), title: name.into(), subtitle: String::new(), cover: String::new() });
-        self
-    }
-
     pub fn asked(mut self, asked: crate::asked::Asked) -> Scene {
         self.asked.push(asked);
         self

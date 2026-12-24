@@ -225,7 +225,7 @@ mod guard_callers {
             (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
             (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
             (".forget_collections(", &[("src/downloads.rs", 1)]),
-            (".delete_playlist(", &[("src/actions.rs", 2), ("src/subsonic.rs", 1)]),
+            (".delete_playlist(", &[("src/actions.rs", 2)]),
             (".cancel_request(", &[("src/actions.rs", 1)]),
             (".delete_mix(", &[("src/actions.rs", 1)]),
             (".delete_saved_preset(", &[("src/controller.rs", 1)]),

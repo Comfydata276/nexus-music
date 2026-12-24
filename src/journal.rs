@@ -1279,11 +1279,11 @@ pub(crate) mod tests {
         use events::PlayedFrom;
         let song = crate::subsonic::Song::default();
         let from = |route: &str| played_from(route, &song);
-        assert_eq!(from("mix:genre:Post Rock"), PlayedFrom::Mix { id: "genre:Post Rock".into() });
-        assert_eq!(from("mix:genre:Cançó"), PlayedFrom::Mix { id: "genre:Cançó".into() });
-        assert_eq!(from("album:album:release-group:7a"), PlayedFrom::Album { id: "album:release-group:7a".into() });
-        assert_eq!(from("playlist:shared:6f"), PlayedFrom::Playlist { id: "shared:6f".into() });
-        assert_eq!(from("album:not an id"), PlayedFrom::Queue);
+        assert!(from("mix:genre:Post Rock") == PlayedFrom::Mix { id: "genre:Post Rock".into() });
+        assert!(from("mix:genre:Cançó") == PlayedFrom::Mix { id: "genre:Cançó".into() });
+        assert!(from("album:album:release-group:7a") == PlayedFrom::Album { id: "album:release-group:7a".into() });
+        assert!(from("playlist:shared:6f") == PlayedFrom::Playlist { id: "shared:6f".into() });
+        assert!(from("album:not an id") == PlayedFrom::Queue);
         let long = format!("song:name:track:{}", "%E6%BD%AE".repeat(60));
         assert_eq!(journal_id(&long).as_deref(), Some(long.as_str()), "longer than any title is allowed");
         assert_eq!(journal_id(&"a".repeat(1025)), None);
@@ -1450,7 +1450,7 @@ pub(crate) mod tests {
         time.offline_switched(false);
         let songs: Vec<String> = (0..30).map(|n| format!("song-{n}")).collect();
         time.playlist_songs(recap::SongsChange::Added, "pl-1", Some("Mix"), songs.iter().map(String::as_str));
-        let long = "x".repeat(201);
+        let long = "x".repeat(nexus_core::ids::LONGEST + 1);
         time.playlist_songs(recap::SongsChange::Removed, "pl-1", None, ["a", "", "b\nc", &long, "a"]);
         StarAction { time: time.clone(), state: Arc::default() }.record("id", "song-1", true, false);
         StarAction { time: time.clone(), state: Arc::default() }.record("albumId", "al-1", false, true);

@@ -561,7 +561,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-covers-none-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::from_pair(&address, "someone", "salt", "token");
-        let size = CoverSize::new(420, 440);
+        let size = CoverSize::new(700, 700);
         assert_ne!(size.source(), size.old_source(), "a size with a second one to fall back on");
         assert_eq!(load(&client, &dir, "none", size).err(), Some(Miss::NoPicture));
         assert_eq!(asked.load(Ordering::SeqCst), 1);

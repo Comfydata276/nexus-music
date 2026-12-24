@@ -940,6 +940,8 @@ fn an_entry_that_is_not_in_the_library_is_shown_and_never_asked_for() {
     let rig = Rig::new(&[], &["alder", GONE, "birch"]);
     let ctl = &rig.ctl;
     rig.open_read(Route::Playlist("p".into()), &["alder", GONE, "birch"]);
+    // (In the playlist's own order, not the last added first.)
+    ctl.set_track_sort(0);
     let row = |id: &str| ctl.tracks_model.row_data(rig.row_of(id)).unwrap();
     assert!(row(GONE).unavailable && !row("alder").unavailable);
     assert_eq!(row(GONE).artist, "Not in your library · Wren");
@@ -1003,6 +1005,7 @@ fn a_playlist_the_server_makes_cannot_be_edited() {
     rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
     let view = ctl.ui.global::<ui::View>();
     let offered = || ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.id.to_string()).collect::<Vec<_>>();
+    ctl.set_track_sort(0);
     assert!(view.get_can_reorder());
     ctl.open_header_menu(0., 0.);
     assert!(offered().contains(&"rename".to_string()) && offered().contains(&"delete".to_string()));
@@ -3721,14 +3724,17 @@ fn c71_s2_remove_fences_stale_sidebar_listing_and_refreshes_sidebar_after_settle
     let before_fresh = rig.asked("/rest/getPlaylists");
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
-    rig.until("birch removed and fresh sidebar asked", |_| {
-        rig.shown() == ids(&["alder", "cedar"]) && listed() == Some(2) && rig.asked("/rest/getPlaylists") > before_fresh
-    });
+    rig.until("birch removed", |_| rig.shown() == ids(&["alder", "cedar"]) && listed() == Some(2));
 
     // Release the pre-write getPlaylists (which carried count 3): fenced, must not revert count to 3!
+    // As soon as it has ended, a fresh one is asked for.
     rig.release(stale_sidebar, Release::Answer);
+    rig.until("a fresh listing asked", |_| {
+        assert_eq!(listed(), Some(2), "pre-write sidebar listing must not revert count to 3");
+        rig.asked("/rest/getPlaylists") > before_fresh
+    });
     rig.settle();
-    assert_eq!(listed(), Some(2), "pre-write sidebar listing must not revert count to 3");
+    assert_eq!(listed(), Some(2));
 }
 
 /// C71 S3: deleting the playlist on this PC cancels waiting removes and their timers so no

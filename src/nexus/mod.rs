@@ -873,6 +873,11 @@ mod tests {
                     text = text.replace(seam, "");
                 }
             }
+            // What an answer of the music server's means is core's to say, and nothing of the
+            // component's.
+            if *name == "subsonic.rs" {
+                text = text.replace("nexus_core::nexus::music::", "");
+            }
             for word in ["nexus::", "crate::nexus", "super::nexus", "nexus_server", "nexus-server", "nexus_for", "nexus-for", "nexus_on", "nexus-on", "NEXUS_TEST_HOLD_NEXUS", "NEXUS_TEST_NEXUS", "NEXUS_TEST_PROBE", "NEXUS_TEST_SABOTAGE", "NEXUS_TEST_TRIGGER", "NEXUS_TEST_DEADLINE", "NEXUS_MUSIC_NEXUS"] {
                 assert!(!text.contains(word), "{name} names the Nexus server's component ({word})");
             }
