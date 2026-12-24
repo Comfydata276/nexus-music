@@ -101,7 +101,7 @@ host app makes them and `handle` afresh at random; a library identifier is never
 
 ## The app line
 
-On `/nexus/api/live`. The server's `hello` says `jams`. The app adds `X-Nexus-Jam: 1` to the
+On `/nexus/api/live`. The server's `hello` says `jams3`. The app adds `X-Nexus-Jam: 1` to the
 opening, always with `X-Nexus-Host: 1`. Both directions then use one more frame:
 
 ```
@@ -656,7 +656,8 @@ meanwhile.
   is refused `changed`: the page offers no bar for one.
 - **Stations.** A station, playing or ahead, is never shown to guests by name, address or number,
   is never anything a guest can steer, and is never in a history. A guest's Clear leaves stations
-  where they are.
+  where they are. They are 0.x's: the 1.x apps play none, so a 1.x host's `state` is never `radio`,
+  and nothing is refused for it. The word is still in the wire, in core and on the guests' page.
 - **A guest's Move** is kept as the entry the guest named, with its places before and after. The
   host's own moves are found by looking, as before.
 - **A guest's Play of a request while the queue is stopped** puts it before the paused song, which
