@@ -227,11 +227,11 @@ impl Aurral<'_> {
     /// How the jobs in `status` are doing (one of Aurral's own words), as the admin: by number.
     pub(super) async fn jobs(&self, admin: Who<'_>, status: &str) -> Result<HashMap<String, Doing>, Trouble> {
         #[derive(Deserialize)]
-        struct Job { id: String, status: String }
+        struct Job { id: String, status: String, #[serde(default)] error: Option<String> }
         let mut query = Query::new("/api/playlists/jobs");
         query.add("status", status);
         let jobs: Vec<Job> = self.get(admin, &query.path(), JOBS_BYTES, LOOK_WITHIN).await?;
-        Ok(jobs.into_iter().map(|job| (job.id, job_doing(&job.status))).collect())
+        Ok(jobs.into_iter().map(|job| (job.id, job_doing(&job.status, job.error.as_deref()))).collect())
     }
 
     /// How these albums are doing, as the admin. One that is left out is not known: not done.
@@ -464,11 +464,17 @@ fn not_theirs(body: &[u8]) -> bool {
         said.error == "You can only cancel your own downloads" || said.error == "Forbidden" && said.message.is_none())
 }
 
+/// How Aurral 3.5.2 begins what it says of a song it has nowhere to download from
+/// (`downloadSourceService.ts`). An album's status has a code for it, a job has only this. It is
+/// compared, never shown; in other words it would be a song nobody had.
+const NO_SOURCE: [&str; 2] = ["No download source is configured.", "Only requested albums go to "];
+
 /// A job's word, as ours. One that is not known is still looked for, and said in the log.
-fn job_doing(status: &str) -> Doing {
+fn job_doing(status: &str, error: Option<&str>) -> Doing {
     let state = asks::song_state(status, false).unwrap_or_else(|| unknown("a download", status));
     let why = match state {
         State::Check => Some(Why::NeedsReview),
+        State::Failed if error.is_some_and(|error| NO_SOURCE.iter().any(|start| error.starts_with(start))) => Some(Why::SourceFailed),
         State::Failed => Some(Why::NotFound),
         _ => None,
     };

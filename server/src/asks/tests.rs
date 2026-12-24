@@ -43,6 +43,8 @@ struct World {
     /// In the library: (title, artist).
     library: HashSet<(String, String)>,
     jobs: Vec<Job>,
+    /// What it says of a job that failed, if not that a download broke off.
+    failing: Option<&'static str>,
     /// What the catalogue knows, by ID: albums that can be asked for.
     albums: BTreeMap<String, Record>,
     /// Every call but the admin's sign-in: who, how and where.
@@ -216,7 +218,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         }
         ("GET", ["api", "playlists", "jobs"]) => {
             say(200, world.jobs.iter().filter(|job| asked.get("status").is_none_or(|status| job.status == status))
-                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "error": "Soulseek: /downloads/secret-path"})).collect())
+                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "error": world.failing.unwrap_or("Soulseek: /downloads/secret-path")})).collect())
         }
         ("POST", ["api", "playlists", "jobs", id, what]) => {
             let Some(job) = world.jobs.iter_mut().find(|job| job.id == *id) else { return say(404, json!({"error": "Track not found"})); };
@@ -638,6 +640,21 @@ fn a_failed_song_is_looked_for_again_when_asked() {
     assert_eq!(rig.state(1).0, State::Waiting);
     let jobs: Vec<_> = rig.world().jobs.iter().map(|job| job.status).collect();
     assert_eq!(jobs, ["pending"], "the same job goes on");
+}
+
+#[test]
+fn a_song_aurral_has_nowhere_to_download_from_says_so() {
+    for (at, says) in ["No download source is configured. Configure slskd in Settings \u{2192} Downloads.",
+        "Only requested albums go to Usenet. Add a download source for single tracks in Settings \u{2192} Downloads."].into_iter().enumerate() {
+        let mut rig = Rig::new(&format!("no-source-{at}"));
+        rig.ask(1, song("Isobar"));
+        rig.told();
+        rig.world().failing = Some(says);
+        rig.world().set("Isobar", "failed");
+        rig.look();
+        let row = rig.mine(1).remove(0);
+        assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::SourceFailed), true));
+    }
 }
 
 #[test]
