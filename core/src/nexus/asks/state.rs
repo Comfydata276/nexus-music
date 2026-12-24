@@ -57,12 +57,21 @@ impl State {
         matches!(self, Self::Asked | Self::Waiting | Self::Coming | Self::Check | Self::NotOut)
     }
 
+    /// Nothing came, or not all of it. **Not the end of it**: Aurral looks again once a day,
+    /// by itself, until it is here or taken back. It does not count towards the most that may
+    /// be open, and is kept without a limit of days ([`super::MISSING_PER_PERSON`]).
+    pub fn missing(self) -> bool {
+        matches!(self, Self::Failed | Self::Part)
+    }
+
+    /// Taking back one that failed, or came in part, is how a person stops the daily search.
+    /// What has come of it stays.
     pub fn may_take_back(self) -> bool {
-        self.open()
+        self.open() || self.missing()
     }
 
     pub fn may_try_again(self) -> bool {
-        matches!(self, Self::Failed | Self::TakenBack | Self::Part)
+        self.missing() || self == Self::TakenBack
     }
 
     /// The short words for it in a list.
@@ -149,7 +158,7 @@ pub fn album_state(status: &str, jobs: &AlbumJobs, recovery: Option<&str>) -> Op
 /// Which requests have arrived since the last look, to say so once: those that are in the
 /// library now and were not finished when last seen. A request first seen when it is already
 /// here says nothing (another device of the person's, or an app opened after a long time,
-/// has not been told of it being asked for).
+/// has not been told of it being asked for), and neither does one that was taken back.
 ///
 /// Kept with the account, so that what arrives while the app is closed is said at the next
 /// start.
@@ -165,7 +174,7 @@ impl Arrivals {
     pub fn look<'a>(&mut self, rows: impl IntoIterator<Item = &'a Row>) -> Vec<&'a Row> {
         let mut arrived = Vec::new();
         for row in rows {
-            if row.state.open() || row.state.may_try_again() {
+            if row.state.open() || row.state.missing() {
                 self.waited_for.insert(row.row);
             } else if self.waited_for.remove(&row.row) && row.state == State::Here {
                 arrived.push(row);

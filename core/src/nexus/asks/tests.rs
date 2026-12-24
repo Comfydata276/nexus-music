@@ -254,7 +254,15 @@ fn what_aurrals_own_states_mean() {
     assert!(!some.open());
     assert_eq!((song_state("new", false), album_state("new", &some, None)), (None, None));
     for state in [State::Asked, State::Waiting, State::Coming, State::Check, State::Part, State::NotOut, State::Here, State::Failed, State::TakenBack] {
-        assert!(!(state.may_take_back() && state.may_try_again()), "{state:?}");
+        // On its way, still looked for once a day, or finished: one of the three.
+        let buttons = (state.may_take_back(), state.may_try_again());
+        let expected = match state {
+            State::Failed | State::Part => (true, true),
+            State::TakenBack => (false, true),
+            State::Here => (false, false),
+            _ => (true, false),
+        };
+        assert_eq!((buttons, state.open() && state.missing()), (expected, false), "{state:?}");
         assert_eq!(serde_json::from_value::<State>(serde_json::to_value(state).unwrap()).unwrap(), state);
     }
 }
@@ -273,6 +281,9 @@ fn what_arrives_is_said_once() {
     // One that failed, was tried again and came is said too; one taken back is not, unless
     // it is asked for again.
     assert!(arrivals.look(&[row(3, State::TakenBack)]).is_empty());
+    assert!(!arrivals.waiting(), "nothing to ask the server about");
+    assert!(arrivals.look(&[row(3, State::Here)]).is_empty(), "it came all the same");
+    arrivals.look(&[row(3, State::Asked)]);
     assert_eq!(arrivals.look(&[row(3, State::Here)]).len(), 1);
     assert!(!arrivals.waiting());
     // One the server has forgotten is not waited for.

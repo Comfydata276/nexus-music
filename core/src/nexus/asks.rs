@@ -33,10 +33,13 @@ pub const LISTED_MAX: usize = 500;
 pub const MANY_MAX: usize = 500;
 /// Rows in one answer to `mine`. [`fitted`] also keeps to the bytes.
 pub const ROWS_MAX: usize = 100;
-/// Requests not yet finished, of one person and of everybody.
+/// Requests on their way ([`State::open`]), of one person and of everybody.
 pub const OPEN_PER_PERSON: usize = 500;
 pub const OPEN_MAX: usize = 2_000;
-/// How long a finished one is kept.
+/// Those of one person that did not come and are still looked for ([`State::missing`]): the
+/// oldest goes first.
+pub const MISSING_PER_PERSON: usize = 500;
+/// How long one that is here, or was taken back, is kept.
 pub const FINISHED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const PICTURE_BYTES: usize = 1024;
 
