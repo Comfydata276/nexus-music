@@ -1,7 +1,8 @@
 //! What is asked of Aurral for requests (3.5.2), and its answers read into this server's own
 //! words. All of it is asked as the person who wants it, so that Aurral has it in their name,
-//! but for three things that take the admin: how everybody's jobs are doing, a job that Aurral
-//! has in another person's name, and no longer watching an album.
+//! but for what takes the admin: how everybody's jobs are doing and which of them are held, a job
+//! that Aurral has in another person's name, the file it is held for, no longer watching an album,
+//! and what Aurral is set to take.
 //!
 //! **What shapes it:**
 //! - Asking twice is harmless: Aurral gives the job there is, or says the song is there.

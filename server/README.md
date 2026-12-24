@@ -141,7 +141,7 @@ are here or taken off (the newest 500 of each person). Taking one off ends Aurra
 unless somebody else still waits for it.
 
 The admin page's **What has been asked for** shows everybody's requests with who asked, and can
-cancel one or try it again. Aurral does one job for two people who ask for the same thing, so
+cancel one, try it again, or decide about a file that waits for a check. Aurral does one job for two people who ask for the same thing, so
 cancelling one person's request leaves the job alone while somebody else still waits for it.
 
 When Aurral finds a file and isn't sure it is the right song, the request says **Needs a check**. The
@@ -149,6 +149,12 @@ person who asked can listen to it, keep it, or have Aurral look for another; if 
 three days, Aurral looks for another by itself. The file passes through Nexus and is not kept there.
 It is fetched with a ticket that is good for that one file and for 15 minutes, and travels in a
 header (`X-Nexus-Sound`), never in an address.
+The admin page can keep such a file or have another looked for, but does not play it: hear it on
+Aurral's own page.
+
+Under **Aurral** the admin page says whether Aurral takes FLAC only or MP3 and AAC too, and whether
+YouTube is on. Nexus reads only those two of Aurral's settings, when the page is opened, and changes
+none.
 
 Suggested artists, and what an artist's page has beside the albums, come from Aurral. **30 seconds
 of a song** come from Apple: Nexus gives the app the address, and the app fetches it from there
