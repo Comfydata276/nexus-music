@@ -106,7 +106,7 @@ fn start_source(existing: &Value, facts: &StartFacts) -> Value {
     let mut source = existing.clone();
     if facts.from_downloads {
         source = json!({"kind": "downloads"});
-        put(&mut source, "id", facts.downloads_id.clone().and_then(opaque_id));
+        put(&mut source, "id", facts.downloads_id.clone().filter(|id| crate::nexus::events::downloads_id_ok(id)));
     }
     if source.is_object() {
         put(&mut source, "name", facts.source_name.clone().and_then(|name| label(name, LABEL_BYTES)));

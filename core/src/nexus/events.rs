@@ -365,6 +365,16 @@ pub enum Sound {
 
 impl PlayedFrom {
     fn unknown(&self) -> bool { matches!(self, Self::Unknown) }
+
+    /// Whether the list can be named so. A mix is the app's own and not the music server's:
+    /// its id holds a genre as people write it (`genre:Post Rock`).
+    fn id_ok(&self) -> bool {
+        match self {
+            Self::Album { id } | Self::Playlist { id } | Self::Artist { id } | Self::Radio { id } => crate::ids::ok(id),
+            Self::Mix { id } => nonempty(id),
+            Self::Search { .. } | Self::Queue | Self::LikedSongs | Self::Unknown => true,
+        }
+    }
 }
 
 impl Began {
@@ -649,6 +659,12 @@ fn nonempty(text: &str) -> bool {
     text_ok(text) && !text.trim().is_empty()
 }
 
+/// The id of a list of downloads: the music server's (an album, a playlist) or that of a mix,
+/// which is the app's own.
+fn downloads_id_ok(id: &str) -> bool {
+    crate::ids::ok(id) || nonempty(id)
+}
+
 pub(super) fn disallowed_display_char(ch: char) -> bool {
     ch.is_control() || matches!(ch,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
@@ -734,6 +750,16 @@ impl Kind {
     }
 }
 
+impl Kind {
+    /// Where a play came from never costs the play: a list that cannot be named is recorded
+    /// as the queue, which is what the apps say of one themselves.
+    fn name_no_bad_list(&mut self) {
+        if let Self::Start { from, .. } = self && !from.id_ok() {
+            *from = PlayedFrom::Queue;
+        }
+    }
+}
+
 // Only quotes and backslashes are escaped in cleaned strings. Count them while
 // removing characters so the playback path serializes the record at most once.
 fn trim_start(kind: &mut Kind, mut over: usize) -> Result<(), Wrong> {
@@ -769,6 +795,7 @@ fn trim_start(kind: &mut Kind, mut over: usize) -> Result<(), Wrong> {
 impl Record {
     pub fn new(id: EventId, at_ms: u64, mut kind: Kind) -> Result<Self, Wrong> {
         kind.clean_display(clean_text);
+        kind.name_no_bad_list();
         if let Kind::Stop { position_ms: Some(position), duration_ms: Some(duration), .. } = &mut kind
             && *position <= PLAY_MAX_MS && *duration <= PLAY_MAX_MS
         {
@@ -824,13 +851,8 @@ impl Record {
                 ..
             } => {
                 let from_ok = match from {
-                    PlayedFrom::Album { id }
-                    | PlayedFrom::Playlist { id }
-                    | PlayedFrom::Artist { id }
-                    | PlayedFrom::Radio { id }
-                    | PlayedFrom::Mix { id } => crate::ids::ok(id),
                     PlayedFrom::Search { words } => words_ok(words),
-                    PlayedFrom::Queue | PlayedFrom::LikedSongs | PlayedFrom::Unknown => true,
+                    from => from.id_ok(),
                 };
                 crate::ids::ok(song_id)
                     && [title, artist, album].iter().all(|s| text_ok(s))
@@ -939,6 +961,7 @@ impl Placed {
     fn from_upload(raw: &RawValue) -> Result<Self, Wrong> {
         let mut event = Self::parse_raw(raw, true, false)?;
         event.record.kind.clean_display(clean_display_text);
+        event.record.kind.name_no_bad_list();
         if raw.get().len() > EVENT_BYTES && event.record.check().is_ok() {
             let over = event.encoded_len()?.saturating_sub(EVENT_BYTES);
             if over > 0 {

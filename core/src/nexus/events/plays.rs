@@ -1074,7 +1074,7 @@ fn parse_recap_source(raw: &RawValue) -> Option<Source> {
             name,
         }),
         "mix" => Some(Source::Mix {
-            id: opt_opaque_id(&from, "id")?,
+            id: opt_own_id(&from, super::nonempty)?,
             name,
         }),
         "search" => {
@@ -1086,7 +1086,7 @@ fn parse_recap_source(raw: &RawValue) -> Option<Source> {
         "queue" => Some(Source::Queue),
         "liked_songs" => Some(Source::LikedSongs),
         "downloads" => Some(Source::Downloads {
-            id: opt_opaque_id(&from, "id"),
+            id: opt_own_id(&from, super::downloads_id_ok),
             name,
         }),
         _ => None,
@@ -1183,6 +1183,11 @@ fn parse_credits(raw: Option<&RawValue>, cap: usize) -> Vec<ArtistCredit> {
         }
     }
     credits
+}
+
+/// The id of a list that an app may have made itself.
+fn opt_own_id(from: &Fields<'_>, ok: impl Fn(&str) -> bool) -> Option<String> {
+    wire::json_string(from.0.get("id")?).ok().filter(|id| ok(id)).map(|id| id.to_string())
 }
 
 fn opt_opaque_id(fields: &Fields<'_>, key: &str) -> Option<String> {
