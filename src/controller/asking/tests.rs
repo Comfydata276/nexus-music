@@ -1325,3 +1325,46 @@ fn home_asks_once_for_the_artists_somebody_might_like() {
     assert_eq!(shelves(), Vec::<String>::new(), "another account's are not shown");
     events.finish();
 }
+
+/// A1's V17: Offline mode off while the server was away, and the server back 20 s later. Whether
+/// Requests are there was asked once, and then not for five minutes: a search showed the library
+/// only. (Five seconds of this are core's first wait.)
+#[test]
+fn whether_requests_are_there_is_asked_again_soon_after_no_answer() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-status-again");
+    let ctl = &page.ctl;
+    page.leave();
+    let asked = std::sync::Arc::new(AtomicU32::new(0));
+    let count = asked.clone();
+    // Away at the first, there from the second on.
+    let _scene = scene::server(move |call| match call {
+        Call::Status if count.fetch_add(1, Ordering::SeqCst) == 0 => Answer::Refused { reason: asks::Refusal::Unreachable },
+        Call::Status => Answer::Status { on: true, reachable: true },
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        _ => Answer::Refused { reason: asks::Refusal::Busy },
+    });
+    crate::app_nexus_calls::TEST_LYRICS.set(Some((scene::who(), false)));
+    assert!(ctl.requests_window_visible());
+    crate::requests::refresh();
+    // The window's own tick, for as long as `until` is not so.
+    let ticks = |least: Duration, most: Duration, until: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while began.elapsed() < least || (!until() && began.elapsed() < most) {
+            if let Ok(job) = events.jobs.recv_timeout(Duration::from_millis(50)) { job(); }
+            ctl.tick_requests();
+        }
+        began.elapsed()
+    };
+    let took = ticks(Duration::ZERO, Duration::from_secs(12), &|| asked.load(Ordering::SeqCst) > 1);
+    let times = asked.load(Ordering::SeqCst);
+    // An answer ends it.
+    ticks(Duration::from_secs(1), Duration::from_secs(1), &|| true);
+    let after = asked.load(Ordering::SeqCst);
+    crate::app_nexus_calls::TEST_LYRICS.set(None);
+    crate::requests::refresh();
+    assert_eq!((times, after), (2, 2), "asked again once, {took:?} after the first");
+    assert!(took >= Duration::from_secs(4), "and not at once: {took:?}");
+    events.finish();
+}

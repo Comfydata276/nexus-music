@@ -101,6 +101,11 @@ pub(super) fn post(body: &[u8]) -> Option<Result<TransportReply, TransportError>
     Some(Ok(TransportReply { status: reply.status(), body: asks::write_reply(&reply).unwrap().bytes().to_vec() }))
 }
 
+/// Who is signed in at it.
+pub(crate) fn who() -> Context {
+    context()
+}
+
 fn context() -> Context {
     Context {
         generation: 3, backend: BackendId::from_bytes([3; 16]), account: AccountId::new(4).unwrap(), session: SessionId::new(8).unwrap(),

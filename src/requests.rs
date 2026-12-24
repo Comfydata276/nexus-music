@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use nexus_core::nexus::asks::Refusal;
+use nexus_core::nexus::asks::{Refusal, look_again_ms};
 use nexus_core::nexus::requests as wire;
 pub(crate) use wire::{APP_DISABLED, APP_REVOKED};
 
@@ -58,6 +58,48 @@ const PROBE_OUT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 /// out has been out longer than [`PROBE_OUT_MAX`].
 fn may_probe(out: Option<(Context, std::time::Instant)>, session: Context, now: std::time::Instant) -> bool {
     out.is_none_or(|(owner, began)| !owner.same_session(session) || now.duration_since(began) >= PROBE_OUT_MAX)
+}
+
+/// A status check that got no answer is made again by core's rule for a look that came to
+/// nothing (`look_again_ms`), not only at the next ordinary interval: a server that is back
+/// after a minute was not asked for five.
+#[derive(Clone, Copy)]
+struct Retry {
+    session: Context,
+    /// In a row, for this session.
+    failures: u32,
+    due: Option<std::time::Instant>,
+}
+
+thread_local! {
+    /// The window's: written and taken on its thread only.
+    static RETRY: std::cell::Cell<Option<Retry>> = const { std::cell::Cell::new(None) };
+}
+
+impl Retry {
+    /// After a check for `session` that ended so. None: it was answered.
+    fn after(before: Option<&Self>, session: Context, status: Result<(bool, bool), Trouble>, now: std::time::Instant) -> Option<Self> {
+        if Route::of(status) != Route::Unavailable { return None; }
+        let failures = before.filter(|before| before.session.same_session(session)).map_or(0, |before| before.failures).saturating_add(1);
+        // (Let go of on this side, as the session was being checked: nothing the server said.)
+        let why = status.err().filter(|trouble| *trouble != Trouble::Stopped);
+        let due = look_again_ms(why, failures).map(|wait| now + std::time::Duration::from_millis(wait));
+        Some(Self { session, failures, due })
+    }
+
+    /// Whether to check again now, once for each time that is due.
+    fn take(&mut self, session: Option<Context>, now: std::time::Instant) -> bool {
+        session.is_some_and(|session| session.verified && !session.offline && session.same_session(self.session))
+            && self.due.take_if(|due| *due <= now).is_some()
+    }
+}
+
+/// Called four times a second while the window can be seen.
+pub(crate) fn refresh_when_due() {
+    let Some(mut retry) = RETRY.get().filter(|retry| retry.due.is_some()) else { return };
+    let due = retry.take(calls::current(), std::time::Instant::now());
+    RETRY.set(Some(retry));
+    if due { refresh(); }
 }
 
 /// An account that may ask for music, on a server that has said so. A new number each time
@@ -166,7 +208,14 @@ pub(crate) fn refresh() {
         state.1
     };
     std::thread::spawn(move || {
-        let route = Route::of(Client::new(session).status());
+        let status = Client::new(session).status();
+        let route = Route::of(status);
+        crate::controller::post(move |_| {
+            // (An answer about somebody no longer signed in says nothing of who is.)
+            if calls::current().is_some_and(|now| now.same_session(session)) {
+                RETRY.set(Retry::after(RETRY.get().as_ref(), session, status, std::time::Instant::now()));
+            }
+        });
         if let Ok(mut out) = PROBE_OUT.lock()
             && out.is_some_and(|(owner, began)| owner.same_session(session) && began == now)
         {
@@ -310,6 +359,34 @@ mod tests {
         assert!(!usable(&choice, Some(Context { offline: true, ..session })));
         assert!(!usable(&choice, Some(Context { restore: 1, ..session })));
         assert!(!usable(&choice, Some(Context { session: SessionId::new(9).unwrap(), ..session })));
+    }
+
+    /// A1's V17: Offline mode off while the server was away, and the server back 20 s later:
+    /// nothing was asked for minutes.
+    #[test]
+    fn a_status_check_without_an_answer_is_made_again_soon() {
+        let secs = std::time::Duration::from_secs;
+        let (mine, began) = (session(true), std::time::Instant::now());
+        let other = Context { session: nexus_core::nexus::account::SessionId::new(9).unwrap(), ..mine };
+        let mut now = began;
+        let mut retry: Option<Retry> = None;
+        // The first is let go of while the session is checked, and counts like the rest.
+        for (trouble, wait) in [(Trouble::Stopped, 5), (Trouble::NoAnswer, 10), (Trouble::Refused { reason: Refusal::Unreachable }, 20), (Trouble::NoAnswer, 40), (Trouble::NoAnswer, 60), (Trouble::NoAnswer, 60)] {
+            let mut next = Retry::after(retry.as_ref(), mine, Err(trouble), now).unwrap();
+            assert!(!next.take(Some(mine), now + secs(wait - 1)), "{trouble:?}: not before {wait} s");
+            now += secs(wait);
+            for not in [None, Some(other), Some(Context { offline: true, ..mine }), Some(Context { verified: false, ..mine })] {
+                assert!(!next.take(not, now), "nobody to ask for, and it stays due");
+            }
+            assert!(next.take(Some(mine), now) && !next.take(Some(mine), now + secs(300)), "{trouble:?}: once");
+            retry = Some(next);
+        }
+        assert_eq!(Retry::after(retry.as_ref(), other, Err(Trouble::NoAnswer), now).unwrap().failures, 1, "another session begins at one");
+        for answer in [Ok((true, true)), Ok((false, true)), Err(Trouble::Refused { reason: Refusal::SwitchedOff })] {
+            assert!(Retry::after(retry.as_ref(), mine, answer, now).is_none(), "answered");
+        }
+        // A server that doesn't know the question would say the same again.
+        assert!(Retry::after(None, mine, Err(Trouble::Refused { reason: Refusal::NotDealtWith }), now).unwrap().due.is_none());
     }
 
     #[test]

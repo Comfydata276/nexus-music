@@ -2589,6 +2589,7 @@ impl Controller {
         }
         let on_requests = self.current_route() == Some(Route::Requests);
         let ticks = self.requests_ticks.get() + 1;
+        crate::requests::refresh_when_due();
         self.look_when_due();
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
             self.requests_ticks.set(0);
