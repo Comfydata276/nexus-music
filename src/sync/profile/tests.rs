@@ -495,7 +495,3 @@ fn a_cutover_requires_verified_capability_and_is_permanent_for_that_profile() {
     assert_eq!(mode(true, Some(false)), Mode::Paused);
     assert_eq!(mode(true, Some(true)), Mode::Shared);
 }
-    assert_eq!(mode(true, true, None), Mode::Paused);
-    assert_eq!(mode(true, true, Some(false)), Mode::Paused);
-    assert_eq!(mode(true, true, Some(true)), Mode::Shared);
-}

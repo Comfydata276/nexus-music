@@ -2867,7 +2867,7 @@ mod tests {
             let login = saved.music.take().unwrap();
             let mut login = serde_json::to_value(login).unwrap();
             login["name"] = name.into();
-            saved.music = Some(serde_json::from_value(login).unwrap());
+            saved.music = Some(account::read::<MusicLogin>(login.to_string().as_bytes()).unwrap());
             saved
         };
         let folder = |saved: Saved| {

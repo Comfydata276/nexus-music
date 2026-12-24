@@ -3174,12 +3174,11 @@ mod tests {
     fn another_account_is_not_fenced_by_this_one_s_stop() {
         let host = HostDrive::default();
         host.fence.set(Act::new(5));
-        host.fenced.store(true, Ordering::Release);
         host.fence_committed.set(true);
         host.offer_start.set(Act::new(6));
         host.account_changed();
         assert_eq!(host.fence.get(), None);
-        assert!(!host.fenced.load(Ordering::Acquire) && !host.fence_committed.get());
+        assert!(!host.fence_committed.get());
         assert_eq!(host.offer_start.get(), None);
     }
 
@@ -5842,10 +5841,9 @@ pub(crate) struct HostDrive {
     seen: Cell<Option<Seen>>,
     /// A person's press here on what plays, since the last turn: when it was made.
     pressed: Cell<Option<u64>>,
-    /// The saved-queue writers' fence, in memory: the activation stopped by the word. The flag
-    /// is the same fence for the writers' worker threads.
+    /// The saved-queue writers' fence, in memory: the activation stopped by the word. (A save
+    /// already on its way has its own permit, taken back by `fence_shared_queue_handoff`.)
     fence: Cell<Option<Act>>,
-    fenced: Arc<AtomicBool>,
     /// The stop behind the fence was carried out and committed (else it is still due).
     fence_committed: Cell<bool>,
     /// The offer taken: the activation core made for it, while its music is on its way here.
@@ -5867,7 +5865,6 @@ impl HostDrive {
     /// another's saves, and nothing of the old one's player turn carries over.
     fn account_changed(&self) {
         self.fence.set(None);
-        self.fenced.store(false, Ordering::Release);
         self.fence_committed.set(false);
         self.player_discarded();
     }
@@ -6680,15 +6677,9 @@ impl Controller {
         one_host() && self.link.host.fence.get().is_some()
     }
 
-    /// The fence for a queue writer's own thread, checked at its last moment before sending.
-    pub(crate) fn link_host_fence_flag(&self) -> Arc<AtomicBool> {
-        self.link.host.fenced.clone()
-    }
-
     fn link_host_fence(&self, act: Option<Act>) {
         let lifted = act.is_none() && self.link.host.fence.get().is_some();
         self.link.host.fence.set(act);
-        self.link.host.fenced.store(act.is_some(), Ordering::Release);
         if lifted {
             // The shared saves stopped at the fence start again (round-2 review LATER 4).
             post(|ctl| ctl.resume_shared_queue_if_running());

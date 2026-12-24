@@ -656,7 +656,6 @@ mod library {
         let dir = std::env::temp_dir().join(format!("nexus-library-parts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = crate::config::library_file(&dir);
-        let previous = path.with_extension("tmp");
         let abandoned = dir.join("library.json.123.4.tmp");
         let unrelated = dir.join("playlist.json.123.4.tmp");
         std::fs::write(&unrelated, b"other data").unwrap();
@@ -665,7 +664,6 @@ mod library {
         let whole = std::fs::read(&path).unwrap();
 
         for at_start in [true, false] {
-            std::fs::write(&previous, b"incomplete").unwrap();
             std::fs::write(&abandoned, b"incomplete").unwrap();
             if at_start {
                 Library::clear_stale_parts(&path);
@@ -674,7 +672,7 @@ mod library {
                 Library { stamp: Stamp { count: 4, changed_ms: 0 }, ..Default::default() }.save(&path);
                 assert_eq!(Library::load(&path).unwrap().stamp.count, 4);
             }
-            assert!(!previous.exists() && !abandoned.exists());
+            assert!(!abandoned.exists());
             assert_eq!(std::fs::read(&unrelated).unwrap(), b"other data");
         }
         std::fs::remove_dir_all(&dir).unwrap();

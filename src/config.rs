@@ -667,8 +667,7 @@ pub fn load_history(path: &Path) -> Vec<Played> {
     songs.into_iter().enumerate().map(|(index, song)| Played { song, at: newest - 200 * index as i64 }).collect()
 }
 
-/// Saves Recently played as a song starts, or as an exchange brings plays from elsewhere: in
-/// passing (`Durable::InPassing`).
+/// Saves Recently played as a song starts: in passing (`Durable::InPassing`).
 pub fn save_history(path: &Path, history: &[Played]) {
     if let Ok(json) = serde_json::to_vec(history) {
         let _ = write_in_passing(path, &json);

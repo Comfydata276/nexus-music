@@ -828,7 +828,6 @@ mod tests {
             ("controller.rs", include_str!("../controller.rs")),
             ("config.rs", include_str!("../config.rs")),
             ("playback.rs", include_str!("../playback.rs")),
-            ("plays.rs", include_str!("../plays.rs")),
             ("downloads.rs", include_str!("../downloads.rs")),
             ("offline.rs", include_str!("../offline.rs")),
             ("subsonic.rs", include_str!("../subsonic.rs")),

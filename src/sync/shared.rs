@@ -158,7 +158,6 @@ pub(crate) struct Sharing {
     serial: Cell<u64>,
     phase: Cell<Phase>,
     enabled: Cell<bool>,
-    settle: slint::Timer,
     network: RefCell<Option<Session>>,
     network_serial: Cell<u64>,
     record_writing: Cell<bool>,
@@ -267,7 +266,6 @@ impl Controller {
     pub(crate) fn end_shared_profile(&self) {
         self.sharing.serial.set(self.sharing.serial.get().wrapping_add(1));
         self.suspend_shared_network();
-        self.sharing.settle.stop();
         self.end_shared_queue();
         self.sharing.recent.clear();
         self.sharing.record_waiting.set(false);

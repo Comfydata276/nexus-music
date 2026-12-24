@@ -24,8 +24,8 @@ folder's sync after a rename (Linux) and a damaged file's move aside (written th
 printed. **Flushed there outside a press, by choice:** the waiting-changes file whenever it
 holds a like or a rating not yet sent (a play counted, or an answer from the network, writes
 it again: its row); the settings once as the app ends, after the window has gone; the settings
-when a move of the downloads completes; the installer finishing, which quits. Each is the end of something the person started,
-or a repair at the start.
+when a move of the downloads completes; the installer finishing, which quits. Each is the end
+of something the person started, or a repair at the start.
 
 ## How a file is written
 
