@@ -25,11 +25,12 @@ On the first start, find the one-time setup code in the Nexus server's container
 `https://nexus.example.org/nexus/admin/` using your own HTTPS name and use the code under
 **Set up this server for the first time** to create the first admin. The code lasts 15 minutes.
 
-The design is `docs/backend-design.md` on its own branch.
+Where this file or the code says "design" and a number, it means a section of a design paper that is
+not in this repository.
 
 ## Building and testing
 
-Built apart from the app, as the relay is:
+A program of its own, outside the app's Cargo workspace:
 
     cargo test --manifest-path server/Cargo.toml
     docker build -f server/Dockerfile -t nexus-music-server .
