@@ -180,9 +180,15 @@ impl Replica {
     pub fn scope(&self) -> Scope {
         self.scope
     }
-    /// A verified change of scope invalidates all old confirmed rows and both watermarks.
+    /// A verified change of scope. Another history, account or server invalidates all old
+    /// confirmed rows and both watermarks. **Another device number alone does not:** they are the
+    /// account's, and the reading goes on from them. Without them a choice made before
+    /// the next reading would be made as if there were none, and a list's order lost everywhere.
     pub fn reset(&mut self, scope: Scope) {
-        if scope != self.scope {
+        let history = |scope: Scope| (scope.backend, scope.account, scope.restore);
+        if history(scope) == history(self.scope) {
+            self.scope = scope;
+        } else {
             *self = Self::new(scope);
         }
     }

@@ -1470,3 +1470,42 @@ fn a_profile_carried_to_a_number_already_used_goes_on_from_the_servers_floor() {
         assert_eq!(actual.edit, theme(stands, if stands == "Dusk" { 30 } else { since }));
     }
 }
+
+/// The server's choices belong to the account. Were they dropped with the device number, a press of
+/// shuffle before the next reading would send the list without its order, to every device.
+#[test]
+fn a_new_device_number_keeps_the_copy_of_the_servers_choices() {
+    let old = scope(1);
+    let new = scope(2);
+    let list = |shuffle| Item::List { key: "playlist:p".into(), shuffle, sort: 3, descending: true, sort_chosen: true };
+    let confirmed = [version(Edit::new(10, list(false)).unwrap(), 1, 4), version(pin("fern", Some(0), 12), 3, 1)];
+    let held = |scope| Replica { revision: Some(60), observed: 61, items: picks(&confirmed), ..Replica::new(scope) };
+
+    let mut out = Outbox::new(old);
+    out.carry(new).unwrap();
+    let mut replica = held(old);
+    let mut late = CatchUp::new(&replica);
+    replica.reset(new);
+    assert_eq!(replica, held(new));
+    let change = crate::step::Change::Shuffle { key: "playlist:p".into(), on: true };
+    let shuffled = out.choice(&replica, change, 50).unwrap().unwrap();
+    assert_eq!(shuffled.item(), &list(true), "its order goes with it");
+
+    // The next reading goes on from there; one begun under the old number is not taken in.
+    assert_eq!(CatchUp::new(&replica).cursor(), Cursor::Start(Some(60)));
+    let page = || Page::from_rows(window(Cursor::Start(Some(60)), 62, Horizon::default()).unwrap(), [row(62, version(theme("Dusk", 40), 3, 2))]).unwrap();
+    assert!(late.take(page(), &mut replica).is_err());
+    assert!(CatchUp::new(&replica).take(page(), &mut replica).unwrap());
+    assert_eq!((replica.revision, replica.items.len()), (Some(62), 3));
+
+    // Another history, account or server: nothing of it holds.
+    for other in [
+        Scope { restore: new.restore + 1, ..new },
+        Scope { account: AccountId::new(8).unwrap(), ..old },
+        Scope { backend: BackendId::from_bytes([18; 16]), ..old },
+    ] {
+        let mut replica = held(old);
+        replica.reset(other);
+        assert_eq!(replica, Replica::new(other));
+    }
+}

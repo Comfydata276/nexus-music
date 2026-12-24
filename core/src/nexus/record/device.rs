@@ -100,9 +100,9 @@ impl Outbox {
     /// new device number of the same account: this device lost the secret its number was found
     /// by, or the server lost the number. The number says nothing of whose the choices are:
     /// that is the account's to say. Each keeps its item and its date, and a later one
-    /// made anywhere wins as always; one the server had under the old number changes nothing.
-    /// Open the shared Stream and Replica for new_scope; old reservations no longer authorize
-    /// a send.
+    /// made anywhere wins as always; one the server had under the old number is stored once
+    /// more, the same. Open the shared Stream for new_scope and [`Replica::reset`] to it; old
+    /// reservations no longer authorize a send.
     pub fn carry(&mut self, new_scope: Scope) -> Result<(), BadMessage> {
         let whose = |scope: Scope| (scope.backend, scope.account);
         if whose(self.scope) != whose(new_scope) || new_scope.restore < self.scope.restore {
