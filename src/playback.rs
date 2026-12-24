@@ -938,7 +938,7 @@ impl Controller {
                 local: None,
                 // Only a conversion that starts at the beginning is the whole song.
                 keep: kept.filter(|_| offset == 0.0).map(|path| (path, least(song, bitrate))),
-                url: client.stream_url(&song.id, bitrate, offset as u32),
+                url: client.stream_url(&song.id, bitrate, offset as u32).into(),
                 ranged: false,
                 suffix: "mp3".into(),
                 gain,

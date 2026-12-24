@@ -12,7 +12,7 @@ use slint::{ComponentHandle, Model};
 
 use super::{Controller, Route, post};
 use crate::asks::{Client, sound::SoundAt};
-use crate::audio::{Engine, Event, TrackRequest};
+use crate::audio::engine::{Engine, Event, TrackRequest};
 use crate::ui;
 
 #[derive(Default)]
