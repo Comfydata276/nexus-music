@@ -3780,9 +3780,13 @@ mod quit_hold_tests {
         away.line = vec![LineEffect::Show { status: core::LineStatus::Away, words: "" }];
         let (id, request) = (9_017, 9_018);
         let delivered = app_calls::wait_for(request);
+        // As right after a start, the ask waits a moment on its own thread. Without that it can
+        // have failed, and be off the list looked at below, before this thread looks.
+        let started = machine().started_at.replace(Instant::now());
         let next = Batch::of(epoch, vec![Do::Ask(ask(id)), Do::AppResult { request, result: core::AppResult::Stopped }], Cause::Other);
         let (done, worker, jobs) = worker_runs(&paths, vec![away, next], Duration::from_secs(2));
         let dispatched = machine().asks.remove(&id).is_some();
+        machine().started_at = started;
         drop(jobs); // the window goes: anything still waiting on it gives up
         drop(window);
         worker.join().unwrap();
