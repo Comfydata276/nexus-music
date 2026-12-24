@@ -2058,10 +2058,23 @@ mod tests {
         let _ = stream.write_all(body);
     }
 
-    /// Aurral answers a cover with where the picture is. Its own picture is fetched there; the
-    /// sign-in goes no further than the question itself. None is one request and code 70.
+    /// Where a cover's answer leads: over HTTPS alone, and nowhere that takes a sign-in.
     #[test]
-    fn a_cover_is_followed_to_where_the_server_has_it() {
+    fn a_cover_leads_to_the_servers_own_picture_or_the_archives_in_a_size_it_makes() {
+        let client = Client::new("https://music.example.org", "someone", "secret");
+        let at = |place: &str, size: u32| client.picture_at(&client.cover_url("album:1", size), 302, &[place.as_bytes()], size);
+        assert_eq!(at("/api/image-proxy/abc?w=500", 500).as_deref(), Some("https://music.example.org/api/image-proxy/abc?w=500"));
+        let front = "https://coverartarchive.org/release-group/1/front";
+        assert_eq!((at(front, 500), at(front, 700)), (Some(format!("{front}-500")), Some(format!("{front}-1200"))));
+        for nowhere in ["http://music.example.org/api/image-proxy/abc", "/rest/getSong?id=1", "http://pictures.example/a.jpg"] {
+            assert_eq!(at(nowhere, 500), None, "{nowhere}");
+        }
+    }
+
+    /// The server's own picture is asked for with nothing of the sign-in. None is one request
+    /// and code 70.
+    #[test]
+    fn a_cover_is_one_request_and_none_is_told_from_a_fault() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = asked.clone();
         let address = fake::server(move |target, _, stream| {
@@ -2069,8 +2082,6 @@ mod tests {
             let sent = |to: &str| format!("Location: {to}\r\n");
             if target.starts_with("/api/image-proxy/") {
                 whole(stream, "200 OK", "Content-Type: image/jpeg\r\n", b"picture");
-            } else if target.contains("id=moved") {
-                whole(stream, "302 Found", &sent("/api/image-proxy/abc?w=500"), b"");
             } else if target.contains("id=again") {
                 whole(stream, "302 Found", &sent("/rest/getSong?id=1"), b"");
             } else if target.contains("id=plain") {
@@ -2093,7 +2104,7 @@ mod tests {
             Ok(_) => panic!("a picture for {id}"),
         };
         assert_eq!(client.cover("here", 500).unwrap(), b"here");
-        assert_eq!(client.cover("moved", 500).unwrap(), b"picture");
+        assert_eq!(client.own_picture(&format!("{address}/api/image-proxy/abc?w=500")).unwrap(), b"picture");
         assert_eq!(asked.lock().unwrap().last().unwrap(), "/api/image-proxy/abc?w=500", "nothing of the sign-in is added");
         let before = count();
         assert_eq!(code("none"), Some(70));

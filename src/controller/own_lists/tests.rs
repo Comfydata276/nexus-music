@@ -987,7 +987,8 @@ fn an_entry_that_is_not_in_the_library_is_shown_and_never_asked_for() {
     rig.until("the phone's change taken in", |_| rig.shown().len() == 4);
     rig.settle();
     assert!(queue().iter().all(|id| !id.starts_with("shared-song:")), "{:?}", queue());
-    // Taken out like any other.
+    // Taken out like any other, by itself: "alder" is still chosen with it from before.
+    ctl.set_selection([].into());
     ctl.open_track_menu(rig.row_of(GONE), 0., 0.);
     ctl.menu_activated("remove-playlist");
     rig.until("taken out", |_| rig.lib().playlist.len() == 3);
