@@ -778,13 +778,15 @@ impl Controller {
 
     /// The next call of what was asked for with one press, until core has no more.
     fn send_many(self: &Rc<Self>, context: Context, number: u64, fills: Vec<Fill>, sent: Sent) {
-        if self.asking.known.borrow().connection() != number { return self.many_left(context, sent.ended(None)); }
+        let ended = self.asking.known.borrow().connection() != number;
+        if ended { return self.many_left(context, sent.ended(None)); }
         let Some((id, what)) = self.asking.known.borrow().many_call() else { return };
         self.requests_pool.spawn(move || {
             let count = what.len() as u32;
             let answer = Client::new(context).ask_many(id, what);
             post(move |ctl| {
-                if ctl.asking.known.borrow().connection() != number { return ctl.many_left(context, sent.ended(Some((answer, count)))); }
+                let ended = ctl.asking.known.borrow().connection() != number;
+                if ended { return ctl.many_left(context, sent.ended(Some((answer, count)))); }
                 let went = ctl.asking.known.borrow_mut().many_answered(number, id, answer, clock());
                 match went {
                     None => ctl.send_many(context, number, fills, answer.map_or(sent, |taken| sent.answered(taken, count))),
