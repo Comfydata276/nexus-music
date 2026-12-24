@@ -39,6 +39,12 @@ holds the backend to is a number in `src/bounds.rs`. `tests/x2.rs` is X2 (the da
 store kept apart, cut, put back and lost); `tests/signin.rs` signs a person in end to end
 against the program itself; `tests/program.rs` is the program's settings, log and health.
 
+`rehearse-fresh-start.py <0.x image> <1.x image>` is the rehearsal before a server is changed
+from 0.x to 1.x. It has a real 0.x server make folders with made-up people and plays, and shows
+that the 1.x server refuses them and leaves every byte as it was, that the 0.x server still has
+everything afterwards, and that the 1.x server starts on two empty folders. It needs Docker, takes
+about 20 seconds, and touches only what it makes itself.
+
 ## Settings
 
 | Setting | |
@@ -48,7 +54,7 @@ against the program itself; `tests/program.rs` is the program's settings, log an
 | `SSL_CERT_FILE` | Optional, and only if `NEXUS_MUSIC_SERVER` is HTTPS: a file of the certificates the backend trusts for it, in place of the container's own. |
 | `NEXUS_PROXY` | Who the proxy is: the one IP address it connects to this container from, for example `172.18.0.2`, or the name of the proxy's container on a network the two share, for example `Nginx-Proxy-Manager-Official` (see below). **Must be given.** Nothing else is answered. |
 | `NEXUS_DATA` | The data folder: `nexus.db`, its nightly copies in `copies/` and the optional rebuildable lyric index. `/data` unless given. On a disk of the machine's own, not a network folder. |
-| `NEXUS_STATE` | The folder of the store kept apart: the backend's id (`id`), its restore number, its keys, and what must never go backwards when the data does (`kept`). `/state` unless given. Not the data folder, inside it or around it, through a link or a mount either. **Never copied or put back with the data.** |
+| `NEXUS_STATE` | The folder of the store kept apart: the backend's id (`backend-id`), its restore number, its keys, and what must never go backwards when the data does (`kept`). `/state` unless given. Not the data folder, inside it or around it, through a link or a mount either. **Never copied or put back with the data.** |
 | `NEXUS_LISTEN` | `0.0.0.0:8080` unless given. Not port 0. The health check asks on this machine's loopback, so listen on every address or on loopback. |
 | `NEXUS_JAMS` | `on` or `off`; **off unless given**. Jams (`docs/JAMS.md`): friends at home add songs from a page the backend serves at `/jam/`, with no login. On needs linking on and `NEXUS_PUBLIC_ORIGIN`, or the backend does not start. Off, the backend says and answers nothing of them. On, each Jam leaves a history in the data unless its host has switched that off (`docs/JAMS.md`, "The history"). |
 | `NEXUS_JAMS_APP` | `on` or `off`; **off unless given**. On, the guests' page offers an Android phone to open the link in the Nexus Music app ("Open in Nexus Music", `docs/JAMS.md`). To be switched on only once an app is out that can join a Jam. It needs nothing else, and does nothing while Jams are off. |
