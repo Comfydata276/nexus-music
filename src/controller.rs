@@ -951,19 +951,15 @@ impl Controller {
             lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
-            song_cache: crate::songcache::SongCache::new({
-                // Somewhere of your choosing, if you've chosen. Then what was kept in the
-                // app's own folder is of no more use, and is cleared.
-                if settings_songs_dir.is_empty() {
-                    paths.songs.clone()
-                } else {
-                    for stale in std::fs::read_dir(&paths.songs).into_iter().flatten().flatten() {
-                        let _ = std::fs::remove_file(stale.path());
-                    }
-                    let _ = std::fs::create_dir_all(&settings_songs_dir);
-                    PathBuf::from(&settings_songs_dir)
-                }
-            }),
+            // Somewhere of your choosing, if you've chosen. Then what was kept in the app's own
+            // folder is of no more use, and is cleared.
+            song_cache: if settings_songs_dir.is_empty() {
+                crate::songcache::SongCache::new(paths.songs.clone())
+            } else {
+                crate::songcache::SongCache::new(paths.songs.clone()).clear();
+                let _ = std::fs::create_dir_all(&settings_songs_dir);
+                crate::songcache::SongCache::new(PathBuf::from(&settings_songs_dir))
+            },
             fetch_ahead: crate::songcache::Ahead::new(),
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
@@ -6020,6 +6016,98 @@ mod tests {
         assert!(!super::chips_differ(&stats, &crate::pages::STATS_PERIODS));
         // The same count is not the same chips.
         assert!(super::chips_differ(&model(&["All", "Songs", "Artists", "Albums", "Lists"]), &crate::pages::SEARCH_FILTERS));
+    }
+
+    /// "Kept songs folder" set to a folder with a person's own files and a song that 0.x
+    /// kept in it, the app started with it.
+    struct ChosenSongs {
+        dir: std::path::PathBuf,
+        theirs: Vec<std::path::PathBuf>,
+        ctl: std::rc::Rc<super::Controller>,
+        kept: std::path::PathBuf,
+    }
+
+    impl ChosenSongs {
+        fn started(name: &str) -> ChosenSongs {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new(name)));
+            let (paths, chosen) = (crate::config::Paths::in_dir(&dir), dir.join("Music"));
+            std::fs::create_dir_all(&chosen).unwrap();
+            std::fs::create_dir_all(&paths.songs).unwrap();
+            // What was kept in the app's own folder is of no more use.
+            let before = paths.songs.join("0123456789abcdef-0123456789abcdef0123456789abcdef.raw.flac");
+            std::fs::write(&before, b"kept before").unwrap();
+            let theirs: Vec<_> = ["My song.flac", "01 - Track.320.mp3", "202412241530-take.1.wav", "notes.fetch",
+                "0123456789ab-2Fq7JxkP0aZs9LmWc4Tn8b.raw.flac"].map(|name| chosen.join(name)).into();
+            crate::config::Settings { songs_dir: chosen.display().to_string(), cache_limit_mb: 2048, ..Default::default() }.save(&paths.settings);
+            let lay = || theirs.iter().for_each(|file| std::fs::write(file, b"mine").unwrap());
+            lay();
+            let ctl = super::Controller::test_window(paths);
+            assert!(!before.exists());
+            ctl.song_cache.scope("nexus-7-ab");
+            let kept = ctl.song_cache.file("song:recording:a5000000-0000-4000-a000-000000000001", 0, "flac");
+            ChosenSongs { dir, theirs, ctl, kept }
+        }
+
+        /// What the start took is there again (that is a question of its own), and a song is kept.
+        fn with_a_song(name: &str) -> ChosenSongs {
+            let songs = ChosenSongs::started(name);
+            songs.theirs.iter().for_each(|file| std::fs::write(file, b"mine").unwrap());
+            std::fs::write(&songs.kept, b"kept").unwrap();
+            songs
+        }
+
+        fn gone(&self) -> Vec<&std::path::PathBuf> {
+            self.theirs.iter().filter(|file| !file.exists()).collect()
+        }
+
+        fn end(self) {
+            self.ctl.release_test_window();
+            drop(self.ctl);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_start_with_a_chosen_folder_for_kept_songs_keeps_the_files_in_it() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::started("nexus-chosen-start-window");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        songs.end();
+    }
+
+    #[test]
+    fn clearing_the_cache_keeps_the_persons_files_in_a_chosen_folder() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-clear-window");
+        songs.ctl.confirm_clear_cache();
+        songs.ctl.prompt_confirmed("");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        assert!(!songs.kept.exists());
+        songs.end();
+    }
+
+    #[test]
+    fn keeping_no_songs_any_more_keeps_the_persons_files_in_a_chosen_folder() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-off-window");
+        songs.ctl.select_cache_limit(0);
+        songs.ctl.prompt_confirmed("");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        assert!(!songs.kept.exists());
+        assert_eq!(songs.ctl.settings.borrow().cache_limit_mb, 0);
+        songs.end();
+    }
+
+    /// Nothing kept: nothing is asked, whatever else is in the folder.
+    #[test]
+    fn a_smaller_limit_asks_nothing_about_the_persons_files() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-ask-window");
+        std::fs::remove_file(&songs.kept).unwrap();
+        songs.ctl.select_cache_limit(0);
+        assert!(songs.ctl.prompt.borrow().is_none(), "asked about files that aren't kept songs");
+        assert_eq!(songs.ctl.settings.borrow().cache_limit_mb, 0);
+        songs.end();
     }
 
     #[test]
