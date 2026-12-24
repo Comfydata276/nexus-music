@@ -103,6 +103,17 @@ fn the_line_says_what_the_file_holds() {
     assert_eq!((ctl.listed_quality(&song("m4a", 0), 9_001), ctl.listed_quality(&song("m4a", 0), 9_000).is_some()), (None, true));
 }
 
+/// 24 bits kept in 32, which the list has as 32: one of the two is wrong, and no depth is said.
+#[test]
+fn a_depth_the_list_and_the_file_differ_on_is_left_out() {
+    let _events = test_loop::take();
+    let window = Window::new("nexus-sounds-depth");
+    window.listed(kind("WAV", 48_000, 32));
+    window.plays(song("wav", 0), 7);
+    window.hears(7, Codec::Pcm, 48_000, 24, 0);
+    assert_eq!(window.line(), ("WAV · 48 kHz".into(), true));
+}
+
 /// The server has a better file by now; the copy on this PC is the one from before.
 #[test]
 fn a_copy_on_this_pc_is_not_said_to_be_the_servers_newer_file() {

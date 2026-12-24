@@ -1967,6 +1967,40 @@ mod tests {
         assert_eq!([&plain[..], &wrapped[..], &wrapped[12..], &plain[..20], &[]].map(alac_bits), [24, 24, 24, 0, 0]);
     }
 
+    /// The depth is the file's own, also of 24 bits kept in 32: a decoder gives its samples in
+    /// another form, and says nothing here. (Of that last one the server's list may say 32; with
+    /// the two at odds no depth is shown.)
+    #[test]
+    fn a_file_of_24_bits_says_so() {
+        let wav = |kept: u16| {
+            let frame = kept / 8 * 2;
+            let pcm = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+            let mut form = [0xfffe_u16, 2].map(u16::to_le_bytes).concat();
+            form.extend([48_000, 48_000 * u32::from(frame)].map(u32::to_le_bytes).concat());
+            form.extend([frame, kept, 22, 24, 3, 0].map(u16::to_le_bytes).concat());
+            form.extend(pcm);
+            let sound = vec![0; usize::from(frame) * 4_800];
+            let size = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap().to_le_bytes();
+            let inside = [b"WAVEfmt ", &size(&form)[..], &form, b"data", &size(&sound), &sound].concat();
+            [b"RIFF", &size(&inside)[..], &inside].concat()
+        };
+        let flac = include_bytes!("../../tests/fixtures/half-second-24.flac");
+        let alac = include_bytes!("../../tests/fixtures/half-second-24-alac.m4a");
+        for (name, bytes, codec, hz) in [
+            ("deep.flac", flac.to_vec(), Codec::Flac, 48_000),
+            ("deep.m4a", alac.to_vec(), Codec::Alac, 96_000),
+            ("deep.wav", wav(24), Codec::Pcm, 48_000),
+            ("deep-in-32.wav", wav(32), Codec::Pcm, 48_000),
+        ] {
+            let request = track(1, name, &bytes);
+            let file = request.local.clone().unwrap();
+            let deck = open_deck(Client::new("http://127.0.0.1:9", "someone", "secret"), request, &std::env::temp_dir(), Arc::default());
+            let found = deck.map(|deck| (deck.heard, deck.size)).map_err(|error| error.message);
+            assert_eq!(found, Ok((Some(Heard { codec, hz, bits: 24, bitrate: 0 }), Some(bytes.len() as u64))), "{name}");
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
     /// Once for each track, before it is announced: an MP3 with the rate of its music's frames.
     #[test]
     fn what_a_track_holds_is_told_once_before_it_starts() {
