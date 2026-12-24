@@ -4,6 +4,8 @@
 mod actions;
 mod app_nexus_calls;
 mod asked;
+#[allow(dead_code)] // Until the pages and the presses are drawn from it.
+mod asks;
 mod added;
 mod audio;
 mod config;
