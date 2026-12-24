@@ -706,14 +706,13 @@ impl Controller {
                     let id = if due.playlist.is_empty() { known.iter().find(|(_, name)| *name == due.name).map(|(id, _)| id.clone()) } else { Some(due.playlist.clone()) };
                     let ids: Vec<String> = due.songs.iter().map(|(song, _)| song.clone()).collect();
                     let put = match id {
-                        None => client.create_playlist(&due.name, &ids).map(|made| (made.id, due.songs.clone())),
+                        None => crate::playlists::create(client, &due.name, &ids).map(|made| (made.id, due.songs.clone())),
+                        // (A song that is there from another of its albums is there.)
                         Some(id) => client.playlist(&id).and_then(|list| {
-                            let new: Vec<(String, i64)> = due.songs.iter()
-                                .filter(|(song, _)| !list.songs.iter().any(|there| crate::ids::same(&there.id, song))).cloned().collect();
-                            if !new.is_empty() {
-                                client.add_to_playlist(&id, &new.iter().map(|(song, _)| song.clone()).collect::<Vec<_>>())?;
-                            }
-                            Ok((id, new))
+                            let now: Vec<String> = list.songs.into_iter().map(|song| song.id).collect();
+                            let new: Vec<String> = ids.into_iter().filter(|song| !now.iter().any(|there| crate::ids::same(there, song))).collect();
+                            let put = crate::playlists::add(client, &id, Some(now), &new)?;
+                            Ok((id, due.songs.iter().filter(|(song, _)| put.contains(song)).cloned().collect()))
                         }),
                     };
                     done.push((due, put));
