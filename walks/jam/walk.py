@@ -19,7 +19,7 @@ import traceback
 from pathlib import Path
 
 from people import ARTIST, TITLES, App, Guest, Host, fresh, gone, until
-from servers import Rig, RigError, ready
+from servers import SPEAKS, Rig, RigError, ready
 from wire import Closed, Front, frame
 
 NAMES = ["Fennimore", "Ottoline", "Barnabus", "Perpetua", "Leopoldina", "Cuthbert", "Wilhelmina", "Thaddeus"]
@@ -759,7 +759,7 @@ async def quiet_jam(w):
 
 async def nothing_written(w):
     """Every word a person typed, every title and every secret, looked for in all the servers wrote."""
-    status = await w.rig.post("admin/diagnostics", {"head": {"speaks": [1, 1], "restore": w.rig.admin["restore"]}, "after": None}, w.rig.signed(w.rig.admin))
+    status = await w.rig.post("admin/diagnostics", {"head": {"speaks": SPEAKS, "restore": w.rig.admin["restore"]}, "after": None}, w.rig.signed(w.rig.admin))
     secrets_ = [link.rsplit("/", 1)[1] for link in w.links] + w.proofs
     found, bytes_read = [], 0
     for name, data in [*w.rig.written(), ("diagnostics", json.dumps(status).encode())]:
@@ -780,7 +780,7 @@ async def meter(front, own, path, stop):
     """Two devices of one account, as any signed-in app: a message from one to the other four times
     a second, and a call once a second; how long each took, with when."""
     out = open(path, "w", buffering=1)  # noqa: SIM115
-    head = {"speaks": [1, 1], "restore": own[0]["restore"]}
+    head = {"speaks": SPEAKS, "restore": own[0]["restore"]}
     body = json.dumps({"head": head, "clock": None}).encode()
     lines = [None, None]
 

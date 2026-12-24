@@ -18,6 +18,7 @@ PEOPLE = {
 }
 NEXUS_HOST = "nexus.example.org"
 MUSIC_HOST = "music.example.org"
+SPEAKS = [2, 2]             # the versions of the calls a 1.x app speaks (core's nexus::proto)
 PC_NAME = "Porch"            # the Windows copy's device name (settings.json)
 PHONE_NAME = "sdk_gphone64_x86_64"  # what the phone app calls the emulator
 
@@ -38,8 +39,6 @@ class Run:
     @property
     def music_front(self): return self.base + 11   # https, the music server
     @property
-    def navidrome(self): return self.base + 12
-    @property
     def nexus_front(self): return self.base + 13   # https, the Nexus backend's name
     @property
     def tap(self): return self.base + 14            # the live line's relay tap
@@ -54,7 +53,12 @@ class Run:
     @property
     def breaker(self): return self.base + 26        # the backend set's stand-in before every Nexus call (K2)
 
+    @property
+    def outside(self): return self.base + 27        # the picture sites on the web (the fresh set)
+
     # -- names and folders ---------------------------------------------------------------
+    @property
+    def music_name(self): return f"aurral-{self.slice}"   # the music server's container and its network (aurral.py)
     def name(self, part): return f"nexus-{self.slice}-{part}"
     @property
     def nexus_origin(self): return f"https://{NEXUS_HOST}:{self.nexus_front}"
@@ -69,7 +73,7 @@ class Run:
     @property
     def tls(self): return self.root / "tls"
     @property
-    def library(self): return self.root / "library"
+    def library(self): return self.root / "library-1x"      # (0.x's kit keeps its own beside it)
     @property
     def homes(self):
         """This run's own Windows homes (its copies' Wine homes and profiles): made by the run,

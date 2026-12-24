@@ -41,6 +41,9 @@ pub enum Why {
     Unclear,
     /// Aurral has not answered yet: it is asked again.
     Unreachable,
+    /// Aurral was asked more than once and never took it up: the catalogue it looks things up in
+    /// did not answer. Nobody is looking for it, so it does not say that anybody is.
+    NotTaken,
     /// Aurral no longer knows of it.
     Gone,
 }
@@ -201,8 +204,8 @@ impl Arrivals {
 
     /// The server keeps a finished request for 30 days and then has no row for it: with every
     /// row down to [`Arrivals::oldest`] in hand, what is not among them is not waited for.
-    pub fn only(&mut self, rows: &[Row]) {
-        let there: BTreeSet<RowId> = rows.iter().map(|row| row.row).collect();
+    pub fn only<'a>(&mut self, rows: impl IntoIterator<Item = &'a Row>) {
+        let there: BTreeSet<RowId> = rows.into_iter().map(|row| row.row).collect();
         self.waited_for.retain(|row| there.contains(row));
     }
 }

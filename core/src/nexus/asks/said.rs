@@ -1,0 +1,169 @@
+//! What is said after a press, and asked before one: the same in both apps.
+
+use super::{Fill, Row, RowId, State, Trouble, Went, What};
+use serde::{Deserialize, Serialize};
+
+/// How long a note with a button stands.
+pub const NOTE_MS: u64 = 8_000;
+
+/// A sentence that passes, with one button at most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub words: String,
+    pub button: Option<Button>,
+}
+
+/// What the button of a note does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Button {
+    /// Takes off what was just asked for.
+    TakeBack(RowId),
+    /// Asks again for what was just taken off.
+    Undo(RowId),
+    /// Opens the Requests page.
+    Requests,
+    Play(What),
+}
+
+impl Button {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::TakeBack(_) => "Take back",
+            Self::Undo(_) => "Undo",
+            Self::Requests => "Requests",
+            Self::Play(_) => "Play",
+        }
+    }
+}
+
+/// Asked before many requests are made with one press.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    pub title: String,
+    pub detail: String,
+    pub yes: &'static str,
+}
+
+impl Question {
+    /// Before "Request all 9 albums".
+    pub fn all_albums(count: usize, artist: &str) -> Self {
+        Self { title: format!("Request {} by {artist}?", counted(count, false)), detail: "Singles and EPs aren't included.".into(), yes: "Request" }
+    }
+
+    /// Before a list of songs, `fills` where they are for playlists.
+    pub fn songs(count: usize, fills: &[Fill]) -> Self {
+        let detail = match fills {
+            [] => String::new(),
+            [first, rest @ ..] if rest.iter().all(|fill| fill.beside(first)) => format!("They go into “{}” as they arrive.", first.name),
+            _ => "They go into their playlists as they arrive.".into(),
+        };
+        Self { title: format!("Request {}?", counted(count, true)), detail, yes: "Request" }
+    }
+}
+
+impl Note {
+    fn plain(words: impl Into<String>) -> Self {
+        Self { words: words.into(), button: None }
+    }
+
+    fn with(words: String, button: Button) -> Self {
+        Self { words, button: Some(button) }
+    }
+
+    /// A press was answered with this row.
+    pub fn asked(row: &Row) -> Self {
+        // The press before it got no answer, and what that asked for was taken off elsewhere.
+        if row.state == State::TakenBack {
+            return Self::plain(format!("Couldn't ask for “{}”. Try again.", row.what.title()));
+        }
+        Self::with(format!("Asked for “{}”.", row.what.title()), Button::TakeBack(row.row))
+    }
+
+    /// A press was not taken. None: nobody waits to hear it.
+    pub fn not_asked(what: &What, trouble: Trouble) -> Option<Self> {
+        match trouble {
+            Trouble::Stopped => None,
+            Trouble::NoAnswer | Trouble::Busy { .. } => Some(Self::plain(format!("Couldn't ask for “{}”. Try again.", what.title()))),
+            Trouble::Refused { reason } => Some(Self::plain(reason.sentence())),
+        }
+    }
+
+    /// A press met what the library has. `on`: the album it is on in the app's own copy.
+    /// `playable`: that copy has it.
+    pub fn already_here(what: &What, on: Option<&str>, playable: bool) -> Self {
+        let title = what.title();
+        let words = match on.filter(|album| !album.is_empty() && matches!(what, What::Song(_))) {
+            Some(album) => format!("“{title}” is already in your library, on “{album}”."),
+            None => format!("“{title}” is already in your library."),
+        };
+        Self { words, button: playable.then(|| Button::Play(what.clone())) }
+    }
+
+    /// A row was taken off or tried again: the row as it is now. None: it had come meanwhile,
+    /// and the next look at the list says so.
+    pub fn changed(row: &Row) -> Option<Self> {
+        let title = row.what.title();
+        match row.state {
+            State::Here => None,
+            State::TakenBack => {
+                let stays = if matches!(row.what, What::Album(_)) && row.here > 0 { " What's already here stays." } else { "" };
+                Some(Self::with(format!("Took “{title}” off the list.{stays}"), Button::Undo(row.row)))
+            }
+            _ => Some(Self::plain(format!("Looking for “{title}” again."))),
+        }
+    }
+
+    /// A row could not be taken off or tried again: look at the list, too.
+    pub fn not_changed(trouble: Trouble) -> Option<Self> {
+        (trouble != Trouble::Stopped).then(|| Self::plain(trouble.sentence()))
+    }
+
+    /// What has come, from [`super::Kept::library_read`]. `filled`: the names of the playlists
+    /// that got something of it. `playable`: the app's own copy has it (asked of one alone).
+    pub fn arrived(arrived: &[Row], filled: &[String], playable: bool) -> Option<Self> {
+        let into = match filled {
+            [] => String::new(),
+            [one] => format!(" and in “{one}”"),
+            several => format!(" and in {} playlists", several.len()),
+        };
+        match arrived {
+            [] => None,
+            [one] => Some(Self { words: format!("“{}” is in your library{into}.", one.what.title()), button: playable.then(|| Button::Play(one.what.clone())) }),
+            several => {
+                let songs = several.iter().filter(|row| matches!(row.what, What::Song(_))).count();
+                let what = match (songs, several.len() - songs) {
+                    (songs, 0) => counted(songs, true),
+                    (0, albums) => counted(albums, false),
+                    (songs, albums) => format!("{} and {}", counted(songs, true), counted(albums, false)),
+                };
+                Some(Self::with(format!("{what} you asked for are in your library{into}."), Button::Requests))
+            }
+        }
+    }
+}
+
+impl Went {
+    /// None: nobody waits to hear it.
+    pub fn note(self) -> Option<Note> {
+        let were = |taken: u32| if taken == 1 { "1 was".to_owned() } else { format!("{taken} were") };
+        let what = |count: u32| counted(count as usize, self.songs);
+        Some(match (self.taken, self.trouble) {
+            (0, Some(Trouble::Stopped)) => return None,
+            (0, Some(Trouble::Refused { reason })) => Note::plain(reason.sentence()),
+            (0, _) => Note::plain(format!("Couldn't ask for {}. Try again.", what(self.total))),
+            (taken, Some(_)) => Note::with(format!("{} asked for. Couldn't ask for the rest. Try again.", were(taken)), Button::Requests),
+            (taken, None) if taken < self.total => Note::with(format!("{} asked for. Ask for the rest when some have arrived.", were(taken)), Button::Requests),
+            (taken, None) => Note::with(format!("Asked for {}.", what(taken)), Button::Requests),
+        })
+    }
+}
+
+/// "1 album", "9 albums".
+pub(super) fn counted(count: usize, songs: bool) -> String {
+    let what = if songs { "song" } else { "album" };
+    if count == 1 { format!("1 {what}") } else { format!("{count} {what}s") }
+}
+
+#[cfg(test)]
+mod tests;

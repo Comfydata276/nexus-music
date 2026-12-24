@@ -3,11 +3,10 @@ before every Nexus call from bring-up. B1 to B6 break the backend's side one way
 the music login while it can't be reached; B8 (last: it ends signed out) signs this PC out from
 another device while in Offline mode. Verdicts: the breaker's log of the calls it met, the music
 log, the backend's data and the sound; the screen for the words a person reads."""
-import json
 import re
 import time
-import urllib.request
 
+import aurral
 import rig
 from checks.recap import backend_data
 from config import PC_NAME, PEOPLE
@@ -97,16 +96,9 @@ def backend_checks(w):
             return seen
         return check
 
-    def new_music_password(old, new):
-        def nd(method, path, body, token=""):
-            with rig.OPENER.open(urllib.request.Request(f"http://127.0.0.1:{run.navidrome}{path}", json.dumps(body).encode()
-                                 if body else None, {"Content-Type": "application/json", "x-nd-authorization": f"Bearer {token}"},
-                                 method=method)) as answer:
-                return json.loads(answer.read() or b"null")
+    def new_music_password(new):
         user = wren["music"][0]
-        token = nd("POST", "/auth/login", {"username": user, "password": old})["token"]
-        me = next(u for u in nd("GET", "/api/user", None, token) if u["userName"] == user)
-        nd("PUT", f"/api/user/{me['id']}", {**me, "password": new, "currentPassword": old, "changePassword": True}, token)
+        aurral.new_password(run, user, new)
         owner, *session = rig.on_backend(run)
         number = owner["person"]["id"]
         rig.admin_change(run, session, "set-music-login", {"set_music_login": number},
@@ -120,7 +112,7 @@ def backend_checks(w):
             if not until(lambda: "not reachable" in row(), WITHIN, 2):
                 raise NotRun(f"the row did not say the backend can't be reached: {row()!r}")
             pc.open_album("Copper Rooms")             # never played: it must ask the music server
-            new_music_password(wren["music"][1], "Tester-walk-renewed-1")
+            new_music_password("Tester-walk-renewed-1")
             pc.play_row("Copper One")
             settings("Account")
             renewing, signed = until(lambda: "needs renewing" in pc.text(), 60, 2), signed_in()

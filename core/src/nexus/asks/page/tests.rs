@@ -1,0 +1,78 @@
+use super::*;
+use crate::nexus::asks::{Look, RowId, Song, Text, What};
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn row(n: u64, state: State) -> Row {
+    Row {
+        row: RowId(n.try_into().unwrap()), what: What::Song(Song::named(Text::new(&format!("Song {n}")).unwrap(), Text::new("Saffron Pylon").unwrap())),
+        picture: None, asked_ms: n * DAY, arrived_ms: (state == State::Here).then_some(n * DAY), state, why: None, here: 0, of: 1, percent: None,
+        may_take_back: false, may_try_again: false,
+    }
+    .with_buttons()
+}
+
+fn look(known: &mut Known) -> Look {
+    known.look(0).unwrap()
+}
+
+fn known(rows: Vec<Row>) -> Known {
+    let mut known = Known::default();
+    known.select(7);
+    let look = look(&mut known);
+    known.took(look, rows, false, 0);
+    known
+}
+
+fn drawn(page: &Page<'_>) -> Vec<(String, Vec<u64>)> {
+    page.sections.iter().map(|section| (section.title.clone(), section.rows.iter().map(|shown| shown.row.row.0.get()).collect())).collect()
+}
+
+#[test]
+fn the_page_lists_the_parts_there_are() {
+    use State::*;
+    let mut known = known(vec![
+        row(30, Here), row(29, Here), row(28, Failed), row(27, Here), row(26, Coming), row(25, TakenBack), row(24, Here), row(23, Here), row(2, Waiting),
+    ]);
+    let page = known.page(30 * DAY, false);
+    assert_eq!(drawn(&page), [("Arrived".into(), vec![30, 29, 27, 24]), ("On their way (2)".into(), vec![26, 2]), ("Couldn't get (1)".into(), vec![28])]);
+    assert_eq!((page.opening, page.more_arrived, page.words), (false, true, None));
+    let failed = &page.sections[2].rows[0];
+    assert_eq!((failed.line.as_str(), failed.may_take_back, failed.may_try_again, failed.here), ("Nobody had it. It's looked for again every day", true, true, false));
+    let all = known.page(30 * DAY, true);
+    assert_eq!((drawn(&all)[0].1.len(), all.more_arrived), (5, false));
+    known.change(RowId(28.try_into().unwrap()));
+    let page = known.page(30 * DAY, false);
+    let failed = &page.sections[2].rows[0];
+    assert_eq!((failed.may_take_back, failed.may_try_again), (false, false), "the call for it is out");
+}
+
+#[test]
+fn an_empty_page_says_nothing_before_it_knows() {
+    let mut known = Known::default();
+    known.select(7);
+    let said = |known: &Known| {
+        let page = known.page(0, false);
+        (page.opening, page.words)
+    };
+    assert_eq!(said(&known), (true, None));
+    let first = look(&mut known);
+    known.failed(first, Trouble::NoAnswer, 0);
+    assert_eq!(said(&known), (false, Some(RETRYING)));
+    let first = look(&mut known);
+    known.failed(first, Trouble::Refused { reason: Refusal::NotSetUp }, 0);
+    assert_eq!(said(&known), (false, Some(Refusal::NotSetUp.sentence())));
+    let first = look(&mut known);
+    known.took(first, vec![row(1, State::TakenBack)], false, 0);
+    assert_eq!(said(&known), (false, Some(NOTHING_ASKED)));
+}
+
+#[test]
+fn what_was_known_stays_with_the_words_for_why_it_may_be_old() {
+    let mut known = known(vec![row(1, State::Waiting)]);
+    let next = look(&mut known);
+    known.failed(next, Trouble::Busy { wait_ms: 1_000 }, 0);
+    let page = known.page(0, false);
+    assert_eq!((page.sections.len(), page.opening, page.words), (1, false, Some(RETRYING)));
+    assert_eq!((entry(known.on_their_way()), entry(0)), ("Requests (1)".into(), "Requests".into()));
+}

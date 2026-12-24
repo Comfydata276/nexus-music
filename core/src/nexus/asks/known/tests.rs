@@ -1,0 +1,442 @@
+use super::*;
+use crate::nexus::asks::Went;
+use crate::nexus::asks::{Album, Mbid, Song, Text};
+
+const ON: u64 = 7;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+fn text(text: &str) -> Text {
+    Text::new(text).unwrap()
+}
+
+fn mbid(n: u64) -> Mbid {
+    Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap()
+}
+
+fn id(n: u64) -> RowId {
+    RowId(n.try_into().unwrap())
+}
+
+fn request(n: u64) -> RequestId {
+    RequestId::new(n).unwrap()
+}
+
+fn song(n: u64) -> What {
+    What::Song(Song { recording_id: Some(mbid(n)), ..Song::named(text(&format!("Song {n}")), text("Saffron Pylon")) })
+}
+
+fn row(n: u64, state: State) -> Row {
+    Row {
+        row: id(n), what: song(n), picture: None, asked_ms: n * DAY, arrived_ms: (state == State::Here).then_some(n * DAY), state, why: None, here: 0, of: 1, percent: None,
+        may_take_back: state.open(), may_try_again: state.missing(),
+    }
+}
+
+fn known(rows: Vec<Row>) -> Known {
+    let mut known = Known::default();
+    known.select(ON);
+    let look = known.look(0).unwrap();
+    assert_eq!(known.took(look, rows, false, 0), None);
+    known
+}
+
+fn numbers<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<u64> {
+    rows.into_iter().map(|row| row.row.0.get()).collect()
+}
+
+#[test]
+fn the_page_has_three_parts_with_the_newest_first() {
+    use State::*;
+    let known = known(vec![
+        row(30, NotOut), row(29, Here), row(28, Failed), row(27, TakenBack), row(26, Coming), row(25, Part), row(24, Check), row(16, Here),
+        row(15, Here), row(3, Asked), row(2, Waiting),
+    ]);
+    let parts = known.parts(30 * DAY);
+    assert_eq!(numbers(parts.arrived), [29, 16], "of the last 14 days");
+    assert_eq!(numbers(parts.coming), [24, 30, 26, 3, 2], "what needs a check first, and however long ago it was asked for");
+    assert_eq!(numbers(parts.missing), [28, 25]);
+    assert_eq!(known.on_their_way(), 5);
+}
+
+#[test]
+fn what_arrives_is_shown_by_the_day_it_came_however_long_it_took() {
+    let mut known = known(vec![row(1, State::Failed)]);
+    let look = known.look(0).unwrap();
+    let came = |n, day| Row { arrived_ms: Some(day * DAY), ..row(n, State::Here) };
+    known.took(look, vec![came(3, 90), came(2, 80), came(1, 99)], false, 0);
+    assert_eq!(numbers(known.parts(100 * DAY).arrived), [1, 3], "by the day it came, the newest first");
+}
+
+#[test]
+fn nothing_is_said_of_an_empty_list_before_its_end_was_read() {
+    let mut known = Known::default();
+    known.select(ON);
+    assert!(!known.ready());
+    let look = known.look(0).unwrap();
+    known.failed(look, Trouble::NoAnswer, 0);
+    assert!(!known.ready(), "no answer is not an empty list");
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Asked)], true, 0).unwrap();
+    assert_eq!(next.before, Some(id(9)));
+    assert!(!known.ready());
+    assert_eq!(known.took(next, vec![row(8, State::Asked)], false, 0), None);
+    assert!(known.ready());
+    assert_eq!(numbers(known.rows()), [9, 8]);
+}
+
+#[test]
+fn a_later_look_goes_only_as_far_as_something_is_waited_for() {
+    let mut known = known(vec![row(9, State::Here), row(8, State::Waiting), row(7, State::Here), row(6, State::Here)]);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Here)], true, 0).expect("8 is still waited for");
+    assert_eq!(known.took(next, vec![row(8, State::Here), row(7, State::Here)], true, 0), None);
+    assert_eq!(numbers(known.rows()), [9, 8, 7, 6], "what was not looked at stays");
+    assert!(known.ready());
+}
+
+/// A server that answers with the same page for ever is not asked for ever.
+#[test]
+fn a_list_that_does_not_go_on_ends_the_look() {
+    let mut known = Known::default();
+    known.select(ON);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Asked)], true, 0).unwrap();
+    assert_eq!(known.took(next, vec![row(9, State::Asked)], true, 0), None);
+    assert!(known.look(0).is_some());
+}
+
+#[test]
+fn a_row_the_server_no_longer_lists_goes_only_where_the_look_reached() {
+    let mut known = known(vec![row(9, State::Waiting), row(8, State::Here), row(7, State::Waiting), row(2, State::Here)]);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Waiting), row(8, State::Here)], true, 0).unwrap();
+    assert_eq!(numbers(known.rows()), [9, 8, 7, 2]);
+    assert_eq!(known.took(next, Vec::new(), false, 0), None);
+    assert_eq!(numbers(known.rows()), [9, 8]);
+}
+
+/// The list was read, a song asked for, and only then the list's answer came: the new row stays.
+#[test]
+fn a_look_begun_before_a_press_does_not_take_its_row_away() {
+    let mut known = known(vec![row(1, State::Waiting)]);
+    let look = known.look(0).unwrap();
+    assert_eq!(known.press(song(5), request(50)), Some(Go::Ask(request(50), song(5))));
+    assert!(!known.pressed(ON, request(50), row(5, State::Asked), 0));
+    assert!(known.change(id(1)));
+    known.changed(ON, id(1), Some(row(1, State::TakenBack)), 0);
+    known.took(look, vec![row(1, State::Waiting)], false, 0);
+    assert_eq!(known.mark(&song(5)), Mark::Requested(id(5)));
+    assert_eq!(known.row(id(1)).unwrap().state, State::TakenBack, "nor puts back what was taken off");
+}
+
+#[test]
+fn one_look_at_a_time_and_none_for_another_account() {
+    let mut known = known(Vec::new());
+    let look = known.look(0).unwrap();
+    assert_eq!(known.look(0), None);
+    known.select(ON);
+    assert_eq!(known.look(0), None, "the same account");
+    known.select(ON + 1);
+    assert!(!known.ready());
+    known.took(look, vec![row(1, State::Waiting)], false, 0);
+    assert_eq!(known.rows().count(), 0, "the other account's list");
+    assert_eq!(known.press(song(1), request(1)), Some(Go::Ask(request(1), song(1))));
+    known.pressed(ON, request(1), row(1, State::Asked), 0);
+    assert_eq!(known.rows().count(), 0);
+    assert_eq!(known.mark(&song(1)), Mark::Asking);
+}
+
+#[test]
+fn a_press_with_no_answer_goes_again_as_it_was() {
+    let mut known = known(Vec::new());
+    assert_eq!(known.press(song(1), request(10)), Some(Go::Ask(request(10), song(1))));
+    assert_eq!(known.mark(&song(1)), Mark::Asking);
+    assert_eq!(known.press(song(1), request(11)), None, "pressed twice");
+    known.not_pressed(ON, request(10), Trouble::NoAnswer, 0);
+    assert_eq!(known.mark(&song(1)), Mark::Free, "the plus comes back");
+    assert_eq!(known.press(song(1), request(12)), Some(Go::Ask(request(10), song(1))), "the same request");
+    known.not_pressed(ON, request(10), Trouble::Refused { reason: Refusal::TooManyOpen }, 0);
+    assert_eq!(known.press(song(1), request(13)), Some(Go::Ask(request(13), song(1))), "turned down: a new one");
+    assert!(!known.pressed(ON, request(13), row(4, State::Asked), 0));
+    assert_eq!(known.press(song(1), request(14)), Some(Go::Ask(request(14), song(1))), "row 4 is for another song");
+}
+
+#[test]
+fn a_song_that_is_here_already_makes_no_row() {
+    let mut known = known(Vec::new());
+    known.press(song(1), request(1));
+    assert!(known.pressed(ON, request(1), row(1, State::Here), 0));
+    assert_eq!(known.rows().count(), 0);
+    assert_eq!(known.mark(&song(1)), Mark::Here, "said to be here, not offered once more");
+    assert_eq!(known.press(song(1), request(2)), None);
+}
+
+#[test]
+fn a_mark_says_how_the_newest_request_for_it_stands() {
+    let mut known = known(vec![row(2, State::TakenBack), row(1, State::Here)]);
+    let again = Row { what: song(2), ..row(3, State::Waiting) };
+    assert_eq!(known.mark(&song(2)), Mark::Free);
+    assert_eq!(known.mark(&song(1)), Mark::Free, "here once, and no longer: it can be asked for");
+    let look = known.look(0).unwrap();
+    known.took(look, vec![again.clone(), row(2, State::TakenBack)], false, 0);
+    assert_eq!(known.mark(&song(2)), Mark::Requested(id(3)));
+    let look = known.look(0).unwrap();
+    known.took(look, vec![Row { state: State::Here, ..again }], false, 0);
+    assert_eq!(known.mark(&song(2)), Mark::Here, "the search on screen was made before it came");
+    // An album is no song, whatever they are called.
+    let album = What::Album(Album { album_id: mbid(2), artist_id: mbid(1), title: text("Song 2"), artist: text("Saffron Pylon") });
+    assert_eq!(known.mark(&album), Mark::Free);
+}
+
+#[test]
+fn pressing_what_could_not_be_had_tries_the_same_request_again() {
+    let mut known = known(vec![row(6, State::Failed)]);
+    assert_eq!(known.mark(&song(6)), Mark::TryAgain(id(6)));
+    assert_eq!(known.press(song(6), request(1)), Some(Go::Again(id(6))));
+    assert_eq!((known.mark(&song(6)), known.changing(id(6))), (Mark::Asking, true));
+    assert_eq!(known.press(song(6), request(2)), None);
+    assert!(!known.change(id(6)), "and it cannot be taken off meanwhile");
+    known.changed(ON, id(6), None, 0);
+    assert_eq!(known.mark(&song(6)), Mark::TryAgain(id(6)), "no answer: as it was");
+    assert!(known.change(id(6)));
+    known.changed(ON, id(6), Some(row(6, State::Waiting)), 0);
+    assert_eq!(known.mark(&song(6)), Mark::Requested(id(6)));
+    assert!(!known.change(id(77)), "no such row");
+}
+
+/// 250 were asked for on another device since the last look, and nothing older is waited for.
+#[test]
+fn a_look_reads_down_to_what_the_last_one_saw() {
+    let mut known = known(vec![row(9, State::Here)]);
+    // One of this device's own, newer than all of those: it was not seen by a look.
+    known.press(song(300), request(1));
+    known.pressed(ON, request(1), row(300, State::Asked), 0);
+    let look = known.look(0).unwrap();
+    let page = |from: u64, to: u64| (to..=from).rev().map(|n| row(n, State::Waiting)).collect::<Vec<_>>();
+    let next = known.took(look, page(300, 201), true, 0).expect("there may be more that are new");
+    let next = known.took(next, page(200, 101), true, 0).expect("and more");
+    assert_eq!(known.took(next, [page(100, 10), vec![row(9, State::Here)]].concat(), true, 0), None);
+    assert_eq!(known.on_their_way(), 291);
+}
+
+#[test]
+fn a_look_that_broke_off_has_not_seen_what_it_read() {
+    let mut known = known(vec![row(1, State::Here)]);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Here), row(8, State::Here)], true, 0).unwrap();
+    known.failed(next, Trouble::NoAnswer, 0);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Here), row(8, State::Here)], true, 0).expect("7 to 2 were never read");
+    known.took(next, vec![row(7, State::Waiting), row(1, State::Here)], false, 0);
+    assert_eq!(known.on_their_way(), 1);
+}
+
+#[test]
+fn it_looks_often_in_front_seldom_elsewhere_and_not_at_all_for_nothing() {
+    let mut known = Known::default();
+    assert_eq!((known.look_in(5, true, true), known.look(5)), (None, None), "nobody is signed in");
+    known.select(ON);
+    assert_eq!(known.look_in(5, false, false), Some(0), "once after a start");
+    let look = known.look(1_000).unwrap();
+    assert_eq!(known.look_in(2_000, true, true), None, "one is out");
+    known.took(look, vec![row(1, State::Here)], false, 3_000);
+    assert_eq!(known.look_in(3_000, true, false), Some(LOOK_MS));
+    assert_eq!(known.look_in(60_000, true, false), Some(0));
+    assert_eq!(known.look_in(60_000, false, false), None, "nothing is waited for");
+    assert_eq!(known.look_in(3_000, false, true), Some(LOOK_ELSEWHERE_MS));
+    let look = known.look(4_000).unwrap();
+    known.took(look, vec![row(2, State::Asked), row(1, State::Here)], false, 5_000);
+    assert_eq!(known.look_in(5_000, false, false), Some(LOOK_ELSEWHERE_MS));
+}
+
+/// Hundreds that couldn't be had are looked at to the last of them each time.
+#[test]
+fn a_long_list_is_read_less_often() {
+    let mut known = Known::default();
+    known.select(ON);
+    let look = known.look(0).unwrap();
+    let next = known.took(look, vec![row(9, State::Failed)], true, 0).unwrap();
+    let next = known.took(next, vec![row(8, State::Failed)], true, 0).unwrap();
+    known.took(next, vec![row(7, State::Failed)], false, 1_000);
+    assert_eq!(known.look_in(1_000, true, true), Some(3 * LOOK_MS));
+}
+
+#[test]
+fn without_an_answer_it_asks_less_and_less_until_there_is_one() {
+    let mut known = Known::default();
+    known.select(ON);
+    let mut at = 0;
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        let look = known.look(at).unwrap();
+        known.failed(look, Trouble::NoAnswer, at);
+        assert_eq!(known.look_in(at, false, false), known.look_in(at, true, true), "also for the number beside Requests");
+        let wait = known.look_in(at, true, false).unwrap();
+        waits.push(wait / 1_000);
+        at += wait;
+    }
+    assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 300]);
+    // Somebody opens the page, or presses "Try again".
+    let look = known.look(at - 1).unwrap();
+    known.took(look, Vec::new(), false, at);
+    assert_eq!((known.trouble(), known.look_in(at, true, false)), (None, Some(LOOK_MS)));
+}
+
+#[test]
+fn nothing_is_asked_before_the_server_said() {
+    let mut known = known(Vec::new());
+    let look = known.look(1_000).unwrap();
+    known.failed(look, Trouble::Busy { wait_ms: 60_000 }, 2_000);
+    assert_eq!(known.look_in(2_000, true, true), Some(60_000));
+    assert_eq!(known.look(61_999), None, "also not when the page is opened again");
+    assert!(known.look(62_000).is_some());
+}
+
+#[test]
+fn being_signed_out_is_no_trouble_to_tell() {
+    let mut known = known(Vec::new());
+    for (trouble, told, away) in [
+        (Trouble::Stopped, None, false),
+        (Trouble::NoAnswer, Some(Trouble::NoAnswer), false),
+        (Trouble::Refused { reason: Refusal::SwitchedOff }, Some(Trouble::Refused { reason: Refusal::SwitchedOff }), true),
+    ] {
+        let look = known.look(0).unwrap();
+        known.failed(look, trouble, 0);
+        assert_eq!((known.trouble(), known.turned_away()), (told, away));
+    }
+}
+
+#[test]
+fn what_is_in_the_library_is_here_whatever_was_asked_for() {
+    let mut known = known(vec![row(1, State::Failed)]);
+    let What::Song(one) = song(1) else { panic!() };
+    let found = |have| FoundSong { song: one.clone(), have, year: None, picture: None };
+    assert_eq!((known.mark_song(&found(true)), known.mark_song(&found(false))), (Mark::Here, Mark::TryAgain(id(1))));
+    let album = |n: u64, single, have| FoundAlbum {
+        album: Album { album_id: mbid(n), artist_id: mbid(1), title: text("Tides"), artist: text("Saffron Pylon") },
+        single, have, here: None, of: None, year: None, picture: None,
+    };
+    let albums = [album(1, false, false), album(2, true, false), album(3, false, true), album(4, false, false)];
+    assert_eq!(known.mark_album(&albums[2]), Mark::Here);
+    known.press(What::Album(albums[3].album.clone()), request(1));
+    assert_eq!(known.to_ask(&albums), [What::Album(albums[0].album.clone())], "no single, nothing that is here or asked for");
+}
+
+#[test]
+fn several_are_marked_until_their_rows_are_read() {
+    let mut known = known(Vec::new());
+    let mut ids = 1..;
+    let mut new_id = || ids.next().and_then(RequestId::new);
+    assert!(!known.press_many(Vec::new(), &mut new_id));
+    assert!(known.press_many(vec![song(1), song(2)], &mut new_id));
+    assert!(!known.press_many(vec![song(3)], &mut new_id), "one after the other");
+    let (sent, wants) = known.many_call().unwrap();
+    assert_eq!(wants, [song(1), song(2)]);
+    assert_eq!((known.mark(&song(2)), known.press(song(2), request(90))), (Mark::Asking, None));
+    // A look that was out when they were taken says nothing of them.
+    let before = known.look(0).unwrap();
+    assert_eq!(known.many_answered(ON + 1, sent, Ok(2), 0), None);
+    assert_eq!(known.many_answered(ON, request(77), Ok(2), 0), None);
+    assert_eq!(known.many_answered(ON, sent, Ok(2), 0), Some(Went { songs: true, taken: 2, total: 2, trouble: None }));
+    assert_eq!(known.many_call(), None);
+    known.took(before, Vec::new(), false, 0);
+    assert_eq!(known.mark(&song(2)), Mark::Asking);
+    assert_eq!(known.look_in(0, false, false), Some(0), "looked at at once");
+    let look = known.look(0).unwrap();
+    known.took(look, vec![Row { what: song(2), ..row(8, State::Asked) }, Row { what: song(1), ..row(7, State::Asked) }], false, 0);
+    assert_eq!((known.mark(&song(1)), known.mark(&song(2))), (Mark::Requested(id(7)), Mark::Requested(id(8))));
+    assert!(known.press_many(vec![song(3)], &mut new_id));
+}
+
+#[test]
+fn several_with_no_answer_go_once_more_as_they_were() {
+    let mut known = known(Vec::new());
+    let mut ids = 1..;
+    let mut new_id = || ids.next().and_then(RequestId::new);
+    // More than one call holds.
+    let wants: Vec<What> = (1..=1_200).map(song).collect();
+    assert!(known.press_many(wants, &mut new_id));
+    let sizes = |known: &Known| known.many_call().map(|(id, call)| (id.get(), call.len()));
+    let first = sizes(&known).unwrap();
+    assert_eq!(known.many_answered(ON, request(1), Err(Trouble::NoAnswer), 0), None);
+    assert_eq!(sizes(&known), Some(first), "the same request");
+    assert_eq!(known.many_answered(ON, request(1), Ok(first.1 as u32), 0), None);
+    let second = sizes(&known).unwrap();
+    assert_eq!(second.0, 2);
+    // Fewer than were sent: the most that may be open are open.
+    assert_eq!(known.many_answered(ON, request(2), Ok(3), 0), Some(Went { songs: true, taken: first.1 as u32 + 3, total: 1_200, trouble: None }));
+    assert_eq!(known.many_call(), None);
+}
+
+#[test]
+fn several_that_were_not_taken_can_be_asked_for_again_at_once() {
+    let mut known = known(Vec::new());
+    let mut ids = 1..;
+    let mut new_id = || ids.next().and_then(RequestId::new);
+    known.press_many(vec![song(1)], &mut new_id);
+    assert_eq!(known.many_answered(ON, request(1), Err(Trouble::NoAnswer), 0), None);
+    assert_eq!(known.many_answered(ON, request(1), Err(Trouble::NoAnswer), 0), Some(Went { songs: true, taken: 0, total: 1, trouble: Some(Trouble::NoAnswer) }));
+    assert_eq!(known.mark(&song(1)), Mark::Free);
+    assert!(known.press_many(vec![song(1)], &mut new_id));
+}
+
+/// Its answer was lost, a look showed its row, and that was taken off: what is asked for now is
+/// new, and not the request the server has as taken back.
+#[test]
+fn a_press_whose_row_was_seen_does_not_go_again() {
+    let mut known = known(Vec::new());
+    known.press(song(1), request(10));
+    known.not_pressed(ON, request(10), Trouble::NoAnswer, 0);
+    let look = known.look(0).unwrap();
+    known.took(look, vec![row(5, State::Asked), Row { what: song(1), ..row(4, State::Asked) }], false, 0);
+    assert_eq!(known.mark(&song(1)), Mark::Requested(id(4)));
+    assert!(known.change(id(4)));
+    known.changed(ON, id(4), Some(Row { what: song(1), ..row(4, State::TakenBack) }), 0);
+    assert_eq!(known.press(song(1), request(11)), Some(Go::Ask(request(11), song(1))));
+    // One that is out is not touched by a look.
+    let look = known.look(0).unwrap();
+    known.took(look, vec![Row { what: song(1), ..row(4, State::TakenBack) }], false, 0);
+    assert_eq!((known.mark(&song(1)), known.press(song(1), request(12))), (Mark::Asking, None));
+}
+
+#[test]
+fn it_looks_once_soon_after_a_press_answered_or_not() {
+    let mut known = known(Vec::new());
+    assert_eq!(known.look_in(1_000, false, false), None);
+    known.press(song(1), request(1));
+    known.not_pressed(ON, request(1), Trouble::NoAnswer, 1_000);
+    assert_eq!(known.look_in(1_000, false, false), Some(LOOK_AFTER_MS), "it may have been taken");
+    // One that began too soon to know does not count, whenever it ends.
+    let look = known.look(10_999).unwrap();
+    known.took(look, Vec::new(), false, 14_000);
+    assert_eq!(known.look_in(14_000, false, false), Some(0));
+    // Nor does one with no answer; and then it waits as it always does.
+    let look = known.look(14_000).unwrap();
+    known.failed(look, Trouble::NoAnswer, 15_000);
+    assert_eq!(known.look_in(15_000, false, false), Some(LOOK_MS));
+    let look = known.look(25_000).unwrap();
+    known.took(look, vec![row(1, State::Here)], false, 26_000);
+    assert_eq!(known.look_in(26_000, false, false), None, "once");
+
+    known.press(song(2), request(2));
+    known.pressed(ON, request(2), row(2, State::Asked), 30_000);
+    assert_eq!(known.look_in(30_000, false, true), Some(LOOK_AFTER_MS), "not in five minutes");
+    let look = known.look(40_000).unwrap();
+    known.took(look, vec![row(2, State::Asked)], false, 40_000);
+    assert_eq!(known.look_in(40_000, false, true), Some(LOOK_ELSEWHERE_MS));
+    known.change(id(2));
+    known.changed(ON, id(2), None, 41_000);
+    assert_eq!(known.look_in(41_000, false, true), Some(LOOK_AFTER_MS));
+}
+
+#[test]
+fn a_very_long_list_does_not_stand_still() {
+    let mut known = Known::default();
+    known.select(ON);
+    let mut look = known.look(0).unwrap();
+    for n in (2..=30).rev() {
+        look = known.took(look, vec![row(n, State::Here)], true, 0).unwrap();
+    }
+    known.took(look, vec![row(1, State::Here)], false, 0);
+    assert_eq!(known.look_in(0, true, false), Some(LOOK_LONGEST_MS));
+}

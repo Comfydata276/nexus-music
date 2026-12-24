@@ -235,9 +235,9 @@ class House:
         if not copy.sounding(1.5) and not self.queue(copy):
             return
         copy.close()
-        for path in (copy.profile() / "config").glob("queue-*.json"):
+        for path in copy.folder("config").glob("queue-*.json"):
             path.unlink()
-        shutil.rmtree(copy.profile() / "cache" / "songs", ignore_errors=True)
+        shutil.rmtree(copy.folder("cache") / "songs", ignore_errors=True)
         copy.start(keep_home=True)
         assert until_true(lambda: copy.words("Albums"), 60), "not in after the start"
         assert not copy.sounding(1.5)
@@ -1198,7 +1198,7 @@ def seconds_of(text):
 def place_saved(copy):
     """The place in its song the app last saved (seconds), or None."""
     try:
-        return json.loads(next((copy.profile() / "config").glob("queue-place-nexus-*.json")).read_text()).get("position")
+        return json.loads(next(copy.folder("config").glob("queue-place-nexus-*.json")).read_text()).get("position")
     except (StopIteration, OSError, ValueError):
         return None
 

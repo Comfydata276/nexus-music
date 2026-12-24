@@ -16,9 +16,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::num::NonZeroU64;
 
+mod found;
+mod kept;
+mod known;
+mod many;
+mod page;
 mod pasted;
+mod said;
 mod state;
+mod trouble;
 mod words;
+pub use found::{Found, Own, Under, UnderAlbum, UnderSong, all_albums, not_shown, under};
+pub use kept::{Due, Fill, Kept, wants};
+pub use known::{ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Look, Mark, Parts};
+pub use many::Went;
+pub use page::{ARRIVED_LISTED, Page, Part, Section, Shown, entry};
+pub use said::{Button, NOTE_MS, Note, Question};
+pub use trouble::{Trouble, outcome};
 pub use pasted::{Listed, lines, link};
 pub use state::{AlbumJobs, Arrivals, State, Why, album_state, song_state};
 
@@ -385,6 +399,9 @@ pub struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
     pub asked_ms: u64,
+    /// When it came: there if it is [`State::Here`], and only then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrived_ms: Option<u64>,
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "state::why")]
     pub why: Option<Why>,

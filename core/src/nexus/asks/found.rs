@@ -1,0 +1,216 @@
+//! Music that isn't in the library, as a search or a page found it: what is offered, and how
+//! each of it is said to stand.
+
+use super::said::counted;
+use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Song, Trouble, What};
+use serde::Serialize;
+
+const REQUEST: &str = "Request a song or a whole album.";
+const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
+
+/// The app's own copy of the library, as it is asked here.
+pub trait Own {
+    /// The song that is this recording ([`crate::ids::same`]), by its id in the copy.
+    fn song(&self, id: &str) -> Option<String>;
+    /// The songs of this title and this artist, case aside, by their ids.
+    fn named(&self, title: &str, artist: &str) -> Vec<String>;
+    /// Whether there is an album of this id.
+    fn album(&self, id: &str) -> bool;
+}
+
+impl Song {
+    /// Where it is in the app's own copy. By its recording; a song nobody has a MusicBrainz id
+    /// for, by its names, if only one goes by them.
+    pub fn own(&self, own: &dyn Own) -> Option<String> {
+        if let Some(recording) = &self.recording_id {
+            return own.song(&format!("song:recording:{}", recording.as_str()));
+        }
+        let mut one = crate::ids::one_of_each(own.named(self.title.as_str(), self.artist.as_str()), |id| id);
+        if one.len() == 1 { one.pop() } else { None }
+    }
+}
+
+impl Album {
+    /// The same for an album: only its release group says which it is.
+    pub fn own(&self, own: &dyn Own) -> Option<String> {
+        let id = format!("album:release-group:{}", self.album_id.as_str());
+        own.album(&id).then_some(id)
+    }
+}
+
+impl What {
+    pub fn own(&self, own: &dyn Own) -> Option<String> {
+        match self {
+            Self::Song(song) => song.own(own),
+            Self::Album(album) => album.own(own),
+        }
+    }
+}
+
+/// The answer to a `find`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// False: the server could not look. Nothing found is then not "nothing there".
+    pub looked: bool,
+    pub songs: Vec<FoundSong>,
+    pub albums: Vec<FoundAlbum>,
+    pub artists: Vec<FoundArtist>,
+}
+
+/// "Not in your library", under what the library has: songs, then albums, then artists.
+///
+/// With no words and nothing in it, there is no such part; and if the library had nothing
+/// either, that is the only time "No matches" is said.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Under {
+    pub words: &'static str,
+    /// "Try again" stands beside the words.
+    pub try_again: bool,
+    /// While all kinds are shown, 4 and then "Show all".
+    pub songs: Vec<UnderSong>,
+    pub albums: Vec<UnderAlbum>,
+    pub artists: Vec<FoundArtist>,
+}
+
+/// `have`: it is in the library, by the server or by the app's own copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnderSong {
+    pub found: FoundSong,
+    /// Its id in the app's own copy, which it opens as.
+    pub own: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnderAlbum {
+    pub found: FoundAlbum,
+    /// Its id in the app's own copy, where all of it is there: it is drawn and opens as that.
+    pub own: Option<String>,
+}
+
+/// Lays out the answer to a search. `shown`: whether the results above show this id already
+/// (compared by [`crate::ids::same`]): that is not offered again. What the library has and they
+/// do not show stays, with a tick.
+///
+/// Done once for an answer. How each of it stands ([`super::Known::mark_song`]) is asked again
+/// each time a request changes, and nothing moves for it.
+pub fn under(found: Result<Found, Trouble>, own: &dyn Own, shown: impl Fn(&str) -> bool) -> Under {
+    let found = match found {
+        Ok(found) => found,
+        Err(trouble) => {
+            let words = match trouble {
+                Trouble::Refused { reason: reason @ (Refusal::LinkNotReached | Refusal::LinkNotFound | Refusal::LinkNotKnown) } => reason.sentence(),
+                _ if trouble.may_pass() => COULD_NOT_LOOK,
+                _ => trouble.sentence(),
+            };
+            return Under { words, try_again: trouble.may_pass(), ..Under::default() };
+        }
+    };
+    let songs: Vec<UnderSong> = found.songs.into_iter().map(|found| UnderSong::of(found, own))
+        .filter(|song| song.own.as_deref().is_none_or(|id| !shown(id))).collect();
+    let albums: Vec<UnderAlbum> = found.albums.into_iter().map(|found| UnderAlbum::of(found, own))
+        .filter(|album| album.own.as_deref().is_none_or(|id| !shown(id))).collect();
+    let artists: Vec<FoundArtist> = found.artists.into_iter()
+        .filter(|artist| !shown(&format!("artist:mbid:{}", artist.artist_id.as_str()))).collect();
+    let nothing = songs.is_empty() && albums.is_empty() && artists.is_empty();
+    let words = if !found.looked { COULD_NOT_LOOK } else if nothing { "" } else { REQUEST };
+    Under { words, try_again: !found.looked, songs, albums, artists }
+}
+
+impl UnderSong {
+    /// Also for the songs of an album's page.
+    pub fn of(found: FoundSong, own: &dyn Own) -> Self {
+        let own = found.song.own(own);
+        Self { found: FoundSong { have: found.have || own.is_some(), ..found }, own }
+    }
+}
+
+impl UnderAlbum {
+    /// Also for the albums of an artist's page.
+    pub fn of(found: FoundAlbum, own: &dyn Own) -> Self {
+        let own = found.album.own(own).filter(|_| found.have);
+        Self { found, own }
+    }
+}
+
+/// The shelf on the page of an artist the library has: the albums it does not have, or not all
+/// of. `named`: whether the page lists an album of that title already.
+pub fn not_shown(albums: Vec<FoundAlbum>, named: impl Fn(&str) -> bool) -> Vec<FoundAlbum> {
+    albums.into_iter().filter(|album| !album.have && !album.single && (album.in_part().is_some() || !named(album.album.title.as_str()))).collect()
+}
+
+/// The button of an artist's page, for so many albums ([`super::Known::to_ask`]); it asks first
+/// ([`super::Question::all_albums`]). None: with one album or none there is no such button.
+pub fn all_albums(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("Request all {}", counted(count, false)))
+}
+
+impl FoundSong {
+    /// "Cartography of Rain • 1998", of what is known.
+    pub fn about(&self) -> String {
+        joined([self.song.album.as_ref().map(|album| album.as_str().to_owned()), self.year.map(|year| year.to_string())])
+    }
+}
+
+impl FoundAlbum {
+    /// Where the library has some of its songs and not the others: how many, and of how many.
+    pub fn in_part(&self) -> Option<(u32, u32)> {
+        match (self.here, self.of) {
+            (Some(here), Some(of)) if !self.have && here > 0 && here < of => Some((here, of)),
+            _ => None,
+        }
+    }
+
+    fn here_words(&self) -> Option<String> {
+        self.in_part().map(|(here, of)| format!("{here} of {of} here"))
+    }
+
+    /// Under its title in a list: "Brindle Hollow • Requested". `by_year`: on the page of its
+    /// artist, who need not be named. The last part says how it stands and is never cut off for
+    /// want of room.
+    pub fn line(&self, mark: Mark, by_year: bool) -> String {
+        let stands = match mark {
+            Mark::Asking => Some("Asking…".to_owned()),
+            Mark::Requested(_) => Some("Requested".to_owned()),
+            Mark::Here => Some("In your library".to_owned()),
+            Mark::TryAgain(_) => self.here_words().or_else(|| Some("Couldn't get it".to_owned())),
+            Mark::Free => self.here_words(),
+        };
+        let year = self.year.map(|year| year.to_string());
+        if by_year {
+            joined([year, stands])
+        } else {
+            joined([Some(self.album.artist.as_str().to_owned()), stands.or(year)])
+        }
+    }
+
+    /// Under its title on its own page: "1998 • 4 of 12 here".
+    pub fn page_line(&self) -> String {
+        let stands = self.here_words().unwrap_or_else(|| if self.have { "In your library" } else { "Not in your library" }.into());
+        joined([self.year.map(|year| year.to_string()), Some(stands)])
+    }
+
+    /// The button of its page. None: it is all here. Under [`Mark::Asking`] it can't be pressed.
+    pub fn button(&self, mark: Mark) -> Option<String> {
+        Some(match (mark, self.in_part()) {
+            (Mark::Here, _) => return None,
+            (Mark::Asking, _) => "Asking…".into(),
+            (Mark::Requested(_), _) => "Requested".into(),
+            (_, Some((here, of))) => format!("Request the rest ({})", of - here),
+            (Mark::TryAgain(_), None) => "Try again".into(),
+            (Mark::Free, None) => "Request album".into(),
+        })
+    }
+
+    /// What its plus is called.
+    pub fn plus(&self) -> String {
+        let title = self.album.title.as_str();
+        if self.in_part().is_some() { format!("Request the rest of “{title}”") } else { format!("Request “{title}”") }
+    }
+}
+
+fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" • ")
+}
+
+#[cfg(test)]
+mod tests;

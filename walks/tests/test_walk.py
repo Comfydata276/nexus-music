@@ -162,8 +162,8 @@ class AWalk(House):
         self.enterContext(mock.patch.object(walk_run.homes, "Places", lambda: self.p))
         self.enterContext(mock.patch.dict(sys.modules, {"phone": SimpleNamespace(DATA=DATA, Phone=lambda _: self.walk.phone)}))
         self.walk = SimpleNamespace(
-            out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", close=lambda: self.order.append("PC closed")),
-            phone=SimpleNamespace(adb=self.adb, sh=self.adb_shell))
+            out=self.run_.run_dir, gates={"emulator": None}, pc=SimpleNamespace(home=self.home / "pc", folder=lambda part: self.home / "pc" / "profile" / part / "v1", close=lambda: self.order.append("PC closed")),
+            phone=SimpleNamespace(adb=self.adb, sh=self.adb_shell), old=None)
         self.on_the_phone = {}
 
     def adb(self, *words):
@@ -250,7 +250,7 @@ class BringUp(AWalk):
         for name in ("up", "song_ids"):
             self.enterContext(mock.patch.object(walk_run.rig, name, lambda *_, **__: None))
         self.enterContext(mock.patch.object(walk_run, "put_in", lambda *_: None))
-        self.enterContext(mock.patch.object(walk_run, "emulator", lambda repo, run, what: self.comes() and None))
+        self.enterContext(mock.patch.object(walk_run, "emulator", lambda *_: self.comes() and None))
         self.enterContext(mock.patch.object(walk_run, "Windows", lambda *_, **__: self.walk.pc))
         self.walk.gates = {}
         self.walk.gate = self.gate
@@ -260,7 +260,7 @@ class BringUp(AWalk):
         return self.walk.gates[name] is None
 
     def bring_up(self):
-        walk_run.bring_up(self.walk, self.run_, argparse.Namespace(which="local", windows=None, seed=None, phone_repo=None, breaks=[], apk=None), True, self.run_.run_dir)
+        walk_run.bring_up(self.walk, self.run_, argparse.Namespace(which="local", windows=Path("none.exe"), seed=None, phone_repo=None, breaks=[], apk=None), True, self.run_.run_dir)
 
     def test_a_phone_that_came_is_this_walks(self):
         self.bring_up()
