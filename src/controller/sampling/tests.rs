@@ -27,6 +27,13 @@ fn own_music_waits_and_goes_on_afterwards_unless_it_is_to_be_quiet() {
     });
     scene::sounds_at(scene::sound_server(SOUND));
 
+    let listed = || crate::pages::beyond::HeldFile {
+        this: This { row: RowId(1.try_into().unwrap()), held: HeldId::new("job-1").unwrap(), found_ms: 1 }, title: "Fog".into(), words: String::new(),
+    };
+    ctl.page.borrow_mut().held = vec![listed()];
+    let view = ctl.ui.global::<ui::View>();
+    view.set_loading(false);
+
     let plays = || ctl.playback.borrow().playing;
     let mark = || ctl.sample_mark(&file());
     let run = |to: SampleMark| {
@@ -59,6 +66,25 @@ fn own_music_waits_and_goes_on_afterwards_unless_it_is_to_be_quiet() {
     hears();
     ctl.press_sample(file());
     assert_eq!((mark(), plays()), (SampleMark::Quiet, true), "Stop");
+
+    // Its Stop button goes: another page, or its row was settled elsewhere.
+    hears();
+    ctl.sampling_tick();
+    assert_eq!(mark(), SampleMark::Playing, "it is on the page");
+    ctl.page.borrow_mut().held.clear();
+    view.set_loading(true);
+    ctl.sampling_tick();
+    assert_eq!(mark(), SampleMark::Playing, "the page is being read");
+    view.set_loading(false);
+    ctl.sampling_tick();
+    assert_eq!((mark(), plays(), ctl.sampling.engine.borrow().is_none()), (SampleMark::Quiet, true, true));
+    ctl.page.borrow_mut().held = vec![listed()];
+    hears();
+    ctl.nav.borrow_mut().history = vec![crate::controller::HistoryEntry { route: Route::Settings, scroll: 0.0 }];
+    ctl.nav.borrow_mut().index = 0;
+    ctl.sampling_tick();
+    assert_eq!((mark(), plays()), (SampleMark::Quiet, true), "Settings has no such button");
+    ctl.nav.borrow_mut().history.clear();
 
     // The Pause key, another of their devices, or the sleep timer.
     hears();

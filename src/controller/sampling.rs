@@ -10,7 +10,7 @@ use std::time::Duration;
 use nexus_core::nexus::asks::{RowId, SampleDo, SampleMark, Sampled, Sampler, Setting, Sound, Trouble};
 use slint::{ComponentHandle, Model};
 
-use super::{Controller, post};
+use super::{Controller, Route, post};
 use crate::asks::{Client, sound::SoundAt};
 use crate::audio::{Engine, Event, TrackRequest};
 use crate::ui;
@@ -18,9 +18,8 @@ use crate::ui;
 #[derive(Default)]
 pub(super) struct Sampling {
     sampler: RefCell<Sampler>,
-    /// What plays, and for which press.
+    /// What plays it.
     engine: RefCell<Option<Engine>>,
-    turn: Cell<u64>,
     /// Whether the buttons were there when last looked.
     offered: Cell<bool>,
 }
@@ -86,12 +85,29 @@ impl Controller {
     pub(crate) fn sampling_tick(self: &Rc<Self>) {
         let does = self.sampling.sampler.borrow_mut().moved(self.sample_setting());
         self.do_samples(does);
-        // HOOK(A2, lead's ruling of 24 Dec 18:48): core's call for a sound whose Stop button is
-        // no longer on screen goes here (another page, or its row settled elsewhere).
+        if let Some(buttons) = self.sample_buttons() {
+            let does = self.sampling.sampler.borrow_mut().on_page(&buttons);
+            self.do_samples(does);
+        }
         let offered = self.clips_offered();
         if self.sampling.offered.replace(offered) != offered || self.ui.global::<ui::View>().get_samples_offered() != self.samples_offered() {
             self.show_samples();
         }
+    }
+
+    /// All on the page that has a button to hear it by, in view or scrolled away. None: the page
+    /// is being read, and there is no telling yet.
+    fn sample_buttons(&self) -> Option<Vec<Sampled>> {
+        let view = self.ui.global::<ui::View>();
+        let route = self.current_route();
+        // (These are drawn without a page, and what is not shown has no buttons.)
+        if matches!(route, Some(Route::Settings | Route::Lyrics | Route::NowPlaying)) || !view.get_error().is_empty() { return Some(Vec::new()); }
+        let page = self.page.borrow();
+        let reading = view.get_loading() || page.beyond.as_ref().is_some_and(|found| !found.done)
+            || (route == Some(Route::Requests) && !self.asking.known.borrow().ready());
+        if reading { return None; }
+        let clips = page.offers.iter().filter(|offer| self.clip_of(offer).0).filter_map(clip);
+        Some(page.held.iter().map(|file| Sampled::Held(file.this.clone())).chain(clips).collect())
     }
 
     /// The server's hello said that it has more, or no longer.
@@ -174,7 +190,6 @@ impl Controller {
         engine.load(client, TrackRequest::sample(turn, at));
         engine.set_playing(true);
         drop((pb, settings));
-        self.sampling.turn.set(turn);
         self.sampling.engine.replace(Some(engine));
     }
 
@@ -188,10 +203,7 @@ impl Controller {
             let mut sampler = self.sampling.sampler.borrow_mut();
             if ended { sampler.ended(turn) } else { sampler.broke(turn) }
         };
-        // (Another may play by now: that one's turn is its own.)
-        if self.sampling.turn.get() == turn { self.end_sample(); }
         self.do_samples(does);
-        self.show_samples();
     }
 
     /// The buttons on screen, as things are.
