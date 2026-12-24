@@ -213,6 +213,7 @@ impl Controller {
         let page = self.page.borrow();
         let held: Vec<ui::HeldFile> = page.held.iter().map(|file| ui::HeldFile {
             title: file.title.as_str().into(), words: file.words.as_str().into(), mark: number(self.sample_mark(&Sampled::Held(file.this.clone()))),
+            deciding: self.deciding(file),
         }).collect();
         super::show_rows(&view.get_held(), &held, |rows| view.set_held(rows));
         let offers = view.get_offers();

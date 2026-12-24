@@ -69,6 +69,8 @@ pub(super) struct Asking {
     /// many more looks at it the press waits for. 0: nothing waits.
     import_pressed: Cell<u8>,
     again: Cell<Option<Again>>,
+    /// Which file's button was pressed, for each row whose answer is out.
+    deciding: RefCell<Vec<(This, HeldPress)>>,
 }
 
 /// The page on screen could not be looked for beyond the library: when it is looked for again by
@@ -190,6 +192,7 @@ impl Controller {
         let now = self.asking_as();
         self.asking.known.borrow_mut().select(now.map(|(_, number)| number).unwrap_or_default());
         self.asking.filling.set(false);
+        self.asking.deciding.borrow_mut().clear();
         let file = now.map(|(context, _)| crate::asks::kept_file(&self.requests_folder(), context));
         if self.asking.kept.borrow().as_ref().map(|held| &held.file) != file.as_ref() {
             self.asking.kept.replace(file.and_then(|file| {
@@ -672,10 +675,28 @@ impl Controller {
     fn held_chosen(self: &Rc<Self>, file: &beyond::HeldFile, press: HeldPress) {
         match press {
             HeldPress::Listen => self.press_sample(Sampled::Held(file.this.clone())),
+            // (One press of a row at a time: its answer is still out.)
+            _ if self.asking.known.borrow().changing(file.this.row) => {}
             HeldPress::Keep | HeldPress::Another => {
                 self.leave_sample(&Sampled::Held(file.this.clone()));
+                {
+                    let mut deciding = self.asking.deciding.borrow_mut();
+                    deciding.retain(|(this, _)| this.row != file.this.row);
+                    deciding.push((file.this.clone(), press));
+                }
                 self.change_request(file.this.row, Change::Decide(file.this.clone(), press == HeldPress::Keep, file.title.clone()));
             }
+        }
+    }
+
+    /// How the two buttons of a file that needs a check stand.
+    pub(super) fn deciding(&self, file: &beyond::HeldFile) -> ui::Deciding {
+        if file.free { return ui::Deciding::Free; }
+        let deciding = self.asking.deciding.borrow();
+        match deciding.iter().find(|(this, _)| *this == file.this) {
+            Some((_, HeldPress::Another)) => ui::Deciding::Another,
+            Some(_) => ui::Deciding::Keep,
+            None => ui::Deciding::Waits,
         }
     }
 
@@ -694,6 +715,7 @@ impl Controller {
         let icons = self.ui.global::<ui::Icons>();
         let Some(file) = asked.song_to_check() else { return };
         entries.extend(self.sample_entry("listen-held", &Sampled::Held(file.this.clone()), self.samples_offered()));
+        if !file.free { return; }
         entries.push(self.entry("keep-held", "Keep it", icons.get_check()));
         entries.push(self.entry("another-held", "Find another", icons.get_refresh_cw()));
     }
@@ -838,6 +860,7 @@ impl Controller {
             };
             post(move |ctl| {
                 if !ctl.waits_for(context, number) { return; }
+                ctl.asking.deciding.borrow_mut().retain(|(this, _)| this.row != row);
                 ctl.asking.known.borrow_mut().changed(number, row, answer.as_ref().ok().cloned(), clock());
                 match answer {
                     Ok(now) => {

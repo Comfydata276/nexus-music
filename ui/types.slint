@@ -54,6 +54,10 @@ export struct Track {
     held-count: int,
 }
 
+// How "Keep it" and "Find another" stand: they can be pressed; or one of them was, and its
+// answer is out; or they wait for the answer of another press on the same row.
+export enum Deciding { free, keep, another, waits }
+
 // A file under a row of the Requests page that may not be the right one.
 export struct HeldFile {
     // The song it is held for, and what doesn't fit; nothing where the row says both itself.
@@ -61,6 +65,7 @@ export struct HeldFile {
     words: string,
     // 0: quiet, 1: asked for, 2: it is being heard.
     mark: int,
+    deciding: Deciding,
 }
 
 export struct Card {

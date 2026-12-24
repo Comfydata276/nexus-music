@@ -28,7 +28,7 @@ fn own_music_waits_and_goes_on_afterwards_unless_it_is_to_be_quiet() {
     scene::sounds_at(scene::sound_server(SOUND));
 
     let listed = || crate::pages::beyond::HeldFile {
-        this: This { row: RowId(1.try_into().unwrap()), held: HeldId::new("job-1").unwrap(), found_ms: 1 }, title: "Fog".into(), words: String::new(),
+        this: This { row: RowId(1.try_into().unwrap()), held: HeldId::new("job-1").unwrap(), found_ms: 1 }, title: "Fog".into(), words: String::new(), free: true,
     };
     ctl.page.borrow_mut().held = vec![listed()];
     let view = ctl.ui.global::<ui::View>();

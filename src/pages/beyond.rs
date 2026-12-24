@@ -348,6 +348,9 @@ pub(crate) struct HeldFile {
     pub title: String,
     /// What doesn't fit. Empty for a song: its row says so already.
     pub words: String,
+    /// It can be kept, or another looked for. Not while a press on its row is out: until the
+    /// answer it stays where it is, and can be listened to.
+    pub free: bool,
 }
 
 /// The page as core lays it out, in the window's list of songs. `listed`: the album whose files
@@ -366,8 +369,8 @@ pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>,
             });
             page.song_notes.push(shown.line.clone());
             let album = matches!(what, What::Album(_));
-            let to_check: Vec<HeldFile> = shown.row.held.iter().filter(|_| shown.may_decide).map(|file| HeldFile {
-                this: file.this(shown.row.row), title: file.title.as_str().into(), words: if album { file.words() } else { String::new() },
+            let to_check: Vec<HeldFile> = shown.row.held.iter().filter(|_| shown.row.may_decide).map(|file| HeldFile {
+                this: file.this(shown.row.row), title: file.title.as_str().into(), words: if album { file.words() } else { String::new() }, free: shown.may_decide,
             }).collect();
             let from = page.held.len();
             if !album || listed == Some(shown.row.row) { page.held.extend(to_check.iter().cloned()); }

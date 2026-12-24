@@ -1120,6 +1120,76 @@ fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
     events.finish();
 }
 
+/// "Keep it" on one of an album's files, with a slow answer: the list stays where it is, the
+/// button says that it is asking, and the other file goes on being heard.
+#[test]
+fn an_album_s_files_stay_listed_while_one_of_them_is_decided_on() {
+    use nexus_core::nexus::asks::{Doubt, Held, HeldId, SampleMark};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-held-slow");
+    let ctl = &page.ctl;
+    let held = |n: u64, title: &str| Held { held: HeldId::new(&format!("job-{n}")).unwrap(), found_ms: n, title: scene::text(title), doubts: vec![Doubt::Shorter] };
+    let row = |files: Vec<Held>| Row { held: files, may_decide: true, ..scene::row(2, What::Album(scene::album(100, "Cartography of Rain").album), State::Check) };
+    let whole = row(vec![held(1, "Isobar"), held(2, "Slow Rain")]);
+    let keeps = Arc::new(Mutex::new(0));
+    let (answer, waits) = mpsc::channel::<()>();
+    let (hear, heard) = mpsc::channel::<()>();
+    let (waits, heard) = (Mutex::new(waits), Mutex::new(heard));
+    let _scene = scene::server({
+        let (keeps, whole, left) = (keeps.clone(), whole.clone(), row(vec![held(2, "Slow Rain")]));
+        move |call| match call {
+            Call::Keep { .. } => {
+                *keeps.lock().unwrap() += 1;
+                let _ = waits.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                Answer::Row { row: left.clone() }
+            }
+            Call::Listen { .. } => {
+                let _ = heard.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                Answer::Refused { reason: asks::Refusal::NotNow }
+            }
+            Call::Mine { .. } => Answer::Mine { rows: vec![whole.clone()], more: false },
+            other => panic!("{other:?}"),
+        }
+    });
+    page.read(vec![whole]);
+    ctl.play_page_track(0);
+    let view = ctl.ui.global::<ui::View>();
+    let shown = || view.get_held().iter().map(|file| (file.title.to_string(), file.deciding)).collect::<Vec<_>>();
+    let file = |title: &str, deciding| (title.to_owned(), deciding);
+    assert_eq!(shown(), [file("Isobar", ui::Deciding::Free), file("Slow Rain", ui::Deciding::Free)]);
+
+    // One is asked for to be heard, and the other is kept.
+    let other = Sampled::Held(ctl.page.borrow().held[1].this.clone());
+    view.invoke_held_listen(1);
+    view.invoke_held_keep(0);
+    ctl.sampling_tick();
+    page.settle();
+    assert_eq!(shown(), [file("Isobar", ui::Deciding::Keep), file("Slow Rain", ui::Deciding::Waits)]);
+    assert_eq!(ctl.sample_mark(&other), SampleMark::Asking, "it is still on the page, with its Stop");
+    page.picture("asks-check-asking");
+    // Pressed again, and the album's row: nothing is asked twice, and the list goes and comes.
+    view.invoke_held_keep(0);
+    view.invoke_held_another(1);
+    ctl.play_page_track(0);
+    assert_eq!((shown(), ctl.current_route()), (vec![], Some(Route::Requests)));
+    ctl.play_page_track(0);
+    assert_eq!(shown().len(), 2);
+
+    answer.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while page.note().0 != "Kept “Isobar”." {
+        events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{:?}", page.note()))();
+    }
+    assert_eq!((shown(), *keeps.lock().unwrap()), (vec![file("Slow Rain", ui::Deciding::Free)], 1));
+    drop(hear);
+    while ctl.sample_mark(&other) != SampleMark::Quiet {
+        events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("no answer")();
+    }
+    events.finish();
+}
+
 /// The menu of a song's row goes on being of the file it was opened for, though the list is read
 /// again under it: "Keep it" is never pressed for another song's.
 #[test]

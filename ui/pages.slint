@@ -8,7 +8,7 @@ import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
-import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, HeldFile, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, HeldFile, Deciding, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -1062,14 +1062,17 @@ component HeldRow inherits VerticalLayout {
             clicked => { View.held-listen(root.at); }
         }
         TextButton {
-            text: "Keep it";
+            // The pressed one keeps the keyboard, and a second press does nothing.
+            text: root.file.deciding == Deciding.keep ? "Asking…" : "Keep it";
+            enabled: root.file.deciding == Deciding.free || root.file.deciding == Deciding.keep;
             compact: true;
             keyboard: true;
             accessible-description: root.name;
             clicked => { View.held-keep(root.at); }
         }
         TextButton {
-            text: "Find another";
+            text: root.file.deciding == Deciding.another ? "Asking…" : "Find another";
+            enabled: root.file.deciding == Deciding.free || root.file.deciding == Deciding.another;
             compact: true;
             keyboard: true;
             accessible-description: root.name;
