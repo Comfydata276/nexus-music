@@ -232,7 +232,9 @@ pub struct Pickup<'a> {
     pub context: &'a str,
 }
 
-/// The caller resolves each slot with its existing local playability checks.
+/// The caller resolves each slot with its existing local playability checks: the id as it is,
+/// and if the copy of the library has no such song, one of the same recording. (Aurral names a
+/// song anew when the album it was named by goes: `album-song:4:…` becomes `song:…`.)
 /// Start at the exact saved occurrence if playable, or at the first playable
 /// occurrence after it. No network is needed to use an accepted offer.
 pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pickup<'a>> {
@@ -240,7 +242,7 @@ pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pic
         return None;
     }
     let playable = |slot: usize| {
-        resolved[slot].filter(|song| saved_eligible(song) && song.id == queue.ids()[slot])
+        resolved[slot].filter(|song| saved_eligible(song) && crate::ids::same(&song.id, &queue.ids()[slot]))
     };
     let (start_slot, start) = (queue.index()..resolved.len())
         .find_map(|slot| playable(slot).map(|song| (slot, song)))?;
@@ -261,4 +263,21 @@ pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pic
         0.0
     };
     Some(Pickup { songs, index, queued, context: queue.context(), position })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::samples::{SONG, SONG_BY_NAME, SONG_COPY};
+
+    #[test]
+    fn a_song_that_is_named_anew_is_still_picked_up() {
+        let song = |id: &str| Song { id: id.into(), duration: 200, ..Song::default() };
+        let queue = Queue::new(vec![SONG_BY_NAME.into(), SONG_COPY.into(), "b".into()], SONG_COPY.into(), 1, 30_000, 0, String::new()).unwrap();
+        let (first, now, other) = (song(SONG_BY_NAME), song(SONG), song("c"));
+        // The last slot was resolved to another song, which is a fault of the caller's.
+        let picked = pickup(&queue, &[Some(&first), Some(&now), Some(&other)]).unwrap();
+        assert_eq!(picked.songs.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(), [SONG_BY_NAME, SONG]);
+        assert_eq!((picked.index, picked.position), (1, 30.0));
+    }
 }
