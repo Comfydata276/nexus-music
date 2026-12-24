@@ -365,6 +365,32 @@ fn a_press_the_connection_ended_under_is_answered_all_the_same() {
     events.finish();
 }
 
+/// The connection ends after a list's question was answered and before the first of it is sent
+/// (which playlists wait is written down first): nothing is sent, and the press is answered.
+#[test]
+fn a_list_whose_connection_ended_before_it_was_sent_is_answered() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-unsent");
+    let ctl = &page.ctl;
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    let fills: Vec<Fill> = (1..3).map(|n| Fill { what: What::Song(song(n, &format!("Song {n}"))), playlist: "p1".into(), name: "Winter".into(), added: 0, asked: 0 }).collect();
+    ctl.request_all(ON, asks::wants(&fills), fills);
+    ctl.ui.global::<ui::Toast>().set_visible(false);
+    scene::end(true);
+    ctl.asking_changed();
+    let end = Instant::now() + Duration::from_secs(10);
+    while page.note().0.is_empty() {
+        events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("the press was not answered")();
+    }
+    assert_eq!(page.note().0, "Couldn't ask for 2 songs. Try again.");
+    events.finish();
+}
+
 /// How far one press for several things had got when its connection ended.
 #[test]
 fn what_was_asked_for_before_the_connection_ended_is_counted() {
