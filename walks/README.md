@@ -59,13 +59,13 @@ and starts nothing.
 
 | Option | Meaning |
 |---|---|
-| `--windows <exe>` | the portable exe to walk (required, but for `fresh` and an `m1` of the phone alone) |
+| `--windows <exe>` | the portable exe to walk (required, but for `fresh` and `m1` of the phone alone) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
 | `--set m1\|fresh\|local\|linking\|presses\|all\|recap\|car\|deeds\|backend` | which checks (default `all`; `presses`, `recap`, `deeds` and `backend` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs all but `deeds`) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
-| `--old-apk <apk>`, `--old-server-image <image>` | the `fresh` set: the 0.9.x app and its Nexus server |
+| `--old-apk <apk>` or `--old-windows <exe>`, `--old-server-image <image>` | the `fresh` set: the 0.9.x app or the 0.41.x one, and its Nexus server |
 | `--probe <apk>` | the car probe for the `car` and `fresh` sets (or `NEXUS_CAR_PROBE`; default the phone repository's own build, `tools/carprobe/build/outputs/apk/debug/carprobe-debug.apk`) |
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
@@ -151,7 +151,7 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   Not covered: a song moved within a playlist, how the emulator's converted sound sounds.
   `python3 kit/m1_servers.py <image>` tries the servers alone, with no app and no rig turn.
 
-- **fresh** (the phone alone; `--apk` a 1.x, `--old-apk` a 0.9.x made with the same key, and the car probe):
+- **fresh** (one app at a time; the phone: `--apk` a 1.x, `--old-apk` a 0.9.x made with the same key, and the car probe):
   1.x installed over a 0.9.x that is signed in, with songs downloaded, a queue, a play its server
   never got and a download waiting for Wi-Fi. The 0.x servers stand beside the 1.x ones: Navidrome
   and `--old-server-image`, brought up by the kit as it was at `59c1a374` (`kit/old_servers.py`
@@ -167,6 +167,17 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   play sent; F6 updated with a search open and opened from the recent apps: none of it comes back;
   F10 0.9.x over 1.x refused (NOT RUN unless the 1.x build has the higher number); F11 uninstalled,
   no folder left. A crash of the app fails the row it happens in. About a quarter of an hour.
+
+  On Windows (`--windows` a 1.x, `--old-windows` a 0.41.x) both have one profile and one Windows
+  account, as on a PC that had 0.41.x (`checks/fresh_pc.py`). Every file (size, time, hash) and
+  every credential (Wine's saved registry) is listed before, and compared after each app has ended.
+  G1 0.41.x signed in, an album downloaded, a queue, a play held while no server could be reached;
+  G2 1.x's first start is an empty sign-in screen; G3 the old server's address: "too old", no
+  password sent; G4 play, download, clear the cache, sign out, start, sign in: 0.41.x's things as they
+  were, its servers never asked; G5 0.41.x again: signed in, its queue, a downloaded song with no
+  server, its play sent, 1.x's things as they were; G6 1.x again: signed in, its own queue. The rig
+  writes four settings of 1.x's before its first start (no update looked for, closing ends it). Not
+  covered: the installer, and a downloads folder the person chose.
 
 - **deeds** (Windows only; C61): Delete history with the right password while the answers
   around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
@@ -371,6 +382,7 @@ walks/kit/
   aurral.py                the music server: Aurral, its admin, users, scan
   checks/m1.py             the 1.x series' first milestone: A1, W1-W9, L0-L4, P1-P8
   checks/fresh.py          1.x installed over a real 0.9.x: F1-F12
+  checks/fresh_pc.py       1.x started beside a real 0.41.x, and back: G1-G6
   old_servers.py, apk.py   the 0.x servers beside the 1.x ones; who signed an APK
   m1_servers.py            the same set's servers without an app: A1-A5
   checks/local.py          W1-W8, P1-P7

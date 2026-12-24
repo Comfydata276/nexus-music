@@ -22,7 +22,7 @@ import apk
 import library
 import old_servers
 import rig
-from checks import fresh, m1
+from checks import fresh, fresh_pc, m1
 from checks.linking import linking_checks
 from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
@@ -47,6 +47,7 @@ def main(argv=None):
     parser.add_argument("--windows", type=Path, help="the Windows portable exe to walk (left out: the m1 set walks the phone alone)")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
     parser.add_argument("--old-apk", type=Path, help="fresh set: the 0.9.x APK that --apk is installed over (the same signer)")
+    parser.add_argument("--old-windows", type=Path, help="fresh set: the 0.41.x exe in whose profile --windows (1.x) is started")
     parser.add_argument("--old-server-image", default=old_servers.OLD_IMAGE, help="fresh set: the 0.x Nexus server's image")
     parser.add_argument("--set", default="all", choices=["m1", "fresh", "local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
@@ -71,10 +72,11 @@ def main(argv=None):
 
     if not args.windows and (args.which not in ("m1", "fresh") or args.no_phone):
         parser.error("--windows is needed (only the m1 and fresh sets walk the phone alone)")
-    if args.which == "fresh" and (args.windows or not args.old_apk):
-        parser.error("the fresh set walks the phone alone, with --apk (1.x) and --old-apk (0.9.x)")
+    pair = (args.apk and args.old_apk, args.windows and args.old_windows)
+    if args.which == "fresh" and (sum(map(bool, pair)) != 1 or any((args.apk, args.old_apk) if pair[1] else (args.windows, args.old_windows))):
+        parser.error("the fresh set walks one app: --apk (1.x) with --old-apk (0.9.x), or --windows (1.x) with --old-windows (0.41.x)")
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "presses", "all", "car", "fresh") or (args.which in ("local", "m1") and not args.no_phone)
+    use_phone = args.which in ("linking", "presses", "all", "car") or (args.which == "fresh" and not args.windows) or (args.which in ("local", "m1") and not args.no_phone)
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --no-phone with --set local or m1)")
     walked = ", ".join(f"{name} {file.name}" for name, file in (("Windows", args.windows), ("phone", use_phone and args.apk)) if file)
@@ -159,7 +161,7 @@ def main(argv=None):
         if args.which == "car":
             sets.append(car_checks(w))
         if args.which == "fresh":
-            sets.append(fresh.fresh_checks(w))
+            sets.append((fresh if use_phone else fresh_pc).fresh_checks(w))
         if args.which == "backend":
             sets.append(backend_checks(w))
         for checks in sets:
@@ -238,7 +240,7 @@ def preflight(args, run, use_phone):
                        "NEXUS_PHONE_REPO" + (f" ({args.phone_repo} has no walks/phone.py)" if phone_walks else ""))
     if args.which == "fresh":
         missing += fresh_missing(args)
-    if args.which in ("car", "fresh"):
+    if use_phone and args.which in ("car", "fresh"):
         if phone_walks is not None and (phone_walks / "phone.py").is_file() and not (phone_walks / "car.py").is_file():
             missing.append(f"the car driver: {phone_walks / 'car.py'} is not there (a phone repository from before "
                            "the car set)")
@@ -265,8 +267,9 @@ def preflight(args, run, use_phone):
 def fresh_missing(args):
     """What the fresh set needs besides: a 0.9.x APK that 1.x can go over, and the 0.x server's image."""
     import subprocess
-    if not args.old_apk.is_file():
-        return [f"the 0.9.x APK: no such file {args.old_apk}"]
+    app, before = ("exe", args.old_windows) if args.windows else ("APK", args.old_apk)
+    if not before.is_file():
+        return [f"the {'0.41.x' if args.windows else '0.9.x'} {app}: no such file {before}"]
     missing = []
     if args.apk and args.apk.is_file() and (apk.signer(args.apk) is None or apk.signer(args.apk) != apk.signer(args.old_apk)):
         missing.append("two APKs made with one key: these two have different signers, and Android would not install one over the other")
@@ -306,9 +309,10 @@ def bring_up(w, run, args, use_phone, out):
     w.wine_in = bool(args.windows)
     if args.windows:
         w.pc = Windows(run, args.windows, seed=args.seed)
+    if args.windows and args.which != "fresh":       # (that set starts its two versions itself, in one home)
         w.pc.extra = dict(bitrate=m1.KBPS) if args.which == "m1" else {}
     started = time.monotonic()
-    if w.pc and w.gate("pc-start", lambda: w.pc.start(say=say)):
+    if w.pc and args.which != "fresh" and w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"
         w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks, "leave" if args.which == "recap" else "accept"))
     if args.which in ("linking", "presses", "m1") and w.gates.get("pc", "no Windows") is None:

@@ -224,6 +224,10 @@ class Windows:
     # Where the copy finds the Nexus backend's name: the pacer. A walk that cuts the copy's line
     # puts a relay of its own there (walks/jam/joining.py).
     nexus_at = "127.0.0.6"
+    music_at = "127.0.0.6"
+    # Which series the copy is, by its folder in each of the profile's three ("" is 0.x, which has none), and the Nexus
+    # server it signs in at when that is not the run's own (`become`: the Windows fresh set).
+    series, origin = SERIES, None
 
     def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None, unmanaged=False):
         self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
@@ -257,7 +261,7 @@ class Windows:
         sh("docker", "run", "-d", "--init", "--memory", "2g", "--network", "host", "--name", self.name,
            "--user", f"{os.getuid()}:{os.getgid()}", "--dns", "127.0.0.1",
            # Both names lead to the pacer (standins/pacer.py), never straight to the front.
-           "--add-host", f"{NEXUS_HOST}:{self.nexus_at}", "--add-host", f"{MUSIC_HOST}:127.0.0.6",
+           "--add-host", f"{NEXUS_HOST}:{self.nexus_at}", "--add-host", f"{MUSIC_HOST}:{self.music_at}",
            "--add-host", "api.github.com:127.0.0.1",
            "-v", f"{self.home}:/walk", "-v", f"{self.exe}:/app.exe:ro", "-v", f"{ca}:/etc/ssl/certs/ca-certificates.crt:ro",
            "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64", "-e", "WINEDEBUG=-all",
@@ -292,7 +296,8 @@ class Windows:
             self.home.mkdir(parents=True)
             self.label_home()                   # (before the copying: a walk killed in it leaves a home too)
             shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
-        self.old_series()
+        if self.series and self.origin is None:
+            self.old_series()
         settings = {}
         if self.seed:
             # A copy of the kept profile (never the kept one itself), its music server named as
@@ -310,13 +315,24 @@ class Windows:
             settings.pop("theme_at", None)
         config = self.folder("config")
         config.mkdir(parents=True, exist_ok=True)
-        settings.update(check_updates=False, close_to_tray=False, autoplay=False, sync=True,
-                        device_name=self.device_name, scrobble=False, **self.extra)
+        settings.update(device_name=self.device_name, sync=True, **self.QUIET, **self.extra)
         (config / "settings.json").write_text(json.dumps(settings))
         (self.home / ".asoundrc").write_text(ALSA)
         if getattr(self, "unmanaged", False):
             with (self.home / "wine" / "user.reg").open("a") as reg:
                 reg.write('\n[Software\\\\Wine\\\\X11 Driver] 1797770000\n"Managed"="N"\n')
+
+    # What the rig needs of either series: no update looked for, and closing ends the app.
+    QUIET = dict(check_updates=False, close_to_tray=False, autoplay=False, scrobble=False)
+
+    def become(self, exe, series, origin):
+        """The other series in the same home from the next start on, as on a PC that has both. At its own first
+        start it finds no file of its own but the rig's four settings."""
+        self.exe, self.series, self.origin = Path(exe).resolve(), series, origin
+        own = self.folder("config") / "settings.json"
+        if self.home.exists() and not own.exists():
+            own.parent.mkdir(parents=True, exist_ok=True)
+            own.write_text(json.dumps(self.QUIET))
 
     def running(self):
         out = sh("docker", "inspect", "--format", "{{.State.Running}}", self.name, check=False).stdout.decode().strip()
@@ -569,12 +585,7 @@ class Windows:
             return
         if not wait_for(lambda: self.words("Sign in to Nexus Music"), 20):
             raise WindowsError("no sign-in form: " + self.text()[:200])
-        for y, value, secret in ((335, self.run.nexus_origin, False), (420, person["email"], False),
-                                 (505, person["password"], True)):
-            self.click((575, y), "sign-in field")
-            self.key("ctrl+a")
-            self.type(value, secret)
-        self.click((575, 590), "Sign in")
+        self.fill_sign_in(self.origin or self.run.nexus_origin, person["email"], person["password"])
 
         def signed():
             self.accept_notice(recap)
@@ -584,6 +595,13 @@ class Windows:
         for _ in range(2):
             time.sleep(.5)
             self.accept_notice(recap)
+
+    def fill_sign_in(self, origin, email, password):
+        for y, value, secret in ((335, origin, False), (420, email, False), (505, password, True)):
+            self.click((575, y), "sign-in field")
+            self.key("ctrl+a")
+            self.type(value, secret)
+        self.click((575, 590), "Sign in")
 
     def accept_notice(self, recap="accept"):
         """The notice of what the Nexus server records, after a first sign-in: its OK. Then the
@@ -765,8 +783,8 @@ class Windows:
         return self.home / "profile"
 
     def folder(self, part):
-        """The 1.x series' own folder in `part` (config, cache or data) of the profile."""
-        return self.profile() / part / SERIES
+        """The copy's own folder in `part` (config, cache or data) of the profile: 1.x's is in a folder of its series."""
+        return self.profile() / part / self.series
 
     # Made-up files where 0.x keeps its own: 1.x never reads, changes or removes them.
     OLD = {"config/settings.json": '{"device_name":"Old Porch","volume":0.11}', "config/queue-nexus-1-aa.json": '{"songs":[]}',
@@ -809,7 +827,8 @@ class Windows:
                 copy = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
-            return len(copy.get("songs", [])), copy.get("count")
+            # (1.x stamps it with what the server said of itself, 0.x with the count alone.)
+            return len(copy.get("songs", [])), copy.get("stamp", copy).get("count")
         return None
 
     def queue(self):
