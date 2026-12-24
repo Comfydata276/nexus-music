@@ -566,7 +566,7 @@ export component MainWindow inherits Window {
     // the window has it again when that is done (src/keyboard.rs).
     property <bool> over: self.notice-up || self.sheet-up || self.held-drawn || Prompt.open;
     // A question, a notice, a sheet or the sign-in is up: the shortcuts wait until it is done.
-    property <bool> asked: Listening.page != "" || App.nexus-notice != "" || App.recap-open || RecapChoice.notice || App.requests-upgrade != ""
+    property <bool> asked: Listening.page != "" || App.nexus-notice != "" || App.recap-open || RecapChoice.notice
         || self.held-drawn || Prompt.open || !App.signed-in || App.show-sign-in;
     // A key came while nothing had the keyboard: what had it is gone (src/keyboard.rs, C99).
     // (With the sign-in form up too: from there Tab goes to its first field.)
@@ -1092,7 +1092,7 @@ export component MainWindow inherits Window {
     // sheet that is only read; and last the held question (below).
     // A2: at a server that takes choices the one-time recap notice ("choice") takes the old
     // one's place and turn; "Read what is recorded" puts it aside while the text is open.
-    property <string> notice-on: App.requests-upgrade != "" ? "requests" : App.nexus-notice != "" ? "nexus"
+    property <string> notice-on: App.nexus-notice != "" ? "nexus"
         : App.recap-open && App.recap-text != "" ? "recap"
         : RecapChoice.notice && Listening.page != "recap" && !root.sign-in-up ? "choice" : "";
     // The sign-in screen is on the window (as `LoginPage` is drawn above): the one-time notice
@@ -1111,19 +1111,16 @@ export component MainWindow inherits Window {
         NoticeOverlay {
             init => { self.take-keys(); }
             which: root.notice-on;
-            heading: root.notice-on == "requests" ? App.requests-upgrade-title
-                : root.notice-on == "nexus" ? "What your Nexus server records" : root.notice-on == "choice" ? RecapChoice.title
+            heading: root.notice-on == "nexus" ? "What your Nexus server records" : root.notice-on == "choice" ? RecapChoice.title
                 : App.recap-title;
-            message: root.notice-on == "requests" ? App.requests-upgrade
-                : root.notice-on == "nexus" ? App.nexus-notice
+            message: root.notice-on == "nexus" ? App.nexus-notice
                 : root.notice-on == "choice" ? RecapChoice.body : App.recap-text;
             deferrable: root.notice-on == "recap";
             choosing: root.notice-on == "choice";
             accepting: root.notice-on == "recap" && App.recap-accepting;
             status: root.notice-on == "recap" ? App.recap-words : "";
             seen => {
-                if root.notice-on == "requests" { App.requests-upgrade-seen(); }
-                else if root.notice-on == "nexus" { App.notice-seen(); }
+                if root.notice-on == "nexus" { App.notice-seen(); }
                 else if root.notice-on == "recap" { App.recap-accept(); }
                 else if root.notice-on == "choice" { RecapChoice.press("ok"); }
             }
@@ -1163,10 +1160,10 @@ export component MainWindow inherits Window {
     }
 
     // H1: where the question about a held history sits. Everything that asks or tells something
-    // of its own comes before it: the sign-in, what the server records, the recap notice, the
-    // requests notice, a prompt (a Jam's and Connect's among them), and a sheet of Settings.
+    // of its own comes before it: the sign-in, what the server records, the recap notice,
+    // a prompt (a Jam's and Connect's among them), and a sheet of Settings.
     property <bool> held-first: App.signed-in && !App.show-sign-in && App.nexus-notice == ""
-        && !(App.recap-open && App.recap-text != "") && !RecapChoice.notice && App.requests-upgrade == ""
+        && !(App.recap-open && App.recap-text != "") && !RecapChoice.notice
         && !Prompt.open && Listening.page == "";
     // By itself it comes up over the plain window only: not with a menu, the search's list,
     // Connect, its offer or the Jam panel open, nor in a drag, nor while a text field has the

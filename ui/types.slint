@@ -273,9 +273,6 @@ export global App {
     callback recap-hidden();
     // It is on screen again: a press counts from here (C53).
     callback recap-shown();
-    in property <string> requests-upgrade;
-    in property <string> requests-upgrade-title;
-    callback requests-upgrade-seen();
     // The music server refused the music sign-in (src/subsonic.rs): the component asks the
     // Nexus server for the current one.
     callback music-login-refused();

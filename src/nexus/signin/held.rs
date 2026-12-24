@@ -141,11 +141,10 @@ mod tests {
         let (jam, linked, menu, pane) = (ui.global::<ui::Jam>(), ui.global::<ui::Linked>(), ui.global::<ui::Menu>(), ui.global::<ui::Listening>());
         jam.set_offered(true);
         app.set_recap_text("What is recorded.".into());
-        let before_it: [(&str, &dyn Fn(bool)); 6] = [
+        let before_it: [(&str, &dyn Fn(bool)); 5] = [
             ("the sign-in", &|on| app.set_show_sign_in(on)),
             ("what the server records", &|on| app.set_nexus_notice(if on { "It records." } else { "" }.into())),
             ("the recap notice", &|on| app.set_recap_open(on)),
-            ("the requests notice", &|on| app.set_requests_upgrade(if on { "Changed." } else { "" }.into())),
             ("a prompt", &|on| prompt.set_open(on)),
             ("a sheet of Settings", &|on| pane.set_page(if on { "recording" } else { "" }.into())),
         ];

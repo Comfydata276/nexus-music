@@ -2925,7 +2925,7 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
 
-        let other = dir.join("config/downloads-cancelled-other.json");
+        let other = crate::config::Paths::in_dir(&dir).settings.with_file_name("downloads-cancelled-other.json");
         fs::write(&other, br#"["new"]"#).unwrap();
         let ctl = waiting_playlist(&dir, &address, &[]);
         ctl.ask_waiting();

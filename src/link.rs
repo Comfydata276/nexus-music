@@ -3215,7 +3215,7 @@ mod tests {
         ui.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
         ui.show().unwrap();
         ui.global::<ui::App>().set_signed_in(true);
-        let mut ctl = Controller::assemble(ui, paths, None);
+        let mut ctl = Controller::assemble(ui, paths);
         ctl.link.device = Some(LinkDevice::new(LiveDevice::one_host(Here::Pc, 1)));
         let ctl = Rc::new(ctl);
         run(&ctl);
@@ -4873,7 +4873,7 @@ mod tests {
         let ui = ui::MainWindow::new().unwrap();
         ui.show().unwrap();
         ui.global::<ui::App>().set_signed_in(true);
-        let mut ctl = Controller::assemble(ui, config::Paths::in_dir(&dir), None);
+        let mut ctl = Controller::assemble(ui, config::Paths::in_dir(&dir));
         ctl.link.device = Some(LinkDevice::new(LiveDevice::one_host(Here::Pc, 1)));
         let ctl = Rc::new(ctl);
         ctl.install_test_window();

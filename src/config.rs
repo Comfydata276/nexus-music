@@ -9,6 +9,24 @@ use crate::subsonic::Song;
 
 mod device_name;
 pub(crate) use device_name::device_name;
+#[cfg(test)]
+mod fresh_start;
+
+/// The folder everything of 1.x is in, inside each of the three the system gives the app
+/// (settings, cache, data). **What lies beside it is 0.x's, and 1.x never reads, changes or
+/// deletes any of it**, so that going back is only installing 0.x again. [`Paths::own`] is the
+/// one place that asks the system for the folders; everything else goes by `Paths`.
+pub const OWN: &str = "v1";
+
+/// The folder made inside one a person chooses, for the same reason: the one they choose may be
+/// where 0.x kept its downloads or its songs, and both are cleaned by file name.
+pub const INSIDE: &str = "Nexus Music 1";
+
+/// Where the app keeps things when `chosen` is the folder chosen for them. (The folder it made,
+/// or one in it, chosen again, is taken as it is.)
+pub fn inside(chosen: &Path) -> PathBuf {
+    if chosen.components().any(|part| part.as_os_str() == INSIDE) { chosen.to_path_buf() } else { chosen.join(INSIDE) }
+}
 
 #[derive(Clone)]
 pub struct Paths {
@@ -35,17 +53,10 @@ pub struct Paths {
     pub downloads: PathBuf,
     /// When songs were added to playlists, as far as this app has seen.
     pub added: PathBuf,
-    /// The retired direct batch, used only during upgrade.
-    pub asking: PathBuf,
     /// Artists worth a look, as last worked out (see `discover`).
     pub discover: PathBuf,
-    /// Where version 0.22 kept lyrics it fetched itself. Lyrics now come from the server
-    /// alone, and this is cleared away at startup.
-    pub old_lyrics: PathBuf,
     /// Every play and when it happened (see `plays`).
     pub plays: PathBuf,
-    #[cfg(not(windows))]
-    secret: PathBuf,
 }
 
 impl Paths {
@@ -67,25 +78,31 @@ impl Paths {
             ),
             None => (config, cache, data),
         };
-        let paths = Paths::at(&config, &cache, &data);
-        for dir in [&config, &paths.covers, &paths.pages, &paths.buffers, &paths.songs] {
+        let paths = Paths::own(&config, &cache, &data);
+        let config = paths.settings.parent().unwrap_or(&config);
+        for dir in [config, &paths.covers, &paths.pages, &paths.buffers, &paths.songs] {
             let _ = fs::create_dir_all(dir);
         }
         paths
     }
 
+    /// 1.x's own files under the three folders the system gives the app ([`OWN`]).
+    fn own(config: &Path, cache: &Path, data: &Path) -> Paths {
+        Paths::at(&config.join(OWN), &cache.join(OWN), &data.join(OWN))
+    }
+
     /// The files of a profile in `dir`, its folders made (for the tests).
     #[cfg(test)]
     pub fn in_dir(dir: &Path) -> Paths {
-        let paths = Paths::at(&dir.join("config"), &dir.join("cache"), &dir.join("data"));
-        let _ = fs::create_dir_all(dir.join("config"));
+        let paths = Paths::own(&dir.join("config"), &dir.join("cache"), &dir.join("data"));
+        let _ = fs::create_dir_all(paths.settings.parent().unwrap());
         paths
     }
 
     /// Where a credential named `name` is kept off Windows: a file beside the settings.
     #[cfg(not(windows))]
     pub fn secret_file(&self, name: &str) -> PathBuf {
-        self.secret.with_file_name(name)
+        self.settings.with_file_name(name)
     }
 
     /// Where each file goes, in these three folders (see `docs/FILES.md`).
@@ -100,17 +117,13 @@ impl Paths {
             history: config.join("history.json"),
             pending: config.join("pending.json"),
             added: config.join("playlist-added.json"),
-            asking: config.join("asking.json"),
             discover: cache.join("discover.json"),
             covers: cache.join("covers"),
             pages: cache.join("pages"),
             buffers: cache.join("buffers"),
             songs: cache.join("songs"),
             downloads: data.join("downloads"),
-            old_lyrics: data.join("lyrics"),
             plays: config.join("plays.json"),
-            #[cfg(not(windows))]
-            secret: config.join("credential"),
         }
     }
 }
@@ -1148,9 +1161,6 @@ fn sync_folder(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-const KEYRING_SERVICE: &str = "Nexus Music";
-
 /// The sign-in to the music server this device was handed by the Nexus server (design 9.4):
 /// the server's address, the name of the person's user there, and a salt and token made for
 /// this device, with the number of the login they were made from. Never a password.
@@ -1273,17 +1283,6 @@ pub fn person_folder(backend: &str, account: u64) -> String {
     use sha2::{Digest, Sha256};
     let hash: String = Sha256::digest(format!("{backend}\n{account}").as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
     format!("nexus-{account}-{hash}")
-}
-
-/// Delete the retired request credential by target name without opening it.
-#[cfg(windows)]
-pub fn forget_request_credential(name: &str) -> std::io::Result<()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}"))
-        .map_err(|_| std::io::Error::other("Could not open request credential slot"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err(std::io::Error::other("Could not delete request credential slot")),
-    }
 }
 
 /// Total size of the files directly inside the folder, in bytes.
@@ -1787,6 +1786,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The fresh start, its one place: the three folders the system gives are asked for once in
+    /// the whole app, and everything the app names is in the `v1` of one of them.
+    #[test]
+    fn everything_of_1x_is_in_folders_of_its_own() {
+        let home = Path::new("home");
+        let paths = Paths::own(&home.join("config"), &home.join("cache"), &home.join("data"));
+        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, discover, plays } = &paths;
+        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, discover, plays] {
+            let own = ["config", "cache", "data"].iter().any(|dir| path.starts_with(home.join(dir).join(OWN)));
+            assert!(own, "{} is not 1.x's own", path.display());
+        }
+        #[cfg(not(windows))]
+        assert!(paths.secret_file("secret-x").starts_with(home.join("config").join(OWN)));
+        fn asks(dir: &Path, found: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    asks(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    let word = concat!("directories::", "ProjectDirs");
+                    found.extend(text.matches(word).map(|_| path.file_name().unwrap().to_string_lossy().into_owned()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        asks(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert_eq!(found, ["config.rs"], "another place asks the system for the app's folders");
+    }
+
+    /// A folder a person chooses may be the one 0.x used: 1.x keeps to one of its own in it.
+    #[test]
+    fn a_chosen_folder_gets_one_of_1x_inside() {
+        let chosen = Path::new("music").join("kept");
+        assert_eq!(inside(&chosen), chosen.join(INSIDE));
+        assert_eq!(inside(&chosen.join(INSIDE)), chosen.join(INSIDE), "chosen again");
+        assert_eq!(inside(&chosen.join(INSIDE).join("nexus-7-ab")), chosen.join(INSIDE).join("nexus-7-ab"), "the one Settings shows");
+    }
+
     #[test]
     fn every_file_the_app_keeps_is_in_the_table_of_them() {
         let paths = Paths::at(Path::new("config"), Path::new("cache"), Path::new("data"));
@@ -1832,18 +1870,14 @@ mod tests {
             songs,
             downloads,
             added,
-            asking,
             discover,
-            old_lyrics,
             plays,
-            #[cfg(not(windows))]
-            secret,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &asking, &discover, &plays].map(|path| name(path)));
-        named.extend([&exports, &covers, &buffers, &songs, &downloads, &old_lyrics].map(|path| folder(path)));
+        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &discover, &plays].map(|path| name(path)));
+        named.extend([&exports, &covers, &buffers, &songs, &downloads].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]
-        named.extend([name(&secret), "secret-<name>".into()]);
+        named.push("secret-<name>".into());
         for named in named {
             assert!(table.contains(&named), "docs/FILES.md doesn't say how {named} is kept");
         }

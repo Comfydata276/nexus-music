@@ -105,10 +105,9 @@ fn main() -> Result<(), slint::PlatformError> {
         nexus::trace(format_args!("one-host linking: on"));
     }
     let paths = config::Paths::new();
-    let requests_upgrade = requests::upgrade::run(&paths);
     apply_interface_size(&paths);
     let window = ui::MainWindow::new()?;
-    let controller = controller::Controller::install(window, paths, requests_upgrade);
+    let controller = controller::Controller::install(window, paths);
     diagnostics::install(&controller);
     journal::install(controller.paths.crash_log.with_file_name("listening-journal"));
     #[cfg(debug_assertions)]

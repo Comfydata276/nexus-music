@@ -128,8 +128,8 @@ fn the_notice_is_up_while_core_wants_it() {
     assert!(!ui.get_recap_choice_drawn());
 }
 
-/// It takes the old notice's turn: what the Nexus server records, the requests notice, a
-/// prompt and the password's sheet come before it, and it is there again after each.
+/// It takes the old notice's turn: what the Nexus server records, a prompt
+/// and the password's sheet come before it, and it is there again after each.
 #[test]
 fn the_notice_waits_for_what_comes_before_it() {
     let _loop = crate::controller::test_loop::take();
@@ -137,12 +137,11 @@ fn the_notice_waits_for_what_comes_before_it() {
     let ui = window.ui();
     let (app, prompt, pane) = (ui.global::<ui::App>(), ui.global::<ui::Prompt>(), ui.global::<ui::Listening>());
     window.put(Some(&view(Some(Recording::NotTold))));
-    let before_it: [(&str, &dyn Fn(bool)); 5] = [
+    let before_it: [(&str, &dyn Fn(bool)); 4] = [
         // R-A2W should-know 4: a kept session while the sign-in form is up (another backend
         // answered at the address): the form, never the notice over it.
         ("the sign-in form", &|on| app.set_show_sign_in(on)),
         ("what the server records", &|on| app.set_nexus_notice(if on { "It records." } else { "" }.into())),
-        ("requests changed", &|on| app.set_requests_upgrade(if on { "Changed." } else { "" }.into())),
         ("a prompt", &|on| prompt.set_open(on)),
         ("the password", &|on| pane.set_page(if on { "delete" } else { "" }.into())),
     ];

@@ -129,7 +129,7 @@ fn the_hook_writes_no_panic_payload_even_to_the_crash_log() -> std::io::Result<(
         .output()?;
     assert!(child.status.success(), "hook child exited {}", child.status);
     assert!(!String::from_utf8_lossy(&child.stderr).contains("Paper Satellites"));
-    let log = dir.0.join("data/crash.log");
+    let log = dir.0.join("data/v1/crash.log");
     let line = fs::read_to_string(&log)?;
     assert_eq!(line.lines().count(), 1);
     let (at, words) = line.trim_end_matches('\n').split_once('\t').unwrap();
@@ -193,7 +193,7 @@ fn a_panic_outside_the_apps_files_is_placed_by_crate_version_path_and_line() -> 
         .env("NEXUS_MUSIC_HOME", &dir.0)
         .output()?;
     assert!(child.status.success(), "hook child exited {}", child.status);
-    let log = dir.0.join("data/crash.log");
+    let log = dir.0.join("data/v1/crash.log");
     let crash = fs::read_to_string(&log)?;
     let (_, fault) = crash.trim_end().split_once('\t').unwrap();
     assert!(fault.starts_with("Fault in app: assertion failed at other:"), "{fault}");

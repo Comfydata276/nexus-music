@@ -853,13 +853,11 @@ mod tests {
             ("audio/exclusive.rs", include_str!("../audio/exclusive.rs")),
         ];
         // The controller's seams to it, each of which returns at once and waits for nothing
-        // (W7b): the legacy passwords' removal (on a thread of its own), a trace line, the
-        // machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
+        // (W7b): a trace line, the machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
         // server told (C32: one step of the machine, as a refusal is; nothing waits on it), and
         // whether the folder had before the backend went to an account (C61 F1: a read of the
         // decision, kept or this run's), and a music notice owed at the window's show (C80b).
         let seams = [
-            "crate::nexus::vault::forget_legacy_passwords",
             "crate::nexus::trace",
             "crate::nexus::quitting",
             "crate::nexus::music_refused",

@@ -69,7 +69,6 @@ impl Over {
             }
         };
         app.on_notice_seen(said("nexus ok", |ui| ui.global::<ui::App>().set_nexus_notice("".into())));
-        app.on_requests_upgrade_seen(said("requests ok", |ui| ui.global::<ui::App>().set_requests_upgrade("".into())));
         app.on_recap_accept(said("accept", |ui| ui.global::<ui::App>().set_recap_open(false)));
         app.on_recap_later(said("later", |ui| ui.global::<ui::App>().set_recap_open(false)));
         ui.global::<ui::Listening>().on_dismiss(said("done", |ui| ui.global::<ui::Listening>().set_page("".into())));
@@ -172,20 +171,11 @@ struct Notice {
     escape: &'static [&'static str],
 }
 
-const NOTICES: [Notice; 6] = [
+const NOTICES: [Notice; 5] = [
     Notice {
         name: "what the server records",
         open: |ui| ui.global::<ui::App>().set_nexus_notice("It records what you play.".into()),
         buttons: &["nexus ok"],
-        escape: &[],
-    },
-    Notice {
-        name: "requests changed",
-        open: |ui| {
-            ui.global::<ui::App>().set_requests_upgrade_title("Requests has changed".into());
-            ui.global::<ui::App>().set_requests_upgrade("It is asked for elsewhere now.".into());
-        },
-        buttons: &["requests ok"],
         escape: &[],
     },
     Notice {
@@ -360,16 +350,16 @@ fn a_page_that_comes_behind_a_notice_does_not_take_the_keyboard() {
 fn the_next_notice_is_not_answered_by_the_key_that_answered_the_last() {
     let _loop = crate::controller::test_loop::take();
     let over = Over::new("nexus-over-next", SIZES[1]);
-    for open in NOTICES.iter().take(3).map(|notice| notice.open) { open(&over.shown.ctl.ui); }
+    for open in NOTICES.iter().take(2).map(|notice| notice.open) { open(&over.shown.ctl.ui); }
     over.shown.settle();
-    for answer in ["requests ok", "nexus ok", "later"] {
+    for answer in ["nexus ok", "later"] {
         over.key(Key::Return);
         assert!(over.answered().is_empty());
         over.key(Key::Tab);
         over.key(Key::Return);
         assert_eq!(over.answered(), [answer]);
     }
-    over.nothing_behind("three in a row");
+    over.nothing_behind("two in a row");
 }
 
 /// A prompt that comes while a notice is up is first, and the notice is there after it, each
@@ -567,13 +557,12 @@ fn the_recap_notice_is_on_screen_only_when_nothing_is_before_it() {
     app.set_recap_open(true);
     over.shown.settle();
     assert!(!ui.get_recap_drawn() && told.take().is_empty(), "there are no words to show yet");
-    (NOTICES[2].open)(ui);
+    (NOTICES[1].open)(ui);
     over.shown.settle();
     assert!(ui.get_recap_drawn());
     assert_eq!(told.take(), ["shown"]);
-    let before_it: [(&str, &dyn Fn(bool)); 4] = [
+    let before_it: [(&str, &dyn Fn(bool)); 3] = [
         ("what the server records", &|on| app.set_nexus_notice(if on { "It records." } else { "" }.into())),
-        ("requests changed", &|on| app.set_requests_upgrade(if on { "Changed." } else { "" }.into())),
         ("a prompt", &|on| prompt.set_open(on)),
         ("the password", &|on| pane.set_page(if on { "delete" } else { "" }.into())),
     ];
@@ -627,7 +616,7 @@ fn a_notice_follows_the_size_of_the_window() {
         over.shown.ctl.ui.window().take_snapshot().unwrap().as_bytes().to_vec()
     };
     for (first, then) in [(SIZES[0], SIZES[1]), (SIZES[1], SIZES[0])] {
-        for notice in [&NOTICES[0], &NOTICES[2], &NOTICES[3]] {
+        for notice in [&NOTICES[0], &NOTICES[1], &NOTICES[2]] {
             let over = Over::new("nexus-over-size", then);
             (notice.open)(&over.shown.ctl.ui);
             let right = picture(&over);
@@ -726,51 +715,16 @@ fn a_notice_is_answered_with_the_pointer_resting_on_a_button() {
     }
 }
 
-/// OK on "Earlier requests on this PC" puts it away for this run also when that cannot be
-/// written down (a full disk), and then it is there again at the next start.
-#[test]
-fn a_notice_goes_when_its_ok_cannot_be_written() {
-    let _loop = crate::controller::test_loop::take();
-    let over = Over::new("nexus-over-unwritten", SIZES[0]);
-    let ctl = over.shown.ctl.clone();
-    let window = Rc::downgrade(&ctl);
-    over.app().on_requests_upgrade_seen(move || window.upgrade().unwrap().requests_upgrade_seen());
-    let folder = ctl.paths.settings.parent().unwrap().to_path_buf();
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(&ctl.paths.asking, br#"{"wants":[{"album":"Glass Orchard","state":"Waiting"}]}"#).unwrap();
-    let start = || crate::requests::upgrade::run(&ctl.paths).unwrap();
-    let words = start().unwrap();
-    // A file where its folder should be: nothing can be written in it.
-    let aside = folder.with_extension("aside");
-    for writable in [false, true] {
-        if !writable {
-            std::fs::rename(&folder, &aside).unwrap();
-            std::fs::write(&folder, b"").unwrap();
-        }
-        over.app().set_requests_upgrade(words.as_str().into());
-        over.shown.settle();
-        over.key(Key::Tab);
-        over.key(Key::Return);
-        if !writable {
-            std::fs::remove_file(&folder).unwrap();
-            std::fs::rename(&aside, &folder).unwrap();
-        }
-        assert_eq!(over.app().get_requests_upgrade(), "", "still over the window, writable {writable}");
-        assert_eq!(start().is_some(), !writable, "at the next start, writable {writable}");
-    }
-}
-
 /// C102 item 7: a notice longer than the window has room for scrolls by the keys (the arrows,
 /// Page Up and Down, Home and End), wherever the keyboard is in it, so that it can be read to
-/// its end and answered by the keyboard alone. (The list an app update dropped is one: it has a
-/// line for each.) On 1e4c3e53 only the wheel and the bar moved it.
+/// its end and answered by the keyboard alone. On 1e4c3e53 only the wheel and the bar moved it.
 #[test]
 fn a_long_notice_scrolls_by_the_keys() {
     let _loop = crate::controller::test_loop::take();
     for size in SIZES {
         let over = Over::new("nexus-over-long", size);
-        let lines: Vec<String> = (1..=150).map(|n| format!("Line {n} of the import list that was dropped.")).collect();
-        over.app().set_requests_upgrade(lines.join("\n").into());
+        let lines: Vec<String> = (1..=150).map(|n| format!("Line {n} of what the server records.")).collect();
+        over.app().set_nexus_notice(lines.join("\n").into());
         let picture = || {
             over.shown.settle();
             over.shown.ctl.ui.window().take_snapshot().unwrap().as_bytes().to_vec()
@@ -801,7 +755,7 @@ fn a_long_notice_scrolls_by_the_keys() {
         assert!(picture() != focused, "{size:?}: End from the button");
         over.shown.picture(&format!("over-long-end-{}", size.0));
         over.key(Key::Return);
-        assert_eq!(over.answered(), ["requests ok"], "{size:?}");
+        assert_eq!(over.answered(), ["nexus ok"], "{size:?}");
         over.nothing_behind(&format!("{size:?}"));
     }
 }

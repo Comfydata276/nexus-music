@@ -7,8 +7,9 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE}
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, SetForegroundWindow};
 
-/// A named event that the first copy creates and later copies find.
-const NAME: &str = "Local\\NexusMusic.Running";
+/// A named event that the first copy creates and later copies find. 1.x's own: a 0.x that is
+/// running is another app, and is neither asked for its window nor taken for this one.
+const NAME: &str = "Local\\NexusMusic1.Running";
 
 struct Signal(HANDLE);
 // The handle is only ever waited on, from the one thread it is moved to.

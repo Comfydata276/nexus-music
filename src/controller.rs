@@ -834,36 +834,20 @@ fn note_search_results(ticket: Option<crate::journal::SearchTicket>, page: &Page
 }
 
 impl Controller {
-    pub fn install(ui: ui::MainWindow, paths: Paths, requests_upgrade: std::io::Result<Option<String>>) -> Rc<Controller> {
-        let (upgrade_notice, upgrade_note) = match requests_upgrade {
-            Ok(notice) => (notice, None),
-            Err(_) => (None, Some(crate::requests::wire::APP_REMOVAL_RETRY.to_owned())),
-        };
-        let ctl = Rc::new(Self::assemble(ui, paths, upgrade_note));
+    pub fn install(ui: ui::MainWindow, paths: Paths) -> Rc<Controller> {
+        let ctl = Rc::new(Self::assemble(ui, paths));
         crate::discover::set_place(ctl.paths.discover.clone());
-        // Lyrics the app once fetched for itself; the server provides them now.
-        let _ = std::fs::remove_dir_all(&ctl.paths.old_lyrics);
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(ctl.clone()));
         ctl.wire();
         ctl.start();
         ctl.say_startup_notes();
-        if let Some(notice) = upgrade_notice {
-            ctl.ui.global::<ui::App>().set_requests_upgrade(notice.into());
-        }
         ctl
     }
 
-    /// OK on it. Where that can't be written down (a full disk), it is there again at the next
-    /// start; it never stays over the window.
-    pub(crate) fn requests_upgrade_seen(&self) {
-        let _ = crate::requests::upgrade::acknowledge(&self.paths);
-        self.ui.global::<ui::App>().set_requests_upgrade("".into());
-    }
-
-    pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths, upgrade_note: Option<String>) -> Self {
+    pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths) -> Self {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
-        let (settings, settings_note) = Settings::load_checked(&paths.settings);
+        let (settings, startup_note) = Settings::load_checked(&paths.settings);
         crate::requests::set_singles(settings.request_singles);
         // What writes killed part-way left beside the app's files: cleared now, once, before
         // anything is written (`config::clear_leftovers`). An account's own are cleared when
@@ -876,7 +860,6 @@ impl Controller {
                 config::clear_data_leftovers(dir);
             }
         }
-        let startup_note = upgrade_note.or(settings_note);
         let settings_songs_dir = settings.songs_dir.clone();
         crate::mixes::set_rules(settings.rule_mixes.clone());
         crate::audio::source::clean_stale(&paths.buffers);
@@ -1097,7 +1080,7 @@ impl Controller {
     #[cfg(test)]
     pub(crate) fn test_window(paths: Paths) -> Rc<Self> {
         let ui = ui::MainWindow::new().unwrap();
-        let ctl = Rc::new(Self::assemble(ui, paths, None));
+        let ctl = Rc::new(Self::assemble(ui, paths));
         ctl.folder.replace("recap-fixture".into());
         CONTROLLER.with(|slot| slot.replace(Some(ctl.clone())));
         ctl
@@ -1530,16 +1513,6 @@ impl Controller {
             }
         });
 
-        // Every music-server password that versions before this one kept is removed, unread,
-        // whichever music server and user it was for (and one a failed delete left last
-        // time): off the window's thread.
-        let paths = self.paths.clone();
-        let _ = std::thread::Builder::new().name("legacy-passwords".into()).spawn(move || {
-            let (gone, left) = crate::nexus::vault::forget_legacy_passwords(&paths);
-            if gone + left > 0 {
-                crate::nexus::trace(format_args!("legacy passwords removed {gone}, left {left}"));
-            }
-        });
         // Coming back signed in is the Nexus server's component's: it starts the shared
         // library's machine from what is kept the moment the window exists, and the player is
         // handed a music login only by it (`signed_in_with`), never read here.
@@ -5994,8 +5967,6 @@ impl Controller {
             });
         });
         settings.on_check_requests_source(crate::requests::refresh);
-        self.ui.global::<ui::App>().on_requests_upgrade_seen(|| { with(|ctl| ctl.requests_upgrade_seen()); });
-        self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
         view.on_toggle_server_batch(|| {
             with(|ctl| {
                 let view = ctl.ui.global::<ui::View>();
@@ -6706,7 +6677,7 @@ mod person_waiting_tests {
     }
 
     /// C53 (S2): whenever the recap dialog stops being on screen (closed, replaced by the
-    /// Nexus notice, covered by the requests notice or a prompt), core is told, so a held
+    /// Nexus notice, covered by a prompt), core is told, so a held
     /// Accept is never sent for a dialog the person cannot see.
     #[test]
     fn the_recap_notice_tells_core_when_it_is_not_on_screen() {

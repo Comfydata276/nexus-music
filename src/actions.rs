@@ -1331,7 +1331,7 @@ impl Controller {
         }
         #[cfg(windows)]
         match crate::picker::pick_folder(&self.ui, "Choose a folder for downloads") {
-            Some(Some(folder)) => return self.move_downloads(folder),
+            Some(Some(folder)) => return self.move_downloads(self.place_in(folder)),
             Some(None) => return,
             None => {}
         }
@@ -1340,11 +1340,19 @@ impl Controller {
         self.open_prompt("Downloads folder", "Type the folder to keep downloads in.", "Move downloads", Some(""), false);
     }
 
+    /// The folder used when a person chooses `chosen`: one of 1.x's own inside it
+    /// (`config::inside`), for 0.x may have kept its things there. The app's own folders, chosen
+    /// by name, are what they are.
+    pub(crate) fn place_in(&self, chosen: std::path::PathBuf) -> std::path::PathBuf {
+        let own = [&self.paths.downloads, &self.paths.songs].iter().any(|own| chosen.starts_with(own));
+        if own { chosen } else { crate::config::inside(&chosen) }
+    }
+
     /// Asks which folder songs should be kept in as they play.
     pub fn change_songs_folder(self: &Rc<Self>) {
         #[cfg(windows)]
         match crate::picker::pick_folder(&self.ui, "Choose a folder for kept songs") {
-            Some(Some(folder)) => return self.set_songs_folder(Some(folder)),
+            Some(Some(folder)) => return self.set_songs_folder(Some(self.place_in(folder))),
             Some(None) => return,
             None => {}
         }
@@ -1425,12 +1433,12 @@ impl Controller {
             PromptAction::RuleText { rule, field } => self.set_rule_text(rule, field, &name),
             PromptAction::SongsFolder => {
                 if !name.is_empty() {
-                    self.set_songs_folder(Some(std::path::PathBuf::from(name.trim_matches('"'))));
+                    self.set_songs_folder(Some(self.place_in(name.trim_matches('"').into())));
                 }
             }
             PromptAction::DownloadsFolder => {
                 if !name.is_empty() {
-                    self.move_downloads(std::path::PathBuf::from(name.trim_matches('"')));
+                    self.move_downloads(self.place_in(name.trim_matches('"').into()));
                 }
             }
             PromptAction::CreatePlaylist(songs) => {
