@@ -4536,7 +4536,7 @@ fn a_requests_call_is_sent_and_its_answer_read() {
     let send = |rig: &mut Rig, number| feature_post(rig, number, scope, wants::PATH, &body);
     rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, "asks"]));
     let out = send(&mut rig, 1);
-    assert_eq!(app_result(&out, 1), Some(AppResult::Checked), "it is on its way");
+    assert_eq!(app_result(&out, 1), None, "on its way, and nothing to say of it yet");
     let ask = only_ask(&out);
     assert!(ask.url.ends_with("/nexus/api/asks"));
     assert_eq!((ask.within_ms, ask.max_body), (REQUESTS_WITHIN_MS, crate::nexus::wire::BODY_MAX_BYTES));

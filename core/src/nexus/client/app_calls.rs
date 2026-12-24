@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::nexus::lyrics;
-use crate::nexus::{account::ReplyResult, jam::history::past, line::{Kind, SharingPost}, queue, record, requests, write};
+use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, queue, record, requests, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -93,6 +93,7 @@ pub(super) enum Endpoint {
     Grant,
     Delete,
     Requests,
+    Asks,
     PastJams,
     PastJam,
     DeletePastJam,
@@ -109,6 +110,7 @@ impl Endpoint {
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
+            asks::PATH => Self::Asks,
             past::LIST_PATH => Self::PastJams,
             past::ONE_PATH => Self::PastJam,
             past::DELETE_PATH => Self::DeletePastJam,
@@ -129,6 +131,7 @@ impl Endpoint {
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
+            Self::Asks => asks::PATH,
             Self::PastJams => past::LIST_PATH,
             Self::PastJam => past::ONE_PATH,
             Self::DeletePastJam => past::DELETE_PATH,
@@ -146,6 +149,7 @@ impl Endpoint {
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
             Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
             Self::Requests => (REQUESTS_WITHIN_MS, requests::LIST_REPLY_MAX_BYTES),
+            Self::Asks => (REQUESTS_WITHIN_MS, asks::Answer::MAX_DONE_BYTES),
             Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::RecordWrite) => (CALL_WITHIN_MS, record::WriteAnswer::MAX_DONE_BYTES),
             Self::Sharing(SharingPost::QueueSave) => (CALL_WITHIN_MS, queue::SaveAnswer::MAX_DONE_BYTES),
@@ -177,6 +181,7 @@ impl Endpoint {
             Self::PastJam => account::read::<past::One>(bytes)?.head,
             Self::DeletePastJam => account::read::<past::Delete>(bytes)?.head,
             Self::Requests => requests::read_call(bytes).map_err(account::BadMessage::from)?.head,
+            Self::Asks => asks::read_call(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Record)) => account::read::<record::ReadRequest>(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Queue)) => account::read::<queue::ReadRequest>(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Recent)) => account::read::<record::RecentRequest>(bytes)?.head,
@@ -209,6 +214,7 @@ impl Endpoint {
             Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
             Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
             Self::Requests => app_answer(requests::read_reply(status, body).map_err(account::BadMessage::from), scope, |_| None),
+            Self::Asks => app_answer(asks::read_reply(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Record)) => app_answer(account::read_reply::<record::Page>(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Queue)) => app_answer(account::read_reply::<queue::ReadAnswer>(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Recent)) => app_answer(account::read_reply::<record::RecentPage>(status, body), scope, |_| None),
@@ -316,6 +322,15 @@ impl Client {
         )
     }
 
+    /// Whether the current, verified server can be asked for music ([`asks`]). Whether this
+    /// person may ask is in its answer to `status`.
+    pub fn asks_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
+        self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.asks_hello.iter().any(|(origin, backend)| *origin == saved.nexus && *backend == session.scope.backend)
+        )
+    }
+
     /// The current online session has a confirmed origin offering lyric search.
     /// Never ask for a hello just to service an optional typeahead lookup.
     pub fn lyrics_search_supported(&self) -> bool {
@@ -338,6 +353,10 @@ impl Client {
         if hello.does(events::stats::CAPABILITY) {
             self.overview_hello.push((origin.to_owned(), hello.id));
         }
+        self.asks_hello.retain(|(at, _)| at != origin);
+        if hello.does(asks::CAPABILITY) {
+            self.asks_hello.push((origin.to_owned(), hello.id));
+        }
         self.lookback_hello.retain(|(at, _)| at != origin);
         if hello.does(events::lookback::CAPABILITY) {
             self.lookback_hello.push((origin.to_owned(), hello.id));
@@ -352,6 +371,9 @@ impl Client {
         }
         let Some(saved) = self.live.as_ref().and_then(|live| live.saved.as_ref()) else { return AppResult::Stopped };
         if matches!(endpoint, Endpoint::Lyrics) && !self.lyrics_search_supported() {
+            return AppResult::NotAvailable;
+        }
+        if matches!(endpoint, Endpoint::Asks) && now.verified && !self.asks_supported() {
             return AppResult::NotAvailable;
         }
         if endpoint.sharing() {

@@ -225,7 +225,8 @@ fn ask(to: line::PlaceId, n: u8) -> ToPeer {
     ToPeer { to, nonce: Nonce::from_bytes([n; 16]), ..ask }
 }
 
-/// The hello of the released server of 0.41.28, as it sends it, frozen here.
+/// The hello of the released server of 0.41.28 as it sent it, but for `speaks`: with the `[1,1]`
+/// it said, a 1.x app is told that the server is too old, and this is about Jams.
 const RELEASED: &str = r#"{"has":["accounts","stats_overview","recording_notice_2","recording_notice_3","recap_events_v1","recording_notice_4","live"],"id":"08080808080808080808080808080808","nexus":"0.41.28","speaks":[2,2]}"#;
 
 /// With a server that knows nothing of Jams the app has none: not offered, not asked for, no
