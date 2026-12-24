@@ -1,67 +1,133 @@
 //! The same file under a new id. The music server names a song by its tags until it has matched it
-//! to MusicBrainz, and by its album's number while another album has the song too; when that
-//! changes, the song gets another id and the old one is gone. A download is kept by the id: with
-//! this it is given the new one, and is not fetched again.
+//! to MusicBrainz. Of a recording that is on several albums, the lowest-numbered one whose file is
+//! there has the plain `song:` id and the others one with their album's number: when that album
+//! goes, or its disk is away for a day, **the plain id passes to another album's file**. A download
+//! is kept by the id: with this it is given the one that its file has now, and is not fetched again.
 //!
-//! **Never across different files** (the contract, 1.2). The copies of a recording on two albums
-//! are two files. And it is asked only once the old id is gone: while the library has both, they
-//! are two songs, even if their files are alike.
-use std::collections::HashMap;
+//! So that an id is still in the library says nothing by itself: the question is always whether it
+//! is there **for this file**.
+//!
+//! **Never across different files** (the contract, 1.2.1). The copies of a recording on two albums
+//! are two files. When in doubt nothing is given, and the song is fetched again: that is always
+//! right, and a wrong song under a name would stay.
+use std::collections::{HashMap, HashSet};
 
 use crate::holdings::plain;
 use crate::ids;
 use crate::model::Song;
 
-/// Whether both are the same file at the music server, as far as its answers can tell: as many
-/// bytes, of one kind, and either the same recording or of the same name in the same place of an
-/// album. `size` and `suffix` are the server's, also of a download that was converted.
-///
-/// If the file was written again (new tags), it mostly has another size. Then this says no, and
-/// the song is fetched.
-fn same_file(a: &Song, b: &Song) -> bool {
-    let place = |song: &Song| (song.disc_number.max(1), song.track);
-    let named_alike = || !a.title.is_empty() && place(a) == place(b) && plain(&a.title) == plain(&b.title);
-    a.size > 0 && a.size == b.size && !a.suffix.is_empty() && a.suffix.eq_ignore_ascii_case(&b.suffix) && (ids::same(&a.id, &b.id) || named_alike())
+/// As many bytes, and of one kind. `size` and `suffix` are the server's, also of a download that
+/// was converted. With no size nobody can tell.
+fn as_large(a: &Song, b: &Song) -> bool {
+    a.size > 0 && a.size == b.size && !a.suffix.is_empty() && a.suffix.eq_ignore_ascii_case(&b.suffix)
 }
 
-/// The downloads that have a new id, as (the old id, the song as the library has it now): asked
-/// each time the app has a new and whole copy of the library, before anything more is fetched.
+/// Whether both are the same file at the music server, whatever their ids: as large, and either the
+/// same recording or alike in name, place and length. (As large says little of two MP3s of one
+/// rate: that grows by a thousand bytes at a time.)
 ///
-/// `gone`: the downloads whose exact id the library no longer has. `here`: the library's songs that
-/// are not downloaded; those of other sizes than `gone` has can be left out. Where more than one could
-/// be meant, on either side, none is given: that download stays as it is.
-pub fn renamed<'a>(gone: impl IntoIterator<Item = &'a Song>, here: impl IntoIterator<Item = &'a Song>) -> Vec<(&'a str, &'a Song)> {
-    let mut by_size: HashMap<u64, Vec<&'a Song>> = HashMap::new();
-    for song in here {
-        by_size.entry(song.size).or_default().push(song);
+/// If the file was written again (new tags), it mostly has another size. Then this says no.
+fn same_file(a: &Song, b: &Song) -> bool {
+    let alike = |of: fn(&Song) -> &str| { let name = plain(of(a)); !name.is_empty() && name == plain(of(b)) };
+    let place = |song: &Song| (song.disc_number.max(1), song.track);
+    let named_alike = || {
+        a.track > 0 && place(a) == place(b) && a.duration > 0 && a.duration == b.duration
+            && alike(|song| &song.title) && (alike(|song| &song.artist) || alike(|song| &song.album))
+    };
+    as_large(a, b) && (ids::same(&a.id, &b.id) || named_alike())
+}
+
+/// Whether the library still has this download's file under its id. What is not known does not speak
+/// against it.
+fn in_place(had: &Song, now: Option<&Song>) -> bool {
+    let differ = |now: &Song| {
+        had.size > 0 && now.size > 0 && had.size != now.size
+            || !had.suffix.is_empty() && !now.suffix.is_empty() && !had.suffix.eq_ignore_ascii_case(&now.suffix)
+    };
+    now.is_some_and(|now| !differ(now))
+}
+
+/// A download that gets another id.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Renamed<'a> {
+    pub old: &'a str,
+    pub new: &'a str,
+    /// The song as the library has it now, to be kept in the place of the one that was saved. None:
+    /// the library has this file no more, and the id it had is another download's now. It only gives
+    /// that up: keep its song as it was saved, under the id given here.
+    pub song: Option<&'a Song>,
+}
+
+/// The downloads that get another id: asked each time the app has a new, whole and settled copy of
+/// the library, before anything more is fetched. `downloads`: all of them, each as it was saved;
+/// `library`: all of its songs.
+///
+/// **Do all of it in one step**, as one download may get the id that another has until then. No two
+/// ever have the same id afterwards. Where more than one file could be meant, on either side, none
+/// is given: those downloads stay as they are, and so does one whose file was only written again.
+pub fn renamed<'a>(downloads: impl IntoIterator<Item = &'a Song>, library: impl IntoIterator<Item = &'a Song>) -> Vec<Renamed<'a>> {
+    let mut by_id: HashMap<&'a str, &'a Song> = HashMap::new();
+    for song in library {
+        by_id.entry(&song.id).or_insert(song);
     }
-    // By the new id: the download it is, or None where that can't be told.
-    let mut taken: HashMap<&str, Option<(&'a str, &'a Song)>> = HashMap::new();
-    for old in gone {
-        let alike: Vec<&'a Song> = by_size.get(&old.size).into_iter().flatten().copied().filter(|new| same_file(old, new)).collect();
-        for new in &alike {
-            taken.entry(&new.id).and_modify(|other| *other = None).or_insert((alike.len() == 1).then_some((&*old.id, *new)));
+    let now = |had: &Song| by_id.get(had.id.as_str()).copied();
+    let (settled, astray): (Vec<&'a Song>, Vec<&'a Song>) = downloads.into_iter().partition(|had| in_place(had, now(had)));
+    let settled: HashSet<&str> = settled.into_iter().map(|had| had.id.as_str()).collect();
+    let sizes: HashSet<u64> = astray.iter().map(|had| had.size).collect();
+    let mut free: HashMap<u64, Vec<&'a Song>> = HashMap::new();
+    for song in by_id.values().filter(|song| sizes.contains(&song.size) && !settled.contains(song.id.as_str())) {
+        free.entry(song.size).or_default().push(*song);
+    }
+
+    // By the new id: the download whose file it is, or None where that can't be told.
+    let mut taken: HashMap<&'a str, Option<(&'a str, &'a Song)>> = HashMap::new();
+    for had in &astray {
+        let alike: Vec<&'a Song> = free.get(&had.size).into_iter().flatten().copied().filter(|song| same_file(had, song)).collect();
+        for song in &alike {
+            taken.entry(&song.id).and_modify(|other| *other = None).or_insert((alike.len() == 1).then_some((had.id.as_str(), *song)));
         }
     }
-    let mut found: Vec<_> = taken.into_values().flatten().collect();
-    found.sort_unstable_by_key(|(old, _)| *old);
-    found
+    let taken: HashMap<&'a str, (&'a str, &'a Song)> = taken.into_iter().filter_map(|(new, by)| Some((new, by?))).collect();
+    let moved: HashSet<&str> = taken.values().map(|(old, _)| *old).collect();
+
+    let mut all: Vec<Renamed<'a>> = taken.iter().map(|(new, (old, song))| Renamed { old: *old, new: *new, song: Some(*song) }).collect();
+    // One that loses its id and has no other gets the one given up for it: so there are as many ids
+    // as before, and one each.
+    for had in astray.iter().filter(|had| !moved.contains(had.id.as_str()) && taken.contains_key(had.id.as_str())) {
+        let mut left = had.id.as_str();
+        while let Some((old, _)) = taken.get(left) {
+            left = *old;
+        }
+        all.push(Renamed { old: &had.id, new: left, song: None });
+    }
+    all.sort_unstable_by_key(|one| one.old);
+    all
 }
 
 /// A list says this song is wanted, and it is not downloaded: whether to wait with it until the app
-/// has a new copy of the library, as it looks like a download that is about to get this id. (A list
-/// is often newer than the copy.) If it is still so with a copy read since, fetch it.
-pub fn may_be_here<'a>(song: &Song, downloads: impl IntoIterator<Item = &'a Song>, in_library: impl Fn(&str) -> bool) -> bool {
-    !in_library(&song.id) && downloads.into_iter().any(|had| had.id != song.id && same_file(had, song))
+/// has a new copy of the library, as it is the file of a download that is about to get this id.
+/// `library`: the song that the app's copy has under an id. `copy_is_newer`: that copy was read after
+/// the list; then there is nothing to wait for.
+pub fn may_be_here<'a, 'b>(
+    song: &Song, downloads: impl IntoIterator<Item = &'a Song>, library: impl Fn(&str) -> Option<&'b Song>, copy_is_newer: bool,
+) -> bool {
+    let known = || library(&song.id).is_some_and(|known| as_large(known, song));
+    !copy_is_newer && !known() && downloads.into_iter().any(|had| same_file(had, song))
 }
 
-/// The id an album downloaded whole has now, if the library no longer has it: that of the album
-/// that all of its songs are on. `songs`: each as the library has it, by the ids they have now;
-/// None for one it has not, which says nothing. None: it is gone, or was divided.
-pub fn album_now<'a>(songs: impl IntoIterator<Item = Option<&'a Song>>) -> Option<&'a str> {
-    let mut albums = songs.into_iter().flatten().map(|song| song.album_id.as_str());
-    let album = albums.next().filter(|album| !album.is_empty())?;
-    albums.all(|other| other == album).then_some(album)
+/// The id an album downloaded whole has now, if the library no longer has its own. `songs`: all that
+/// the album had, each as it was saved, with what the library has under the id it has after
+/// [`renamed`]. Only a song that is still the same file says anything: more than half of them must be,
+/// and all of those on one album. None: the album is gone, or was divided, and the list stays as it
+/// is. (One song of it that is on a compilation as well never makes it that.)
+pub fn album_now<'a>(songs: impl IntoIterator<Item = (&'a Song, Option<&'a Song>)>) -> Option<&'a str> {
+    let (mut all, mut albums) = (0, Vec::new());
+    for (had, now) in songs {
+        all += 1;
+        albums.extend(now.filter(|now| same_file(had, now)).map(|now| now.album_id.as_str()));
+    }
+    let album = *albums.first().filter(|album| !album.is_empty())?;
+    (albums.len() * 2 > all && albums.iter().all(|other| *other == album)).then_some(album)
 }
 
 #[cfg(test)]
@@ -70,22 +136,49 @@ mod tests {
     use crate::ids::samples::{SONG, SONG_BY_NAME, SONG_COPY};
 
     fn song(id: &str, size: u64, title: &str, track: u32) -> Song {
-        Song { id: id.into(), size, title: title.into(), track, disc_number: 1, suffix: "flac".into(), album_id: "album:a".into(), ..Song::default() }
+        Song {
+            id: id.into(), size, title: title.into(), track, disc_number: 1, duration: 200, suffix: "flac".into(),
+            artist: "The Salt Road".into(), album: "Lanterns".into(), album_id: "album:a".into(), ..Song::default()
+        }
     }
 
-    fn pairs<'a>(gone: &'a [Song], here: &'a [Song]) -> Vec<(&'a str, &'a str)> {
-        renamed(gone, here).into_iter().map(|(old, new)| (old, new.id.as_str())).collect()
+    /// (The old id, the new one, whether it has a song of the library.) What must hold of any answer
+    /// is looked at here.
+    fn pairs(downloads: &[Song], library: &[Song]) -> Vec<(String, String, bool)> {
+        let all = renamed(downloads, library);
+        let after = |had: &Song| all.iter().find(|one| one.old == had.id).map_or(had.id.clone(), |one| one.new.to_owned());
+        let ids: HashSet<String> = downloads.iter().map(after).collect();
+        assert_eq!(ids.len(), downloads.len(), "one id each");
+        assert!(all.iter().all(|one| one.old != one.new && one.song.is_none_or(|song| song.id == one.new)));
+        all.iter().map(|one| (one.old.to_owned(), one.new.to_owned(), one.song.is_some())).collect()
+    }
+
+    fn to(old: &str, new: &str) -> (String, String, bool) {
+        (old.into(), new.into(), true)
+    }
+
+    /// What the downloads are after it, each told by its size.
+    fn after(downloads: &[Song], library: &[Song]) -> Vec<Song> {
+        let all = renamed(downloads, library);
+        downloads.iter().map(|had| match all.iter().find(|one| one.old == had.id) {
+            Some(one) => Song { id: one.new.into(), ..one.song.unwrap_or(had).clone() },
+            None => had.clone(),
+        }).collect()
+    }
+
+    fn ids_and_sizes(songs: &[Song]) -> Vec<(&str, u64)> {
+        songs.iter().map(|song| (song.id.as_str(), song.size)).collect()
     }
 
     #[test]
     fn a_download_gets_the_new_id_of_its_file() {
         // Matched to MusicBrainz; and the other album it was on is gone, whatever it is called now.
-        let gone = [song(SONG_BY_NAME, 900, "Low tide", 4), song("album-song:4:name:b", 700, "Tram", 2)];
-        let here = [song(SONG, 900, "Low  Tide", 4), song("song:name:b", 700, "Halfway Tram", 9), song("song:name:c", 500, "Isobar", 1)];
-        assert_eq!(pairs(&gone, &here), [("album-song:4:name:b", "song:name:b"), (SONG_BY_NAME, SONG)]);
-        // The server gives no disc for some, and a kind in capitals.
+        let had = [song(SONG_BY_NAME, 900, "Low tide", 4), song("album-song:4:name:b", 700, "Tram", 2), song("song:name:still", 600, "Still", 3)];
+        let library = [song(SONG, 900, "Low  Tide", 4), song("song:name:b", 700, "Halfway Tram", 9), song("song:name:still", 600, "Still", 3), song("song:name:c", 500, "Isobar", 1)];
+        assert_eq!(pairs(&had, &library), [to("album-song:4:name:b", "song:name:b"), to(SONG_BY_NAME, SONG)]);
+        // The server gives no disc for some, and a kind in capitals. A row that comes twice is one.
         let new = Song { disc_number: 0, suffix: "FLAC".into(), ..song(SONG, 900, "Low tide", 4) };
-        assert_eq!(pairs(&gone, &[new]), [(SONG_BY_NAME, SONG)]);
+        assert_eq!(pairs(&had[..1], &[new.clone(), new]), [to(SONG_BY_NAME, SONG)]);
     }
 
     #[test]
@@ -98,16 +191,29 @@ mod tests {
             ("another song that happens to be as large", Song { title: "High tide".into(), ..new.clone() }),
             ("another track", Song { track: 5, ..new.clone() }),
             ("on another disc", Song { disc_number: 2, ..new.clone() }),
+            ("of another length", Song { duration: 201, ..new.clone() }),
+            ("somebody else's, on another album", Song { artist: "Saffron Pylon".into(), album: "Marsh Bell".into(), ..new.clone() }),
         ] {
             assert!(pairs(std::slice::from_ref(&old), &[new]).is_empty(), "{what}");
         }
-        // The same recording from the other album is another file.
-        assert!(pairs(&[song(SONG_COPY, 905_851, "Low tide", 4)], &[song(SONG, 873_495, "Low tide", 4)]).is_empty());
-        // Nothing is known of it: no size, no kind, no title.
-        let unknown = |song: Song| [Song { size: 0, ..song.clone() }, Song { suffix: String::new(), ..song.clone() }, Song { title: String::new(), ..song }];
-        for (old, new) in unknown(old).into_iter().zip(unknown(new)) {
-            assert!(pairs(&[old], &[new]).is_empty());
+        // The album was named anew, or the artist.
+        for new in [Song { album: "Lanterns (2024)".into(), ..new.clone() }, Song { artist: "Salt Road".into(), ..new.clone() }] {
+            assert_eq!(pairs(std::slice::from_ref(&old), &[new]), [to(SONG_BY_NAME, SONG)]);
         }
+        // What is not known, or says nothing, is not alike.
+        let blank: [(&str, fn(&mut Song)); 5] = [
+            ("no size", |song| song.size = 0), ("no kind", |song| song.suffix.clear()), ("no title", |song| song.title.clear()),
+            ("no track", |song| song.track = 0), ("no length", |song| song.duration = 0),
+        ];
+        for (what, blank) in blank {
+            let (mut old, mut new) = (old.clone(), new.clone());
+            blank(&mut old);
+            blank(&mut new);
+            assert!(pairs(&[old], &[new]).is_empty(), "{what}");
+        }
+        let titled = |song: &Song, title: &str| Song { title: title.into(), ..song.clone() };
+        assert!(pairs(&[titled(&old, " ")], &[titled(&new, "  ")]).is_empty());
+        assert!(pairs(&[titled(&old, "???")], &[titled(&new, "!!!")]).is_empty());
     }
 
     #[test]
@@ -118,27 +224,93 @@ mod tests {
         assert!(pairs(&[of("a"), of("b"), of("c")], &[of("x")]).is_empty());
         // One that is sure by itself is not, where another might be it as well; in either order.
         let (loose, sure) = (of("song:name:s"), song("album-song:1:name:x", 900, "Tide", 9));
-        let here = [of("song:name:x"), of("song:name:y")];
-        assert_eq!(pairs(std::slice::from_ref(&sure), &here), [("album-song:1:name:x", "song:name:x")]);
-        assert!(pairs(&[loose.clone(), sure.clone()], &here).is_empty());
-        assert!(pairs(&[sure, loose], &here).is_empty());
+        let library = [of("song:name:x"), of("song:name:y")];
+        assert_eq!(pairs(std::slice::from_ref(&sure), &library), [to("album-song:1:name:x", "song:name:x")]);
+        assert!(pairs(&[loose.clone(), sure.clone()], &library).is_empty());
+        assert!(pairs(&[sure, loose], &library).is_empty());
+    }
+
+    /// One recording on two albums. The first album's file has the plain id for as long as it is there.
+    fn on_two_albums() -> (Song, Song, Song) {
+        let first = song(SONG, 905_851, "Low tide", 4);
+        let second = Song { album: "Harbours".into(), album_id: "album:b".into(), ..song(SONG_COPY, 873_495, "Low tide", 9) };
+        let second_alone = Song { id: SONG.into(), ..second.clone() };
+        (first, second, second_alone)
+    }
+
+    #[test]
+    fn a_download_goes_with_its_file_as_the_plain_id_passes_there_and_back() {
+        let (first, second, second_alone) = on_two_albums();
+        let both = [first.clone(), second.clone()];
+        let away = after(std::slice::from_ref(&second), std::slice::from_ref(&second_alone));
+        assert_eq!(away, [second_alone.clone()]);
+        assert_eq!(after(&away, &both), [second.clone()], "the first album is back: its id is not this file's");
+        // The first album's own download is no other file's, and waits for its own.
+        let had = [first.clone()];
+        assert_eq!(after(&had, std::slice::from_ref(&second_alone)), had);
+        assert_eq!(after(&had, &both), had);
+    }
+
+    #[test]
+    fn with_both_downloaded_they_change_ids_and_change_back() {
+        let (first, second, second_alone) = on_two_albums();
+        let both = [first, second];
+        let away = after(&both, std::slice::from_ref(&second_alone));
+        assert_eq!(ids_and_sizes(&away), [(SONG_COPY, 905_851), (SONG, 873_495)]);
+        assert_eq!(away[0].album, "Lanterns", "it is as it was saved");
+        assert!(pairs(&away, std::slice::from_ref(&second_alone)).is_empty(), "asked once more, nothing");
+        assert_eq!(after(&away, &both), both);
+        // Three albums, the first gone: each file with the id it has now, and the lost one with the
+        // one that is over.
+        let third = Song { album: "Tidewrack".into(), ..song("album-song:30:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", 869_430, "Low tide", 1) };
+        let all = [both[0].clone(), both[1].clone(), third.clone()];
+        let next = [Song { id: SONG.into(), ..both[1].clone() }, Song { id: SONG_COPY.into(), ..third.clone() }];
+        assert_eq!(pairs(&all, &next), [
+            to(SONG_COPY, SONG), to(&third.id, SONG_COPY), (SONG.into(), third.id.clone(), false),
+        ]);
+        // Two that only change places.
+        let crossed = [Song { id: SONG_COPY.into(), ..both[0].clone() }, Song { id: SONG.into(), ..both[1].clone() }];
+        assert_eq!(after(&both, &crossed), crossed);
+    }
+
+    #[test]
+    fn a_file_written_again_under_its_own_id_stays_as_it_is() {
+        let had = [song(SONG, 900, "Low tide", 4), song("song:name:f", 0, "Isobar", 1), Song { suffix: String::new(), ..song("song:name:k", 700, "Tram", 2) }];
+        assert!(pairs(&had, &[song(SONG, 912, "Low tide", 4), song("song:name:f", 500, "Isobar", 1), song("song:name:k", 700, "Tram", 2)]).is_empty());
+        assert!(pairs(&had, &[]).is_empty());
     }
 
     #[test]
     fn a_song_of_a_list_waits_for_the_library_only_if_it_may_be_here() {
         let (old, new) = (song(SONG_BY_NAME, 900, "Low tide", 4), song(SONG, 900, "Low tide", 4));
-        assert!(may_be_here(&new, [&old], |_| false));
-        assert!(!may_be_here(&new, [&old], |id| id == SONG), "the copy has it: what is the same was seen to");
-        assert!(!may_be_here(&song("song:name:n", 800, "Isobar", 1), [&old], |_| false), "a new song");
+        assert!(may_be_here(&new, [&old], |_| None, false));
+        assert!(!may_be_here(&new, [&old], |_| None, true), "that copy was read since");
+        assert!(!may_be_here(&new, [&old], |id| (id == SONG).then_some(&new), false), "the copy has it: what is the same was seen to");
+        assert!(!may_be_here(&song("song:name:n", 800, "Isobar", 1), [&old], |_| None, false), "a new song");
+        // The copy still has the plain id for the album that is gone.
+        let (first, second, second_alone) = on_two_albums();
+        assert!(may_be_here(&second_alone, [&second], |id| (id == SONG).then_some(&first), false));
+        assert!(!may_be_here(&second_alone, [&first], |id| (id == SONG).then_some(&first), false), "that is another file");
     }
 
     #[test]
-    fn an_album_is_where_all_its_songs_are() {
-        let (a, b) = (song("a", 1, "A", 1), song("b", 2, "B", 2));
-        let moved = Song { album_id: "album:b".into(), ..b.clone() };
-        assert_eq!(album_now([Some(&a), None, Some(&b)]), Some("album:a"));
-        assert_eq!(album_now([Some(&a), Some(&moved)]), None, "divided");
-        assert_eq!(album_now([None, None]), None);
-        assert_eq!(album_now([Some(&Song::default())]), None);
+    fn an_album_is_where_most_of_its_files_are_and_all_of_those() {
+        let had: Vec<Song> = (1..=10).map(|n| song(&format!("song:name:{n}"), 1_000 + u64::from(n), &format!("Song {n}"), n)).collect();
+        // Of the first `n`, the same files on that album.
+        let now = |n: usize, album: &str| -> Vec<Song> { had.iter().take(n).map(|song| Song { album_id: album.into(), ..song.clone() }).collect() };
+        let of = |now: &[Song]| album_now(had.iter().enumerate().map(|(at, had)| (had, now.get(at)))).map(str::to_owned);
+        assert_eq!(of(&now(10, "album:b")).as_deref(), Some("album:b"));
+        assert_eq!(of(&now(6, "album:b")).as_deref(), Some("album:b"));
+        assert_eq!((of(&now(5, "album:b")), of(&[])), (None, None));
+        assert_eq!(of(&now(10, "")), None);
+        // Nine are gone. The tenth is on a compilation, and has its id from there: another file, or even the same.
+        let compilation = Song { size: 7, ..now(1, "album:compilation").remove(0) };
+        assert_eq!((of(&[compilation]), of(&now(1, "album:compilation"))), (None, None));
+        // All ids are there, for other files.
+        assert_eq!(of(&now(10, "album:b").into_iter().map(|song| Song { size: 7, ..song }).collect::<Vec<_>>()), None);
+        let mut divided = now(10, "album:b");
+        divided[3].album_id = "album:c".into();
+        assert_eq!(of(&divided), None);
+        assert_eq!(album_now([]), None);
     }
 }

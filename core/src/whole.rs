@@ -67,7 +67,8 @@ impl Asked {
 
     /// What came of it, now that the server has nothing more to send, or of a file that is there
     /// from before. `stated`: the length the server gave with its answer, where it gave one: it
-    /// goes before the library's, as a song may have been retagged since. `file` is what came,
+    /// goes before the library's, as a song may have been retagged since. Of one that was carried on
+    /// from the middle it is the length of the whole file (`Content-Range`). `file` is what came,
     /// from its first byte; only a conversion's beginning is read. If it cannot be, the rate is
     /// taken to be the one asked for.
     pub fn came(self, bytes: u64, stated: Option<u64>, file: impl Read + Seek) -> Came {
