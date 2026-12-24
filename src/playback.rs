@@ -111,7 +111,7 @@ pub struct Playback {
     pub(crate) current_token: u64,
     next_token: u64,
     /// What sound the engine found in the current track and in the next, by its token.
-    pub(crate) heard: Vec<(u64, Heard)>,
+    pub(crate) heard: Vec<(u64, Heard, Option<u64>)>,
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
     resume_at: f64,
@@ -1772,13 +1772,13 @@ impl Controller {
                 self.report_now_playing();
                 self.link_audio_started();
             }
-            Event::Heard { token, heard } => {
+            Event::Heard { token, heard, size } => {
                 let now = {
                     let mut pb = self.playback.borrow_mut();
                     let (current, next) = (pb.current_token, pb.next_token);
                     if token == 0 || (token != current && token != next) { return; }
-                    pb.heard.retain(|(of, _)| *of != token && (*of == current || *of == next));
-                    pb.heard.push((token, heard));
+                    pb.heard.retain(|(of, ..)| *of != token && (*of == current || *of == next));
+                    pb.heard.push((token, heard, size));
                     token == current
                 };
                 if now { self.sound_changed(); }
@@ -2421,19 +2421,27 @@ impl Controller {
         (form, None)
     }
 
-    /// What is known of the song's file: the server's list, and if the file itself is what is
-    /// played now, what the player found in it.
+    /// What the engine found in the current track, and the size of its file if that is on this PC.
+    fn heard_now(&self) -> Option<(Heard, Option<u64>)> {
+        let pb = self.playback.borrow();
+        pb.heard.iter().find(|(token, ..)| *token == pb.current_token).map(|(_, heard, size)| (*heard, *size))
+    }
+
+    /// What is known of the song's file. If that is what plays now, as it is, then of the very
+    /// file that plays: a copy on this PC may be from before the server's was replaced, and the
+    /// player's own word goes beside the list.
     pub(crate) fn file_quality(&self, song: &Song) -> Option<Quality> {
-        let listed = self.listed_quality(song);
-        let heard = {
-            let pb = self.playback.borrow();
-            let plays = pb.current().is_some_and(|current| current.id == song.id);
-            pb.heard.iter().find(|(token, _)| plays && *token == pb.current_token).map(|(_, heard)| *heard)
-        };
-        if heard.is_none() || self.form(song).0 != Form::AsStored {
-            return listed;
+        let plays = self.playback.borrow().current().is_some_and(|current| current.id == song.id);
+        if !plays || self.form(song).0 != Form::AsStored {
+            return self.listed_quality(song, song.size);
         }
-        quality::facts(listed.as_ref(), heard.as_ref(), &song.suffix)
+        let heard = self.heard_now();
+        let copy = heard.and_then(|(_, size)| size).or_else(|| {
+            let bad = self.playback.borrow().bad_downloads.contains(&song.id);
+            Some(self.downloads.borrow().saved_size(song)).filter(|size| *size > 0 && !bad)
+        });
+        let listed = self.listed_quality(song, copy.unwrap_or(song.size));
+        quality::facts(listed.as_ref(), heard.as_ref().map(|(heard, _)| heard), &song.suffix)
     }
 
     /// The line under the song, and the sentence in Settings.
@@ -2445,10 +2453,7 @@ impl Controller {
         if form == Form::AsStored {
             return (file.line(), format!("“{title}” is playing as stored: {source}."));
         }
-        let heard = {
-            let pb = self.playback.borrow();
-            pb.heard.iter().find(|(token, _)| *token == pb.current_token).map(|(_, heard)| *heard)
-        };
+        let heard = self.heard_now().map(|(heard, _)| heard);
         let kbps = quality::arriving(heard.as_ref(), copy);
         let mp3 = words::mp3(kbps);
         let said = match form {

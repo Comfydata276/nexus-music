@@ -41,7 +41,7 @@ impl Window {
     }
 
     fn hears(&self, token: u64, codec: Codec, hz: u32, bits: u8, bitrate: u32) {
-        self.ctl.on_engine_event(Event::Heard { token, heard: Heard { codec, hz, bits, bitrate } });
+        self.ctl.on_engine_event(Event::Heard { token, heard: Heard { codec, hz, bits, bitrate }, size: None });
     }
 
     /// The line under the song, whether it is in the accent colour, and Settings' sentence.
@@ -85,8 +85,25 @@ fn the_line_says_what_the_file_holds() {
     window.hears(7, Codec::Alac, 44_100, 16, 0);
     assert_eq!(window.line(), ("M4A · 44.1 kHz · 16-bit".into(), true));
     // A file of another size is another file.
-    let other = Song { size: 9_001, ..song("m4a", 2890) };
-    assert_eq!((ctl.listed_quality(&other), ctl.listed_quality(&song("m4a", 0)).is_some()), (None, true));
+    assert_eq!((ctl.listed_quality(&song("m4a", 0), 9_001), ctl.listed_quality(&song("m4a", 0), 9_000).is_some()), (None, true));
+}
+
+/// The server has a better file by now; the copy on this PC is the one from before.
+#[test]
+fn a_copy_on_this_pc_is_not_said_to_be_the_servers_newer_file() {
+    let _events = test_loop::take();
+    let window = Window::new("nexus-sounds-copy");
+    let ctl = &window.ctl;
+    ctl.sounds.borrow_mut().file = Some("here".into());
+    let (number, _) = ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
+    ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind("FLAC", 44_100, 24))), 1);
+    window.plays(song("flac", 0), 7);
+    // (A player that doesn't know the depth leaves the list to say it.)
+    let heard = |size| ctl.on_engine_event(Event::Heard { token: 7, heard: Heard { codec: Codec::Flac, hz: 44_100, bits: 0, bitrate: 0 }, size });
+    heard(Some(9_000));
+    assert_eq!(window.line().0, "FLAC · 44.1 kHz · 24-bit");
+    heard(Some(6_000));
+    assert_eq!(window.line(), ("FLAC · 44.1 kHz".into(), true), "of that file the list says nothing");
 }
 
 /// A conversion is said to have the rate it came at, and its file what the server's list says.
@@ -130,7 +147,7 @@ fn the_list_is_kept_beside_the_library() {
     let sign_in = |who: &str| {
         ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", who, "fixture"));
         ctl.look_at_sounds(0);
-        assert_eq!(ctl.listed_quality(&song("flac", 0)), None, "not read yet");
+        assert_eq!(ctl.listed_quality(&song("flac", 0), 9_000), None, "not read yet");
         run("read", &|| ctl.sounds.borrow().read);
     };
     sign_in("one");
@@ -139,8 +156,8 @@ fn the_list_is_kept_beside_the_library() {
     assert!(ctl.next_sounds(crate::asks::scene::who(), 0).is_none(), "one ask at a time");
     ctl.sounds_answered(&file, number, Some(answer(1, false, kind("FLAC", 96_000, 24))), 1);
     sign_in("another");
-    assert_eq!(ctl.listed_quality(&song("flac", 0)), None);
+    assert_eq!(ctl.listed_quality(&song("flac", 0), 9_000), None);
     sign_in("one");
-    assert_eq!(ctl.listed_quality(&song("flac", 0)), Some(kind("FLAC", 96_000, 24)));
+    assert_eq!(ctl.listed_quality(&song("flac", 0), 9_000), Some(kind("FLAC", 96_000, 24)));
     events.finish();
 }

@@ -94,8 +94,9 @@ impl TrackRequest {
 pub enum Event {
     /// This track is now the one coming out of the speakers.
     Started(u64),
-    /// What sound this track's file turned out to hold. It comes once, before `Started`.
-    Heard { token: u64, heard: Heard },
+    /// What sound this track's file turned out to hold, and its size in bytes if it is one on
+    /// this PC. It comes once, before `Started`.
+    Heard { token: u64, heard: Heard, size: Option<u64> },
     /// Everything queued in the engine has finished playing.
     Finished,
     /// `network` is whether fetching the track is what went wrong, as against playing it;
@@ -350,6 +351,8 @@ struct Deck {
     bits: u32,
     /// What sound it holds, until that is told with the first of it.
     heard: Option<Heard>,
+    /// Of a file on this PC, its size.
+    size: Option<u64>,
     /// See `TrackRequest::continues`.
     continues: bool,
     // Declared last so the reader inside `format` is dropped before the file is deleted.
@@ -1042,7 +1045,7 @@ impl Worker {
             if heard.codec == Codec::Mp3 {
                 heard.bitrate = crate::songcache::mp3_rate(&packet.data).unwrap_or_default() * 1_000;
             }
-            (self.on_event)(Event::Heard { token: deck.token, heard });
+            (self.on_event)(Event::Heard { token: deck.token, heard, size: deck.size });
         }
         let mut samples = std::mem::take(&mut self.samples);
         let (rate, channels) = match deck.decoder.decode(&packet) {
@@ -1501,6 +1504,7 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
             (Box::new(reader), Some(download))
         }
     };
+    let size = request.local.as_ref().and_then(|_| source.byte_len());
     let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if !request.suffix.is_empty() {
@@ -1564,6 +1568,7 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
         rate,
         bits,
         heard,
+        size,
         continues: request.continues,
         download,
     })

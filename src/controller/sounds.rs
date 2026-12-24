@@ -31,9 +31,9 @@ fn ask(context: Context, request: &Request) -> Option<Answer> {
 }
 
 impl Controller {
-    /// What the server's list says of the song's file.
-    pub(crate) fn listed_quality(&self, song: &Song) -> Option<Quality> {
-        self.sounds.borrow().book.of(&song.id, song.size).cloned()
+    /// What the server's list says of the song's file of this size.
+    pub(crate) fn listed_quality(&self, song: &Song, size: u64) -> Option<Quality> {
+        self.sounds.borrow().book.of(&song.id, size).cloned()
     }
 
     /// The song plays, or its details open. If nothing is known of it, it may be new.
