@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::nexus::lyrics;
-use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, quality, queue, record, requests, write};
+use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, quality, queue, record, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -93,7 +93,6 @@ pub(super) enum Endpoint {
     SongQuality,
     Grant,
     Delete,
-    Requests,
     Asks,
     PastJams,
     PastJam,
@@ -111,7 +110,6 @@ impl Endpoint {
             quality::PATH => Self::SongQuality,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
-            requests::REQUESTS => Self::Requests,
             asks::PATH => Self::Asks,
             past::LIST_PATH => Self::PastJams,
             past::ONE_PATH => Self::PastJam,
@@ -133,7 +131,6 @@ impl Endpoint {
             Self::SongQuality => quality::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
-            Self::Requests => requests::REQUESTS,
             Self::Asks => asks::PATH,
             Self::PastJams => past::LIST_PATH,
             Self::PastJam => past::ONE_PATH,
@@ -152,7 +149,6 @@ impl Endpoint {
             Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
             Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
-            Self::Requests => (REQUESTS_WITHIN_MS, requests::LIST_REPLY_MAX_BYTES),
             Self::Asks => (REQUESTS_WITHIN_MS, asks::Answer::MAX_DONE_BYTES),
             Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::RecordWrite) => (CALL_WITHIN_MS, record::WriteAnswer::MAX_DONE_BYTES),
@@ -185,7 +181,6 @@ impl Endpoint {
             Self::PastJams => account::read::<past::List>(bytes)?.head,
             Self::PastJam => account::read::<past::One>(bytes)?.head,
             Self::DeletePastJam => account::read::<past::Delete>(bytes)?.head,
-            Self::Requests => requests::read_call(bytes).map_err(account::BadMessage::from)?.head,
             Self::Asks => asks::read_call(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Record)) => account::read::<record::ReadRequest>(bytes)?.head,
             Self::Sharing(SharingPost::Read(Kind::Queue)) => account::read::<queue::ReadRequest>(bytes)?.head,
@@ -218,7 +213,6 @@ impl Endpoint {
             Self::PastJams => app_answer(account::read_reply::<past::Pasts>(status, body), scope, |_| None),
             Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
             Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
-            Self::Requests => app_answer(requests::read_reply(status, body).map_err(account::BadMessage::from), scope, |_| None),
             Self::Asks => app_answer(asks::read_reply(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Record)) => app_answer(account::read_reply::<record::Page>(status, body), scope, |_| None),
             Self::Sharing(SharingPost::Read(Kind::Queue)) => app_answer(account::read_reply::<queue::ReadAnswer>(status, body), scope, |_| None),

@@ -26,7 +26,6 @@ pub mod proto;
 pub mod quality;
 pub mod queue;
 pub mod record;
-pub mod requests;
 pub mod transport;
 pub mod wire;
 pub mod write;
