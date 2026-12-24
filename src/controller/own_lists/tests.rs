@@ -4382,8 +4382,16 @@ fn c89_the_side_bar_claims_no_playlists_only_once_it_has_read_them() {
     assert_eq!(says(), "Offline mode is on");
     ctl.settings.borrow_mut().offline = false;
     ctl.set_unreachable(false);
+    assert_eq!(says(), "");
+    rig.hold("/rest/getPlaylists", 1);
     ctl.reload_playlists();
+    let first = rig.held("/rest/getPlaylists");
+    rig.release(first, Release::Garbage);
+    rig.until("that they could not be read", |_| says() == "Your playlists could not be read. Trying again.");
+    // By itself, long before the half minute a list that has been read waits.
+    rig.later(2_500);
     rig.until("the playlists", |_| !ctl.playlists.borrow().is_empty());
+    assert_eq!(says(), "Playlists you create show up here.");
     rig.lib().deleted = true;
     ctl.sidebar_changed();
     rig.until("none any more", |_| ctl.playlists.borrow().is_empty());

@@ -596,10 +596,19 @@ impl Controller {
         self.arm_list_check();
     }
 
-    /// C89: the side bar says there are no playlists only once read; before, why not (as the chip).
+    /// C89: the side bar says there are no playlists only once read; before, why not (as the chip,
+    /// or that the reading failed and is tried again).
     pub(crate) fn sync_playlists_note(&self) {
-        let read = self.own_lists.lists.borrow().age_ms(SIDEBAR, 0).is_some();
-        let note = if read { "Playlists you create show up here." } else if self.is_offline() { self.offline_chip().title } else { "" };
+        let (read, failed) = {
+            let lists = self.own_lists.lists.borrow();
+            (lists.age_ms(SIDEBAR, 0).is_some(), lists.could_not_be_read(SIDEBAR))
+        };
+        let note = match () {
+            () if read => "Playlists you create show up here.",
+            () if self.is_offline() => self.offline_chip().title,
+            () if failed => rule::PLAYLISTS_NOT_READ,
+            () => "",
+        };
         self.ui.global::<ui::App>().set_playlists_note(note.into());
     }
 
@@ -660,6 +669,7 @@ impl Controller {
                     }
                     Err(_) => {
                         ctl.list_failed(SIDEBAR, ticket);
+                        ctl.sync_playlists_note();
                     }
                 }
                 ctl.ask_owed(SIDEBAR);
