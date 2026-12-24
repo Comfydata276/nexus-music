@@ -46,3 +46,4 @@ pub mod time;
 pub mod title_bar;
 pub mod update;
 pub mod ways;
+pub mod whole;
