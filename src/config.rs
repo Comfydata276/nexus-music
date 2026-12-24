@@ -1840,6 +1840,8 @@ mod tests {
             name(&crate::plays::side_file(&crate::plays::log_file(&paths.plays))),
             name(&backup_of(&paths.settings)),
             "settings.damaged-<date and time>.json".into(),
+            // (`asks::suggested_file`.)
+            "suggested-<backend>-<account>.json".into(),
             // Moved aside under a name of its own (`set_aside`), and a write's own file
             // beside its place (`temp_for`).
             "<file>.<process>.<count>.tmp".into(),
