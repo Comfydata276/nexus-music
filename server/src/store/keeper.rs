@@ -1485,9 +1485,14 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
     store.data_made = true;
     store.set_up = old.is_some_and(|old| old.set_up) || view.accounts.values().any(|rows| rows.account.admin);
     store.mark = meta.changes;
-    store.next_account = view.accounts.keys().max().map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_account));
+    // With the store lost, nothing says which numbers were given after this data was written
+    // (it may be an older copy), and none may be given again (8.1). So accounts, devices and
+    // sessions count on from the time in seconds: past all that could have been given, and
+    // past what a first taking of the same copy went on to give.
+    let past = if old.is_none() { high_water / 1000 } else { 0 };
+    store.next_account = view.accounts.keys().max().map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_account)).max(past);
     let highest_device = view.accounts.values().flat_map(|rows| rows.devices.keys()).chain(old.into_iter().flat_map(|old| old.accounts.values().flat_map(|account| account.apart.devices.keys()))).max().copied();
-    store.next_device = highest_device.map_or(1, |n| n.get().saturating_add(1)).max(old.map_or(1, |old| old.next_device));
+    store.next_device = highest_device.map_or(1, |n| n.get().saturating_add(1)).max(old.map_or(1, |old| old.next_device)).max(past);
     let highest_session = view
         .accounts
         .values()
@@ -1496,7 +1501,7 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
         .map(|session| session.id.get())
         .chain(old.into_iter().flat_map(|old| old.accounts.values().flat_map(|account| account.apart.devices.values().map(|device| device.last_session))))
         .max();
-    store.next_session = highest_session.map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_session));
+    store.next_session = highest_session.map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_session)).max(past);
     if let Some(old) = old {
         // What only this store knows of requests: each account's switch.
         store.requests = old.requests.clone();

@@ -1508,6 +1508,40 @@ fn with_the_store_lost_no_old_password_or_code_works_after_taking_the_data() {
     assert_eq!(readers(&mut keeper, &ids, now), Vec::<u8>::new());
 }
 
+/// 8.1, 12.3: a number is never given again. With the store lost and an older copy of the data
+/// taken as it is, what was made after that copy is known to nobody: its account, device and
+/// session numbers must not go to somebody else, however often the same copy is taken. (On a
+/// PC two people share, the next person would find the other's choices.)
+#[test]
+fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
+    let root = Root::new("numbers-once");
+    world(&root);
+    let copy = snapshot(&root, &["nexus.db"]);
+    let (mut accounts, mut devices, mut sessions) = (vec![ROOT, ALICE, BOB], vec![], vec![]);
+    for (round, person) in ["carol", "dave", "erin"].into_iter().enumerate() {
+        let now = T0 + (round as u64 + 1) * 10 * MINUTE;
+        if round > 0 {
+            fs::remove_file(apart::place(&root.state())).unwrap();
+            put_by_hand(&root, &copy);
+            unlocked(|| keeper::take_as_is(&root.state(), &root.data(), now)).unwrap();
+        }
+        let (mut keeper, _) = settled(&root, now);
+        for n in 0..3 {
+            accounts.push(keeper.make_account(&format!("{person}{n}@example.org"), "A made-up name", false, None, now).unwrap());
+            devices.push(keeper.vacant_device());
+            sessions.push(keeper.fresh_session().unwrap().get());
+        }
+        keeper.close();
+        // Started again, it counts on from there.
+        let (mut keeper, _) = settled(&root, now + MINUTE);
+        accounts.push(keeper.make_account(&format!("{person}@example.org"), "A made-up name", false, None, now + MINUTE).unwrap());
+        keeper.close();
+    }
+    let twice = [("account", accounts), ("device", devices), ("session", sessions)];
+    let twice: Vec<_> = twice.into_iter().filter(|(_, given)| given.iter().collect::<std::collections::BTreeSet<_>>().len() < given.len()).collect();
+    assert!(twice.is_empty(), "numbers given twice: {twice:?}");
+}
+
 /// Finding 1: when a readable store of this backend remains, what it says was taken away is
 /// kept when the data is taken as it is (here: the id file lost, and a copy from before an
 /// account was deleted put back by hand).
