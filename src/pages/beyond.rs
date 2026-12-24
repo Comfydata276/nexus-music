@@ -368,14 +368,21 @@ pub(crate) struct Asked {
     pub own: Option<String>,
 }
 
-/// The page as it is known now. None: nothing to draw yet. `line` says how a row stands.
-pub(crate) fn requests(known: &Known, now_ms: u64, index: Option<&Index>, line: impl Fn(&Row) -> String) -> Option<PageData> {
+/// How many of what has arrived are listed before "Show all".
+pub(crate) const ARRIVED_LISTED: usize = 4;
+
+/// The page as it is known now. None: nothing to draw yet. `all`: everything that arrived is
+/// wanted, not only the newest. `line` says how a row stands.
+pub(crate) fn requests(known: &Known, now_ms: u64, all: bool, index: Option<&Index>, line: impl Fn(&Row) -> String) -> Option<PageData> {
     let parts = known.parts(now_ms);
     if !known.ready() && known.rows().next().is_none() {
         return None;
     }
-    let mut page = PageData { request_connection: known.connection(), empty: String::new(), action: "Find music".into(), ..super::opening_requests() };
-    let sections = [("Arrived".to_owned(), &parts.arrived), (format!("On their way ({})", parts.coming.len()), &parts.coming), (format!("Couldn't get ({})", parts.missing.len()), &parts.missing)];
+    let listed = if all { parts.arrived.len() } else { ARRIVED_LISTED.min(parts.arrived.len()) };
+    let mut page = PageData {
+        request_connection: known.connection(), empty: String::new(), more_arrived: listed < parts.arrived.len(), ..super::opening_requests()
+    };
+    let sections = [("Arrived".to_owned(), &parts.arrived[..listed]), (format!("On their way ({})", parts.coming.len()), &parts.coming[..]), (format!("Couldn't get ({})", parts.missing.len()), &parts.missing[..])];
     for (title, rows) in sections {
         for (at, row) in rows.iter().enumerate() {
             let changing = known.changing(row.row);
@@ -385,10 +392,11 @@ pub(crate) fn requests(known: &Known, now_ms: u64, index: Option<&Index>, line: 
             });
             page.songs.push(crate::subsonic::Song {
                 title: row.what.title().into(),
-                artist: format!("{} • {}", row.what.artist(), line(row)),
+                artist: row.what.artist().into(),
                 cover_art: address(row.picture.as_ref()),
                 ..Default::default()
             });
+            page.song_notes.push(line(row));
             page.asked.push(Asked {
                 row: row.row, what: row.what.clone(), may_take_back: row.may_take_back && !changing, may_try_again: row.may_try_again && !changing, own,
             });

@@ -154,12 +154,12 @@ impl CardData {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OfferData {
-    /// The album it's on: Lidarr's name for it, and its title.
+    /// The album it's on: MusicBrainz's name for it, and its title.
     pub album: String,
     pub album_title: String,
     pub title: String,
     pub artist: String,
-    /// The first artist credited: Lidarr's name for them, and what they're called.
+    /// The first artist credited: MusicBrainz's name for them, and what they're called.
     pub artist_id: String,
     pub artist_name: String,
     /// Restore a song-derived album's label after a cancellation.
@@ -283,6 +283,9 @@ pub struct PageData {
     pub(crate) asked: Vec<beyond::Asked>,
     #[serde(skip)]
     pub(crate) asked_sections: Vec<String>,
+    /// More has arrived than is listed.
+    #[serde(skip)]
+    pub(crate) more_arrived: bool,
     /// What the page shows that isn't in the library.
     #[serde(skip)]
     pub(crate) beyond: Option<beyond::Beyond>,
@@ -299,8 +302,6 @@ pub struct PageData {
     pub offers_retry: bool,
     /// What the songs among them are headed, if not "Songs".
     pub offers_heading: String,
-    /// That section goes at the top of the page, not the foot.
-    pub offers_first: bool,
     /// Where "Show all" (or `tracks_action`, if set) beside the songs leads, and the
     /// same for the songs that aren't in the library.
     pub tracks_route: String,
@@ -598,7 +599,7 @@ fn search_extras(query: &str, page: &PageData, wanted: &crate::requests::Wanted)
 
 /// Queue and import progress can be drawn before the access check returns.
 pub(crate) fn opening_requests() -> PageData {
-    PageData { title: "Requests".into(), request_page: true, local: true, empty: "Checking requests…".into(), ..Default::default() }
+    PageData { title: "Requests".into(), request_page: true, local: true, action: "Find music".into(), empty: "Checking requests…".into(), ..Default::default() }
 }
 
 /// The page for one of the "Made for you" mixes.
@@ -1177,7 +1178,7 @@ pub(crate) const NOT_HERE: &str = "Not in your library";
 impl PageData {
     pub(crate) fn has_artist_album(&self, title: &str) -> bool {
         self.shelves.iter().flat_map(|s| &s.cards)
-            .any(|card| card.kind == Kind::Album && crate::musicbrainz::same_words(&card.title, title))
+            .any(|card| card.kind == Kind::Album && nexus_core::text::same_words(&card.title, title))
     }
 }
 
@@ -1343,76 +1344,6 @@ fn genre(client: &Client, name: &str) -> ApiResult<PageData> {
 mod tests {
     use super::*;
 
-    fn asked(album: &str, at: i64) -> crate::asked::Asked {
-        crate::asked::Asked { album: album.into(), title: format!("Album {at}"), artist: "Finch".into(), at, ..Default::default() }
-    }
-
-    fn coming(album: &str, number: i64, progress: Option<u8>) -> crate::requests::wire::PendingView {
-        use crate::requests::wire::{LidarrNumber, MusicBrainzId};
-        crate::requests::wire::PendingView {
-            id: LidarrNumber::new(number).unwrap(), album: MusicBrainzId::new(album).unwrap(),
-            title: format!("Album {number}"), artist: "Finch".into(), removable: true, progress,
-        }
-    }
-
-    const ALBUMS: [&str; 4] = ["", "c9800000-0000-4000-a000-000000000001", "c9800000-0000-4000-a000-000000000002", "c9800000-0000-4000-a000-000000000003"];
-
-    /// C98: the newest request is the first row whatever its state. (Before: one that was being
-    /// looked for stood below every older one that was only "Asked", at the very bottom.)
-    #[test]
-    fn c98_the_newest_request_is_the_first_row_of_asked_for() {
-        let mut known = nexus_core::requests::AskedFor::default();
-        let turn = known.ask(11);
-        let _ = known.history(11, turn, vec![asked(ALBUMS[3], 3), asked(ALBUMS[2], 2), asked(ALBUMS[1], 1)]);
-        let rows = |page: &PageData| page.songs.iter().map(|row| format!("{}: {}", row.title, row.artist)).collect::<Vec<_>>();
-        let first = asked_for_page(11, &known).unwrap();
-        assert_eq!(rows(&first), ["Album 3: Finch • Asked", "Album 2: Finch • Asked", "Album 1: Finch • Asked"]);
-        assert_eq!((first.tracks_title.as_str(), &first.request_ids), ("Asked for · Checking progress…", &vec![0, 0, 0]));
-        let _ = known.pending(11, Ok(vec![coming(ALBUMS[1], 1, Some(42)), coming(ALBUMS[3], 3, None)]), true);
-        let page = asked_for_page(11, &known).unwrap();
-        assert_eq!(rows(&page), ["Album 3: Finch • Being looked for", "Album 2: Finch • Asked", "Album 1: Finch • Downloading, 42%"]);
-        assert_eq!((page.tracks_title.as_str(), &page.request_ids), ("Asked for", &vec![3, 0, 1]), "the menus' numbers go with their rows");
-    }
-
-    /// C95's rule, with C98's: a new album joins the rows on screen, which keep their
-    /// progress, their order and their menus; never bare history in their place.
-    #[test]
-    fn c95_a_new_album_does_not_replace_progress_with_bare_history() {
-        let mut known = nexus_core::requests::AskedFor::default();
-        let turn = known.ask(11);
-        let _ = known.history(11, turn, vec![asked(ALBUMS[2], 2), asked(ALBUMS[1], 1)]);
-        let _ = known.pending(11, Ok(vec![coming(ALBUMS[1], 1, Some(42)), coming(ALBUMS[2], 2, Some(7))]), true);
-        let before = asked_for_page(11, &known).unwrap();
-        let turn = known.ask(11);
-        let _ = known.history(11, turn, vec![asked(ALBUMS[3], 3), asked(ALBUMS[2], 2), asked(ALBUMS[1], 1)]);
-        let page = asked_for_page(11, &known).unwrap();
-        assert_eq!((page.songs[0].artist.as_str(), &page.songs[1..], &page.request_ids), ("Finch • Asked", &before.songs[..], &vec![0, 2, 1]));
-        assert_eq!(page.tracks_title, "Asked for");
-        // Never removal rights across connections.
-        let turn = known.ask(12);
-        let _ = known.history(12, turn, vec![asked(ALBUMS[2], 2)]);
-        assert_eq!(asked_for_page(12, &known).unwrap().request_ids, [0]);
-    }
-
-    #[test]
-    fn c95_the_history_answer_survives_a_failed_progress_read_without_removal_rights() {
-        let mut known = nexus_core::requests::AskedFor::default();
-        let turn = known.ask(11);
-        assert!(asked_for_page(11, &known).is_none(), "nothing read yet: \u{201c}Checking requests…\u{201d} stays");
-        let _ = known.history(11, turn, vec![asked(ALBUMS[1], 1)]);
-        let first = asked_for_page(11, &known).unwrap();
-        assert!(first.local && first.request_page && first.empty.is_empty() && first.request_connection == 11);
-        let _ = known.pending(11, Err("Can't be read.".into()), true);
-        let page = asked_for_page(11, &known).unwrap();
-        assert_eq!((page.songs[0].artist.as_str(), page.request_ids.as_slice(), page.empty.as_str()), ("Finch • Asked", &[0][..], "Can't be read."));
-        // Nothing asked for at all: said, once it is known.
-        let turn = known.ask(12);
-        let _ = known.history(12, turn, Vec::new());
-        assert!(asked_for_page(12, &known).is_none());
-        let _ = known.pending(12, Ok(Vec::new()), true);
-        assert_eq!(asked_for_page(12, &known).unwrap().empty, nexus_core::nexus::requests::APP_EMPTY);
-    }
-
     /// C98: the album goes from "Not in your library" to "Albums" in one step, and nothing
     /// else on the page changes.
     #[test]
@@ -1505,23 +1436,23 @@ mod tests {
     }
 
     #[test]
-    fn a_search_whose_outside_lookups_failed_keeps_saying_so_with_try_again() {
-        // Nothing in the library and nothing found beyond it, because the lookups failed:
-        // the note and "Try again" stay, in every chip, never a bare "nothing".
-        let found = nexus_core::requests::Outside { note: nexus_core::requests::COULD_NOT_LOOK.into(), failed: true, ..Default::default() };
+    fn a_search_that_could_not_look_beyond_keeps_saying_so_with_try_again() {
+        // Nothing in the library, and nobody could look beyond it: the note and "Try again"
+        // stay, in every chip, never a bare "nothing". Playlists are looked for here alone.
         let base = PageData { empty: "Nothing in your library matches “words”.".into(), context: "“words”".into(), ..Default::default() };
-        let whole = with_outside(&base, &found);
+        let whole = beyond::searched(&base, 1, Ok(crate::asks::Found::default()), None);
         assert!(whole.offers_retry);
-        for filter in 0..SEARCH_FILTERS.len() {
+        for filter in 0..4 {
             let shown = search_view(&whole, filter);
-            assert_eq!((shown.offers_title.as_str(), shown.offers_note.as_str(), shown.offers_retry),
-                ("Not in your library", nexus_core::requests::COULD_NOT_LOOK, true), "chip {filter}");
+            assert_eq!((shown.offers_title.as_str(), shown.offers_note.as_str(), shown.offers_retry, shown.empty.as_str()),
+                ("Not in your library", beyond::COULD_NOT_LOOK, true, ""), "chip {filter}");
         }
-        // Found nothing and nothing failed: said as before, with nothing to try again.
-        let quiet = nexus_core::requests::Outside { note: "Nothing else was found beyond your library.".into(), ..Default::default() };
-        let shown = search_view(&with_outside(&base, &quiet), 0);
-        assert_eq!((shown.offers_note.as_str(), shown.offers_retry), ("Nothing else was found beyond your library.", false));
-        assert_eq!(search_view(&with_outside(&base, &quiet), 1).offers_title, "");
+        assert_eq!(search_view(&whole, 4).offers_title, "");
+        assert_eq!(search_view(&whole, 4).empty, "No playlists found for “words”.");
+        // It looked, and nothing is there: with nothing to try again.
+        let quiet = beyond::searched(&base, 1, Ok(crate::asks::Found { looked: true, ..Default::default() }), None);
+        let shown = search_view(&quiet, 0);
+        assert_eq!((shown.offers_note.as_str(), shown.offers_retry, shown.offers.len() + shown.tail.len()), ("", false, 0));
     }
 
     #[test]
@@ -1584,7 +1515,7 @@ mod tests {
             } else if path.starts_with("/rest/getArtistInfo2?") {
                 crate::subsonic::fake::ok(
                     stream,
-                    r#""artistInfo2":{"biography":"Formed in Leeds.","musicBrainzId":"mbid-alder","similarArtist":[{"id":"art-sim","name":"Should Not Show"}]}"#,
+                    r#""artistInfo2":{"biography":"Formed in Leeds.","musicBrainzId":"a1de0000-0000-4000-a000-000000000001","similarArtist":[{"id":"art-sim","name":"Should Not Show"}]}"#,
                 );
             } else if path.starts_with("/rest/getTopSongs?") {
                 crate::subsonic::fake::ok(
@@ -1607,7 +1538,7 @@ mod tests {
         assert_eq!((enriched.tracks_title.as_str(), enriched.tracks_route.as_str(), enriched.tracks_action.as_str()), ("Popular", "artist-songs:art-1", "All songs"));
         assert_eq!(enriched.songs.len(), 2);
         assert_eq!(enriched.about, "Formed in Leeds.");
-        assert_eq!(enriched.songs[0].artists[0].music_brainz_id, "mbid-alder");
+        assert_eq!(enriched.songs[0].artists[0].music_brainz_id, "a1de0000-0000-4000-a000-000000000001");
         assert!(!enriched.shelves.iter().any(|s| s.title == "Fans also like"));
 
         let requests = asked.lock().unwrap();
@@ -1677,7 +1608,7 @@ mod tests {
             } else if path.starts_with("/rest/getArtistInfo2?") {
                 crate::subsonic::fake::ok(
                     stream,
-                    r#""artistInfo2":{"biography":"Bio.","musicBrainzId":"mbid-alder","similarArtist":[{"id":"art-sim","name":"No Shelf"}]}"#,
+                    r#""artistInfo2":{"biography":"Bio.","musicBrainzId":"a1de0000-0000-4000-a000-000000000001","similarArtist":[{"id":"art-sim","name":"No Shelf"}]}"#,
                 );
             } else if path.starts_with("/rest/getTopSongs?") {
                 crate::subsonic::fake::ok(stream, r#""topSongs":{"song":[]}"#);
@@ -1687,14 +1618,16 @@ mod tests {
             let _ = stream.flush();
         });
 
-        let _scene = crate::pins::Scene::new()
-            .answer("GET lidarr.test/api/v1/artist", "[]")
-            .answer(
-                "GET musicbrainz.org/ws/2/release-group?artist=mbid-alder",
-                r#"{"release-groups":[{"id":"rg-miss","title":"Missing Record","primary-type":"Album","first-release-date":"2024-05-01"}]}"#,
-            )
-            .answer("GET api.listenbrainz.org/1/popularity/top-recordings-for-artist/mbid-alder", "[]")
-            .enter();
+        use nexus_core::nexus::asks::{Answer, Call, FoundArtist, Mbid};
+        const ALDER: &str = "a1de0000-0000-4000-a000-000000000001";
+        let _turn = crate::controller::test_loop::apart();
+        let _scene = crate::asks::scene::server(|call| match call {
+            Call::Artist { artist_id } if artist_id.as_str() == ALDER => Answer::Artist {
+                artist: FoundArtist { artist_id: Mbid::new(ALDER).unwrap(), name: crate::asks::scene::text("Alder"), about: None, picture: None },
+                albums: vec![crate::asks::scene::album(9, "Missing Record")],
+            },
+            other => panic!("{other:?}"),
+        });
 
         let client = Client::new(&server, "tester", "secret");
         let base = artist(&client, "art-req").unwrap();
@@ -1791,82 +1724,25 @@ mod tests {
 #[cfg(test)]
 mod outside_search_tests {
     use super::*;
-    use nexus_core::requests::{Outside, SearchUpdate};
+    use crate::asks::{Found, scene};
 
     fn initial() -> PageData {
         let mut page = PageData { context: "“Low Tide”".into(), empty: "No local matches".into(), ..Default::default() };
-        begin_outside(&mut page, 42);
+        beyond::looking(&mut page, scene::ON);
         page
     }
 
-    fn snapshot(ready: bool, requested: bool) -> SearchUpdate {
-        let song = crate::musicbrainz::SongOffer { album: "r".into(), title: "Low Tide".into(), ..Default::default() };
-        let album = nexus_core::offer::Offer { album: "r".into(), title: "Rain".into(), requested, ..Default::default() };
-        SearchUpdate {
-            outside: Outside { note: "More".into(), songs: vec![(song, requested)], albums: vec![album], ..Default::default() },
-            marks_ready: ready,
-        }
+    /// The answer: these songs and albums.
+    fn found(songs: &[(u64, &str)], albums: &[(u64, &str)]) -> Found {
+        let songs = songs.iter().map(|(n, title)| nexus_core::nexus::asks::FoundSong { song: scene::song(*n, title), have: false, year: None, picture: None }).collect();
+        Found { looked: true, songs, albums: albums.iter().map(|(n, title)| scene::album(*n, title)).collect(), artists: Vec::new() }
     }
 
     #[test]
-    fn outside_search_ends_while_a_recording_body_is_still_held() {
-        use nexus_core::http::{Failure, Http, Request, Response};
-        use nexus_core::requests::{Library, Services, Snapshot, search_progressive};
-        use std::sync::{Arc, Mutex, mpsc};
-        use std::time::Duration;
-
-        struct Held(mpsc::Sender<()>, Arc<Mutex<mpsc::Receiver<()>>>);
-        impl Http for Held {
-            fn send(&self, request: &Request) -> Result<Response, Failure> {
-                if request.url.contains("/recording?") {
-                    let (began, body) = (self.0.clone(), self.1.clone());
-                    return Ok(Response::new(200, vec![], move || {
-                        began.send(()).unwrap();
-                        // Never reply. The test closes the socket only after the page has ended.
-                        let _ = body.lock().unwrap().recv();
-                        Err("closed".into())
-                    }));
-                }
-                Ok(Response::new(200, vec![], || Ok("[]".into())))
-            }
-        }
-        let (began, waiting) = mpsc::channel();
-        let (socket, body) = mpsc::channel();
+    fn outside_search_timeout_keeps_the_page_and_cannot_end_a_retry_or_a_finished_page() {
+        let mut searches = Searches::new();
         let mut page = initial();
         page.songs.push(Song { id: "local".into(), ..Default::default() });
-        let key = "search:Low Tide";
-        let state = Arc::new(Mutex::new(Searches::new()));
-        state.lock().unwrap().shown(7, key);
-        state.lock().unwrap().started(key, 7);
-        let active = state.clone();
-        let worker = std::thread::spawn(move || {
-            let http = Arc::new(Held(began, Arc::new(Mutex::new(body))));
-            let lidarr = nexus_core::lidarr::Lidarr::new("http://lidarr.test", "fixture", None, http.clone());
-            let listenbrainz = nexus_core::listenbrainz::ListenBrainz::new(http.clone());
-            let musicbrainz = nexus_core::musicbrainz::MusicBrainz::new(http, listenbrainz.clone());
-            search_progressive(
-                Services { lidarr: &lidarr, musicbrainz: &musicbrainz, listenbrainz: &listenbrainz },
-                &|| Arc::new(Snapshot::default()) as Arc<dyn Library>, &nexus_core::lidarr::Offers::new(), &|| true, &|| Some(vec![]),
-                Arc::new(move || active.lock().unwrap().wanted(7, key)), "Low Tide",
-                &mut |_| panic!("a lost answer published a result"),
-            )
-        });
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Fire the window's deadline without spending a real server turn in the test.
-        let failed = state.lock().unwrap().expire(key, 7, Some(&page)).unwrap();
-        assert!(failed.offers_retry && failed.outside_search.as_ref().unwrap().done);
-        assert!(!failed.offers_note.starts_with("Looking") && !failed.can_request("r"));
-        assert_eq!(failed.songs[0].id, "local");
-        assert!(!state.lock().unwrap().wanted(7, key));
-        assert!(!worker.is_finished());
-        drop(socket);
-        assert!(worker.join().unwrap().is_err());
-    }
-
-    #[test]
-    fn outside_search_timeout_keeps_cards_and_cannot_end_a_retry_or_a_finished_page() {
-        let mut searches = Searches::new();
-        let page = search_update(&initial(), &snapshot(true, true), false);
         let key = "search:Low Tide";
         searches.shown(1, key);
         searches.started(key, 1);
@@ -1875,7 +1751,9 @@ mod outside_search_tests {
         assert!(searches.expire(key, 1, Some(&page)).is_none());
         let failed = searches.expire(key, 2, Some(&page)).unwrap();
         assert!(same_search_slots(&search_view(&page, 0), &search_view(&failed, 0)));
-        assert!(!failed.can_request("r") && failed.offers_retry);
+        assert!(failed.offers_retry && failed.beyond.as_ref().unwrap().done);
+        assert_eq!((failed.offers_note.as_str(), failed.songs[0].id.as_str()), (beyond::COULD_NOT_LOOK, "local"));
+        assert!(!searches.wanted(2, key), "an answer that comes now is not drawn");
         searches.shown(3, key);
         searches.started(key, 3);
         searches.finished(key, 3);
@@ -1883,90 +1761,25 @@ mod outside_search_tests {
     }
 
     #[test]
-    fn outside_search_reserves_both_shelves_and_keeps_the_local_items() {
+    fn outside_search_answers_once_and_leaves_what_the_library_has_where_it_was() {
         let mut base = initial();
         assert!(base.empty.is_empty());
         base.songs.push(Song { id: "local".into(), ..Default::default() });
         let first = search_view(&base, 0);
-        let album = search_update(&base, &snapshot(false, false), false);
-        let second = search_view(&album, 0);
-        let mut found = snapshot(true, false);
-        found.outside.artists.push(nexus_core::lidarr::ArtistOffer { id: "ck".into(), ..Default::default() });
-        let last = search_view(&search_update(&base, &found, true), 0);
-        for page in [&first, &second, &last] {
-            assert_eq!(page.tail.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["Artists", "Albums"]);
-            assert_eq!(page.songs[0].id, "local");
-            assert!(page.empty.is_empty());
+        assert!(first.offers.is_empty() && first.tail.is_empty() && first.offers_note.starts_with("Looking"));
+        let whole = beyond::searched(&base, scene::ON, Ok(found(&[(1, "Low Tide")], &[(9, "Rain")])), None);
+        let last = search_view(&whole, 0);
+        for page in [&first, &last] {
+            assert_eq!((page.songs[0].id.as_str(), page.empty.as_str()), ("local", ""));
         }
-        assert!(first.tail[1].cards.is_empty());
-        assert_eq!(second.tail[1].cards[0].id, "r");
-        assert_eq!(last.tail[1].cards[0].id, "r");
-        assert_eq!(last.tail[0].cards[0].id, "ck");
-        assert!(same_search_slots(&second, &last));
+        assert_eq!((last.offers.len(), last.tail.len(), last.offers_retry), (1, 1, false));
+        assert_eq!(search_view(&whole, 3).tail[0].cards[0].title, "Rain");
+        assert!(search_view(&whole, 2).tail.is_empty() && search_view(&whole, 4).offers_title.is_empty());
+        // The same page with other marks on it keeps its place; another card in a slot doesn't.
+        assert!(same_search_slots(&last, &last.clone()));
         let mut replaced = last.clone();
-        replaced.tail[1].cards[0].id = "other".into();
+        replaced.tail[0].cards[0].id = "other".into();
         assert!(!same_search_slots(&last, &replaced));
-        assert_eq!(search_view(&base, 2).tail[0].title, "Artists");
-        assert_eq!(search_view(&base, 3).tail[0].title, "Albums");
-        assert!(search_view(&base, 4).offers_title.is_empty());
-    }
-
-    #[test]
-    fn outside_search_requires_confirmed_marks_and_preserves_a_later_change() {
-        let base = initial();
-        let pending = search_update(&base, &snapshot(false, false), false);
-        assert!(!pending.can_request("r"));
-        let mut confirmed = search_update(&base, &snapshot(true, false), false);
-        assert!(confirmed.can_request("r"));
-        let asked = search_update(&base, &snapshot(true, true), true);
-        assert!(!asked.can_request("r") && asked.offers[0].requested);
-        let mut missed = snapshot(false, false);
-        missed.outside.failed = true;
-        let failed = search_update(&base, &missed, true);
-        assert!(failed.offers_retry && !failed.can_request("r"));
-        mark_search_album(&mut confirmed, "r", true, None);
-        let mut final_page = search_update(&base, &snapshot(true, false), true);
-        carry_search_changes(&mut final_page, &confirmed);
-        assert!(final_page.offers[0].requested && !final_page.can_request("r"));
-        let mut another = search_update(&base, &snapshot(true, false), true);
-        another.request_connection = 99;
-        carry_search_changes(&mut another, &confirmed);
-        assert!(another.can_request("r"));
-        assert!(!serde_json::to_value(another).unwrap().as_object().unwrap().contains_key("outside_search"));
-    }
-
-    #[test]
-    fn outside_search_sketch_follows_a_confirmation_before_the_card_arrives() {
-        let mut found = snapshot(true, false);
-        found.outside.songs[0].0.artist_name = "Skies".into();
-        found.outside.albums[0].artist = "Skies".into();
-        found.outside.albums[0].year = "2020".into();
-        found.outside.songs[0].0.year = "2020".into();
-        let mut songs_only = found.clone();
-        songs_only.outside.albums.clear();
-        let mut early = search_update(&initial(), &songs_only, false);
-        mark_search_album(&mut early, "r", true, None);
-        let mut late = search_update(&initial(), &found, true);
-        carry_search_changes(&mut late, &early);
-        assert!(late.offers[0].requested && late.requested("r"));
-        assert_eq!(late.tail[0].cards[0].subtitle, "Skies • Requested");
-        mark_search_album(&mut late, "r", false, None);
-        assert_eq!(late.tail[0].cards[0].subtitle, "Skies • 2020");
-    }
-
-    #[test]
-    fn outside_search_empty_and_error_states_keep_the_same_slots() {
-        let base = initial();
-        for failed in [false, true] {
-            let update = SearchUpdate { outside: Outside { failed, ..Default::default() }, marks_ready: true };
-            let page = search_update(&base, &update, true);
-            for filter in 0..=3 {
-                let first = search_view(&base, filter);
-                let last = search_view(&page, filter);
-                assert!(last.empty.is_empty() && same_search_slots(&first, &last));
-                assert_eq!(first.offers_title, last.offers_title);
-                assert_eq!(last.offers_retry, failed);
-            }
-        }
+        assert!(!serde_json::to_value(&whole).unwrap().as_object().unwrap().contains_key("beyond"), "who may ask is never written down");
     }
 }

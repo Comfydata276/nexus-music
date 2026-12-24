@@ -866,8 +866,10 @@ mod tests {
         let (entered, waits) = channel();
         let page = std::thread::spawn(move || {
             // (Two: the first copy in a process may bear the number the Jam was given here.)
-            drop(crate::pins::Scene::new().enter());
-            drop(crate::pins::Scene::new().enter());
+            for _ in 0..2 {
+                let _turn = test_loop::apart();
+                crate::asks::scene::library(&[]);
+            }
             entered.send(()).unwrap();
         });
         let early = waits.recv_timeout(std::time::Duration::from_millis(500));

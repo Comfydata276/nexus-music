@@ -13,6 +13,8 @@ use crate::requests::Wanted;
 
 pub(crate) mod kept;
 pub(crate) mod known;
+#[cfg(test)]
+pub(crate) mod scene;
 
 /// How long a read goes on being asked while the server says it is busy.
 const READ_WAIT: Duration = Duration::from_secs(12);
@@ -65,9 +67,15 @@ pub(crate) struct Client<'a> {
     pause: fn(Duration),
 }
 
+fn post(context: Context, body: &[u8]) -> Result<TransportReply, TransportError> {
+    #[cfg(test)]
+    if let Some(answer) = scene::post(body) { return answer; }
+    calls::post(context, asks::PATH, body)
+}
+
 impl Client<'static> {
     pub fn new(context: Context) -> Self {
-        Self { context, send: Box::new(move |body| calls::post(context, asks::PATH, body)), wanted: None, pause: std::thread::sleep }
+        Self { context, send: Box::new(move |body| post(context, body)), wanted: None, pause: std::thread::sleep }
     }
 
     /// For one search: it stops once nobody wants the search, and until then waits for room.
@@ -76,7 +84,7 @@ impl Client<'static> {
         let send = move |body: &[u8]| {
             let waits = waits.clone();
             calls::WAITS.set(Some(Box::new(move || waits())));
-            let answer = calls::post(context, asks::PATH, body);
+            let answer = post(context, body);
             calls::WAITS.set(None);
             answer
         };

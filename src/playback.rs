@@ -3480,6 +3480,9 @@ impl Controller {
 
     /// `index` is the row that was chosen, in the order the page is showing.
     pub fn play_page_track(self: &Rc<Self>, index: usize) {
+        if self.current_route() == Some(Route::Requests) {
+            return self.open_request_row(index);
+        }
         let songs = self.visible_songs();
         // A row that only names a song (one an import couldn't find) has nothing to play.
         if songs.get(index).is_some_and(|song| song.id.is_empty() && song.radio_url.is_empty()) {

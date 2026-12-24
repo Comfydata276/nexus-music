@@ -8,7 +8,7 @@ import "fonts/BricolageGrotesque-ExtraBold.ttf";
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Drag, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow } from "types.slint";
+import { Drag, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, Offered, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow } from "types.slint";
 import { PageStatus, IconButton, Names } from "widgets.slint";
 import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStrip, KeyHome, PlayerBar, SearchOverlay } from "chrome.slint";
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
@@ -19,7 +19,7 @@ import { Guest, GuestPerson, GuestSong, GuestFound, Say } from "guest-types.slin
 import { GuestPanel, GuestBar, GuestNowPlaying, GuestStrip } from "guest.slint";
 import { RecapChoice } from "recap.slint";
 
-export { Theme, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow, Listening, Jam, JamPerson, JamPick, PastJam, PastLine, Guest, GuestPerson, GuestSong, GuestFound, Say, RecapChoice }
+export { Theme, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, Offered, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, Listening, Jam, JamPerson, JamPick, PastJam, PastLine, Guest, GuestPerson, GuestSong, GuestFound, Say, RecapChoice }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
@@ -410,7 +410,7 @@ export component MainWindow inherits Window {
     }
     public pure function lyric-hover(x: length, y: length) -> bool {
         return x >= root.side-width + 2 * Theme.gap && root.pressed-in(x, y) == PressedIn.page
-            && (View.shelves.length > 0 || (!View.offers-first && (View.offers-title != "" || View.tail.length > 0)))
+            && (View.shelves.length > 0 || View.offers-title != "" || View.tail.length > 0)
             && y >= View.search-top + max(0px, View.after-songs + View.scroll-y);
     }
     // The top bar's height (panels start below it), the player bar's, and what is under that:
@@ -736,15 +736,13 @@ export component MainWindow inherits Window {
                 return reject;
             }
             // Tab visits the period choices, month links and charts. F6 still switches to the queue.
-            // Tab reaches the import button first. From the button it moves into the queue.
-            if event.text == Key.Tab && (App.route == "settings" || root.december-keys || root.stats-keys
-                || (App.route == "requests" && self.has-focus && View.server-batch-button != "" && !View.loading && View.error == "")) {
+            if event.text == Key.Tab && (App.route == "settings" || root.december-keys || root.stats-keys) {
                 return reject;
             }
             // Tab or F6 moves the arrow keys between the page and the queue panel. (Back to the
             // page from an empty queue too, or from its "Recently played".)
             if (event.text == Key.Tab || event.text == Key.F6) && !event.modifiers.alt && (root.queue-usable || App.keys-in-queue) {
-                if (App.route == "requests" || root.december-keys || root.stats-keys) && !self.has-focus { self.focus(); }
+                if (root.december-keys || root.stats-keys) && !self.has-focus { self.focus(); }
                 App.keys-in-queue = !App.keys-in-queue;
                 Player.queue-cursor-pressed = false;
                 if App.keys-in-queue && Player.queue-cursor < 0 {

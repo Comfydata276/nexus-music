@@ -4,6 +4,10 @@ export enum Page { home, search, tracklist, artist, grid, settings, lyrics, now-
 
 export enum CardKind { album, artist, playlist, genre, mix, request, outside-artist }
 
+// What the button beside something that isn't in the library does: asks for it; nothing, while
+// it is being asked for; opens Requests; tries again; or opens the library's own.
+export enum Offered { free, asking, requested, again, here }
+
 export struct Track {
     lyric-match: bool,
     lyric-line: string,
@@ -38,10 +42,17 @@ export struct Track {
     unavailable: bool,
     // Waiting for the server to confirm removal from a playlist.
     removing: bool,
+    // On the Requests page: how the request stands, and what can be done about it.
+    standing: string,
+    may-play: bool,
+    may-try-now: bool,
+    may-take-off: bool,
 }
 
 export struct Card {
-    requested: bool,
+    // Of an album that isn't in the library: how it stands, and whether a part of it is here.
+    offered: Offered,
+    part: bool,
     kind: CardKind,
     id: string,
     title: string,
@@ -49,25 +60,27 @@ export struct Card {
     cover: string,
 }
 
-// A song that isn't in the library, which could be had by asking for the album it's on.
+// A song that isn't in the library and could be asked for.
 export struct Offer {
-    // The album it's on, by Lidarr's name for it, and that album's title.
+    mark: Offered,
+    // Its number on the album, on that album's own page.
+    number: string,
+    // The album it's on, by MusicBrainz's name for it, and that album's title.
     album: string,
     album-title: string,
     title: string,
     artist: string,
-    // The first artist credited, by Lidarr's name for them, and what they're called.
+    // The first artist credited, by MusicBrainz's name for them, and what they're called.
     artist-id: string,
     artist-name: string,
     // What to say about where it's from, e.g. "…Something to Be • 2005".
     about: string,
     cover: string,
     duration: string,
-    // The album has already been asked for.
-    requested: bool,
     // Set when it's a song the library has, offered for a playlist: the song's id. The album
-    // and artist ids are then the library's, and `requested` means it's been added.
+    // and artist ids are then the library's, and `requested` says whether it's been added.
     song: string,
+    requested: bool,
 }
 
 // A figure at the top of a page, e.g. "312" over "hours listened".
@@ -312,7 +325,8 @@ export global App {
     in property <string> playing-source;
     // Requests are switched on, so there's a page for them.
     in property <bool> requests;
-    in property <string> requests-status;
+    // The side bar's entry, with how many are on their way: "Requests (3)".
+    in property <string> requests-entry: "Requests";
     in property <bool> queue-open;
     // The queue is open over the page, in a window too narrow to have it beside the page.
     // (Kept apart from `queue-open`, which is remembered: a queue left open in a wide
@@ -374,22 +388,7 @@ export global Search {
 }
 
 // The page currently shown in the main panel.
-export struct BatchRequestLine { title: string, detail: string }
-export struct RequestQueueRow { title: string, detail: string }
-
 export global View {
-    callback server-batch-seen();
-    callback toggle-server-batch();
-    in property <string> server-batch-counts;
-    in property <string> server-batch-button;
-    in property <bool> server-batch-expanded;
-    in property <string> server-batch-notice;
-    in property <string> server-batch-lead: View.server-batch-notice;
-    in property <[BatchRequestLine]> server-batch-lines;
-    in property <[string]> sending-requests;
-    in property <[RequestQueueRow]> queue-rows;
-    in property <[RequestQueueRow]> failed-queue-rows;
-    in property <string> queue-error;
     in property <bool> loading;
     in property <string> error;
     // The header is drawn from what was clicked; the rest of the page is still loading.
@@ -463,10 +462,7 @@ export global View {
     // for, and shelves that go beneath them.
     in property <bool> outside-search;
     in property <bool> looking-outside;
-    in property <bool> marks-pending;
     in property <string> offers-title;
-    // That section goes at the top of the page (what couldn't be asked for), not the foot.
-    in property <bool> offers-first;
     // What the songs that could be asked for are headed; "Songs" if it's empty.
     in property <string> offers-heading;
     in property <string> offers-note;
@@ -487,6 +483,13 @@ export global View {
     in property <[Shelf]> tail;
     callback offer-activated(index: int);
     callback offer-request(index: int);
+    // The buttons of a row on the Requests page.
+    callback play-asked(index: int);
+    callback try-now(index: int);
+    callback take-off(index: int);
+    // More has arrived than is listed; and all of it being wanted.
+    in property <bool> more-arrived;
+    callback show-arrived();
     // Asks for a different set of suggestions.
     callback offers-refresh();
     // What's beyond the library couldn't all be looked up: "Try again" under the note.
@@ -1045,10 +1048,6 @@ export global Settings {
     callback set-check-updates(on: bool);
     callback import-spotify();
     in property <string> requests-account-note;
-    in property <bool> request-singles;
-    in property <string> request-singles-title;
-    in property <string> request-singles-detail;
-    callback set-request-singles(on: bool);
     callback check-requests-source();
     // What this PC is called in the person's list of devices at the Nexus server.
     in property <string> device-name;

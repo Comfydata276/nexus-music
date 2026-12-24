@@ -720,9 +720,8 @@ pub struct Controller {
     /// the current one, and the timer and flag for keeping the library copy up to date.
     /// How the last import of playlists went, as a page to show, and the songs it couldn't find.
     import_report: RefCell<Option<PageData>>,
-    import_missing: RefCell<Vec<crate::import::Wanted>>,
+    import_missing: RefCell<Vec<asking::ImportMissing>>,
     /// The same songs with the playlist each belongs in: (album, the song for that playlist).
-    import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
     /// The copy of the library and the artist whose page could not be brought up to it (C98).
     arrived_in_vain: RefCell<Option<(u64, String)>>,
     /// What is known of the person's requests, and what of them is still to be told.
@@ -942,7 +941,6 @@ impl Controller {
             retry_timer: slint::Timer::default(),
             import_report: RefCell::new(None),
             import_missing: RefCell::default(),
-            import_fills: RefCell::default(),
             arrived_in_vain: Default::default(),
             asking: Default::default(),
             requests_ticks: Cell::new(0),
@@ -2708,23 +2706,11 @@ impl Controller {
                 ..Default::default()
             })
             .collect();
-        // With requests switched on, the albums those songs are on can be asked for.
-        *self.import_missing.borrow_mut() = reports.iter().flat_map(|report| report.missing.iter().cloned()).collect();
-        *self.import_fills.borrow_mut() = reports
-            .iter()
-            .flat_map(|report| {
-                report.missing.iter().map(|wanted| {
-                    let fill = crate::asked::Fill {
-                        playlist: report.playlist.clone(),
-                        playlist_name: report.name.clone(),
-                        title: wanted.title.clone(),
-                        artists: wanted.artists.clone(),
-                        seconds: wanted.seconds,
-                        added: wanted.added,
-                    };
-                    (wanted.album.clone(), fill)
-                })
-            })
+        // With requests switched on, those songs can be asked for.
+        *self.import_missing.borrow_mut() = reports.iter()
+            .flat_map(|report| report.missing.iter().map(|wanted| asking::ImportMissing {
+                song: wanted.clone(), playlist: report.playlist.clone(), name: report.name.clone(),
+            }))
             .collect();
         let page = PageData {
             title: "Imported from Spotify".into(),
@@ -3685,6 +3671,9 @@ impl Controller {
                                 shelf.cards.retain(|card| !part.has_artist_album(&card.title));
                                 if !shelf.cards.is_empty() {
                                     part.shelves.push(shelf);
+                                    // (What its buttons ask for goes with it.)
+                                    part.beyond = ctl.page.borrow().beyond.clone();
+                                    part.request_connection = ctl.page.borrow().request_connection;
                                 }
                             }
                             ctl.apply_if_changed(part);
@@ -3942,6 +3931,8 @@ impl Controller {
                     && old.song_notes == data.song_notes
                     && old.album_numbers == data.album_numbers
                     && old.disc_sections == data.disc_sections
+                    && old.asked == data.asked
+                    && old.asked_sections == data.asked_sections
                     && self.tracks_model.row_count() == self.track_view.borrow().map.len(),
                 old.tiles == data.tiles && !old.tiles.is_empty(),
                 old.shelves == data.shelves && !old.shelves.is_empty(),
@@ -3971,11 +3962,11 @@ impl Controller {
         let outside_search = data.beyond.as_ref().is_some_and(|found| found.of_search());
         view.set_outside_search(outside_search);
         view.set_looking_outside(data.beyond.as_ref().is_some_and(|found| !found.done));
-        view.set_offers_first(data.offers_first);
         view.set_offers_title(data.offers_title.as_str().into());
         view.set_offers_heading(data.offers_heading.as_str().into());
         view.set_offers_note(data.offers_note.as_str().into());
         view.set_offers_retry(data.offers_retry);
+        view.set_more_arrived(data.more_arrived);
         if self.page.borrow().offers != data.offers || data.offers.is_empty() {
             let offers = data.offers
                 .iter()
@@ -4093,7 +4084,8 @@ impl Controller {
             Before::Page(old) => (old.disc_sections, old.album_numbers),
             Before::Moved(..) => (page.disc_sections, page.album_numbers),
         };
-        if page.disc_sections || old_flags != (false, page.album_numbers) || self.tracks_model.row_count() != old_map.len() {
+        // (A request's row has more to it than the song it is drawn from.)
+        if page.disc_sections || page.request_page || old_flags != (false, page.album_numbers) || self.tracks_model.row_count() != old_map.len() {
             return false;
         }
         let old_added = self.page_added.borrow().clone();
@@ -4724,6 +4716,10 @@ impl Controller {
                     row.section = format!("Disc {}", song.disc_number.max(1)).into();
                     sections += 1;
                 }
+                if let Some(section) = data.asked_sections.get(i).filter(|section| !section.is_empty()) {
+                    row.section = section.as_str().into();
+                    sections += 1;
+                }
                 row.sections_before = sections;
                 row
             })
@@ -4748,6 +4744,12 @@ impl Controller {
         };
         if data.album_numbers && song.track > 0 {
             row.number = song.track.to_string().into();
+        }
+        if let Some(asked) = data.asked.get(i) {
+            row.standing = std::mem::take(&mut row.added);
+            row.may_play = asked.own.is_some();
+            row.may_try_now = asked.may_try_again;
+            row.may_take_off = asked.may_take_back;
         }
         row
     }
@@ -4784,6 +4786,10 @@ impl Controller {
             unavailable: missing || self.is_offline() && !self.plays_offline(song),
             removing: false,
             downloaded: self.downloads.borrow().has(&song.id),
+            standing: SharedString::default(),
+            may_play: false,
+            may_try_now: false,
+            may_take_off: false,
         }
     }
 
@@ -5543,6 +5549,11 @@ impl Controller {
                 Some(Route::Import) => ctl.prompt_request_missing_songs(),
                 Some(Route::OutsideAlbum(_)) => ctl.ask_for_album_shown(),
                 Some(Route::OutsideArtist(_)) => ctl.prompt_request_all(),
+                // "Find music": the cursor goes into the search box.
+                Some(Route::Requests) => {
+                    let app = ctl.ui.global::<ui::App>();
+                    app.set_search_focus(app.get_search_focus() + 1);
+                }
                 _ => {}
             });
         });
@@ -5551,6 +5562,9 @@ impl Controller {
         });
         view.on_try_now(|index| {
             with(|ctl| ctl.request_row(index, asking::RowPress::TryNow));
+        });
+        view.on_show_arrived(|| {
+            with(|ctl| ctl.show_arrived());
         });
         view.on_play_asked(|index| {
             with(|ctl| ctl.request_row(index, asking::RowPress::Play));
@@ -6568,13 +6582,12 @@ mod artist_revisit {
     }
 
     /// C98: the copy of the library has an album the open page says is missing: the page is
-    /// brought up to it by one question to the music server, none to Lidarr, in one step.
+    /// brought up to it by one question to the music server, none to the Nexus server, in one step.
     #[test]
     fn an_album_that_came_in_goes_to_the_albums_of_the_open_page_by_itself() {
         let event_loop = test_loop::take();
         let enter = |albums: &[(&str, &str)]| {
-            let scene = albums.iter().fold(crate::pins::Scene::new(), |scene, (id, title)| scene.album(id, title, "Slow Signal"));
-            scene.enter_in(&event_loop);
+            crate::asks::scene::library(&albums.iter().map(|(id, title)| (*id, *title, "Slow Signal")).collect::<Vec<_>>());
         };
         let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let heard = asked.clone();
@@ -6667,7 +6680,7 @@ mod artist_revisit {
     /// server. The answer draws nothing where they are now, and keeps nothing.
     fn the_artists_answer_comes_after_going_to(to: Route) {
         let event_loop = test_loop::take();
-        crate::pins::Scene::new().without_lidarr().album("a1", "Long Hours", "Slow Signal").album("a2", "Tides", "Slow Signal").enter_in(&event_loop);
+        crate::asks::scene::library(&[("a1", "Long Hours", "Slow Signal"), ("a2", "Tides", "Slow Signal")]);
         let server = fake::server(|target, _, stream| fake::ok(stream, if target.starts_with("/rest/getArtist?") {
             r#""artist":{"id":"art","name":"Slow Signal","album":[
                 {"id":"a1","name":"Long Hours","artist":"Slow Signal","artistId":"art","year":2020},
@@ -6737,16 +6750,19 @@ mod artist_revisit {
 
     fn check_refresh(force: bool) {
         let event_loop = test_loop::take();
-        crate::pins::Scene::new()
-            .answer("GET lidarr.test/api/v1/artist", "[]")
-            .answer(
-                "GET musicbrainz.org/ws/2/release-group?artist=acacia-id",
-                r#"{"release-groups":[{"id":"missing","title":"New away","primary-type":"Album","first-release-date":"2024-05-01"}]}"#,
-            ).enter_in(&event_loop);
+        use nexus_core::nexus::asks::{Answer, Call, FoundArtist, Mbid};
+        const ACACIA: &str = "acac1a00-0000-4000-a000-000000000001";
+        let _scene = crate::asks::scene::server(|call| match call {
+            Call::Artist { artist_id } if artist_id.as_str() == ACACIA => Answer::Artist {
+                artist: FoundArtist { artist_id: Mbid::new(ACACIA).unwrap(), name: crate::asks::scene::text("Acacia"), about: None, picture: None },
+                albums: vec![crate::asks::scene::album(9, "New away")],
+            },
+            other => panic!("{other:?}"),
+        });
         let server = fake::server(|target, _, stream| {
             let reply = match target.split('?').next().unwrap() {
                 "/rest/getArtist" => r#""artist":{"id":"art","name":"Acacia","album":[{"id":"own","name":"Home","artist":"Acacia","artistId":"art"}]}"#,
-                "/rest/getArtistInfo2" => r#""artistInfo2":{"biography":"New bio","musicBrainzId":"acacia-id"}"#,
+                "/rest/getArtistInfo2" => r#""artistInfo2":{"biography":"New bio","musicBrainzId":"acac1a00-0000-4000-a000-000000000001"}"#,
                 "/rest/getTopSongs" => r#""topSongs":{"song":[{"id":"new","title":"Shade","artistId":"art","artist":"Acacia"}]}"#,
                 _ => "",
             };
@@ -6803,67 +6819,3 @@ mod artist_revisit {
     }
 }
 
-#[test]
-fn outside_search_back_during_first_paint_starts_a_new_lookup_and_finishes() {
-    let event_loop = test_loop::take();
-    crate::pins::Scene::new()
-        .answer("GET lidarr.test/api/v1/artist/lookup", "[]")
-        .answer("GET lidarr.test/api/v1/album/lookup",
-            r#"[{"title":"Rain","foreignAlbumId":"rain","albumType":"Album","artist":{"artistName":"Skies","foreignArtistId":"sky"}}]"#)
-        .answer("GET musicbrainz.org/ws/2/recording", r#"{"recordings":[]}"#)
-        .enter_in(&event_loop);
-    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("back-to-search")));
-    let ctl = Controller::test_window(Paths::in_dir(&folder));
-    ctl.set_test_client(Client::new("http://127.0.0.1:1", "fixture", "fixture"));
-    let route = Route::Search("Rain".into());
-    let key = route.cache_key();
-    let first = PageData { local: true, outside_search: Some(Default::default()), ..Default::default() };
-    ctl.remember(&key, Instant::now(), first);
-    let cached_first_paint = ctl.cache.borrow().contains_key(&key);
-    {
-        let mut nav = ctl.nav.borrow_mut();
-        nav.history.push(HistoryEntry { route, scroll: 0. });
-        nav.history.push(HistoryEntry { route: Route::OutsideAlbum("rain".into()), scroll: 0. });
-        nav.index = 1;
-        nav.generation = 2;
-        pages::SEARCHES.lock().unwrap().started(&key, 1);
-    }
-    ctl.step(-1);
-    assert!(pages::search_current(&key, 3));
-    ctl.end_unanswered_search(&key, 1);
-    let until = Instant::now() + Duration::from_secs(5);
-    while pages::search_current(&key, 3) {
-        event_loop.jobs.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()();
-    }
-    let page = ctl.page.borrow();
-    assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == "rain"));
-    assert!(!page.offers_retry && !page.offers_note.starts_with("Looking"));
-    assert!(!cached_first_paint, "the unfinished first paint was offered to Back");
-    ctl.release_test_window();
-    let _ = std::fs::remove_dir_all(folder);
-}
-
-#[test]
-fn outside_search_updates_the_visible_song_and_its_sketch_card_without_a_lidarr_offer() {
-    let _event_loop = test_loop::take();
-    let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("sketch-card")));
-    let ctl = Controller::test_window(Paths::in_dir(&folder));
-    ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search("Low Tide".into()), scroll: 0. });
-    let mut page = PageData { outside_search: Some(Default::default()), ..Default::default() };
-    page.outside_search.as_mut().unwrap().marks_ready = true;
-    page.offers.push(pages::OfferData { album: "r".into(), artist_name: "Skies".into(), ..Default::default() });
-    page.tail.push(pages::ShelfData {
-        title: "Albums".into(),
-        cards: vec![CardData { kind: Kind::Request, id: "r".into(), title: "Rain".into(), subtitle: "Skies".into(), ..Default::default() }],
-        ..Default::default()
-    });
-    ctl.apply_page(page, 0.);
-    let view = ctl.ui.global::<ui::View>();
-    let cards = view.get_tail().row_data(1).unwrap().cards;
-    ctl.album_request_changed(&nexus_core::lidarr::Offers::new(), "r", true);
-    assert!(view.get_offers().row_data(0).unwrap().requested);
-    assert!(cards.row_data(0).unwrap().requested);
-    assert_eq!(cards.row_data(0).unwrap().subtitle, "Skies • Requested");
-    ctl.release_test_window();
-    let _ = std::fs::remove_dir_all(folder);
-}

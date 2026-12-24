@@ -8,7 +8,7 @@ import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
-import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -589,11 +589,16 @@ component SectionTitle inherits Rectangle {
     }
 }
 
-// A song that isn't in the library: where it's from, and a button to ask for the album.
+// A song that isn't in the library: where it's from, and a button to ask for it.
 component OfferRow inherits Rectangle {
     in property <Offer> offer;
     callback activated;
     callback request;
+    // Offered for a playlist from the library, not from beyond it.
+    property <bool> own: self.offer.song != "";
+    property <bool> settled: self.own ? self.offer.requested : self.offer.mark == Offered.requested || self.offer.mark == Offered.here;
+    // On an album's own page the album needn't be named.
+    property <string> about: !self.own && self.offer.mark == Offered.asking ? "Asking…" : self.offer.about;
 
     height: 56px;
     border-radius: 6px;
@@ -601,7 +606,7 @@ component OfferRow inherits Rectangle {
     animate background { duration: 120ms; }
 
     accessible-role: list-item;
-    accessible-label: root.offer.title + ", " + root.offer.artist + ", " + root.offer.about;
+    accessible-label: root.offer.title + ", " + root.offer.artist + (root.about != "" ? ", " + root.about : "");
     accessible-action-default => { root.activated(); }
 
     touch := TouchArea {
@@ -614,7 +619,17 @@ component OfferRow inherits Rectangle {
         padding-right: 8px;
         spacing: 12px;
 
-        VerticalLayout {
+        if root.offer.number != "": Text {
+            width: 40px;
+            text: root.offer.number;
+            color: Theme.muted;
+            font-size: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+
+        if root.offer.number == "": VerticalLayout {
             alignment: center;
             Cover {
                 width: 40px;
@@ -646,7 +661,7 @@ component OfferRow inherits Rectangle {
                 text: root.offer.artist;
                 enabled: root.offer.artist-id != "";
                 clicked => {
-                    View.card-activated({ kind: root.offer.song != "" ? CardKind.artist : CardKind.outside-artist, id: root.offer.artist-id, title: root.offer.artist-name });
+                    View.card-activated({ kind: root.own ? CardKind.artist : CardKind.outside-artist, id: root.offer.artist-id, title: root.offer.artist-name });
                 }
             }
         }
@@ -658,9 +673,9 @@ component OfferRow inherits Rectangle {
             preferred-width: 0px;
 
             LinkText {
-                text: root.offer.about;
+                text: root.about;
                 clicked => {
-                    if root.offer.song != "" {
+                    if root.own {
                         View.card-activated({ kind: CardKind.album, id: root.offer.album, title: root.offer.album-title, subtitle: root.offer.artist-name, cover: root.offer.cover });
                     } else {
                         root.activated();
@@ -684,14 +699,16 @@ component OfferRow inherits Rectangle {
             add := IconButton {
                 width: 36px;
                 height: 36px;
-                // A row that only says what couldn't be asked for has nothing to add.
-                visible: (root.offer.album != "" || root.offer.song != "") && !View.marks-pending;
-                enabled: !View.outside-search || !root.offer.requested;
-                icon: root.offer.requested ? Icons.check : Icons.plus;
+                visible: root.own || root.offer.mark != Offered.asking;
+                icon: root.settled ? Icons.check : Icons.plus;
                 icon-size: 20px;
-                tint: root.offer.requested ? Theme.accent-bright : Theme.muted;
-                label: root.offer.song != "" ? (root.offer.requested ? "Added to this playlist" : "Add to this playlist")
-                    : root.offer.requested ? "“" + root.offer.album-title + "” has been asked for" : "Request “" + root.offer.album-title + "”";
+                tint: root.settled ? Theme.accent-bright : Theme.muted;
+                keyboard: !root.own;
+                label: root.own ? (root.offer.requested ? "Added to this playlist" : "Add to this playlist")
+                    : root.offer.mark == Offered.here ? "“" + root.offer.title + "” is in your library"
+                    : root.offer.mark == Offered.requested ? "“" + root.offer.title + "” is requested"
+                    : root.offer.mark == Offered.again ? "Try “" + root.offer.title + "” again"
+                    : "Request “" + root.offer.title + "”";
                 clicked => { root.request(); }
             }
         }
@@ -715,14 +732,6 @@ component ShelfView inherits Rectangle {
         y: 0;
         text: root.shelf.title;
         route: root.shelf.route;
-    }
-
-    if View.outside-search && root.shelf.cards.length == 0: Text {
-        x: Theme.page-pad;
-        y: 56px;
-        text: View.looking-outside ? "Looking…" : View.offers-retry ? "Results unavailable" : "No matches";
-        color: Theme.muted;
-        font-size: 13px;
     }
 
     for card[index] in root.shelf.cards: Rectangle {
@@ -820,8 +829,7 @@ component TileGrid inherits Rectangle {
     }
 }
 
-// Two fixed slots per shelf on All. The complete grid lives on the kind's tab.
-// Both slots and their labels keep their geometry while the other calls finish.
+// Two of a kind on All. The complete grid lives on the kind's tab.
 component OutsideColumn inherits Rectangle {
     in property <Shelf> shelf;
     height: 148px;
@@ -877,35 +885,23 @@ component OutsideColumn inherits Rectangle {
                 color: Theme.muted;
                 overflow: elide;
             }
-            if self.album && !View.marks-pending: IconButton {
+            if self.album && self.item.offered != Offered.asking: IconButton {
                 x: parent.width - self.width - 2px;
-                icon: parent.item.requested ? Icons.check : Icons.plus;
-                tint: parent.item.requested ? Theme.accent-bright : Theme.muted;
-                enabled: !parent.item.requested;
+                property <bool> settled: parent.item.offered == Offered.requested || parent.item.offered == Offered.here;
+                icon: self.settled ? Icons.check : Icons.plus;
+                tint: self.settled ? Theme.accent-bright : Theme.muted;
                 keyboard: true;
-                label: parent.item.requested ? "Already requested" : "Request " + parent.item.title;
+                label: parent.item.offered == Offered.here ? "“" + parent.item.title + "” is in your library"
+                    : parent.item.offered == Offered.requested ? "“" + parent.item.title + "” is requested"
+                    : parent.item.offered == Offered.again ? "Try “" + parent.item.title + "” again"
+                    : parent.item.part ? "Request the rest of “" + parent.item.title + "”" : "Request “" + parent.item.title + "”";
                 clicked => { View.card-play(parent.item, true); }
             }
         }
-        if index >= root.shelf.cards.length && View.looking-outside: Rectangle {
-            x: 6px;
-            width: parent.width - 12px;
-            height: 38px;
-            border-radius: 6px;
-            background: #ffffff07;
-        }
-    }
-
-    if root.shelf.cards.length == 0 && !View.looking-outside: Text {
-        x: Theme.page-pad;
-        y: 56px;
-        text: View.offers-retry ? "Results unavailable" : "No matches";
-        color: Theme.muted;
-        font-size: 13px;
     }
 }
 
-// Music that isn't in the library: what could be asked for, or (on Requests) couldn't be.
+// Music that isn't in the library: the songs, then on All the albums and the artists.
 component OffersBlock inherits VerticalLayout {
     // A line above it, when it follows something.
     in property <bool> ruled;
@@ -970,29 +966,19 @@ component OffersBlock inherits VerticalLayout {
         }
     }
 
-    if View.outside-search && View.kind == 0: HorizontalLayout {
-        for shelf in View.tail: OutsideColumn {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            preferred-width: 0px;
-            shelf: shelf;
-        }
+    // One answer comes for all of it, so these are the only rows that are ever taken away.
+    if View.looking-outside: SkeletonRows { rows: 4; }
+
+    if !View.looking-outside && View.outside-search && !View.offers-retry && View.offers.length == 0 && View.tail.length == 0: Text {
+        x: Theme.page-pad;
+        text: "No matches";
+        color: Theme.muted;
+        font-size: 13px;
     }
 
-    if View.offers.length > 0 || (View.outside-search && View.kind <= 1): SectionTitle {
+    if View.offers.length > 0: SectionTitle {
         text: View.offers-heading != "" ? View.offers-heading : "Songs";
         route: View.offers-route;
-    }
-
-    if View.outside-search && View.kind <= 1 && View.offers.length == 0: Rectangle {
-        height: 56px;
-        if View.looking-outside: SkeletonRows { rows: 1; }
-        if !View.looking-outside: Text {
-            x: Theme.page-pad;
-            text: View.offers-retry ? "Results unavailable" : "No matching songs";
-            font-size: 13px;
-            color: Theme.muted;
-        }
     }
 
     for offer[index] in View.offers: HorizontalLayout {
@@ -1002,6 +988,143 @@ component OffersBlock inherits VerticalLayout {
             offer: offer;
             activated => { View.offer-activated(index); }
             request => { View.offer-request(index); }
+        }
+    }
+
+    if View.outside-search && View.kind == 0: HorizontalLayout {
+        for shelf in View.tail: OutsideColumn {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
+            shelf: shelf;
+        }
+    }
+}
+
+// Something asked for: what it is and how it stands, in as many lines as that takes, and what
+// can be done about it. The first of each part of the page carries that part's heading.
+component RequestRow inherits VerticalLayout {
+    in property <Track> track;
+    // The keyboard is on it.
+    in property <bool> marked;
+    // There is more of this part than is listed.
+    in property <bool> more;
+    callback activated;
+    callback menu(x: length, y: length);
+    callback play;
+    callback try-now;
+    callback take-off;
+
+    if root.track.section != "": HorizontalLayout {
+        // (The row's own place is 12 px in from the page's side.)
+        SectionTitle {
+            horizontal-stretch: 1;
+            text: root.track.section;
+        }
+        if root.more: VerticalLayout {
+            alignment: center;
+            padding-right: Theme.page-pad - 12px;
+            LinkText {
+                text: "Show all";
+                font-weight: 600;
+                keyboard: true;
+                clicked => { View.show-arrived(); }
+            }
+        }
+    }
+
+    Rectangle {
+        border-radius: 6px;
+        background: root.track.selected || root.marked ? Theme.press : touch.has-hover ? Theme.hover : transparent;
+        accessible-role: list-item;
+        accessible-label: root.track.title + ", " + root.track.artist + ", " + root.track.standing;
+        accessible-action-default => { root.activated(); }
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.activated(); }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                    root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 12px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Cover {
+                    width: 40px;
+                    height: 40px;
+                    art: root.track.cover;
+                    placeholder: Icons.disc-3;
+                    detail: 48px;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+
+                Text {
+                    text: root.track.title;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 500;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+
+                // How it stands is never cut off: it takes another line if it must.
+                Text {
+                    text: root.track.artist + " • " + root.track.standing;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 0;
+
+                if root.track.may-play: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Play";
+                        compact: true;
+                        keyboard: true;
+                        clicked => { root.play(); }
+                    }
+                }
+                if root.track.may-try-now: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Try now";
+                        compact: true;
+                        keyboard: true;
+                        clicked => { root.try-now(); }
+                    }
+                }
+                if root.track.may-take-off: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: "Take off";
+                        compact: true;
+                        keyboard: true;
+                        clicked => { root.take-off(); }
+                    }
+                }
+            }
         }
     }
 }
@@ -1153,104 +1276,6 @@ export component StackPage inherits Rectangle {
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
-                }
-            }
-
-            for words in View.sending-requests: HorizontalLayout {
-                padding-left: Theme.page-pad;
-                padding-right: Theme.page-pad;
-                Text { text: words; color: Theme.text; font-size: 14px; wrap: word-wrap; }
-            }
-
-            if App.route == "requests" && (View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || (View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead)): VerticalLayout {
-                padding-left: Theme.page-pad; padding-right: Theme.page-pad; padding-bottom: 10px; spacing: 8px;
-                if View.queue-error != "" && View.queue-error != View.empty && View.queue-error != View.server-batch-lead: Text { text: View.queue-error; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
-                if View.queue-rows.length > 0: Text { text: "In progress"; color: Theme.text; font-family: Theme.display; font-size: 21px; font-weight: 700; }
-                for row in View.queue-rows: VerticalLayout {
-                    spacing: 2px;
-                    Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-                    Text { text: row.detail; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
-                }
-                if View.failed-queue-rows.length > 0: VerticalLayout {
-                    padding-top: View.queue-rows.length > 0 ? 12px : 0px; spacing: 8px;
-                    Text { text: "Didn't go through"; color: Theme.text; font-family: Theme.display; font-size: 21px; font-weight: 700; }
-                    for row in View.failed-queue-rows: VerticalLayout {
-                        spacing: 2px;
-                        Text { text: row.title; color: Theme.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-                        Text { text: row.detail; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
-                    }
-                }
-            }
-
-            if App.route == "requests" && View.server-batch-notice != "": VerticalLayout {
-                padding-left: Theme.page-pad;
-                padding-right: Theme.page-pad + (View.server-batch-button != "" ? root.panel-overlap : 0px);
-                padding-bottom: 10px;
-                spacing: 8px;
-
-                Text {
-                    text: "Batch progress";
-                    color: Theme.text;
-                    font-family: Theme.display;
-                    font-size: 21px;
-                    font-weight: 700;
-                }
-
-                result := Text {
-                    text: View.server-batch-notice;
-                    color: Theme.muted;
-                    font-size: 14px;
-                    wrap: word-wrap;
-                }
-
-                Timer {
-                    interval: 250ms;
-                    running: result.height > 0px
-                        && result.absolute-position.y + result.height <= scroll.absolute-position.y + scroll.visible-height
-                        && result.absolute-position.y + result.height > scroll.absolute-position.y
-                        && (result.height > scroll.visible-height || result.absolute-position.y >= scroll.absolute-position.y);
-                    triggered => { View.server-batch-seen(); }
-                }
-
-                if View.server-batch-counts != "": Text {
-                    text: View.server-batch-counts;
-                    color: Theme.muted;
-                    font-size: 14px;
-                    wrap: word-wrap;
-                }
-
-                if View.server-batch-button != "": HorizontalLayout {
-                    alignment: start;
-                    TextButton {
-                        keyboard: true;
-                        text: View.server-batch-button;
-                        clicked => { View.toggle-server-batch(); }
-                        keys-gained => {
-                            App.keys-in-queue = false;
-                            if self.absolute-position.y < scroll.absolute-position.y {
-                                scroll.content-y += scroll.absolute-position.y - self.absolute-position.y + 8px;
-                            } else if self.absolute-position.y + self.height > scroll.absolute-position.y + scroll.visible-height {
-                                scroll.content-y -= self.absolute-position.y + self.height - scroll.absolute-position.y - scroll.visible-height + 8px;
-                            }
-                        }
-                    }
-                }
-
-                for line in View.server-batch-lines: VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: line.title;
-                        color: Theme.text;
-                        font-size: 14px;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: line.detail;
-                        color: Theme.muted;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
                 }
             }
 
@@ -1431,7 +1456,7 @@ export component StackPage inherits Rectangle {
                 rows: 4;
             }
 
-            if View.empty != "" && !(App.route == "requests" && View.empty == View.server-batch-lead) && !(App.route == "requests" && View.empty == "You haven't asked for any music yet. Search for something that isn't in your library to make a request." && (View.sending-requests.length > 0 || View.queue-rows.length > 0 || View.failed-queue-rows.length > 0 || View.server-batch-lines.length > 0 || View.server-batch-button != "")): VerticalLayout {
+            if View.empty != "": VerticalLayout {
                 padding: Theme.page-pad;
                 padding-top: 48px;
                 Text {
@@ -1441,11 +1466,6 @@ export component StackPage inherits Rectangle {
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-            }
-
-            if View.offers-first: OffersBlock { }
-            if View.offers-first && View.offers.length > 0: Rectangle {
-                height: 12px;
             }
 
             for shelf in View.lead: ShelfView {
@@ -1484,7 +1504,17 @@ export component StackPage inherits Rectangle {
                         }
                     }
                 }
-                TrackRow {
+                if App.route == "requests": RequestRow {
+                    track: track;
+                    marked: index == View.cursor-row;
+                    more: index == 0 && View.more-arrived;
+                    activated => { View.track-activated(index); }
+                    menu(x, y) => { View.track-menu(index, x, y); }
+                    play => { View.play-asked(index); }
+                    try-now => { View.try-now(index); }
+                    take-off => { View.take-off(index); }
+                }
+                if App.route != "requests": TrackRow {
                     track: track;
                     show-album: View.show-album && root.width >= 600px;
                     show-cover: View.show-cover;
@@ -1508,7 +1538,7 @@ export component StackPage inherits Rectangle {
                 changed y => { if index == 0 { View.after-songs = self.y; } }
             }
 
-            if !View.offers-first: OffersBlock {
+            OffersBlock {
                 ruled: true;
                 property <bool> first: View.shelves.length == 0;
                 init => { if self.first { View.after-songs = self.y; } }
@@ -3330,16 +3360,6 @@ export component SettingsPage inherits Rectangle {
                             color: Theme.muted;
                             wrap: word-wrap;
                             font-size: 14px;
-                        }
-
-                        if App.requests: SettingRow {
-                            title: Settings.request-singles-title;
-                            detail: Settings.request-singles-detail;
-                            Toggle {
-                                on: Settings.request-singles;
-                                label: Settings.request-singles-title;
-                                toggled(on) => { Settings.set-request-singles(on); }
-                            }
                         }
 
                         if Settings.sync-note != "" || (!Linked.one-host && Linked.available && Settings.nexus-live != ""): Text {

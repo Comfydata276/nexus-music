@@ -92,6 +92,8 @@ fn usable(choice: &Selection, session: Option<Context>) -> bool {
 }
 
 pub(crate) fn current() -> Option<Connection> {
+    #[cfg(test)]
+    if let Some(connection) = crate::asks::scene::connection() { return Some(connection); }
     selected().filter(|choice| choice.route == Some(Route::On)).map(|choice| Connection { context: choice.session, number: choice.number })
 }
 

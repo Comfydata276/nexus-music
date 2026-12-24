@@ -49,6 +49,8 @@ pub(super) struct Asking {
     trouble: Cell<Option<Trouble>>,
     /// The library is being looked at a second time for the same arrivals.
     again: Cell<bool>,
+    /// All that has arrived is listed, not only the newest.
+    all_arrived: Cell<bool>,
     /// Songs are being put into the playlists that waited for them.
     filling: Cell<bool>,
 }
@@ -58,6 +60,14 @@ impl Asking {
     pub(super) fn forget_note(&self) {
         self.note.take();
     }
+}
+
+/// A song of an imported playlist that the library didn't have, and the playlist it was for
+/// (no id: it was not made, for want of songs).
+pub(super) struct ImportMissing {
+    pub song: crate::import::Wanted,
+    pub playlist: String,
+    pub name: String,
 }
 
 /// What was pressed on a row of the Requests page.
@@ -186,6 +196,7 @@ impl Controller {
     /// The page is opened, with what is known at once.
     pub(super) fn open_requests(self: &Rc<Self>, scroll: f32) {
         self.asking.place.take();
+        self.asking.all_arrived.set(false);
         let known = self.requests_page();
         self.apply_page(known.unwrap_or_else(pages::opening_requests), scroll);
         self.look_at_requests();
@@ -194,7 +205,7 @@ impl Controller {
     fn requests_page(&self) -> Option<PageData> {
         let index = crate::search::current();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-        let page = beyond::requests(&self.asking.known.borrow(), now, index.as_deref(), line);
+        let page = beyond::requests(&self.asking.known.borrow(), now, self.asking.all_arrived.get(), index.as_deref(), line);
         let Some(trouble) = self.asking.trouble.get() else { return page };
         // Rows that were known stay, with the words for why they may be old above them.
         let mut page = page.unwrap_or_else(pages::opening_requests);
@@ -274,6 +285,16 @@ impl Controller {
     pub(crate) fn asked_row(&self, row: usize) -> Option<beyond::Asked> {
         let at = self.song_index(row)?;
         self.page.borrow().asked.get(at).cloned()
+    }
+
+    pub(crate) fn open_request_row(self: &Rc<Self>, row: usize) {
+        if let Some(asked) = self.asked_row(row) { self.open_asked(&asked); }
+    }
+
+    /// "Show all" of what has arrived.
+    pub(super) fn show_arrived(self: &Rc<Self>) {
+        self.asking.all_arrived.set(true);
+        self.draw_requests();
     }
 
     pub(super) fn request_row(self: &Rc<Self>, row: i32, press: RowPress) {
@@ -473,9 +494,9 @@ impl Controller {
 
     pub(super) fn import_wants(&self) -> Vec<Fill> {
         let asked = chrono::Utc::now().timestamp();
-        self.import_missing.borrow().iter().zip(self.import_fills.borrow().iter())
-            .filter_map(|(wanted, (_, fill))| {
-                Some(Fill { what: wanted_song(wanted)?, playlist: fill.playlist.clone(), name: fill.playlist_name.clone(), added: fill.added, asked })
+        self.import_missing.borrow().iter()
+            .filter_map(|missing| {
+                Some(Fill { what: wanted_song(&missing.song)?, playlist: missing.playlist.clone(), name: missing.name.clone(), added: missing.song.added, asked })
             })
             .collect()
     }
@@ -736,3 +757,6 @@ fn wanted_song(wanted: &crate::import::Wanted) -> Option<What> {
     let song = asks::Song::named(asks::Text::new(&wanted.title)?, artist);
     Some(What::Song(asks::Song { album: asks::Text::new(&wanted.album), length_ms: (wanted.seconds > 0).then(|| wanted.seconds.saturating_mul(1000)), ..song }))
 }
+
+#[cfg(test)]
+mod tests;

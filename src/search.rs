@@ -613,14 +613,14 @@ pub fn set_playlists(playlists: Vec<CardData>) {
 
 /// The playlists whose name has every word that was typed, or the start of it.
 pub fn playlists_matching(query: &str) -> Vec<CardData> {
-    let typed = crate::musicbrainz::words(query);
+    let typed = nexus_core::text::words(query);
     if typed.is_empty() {
         return Vec::new();
     }
     let Ok(all) = PLAYLISTS.read() else { return Vec::new() };
     all.iter()
         .filter(|playlist| {
-            let name = crate::musicbrainz::words(&playlist.title);
+            let name = nexus_core::text::words(&playlist.title);
             typed.iter().all(|word| name.iter().any(|part| part.starts_with(word.as_str())))
         })
         .cloned()

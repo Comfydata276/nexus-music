@@ -306,6 +306,13 @@ export component Sidebar inherits Rectangle {
                         clicked => { App.navigate("liked"); }
                     }
 
+                    if App.requests: NavItem {
+                        icon: Icons.circle-arrow-down;
+                        text: App.requests-entry;
+                        selected: App.route == "requests";
+                        clicked => { App.navigate("requests"); }
+                    }
+
                     NavItem {
                         icon: Icons.chart-no-axes-column;
                         text: "Your stats";
@@ -318,13 +325,6 @@ export component Sidebar inherits Rectangle {
                         text: App.download-status == "" ? "Downloads" : App.download-status;
                         selected: App.route == "downloads";
                         clicked => { App.navigate("downloads"); }
-                    }
-
-                    if App.requests: NavItem {
-                        icon: Icons.circle-arrow-down;
-                        text: App.requests-status == "" ? "Requests" : App.requests-status;
-                        selected: App.route == "requests";
-                        clicked => { App.navigate("requests"); }
                     }
 
                     if Jam.offered || Guest.offered: NavItem {

@@ -1,0 +1,105 @@
+//! For tests of the pages and of the window: a Nexus server that takes requests, answered for
+//! here, and this PC's copy of the library. Both belong to the whole app, so a test holds the
+//! window's loop (`test_loop`) for as long as it has them.
+
+use std::sync::{Arc, Mutex};
+
+use nexus_core::nexus::account::{AccountId, Receipt, Reply, SessionId, Stamp, StampTag};
+use nexus_core::nexus::asks::{self, Album, Answer, Call, FoundAlbum, Mbid, Row, RowId, Song, State, Text, What};
+use nexus_core::nexus::proto::BackendId;
+use nexus_core::nexus::requests::{TransportError, TransportReply};
+
+use crate::app_nexus_calls::Context;
+use crate::pages::{CardData, Kind};
+use crate::requests::Connection;
+use crate::search::{Index, Library};
+
+type Answers = Arc<dyn Fn(Call) -> Answer + Send + Sync>;
+
+static SERVER: Mutex<Option<Answers>> = Mutex::new(None);
+
+/// The number of the connection to it.
+pub(crate) const ON: u64 = 7;
+
+/// The server is there until this is dropped.
+pub(crate) struct Scene;
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        *SERVER.lock().unwrap() = None;
+        crate::search::set_current(None);
+    }
+}
+
+pub(crate) fn server(answers: impl Fn(Call) -> Answer + Send + Sync + 'static) -> Scene {
+    *SERVER.lock().unwrap() = Some(Arc::new(answers));
+    Scene
+}
+
+pub(crate) fn connection() -> Option<Connection> {
+    SERVER.lock().unwrap().is_some().then(|| Connection { context: context(), number: ON })
+}
+
+pub(super) fn post(body: &[u8]) -> Option<Result<TransportReply, TransportError>> {
+    let answers = SERVER.lock().unwrap().clone()?;
+    let who = context();
+    let stamp = Stamp { backend: who.backend, restore: who.restore, account: who.account, life: who.life, change: 1, tag: StampTag::from_bytes([7; 32]) };
+    let reply: asks::Reply = Reply::Done { result: answers(asks::read_call(body).unwrap().call), receipt: Receipt { stamp, music_login_count: 1 } };
+    Some(Ok(TransportReply { status: reply.status(), body: asks::write_reply(&reply).unwrap().bytes().to_vec() }))
+}
+
+fn context() -> Context {
+    Context {
+        generation: 3, backend: BackendId::from_bytes([3; 16]), account: AccountId::new(4).unwrap(), session: SessionId::new(8).unwrap(),
+        restore: 2, life: 3, offline: false, verified: true, checking: false,
+    }
+}
+
+/// This PC's copy of the library has these albums (id, title, artist), and nothing else.
+pub(crate) fn library(albums: &[(&str, &str, &str)]) {
+    let albums = albums.iter().map(|(id, title, artist)| CardData {
+        kind: Kind::Album, id: (*id).into(), title: (*title).into(), subtitle: (*artist).into(), cover: format!("al-{id}"),
+    }).collect();
+    crate::search::set_current(Some(Index::new(Library { albums, ..Default::default() })));
+}
+
+/// It has these songs (what was asked for, by [`song`]), and nothing else.
+pub(crate) fn library_songs(songs: &[Song]) {
+    let songs = songs.iter().map(|song| crate::subsonic::Song {
+        id: format!("song:recording:{}", song.recording_id.as_ref().unwrap().as_str()),
+        title: song.title.as_str().into(), artist: song.artist.as_str().into(), album: "Cartography of Rain".into(), album_id: "own".into(), size: 1,
+        ..Default::default()
+    }).collect();
+    crate::search::set_current(Some(Index::new(Library { songs, ..Default::default() })));
+}
+
+// ---- what was asked for ---------------------------------------------------------------------------
+
+pub(crate) fn text(text: &str) -> Text {
+    Text::new(text).unwrap()
+}
+
+pub(crate) fn mbid(n: u64) -> Mbid {
+    Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap()
+}
+
+pub(crate) fn song(n: u64, title: &str) -> Song {
+    Song {
+        recording_id: Some(mbid(n)), artist_id: Some(mbid(1)), album: Some(text("Cartography of Rain")), album_id: Some(mbid(100)),
+        ..Song::named(text(title), text("Brindle Hollow"))
+    }
+}
+
+pub(crate) fn album(n: u64, title: &str) -> FoundAlbum {
+    FoundAlbum {
+        album: Album { album_id: mbid(n), artist_id: mbid(1), title: text(title), artist: text("Brindle Hollow") },
+        single: false, have: false, here: None, of: None, year: Some(1998), picture: None,
+    }
+}
+
+pub(crate) fn row(n: u64, what: What, state: State) -> Row {
+    Row {
+        row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(), state,
+        why: None, here: 0, of: 1, percent: None, may_take_back: state != State::Here, may_try_again: state == State::Failed,
+    }
+}

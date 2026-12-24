@@ -3,8 +3,6 @@
 
 mod actions;
 mod app_nexus_calls;
-mod asked;
-#[allow(dead_code)] // Until the pages and the presses are drawn from it.
 mod asks;
 mod added;
 mod audio;
@@ -27,22 +25,16 @@ mod frame;
 mod instance;
 #[cfg(windows)]
 mod media;
-#[cfg(test)]
-mod lidarr;
 mod lyrics;
-mod listenbrainz;
 mod listening;
 mod link;
 mod local_time;
 mod mixes;
-mod musicbrainz;
 // The Nexus server's component, which signs in: installed here, after the controller, and
 // named by nothing that plays music (see its own notes).
 mod nexus;
 mod offline;
 mod pages;
-#[cfg(test)]
-mod pins;
 #[cfg(windows)]
 mod picker;
 mod playback;

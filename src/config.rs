@@ -203,8 +203,6 @@ pub struct Settings {
     /// many songs past the one playing are fetched ahead of time.
     pub cache_limit_mb: u32,
     pub cache_ahead: u32,
-    /// Songs that never came out on an album are offered too, on their EP or single.
-    pub request_singles: bool,
     /// The account (its folder, `person_folder`) whose session last found Requests available
     /// when it was verified: its Requests entry stays in the sidebar while a later session of
     /// it is still being checked (C34). Empty: none.
@@ -297,7 +295,6 @@ impl Default for Settings {
             lists: std::collections::HashMap::new(),
             cache_limit_mb: 2048,
             cache_ahead: 3,
-            request_singles: true,
             requests_account: String::new(),
             device_name: String::new(),
             device_id: String::new(),
