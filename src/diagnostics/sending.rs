@@ -68,7 +68,7 @@ pub(super) fn install(ctl: &Controller) {
     let paths = ctl.paths.clone();
     on_worker(move || {
         if let Some(folder) = paths.settings.parent() {
-            config::clear_leftovers(folder, |name| matches!(name, CHOICE_FILE | SCHEDULE_FILE), &[]);
+            config::clear_leftovers(folder, |name| matches!(name, CHOICE_FILE | SCHEDULE_FILE));
         }
         let choice = read_profile::<bool>(&choice_path(&paths), 8).ok().flatten();
         post(move |_| {

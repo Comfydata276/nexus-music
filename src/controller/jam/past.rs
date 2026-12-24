@@ -1030,7 +1030,7 @@ mod tests {
         rig.jam().invoke_open_past();
         rig.answer(rig.one_asked(), pasts(&[jam(1)], None));
         assert_eq!(rig.rows().len(), 1);
-        rig.ctl.clear_listening_history_of(owner, false);
+        rig.ctl.clear_listening_history_of(owner);
         assert_eq!((rig.jam().get_past(), rig.rows().len(), rig.lines().len()), (NONE, 0, 0));
     }
 }

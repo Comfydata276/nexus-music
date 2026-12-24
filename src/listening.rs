@@ -293,7 +293,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
     pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
     pane.on_delete(move |password| with(|ctl| {
         if let Some(password) = Password::presented(&password) {
-            start_delete(&ctl.ui, password, ctl.legacy_folder());
+            start_delete(&ctl.ui, password);
         } else {
             ctl.ui.global::<ui::Listening>().set_result("Enter your current Nexus password.".into());
         }
@@ -581,7 +581,7 @@ fn read_stats_with(
     }
 }
 
-fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
+fn start_delete(window: &ui::MainWindow, password: Password) {
     let pane = window.global::<ui::Listening>();
     if pane.get_busy() || pane.get_page() != "delete" {
         return;
@@ -614,7 +614,7 @@ fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
                 Shown::Deleted => {
                     // Done for the session still signed in (Offline or not): its local history
                     // goes, and it is said, as on the good path.
-                    ctl.clear_listening_history_of(owner, carried);
+                    ctl.clear_listening_history_of(owner);
                     if let Some(Route::Stats(period)) = ctl.current_route() {
                         show(ctl, period, 0.0, false);
                     }
@@ -628,7 +628,7 @@ fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
                     // Signed out since: said for that account, never as the next one's work;
                     // that account's own plays on disk go only if it was done.
                     if clear {
-                        ctl.clear_listening_history_of(owner, carried);
+                        ctl.clear_listening_history_of(owner);
                     }
                     ctl.toast(words);
                     if sheet {

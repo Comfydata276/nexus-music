@@ -118,9 +118,7 @@ impl Library {
 
     fn clear_parts(path: &Path) {
         if let Some((dir, name)) = path.parent().zip(path.file_name().and_then(|name| name.to_str())) {
-            let old = path.with_extension("tmp");
-            let old = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            crate::config::clear_leftovers(dir, |file| file == name, &[old]);
+            crate::config::clear_leftovers(dir, |file| file == name);
         }
     }
 

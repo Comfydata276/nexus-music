@@ -135,7 +135,7 @@ fn what_0x_left_is_there_after_1x_has_run_and_none_of_it_is_taken() {
         assert_eq!(ctl.account(), PERSON);
         ctl.load_account();
         assert!(!ctl.downloads.borrow().has("old"), "start {start}: 0.x's downloads are not listed");
-        assert!(ctl.downloads_dir_for(&ctl.account(), false).starts_with(if start == 1 { home.join("data").join(OWN) } else { inside(&chosen) }));
+        assert!(ctl.downloads_dir_for(&ctl.account()).starts_with(if start == 1 { home.join("data").join(OWN) } else { inside(&chosen) }));
         ctl.save_settings();
         ctl.save_queue();
         ctl.sign_out("", None);

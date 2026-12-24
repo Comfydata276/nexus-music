@@ -37,7 +37,6 @@ mod signin;
 pub(crate) use signin::{asks_more, december_wanted, lyrics_enabled, lookup_lyrics, revoke_stats, sound_address, sounds_offered, with_stats_access};
 #[cfg(test)]
 pub(crate) use signin::post_stats;
-pub(crate) use signin::carried_over_to;
 pub(crate) use signin::{MUSIC_NOTICE_OWED, check_music_now, hold_connect_rows};
 #[cfg(test)]
 pub(crate) use signin::{put_recap_choice, recap_choice_shown_recorded, recap_press_of};
@@ -846,15 +845,13 @@ mod tests {
         // The controller's seams to it, each of which returns at once and waits for nothing
         // (W7b): a trace line, the machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
         // server told (C32: one step of the machine, as a refusal is; nothing waits on it), and
-        // whether the folder had before the backend went to an account (C61 F1: a read of the
-        // decision, kept or this run's), and a music notice owed at the window's show (C80b).
+        // a music notice owed at the window's show (C80b).
         let seams = [
             "crate::nexus::trace",
             "crate::nexus::quitting",
             "crate::nexus::music_refused",
             "crate::nexus::offline_is",
             "crate::nexus::person_waiting",
-            "crate::nexus::carried_over_to",
             "crate::nexus::MUSIC_NOTICE_OWED",
         ];
         for (name, text) in paths {

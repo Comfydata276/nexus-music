@@ -183,7 +183,7 @@ impl JournalDirectory {
             matches!(name, "position.json" | "life.json" | "last-play.json") ||
                 name.strip_suffix(".settled").or_else(|| name.strip_suffix(".journal"))
                     .is_some_and(|number| parse_number(number).is_some())
-        }, &[]);
+        });
     }
 
     fn checkpoint(&self) -> PathBuf {
@@ -368,7 +368,7 @@ fn retention(directory: &JournalDirectory, life: u64) -> io::Result<events::Remo
 
 impl Writer {
     fn open(root: PathBuf) -> io::Result<Self> {
-        clear_leftovers(&root, |name| name == "state.json", &[]);
+        clear_leftovers(&root, |name| name == "state.json");
         let path = root.join("state.json");
         let mut state: State = match read_json(&path) {
             Ok(state) => state.unwrap_or_default(),

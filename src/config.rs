@@ -30,20 +30,14 @@ pub fn inside(chosen: &Path) -> PathBuf {
 
 #[derive(Clone)]
 pub struct Paths {
+    /// The settings; each person's own files (`person_folder`) are beside it.
     pub settings: PathBuf,
-    pub queue: PathBuf,
-    /// Where in the queue playback has got to. Kept apart from the queue itself, which is
-    /// large and changes far less often.
-    pub queue_place: PathBuf,
     /// Where exported playlists go when there's no system window to ask where.
     pub exports: PathBuf,
     /// What went wrong the last time the app stopped by itself, and the file "Save
     /// diagnostics" writes.
     pub crash_log: PathBuf,
     pub diagnostics: PathBuf,
-    pub history: PathBuf,
-    /// Likes, ratings and plays waiting to be sent to the server.
-    pub pending: PathBuf,
     pub covers: PathBuf,
     pub pages: PathBuf,
     pub buffers: PathBuf,
@@ -103,13 +97,9 @@ impl Paths {
     fn at(config: &Path, cache: &Path, data: &Path) -> Paths {
         Paths {
             settings: config.join("settings.json"),
-            queue: config.join("queue.json"),
-            queue_place: config.join("queue-place.json"),
             exports: data.join("exports"),
             crash_log: data.join("crash.log"),
             diagnostics: data.join("diagnostics.txt"),
-            history: config.join("history.json"),
-            pending: config.join("pending.json"),
             covers: cache.join("covers"),
             pages: cache.join("pages"),
             buffers: cache.join("buffers"),
@@ -234,10 +224,6 @@ pub struct Settings {
     /// screen's fields (nothing secret: the session is kept where secrets are kept).
     pub sign_in_address: String,
     pub sign_in_email: String,
-    /// Who took over the folder this PC had before the Nexus server (the backend's id and
-    /// their account), and that folder's name: written once, at that sign-in (`folder_for`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub carried_over: Option<(String, String)>,
 }
 
 impl Default for Settings {
@@ -292,7 +278,6 @@ impl Default for Settings {
             said_no_links: false,
             sign_in_address: String::new(),
             sign_in_email: String::new(),
-            carried_over: None,
         }
     }
 }
@@ -701,7 +686,7 @@ pub fn save_history(path: &Path, history: &[Played]) {
 ///
 /// Whether it may replace a file that has the name is the steps': `REPLACING` (`fs::rename`,
 /// for a file written again and again: `write_surely`) does, `ONCE` (for a file made once and
-/// never replaced: the kept copy of the shared record, the start of the log of plays) never
+/// never replaced: a file of the listening journal) never
 /// does, and gives `AlreadyExists` instead.
 /// A file written whole is in place: and its folder synced, or (Linux) not, so that its
 /// name may not outlast a power cut. Either way it is written: the file has changed.
@@ -717,9 +702,9 @@ pub enum Durable {
     /// Made because the person just did something, or wanted on the disk before the app
     /// acts on it: flushed before it is given its name, and its folder synced (Linux).
     Flushed,
-    /// Made by a timer, or by playback moving on: renamed into place without a flush, as
-    /// 0.40.10 wrote everything. A kill leaves the old file or the new one; a power cut within
-    /// a few seconds of it can leave the name empty.
+    /// Made by a timer, or by playback moving on: renamed into place without a flush.
+    /// A kill leaves the old file or the new one; a power cut within a few seconds of it can
+    /// leave the name empty.
     InPassing,
 }
 
@@ -879,16 +864,19 @@ fn set_aside_by(path: &Path, place: fn(&Path, &Path) -> std::io::Result<()>) -> 
 }
 
 /// The settings folder's drive can't make hard links (`place_new`, Linux), noted the first
-/// time a file made once is tried there.
+/// time a file made once is tried there, and told the person then.
 static NO_LINKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn note_no_links() {
-    NO_LINKS.store(true, std::sync::atomic::Ordering::SeqCst);
+#[cfg(not(windows))]
+fn note_no_links() {
+    if !NO_LINKS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        crate::controller::post(|ctl| ctl.say_no_links_once());
+    }
 }
 
 /// What to tell the person, **once ever** (`said` is kept in the settings), when the drive
 /// the settings are on can't make hard links: without them the files that are made once
-/// (the kept copy of the shared record, the start of the log of plays) can't be made safely
+/// (a file of the listening journal, a damaged file put aside) can't be made safely
 /// on Linux, so they aren't made at all. Not each time it is tried, nor at each start.
 pub fn no_links_note(said: &mut bool) -> Option<&'static str> {
     no_links_note_given(NO_LINKS.load(std::sync::atomic::Ordering::SeqCst), said)
@@ -901,7 +889,7 @@ fn no_links_note_given(found: bool, said: &mut bool) -> Option<&'static str> {
     }
     *said = true;
     Some(
-        "The drive this PC keeps Nexus Music's settings on can't make hard links, which the app needs on Linux to keep some files safely. So nothing is shared from this PC with your other devices, and “Your stats” counts only what's played while the app runs. Moving the settings to a drive formatted for Linux puts that right.",
+        "The drive this PC keeps Nexus Music's settings on can't make hard links, which the app needs on Linux to keep some files safely. So what's played on this PC may be missing from your listening history. Moving the settings to a drive formatted for Linux puts that right.",
     )
 }
 
@@ -911,9 +899,9 @@ pub fn crash_seen(paths: &Paths) -> PathBuf {
     paths.crash_log.with_extension("seen")
 }
 
-/// What waits to be sent to the server for an account (`controller::account_stem`).
+/// The likes, ratings and plays of an account that wait to be sent to the server.
 pub fn pending_file(paths: &Paths, account: &str) -> PathBuf {
-    paths.pending.with_file_name(format!("pending-{account}.json"))
+    paths.settings.with_file_name(format!("pending-{account}.json"))
 }
 
 /// The copy of the library search goes by, and the lyrics kept, in a sign-in's folder of
@@ -943,54 +931,49 @@ fn made_for(name: &str) -> Option<&str> {
 
 /// Clears from `dir` what writes killed part-way left, and **only what is provably the
 /// app's**: a file whose whole name is one of its own files' (`own`) followed by this
-/// version's temporary ending (`temp_for`), or is exactly one of the names versions up to
-/// 0.40.10 could leave (`old`). Never by a pattern over a folder the person also uses.
+/// version's temporary ending (`temp_for`). Never by a pattern over a folder the person also
+/// uses.
 /// **Only when the app starts, once, before the first write**: later it could take a write's
 /// file from under it.
-pub(crate) fn clear_leftovers(dir: &Path, own: impl Fn(&str) -> bool, old: &[String]) {
+pub(crate) fn clear_leftovers(dir: &Path, own: impl Fn(&str) -> bool) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ours = old.contains(&name) || made_for(&name).is_some_and(&own);
-        if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if made_for(&name).is_some_and(&own) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-/// The settings folder's leftovers, but for each account's (`clear_account_leftovers`).
+/// The settings' own leftovers. (Each account's: `clear_account_leftovers`.)
 pub fn clear_settings_leftovers(dir: &Path) {
-    const FILES: [&str; 4] = ["settings.json", "queue.json", "queue-place.json", "history.json"];
-    clear_leftovers(dir, |name| FILES.contains(&name), &[]);
+    clear_leftovers(dir, |name| name == "settings.json");
 }
 
 /// One account's own, when it is entered (before anything of it is written): its list of
-/// changes waiting to be sent, its queue, its place and Recently played (their files of its
-/// own), and its two lists of downloads.
-pub fn clear_account_leftovers(paths: &Paths, downloads: &Path, account_stem: &str) {
+/// changes waiting to be sent, its queue, its place and Recently played, and its two lists of
+/// downloads.
+pub fn clear_account_leftovers(paths: &Paths, downloads: &Path, account: &str) {
     if let Some(dir) = paths.settings.parent() {
-        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told", "downloads-waiting", "downloads-cancelled"].map(|name| format!("{name}-{account_stem}"));
-        let own = |name: &str| names.iter().any(|stem| name == format!("{stem}.json"));
-        let old: Vec<String> = names.iter().map(|stem| format!("{stem}.tmp")).collect();
-        clear_leftovers(dir, own, &old);
+        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told", "downloads-waiting", "downloads-cancelled"].map(|name| format!("{name}-{account}.json"));
+        clear_leftovers(dir, |name| names.iter().any(|own| own == name));
     }
-    clear_downloads_leftovers(downloads, account_stem);
+    clear_downloads_leftovers(downloads, account);
 }
 
-/// The data folder's: the crash note's marker's (0.40.10 wrote it in place: nothing old).
+/// The data folder's: the crash note's marker's.
 pub fn clear_data_leftovers(dir: &Path) {
-    clear_leftovers(dir, |name| name == "crash.seen", &[]);
+    clear_leftovers(dir, |name| name == "crash.seen");
 }
 
 /// A downloads folder's, which may be the person's own: only the two lists of the account
 /// signed in, by exact name.
-pub fn clear_downloads_leftovers(dir: &Path, account_stem: &str) {
-    if account_stem.is_empty() {
+pub fn clear_downloads_leftovers(dir: &Path, account: &str) {
+    if account.is_empty() {
         return;
     }
-    let (index, collections) = (format!("index-{account_stem}.json"), format!("collections-{account_stem}.json"));
-    let old = [format!("index-{account_stem}.tmp"), format!("collections-{account_stem}.tmp")];
-    clear_leftovers(dir, |name| name == index || name == collections, &old);
+    let (index, collections) = (format!("index-{account}.json"), format!("collections-{account}.json"));
+    clear_leftovers(dir, |name| name == index || name == collections);
 }
 
 /// The steps by which `write_whole` puts a file on the disk, given so that a test can have
@@ -1108,9 +1091,8 @@ pub struct SignedIn {
     #[serde(default)]
     pub saved: Option<serde_json::Value>,
     /// The name of the folder this person's things are kept under on this PC (downloads,
-    /// the changes waiting for the music server): decided once, at the sign-in that made it
-    /// (`folder_for`), and from then on tied to who they are to the backend, never to the
-    /// music server and user.
+    /// the changes waiting for the music server): tied to who they are to the
+    /// backend (`person_folder`), never to the music server and user.
     #[serde(default)]
     pub folder: String,
     /// The request that handed over the music login in `saved` (its address, exactly as it
@@ -1122,71 +1104,6 @@ pub struct SignedIn {
 impl std::fmt::Debug for SignedIn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SignedIn {{ saved: {}, folder: {:?} }}", self.saved.is_some(), self.folder)
-    }
-}
-
-/// The sign-in this PC had before the Nexus server, and what became of its folder (design
-/// 11): captured before anything can change the settings' music server and user, and
-/// carried over at the first kept login that core matches to that server and user. Kept
-/// in `nexus-legacy.json` across sign-outs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct Legacy {
-    pub server: String,
-    pub username: String,
-    /// Whether the folder has been carried over.
-    pub decided: bool,
-    /// Who it was carried over to (`Legacy::who`), if anyone.
-    pub carried_to: Option<String>,
-}
-
-impl Legacy {
-    /// What the settings say now, at the first start of this version (and what the first
-    /// build of W7 decided, if it did).
-    pub fn of(settings: &Settings) -> Legacy {
-        Legacy {
-            server: settings.server.clone(),
-            username: settings.username.clone(),
-            decided: settings.carried_over.is_some(),
-            carried_to: settings.carried_over.as_ref().map(|(who, _)| who.clone()),
-        }
-    }
-
-    /// Who a person is to a backend, as the decision names them.
-    pub fn who(backend: &str, account: u64) -> String {
-        format!("{backend}\n{account}")
-    }
-
-    /// The folder the sign-in before had (`downloads/index-<stem>.json` and the rest).
-    pub fn stem(&self) -> String {
-        crate::controller::account_stem(&self.server, &self.username)
-    }
-}
-
-fn legacy_path(paths: &Paths) -> PathBuf {
-    paths.settings.with_file_name("nexus-legacy.json")
-}
-
-/// The decision, as kept. An unreadable one is an error, never taken for none.
-pub fn load_legacy(paths: &Paths) -> std::io::Result<Legacy> {
-    let bytes = fs::read(legacy_path(paths))?;
-    let mut legacy: Legacy = serde_json::from_slice(&bytes)?;
-    // 0.41.0 could close the decision without an owner. Those folders are still open.
-    legacy.decided = legacy.carried_to.is_some();
-    Ok(legacy)
-}
-
-pub fn save_legacy(paths: &Paths, legacy: &Legacy) -> std::io::Result<()> {
-    write_surely(&legacy_path(paths), &serde_json::to_vec(legacy)?)
-}
-
-/// At each start: what the window knew is kept, if nothing is kept yet. Once kept, never
-/// replaced from the settings.
-pub fn keep_legacy(paths: &Paths, legacy: &Legacy) -> std::io::Result<()> {
-    match fs::metadata(legacy_path(paths)) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => save_legacy(paths, legacy),
-        Err(error) => Err(error),
     }
 }
 
@@ -1376,7 +1293,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-whole-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("queue.json");
+        let path = dir.join("settings.json");
         fs::write(&path, "the old queue").unwrap();
         // Killed once the file beside it was made, and once it was written and not yet
         // renamed: the file is as it was.
@@ -1394,7 +1311,7 @@ mod tests {
         // What a killed run left beside it, half written, is never read; nor is it cleared
         // by a write in passing (it could be another write's, under way), only when the app
         // starts, before anything is written.
-        let left = [dir.join("queue.json.999999.0.tmp"), dir.join("queue.json.999999.1.tmp")];
+        let left = [dir.join("settings.json.999999.0.tmp"), dir.join("settings.json.999999.1.tmp")];
         for left in &left {
             fs::write(left, "the new q").unwrap();
         }
@@ -1402,7 +1319,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "the new queue");
         assert!(left.iter().all(|left| fs::read_to_string(left).unwrap() == "the new q"));
         clear_settings_leftovers(&dir);
-        assert_eq!(names_in(&dir), ["queue.json"]);
+        assert_eq!(names_in(&dir), ["settings.json"]);
         // The power goes the moment the new file has its name: it is the whole new file,
         // because it was flushed before it was given the name. (Not flushed, as
         // `write_atomically` did before, the name would be left with nothing in it.)
@@ -1670,7 +1587,7 @@ mod tests {
         // A downloads folder, which may be one of the person's own: only the account's two
         // lists', by exact name. Their own index-tax.tmp is never touched.
         let downloads = root.join("Music");
-        made(&downloads, &["index-server_ann.json.4242.1.tmp", "collections-server_ann.json.4242.2.tmp", "index-server_ann.tmp", "collections-server_ann.tmp"]);
+        made(&downloads, &["index-server_ann.json.4242.1.tmp", "collections-server_ann.json.4242.2.tmp"]);
         made(&downloads, &["index-tax.tmp", "index-server_bob.tmp", "collections-2024.tmp", "song.flac"]);
         clear_downloads_leftovers(&downloads, "server_ann");
         assert_eq!(names(&downloads), ["collections-2024.tmp", "index-server_bob.tmp", "index-tax.tmp", "song.flac"]);
@@ -1683,8 +1600,8 @@ mod tests {
     fn everything_of_1x_is_in_folders_of_its_own() {
         let home = Path::new("home");
         let paths = Paths::own(&home.join("config"), &home.join("cache"), &home.join("data"));
-        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads } = &paths;
-        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads] {
+        let Paths { settings, exports, crash_log, diagnostics, covers, pages, buffers, songs, downloads } = &paths;
+        for path in [settings, exports, crash_log, diagnostics, covers, pages, buffers, songs, downloads] {
             let own = ["config", "cache", "data"].iter().any(|dir| path.starts_with(home.join(dir).join(OWN)));
             assert!(own, "{} is not 1.x's own", path.display());
         }
@@ -1728,6 +1645,9 @@ mod tests {
         let mut named = vec![
             name(&crash_seen(&paths)),
             name(&pending_file(&paths, account)),
+            format!("queue-{account}.json"),
+            format!("queue-place-{account}.json"),
+            format!("history-{account}.json"),
             name(&library_file(&pages)),
             name(&sounds_file(&pages)),
             folder(&lyrics_dir(&pages)),
@@ -1748,20 +1668,16 @@ mod tests {
         // left out of this.
         let Paths {
             settings,
-            queue,
-            queue_place,
             exports,
             crash_log,
             diagnostics,
-            history,
-            pending: _,
             covers,
             pages: _,
             buffers,
             songs,
             downloads,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history].map(|path| name(path)));
+        named.extend([&settings, &crash_log, &diagnostics].map(|path| name(path)));
         named.extend([&exports, &covers, &buffers, &songs, &downloads].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]

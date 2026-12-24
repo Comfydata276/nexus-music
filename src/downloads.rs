@@ -123,15 +123,14 @@ fn partial_download(name: &str, entries: &[Entry]) -> bool {
 /// Where an account's downloads are (W7c item 5): the place chosen for that account under
 /// Settings (`downloads_dirs`), else the one chosen for this PC (`downloads_dir`), else the
 /// app's own; and inside it **always a folder of the account's own**, so that two accounts
-/// with the same place never share a file name. The folder this PC had before (`legacy`,
-/// carried over to one person) is that place itself, as 0.40 kept it; nobody signed in, too.
-pub fn account_dir(settings: &crate::config::Settings, default: &Path, folder: &str, legacy: bool) -> PathBuf {
+/// with the same place never share a file name. With nobody signed in it is that place itself.
+pub fn account_dir(settings: &crate::config::Settings, default: &Path, folder: &str) -> PathBuf {
     let base = match settings.downloads_dirs.get(folder) {
         Some(chosen) => PathBuf::from(chosen),
         None if settings.downloads_dir.is_empty() => default.to_path_buf(),
         None => PathBuf::from(&settings.downloads_dir),
     };
-    if folder.is_empty() || legacy { base } else { base.join(folder) }
+    if folder.is_empty() { base } else { base.join(folder) }
 }
 
 /// Which songs an account has downloaded here, and which lists it keeps downloaded.
@@ -144,17 +143,10 @@ pub fn collections_file(dir: &Path, account: &str) -> PathBuf {
 }
 
 impl Downloads {
-    /// Reads the downloads that belong to `account` (empty for nobody: signed out), claiming
-    /// what 0.28 and before kept for whoever was signed in.
+    /// Reads the downloads that belong to `account` (empty for nobody: signed out).
     pub fn load(dir: PathBuf, account: &str) -> Downloads {
-        Self::load_for(dir, account, true)
-    }
-
-    /// The same; what 0.28 and before kept is claimed only when `legacy` (the folder this PC
-    /// had before, carried over: the review's MUST 14).
-    pub fn load_for(dir: PathBuf, account: &str, legacy: bool) -> Downloads {
         let _ = fs::create_dir_all(&dir);
-        Self::load_beside(dir, account, legacy, None)
+        Self::load_beside(dir, account, None)
     }
 
     /// The same, while a move of them is unsettled (C57-3): **`dir` is never made** (it may be
@@ -162,17 +154,7 @@ impl Downloads {
     /// with nothing left to carry, X1); the list is read from `elsewhere` (the move's other
     /// folder) when it isn't in `dir`; and a song the list names that is in `elsewhere`, not in
     /// `dir`, is still downloaded, there. The list is frozen meanwhile (`freeze`).
-    pub fn load_beside(dir: PathBuf, account: &str, legacy: bool, elsewhere: Option<&Path>) -> Downloads {
-        if !account.is_empty() && legacy {
-            // Before 0.29 there was one list for whoever was signed in. It becomes the list
-            // of the first account to sign in after updating.
-            for name in ["index", "collections"] {
-                let (old, new) = (dir.join(format!("{name}.json")), dir.join(format!("{name}-{account}.json")));
-                if old.exists() && !new.exists() {
-                    let _ = fs::rename(&old, &new);
-                }
-            }
-        }
+    pub fn load_beside(dir: PathBuf, account: &str, elsewhere: Option<&Path>) -> Downloads {
         // The list where it is: in `dir`, else (a move unsettled) in the other folder.
         let read_list = |file: fn(&Path, &str) -> PathBuf| match (fs::read(file(&dir, account)), elsewhere) {
             (Err(error), Some(other)) if error.kind() == std::io::ErrorKind::NotFound || !dir.is_dir() => fs::read(file(other, account)),
@@ -612,9 +594,8 @@ fn expected_bytes(song: &Song, quality: u32) -> u64 {
 }
 
 /// What moving the downloads moves: **decided once, before anything moves**. The lists that
-/// read as the app's (`index-<account>.json`, a list of downloads, and the one from before
-/// 0.29 without an account; and beside each, the same account's `collections-…json` if it
-/// reads as a list of playlists), and the songs the lists of downloads name: each only if
+/// read as the app's (`index-<account>.json`, a list of downloads; and beside each, the same
+/// account's `collections-…json` if it reads as a list of playlists), and the songs the lists of downloads name: each only if
 /// its name is a plain file name (no folder in it, not `.` or `..`) and it is a file in the
 /// folder. Nothing else there is the app's: the folder may be one of the person's own.
 pub struct Plan {
@@ -652,12 +633,7 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let account = if name == "index.json" {
-            Some(String::new())
-        } else {
-            name.strip_prefix("index-").and_then(|rest| rest.strip_suffix(".json")).map(str::to_string)
-        };
-        let Some(account) = account else { continue };
+        let Some(account) = name.strip_prefix("index-").and_then(|rest| rest.strip_suffix(".json")) else { continue };
         if only.is_some_and(|only| only != account) {
             continue;
         }
@@ -665,7 +641,7 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
         let Ok(entries) = entries else { continue };
         names.push(entry.file_name());
         names.extend(entries.into_iter().map(|entry| entry.file).filter(|file| plain_name(file) && dir.join(file).is_file()).map(Into::into));
-        let collections = if account.is_empty() { "collections.json".to_string() } else { format!("collections-{account}.json") };
+        let collections = format!("collections-{account}.json");
         if fs::read(dir.join(&collections)).is_ok_and(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).is_ok()) {
             names.push(collections.into());
         }
@@ -724,24 +700,24 @@ fn found_at(from: &Path, to: &Path, name: &str, recorded: u64) -> Found {
 
 /// The folder an account's downloads are in with its setting for them `setting` (none: the
 /// PC's or the app's own place).
-fn dir_with(settings: &crate::config::Settings, default: &Path, account: &str, legacy: bool, setting: Option<&String>) -> PathBuf {
+fn dir_with(settings: &crate::config::Settings, default: &Path, account: &str, setting: Option<&String>) -> PathBuf {
     let mut settings = settings.clone();
     match setting {
         Some(chosen) => settings.downloads_dirs.insert(account.to_string(), chosen.clone()),
         None => settings.downloads_dirs.remove(account),
     };
-    account_dir(&settings, default, account, legacy)
+    account_dir(&settings, default, account)
 }
 
 /// What a start knows of a move's record it finds (C57-3), by the settings as they are now:
 /// which of its folders the setting names; whether its folders are the ones its settings make
 /// (`to` the chosen folder's, `from` the one before's); which can't be read; and where each
 /// of its files is now.
-fn look_at(record: &Record, settings: &crate::config::Settings, default: &Path, legacy: bool) -> Look {
-    let now = account_dir(settings, default, &record.account, legacy);
+fn look_at(record: &Record, settings: &crate::config::Settings, default: &Path) -> Look {
+    let now = account_dir(settings, default, &record.account);
     let made = (
-        dir_with(settings, default, &record.account, legacy, Some(&record.chosen)),
-        dir_with(settings, default, &record.account, legacy, record.previous.as_ref()),
+        dir_with(settings, default, &record.account, Some(&record.chosen)),
+        dir_with(settings, default, &record.account, record.previous.as_ref()),
     );
     look_in(record, &now, &made)
 }
@@ -1599,12 +1575,11 @@ impl Controller {
         if fs::symlink_metadata(&record_file).is_ok() {
             return self.toast("An earlier move of your downloads isn't finished yet, so nothing was moved. It is tried again when the app next starts.");
         }
-        let legacy = self.legacy_folder();
         let from = self.downloads.borrow().dir.clone();
         let folder = {
             let mut settings = self.settings.borrow().clone();
             settings.downloads_dirs.insert(owner.clone(), chosen.display().to_string());
-            account_dir(&settings, &self.paths.downloads, &owner, legacy)
+            account_dir(&settings, &self.paths.downloads, &owner)
         };
         if folder == from || chosen == from {
             return;
@@ -1697,7 +1672,7 @@ impl Controller {
                         if !shown {
                             return;
                         }
-                        *ctl.downloads.borrow_mut() = Downloads::load_for(folder.clone(), &owner, legacy);
+                        *ctl.downloads.borrow_mut() = Downloads::load(folder.clone(), &owner);
                         if saved {
                             ctl.toast(format!("Your downloads are now in {}", folder.display()));
                         } else {
@@ -1718,12 +1693,12 @@ impl Controller {
                     }
                     Moved::Back { stuck, of } => {
                         diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-                        *ctl.downloads.borrow_mut() = Downloads::load_for(from, &owner, legacy);
+                        *ctl.downloads.borrow_mut() = Downloads::load(from, &owner);
                         ctl.toast(format!("{stuck} of {of} files couldn't be moved, so the downloads are staying where they were."));
                     }
                     Moved::Split { left } => {
                         diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-                        *ctl.downloads.borrow_mut() = Downloads::load_for(from.clone(), &owner, legacy);
+                        *ctl.downloads.borrow_mut() = Downloads::load(from.clone(), &owner);
                         ctl.toast(format!(
                             "Some files couldn't be moved, and {left} of those that had been couldn't be brought back: they are in {}. The rest are still in {}, where the app goes on keeping your downloads.",
                             folder.display(),
@@ -1752,7 +1727,7 @@ impl Controller {
     /// once for each reason, and nothing writes the list meanwhile (`move_standing`). The
     /// move's other folder is given back while songs of the list may be in it, for the list to
     /// be read with (`Downloads::load_beside`).
-    pub(crate) fn settle_stopped_move(&self, account: &str, legacy: bool) -> Option<PathBuf> {
+    pub(crate) fn settle_stopped_move(&self, account: &str) -> Option<PathBuf> {
         *self.move_standing.borrow_mut() = Standing::Settled;
         let record_file = move_record_file(&self.paths.settings, account);
         let record = match fs::read(&record_file) {
@@ -1769,7 +1744,7 @@ impl Controller {
             return None;
         };
         let (from, to) = (PathBuf::from(&record.from), PathBuf::from(&record.to));
-        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads, legacy);
+        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads);
         // The folder the list isn't read from: the songs of it already moved are there.
         let elsewhere = if look.setting == Setting::To { from.clone() } else { to.clone() };
         if self.moving_downloads.get() {
@@ -1852,7 +1827,7 @@ impl Controller {
                     return ctl.unsettled(&owner, record.chosen.clone(), Why::Unsaved);
                 }
                 *ctl.move_standing.borrow_mut() = Standing::Settled;
-                *ctl.downloads.borrow_mut() = Downloads::load_for(ctl.downloads_dir_for(&owner, ctl.legacy_folder()), &owner, ctl.legacy_folder());
+                *ctl.downloads.borrow_mut() = Downloads::load(ctl.downloads_dir_for(&owner), &owner);
                 ctl.toast(match because {
                     None => format!("Your downloads are now in {}: their move, stopped part-way when the app last ended, is finished.", record.chosen),
                     Some(because) => because.said(&record.chosen, &record.previous_shown),
@@ -1930,7 +1905,6 @@ impl Controller {
     /// be read.
     fn give_up_plan(&self) -> Option<(GiveUp, String)> {
         let account = self.account();
-        let legacy = self.legacy_folder();
         let record_file = move_record_file(&self.paths.settings, &account);
         let record = fs::read(&record_file).ok().and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok()).filter(|record| record.account == account);
         let Some(record) = record else {
@@ -1947,7 +1921,7 @@ impl Controller {
             );
             return Some((GiveUp::Unread { account }, said));
         };
-        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads, legacy);
+        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads);
         let Some(left) = moving::give_up(&look) else {
             self.toast(format!(
                 "Your downloads' move to {} isn't finished, and neither {} nor {} can be reached now, so it can't be given up either. It is tried again when the app next starts.",
@@ -1987,7 +1961,6 @@ impl Controller {
         if !matches!(*self.move_standing.borrow(), Standing::Unsettled { .. }) || plan.account() != account {
             return;
         }
-        let legacy = self.legacy_folder();
         let record_file = move_record_file(&self.paths.settings, &account);
         let before = self.settings.borrow().downloads_dirs.get(&account).cloned();
         let put_back_setting = |ctl: &Rc<Self>| {
@@ -1998,7 +1971,7 @@ impl Controller {
             ctl.settings.borrow().save_surely(&ctl.paths.settings)
         };
         if let GiveUp::Record { record, left } = &plan {
-            let look = look_at(record, &self.settings.borrow(), &self.paths.downloads, legacy);
+            let look = look_at(record, &self.settings.borrow(), &self.paths.downloads);
             if moving::give_up(&look) != Some(*left) {
                 return self.toast("Your downloads' folders have changed since, so nothing was given up. Press Change again to see what giving up would do now.");
             }
@@ -2033,14 +2006,14 @@ impl Controller {
             diagnostics::observe(Line::Note(Note::DownloadsFolderChanged));
         }
         *self.move_standing.borrow_mut() = Standing::Settled;
-        let kept = self.downloads_dir_for(&account, legacy);
+        let kept = self.downloads_dir_for(&account);
         // Named as the person chose it (NOTE-4), the account's own folder if the record isn't known.
         let kept_shown = match &plan {
             GiveUp::Record { record, left } if left.keep == Side::From => record.previous_shown.clone(),
             GiveUp::Record { record, .. } => record.chosen.clone(),
             GiveUp::Unread { .. } => kept.display().to_string(),
         };
-        let mut downloads = Downloads::load_for(kept.clone(), &account, legacy);
+        let mut downloads = Downloads::load(kept.clone(), &account);
         if !downloads.write_list() {
             diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
         }
@@ -2229,7 +2202,7 @@ impl Controller {
         let summary = self.move_standing.borrow().storage(&shown).unwrap_or_else(|| downloads.summary());
         settings.set_downloads_summary(summary.into());
         settings.set_downloads_folder(downloads.dir.display().to_string().into());
-        settings.set_downloads_folder_custom(downloads.dir != account_dir(&crate::config::Settings::default(), &self.paths.downloads, &downloads.account, self.legacy_folder()));
+        settings.set_downloads_folder_custom(downloads.dir != account_dir(&crate::config::Settings::default(), &self.paths.downloads, &downloads.account));
         drop(downloads);
         self.sync_download_progress();
         if matches!(self.current_route(), Some(Route::Downloads)) {
@@ -2389,8 +2362,7 @@ mod tests {
     }
 
     /// W7c item 5: two accounts given the same place never share a file name (each has a
-    /// folder of its own in it); the carried-over folder keeps 0.40's place. A file is never
-    /// put over one that has its name. A move plans the signed-in account's files alone.
+    /// folder of its own in it). A file is never put over one that has its name. A move plans the signed-in account's files alone.
     #[test]
     fn downloads_are_each_accounts_own_whatever_place_is_chosen() {
         let place = folder("place");
@@ -2399,11 +2371,11 @@ mod tests {
         for who in ["nexus-7-aa", "nexus-8-bb"] {
             settings.downloads_dirs.insert(who.into(), place.display().to_string());
         }
-        let (a, b) = (account_dir(&settings, &default, "nexus-7-aa", false), account_dir(&settings, &default, "nexus-8-bb", false));
+        let (a, b) = (account_dir(&settings, &default, "nexus-7-aa"), account_dir(&settings, &default, "nexus-8-bb"));
         assert_ne!(a, b);
         assert!(a.starts_with(&place) && b.starts_with(&place) && a != place && b != place);
-        assert_eq!(account_dir(&settings, &default, "legacy-stem", true), default);
-        assert_eq!(account_dir(&crate::config::Settings::default(), &default, "nexus-9-cc", false), default.join("nexus-9-cc"));
+        assert_eq!(account_dir(&settings, &default, ""), default, "nobody signed in");
+        assert_eq!(account_dir(&crate::config::Settings::default(), &default, "nexus-9-cc"), default.join("nexus-9-cc"));
         // Published, never over what has the name: a late go leaves the file there as it was.
         fs::create_dir_all(&a).unwrap();
         fs::write(a.join("1.flac"), b"theirs").unwrap();
@@ -3582,17 +3554,16 @@ mod tests {
     #[test]
     fn each_account_has_its_own_list() {
         let dir = folder("accounts");
-        // A list from before accounts had their own, with one song whose file is there.
         fs::write(dir.join("a.flac"), b"audio").unwrap();
-        fs::write(dir.join("index.json"), serde_json::to_vec(&vec![entry("a", "a.flac", 5)]).unwrap()).unwrap();
-        fs::write(dir.join("collections.json"), br#"["liked"]"#).unwrap();
-        // Nobody signed in: nothing shown, and the old list is left for whoever signs in.
+        fs::write(dir.join("index-server_ann.json"), serde_json::to_vec(&vec![entry("a", "a.flac", 5)]).unwrap()).unwrap();
+        fs::write(dir.join("collections-server_ann.json"), br#"["liked"]"#).unwrap();
+        // A list nobody's name is on is nobody's: it is not read, nor taken by who signs in.
+        fs::write(dir.join("index.json"), serde_json::to_vec(&vec![entry("c", "a.flac", 5)]).unwrap()).unwrap();
+        // Nobody signed in: nothing shown.
         assert!(Downloads::load(dir.clone(), "").is_empty());
-        assert!(dir.join("index.json").exists());
-        // The first to sign in gets it.
         let mut first = Downloads::load(dir.clone(), "server_ann");
-        assert!(first.has("a") && first.collections == ["liked"]);
-        assert!(!dir.join("index.json").exists() && dir.join("index-server_ann.json").exists());
+        assert!(first.has("a") && !first.has("c") && first.collections == ["liked"]);
+        assert!(dir.join("index.json").exists());
         // Someone else starts with none, and what they download is theirs alone.
         let mut second = Downloads::load(dir.clone(), "server_bob");
         assert!(second.is_empty() && second.collections.is_empty());
@@ -4031,17 +4002,17 @@ mod tests {
             previous: None, previous_shown: default.display().to_string(), files: vec![Moving { name: "a.flac".into(), length: 3 }],
         };
         fs::write(to.join("a.flac"), b"one").unwrap();
-        let look = look_at(&record, &settings, &default, false);
+        let look = look_at(&record, &settings, &default);
         assert!(look.agrees && look.setting == Setting::From, "{look:?}");
         assert!(matches!(moving::decide(&look), Decision::Finish { .. }));
         // `to` not the chosen folder's: nothing is moved or removed by it.
         let mut wrong = record.clone();
         wrong.chosen = default.display().to_string();
-        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default, false)), Decision::Disagrees);
+        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default)), Decision::Disagrees);
         // `from` not what the setting before made.
         let mut wrong = record.clone();
         wrong.previous = Some(chosen.display().to_string());
-        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default, false)), Decision::Disagrees);
+        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default)), Decision::Disagrees);
         for dir in ["check-default", "check-chosen"] {
             let _ = fs::remove_dir_all(folder(dir));
         }
@@ -4056,7 +4027,7 @@ mod tests {
         let (from, to) = (their_folder("beside"), folder("beside-to"));
         fs::rename(from.join("a.flac"), to.join("a.flac")).unwrap();
         let list_before = fs::read(from.join("index-someone.json")).unwrap();
-        let mut downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        let mut downloads = Downloads::load_beside(from.clone(), "someone", Some(&to));
         assert!(downloads.has("a") && downloads.has("b"));
         assert_eq!(downloads.path_of("a").unwrap(), to.join("a.flac"));
         assert_eq!(downloads.path_of("b").unwrap(), from.join("b.flac"));
@@ -4070,7 +4041,7 @@ mod tests {
         assert_eq!(fs::read(from.join("collections-someone.json")).unwrap(), br#"["liked"]"#);
         // Read the plain way, the moved song is not downloaded (the shorter list a save would
         // have written over the fuller one).
-        assert!(!Downloads::load_for(from.clone(), "someone", false).has("a"));
+        assert!(!Downloads::load(from.clone(), "someone").has("a"));
         for dir in ["beside", "beside-to"] {
             let _ = fs::remove_dir_all(folder(dir));
         }
@@ -4086,7 +4057,7 @@ mod tests {
         let away = from.parent().unwrap().join("away");
         fs::rename(&from, &away).unwrap();
         // Read while unsettled: the old folder is not made.
-        let downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        let downloads = Downloads::load_beside(from.clone(), "someone", Some(&to));
         assert!(!from.exists(), "the old folder was made again");
         assert!(downloads.is_empty(), "the list is in the old folder: nothing to read");
         assert_eq!(stopped_move(&record, &from), Decision::Wait(Side::From));
@@ -4113,7 +4084,7 @@ mod tests {
     #[test]
     fn an_unsettled_list_is_read_from_the_other_folder_when_it_is_there() {
         let (from, to) = (folder("list-there"), their_folder("list-there-to"));
-        let downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        let downloads = Downloads::load_beside(from.clone(), "someone", Some(&to));
         assert!(downloads.has("a") && downloads.has("b"));
         assert_eq!(downloads.path_of("a").unwrap(), to.join("a.flac"));
         for dir in ["list-there", "list-there-to"] {

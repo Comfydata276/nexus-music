@@ -2886,8 +2886,7 @@ impl Controller {
         }
         let pb = self.playback.borrow();
         // Nobody's (nobody signed in yet, or the sign-in's owner not known): nothing is
-        // written or cleared, and 0.40's queue stays as it was until an account owns it (W7c
-        // item 6).
+        // written or cleared (W7c item 6).
         let Some((queue_file, place_file, _)) = self.queue_files() else { return };
         if pb.queue.is_empty() {
             // Nothing to come back to, unless the saved copy is being held on to (see `leave`).

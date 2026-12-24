@@ -286,7 +286,7 @@ impl ReportStore {
 
 fn clear_report_leftovers(paths: &config::Paths) {
     if let Some(folder) = paths.crash_log.parent() {
-        config::clear_leftovers(folder, |name| matches!(name, RECORD_FILE | "diagnostics.txt" | "title-bar.log"), &[]);
+        config::clear_leftovers(folder, |name| matches!(name, RECORD_FILE | "diagnostics.txt" | "title-bar.log"));
     }
 }
 

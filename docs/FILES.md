@@ -2,7 +2,7 @@
 
 **The rule: a write made because the person just did something, or one the app must have on
 disk before it acts, is flushed before it takes its name; a write made by a timer, or by
-playback moving on, is not** (it is renamed into place, as 0.40.10 wrote everything), and
+playback moving on, is not** (it is only renamed into place), and
 its row says what a power cut within a few seconds of it can cost. Either way it is written
 whole, beside its place, and renamed into place (`config::write_whole`, which is told which
 of the two it is: `Durable::Flushed` or `Durable::InPassing`), so a kill leaves the old file
@@ -24,11 +24,7 @@ folder's sync after a rename (Linux) and a damaged file's move aside (written th
 printed. **Flushed there outside a press, by choice:** the waiting-changes file whenever it
 holds a like or a rating not yet sent (a play counted, or an answer from the network, writes
 it again: its row); the settings once as the app ends, after the window has gone; the settings
-when a move of the downloads completes; the installer finishing, which quits; a batch of albums' file while it holds a way back (its row); `asked.json` for a request's
-note and a take-off-the-list's answer, once each when Lidarr answers (the one record that it
-was done), and for a batch's notes once when it ends or is stopped, while what a scan finds
-(an arrival, a fill, an expiry), sign-in's tidy and a batch's notes as it runs are written in
-passing (the next look finds them again). Each is the end of something the person started,
+when a move of the downloads completes; the installer finishing, which quits. Each is the end of something the person started,
 or a repair at the start.
 
 ## How a file is written
@@ -68,16 +64,14 @@ or a repair at the start.
 ## Order, retries, and two copies at once
 
 - **One writer for each file, in order.** Each file is written by the thread that changes
-  it, when it changes: the settings, what waits to be sent and the rest on
-  the window's thread; the queue's two files by the queue's saver, in the order asked, the
-  newest winning; the batch's file by whichever thread changed it, copied while the batch is
-  held and written after it is let go, writers taking turns, so that an older copy is never
-  written over a newer.
+  it, when it changes: the settings, what waits to be sent and the rest on the window's
+  thread; the queue's two files by the queue's saver, in the order asked, the newest winning.
 - **Retries.** Most writes don't say whether they failed: a failed one leaves the file as it
   was, and the file is written again at its next change. These do: a checked write (a
   shared choice, which is taken back); the list of downloads, which stays due and is
-  tried again a couple of seconds later and when the batch is over; and the queue's saver, which says a failed write wasn't done (`Saver::flush`) and
-  writes the next version when the queue changes.
+  tried again a couple of seconds later and when the batch is over; and the queue's saver,
+  which says a failed write wasn't done (`Saver::flush`) and writes the next version when the
+  queue changes.
 - **Two copies of the app on one profile** (only possible by pointing both at one folder
   with `NEXUS_MUSIC_HOME`) are not supported. Each writes its files as if alone: one can
   write over the other's settings, queue and lists. The README says the same of keeping
@@ -104,8 +98,8 @@ or a repair at the start.
 | `pending-<account>.json` | Likes, ratings and plays waiting to be sent to the server | Flushed when a like or a rating is pressed while offline (once for "Like all", however many songs), and at every write while it holds a like or a rating not yet sent, whatever made the write and on whichever thread: a play counted, a round of sending answered, a failed send. In passing when it holds only plays | The old or the new | Flushed: as for "whole". In passing (only plays held): within a few seconds of the write, possibly an empty file, and then those plays are not sent | *Not yet*: taken for nothing waiting |
 | `downloads-move-<account>.json` | A move of that account's downloads under way (Settings, Storage): the old folder, the new folder, the folder chosen, the setting before (and that folder as the person had it), and the names of the files that move with the length each had as the move began | Whole and flushed (folder synced) before the first file moves. Removed, the folder synced, once the move is settled: all in the new folder with the setting saved, or all in the old one (nothing moved, put back), or split as the person is told | Nothing at its name, and nothing moved; or the whole file | Nothing at its name, and nothing moved; or the whole file. On Windows a removal can be lost: a record of a move that moved whole, or not at all, is then found with every file where the setting says, and goes without anything moving; one of a split move finishes it | Its folders aren't the ones its settings make (the new folder the chosen one's account folder, the old the one the setting before made), or the setting names neither (the settings lost): moved aside as `settings.json` is, nothing moves or is removed by it, and the person is told once, with where any songs it had moved are. One that can't be read (cut short, not the app's, or held by another program) is held as a folder that can't be reached is: nothing writes the list, the person is told once, it is tried again at the next start, and it can be given up (below) |
 | `downloads-move-told-<account>.json` | What the person was last told of that account's unsettled move (the reason: a folder that can't be reached, files stuck, a setting not saved, a record that can't be read), so each reason is said once, and again only when it changes. Apart from the record, which is never written over | Whole, flushed. Removed with the record (settled, given up, set aside), and before a new move's record is written | Nothing (told again, once) or the whole file | The same | As nothing: told again, once |
-| `queue.json`, `queue-place.json` | The queue, and where in it playback had got to | By the queue's saver | The old or the new | Within a few seconds of a write: possibly an empty file, and then no queue | *Not yet*: taken for no queue |
-| `history.json` | Recently played | In passing, as a song starts | The old or the new | Within a few seconds of a write: possibly an empty file, and then no Recently played but what the Nexus server has | *Not yet*: taken for none; what the Nexus server has is read again |
+| `queue-<account>.json`, `queue-place-<account>.json` | The queue, and where in it playback had got to | By the queue's saver | The old or the new | Within a few seconds of a write: possibly an empty file, and then no queue | *Not yet*: taken for no queue |
+| `history-<account>.json` | Recently played | In passing, as a song starts | The old or the new | Within a few seconds of a write: possibly an empty file, and then no Recently played but what the Nexus server has | *Not yet*: taken for none; what the Nexus server has is read again |
 | `downloads-cancelled-<account>.json` | Song IDs stopped by the person that kept playlists should skip. Signing out leaves these exceptions in place. An explicit download, a saved copy or confirmation that no kept list contains a song retires its ID | Flushed by the background saver on change, removed when empty | The old or the new | The old or the new | Taken for no exceptions. Kept lists can fetch those songs again. The next cancellation writes a fresh list |
 | `downloads-waiting-<account>.json` | The songs that account still has to download: asked for and not yet come, or stopped by a refused login, a server out of reach or a failed write to the downloads folder, or too little room. Downloads offers “Retry failed” after space is freed. Read as the account's downloads are, less the songs had by then, and asked for once, quietly, each time the music server has answered: at a start, when the app had noticed it gone and sees it back, when a refused login is accepted or a newer one comes, when Offline mode is switched off. A song cut off by a break too short for the app to notice waits for the next of those, or for "Retry failed". "Cancel download" takes a song off | Flushed as a download is asked for, cancelled or removed, and when the last one under way ends. Removed when nothing waits, and on signing out | The old or the new | The old or the new. The old one can name a song that has come since (it isn't fetched again: it is in the folder) | Taken for nothing waiting: those songs are downloaded by asking again |
 | `index-<account>.json`, `collections-<account>.json` (in `downloads\`) | Which songs are downloaded, and which lists are kept downloaded | In passing while a batch arrives and when it ends (and at quitting); flushed once for a removal the person asked for, however many songs; the playlists kept downloaded flushed on the press that changes them (once for "Remove all") | The old or the new | In passing: within a few seconds, possibly an empty list, and then the songs in the folder aren't listed | *Not yet*: taken for none. The songs stay in the folder but aren't listed, and are fetched again if downloaded again. A move of the folder is refused while its list of downloads can't be read, and says so; the move never writes that list over. Once the list has been written whole again (a song arriving, a removal), the folder can be moved. The list is read again as the move is planned: if it can't be then, the move is refused the same way |
@@ -129,4 +123,4 @@ or a repair at the start.
 | `covers\*` (cache) | Cover pictures | Renamed, unflushed (from `….part`) | The old or the new | Possibly nothing, or part of a picture | As no picture: not shown, removed, and fetched again |
 | `songs\*` (cache) | Songs kept as they're played and fetched ahead | Renamed, unflushed (from `….fetch`, or a second name for the streamed file) | The old or nothing | Possibly an empty file, or part of a song | An empty one is not kept, and is fetched again. Any file with something in it is taken for the song: one a power cut left cut short plays short |
 | `buffers\*` (cache) | What is streaming now | In place, while it streams | — | — | Cleared at the start |
-| `<file>.<process>.<count>.tmp`, and the names 0.40.10 and before could leave (`settings.tmp`, `queue.tmp`, `queue-place.tmp`, `history.tmp`, `asking.json.part`, `pending-<account>.tmp`; `index-<account>.tmp`, `collections-<account>.tmp` in a downloads folder) | A write under way, or left by a run killed during one | (The first step of "whole") | — | — | Never read. Cleared when the app starts (after the one-copy check, and once its settings are read, before any of these files is written), and only by exact name: in the settings and data folders, an app file's own name with this version's ending, or one of the old names above, for the account signed in; in a downloads folder, which may be the person's own, only that account's two lists'. Another account's are left until it is the one signed in when the app starts |
+| `<file>.<process>.<count>.tmp` | A write under way, or left by a run killed during one | (The first step of "whole") | — | — | Never read. Cleared when the app starts (after the one-copy check, and once its settings are read, before any of these files is written), and only by exact name: in the settings and data folders, an app file's own name with this version's ending, an account's when it is entered; in a downloads folder, which may be the person's own, only that account's two lists'. Another account's are left until it is the one signed in when the app starts |

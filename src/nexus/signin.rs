@@ -34,7 +34,7 @@
 //!   Quitting stops the machine before anything else.
 //!
 //! What is this app's own: the transport (`call`), where secrets are kept (`vault`), the
-//! person's folder (design 11, [`folder_for`]) and the window.
+//! person's folder (`config::person_folder`) and the window.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -498,8 +498,7 @@ impl Batch {
 }
 
 enum Job {
-    /// The app has started: what the window knew of the old sign-in, for the folder rule.
-    Legacy(config::Legacy),
+    /// The app has started.
     Start,
     Batch(Batch),
 }
@@ -1051,9 +1050,9 @@ pub fn install(ui: &ui::MainWindow) {
         press_on(&weak, Press::ChangePassword { current: Typed::new(&current), new: Typed::new(&new), again: Typed::new(&again) });
     });
     // What the last sign-in left, on the sign-in screen at once (nothing is asked for it).
-    let (address, email, offline, legacy) = crate::controller::with(|ctl| {
+    let (address, email, offline) = crate::controller::with(|ctl| {
         let settings = ctl.settings.borrow();
-        (settings.sign_in_address.clone(), settings.sign_in_email.clone(), settings.offline, config::Legacy::of(&settings))
+        (settings.sign_in_address.clone(), settings.sign_in_email.clone(), settings.offline)
     })
     .unwrap_or_default();
     app_global.set_nexus_address(address.as_str().into());
@@ -1066,7 +1065,6 @@ pub fn install(ui: &ui::MainWindow) {
     machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
     boundaries::register();
     let _ = std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock);
-    send_job(Job::Legacy(legacy));
     send_job(Job::Start);
     // A tick: the machine keeps its own times. And what the journal has waiting.
     let tick = slint::Timer::default();
@@ -1176,14 +1174,6 @@ fn worker(paths: config::Paths, jobs: Receiver<Job>) {
             return;
         }
         match job {
-            Job::Legacy(captured) => {
-                // What the settings said at this start is kept, once; until it is, this run
-                // goes by what was captured (and the next start tries again).
-                if let Err(why) = config::keep_legacy(&paths, &captured) {
-                    note(format_args!("legacy sign-in not kept: {why}"));
-                }
-                *legacy_now() = Some(config::load_legacy(&paths).unwrap_or(captured));
-            }
             Job::Start => {
                 // The start's own list, before any list given after it.
                 if let Some(batch) = start_machine(&paths) {
@@ -1456,7 +1446,7 @@ fn wait_or_quit(pause: Duration) -> bool {
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
     crate::sync::shared::retry_queue_scrubs(&paths.settings);
-    let (mut kept, mut view) = loop {
+    let (mut kept, view) = loop {
         match read_kept(paths) {
             Ok(read) => break read,
             Err(_) => {
@@ -1470,7 +1460,6 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
             }
         }
     };
-    record_decision_kept_before(paths, &kept, &mut view.record);
     *VIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view;
     let (batch, boot_offline) = {
         let mut machine = machine();
@@ -1653,11 +1642,10 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                 let owner = {
                     let view = view();
                     view.record.saved.as_ref().and_then(read_saved).and_then(|saved| {
-                        let owner = JournalAccount { backend_id: proto::BackendId::from_hex(&saved.backend_id)?, account: saved.account };
-                        Some((owner, uses_released_folder(&view.record.folder)))
+                        Some(JournalAccount { backend_id: proto::BackendId::from_hex(&saved.backend_id)?, account: saved.account })
                     })
                 };
-                if let Some((owner, _)) = owner {
+                if let Some(owner) = owner {
                     // Keep the retry before touching the credential. A cut before
                     // this point is recovered by the already durable sign-out note.
                     if crate::sync::shared::mark_queue_scrub(&paths.settings, owner).is_err() {
@@ -2062,13 +2050,8 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
         _ if music.is_some() => before.handed_at.clone(),
         _ => String::new(),
     };
-    let (folder, decided) = match music {
-        Some(login) => match folder_for(paths, &saved, login) {
-            Some(found) => found,
-            None => return false,
-        },
-        None => (String::new(), None),
-    };
+    // With no music login there is nothing of theirs to keep here yet.
+    let folder = if music.is_some() { config::person_folder(&saved.backend_id, saved.account.get()) } else { String::new() };
     let record = SignedIn { saved: Some(value), folder, handed_at };
     let Ok(text) = serde_json::to_string(&record).map(Zeroizing::new) else { return false };
     if let Some(account) = saved.highest_recording_acknowledgement() {
@@ -2079,14 +2062,8 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
         }
     }
     if !vault::write(paths, SIGNED_IN, &text) {
-        // The sign-in did not complete: the folder's decision is not made (W7c item 7).
         return false;
     }
-    // Kept: the decision is this sign-in's, made with it.
-    if let Some(decided) = decided {
-        *legacy_now() = Some(decided);
-    }
-    record_decision(paths);
     note(format_args!("kept session={} music={}", saved.session.is_some(), saved.music.is_some()));
     view().record = record;
     let recap = crate::journal::kept_recap_switch(paths, Some(&saved));
@@ -2122,97 +2099,6 @@ fn forget_note(paths: &config::Paths, backend_id: &str, session: u64) -> bool {
     view().slots[slot] = None;
     note(format_args!("sign-out note forgotten"));
     true
-}
-
-/// The folder this PC had before and its fate, as this run knows it: what was kept, or, if
-/// that could not be written yet, what this run captured or decided (W7c item 7).
-static LEGACY: Mutex<Option<config::Legacy>> = Mutex::new(None);
-
-fn legacy_now() -> MutexGuard<'static, Option<config::Legacy>> {
-    LEGACY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// C61 (F1): whether the folder this PC had before the backend went to this account, as
-/// `folder_for` gives it at sign-in. What is kept is read first (once kept, the decision never
-/// changes); this run's own while its write is being retried.
-pub(crate) fn carried_over_to(paths: &config::Paths, backend: &str, account: u64) -> bool {
-    let who = config::Legacy::who(backend, account);
-    let kept = config::load_legacy(paths).ok().filter(|legacy| legacy.decided);
-    let legacy = kept.or_else(|| legacy_now().clone());
-    legacy.is_some_and(|legacy| legacy.carried_to.as_ref() == Some(&who))
-}
-
-/// The player follows the decision for this run while its write is being retried.
-fn uses_released_folder(folder: &str) -> bool {
-    legacy_now().as_ref().is_some_and(|legacy| legacy.carried_to.is_some() && legacy.stem() == folder)
-}
-
-/// The first matching music login kept here gives its account the released folder.
-/// Return the decision for recording after the sign-in is kept. Other accounts use the
-/// folder named by their backend and account number. `None` if the decision cannot be read.
-fn folder_for(paths: &config::Paths, saved: &Saved, login: &MusicLogin) -> Option<(String, Option<config::Legacy>)> {
-    let who = config::Legacy::who(&saved.backend_id, saved.account.get());
-    let known = legacy_now().clone();
-    let legacy = match known {
-        Some(legacy) => legacy,
-        None => config::load_legacy(paths).ok()?,
-    };
-    if !legacy.decided && core::carries_over(&legacy.server, &legacy.username, login) {
-        let mut decided = legacy;
-        decided.decided = true;
-        decided.carried_to = Some(who);
-        return Some((decided.stem(), Some(decided)));
-    }
-    let folder = if legacy.carried_to.as_ref() == Some(&who) {
-        legacy.stem()
-    } else {
-        config::person_folder(&saved.backend_id, saved.account.get())
-    };
-    Some((folder, None))
-}
-
-/// The decision this run made, written if it is not yet: after the sign-in it came with is
-/// kept, and again at each later one until it holds (and at the next start).
-fn record_decision(paths: &config::Paths) {
-    let Some(decided) = legacy_now().clone().filter(|legacy| legacy.decided) else { return };
-    if config::load_legacy(paths).is_ok_and(|kept| kept == decided) {
-        return;
-    }
-    match config::save_legacy(paths, &decided) {
-        Ok(()) => note(format_args!("folder decided, carried over {}", decided.carried_to.is_some())),
-        Err(why) => note(format_args!("folder decision not kept yet ({why}): written at the next sign-in or start")),
-    }
-}
-
-/// Recover a decision whose sign-in was kept before its own write, or give a matching
-/// login already kept by 0.41.0 the released folder before handing it to the player.
-fn record_decision_kept_before(paths: &config::Paths, kept: &Kept, record: &mut SignedIn) {
-    let Some(mut legacy) = legacy_now().clone().filter(|legacy| !legacy.decided) else { return };
-    let Some(saved) = kept.saved.as_ref() else { return };
-    let decided = if record.folder == legacy.stem() {
-        // The kept sign-in already carried the folder, even if a later renewal changed its login.
-        legacy.decided = true;
-        legacy.carried_to = Some(config::Legacy::who(&saved.backend_id, saved.account.get()));
-        legacy
-    } else {
-        let Some(login) = saved.music.as_ref() else { return };
-        if saved.sign_out.as_ref().is_some_and(|revoke| {
-            kept.notes.iter().any(|note| note.key() == (saved.backend_id.as_str(), revoke.session.get()))
-        }) {
-            // This sign-in was already signed out before the previous run ended.
-            return;
-        }
-        let Some((folder, Some(decided))) = folder_for(paths, saved, login) else { return };
-        let updated = SignedIn { folder, ..record.clone() };
-        let Ok(text) = serde_json::to_string(&updated).map(Zeroizing::new) else { return };
-        if !vault::write(paths, SIGNED_IN, &text) {
-            return;
-        }
-        *record = updated;
-        decided
-    };
-    *legacy_now() = Some(decided);
-    record_decision(paths);
 }
 
 // ---- asking ------------------------------------------------------------------------------------
@@ -2446,7 +2332,6 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
             let music = kept_music(&login);
             let handed = (music.count, generation);
             let folder = record.folder.clone();
-            let legacy = uses_released_folder(&folder);
             note(format_args!("music login handed, number {}", music.count));
             // The player can restore a local queue as soon as it receives this login.
             // Publish the kept account first so the queue can retain its interrupted play.
@@ -2457,7 +2342,7 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
                     ctl.music_login_renewed(&music, (music.count, generation));
                 } else {
                     let fresh_sign_in = matches!(cause, Cause::Answer(url) if url.ends_with(account::SIGN_IN));
-                    ctl.hand_profile(sharing, music, handed, folder, legacy, nexus, email, fresh_sign_in);
+                    ctl.hand_profile(sharing, music, handed, folder, nexus, email, fresh_sign_in);
                 }
             });
         }
@@ -2779,7 +2664,6 @@ mod tests {
     pub(super) fn reset_profile(name: &str) -> (std::path::PathBuf, config::Paths) {
         *view() = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
         NOT_KEPT.store(false, Ordering::SeqCst);
-        *legacy_now() = None;
         let dir = std::env::temp_dir().join(format!("nexus-signin-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = config::Paths::in_dir(&dir);
@@ -2816,7 +2700,6 @@ mod tests {
     #[test]
     fn an_unwritable_notice_acknowledgement_does_not_lose_the_sign_in() {
         let (_one, dir, paths) = profile("notice-write");
-        config::keep_legacy(&paths, &config::Legacy::of(&config::Settings::default())).unwrap();
         std::fs::create_dir_all(notice_path(&paths)).unwrap();
         let mut signed_in = saved();
         signed_in.notice = None;
@@ -2973,112 +2856,30 @@ mod tests {
         assert!(source.contains("\"The PCs and phones signed in to your account. Signing one out ends its sign-in at once.\""));
     }
 
-    /// The folder for `saved`, as a sign-in that is kept records it.
-    fn decide(paths: &config::Paths, saved: &Saved) -> String {
-        let (folder, decided) = folder_for(paths, saved, saved.music.as_ref().unwrap()).unwrap();
-        if let Some(decided) = decided {
-            *legacy_now() = Some(decided);
-            record_decision(paths);
-        }
-        folder
-    }
-
-    /// W7c item 7: the carry-over is decided with the first sign-in that is kept. One whose
-    /// own keep fails decides nothing; one kept whose decision cannot be written goes by it
-    /// for the rest of the run, and the next start records it from what was kept.
+    /// A person's folder is named by who they are to the Nexus server, whatever their music
+    /// login: another person with the same music login has another, and a renewed login keeps it.
     #[test]
-    fn the_carry_over_is_recorded_with_the_first_sign_in_that_is_kept() {
-        let (_one, dir, paths) = profile("decision");
-        *legacy_now() = None;
-        let legacy = config::Legacy { server: "https://music.example.org".into(), username: "ada".into(), decided: false, carried_to: None };
-        config::keep_legacy(&paths, &legacy).unwrap();
-        *legacy_now() = Some(legacy.clone());
-        let ada = saved();
-        // Its keep fails: nothing decided, on disk or in this run.
-        vault::fail_writes(Some(SIGNED_IN));
-        assert!(!keep_saved(&paths, epoch_now(), saved(), &Cause::Other));
-        vault::fail_writes(None);
-        assert!(!config::load_legacy(&paths).unwrap().decided);
-        assert!(!legacy_now().as_ref().unwrap().decided);
-        // Kept, and the decision's own write fails (its file made a folder): this run goes by
-        // it; the next start records it from the sign-in kept.
-        let file = paths.settings.with_file_name("nexus-legacy.json");
-        std::fs::remove_file(&file).unwrap();
-        std::fs::create_dir_all(&file).unwrap();
-        assert!(keep_saved(&paths, epoch_now(), saved(), &Cause::Other));
-        assert!(config::load_legacy(&paths).is_err());
-        assert!(uses_released_folder(&view().record.folder), "the player uses the released folder even while its decision cannot be written");
-        assert!(!uses_released_folder(&config::person_folder(&ada.backend_id, 8)));
-        std::fs::remove_dir_all(&file).unwrap();
-        config::keep_legacy(&paths, &legacy).unwrap();
-        *legacy_now() = Some(config::load_legacy(&paths).unwrap());
-        let (kept, mut view) = read_kept(&paths).unwrap();
-        record_decision_kept_before(&paths, &kept, &mut view.record);
-        let kept = config::load_legacy(&paths).unwrap();
-        assert!(kept.decided);
-        assert_eq!(kept.carried_to, Some(config::Legacy::who(&ada.backend_id, 7)));
-        *legacy_now() = None;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_the_first_matching_login_inherits_the_released_folder() {
-        let (_one, dir, paths) = profile("legacy");
-        let legacy = config::Legacy { server: "https://music.example.org".into(), username: "ada".into(), ..Default::default() };
-        config::keep_legacy(&paths, &legacy).unwrap();
-        let bob = |music| {
-            let mut bob = saved();
-            bob.account = AccountId::new(8).unwrap();
-            bob.music = music;
-            bob
+    fn a_persons_folder_follows_the_person_and_not_the_music_login() {
+        let (_one, dir, paths) = profile("folder");
+        let of = |account: u64, name: &str| {
+            let mut saved = saved();
+            saved.account = AccountId::new(account).unwrap();
+            let login = saved.music.take().unwrap();
+            let mut login = serde_json::to_value(login).unwrap();
+            login["name"] = name.into();
+            saved.music = Some(serde_json::from_value(login).unwrap());
+            saved
         };
-        // Keeping a sign-in without a music login leaves the folder open.
-        let separate = config::person_folder(&saved().backend_id, 8);
-        assert!(keep_saved(&paths, epoch_now(), bob(None), &Cause::Other));
-        assert_eq!(config::load_legacy(&paths).unwrap(), legacy);
-        let login = account::read::<MusicLogin>(
-            br#"{"address":"https://music.example.org","name":"bob","salt":"0101010101010101010101010101010101010101010101010101010101010101","token":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","count":1}"#,
-        ).unwrap();
-        assert!(keep_saved(&paths, epoch_now(), bob(Some(login)), &Cause::Other));
-        let (kept, mut view) = read_kept(&paths).unwrap();
-        assert_eq!(view.record.folder, separate);
-        *legacy_now() = Some(config::load_legacy(&paths).unwrap());
-        record_decision_kept_before(&paths, &kept, &mut view.record);
-        assert_eq!(config::load_legacy(&paths).unwrap(), legacy);
-        assert_eq!(legacy_now().as_ref(), Some(&legacy));
-
-        let ada = saved();
-        assert_eq!(decide(&paths, &ada), legacy.stem());
-        *legacy_now() = None; // Restart after sign-out.
-        assert_eq!(decide(&paths, &bob(saved().music)), separate);
-        assert_eq!(decide(&paths, &ada), legacy.stem());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_version_0_41_0_decision_without_an_owner_is_open() {
-        let (_one, dir, paths) = profile("legacy-nobody");
-        let legacy = config::Legacy { server: "https://music.example.org".into(), username: "ada".into(), decided: true, carried_to: None };
-        config::save_legacy(&paths, &legacy).unwrap();
-        *legacy_now() = Some(config::load_legacy(&paths).unwrap());
-        assert!(!legacy_now().as_ref().unwrap().decided);
-        let ada = saved();
-        let separate = config::person_folder(&ada.backend_id, 7);
-        let mut record = SignedIn { saved: Some(serde_json::to_value(&ada).unwrap()), folder: separate.clone(), handed_at: String::new() };
-        assert!(vault::write(&paths, SIGNED_IN, &serde_json::to_string(&record).unwrap()));
-        let kept = Kept { saved: Some(ada), ..Kept::default() };
-        vault::fail_writes(Some(SIGNED_IN));
-        record_decision_kept_before(&paths, &kept, &mut record);
-        vault::fail_writes(None);
-        assert_eq!(record.folder, separate);
-        assert!(!config::load_legacy(&paths).unwrap().decided);
-
-        record_decision_kept_before(&paths, &kept, &mut record);
-        assert_eq!(record.folder, legacy.stem());
-        let (_, kept_view) = read_kept(&paths).unwrap();
-        assert_eq!(kept_view.record, record);
-        let ada = kept.saved.as_ref().unwrap();
-        assert_eq!(config::load_legacy(&paths).unwrap().carried_to, Some(config::Legacy::who(&ada.backend_id, 7)));
+        let folder = |saved: Saved| {
+            assert!(keep_saved(&paths, epoch_now(), saved, &Cause::Other));
+            view().record.folder.clone()
+        };
+        let ada = folder(of(7, "ada"));
+        assert_eq!(ada, config::person_folder(&saved().backend_id, 7));
+        assert_ne!(folder(of(8, "ada")), ada);
+        assert_eq!(folder(of(7, "ada-lister")), ada);
+        // Signed in with no music login: nothing of theirs is kept here yet.
+        assert_eq!(folder(Saved { music: None, ..saved() }), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3583,8 +3384,6 @@ mod tests {
         };
         let mut record = saved();
         record.notice = None;
-        // The folder's decision reads; the sign-in's own write is what fails.
-        config::keep_legacy(&paths, &config::Legacy::default()).unwrap();
         vault::fail_writes(Some(SIGNED_IN));
         run(&paths, Batch::of(epoch, vec![Do::Keep(Keep::Saved(record)), Do::Forget(Forget::DeviceSecret)], Cause::Other));
         vault::fail_writes(None);

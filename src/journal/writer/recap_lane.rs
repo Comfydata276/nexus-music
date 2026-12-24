@@ -224,7 +224,7 @@ impl Lane {
 
     pub(super) fn clear_leftovers(&self, life: u64) {
         self.dir.clear_leftovers();
-        clear_leftovers(&self.claims(life), |name| EventId::from_hex(name).is_some(), &[]);
+        clear_leftovers(&self.claims(life), |name| EventId::from_hex(name).is_some());
     }
 
     fn claims(&self, life: u64) -> PathBuf {

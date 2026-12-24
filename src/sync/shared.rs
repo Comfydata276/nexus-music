@@ -209,7 +209,6 @@ impl Controller {
         music: MusicLogin,
         handed: (u64, u64),
         folder: String,
-        legacy: bool,
         nexus: String,
         email: String,
         fresh_sign_in: bool,
@@ -217,7 +216,7 @@ impl Controller {
         self.end_shared_profile();
         let serial = self.sharing.serial.get();
         let Some(entry) = entry else {
-            return self.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, None, fresh_sign_in);
+            return self.signed_in_with_profile(&music, handed, &folder, &nexus, &email, None, fresh_sign_in);
         };
         self.sharing.phase.set(Phase::Opening);
         *self.sharing.entry.borrow_mut() = Some(entry.clone());
@@ -245,7 +244,7 @@ impl Controller {
                 // signed_in_with may leave the previous player and clears its
                 // schedules. Publish the new projection in enter, before it draws.
                 if crate::nexus::music_hand_is_current(handed) {
-                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened)), fresh_sign_in);
+                    ctl.signed_in_with_profile(&music, handed, &folder, &nexus, &email, Some((entry, opened)), fresh_sign_in);
                 }
             });
         });
