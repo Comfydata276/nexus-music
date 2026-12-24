@@ -1,0 +1,181 @@
+//! A download keeps to its file when the music server gives that file another id (the contract,
+//! 1.2.1): a song Aurral has matched meanwhile, or the copy of a recording on another album when the
+//! first album went. Core says which (`renamed`); here is what is done with its answer.
+//!
+//! Asked once for each copy of the library that is whole and as the server has it now, and before
+//! anything is fetched because a list has it. **All in one step, on the window's thread:** two
+//! downloads may exchange their ids, and there is no order in which that can be done one by one. No
+//! file is moved or renamed for it: a file belongs to the download that names it, and can have the
+//! name another id would give it (`free_name`).
+//!
+//! A fetch under one of these ids is stopped in the same step. It need not have ended first: what
+//! a stopped one still brings is never listed (`download_finished` goes by the attempt), and its
+//! file goes only if no download names it (`drop_unwanted`).
+//!
+//! The queue keeps the ids it has. Where the library no longer has such an id, the download that
+//! had it goes on playing for it until the app is closed (`Downloads::own`).
+
+use super::*;
+use nexus_core::renamed::{self, NewIds};
+
+impl Downloads {
+    /// The download this id means: its own; or the one that had it before, while the library has no
+    /// song under it.
+    pub(super) fn own(&self, id: &str) -> Option<&str> {
+        let kept = |id: &str| self.files.get_key_value(id).map(|(own, _)| own.as_str());
+        kept(id).or_else(|| kept(self.former.get(id)?.as_str()))
+    }
+
+    /// The new ids that `library` gives these downloads, and the song to save with each from now
+    /// on, by the id it had.
+    fn new_ids(&self, library: &crate::search::Library) -> (NewIds, HashMap<String, Song>) {
+        if self.entries.is_empty() {
+            return Default::default();
+        }
+        let answer = renamed::renamed(self.entries.iter().map(|entry| &entry.song), &library.songs);
+        let songs = answer.iter().filter_map(|one| Some((one.old.to_owned(), one.to_save(&self.entry(one.old)?.song)))).collect();
+        (NewIds::of(&answer), songs)
+    }
+
+    /// Carries the answer out, on the disk first: false, and all is as it was, if that couldn't be.
+    fn take_new_ids(&mut self, ids: &NewIds, songs: &HashMap<String, Song>) -> bool {
+        let entries = self.entries.iter().map(|entry| match songs.get(&entry.song.id) {
+            Some(song) => Entry { song: song.clone(), ..entry.clone() },
+            None => entry.clone(),
+        }).collect();
+        let files = self.files.iter().map(|(id, file)| (ids.now(id).to_owned(), file.clone())).collect();
+        let arrived = self.arrived.iter().map(|(id, at)| (ids.now(id).to_owned(), *at)).collect();
+        let before = (std::mem::replace(&mut self.entries, entries), std::mem::replace(&mut self.files, files), std::mem::replace(&mut self.arrived, arrived));
+        self.unsaved = true;
+        self.save(crate::config::Durable::Flushed);
+        if self.unsaved {
+            (self.entries, self.files, self.arrived) = before;
+            return false;
+        }
+        self.stand_ins.take();
+        true
+    }
+
+    /// Which download an id means that no song of `library` has: those of before go along, and
+    /// `songs` gave theirs up now.
+    fn know_former_ids(&mut self, ids: &NewIds, songs: &HashMap<String, Song>, library: &crate::search::Library) {
+        if self.former.is_empty() && songs.is_empty() {
+            return;
+        }
+        let here: HashSet<&str> = library.songs.iter().map(|song| song.id.as_str()).collect();
+        for now in self.former.values_mut() {
+            *now = ids.now(now).to_owned();
+        }
+        self.former.extend(songs.iter().map(|(old, song)| (old.clone(), song.id.clone())));
+        self.former.retain(|old, now| !here.contains(old.as_str()) && *old != *now);
+    }
+
+    /// `wanted` without the songs that look like the file of a download: it is about to get their
+    /// id, as this PC's copy of the library doesn't know them yet. They wait until the library has
+    /// been read again (`looked_at`), and are fetched if they are not here then.
+    pub(super) fn set_apart(&mut self, wanted: Vec<Song>) -> (Vec<Song>, bool) {
+        if wanted.is_empty() || self.entries.is_empty() {
+            return (wanted, false);
+        }
+        let index = crate::search::current();
+        let known = |id: &str| index.as_ref()?.library.songs.iter().find(|song| song.id == id);
+        // (Core goes through all the downloads for each song: only for those as large as one.)
+        let sizes: HashSet<u64> = self.entries.iter().map(|entry| entry.song.size).collect();
+        let (later, now): (Vec<Song>, Vec<Song>) = wanted.into_iter().partition(|song| {
+            let read_since = self.awaited.get(&song.id) == Some(&true);
+            sizes.contains(&song.size) && renamed::may_be_here(song, self.entries.iter().map(|entry| &entry.song), known, read_since)
+        });
+        for song in &now {
+            self.awaited.remove(&song.id);
+        }
+        let some = !later.is_empty();
+        for song in later {
+            self.awaited.entry(song.id.clone()).or_insert(false);
+            if !self.held.iter().any(|held| held.id == song.id) {
+                self.held.push(song);
+            }
+        }
+        (now, some)
+    }
+
+    /// The songs that wait for the library to be read again.
+    pub(crate) fn wait_for_library(&self) -> Vec<String> {
+        self.awaited.iter().filter(|(id, read)| !**read && self.held.iter().any(|held| held.id == **id)).map(|(id, _)| id.clone()).collect()
+    }
+}
+
+impl Controller {
+    /// The library was looked at. `current`: this PC's copy is whole, and as the server has it.
+    /// `waited`: the songs it was read anew for (`Downloads::wait_for_library`), if it was.
+    pub(crate) fn downloads_after_library(self: &Rc<Self>, current: bool, waited: &[String]) {
+        if current {
+            self.follow_new_ids();
+            if !waited.is_empty() {
+                for id in waited {
+                    if let Some(read) = self.downloads.borrow_mut().awaited.get_mut(id) { *read = true; }
+                }
+                self.ask_waiting();
+            }
+        }
+        // (Asked for while that look was under way. Else it is tried again as time goes by.)
+        let more = self.downloads.borrow().wait_for_library().iter().any(|id| !waited.contains(id));
+        if more { self.load_library(); }
+    }
+
+    /// Gives the downloads the ids their files have in the copy of the library in use, once for
+    /// each copy. If the list can't be written, or waits for a move of the folder, at the next look.
+    fn follow_new_ids(self: &Rc<Self>) {
+        let Some((number, index)) = crate::search::numbered() else { return };
+        if self.downloads.borrow().followed == number || self.downloads_held(Asked::Download, true) {
+            return;
+        }
+        let library = &index.library;
+        let (ids, songs) = self.downloads.borrow().new_ids(library);
+        if !songs.is_empty() && !self.carry_out(&ids, &songs) {
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            return;
+        }
+        let mut downloads = self.downloads.borrow_mut();
+        downloads.followed = number;
+        downloads.know_former_ids(&ids, &songs, library);
+        drop(downloads);
+        if songs.is_empty() {
+            return;
+        }
+        for (old, song) in &songs {
+            self.mark_download(old);
+            self.mark_download(&song.id);
+        }
+        self.sync_downloads();
+        // What the kept lists said before was said of the old ids.
+        self.sync_collections();
+    }
+
+    /// The downloads and all that goes by their ids, in one step.
+    fn carry_out(self: &Rc<Self>, ids: &NewIds, songs: &HashMap<String, Song>) -> bool {
+        let stopped: Vec<String> = {
+            let mut downloads = self.downloads.borrow_mut();
+            let stopped: Vec<String> = downloads.jobs.iter().map(|job| &job.song).chain(&downloads.held).chain(downloads.failed.iter().map(|(song, _)| song))
+                .filter(|song| ids.stops(&song.id)).map(|song| song.id.clone()).collect();
+            // The note of a flow's song must never stand beside a song that is wanted, not after a
+            // kill between the two files either: it goes before, and comes again after.
+            let notes = downloads.flows.under_new_ids(ids, &stopped);
+            let before = notes.is_some().then(|| self.take_notes_off(&mut downloads, ids));
+            let taken = downloads.take_new_ids(ids, songs);
+            if let Some(notes) = if taken { notes } else { before } {
+                self.put_notes(&mut downloads, notes);
+            }
+            if !taken {
+                return false;
+            }
+            let Downloads { files, cancelled, .. } = &mut *downloads;
+            let count = cancelled.len();
+            cancelled.retain(|id| !files.contains_key(id));
+            if count != cancelled.len() { self.save_cancellations(&downloads); }
+            stopped
+        };
+        self.playback.borrow_mut().downloads_have_new_ids(ids);
+        if !stopped.is_empty() { self.stop_downloads(&stopped); }
+        true
+    }
+}

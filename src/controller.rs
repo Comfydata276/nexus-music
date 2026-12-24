@@ -2518,7 +2518,7 @@ impl Controller {
         let waited = self.requests_check_ticks.get() + 1;
         if waited >= 240 {
             self.requests_check_ticks.set(0);
-            if crate::requests::current().is_some() {
+            if crate::requests::current().is_some() || !self.downloads.borrow().wait_for_library().is_empty() {
                 self.load_library();
             }
         } else {
@@ -2667,6 +2667,8 @@ impl Controller {
         }
         // Offline, the copy on disk still serves; there's just no asking for a newer one.
         let online = !self.is_offline();
+        // Songs that may be downloads under a new id: only a copy read from now on can tell.
+        let waited = self.downloads.borrow().wait_for_library();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -2683,8 +2685,15 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library));
-            if let Some(library) = online.then(renew).flatten() {
+            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty());
+            let looked = if online { renew() } else { crate::search::Looked::Unsure };
+            // Whole, and as the server has it now.
+            let current = match &looked {
+                crate::search::Looked::Unsure => false,
+                crate::search::Looked::Same => true,
+                crate::search::Looked::New(library) => library.stamp != nexus_core::library::Stamp::unsure(),
+            };
+            if let crate::search::Looked::New(library) = looked {
                 library.save(&file);
                 crate::search::set_current(Some(crate::search::Index::new(library)));
                 post(|ctl| crate::listening::candidates_changed(ctl));
@@ -2699,6 +2708,7 @@ impl Controller {
             post(move |ctl| {
                 ctl.library_busy.set(false);
                 if renewed { ctl.new_songs_may_be_there(); }
+                ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
                 // Has anything that was asked for turned up?
                 ctl.library_looked();

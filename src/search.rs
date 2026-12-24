@@ -133,16 +133,31 @@ impl Library {
     }
 }
 
+/// What came of a look at the server's library.
+pub enum Looked {
+    /// The copy in use stays; whether it is as the server has it isn't known.
+    Unsure,
+    /// The copy in use is as the server has it.
+    Same,
+    New(Library),
+}
+
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
-/// of date, or there is none. Not while the server is scanning: half a library is no use.
-pub fn renew(client: &Client, current: Option<&Library>) -> Option<Library> {
-    let (stamp, scanning) = client.library_stamp().ok()?;
+/// of date, or there is none; `anew`: in any case. Not while the server is scanning: half a library
+/// is no use.
+pub fn renew(client: &Client, current: Option<&Library>, anew: bool) -> Looked {
+    let Ok((stamp, scanning)) = client.library_stamp() else { return Looked::Unsure };
     let look = match current {
-        Some(library) => library.stamp.look(stamp, scanning, chrono::Utc::now().timestamp() - library.fetched),
-        None if scanning => Look::Wait,
-        None => Look::Fetch,
+        _ if scanning => Look::Wait,
+        Some(library) if !anew => library.stamp.look(stamp, scanning, chrono::Utc::now().timestamp() - library.fetched),
+        _ => Look::Fetch,
     };
-    (look == Look::Fetch).then(|| Library::fetch(client, stamp).ok()).flatten()
+    match look {
+        Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, Looked::New),
+        // (A change can wait for its hour, and the copy is in use until then.)
+        Look::Same if current.is_some_and(|library| library.stamp == stamp) => Looked::Same,
+        _ => Looked::Unsure,
+    }
 }
 
 /// The words of a song, as positions in the index's word list.
@@ -349,6 +364,11 @@ pub fn is_liked(song: &Song) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The new copy, if the look made one.
+    fn renewed(client: &Client, current: Option<&Library>) -> Option<Library> {
+        match renew(client, current, false) { Looked::New(library) => Some(library), _ => None }
+    }
     use crate::pages::Kind;
 
     /// A pretend server's library: its songs, when it last changed and whether it's scanning; whether
@@ -410,14 +430,14 @@ mod tests {
                 shelf.changed = 2;
             }
         });
-        let first = renew(&client, None).expect("the copy is used");
+        let first = renewed(&client, None).expect("the copy is used");
         assert_eq!(first.songs.len(), 701);
         assert_eq!(first.stamp, Stamp::unsure(), "marked as out of date");
         // The next look fetches it again, and that copy holds.
-        let second = renew(&client, Some(&first)).expect("fetched again");
+        let second = renewed(&client, Some(&first)).expect("fetched again");
         assert_eq!(ids(&second), shelf.lock().unwrap().songs);
         assert_eq!(second.stamp, Stamp { count: 701, changed_ms: 2 });
-        assert!(renew(&client, Some(&second)).is_none());
+        assert!(renewed(&client, Some(&second)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000, 0, 500, 1000]);
     }
 
@@ -425,12 +445,12 @@ mod tests {
     fn a_copy_the_server_cant_say_about_afterwards_is_stamped_as_usual() {
         // Once the songs are sent, the server stops answering how its library is.
         let (client, shelf) = library_server(700, |shelf, offset| shelf.silent = offset == 1000);
-        let library = renew(&client, None).expect("the copy is used");
+        let library = renewed(&client, None).expect("the copy is used");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
         assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
         // It answers again, and the copy isn't fetched again.
         shelf.lock().unwrap().silent = false;
-        assert!(renew(&client, Some(&library)).is_none());
+        assert!(renewed(&client, Some(&library)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000]);
     }
 
@@ -439,21 +459,21 @@ mod tests {
     #[test]
     fn a_heart_while_the_copy_arrives_does_not_fetch_it_again_at_once() {
         let (client, _) = library_server(700, |shelf, offset| if offset == 0 { shelf.changed = 9 });
-        let mut library = renew(&client, None).expect("fetched");
+        let mut library = renewed(&client, None).expect("fetched");
         assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
-        assert!(renew(&client, Some(&library)).is_none());
+        assert!(renewed(&client, Some(&library)).is_none());
         library.fetched -= nexus_core::library::SETTLE_S;
-        assert_eq!(renew(&client, Some(&library)).expect("fetched again").stamp, Stamp { count: 700, changed_ms: 9 });
+        assert_eq!(renewed(&client, Some(&library)).expect("fetched again").stamp, Stamp { count: 700, changed_ms: 9 });
     }
 
     #[test]
     fn a_quiet_library_is_fetched_once() {
         let (client, shelf) = library_server(700, |_, _| {});
-        let library = renew(&client, None).expect("fetched");
+        let library = renewed(&client, None).expect("fetched");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
         assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
         assert_eq!(library.songs.capacity(), 700);
-        assert!(renew(&client, Some(&library)).is_none());
+        assert!(renewed(&client, Some(&library)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000]);
     }
 
@@ -462,12 +482,12 @@ mod tests {
         let (client, shelf) = library_server(10, |_, _| {});
         shelf.lock().unwrap().scanning = true;
         let out_of_date = Library { stamp: Stamp::unsure(), ..Default::default() };
-        assert!(renew(&client, None).is_none());
-        assert!(renew(&client, Some(&out_of_date)).is_none());
+        assert!(renewed(&client, None).is_none());
+        assert!(renewed(&client, Some(&out_of_date)).is_none());
         assert!(shelf.lock().unwrap().pages.is_empty());
         // Once it's over, the copy comes.
         shelf.lock().unwrap().scanning = false;
-        assert_eq!(renew(&client, Some(&out_of_date)).expect("fetched").songs.len(), 10);
+        assert_eq!(renewed(&client, Some(&out_of_date)).expect("fetched").songs.len(), 10);
     }
 
     fn song(id: &str, title: &str, artist: &str, album: &str) -> Song {

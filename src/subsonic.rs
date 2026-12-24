@@ -1391,6 +1391,12 @@ impl Client {
     /// `idle` (each read: bytes arriving, however few, start it again; never a limit on the
     /// whole stream): a connection that died without closing is let go of (PD1b, PD1e).
     pub fn open_stream(&self, url: &str, range: Option<(u64, Option<u64>)>, idle: Duration) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
+        self.open_stream_of(url, range, idle).map(|(body, length, _)| (body, length))
+    }
+
+    /// `open_stream`, with what the server says it sends: the answer's `Content-Type` as it is,
+    /// empty where there is none.
+    pub fn open_stream_of(&self, url: &str, range: Option<(u64, Option<u64>)>, idle: Duration) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, String)> {
         self.begin()?;
         let mut request = self.inner.agent.get(url);
         if let Some((start, end)) = range {
@@ -1436,8 +1442,9 @@ impl Client {
         if range.is_some_and(|(start, _)| start > 0) && status != 206 {
             return Err(ApiError::Network("The server ignored a range request.".into()));
         }
+        let kind = response.headers().get("content-type").and_then(|kind| kind.to_str().ok()).unwrap_or_default().to_owned();
         let length = response.body().content_length();
-        Ok((Box::new(response.into_body().into_reader()), length))
+        Ok((Box::new(response.into_body().into_reader()), length, kind))
     }
 }
 

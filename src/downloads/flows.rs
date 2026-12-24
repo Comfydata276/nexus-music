@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::config::Durable;
+use nexus_core::renamed::NewIds;
 
 fn file(settings: &Path, account: &str) -> PathBuf {
     settings.with_file_name(format!("downloads-for-flows-{account}.json"))
@@ -84,13 +85,29 @@ impl Flows {
                 && !self.heard.values().flatten().any(|songs| songs.contains(*song))
         }).map(|(song, _)| song.clone()).collect()
     }
+
+    /// The notes once the downloads have these new `ids`: a note goes along with its song. None:
+    /// there is none to change. `coming`: the songs that were to be fetched under one of the ids. If
+    /// one of those was wanted for more than a flow's sake, so is the download that is it now.
+    pub(super) fn under_new_ids(&self, ids: &NewIds, coming: &[String]) -> Option<HashMap<String, String>> {
+        if !self.songs.keys().any(|song| ids.stops(song)) {
+            return None;
+        }
+        let wanted = |id: &str| !self.songs.contains_key(id) && coming.iter().any(|song| song == id);
+        Some(self.songs.iter().filter_map(|(song, flow)| {
+            let now = ids.now(song);
+            // (One that had its note as it was fetched, under an id that is another download's now.)
+            let stays = if now == song { !ids.stops(song) } else { !wanted(now) };
+            stays.then(|| (now.to_owned(), flow.clone()))
+        }).collect())
+    }
 }
 
 impl Downloads {
     /// Whether a song is downloaded for more than a flow's sake: asked for, or in `list`, which is
     /// kept downloaded. Only then does a page or a choice of songs count as downloaded.
     pub(crate) fn stays(&self, id: &str, list: Option<&str>) -> bool {
-        self.has(id) && (!self.flows.songs.contains_key(id) || list.is_some_and(|list| self.collections.iter().any(|kept| kept == list)))
+        self.own(id).is_some_and(|id| !self.flows.songs.contains_key(id) || list.is_some_and(|list| self.collections.iter().any(|kept| kept == list)))
     }
 }
 
@@ -107,11 +124,27 @@ impl Controller {
         }
     }
 
+    /// Takes the notes of all songs that get or give up an id off the disk. Gives back those there were.
+    pub(super) fn take_notes_off(&self, downloads: &mut Downloads, ids: &NewIds) -> HashMap<String, String> {
+        let others = downloads.flows.songs.iter().filter(|(song, _)| !ids.stops(song)).map(|(song, flow)| (song.clone(), flow.clone())).collect();
+        let before = std::mem::replace(&mut downloads.flows.songs, others);
+        self.save_flows(downloads, Durable::Flushed);
+        before
+    }
+
+    pub(super) fn put_notes(&self, downloads: &mut Downloads, notes: HashMap<String, String>) {
+        downloads.flows.songs = notes;
+        self.save_flows(downloads, Durable::InPassing);
+    }
+
     /// Asked for by the person: no longer a flow's, whatever becomes of the flow. Says whether one
     /// was.
     pub(super) fn asked_for_themselves(&self, downloads: &mut Downloads, songs: &[Song], durable: Durable) -> bool {
         let before = downloads.flows.songs.len();
-        for song in songs { downloads.flows.songs.remove(&song.id); }
+        for song in songs {
+            let id = downloads.own(&song.id).unwrap_or(&song.id).to_owned();
+            downloads.flows.songs.remove(&id);
+        }
         let taken = before != downloads.flows.songs.len();
         if taken { self.save_flows(downloads, durable); }
         taken
@@ -123,7 +156,8 @@ impl Controller {
         if !nexus_core::playlists::read_only(list) { return; }
         let mut some = false;
         for song in songs {
-            if let Some(flow) = downloads.flows.songs.get_mut(&song.id).filter(|flow| flow.is_empty()) {
+            let id = downloads.own(&song.id).unwrap_or(&song.id).to_owned();
+            if let Some(flow) = downloads.flows.songs.get_mut(&id).filter(|flow| flow.is_empty()) {
                 list.clone_into(flow);
                 some = true;
             }
@@ -162,7 +196,12 @@ impl Controller {
 
     /// What a kept list answered in the look under way: its songs, or that it couldn't be read.
     pub(super) fn list_heard(self: &Rc<Self>, list: String, songs: Option<HashSet<String>>) {
-        self.downloads.borrow_mut().flows.heard.insert(list, songs);
+        {
+            let mut downloads = self.downloads.borrow_mut();
+            // (The flow may name a song by an id that its download had before.)
+            let songs: Option<HashSet<String>> = songs.map(|songs| songs.into_iter().map(|id| downloads.own(&id).map_or(id.clone(), str::to_owned)).collect());
+            downloads.flows.heard.insert(list, songs);
+        }
         self.let_go();
     }
 
@@ -174,7 +213,7 @@ impl Controller {
             let of_it = |song: &&String| downloads.flows.songs.get(*song).is_some_and(|flow| flow == list);
             !songs.is_empty() && downloads.collections.iter().any(|kept| kept == list)
                 && downloads.flows.songs.keys().filter(of_it).any(|id| {
-                    !songs.iter().chain(&playback.queue).any(|song| song.id == *id)
+                    !songs.iter().chain(&playback.queue).any(|song| downloads.own(&song.id) == Some(id.as_str()))
                 })
         };
         if look { self.read_collections(false); }
@@ -186,7 +225,7 @@ impl Controller {
         let ids = {
             let (downloads, playback) = (self.downloads.borrow(), self.playback.borrow());
             if downloads.unreadable { return; }
-            let queued = playback.queue.iter().map(|song| song.id.as_str()).collect();
+            let queued = playback.queue.iter().map(|song| downloads.own(&song.id).unwrap_or(&song.id)).collect();
             downloads.flows.leaving(&downloads.collections, &queued)
         };
         if ids.is_empty() { return; }

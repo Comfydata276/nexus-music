@@ -378,6 +378,11 @@ impl Playback {
         self.sounding.push(Sounding { token, form, heard: None });
     }
 
+    /// Downloads have other ids now: what is known of them goes along. (The queue keeps its own.)
+    pub(crate) fn downloads_have_new_ids(&mut self, ids: &nexus_core::renamed::NewIds) {
+        self.bad_downloads = self.bad_downloads.iter().map(|id| ids.now(id).to_owned()).collect();
+    }
+
     /// Whether what was opened for the current song is a download.
     fn opened_a_download(&self) -> bool {
         self.sounding.iter().any(|of| of.token == self.current_token && matches!(of.form, Form::Saved { .. }))
@@ -1956,7 +1961,8 @@ impl Controller {
                     }
                     // A downloaded copy that won't play is left where it is (one failure may be
                     // nothing to do with the file), and the song is streamed for now.
-                    if self.downloads.borrow().has(&song.id) && pb.bad_downloads.insert(song.id.clone()) {
+                    let own = self.downloads.borrow().plays_for(&song.id, false).map(str::to_owned);
+                    if own.is_some_and(|own| pb.bad_downloads.insert(own)) {
                         let position = pb.position;
                         drop(pb);
                         self.toast(format!(
@@ -2517,10 +2523,11 @@ impl Controller {
             return (file.line(), format!("“{title}” is playing as stored: {source}."));
         }
         let size = sounding.size();
-        // Another file than the server's now, and no MP3 made of it: of that one's own.
+        // Another file than the server's now, and no MP3 made of it: of that one's own. (The song
+        // has the ending of the server's: a copy kept from before can be of another kind.)
         let own = match &sounding.form {
             Form::Saved { suffix, .. } if suffix != "mp3" => Some(suffix.as_str()),
-            Form::AsStored => Some(song.suffix.as_str()),
+            Form::AsStored => Some(quality::ending_of_copy(sounding.heard(), &song.suffix)),
             _ => None,
         };
         if let Some(suffix) = own {
