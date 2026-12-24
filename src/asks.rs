@@ -1,61 +1,31 @@
-//! Requests, asked of the Nexus server (`nexus_core::nexus::asks`): the calls, and where what
-//! was asked for is in this PC's own copy of the library. What is known of a person's requests
-//! is in [`known`], and what outlives the app in [`kept`]: neither knows of a window or a thread.
+//! Requests, asked of the Nexus server (`nexus_core::nexus::asks`): the calls, this PC's copy of
+//! the library as core asks it, and the file an account's requests are kept in. What is known of
+//! them, and every rule about them, is core's.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use nexus_core::nexus::account::{self, NotAllowed, Receipt, Reply, RequestId};
-use nexus_core::nexus::asks::{self, Album, Answer, Call, FoundAlbum, FoundArtist, FoundSong, Kinds, Mbid, Message, Refusal, Row, RowId, Song, What, Which, Words};
+use nexus_core::nexus::account::{Receipt, RequestId};
+use nexus_core::nexus::asks::{self, Answer, Call, Found, FoundAlbum, FoundArtist, FoundSong, Kept, Kinds, Mbid, Message, Own, Refusal, Row, RowId, Trouble, What, Which, Words};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 
 use crate::app_nexus_calls::{self as calls, Context};
 use crate::requests::Wanted;
+use crate::search::Index;
 
-pub(crate) mod kept;
-pub(crate) mod known;
 #[cfg(test)]
 pub(crate) mod scene;
 
-/// How long a read goes on being asked while the server says it is busy.
+/// How long a page or a search goes on being asked for while the server says it is busy. (The
+/// list of requests is not: core says when to look at that again.)
 const READ_WAIT: Duration = Duration::from_secs(12);
 const READ_PAUSE: Duration = Duration::from_secs(1);
 
-/// Why a call has no answer to show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Trouble {
-    /// Nobody waits for it any more: signed out, Offline, or a search that was left.
-    Stopped,
-    /// No answer came, or none that could be read: whether it was done is not known.
-    NoAnswer,
-    /// The server had no turn for it, and did nothing.
-    Busy,
-    Refused(Refusal),
-}
-
-impl Trouble {
-    pub fn sentence(self) -> &'static str {
-        match self {
-            Self::Refused(reason) => reason.sentence(),
-            Self::Busy => Refusal::Busy.sentence(),
-            Self::Stopped | Self::NoAnswer => nexus_core::nexus::requests::APP_UNAVAILABLE,
-        }
-    }
-
-    /// Whether the same press may be sent again as it was, with its request id: nothing says
-    /// that it was turned down.
-    pub fn may_have_been_taken(self) -> bool {
-        !matches!(self, Self::Refused(_))
-    }
-}
-
-/// What a search found beyond the library.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct Found {
-    /// False: the server could not look. Nothing found is then not "nothing there".
-    pub looked: bool,
-    pub songs: Vec<FoundSong>,
-    pub albums: Vec<FoundAlbum>,
-    pub artists: Vec<FoundArtist>,
+/// Whether this person cannot ask for anything: looked at again (`requests::switched_off`).
+pub(crate) fn turned_away(trouble: Trouble) -> bool {
+    matches!(trouble, Trouble::Refused { reason: Refusal::SwitchedOff | Refusal::NotSetUp })
 }
 
 type Post<'a> = dyn Fn(&[u8]) -> Result<TransportReply, TransportError> + 'a;
@@ -150,20 +120,22 @@ impl Client<'_> {
     }
 
     fn call<T>(&self, call: Call, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, Trouble> {
-        let read_only = call.read_only();
-        let body = asks::write_call(&Message { head: self.context.head(), call }).map_err(|_| Trouble::Refused(Refusal::TooLarge))?;
+        // Only what changes nothing is sent again by itself.
+        let waits = call.read_only() && !matches!(call, Call::Mine { .. });
+        let body = asks::write_call(&Message { head: self.context.head(), call }).map_err(|_| Trouble::Refused { reason: Refusal::TooLarge })?;
         let began = Instant::now();
         let mut paused = Duration::ZERO;
         loop {
             match self.once(body.bytes()) {
-                // Only what changes nothing is sent again by itself.
-                Err(Trouble::Busy) if read_only && began.elapsed().max(paused) < READ_WAIT => {
-                    (self.pause)(READ_PAUSE);
-                    paused += READ_PAUSE;
+                Err(Trouble::Busy { wait_ms }) if waits => {
+                    let pause = Duration::from_millis(wait_ms).max(READ_PAUSE);
+                    if began.elapsed().max(paused) + pause > READ_WAIT {
+                        return Err(Trouble::Busy { wait_ms });
+                    }
+                    (self.pause)(pause);
+                    paused += pause;
                 }
-                Err(trouble) => return Err(trouble),
-                Ok(Answer::Refused { reason }) => return Err(Trouble::Refused(reason)),
-                Ok(answer) => return take(answer).ok_or(Trouble::NoAnswer),
+                answer => return take(answer?).ok_or(Trouble::NoAnswer),
             }
         }
     }
@@ -176,12 +148,7 @@ impl Client<'_> {
             TransportError::Stopped => Trouble::Stopped,
             _ => Trouble::NoAnswer,
         })?;
-        match asks::read_reply(answer.status, &answer.body).map_err(|_| Trouble::NoAnswer)? {
-            Reply::Done { result, receipt } if self.ours(&receipt) => Ok(result),
-            Reply::RefusedWithReceipt(refused) if self.ours(refused.receipt()) => Err(refusal(refused.reason())),
-            Reply::Done { .. } | Reply::RefusedWithReceipt(_) => Err(Trouble::Stopped),
-            Reply::Refused(reason) => Err(refusal(&reason)),
-        }
+        asks::outcome(answer.status, &answer.body, |receipt| self.ours(receipt))
     }
 
     /// An answer made for another account, or by a server put back to an earlier day, is none.
@@ -197,32 +164,63 @@ fn row(answer: Answer) -> Option<Row> {
     }
 }
 
-fn refusal(reason: &account::Refusal) -> Trouble {
-    match reason {
-        account::Refusal::Busy { .. } | account::Refusal::TooManyTries(_) => Trouble::Busy,
-        account::Refusal::NotAllowed(NotAllowed::Denied) => Trouble::Refused(Refusal::SwitchedOff),
-        account::Refusal::NotSignedIn(_) | account::Refusal::NotAllowed(NotAllowed::AccountOff | NotAllowed::NoSuchDevice) => Trouble::Stopped,
-        account::Refusal::NotAllowed(_) | account::Refusal::Malformed | account::Refusal::NotDealtWith => Trouble::Refused(Refusal::NotDealtWith),
+/// This PC's copy of the library, as core asks it. None before it has come.
+pub(crate) struct Here<'a> {
+    index: Option<&'a Index>,
+    /// Its songs by title and artist, made when a name is first asked for: a long imported list
+    /// asks for hundreds.
+    names: OnceCell<HashMap<(String, String), Vec<&'a str>>>,
+}
+
+impl<'a> Here<'a> {
+    pub fn of(index: Option<&'a Index>) -> Self {
+        Self { index, names: OnceCell::new() }
+    }
+
+    fn songs(&self) -> &'a [crate::subsonic::Song] {
+        self.index.map(|index| index.library.songs.as_slice()).unwrap_or_default()
     }
 }
 
-/// Where a song that was asked for is in this PC's copy of the library, by its id there. By its
-/// recording; a song nobody has a MusicBrainz id for, by its names, if only one goes by them.
-pub(crate) fn song_here(index: &crate::search::Index, song: &Song) -> Option<String> {
-    let songs = &index.library.songs;
-    if let Some(recording) = &song.recording_id {
-        return index.song(&format!("song:recording:{}", recording.as_str())).map(|found| found.id.clone());
+impl Own for Here<'_> {
+    fn song(&self, id: &str) -> Option<String> {
+        self.index?.song(id).map(|song| song.id.clone())
     }
-    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
-    let named = songs.iter().filter(|found| same(&found.title, song.title.as_str()) && same(&found.artist, song.artist.as_str())).collect();
-    let mut one = crate::ids::one_of_each(named, |found: &&crate::subsonic::Song| &found.id);
-    if one.len() == 1 { one.pop().map(|found| found.id.clone()) } else { None }
+
+    fn named(&self, title: &str, artist: &str) -> Vec<String> {
+        let names = self.names.get_or_init(|| {
+            let mut names: HashMap<_, Vec<&str>> = HashMap::new();
+            for song in self.songs() {
+                names.entry((song.title.to_lowercase(), song.artist.to_lowercase())).or_default().push(&song.id);
+            }
+            names
+        });
+        names.get(&(title.to_lowercase(), artist.to_lowercase())).map(|ids| ids.iter().map(|id| (*id).to_owned()).collect()).unwrap_or_default()
+    }
+
+    fn album(&self, id: &str) -> bool {
+        self.index.is_some_and(|index| index.library.albums.iter().any(|album| album.id == id))
+    }
 }
 
-/// The same for an album: only its release group says which it is.
-pub(crate) fn album_here(index: &crate::search::Index, album: &Album) -> Option<String> {
-    let id = format!("album:release-group:{}", album.album_id.as_str());
-    index.library.albums.iter().any(|found| found.id == id).then_some(id)
+/// Where what this PC keeps of an account's requests is, in the folder of its account.
+pub(crate) fn kept_file(folder: &Path, context: Context) -> PathBuf {
+    folder.join(format!("asks-{}-{}-{}.json", context.backend.to_hex(), context.account.get(), context.restore))
+}
+
+/// What is kept there. One that can't be read is put aside under another name, and it begins
+/// again with nothing. None: there is a file that could be neither read nor moved, and nothing
+/// is to be written over it.
+pub(crate) fn read_kept(file: &Path) -> Option<Kept> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    match Kept::read(bytes.as_deref()) {
+        Ok(kept) => Some(kept),
+        Err(_) => crate::config::set_aside(file).map(|_| Kept::default()),
+    }
 }
 
 #[cfg(test)]

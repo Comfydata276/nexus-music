@@ -100,6 +100,6 @@ pub(crate) fn album(n: u64, title: &str) -> FoundAlbum {
 pub(crate) fn row(n: u64, what: What, state: State) -> Row {
     Row {
         row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap(), state,
-        why: None, here: 0, of: 1, percent: None, may_take_back: state != State::Here, may_try_again: state == State::Failed,
+        why: None, arrived_ms: None, here: 0, of: 1, percent: None, may_take_back: state != State::Here, may_try_again: state == State::Failed,
     }
 }

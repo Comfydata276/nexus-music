@@ -3983,7 +3983,7 @@ impl Controller {
                     duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
                     requested: offer.requested,
                     song: offer.song.as_str().into(),
-                    mark: offer.mark.to_ui(),
+                    mark: crate::pages::beyond::button(offer.mark),
                     number: offer.number.as_str().into(),
                     marked: offer.marked,
                 })

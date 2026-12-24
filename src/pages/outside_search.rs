@@ -19,7 +19,7 @@ impl super::Searches {
         }
         found.done = true;
         page.offers_retry = true;
-        page.offers_note = beyond::COULD_NOT_LOOK.into();
+        page.offers_note = nexus_core::nexus::asks::under(Err(nexus_core::nexus::asks::Trouble::NoAnswer), &crate::asks::Here::of(None), |_| false).words.into();
         Some(page)
     }
 }
@@ -34,8 +34,8 @@ impl PageData {
     pub(crate) fn card_ui(&self, card: &CardData) -> ui::Card {
         let mut shown = card.to_ui();
         if card.kind == Kind::Request && let Some(found) = &self.beyond {
-            shown.offered = found.offered(&card.id).to_ui();
-            shown.part = found.album(&card.id).is_some_and(beyond::in_part);
+            shown.offered = beyond::button(found.mark(&card.id));
+            shown.part = found.album(&card.id).is_some_and(|album| album.in_part().is_some());
         }
         shown
     }
@@ -55,7 +55,9 @@ pub(super) fn narrow(page: &mut PageData, filter: usize) {
         return;
     }
     // Said once, below: nothing here may yet be something there.
-    page.empty.clear();
+    if !page.offers_title.is_empty() {
+        page.empty.clear();
+    }
 }
 
 /// Every old item is an anchor. If its identity still occupies its slot, the

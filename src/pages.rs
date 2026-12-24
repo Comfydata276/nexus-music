@@ -180,7 +180,7 @@ pub struct OfferData {
     #[serde(skip)]
     pub(crate) what: Option<nexus_core::nexus::asks::What>,
     #[serde(skip)]
-    pub(crate) mark: beyond::Offered,
+    pub(crate) mark: nexus_core::nexus::asks::Mark,
     #[serde(skip)]
     pub(crate) own: Option<String>,
     /// Its place on the album whose page this is.
@@ -525,7 +525,7 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
         page.offers.clear();
     }
     outside_search::narrow(&mut page, filter);
-    if page.beyond.is_some() {
+    if page.beyond.is_some() && !page.offers_title.is_empty() {
         return page;
     }
     let outside = !page.offers.is_empty() || !page.tail.is_empty();
@@ -553,14 +553,14 @@ fn asking(label: &str) -> Result<(crate::requests::Connection, crate::asks::Clie
     Ok((connection, crate::asks::Client::new(connection.context)))
 }
 
-fn no_answer(label: &str, trouble: crate::asks::Trouble) -> PageData {
+fn no_answer(label: &str, trouble: nexus_core::nexus::asks::Trouble) -> PageData {
     PageData { label: label.into(), cover_round: label == "Artist", empty: trouble.sentence().into(), local: true, ..Default::default() }
 }
 
 /// An artist as the wider world knows them (`beyond::artist`).
 fn outside_artist(id: &str) -> PageData {
     let (connection, client) = match asking("Artist") { Ok(asking) => asking, Err(page) => return page };
-    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Artist", crate::asks::Trouble::NoAnswer) };
+    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Artist", nexus_core::nexus::asks::Trouble::NoAnswer) };
     match client.artist(id) {
         Ok((artist, albums)) => beyond::artist(connection.number, &artist, albums, crate::search::current().as_deref()),
         Err(trouble) => no_answer("Artist", trouble),
@@ -570,7 +570,7 @@ fn outside_artist(id: &str) -> PageData {
 /// An album that isn't in the library, or not all of it (`beyond::album`).
 fn outside_album(id: &str) -> PageData {
     let (connection, client) = match asking("Album") { Ok(asking) => asking, Err(page) => return page };
-    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Album", crate::asks::Trouble::NoAnswer) };
+    let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Album", nexus_core::nexus::asks::Trouble::NoAnswer) };
     match client.album(id) {
         Ok((album, songs)) => beyond::album(connection.number, album, &songs, crate::search::current().as_deref()),
         Err(trouble) => no_answer("Album", trouble),
@@ -595,8 +595,7 @@ fn search_extras(query: &str, page: &PageData, wanted: &crate::requests::Wanted)
     if !live() {
         return None;
     }
-    use nexus_core::nexus::asks::Refusal;
-    if let Err(crate::asks::Trouble::Refused(Refusal::SwitchedOff | Refusal::NotSetUp)) = found {
+    if found.as_ref().is_err_and(|trouble| crate::asks::turned_away(*trouble)) {
         crate::requests::switched_off(connection.context);
         return None;
     }
@@ -1454,19 +1453,20 @@ mod tests {
         // Nothing in the library, and nobody could look beyond it: the note and "Try again"
         // stay, in every chip, never a bare "nothing". Playlists are looked for here alone.
         let base = PageData { empty: "Nothing in your library matches “words”.".into(), context: "“words”".into(), ..Default::default() };
-        let whole = beyond::searched(&base, 1, Ok(crate::asks::Found::default()), None);
+        let whole = beyond::searched(&base, 1, Ok(nexus_core::nexus::asks::Found::default()), None);
         assert!(whole.offers_retry);
         for filter in 0..4 {
             let shown = search_view(&whole, filter);
             assert_eq!((shown.offers_title.as_str(), shown.offers_note.as_str(), shown.offers_retry, shown.empty.as_str()),
-                ("Not in your library", beyond::COULD_NOT_LOOK, true, ""), "chip {filter}");
+                ("Not in your library", "Couldn't look beyond your library just now.", true, ""), "chip {filter}");
         }
         assert_eq!(search_view(&whole, 4).offers_title, "");
         assert_eq!(search_view(&whole, 4).empty, "No playlists found for “words”.");
         // It looked, and nothing is there: with nothing to try again.
-        let quiet = beyond::searched(&base, 1, Ok(crate::asks::Found { looked: true, ..Default::default() }), None);
+        let quiet = beyond::searched(&base, 1, Ok(nexus_core::nexus::asks::Found { looked: true, ..Default::default() }), None);
         let shown = search_view(&quiet, 0);
-        assert_eq!((shown.offers_note.as_str(), shown.offers_retry, shown.offers.len() + shown.tail.len()), ("", false, 0));
+        assert_eq!((shown.offers_title.as_str(), shown.offers_retry, shown.empty.as_str()), ("", false, "No matches for “words”."));
+        assert_eq!(search_view(&quiet, 3).empty, "No albums found for “words”.");
     }
 
     #[test]
@@ -1738,7 +1738,8 @@ mod tests {
 #[cfg(test)]
 mod outside_search_tests {
     use super::*;
-    use crate::asks::{Found, scene};
+    use crate::asks::scene;
+    use nexus_core::nexus::asks::Found;
 
     fn initial() -> PageData {
         let mut page = PageData { context: "“Low Tide”".into(), empty: "No local matches".into(), ..Default::default() };
@@ -1766,7 +1767,7 @@ mod outside_search_tests {
         let failed = searches.expire(key, 2, Some(&page)).unwrap();
         assert!(same_search_slots(&search_view(&page, 0), &search_view(&failed, 0)));
         assert!(failed.offers_retry && failed.beyond.as_ref().unwrap().done);
-        assert_eq!((failed.offers_note.as_str(), failed.songs[0].id.as_str()), (beyond::COULD_NOT_LOOK, "local"));
+        assert_eq!((failed.offers_note.as_str(), failed.songs[0].id.as_str()), ("Couldn't look beyond your library just now.", "local"));
         assert!(!searches.wanted(2, key), "an answer that comes now is not drawn");
         searches.shown(3, key);
         searches.started(key, 3);

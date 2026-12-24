@@ -62,8 +62,8 @@ fn song(title: &str, artist: &str) -> Song {
 
 fn row_of(n: u64) -> Row {
     Row {
-        row: RowId(n.try_into().unwrap()), what: What::Song(song("Isobar", "Brindle Hollow")), picture: None, asked_ms: 1, state: State::Asked, why: None,
-        here: 0, of: 1, percent: None, may_take_back: true, may_try_again: false,
+        row: RowId(n.try_into().unwrap()), what: What::Song(song("Isobar", "Brindle Hollow")), picture: None, asked_ms: 1, state: State::Asked, why: None, arrived_ms: None,
+        arrived_ms: None, here: 0, of: 1, percent: None, may_take_back: true, may_try_again: false,
     }
 }
 
@@ -75,16 +75,21 @@ fn a_read_waits_for_its_turn_and_a_press_does_not() {
     let id = RequestId::new(77).unwrap();
     let what = What::Song(song("Isobar", "Brindle Hollow"));
     let (result, calls) = asked(vec![answer(&busy())], |client| client.ask(id, what.clone()));
-    assert_eq!(result, Err(Trouble::Busy));
-    assert!(Trouble::Busy.may_have_been_taken(), "so it keeps its request id");
+    assert_eq!(result, Err(Trouble::Busy { wait_ms: 1_000 }));
+    assert!((Trouble::Busy { wait_ms: 1_000 }).may_have_been_taken(), "so it keeps its request id");
     assert_eq!(calls, [Call::Ask { request_id: id, what }]);
 }
 
 #[test]
 fn a_server_that_stays_busy_is_not_asked_for_ever() {
     let answers: Vec<_> = (0..13).map(|_| answer(&busy())).collect();
-    let (result, calls) = asked(answers, |client| client.mine(None));
-    assert_eq!((result, calls.len()), (Err(Trouble::Busy), 13));
+    let words = || Words::new("isobar").unwrap();
+    let (result, calls) = asked(answers, |client| client.find(words(), Kinds::All));
+    assert_eq!((result, calls.len()), (Err(Trouble::Busy { wait_ms: 1_000 }), 13));
+    let long = answer(&Reply::Refused(account::Refusal::Busy { retry_after_seconds: Wait::new(13) }));
+    assert_eq!(asked(vec![long], |client| client.find(words(), Kinds::All)).1.len(), 1, "longer than anybody waits");
+    // Core says when to look at the list again.
+    assert_eq!(asked(vec![answer(&busy())], |client| client.mine(None)).0, Err(Trouble::Busy { wait_ms: 1_000 }));
 }
 
 #[test]
@@ -97,10 +102,10 @@ fn an_answer_that_says_nothing_is_not_a_refusal() {
     }
     let refused = answer(&done(Answer::Refused { reason: Refusal::Busy }));
     let (result, _) = asked(vec![refused], |client| client.mine(None));
-    assert_eq!(result, Err(Trouble::Refused(Refusal::Busy)), "too many are open: waiting a second does not help");
+    assert_eq!(result, Err(Trouble::Refused { reason: Refusal::Busy }), "too many are open: waiting a second does not help");
     let refused = answer(&Reply::Refused(account::Refusal::NotAllowed(NotAllowed::Denied)));
     let (result, _) = asked(vec![refused], |client| client.mine(None));
-    assert_eq!(result, Err(Trouble::Refused(Refusal::SwitchedOff)));
+    assert_eq!(result, Err(Trouble::Refused { reason: Refusal::SwitchedOff }));
 }
 
 #[test]
@@ -158,13 +163,29 @@ fn what_arrived_is_found_by_its_recording_and_by_its_name_only_if_one_goes_by_it
         albums: vec![CardData { kind: Kind::Album, id: format!("album:release-group:{}", mbid(9).as_str()), title: "Cartography of Rain".into(), ..Default::default() }],
         ..Default::default()
     });
+    let own = Here::of(Some(&index));
     let known = |n: u64, title: &str| Song { recording_id: Some(mbid(n)), ..song(title, "Brindle Hollow") };
-    assert_eq!(song_here(&index, &known(1, "Another name for it")), Some(recording(1)));
-    assert_eq!(song_here(&index, &known(2, "Halfway Tram")), Some(format!("album-song:12:recording:{}", mbid(2).as_str())));
-    assert_eq!(song_here(&index, &known(8, "Isobar")), None, "a live version has the same title");
-    assert_eq!(song_here(&index, &song("isobar", "BRINDLE HOLLOW")), Some(recording(1)), "one recording, on two albums");
-    assert_eq!(song_here(&index, &song("Tide", "Brindle Hollow")), None, "two go by it");
+    assert_eq!(known(1, "Another name for it").own(&own), Some(recording(1)));
+    assert_eq!(known(2, "Halfway Tram").own(&own), Some(format!("album-song:12:recording:{}", mbid(2).as_str())));
+    assert_eq!(known(8, "Isobar").own(&own), None, "a live version has the same title");
+    assert_eq!(song("isobar", "BRINDLE HOLLOW").own(&own), Some(recording(1)), "one recording, on two albums");
+    assert_eq!(song("Tide", "Brindle Hollow").own(&own), None, "two go by it");
     let album = |n| Album { album_id: mbid(n), artist_id: mbid(1), title: Text::new("Cartography of Rain").unwrap(), artist: Text::new("Brindle Hollow").unwrap() };
-    assert!(album_here(&index, &album(9)).is_some());
-    assert_eq!(album_here(&index, &album(8)), None);
+    assert!(album(9).own(&own).is_some());
+    assert_eq!(album(8).own(&own), None);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_put_aside_and_never_written_over() {
+    let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-asks-kept")));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = kept_file(&dir, context());
+    assert_eq!(read_kept(&file), Some(Kept::default()), "nothing there is nothing kept");
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(read_kept(&file), Some(Kept::default()));
+    let there: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(there.len() == 1 && there[0].to_string_lossy().contains(".damaged-") && std::fs::read(&there[0]).unwrap() == b"{", "{there:?}");
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(read_kept(&file), None, "neither read nor moved");
+    let _ = std::fs::remove_dir_all(&dir);
 }

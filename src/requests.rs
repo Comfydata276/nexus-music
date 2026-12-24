@@ -9,7 +9,9 @@ use nexus_core::nexus::requests as wire;
 pub(crate) use wire::{APP_DISABLED, APP_REVOKED};
 
 use crate::app_nexus_calls::{self as calls, Context};
-use crate::asks::{Client, Trouble};
+use nexus_core::nexus::asks::Trouble;
+
+use crate::asks::Client;
 
 /// What the server says of this account's right to ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +27,7 @@ impl Route {
     fn of(status: Result<(bool, bool), Trouble>) -> Self {
         match status {
             Ok((true, _)) => Self::On,
-            Ok((false, _)) | Err(Trouble::Refused(Refusal::SwitchedOff | Refusal::NotSetUp)) => Self::Off,
+            Ok((false, _)) | Err(Trouble::Refused { reason: Refusal::SwitchedOff | Refusal::NotSetUp }) => Self::Off,
             Err(_) => Self::Unavailable,
         }
     }
@@ -327,9 +329,9 @@ mod tests {
         }
         assert_eq!(Route::of(Ok((false, true))), Route::Off);
         for reason in [Refusal::SwitchedOff, Refusal::NotSetUp] {
-            assert_eq!(Route::of(Err(Trouble::Refused(reason))), Route::Off);
+            assert_eq!(Route::of(Err(Trouble::Refused { reason })), Route::Off);
         }
-        for trouble in [Trouble::Stopped, Trouble::NoAnswer, Trouble::Busy, Trouble::Refused(Refusal::Unreachable), Trouble::Refused(Refusal::NotDealtWith)] {
+        for trouble in [Trouble::Stopped, Trouble::NoAnswer, Trouble::Busy { wait_ms: 1_000 }, Trouble::Refused { reason: Refusal::Unreachable }, Trouble::Refused { reason: Refusal::NotDealtWith }] {
             assert_eq!(Route::of(Err(trouble)), Route::Unavailable);
         }
     }

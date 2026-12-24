@@ -83,7 +83,7 @@ pub enum PromptAction {
     SongsFolder,
     /// Ask for several things at once, under this connection: an artist's albums, or the songs
     /// an import didn't find, each with the playlist that waits for it.
-    RequestAll { connection: u64, wants: Vec<nexus_core::nexus::asks::What>, fills: Vec<crate::asks::kept::Fill> },
+    RequestAll { connection: u64, wants: Vec<nexus_core::nexus::asks::What>, fills: Vec<nexus_core::nexus::asks::Fill> },
     RenamePlaylist(String),
 }
 

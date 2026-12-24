@@ -1,6 +1,6 @@
 //! The Requests page as it is drawn and used, and a request from its press to its arrival.
 
-use nexus_core::nexus::asks::{Answer, Call, FoundSong};
+use nexus_core::nexus::asks::{Answer, Call, FoundSong, State};
 use slint::Model;
 use slint::platform::{Key, WindowEvent};
 
@@ -63,8 +63,8 @@ impl Page {
     fn read(&self, rows: Vec<Row>) {
         {
             let mut known = self.ctl.asking.known.borrow_mut();
-            let look = known.look().expect("no look is out");
-            assert_eq!(known.took(look, rows, false), None);
+            let look = known.look(clock()).expect("no look is out");
+            assert_eq!(known.took(look, rows, false, clock()), None);
         }
         self.ctl.asked_changed();
         self.settle();
@@ -189,7 +189,7 @@ fn a_later_opening_is_drawn_at_once_and_another_account_sees_nothing_of_it() {
     page.open(ON + 1);
     assert_eq!((page.parts(), page.words().as_str()), (vec![], "Checking requests…"));
     page.read(vec![]);
-    assert_eq!((page.parts(), page.words().as_str()), (vec![], beyond::NOTHING_ASKED));
+    assert_eq!((page.parts(), page.words().as_str()), (vec![], "You haven't asked for any music yet. Search for something that isn't in your library."));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn a_song_is_asked_for_at_once_and_its_arrival_is_told_once() {
     };
     let asked_so_far = || std::mem::take(&mut *calls.lock().unwrap());
 
-    let found = crate::asks::Found { looked: true, songs: vec![FoundSong { song: song(1, "Song 1"), have: false, year: None, picture: None }], ..Default::default() };
+    let found = asks::Found { looked: true, songs: vec![FoundSong { song: song(1, "Song 1"), have: false, year: None, picture: None }], ..Default::default() };
     ctl.nav.borrow_mut().history[0].route = Route::Search("Song".into());
     ctl.apply_page(beyond::searched(&PageData::default(), ON, Ok(found), None), 0.0);
     let mark = || ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().mark;
@@ -280,7 +280,7 @@ fn a_song_is_asked_for_at_once_and_its_arrival_is_told_once() {
     // It comes. Nothing is told, and nothing kept as told, until this PC's copy is looked at.
     row.lock().unwrap().state = State::Here;
     ctl.look_at_requests();
-    run(&|| ctl.asking.arrived.borrow().is_some());
+    run(&|| ctl.asking.known.borrow().on_their_way() == 0 && ctl.asking.known.borrow().look_in(clock(), false, false).is_some());
     assert!(!page.note().0.contains("in your library"));
     scene::library_songs(&[song(1, "Song 1")]);
     ctl.library_looked();
@@ -288,9 +288,56 @@ fn a_song_is_asked_for_at_once_and_its_arrival_is_told_once() {
     ctl.ui.global::<ui::Toast>().set_visible(false);
     asked_so_far();
     ctl.look_at_requests();
-    run(&|| *calls.lock().unwrap() == ["mine"] && ctl.asking.known.borrow_mut().look().is_some());
+    run(&|| *calls.lock().unwrap() == ["mine"] && ctl.asking.known.borrow_mut().look(clock()).is_some());
     ctl.library_looked();
     assert_eq!(page.note(), Default::default(), "told once");
+    events.finish();
+}
+
+/// An imported list: which playlist waits for which song is on the disk before any is asked
+/// for, and is forgotten only where the server turned all of them down.
+#[test]
+fn the_playlists_that_wait_are_written_down_before_their_songs_are_asked_for() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-many");
+    let ctl = &page.ctl;
+    let folder = ctl.requests_folder();
+    let written = move || {
+        let files = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.path());
+        files.filter(|file| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("asks-"))).filter_map(|file| std::fs::read_to_string(file).ok()).collect::<String>()
+    };
+    let (sent, seen) = std::sync::mpsc::channel();
+    let at_the_time = written.clone();
+    let _scene = scene::server(move |call| match call {
+        Call::AskMany { what, .. } => {
+            sent.send((what.len(), at_the_time())).unwrap();
+            if what.len() == 2 { Answer::Taken { count: 2 } } else { Answer::Refused { reason: asks::Refusal::TooManyOpen } }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    let fill = |n: u64| Fill { what: What::Song(song(n, &format!("Song {n}"))), playlist: "p1".into(), name: "Winter".into(), added: 0, asked: chrono::Utc::now().timestamp() };
+    let ask = |fills: Vec<Fill>, note: &str| {
+        ctl.request_all(ON, asks::wants(&fills), fills);
+        let end = Instant::now() + Duration::from_secs(10);
+        while page.note().0 != note || !ctl.asking.known.borrow().ready() || ctl.asking.known.borrow_mut().look(clock()).is_none() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{:?}", page.note()))();
+        }
+        // (That look was only to see that none was out.)
+        ctl.asking.known.borrow_mut().select(0);
+        ctl.asking.known.borrow_mut().select(ON);
+        ctl.saver.flush();
+    };
+    ask(vec![fill(1), fill(2)], "Asked for 2 songs.");
+    let (count, file) = seen.recv().unwrap();
+    assert!(count == 2 && file.contains("Song 1") && file.contains("Song 2"), "{file}");
+    ask(vec![fill(3)], asks::Refusal::TooManyOpen.sentence());
+    let (count, file) = seen.recv().unwrap();
+    assert!(count == 1 && file.contains("Song 3"), "{file}");
+    let file = written();
+    assert!(file.contains("Song 1") && file.contains("Song 2") && !file.contains("Song 3"), "{file}");
     events.finish();
 }
 
@@ -314,7 +361,7 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
         ctl.open_offer_menu(offer, 0.0, 0.0);
         menu()
     };
-    let found = crate::asks::Found { looked: true, songs: vec![song(1), song(2), song(3)], albums: vec![scene::album(9, "Rain")], ..Default::default() };
+    let found = asks::Found { looked: true, songs: vec![song(1), song(2), song(3)], albums: vec![scene::album(9, "Rain")], ..Default::default() };
     go(Route::Search("Song".into()), beyond::searched(&PageData::default(), ON, Ok(found), None));
     let rest = ["Request the whole album", "Open album", "Go to artist"];
     for (row, first) in ["Go to Requests", "Try again", "Request song"].into_iter().enumerate() {

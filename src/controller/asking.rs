@@ -1,54 +1,51 @@
-//! Requests in the window: the presses, the looks at how they are doing, and what is said when
-//! something arrives. What is known, and when to look, is decided in `crate::asks::known`; what
-//! a page shows of it in `crate::pages::beyond`. Here are the threads that ask and the page,
-//! the note and the number in the side bar that are drawn.
+//! Requests in the window: the threads that ask, and the page, the note and the number in the
+//! side bar that are drawn. What is known, when to look and what is said is core's
+//! (`nexus_core::nexus::asks`); what a page shows of it is in `crate::pages::beyond`.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Arrivals, Refusal, Row, RowId, State, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Look, Mark, Note, NOTE_MS, Question, Row, RowId, Trouble, Went, What};
 use nexus_core::requests::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
 use super::{Controller, Route, post};
 use crate::app_nexus_calls::{self as calls, Context};
-use crate::asks::kept::{self, Due, Fill, Kept};
-use crate::asks::known::{Go, Known, Look, Mark};
-use crate::asks::{Client, Trouble, album_here, song_here};
-use crate::pages::beyond::{self, Offered};
+use crate::asks::{Client, Here};
 use crate::pages::{self, Kind, PageData};
+use crate::pages::beyond;
 use crate::ui;
 
-/// How long a note with a button stands.
-const NOTE: Duration = Duration::from_secs(8);
+/// The clock that core's looks go by: it only goes on.
+fn clock() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
 
-/// What the button of the note on screen does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum NoteDoes {
-    TakeBack(RowId),
-    PutBack(RowId),
-    Requests,
-    Play(What),
+fn day_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+/// What this PC keeps for the account asking.
+struct KeptFile {
+    file: PathBuf,
+    kept: Kept,
+    /// The bytes last given to be written.
+    written: Vec<u8>,
 }
 
 #[derive(Default)]
 pub(super) struct Asking {
     pub(super) known: RefCell<Known>,
-    /// What is kept on this PC for the account asking, and its file. None: not read, or not to
-    /// be read, and so not written either.
-    kept: RefCell<Option<(PathBuf, Kept)>>,
-    /// What has arrived and is not told yet, and what is waited for once it is.
-    arrived: RefCell<Option<(Arrivals, Vec<Row>)>>,
-    note: RefCell<Option<NoteDoes>>,
+    /// None: nobody asks, or the file is not to be written over.
+    kept: RefCell<Option<KeptFile>>,
+    /// What the button of the note on screen does.
+    note: RefCell<Option<Button>>,
     place: RefCell<Place>,
-    looked: Cell<Option<Instant>>,
-    /// Why the page has no list, while it has none.
-    trouble: Cell<Option<Trouble>>,
-    /// The library is being looked at a second time for the same arrivals.
-    again: Cell<bool>,
     /// All that has arrived is listed, not only the newest.
     all_arrived: Cell<bool>,
     /// Songs are being put into the playlists that waited for them.
@@ -112,12 +109,13 @@ impl Controller {
     pub(super) fn asking_changed(self: &Rc<Self>) {
         let now = self.asking_as();
         self.asking.known.borrow_mut().select(now.map(|(_, number)| number).unwrap_or_default());
-        self.asking.looked.set(None);
-        self.asking.trouble.set(None);
-        self.asking.arrived.take();
-        let file = now.map(|(context, _)| kept::file(&self.requests_folder(), context));
-        if self.asking.kept.borrow().as_ref().map(|(file, _)| file) != file.as_ref() {
-            self.asking.kept.replace(file.and_then(|file| Kept::read(&file).ok().map(|kept| (file, kept))));
+        self.asking.filling.set(false);
+        let file = now.map(|(context, _)| crate::asks::kept_file(&self.requests_folder(), context));
+        if self.asking.kept.borrow().as_ref().map(|held| &held.file) != file.as_ref() {
+            self.asking.kept.replace(file.and_then(|file| {
+                let kept = crate::asks::read_kept(&file)?;
+                Some(KeptFile { file, written: kept.write(), kept })
+            }));
         }
         self.asked_changed();
     }
@@ -127,13 +125,8 @@ impl Controller {
     /// Called four times a second while the window can be seen.
     pub(super) fn look_when_due(self: &Rc<Self>) {
         let in_front = self.current_route() == Some(Route::Requests);
-        let waiting = self.asking.kept.borrow().as_ref().is_some_and(|(_, kept)| kept.arrivals.waiting() || !kept.fills.is_empty())
-            || self.asking.known.borrow().on_their_way() > 0;
-        // Once after a sign-in or a start, for the number in the side bar and what came since.
-        let due = match self.asking.looked.get() {
-            None => true,
-            Some(at) => Known::next_look(in_front, waiting).is_some_and(|wait| at.elapsed() >= wait),
-        };
+        let waiting = self.asking.kept.borrow().as_ref().is_some_and(|held| held.kept.waiting());
+        let due = self.asking.known.borrow().look_in(clock(), in_front, waiting) == Some(0);
         if due {
             self.look_at_requests();
         }
@@ -141,11 +134,10 @@ impl Controller {
 
     pub(super) fn look_at_requests(self: &Rc<Self>) {
         let Some((context, number)) = self.asking_as() else { return };
-        self.asking.looked.set(Some(Instant::now()));
         let look = {
             let mut known = self.asking.known.borrow_mut();
             known.select(number);
-            known.look()
+            known.look(clock())
         };
         if let Some(look) = look {
             self.read_requests(context, look);
@@ -155,29 +147,28 @@ impl Controller {
     fn read_requests(self: &Rc<Self>, context: Context, look: Look) {
         self.api_pool.spawn(move || {
             let read = Client::new(context).mine(look.before);
-            post(move |ctl| match read {
-                Ok((rows, more)) => {
-                    ctl.asking.trouble.set(None);
-                    let next = ctl.asking.known.borrow_mut().took(look, rows, more);
-                    match next {
-                        Some(next) => ctl.read_requests(context, next),
-                        None => ctl.look_for_arrivals(),
+            post(move |ctl| {
+                match read {
+                    Ok((rows, more)) => {
+                        let next = ctl.asking.known.borrow_mut().took(look, rows, more, clock());
+                        match next {
+                            Some(next) => ctl.read_requests(context, next),
+                            None => ctl.look_for_arrivals(),
+                        }
                     }
-                    ctl.asked_changed();
+                    Err(trouble) => {
+                        ctl.asking.known.borrow_mut().failed(look, trouble, clock());
+                        ctl.refused(context, trouble);
+                    }
                 }
-                Err(trouble) => {
-                    ctl.asking.known.borrow_mut().failed(look);
-                    ctl.asking.trouble.set(Some(trouble));
-                    ctl.refused(context, trouble);
-                    ctl.asked_changed();
-                }
+                ctl.asked_changed();
             });
         });
     }
 
     /// Switched off, or never set up: the pages go where the Requests page sends them.
     fn refused(self: &Rc<Self>, context: Context, trouble: Trouble) {
-        if matches!(trouble, Trouble::Refused(Refusal::SwitchedOff | Refusal::NotSetUp)) {
+        if crate::asks::turned_away(trouble) {
             crate::requests::switched_off(context);
         }
     }
@@ -188,7 +179,7 @@ impl Controller {
     /// nothing moves for it.
     fn asked_changed(self: &Rc<Self>) {
         let open = self.asking.known.borrow().on_their_way();
-        self.ui.global::<ui::App>().set_requests_entry(beyond::entry(open).into());
+        self.ui.global::<ui::App>().set_requests_entry(asks::entry(open).into());
         if self.current_route() == Some(Route::Requests) {
             return self.draw_requests();
         }
@@ -213,27 +204,22 @@ impl Controller {
     pub(super) fn open_requests(self: &Rc<Self>, scroll: f32) {
         self.asking.place.take();
         self.asking.all_arrived.set(false);
-        let known = self.requests_page();
-        self.apply_page(known.unwrap_or_else(pages::opening_requests), scroll);
+        self.apply_page(self.requests_page(), scroll);
         self.look_at_requests();
     }
 
-    fn requests_page(&self) -> Option<PageData> {
+    fn requests_page(&self) -> PageData {
         let index = crate::search::current();
-        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-        let page = beyond::requests(&self.asking.known.borrow(), now, self.asking.all_arrived.get(), index.as_deref(), Row::line);
-        let Some(trouble) = self.asking.trouble.get() else { return page };
-        // Rows that were known stay, with the words for why they may be old above them.
-        let mut page = page.unwrap_or_else(pages::opening_requests);
-        if page.songs.is_empty() { page.empty = trouble.sentence().into(); } else { page.notice = trouble.sentence().into(); }
-        Some(page)
+        let known = self.asking.known.borrow();
+        beyond::requests(&known.page(day_ms(), self.asking.all_arrived.get()), known.connection(), index.as_deref())
     }
 
     pub(super) fn draw_requests(self: &Rc<Self>) {
-        if self.current_route() != Some(Route::Requests) {
+        // (With nobody to ask for, the page says why there is no list.)
+        if self.current_route() != Some(Route::Requests) || self.asking.known.borrow().connection() == 0 {
             return;
         }
-        let Some(page) = self.requests_page() else { return };
+        let page = self.requests_page();
         let mut place = self.asking.place.take();
         place.before(self.request_rows(), self.rows_chosen());
         if self.ui.global::<ui::View>().get_loading() {
@@ -261,7 +247,7 @@ impl Controller {
     /// The button of a song or an album that a page shows.
     pub(super) fn press_offer(self: &Rc<Self>, offer: pages::OfferData) {
         match offer.mark {
-            Offered::Here => self.open_offer(&offer),
+            Mark::Here => self.open_offer(&offer),
             _ => if let Some(what) = offer.what { self.ask_for(what) },
         }
     }
@@ -326,24 +312,24 @@ impl Controller {
         let (what, mark, part) = {
             let page = self.page.borrow();
             let Some((beyond, album)) = page.beyond.as_ref().and_then(|found| Some((found, found.album(id)?))) else { return };
-            (What::Album(album.album.clone()), beyond.offered(id), beyond::in_part(album))
+            (What::Album(album.album.clone()), beyond.mark(id), album.in_part().is_some())
         };
         self.outside_menu(what, mark, Some(Route::OutsideAlbum(id.into())), part, x, y);
     }
 
-    fn outside_menu(self: &Rc<Self>, what: What, mark: Offered, page: Option<Route>, part: bool, x: f32, y: f32) {
+    fn outside_menu(self: &Rc<Self>, what: What, mark: Mark, page: Option<Route>, part: bool, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = Vec::new();
         let song = matches!(what, What::Song(_));
         match mark {
-            Offered::Free => entries.push(self.entry("ask", if song { "Request song" } else if part { "Request the rest" } else { "Request album" }, icons.get_plus())),
-            Offered::Again => entries.push(self.entry("ask", "Try again", icons.get_refresh_cw())),
-            Offered::Requested => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
-            Offered::Asking | Offered::Here => {}
+            Mark::Free => entries.push(self.entry("ask", if song { "Request song" } else if part { "Request the rest" } else { "Request album" }, icons.get_plus())),
+            Mark::TryAgain(_) => entries.push(self.entry("ask", "Try again", icons.get_refresh_cw())),
+            Mark::Requested(_) => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
+            Mark::Asking | Mark::Here => {}
         }
         // (The library's own album is asked for the rest of from its own menu.)
         let own = matches!(page, Some(Route::Album(_)));
-        if !own && let Some(album) = album_of(&what) && Offered::from(self.asking.known.borrow().mark(&album)) == Offered::Free {
+        if !own && let Some(album) = album_of(&what) && self.asking.known.borrow().mark(&album) == Mark::Free {
             entries.push(self.entry("ask-album", "Request the whole album", icons.get_disc_3()));
         }
         if page.is_some() { entries.push(self.entry("open", if own { "Go to album" } else { "Open album" }, icons.get_disc_album())); }
@@ -446,7 +432,7 @@ impl Controller {
     /// The button beside something that is not in the library.
     pub(crate) fn ask_for(self: &Rc<Self>, what: What) {
         let Some((context, number)) = self.asking_as() else { return self.toast(crate::requests::status_text()) };
-        let Ok(id) = calls::new_id() else { return self.toast(could_not_ask(&what)) };
+        let Ok(id) = calls::new_id() else { return self.note(Note::not_asked(&what, Trouble::NoAnswer)) };
         let (go, mark) = {
             let mut known = self.asking.known.borrow_mut();
             known.select(number);
@@ -465,25 +451,21 @@ impl Controller {
         self.requests_pool.spawn(move || {
             let answer = Client::new(context).ask(id, what.clone());
             post(move |ctl| {
+                if ctl.asking.known.borrow().connection() != number { return; }
                 match answer {
                     Ok(row) => {
-                        let row_id = row.row;
-                        if ctl.asking.known.borrow().connection() != number { return; }
-                        if ctl.asking.known.borrow_mut().pressed(number, id, row.clone()) {
+                        let here = ctl.asking.known.borrow_mut().pressed(number, id, row.clone(), clock());
+                        if here {
                             ctl.already_here(&row.what);
                         } else {
-                            ctl.wait_for(&row);
-                            ctl.note(format!("Asked for “{}”.", what.title()), "Take back", NoteDoes::TakeBack(row_id));
+                            ctl.keep(|kept, _| kept.asked(&row));
+                            ctl.note(Some(Note::asked(&row)));
                         }
                     }
                     Err(trouble) => {
-                        ctl.asking.known.borrow_mut().not_pressed(number, id, !trouble.may_have_been_taken());
+                        ctl.asking.known.borrow_mut().not_pressed(number, id, trouble, clock());
                         ctl.refused(context, trouble);
-                        match trouble {
-                            Trouble::Stopped => {}
-                            Trouble::NoAnswer | Trouble::Busy => ctl.toast_note(could_not_ask(&what)),
-                            Trouble::Refused(reason) => ctl.toast_note(reason.sentence()),
-                        }
+                        ctl.note(Note::not_asked(&what, trouble));
                     }
                 }
                 ctl.asked_changed();
@@ -493,15 +475,9 @@ impl Controller {
 
     /// A press met something the library has: said, with where it is.
     fn already_here(self: &Rc<Self>, what: &What) {
-        let on = match what {
-            What::Song(song) => crate::search::current().and_then(|index| index.song(&song_here(&index, song)?).map(|song| song.album.clone())).filter(|album| !album.is_empty()),
-            What::Album(_) => None,
-        };
-        let words = match on {
-            Some(album) => format!("“{}” is already in your library, on “{album}”.", what.title()),
-            None => format!("“{}” is already in your library.", what.title()),
-        };
-        self.note_with_play(words, what);
+        let index = crate::search::current();
+        let on = what.own(&Here::of(index.as_deref())).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
+        self.note(Some(Note::already_here(what, on.as_deref(), self.playable(what))));
     }
 
     pub(crate) fn take_back(self: &Rc<Self>, row: RowId) {
@@ -534,14 +510,18 @@ impl Controller {
             };
             post(move |ctl| {
                 if ctl.asking.known.borrow().connection() != number { return; }
-                ctl.asking.known.borrow_mut().changed(number, row, answer.as_ref().ok().cloned());
+                ctl.asking.known.borrow_mut().changed(number, row, answer.as_ref().ok().cloned(), clock());
                 match answer {
-                    Ok(now) => ctl.changed_request(&now, change),
+                    Ok(now) => {
+                        ctl.keep(|kept, _| match change {
+                            Change::TakeBack => kept.taken_off(&now),
+                            Change::Again => kept.asked(&now),
+                        });
+                        ctl.note(Note::changed(&now));
+                    }
                     Err(trouble) => {
                         ctl.refused(context, trouble);
-                        if trouble != Trouble::Stopped {
-                            ctl.toast_note(trouble.sentence());
-                        }
+                        ctl.note(Note::not_changed(trouble));
                         // It moved on, or it was done and the answer lost: seen by looking.
                         ctl.look_at_requests();
                     }
@@ -551,51 +531,31 @@ impl Controller {
         });
     }
 
-    fn changed_request(self: &Rc<Self>, row: &Row, change: Change) {
-        let title = row.what.title();
-        match change {
-            // It had come meanwhile: there is nothing to take off.
-            _ if row.state == State::Here => self.look_at_requests(),
-            Change::TakeBack => {
-                self.keep(|kept| kept.forget(&row.what));
-                let stays = if matches!(row.what, What::Album(_)) && row.here > 0 { " What's already here stays." } else { "" };
-                self.note(format!("Took “{title}” off the list.{stays}"), "Undo", NoteDoes::PutBack(row.row));
-            }
-            Change::Again => {
-                self.wait_for(row);
-                self.toast(format!("Looking for “{title}” again."));
-            }
-        }
-    }
-
     /// Asked first: this is many requests for one press.
     pub(super) fn prompt_request_all(self: &Rc<Self>) {
         let (name, wants) = {
             let page = self.page.borrow();
-            let wants = page.beyond.as_ref().map(|found| beyond::to_ask(found, &self.asking.known.borrow())).unwrap_or_default();
+            let wants = page.beyond.as_ref().map(|found| self.asking.known.borrow().to_ask(&found.albums)).unwrap_or_default();
             (page.title.clone(), wants)
         };
-        let Some((_, number)) = self.asking_as().filter(|_| !wants.is_empty()) else { return };
-        let count = super::count(wants.len() as u32, "album");
-        *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestAll { connection: number, wants, fills: Vec::new() });
-        self.open_prompt(&format!("Request {count} by {name}?"), "Singles and EPs aren't included.", "Request", None, false);
+        if !wants.is_empty() {
+            self.prompt_many(Question::all_albums(wants.len(), &name), wants, Vec::new());
+        }
     }
 
     /// The songs an import didn't find, each for the playlist it was in.
     pub(super) fn prompt_request_missing_songs(self: &Rc<Self>) {
-        let Some((_, number)) = self.asking_as() else { return };
         let fills = self.import_wants();
-        let mut wants: Vec<What> = Vec::new();
-        for fill in &fills {
-            if !wants.iter().any(|what| what.same(&fill.what)) {
-                wants.push(fill.what.clone());
-            }
+        let wants = asks::wants(&fills);
+        if !wants.is_empty() {
+            self.prompt_many(Question::songs(wants.len(), &fills), wants, fills);
         }
-        let Some(first) = fills.first() else { return };
-        let count = super::count(wants.len() as u32, "song");
-        let into = if fills.iter().all(|fill| fill.name == first.name) { format!("They go into “{}” as they arrive.", first.name) } else { "They go into their playlists as they arrive.".into() };
-        *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestAll { connection: number, wants, fills });
-        self.open_prompt(&format!("Request {count}?"), &into, "Request them", None, false);
+    }
+
+    fn prompt_many(self: &Rc<Self>, question: Question, wants: Vec<What>, fills: Vec<Fill>) {
+        let Some((_, connection)) = self.asking_as() else { return };
+        *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestAll { connection, wants, fills });
+        self.open_prompt(&question.title, &question.detail, question.yes, None, false);
     }
 
     pub(super) fn import_wants(&self) -> Vec<Fill> {
@@ -609,85 +569,83 @@ impl Controller {
 
     pub(crate) fn request_all(self: &Rc<Self>, connection: u64, wants: Vec<What>, fills: Vec<Fill>) {
         let Some((context, number)) = self.asking_as().filter(|(_, number)| *number == connection) else { return };
-        let total = wants.len();
-        let songs = matches!(wants.first(), Some(What::Song(_)));
-        self.toast(format!("Asking for {}…", super::count(total as u32, if songs { "song" } else { "album" })));
+        let what = super::count(wants.len() as u32, if matches!(wants.first(), Some(What::Song(_))) { "song" } else { "album" });
+        if !self.asking.known.borrow_mut().press_many(wants, || calls::new_id().ok()) {
+            return self.toast(format!("Couldn't ask for {what}. Try again."));
+        }
+        self.toast(format!("Asking for {what}…"));
+        self.asked_changed();
+        if fills.is_empty() {
+            return self.send_many(context, number, fills);
+        }
+        // Which playlists wait for them is on the disk before any is asked for: if the app is
+        // closed in the middle, they still get their songs.
+        self.keep(|kept, _| kept.wait_for(fills.clone()));
+        self.saver.transaction(move || post(move |ctl| ctl.send_many(context, number, fills)));
+    }
+
+    /// The next call of what was asked for with one press, until core has no more.
+    fn send_many(self: &Rc<Self>, context: Context, number: u64, fills: Vec<Fill>) {
+        if self.asking.known.borrow().connection() != number { return; }
+        let Some((id, what)) = self.asking.known.borrow().many_call() else { return };
         self.requests_pool.spawn(move || {
-            let client = Client::new(context);
-            let mut taken = 0;
-            let mut trouble = None;
-            for call in asks::in_calls(wants) {
-                let sent = call.len();
-                let answer = match calls::new_id() {
-                    // The same id again if no answer comes: it is the same request.
-                    Ok(id) => client.ask_many(id, call.clone()).or_else(|first| if first == Trouble::NoAnswer { client.ask_many(id, call) } else { Err(first) }),
-                    Err(_) => Err(Trouble::NoAnswer),
-                };
-                match answer {
-                    Ok(count) => {
-                        taken += count as usize;
-                        // The most that may be open are open: the rest would be turned down too.
-                        if (count as usize) < sent { break; }
-                    }
-                    Err(reason) => {
-                        trouble = Some(reason);
-                        break;
-                    }
-                }
-            }
+            let answer = Client::new(context).ask_many(id, what);
             post(move |ctl| {
                 if ctl.asking.known.borrow().connection() != number { return; }
-                if taken > 0 {
-                    ctl.keep(|kept| kept.wait_for(fills));
+                let went = ctl.asking.known.borrow_mut().many_answered(number, id, answer, clock());
+                match went {
+                    None => ctl.send_many(context, number, fills),
+                    Some(went) => ctl.many_went(context, went, &fills),
                 }
-                let what = |count: usize| super::count(count as u32, if songs { "song" } else { "album" });
-                match trouble {
-                    Some(trouble) if taken == 0 => {
-                        ctl.refused(context, trouble);
-                        ctl.toast_note(trouble.sentence());
-                    }
-                    _ if taken < total => ctl.note(format!("{taken} were asked for. Ask for the rest when some have arrived."), "Requests", NoteDoes::Requests),
-                    _ => ctl.note(format!("Asked for {}.", what(taken)), "Requests", NoteDoes::Requests),
-                }
-                ctl.look_at_requests();
             });
         });
     }
 
-    // ---- the note ----------------------------------------------------------------------------------
-
-    fn note(&self, words: String, button: &str, does: NoteDoes) {
-        self.show_toast(words.into(), button, Some(NOTE), true);
-        self.asking.note.replace(Some(does));
+    fn many_went(self: &Rc<Self>, context: Context, went: Went, fills: &[Fill]) {
+        self.keep(|kept, known| kept.went(&went, fills, known));
+        if let Some(trouble) = went.trouble {
+            self.refused(context, trouble);
+        }
+        self.note(went.note());
+        self.asked_changed();
+        self.look_at_requests();
     }
 
-    fn note_with_play(&self, words: String, what: &What) {
-        // Between "arrived" and the new copy of the library there is nothing to play yet.
-        if self.library_ids(what).is_empty() { self.toast_note(words) } else { self.note(words, "Play", NoteDoes::Play(what.clone())) }
+    // ---- the note ----------------------------------------------------------------------------------
+
+    /// None: nobody waits to hear it.
+    fn note(&self, note: Option<Note>) {
+        let Some(Note { words, button }) = note else { return };
+        let Some(button) = button else { return self.toast_note(words) };
+        self.show_toast(words.into(), button.label(), Some(Duration::from_millis(NOTE_MS)), true);
+        self.asking.note.replace(Some(button));
     }
 
     /// The note's button. False: the note on screen is not one of these.
     pub(super) fn note_pressed(self: &Rc<Self>) -> bool {
-        let Some(does) = self.asking.note.take() else { return false };
+        let Some(button) = self.asking.note.take() else { return false };
         self.ui.global::<ui::Toast>().set_visible(false);
-        match does {
-            NoteDoes::TakeBack(row) => self.take_back(row),
-            NoteDoes::PutBack(row) => self.ask_again(row),
-            NoteDoes::Requests => self.navigate(Route::Requests),
-            NoteDoes::Play(what) => self.play_arrived(&what),
+        match button {
+            Button::TakeBack(row) => self.take_back(row),
+            Button::Undo(row) => self.ask_again(row),
+            Button::Requests => self.navigate(Route::Requests),
+            Button::Play(what) => self.play_arrived(&what),
         }
         true
+    }
+
+    /// Between "arrived" and the new copy of the library there is nothing to play yet.
+    fn playable(&self, what: &What) -> bool {
+        !self.library_ids(what).is_empty()
     }
 
     /// The library's songs for what was asked for, as this PC's copy has them.
     fn library_ids(&self, what: &What) -> Vec<String> {
         let Some(index) = crate::search::current() else { return Vec::new() };
+        let Some(id) = what.own(&Here::of(Some(&index))) else { return Vec::new() };
         match what {
-            What::Song(song) => song_here(&index, song).into_iter().collect(),
-            What::Album(album) => {
-                let Some(id) = album_here(&index, album) else { return Vec::new() };
-                index.library.songs.iter().filter(|song| song.album_id == id).map(|song| song.id.clone()).collect()
-            }
+            What::Song(_) => vec![id],
+            What::Album(_) => index.library.songs.iter().filter(|song| song.album_id == id).map(|song| song.id.clone()).collect(),
         }
     }
 
@@ -702,98 +660,52 @@ impl Controller {
     // ---- what arrives ------------------------------------------------------------------------------
 
     /// Changes what is kept, and writes it if that made a difference.
-    fn keep(&self, change: impl FnOnce(&mut Kept)) {
+    fn keep<T>(&self, change: impl FnOnce(&mut Kept, &Known) -> T) -> Option<T> {
         let mut held = self.asking.kept.borrow_mut();
-        let Some((file, kept)) = held.as_mut() else { return };
-        let before = kept.clone();
-        change(kept);
-        if *kept != before {
-            let (file, kept) = (file.clone(), kept.clone());
-            self.saver.write_durable(file, move || serde_json::to_vec(&kept).ok());
+        let held = held.as_mut()?;
+        let gives = change(&mut held.kept, &self.asking.known.borrow());
+        let bytes = held.kept.write();
+        if bytes != held.written {
+            held.written = bytes.clone();
+            self.saver.write_durable(held.file.clone(), move || Some(bytes));
         }
-    }
-
-    fn wait_for(&self, row: &Row) {
-        self.keep(|kept| {
-            kept.arrivals.look([row]);
-        });
+        Some(gives)
     }
 
     /// The list was read. What has come since the last look is told once the library's new
-    /// copy is here; until then it is not told, also not to the file, so that closing the app
-    /// now does not lose it.
+    /// copy is here.
     fn look_for_arrivals(self: &Rc<Self>) {
-        if self.asking.arrived.borrow().is_some() {
-            return;
+        if self.keep(|kept, known| kept.list_read(known)) == Some(true) {
+            self.load_library();
         }
-        let Some(mut arrivals) = self.asking.kept.borrow().as_ref().map(|(_, kept)| kept.arrivals.clone()) else { return };
-        let arrived: Vec<Row> = {
-            let known = self.asking.known.borrow();
-            let arrived = arrivals.look(known.rows()).into_iter().cloned().collect();
-            if known.ready() {
-                arrivals.only(&known.rows().cloned().collect::<Vec<_>>());
-            }
-            arrived
-        };
-        if arrived.is_empty() {
-            return self.keep(|kept| kept.arrivals = arrivals);
-        }
-        self.asking.arrived.replace(Some((arrivals, arrived)));
-        self.load_library();
     }
 
     /// The library was looked at: its copy is as new as when that look began.
     pub(super) fn library_looked(self: &Rc<Self>) {
         self.draw_requests();
-        let arrived = {
-            let arrived = self.asking.arrived.borrow();
-            arrived.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default()
-        };
+        if self.asking_as().is_none() { return; }
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        let read = self.keep(|kept, known| {
+            let due = kept.due(known, &own);
+            (due, kept.library_read(&own, chrono::Utc::now().timestamp()))
+        });
+        let Some((due, arrived)) = read else { return };
         // A look that began before they came says nothing of them: one more.
-        if arrived.iter().any(|row| self.library_ids(&row.what).is_empty()) && !self.asking.again.replace(true) {
-            return self.load_library();
+        if arrived.is_none() {
+            self.load_library();
         }
-        self.asking.again.set(false);
-        if let Some((arrivals, _)) = self.asking.arrived.take() {
-            self.keep(|kept| {
-                kept.arrivals = arrivals;
-                kept.tidy(chrono::Utc::now().timestamp());
-            });
-        }
-        let due = self.fills_due();
         if due.is_empty() {
-            self.tell_arrived(&arrived, &[]);
+            self.tell_arrived(&arrived.unwrap_or_default(), &[]);
         } else {
-            self.fill_playlists(due, arrived);
+            self.fill_playlists(due, arrived.unwrap_or_default());
         }
-    }
-
-    fn fills_due(&self) -> Vec<Due> {
-        let Some(index) = crate::search::current().filter(|_| self.asking_as().is_some()) else { return Vec::new() };
-        let kept = self.asking.kept.borrow();
-        let Some((_, kept)) = kept.as_ref().filter(|(_, kept)| !kept.fills.is_empty()) else { return Vec::new() };
-        kept.due(self.asking.known.borrow().rows(), |what| match what {
-            What::Song(song) => song_here(&index, song),
-            What::Album(_) => None,
-        })
     }
 
     /// `filled`: the playlists that got something, by name.
     fn tell_arrived(self: &Rc<Self>, arrived: &[Row], filled: &[String]) {
-        let into = match filled {
-            [] => String::new(),
-            [one] => format!(" and in “{one}”"),
-            several => format!(" and in {} playlists", several.len()),
-        };
-        match arrived {
-            [] => {}
-            [one] => self.note_with_play(format!("“{}” is in your library{into}.", one.what.title()), &one.what),
-            several => {
-                let songs = several.iter().all(|row| matches!(row.what, What::Song(_)));
-                let what = if songs { format!("{} songs", several.len()) } else { format!("{} things", several.len()) };
-                self.note(format!("{what} you asked for are in your library{into}."), "Requests", NoteDoes::Requests);
-            }
-        }
+        let playable = matches!(arrived, [one] if self.playable(&one.what));
+        self.note(Note::arrived(arrived, filled, playable));
     }
 
     /// Puts the songs playlists were waiting for into them. One that couldn't be saved stays
@@ -802,7 +714,7 @@ impl Controller {
         if self.asking.filling.replace(true) {
             return self.tell_arrived(&arrived, &[]);
         }
-        let known: Vec<(String, String)> = self.playlists.borrow().iter().map(|list| (list.id.clone(), list.name.clone())).collect();
+        let known: Vec<(String, String)> = self.playlists.borrow().iter().filter(|list| !nexus_core::playlists::read_only(&list.id)).map(|list| (list.id.clone(), list.name.clone())).collect();
         self.request(
             move |client| {
                 let mut done = Vec::new();
@@ -830,8 +742,13 @@ impl Controller {
                 let now = chrono::Utc::now().timestamp();
                 let mut names = Vec::new();
                 for (due, put) in result.unwrap_or_default() {
-                    let Ok((id, new)) = put else { continue };
-                    ctl.keep(|kept| kept.filled(&due));
+                    let (id, new) = match put {
+                        Ok(put) => put,
+                        // The playlist is there no more: nothing waits for its songs.
+                        Err(error) if !due.playlist.is_empty() && matches!(error, crate::subsonic::ApiError::Server { code: 70, .. }) => (due.playlist.clone(), Vec::new()),
+                        Err(_) => continue,
+                    };
+                    ctl.keep(|kept, _| kept.filled(&due, &id));
                     if new.is_empty() { continue; }
                     names.push(due.name.clone());
                     // Dated as they were on the playlist they came from, where that's known.
@@ -850,10 +767,6 @@ impl Controller {
             },
         );
     }
-}
-
-fn could_not_ask(what: &What) -> String {
-    format!("Couldn't ask for “{}”. Try again.", what.title())
 }
 
 /// A song of an imported list, by what the list says of it.
