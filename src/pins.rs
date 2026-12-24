@@ -623,52 +623,6 @@ fn an_album_beyond_the_library() {
     pinned("album", &stages, false);
 }
 
-/// What the stand-in music server was asked, in "Artists you might like".
-static SERVER: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-#[test]
-fn artists_you_might_like() {
-    // The music server says who's like the artists played most; Lidarr says who each of
-    // those is. Anyone it keeps track of already, or the library has, is left out.
-    use std::io::Write;
-    SERVER.lock().unwrap().clear();
-    let server = crate::subsonic::fake::server(|path, _, stream| {
-        // Without what changes from run to run: the salt and the token made from it.
-        let shown: Vec<&str> = path.split('&').filter(|part| !part.starts_with("t=") && !part.starts_with("s=")).collect();
-        SERVER.lock().unwrap().push(shown.join("&"));
-        let similar = if path.contains("id=lib-a") {
-            r#"[{"name":"Shore Lights","id":"-1"},{"name":"Kept Band","id":""},{"name":"Owned Band","id":"lib-o"},{"name":"Nobody Knows","id":"-1"}]"#
-        } else {
-            r#"[{"name":"Shore Lights","id":"-1"},{"name":"Far Hills","id":"-1"},{"name":"In Library","id":""}]"#
-        };
-        crate::subsonic::fake::ok(stream, &format!(r#""artistInfo2":{{"similarArtist":{similar}}}"#));
-        let _ = stream.flush();
-    });
-    let _scene = Scene::new()
-        .answer("GET lidarr.test/api/v1/artist/lookup?term=Shore%20Lights", list(&[lidarr_artist("sl", "Shore Lights", false, ""), lidarr_artist("sl2", "Shore Lights", true, "the other")]))
-        .answer("GET lidarr.test/api/v1/artist/lookup?term=Far%20Hills", list(&[lidarr_artist("fh", "Far Hills", true, "")]))
-        .answer("GET lidarr.test/api/v1/artist/lookup?term=Kept%20Band", list(&[lidarr_artist("kb", "Kept Band", true, "")]))
-        .answer("GET lidarr.test/api/v1/artist/lookup?term=In%20Library", list(&[lidarr_artist("il", "In Library", true, "")]))
-        .answer("GET lidarr.test/api/v1/artist/lookup", "[]")
-        .answer("GET lidarr.test/api/v1/artist", list(&[lidarr_artist("kb", "Kept Band", true, "")]))
-        .song("h1", "One", "Played A Lot", "lib-a", 40)
-        .song("h2", "Two", "Played Less", "lib-b", 3)
-        .artist("lib-il", "In Library")
-        .enter();
-    let client = crate::subsonic::Client::new(&server, "tester", "secret");
-    let home = PageData { title: "Home".into(), shelves: vec![crate::pages::ShelfData { title: "Recently played".into(), ..Default::default() }], ..Default::default() };
-    let mut stages = Vec::new();
-    stages.extend(crate::pages::enrich(&client, &Route::Home, &home, &mut |_| {}, &crate::requests::always_wanted()));
-    pinned_threads("artists-you-might-like", asked_by_thread());
-    let mut log = asked();
-    log.sort();
-    pinned_with("artists-you-might-like", &stages, log, false);
-    // And what the music server was asked (four at a time, so in no set order).
-    let mut server = SERVER.lock().unwrap().clone();
-    server.sort();
-    pinned_threads("artists-you-might-like.server", vec![server]);
-}
-
 // ---- what no scene above reaches -------------------------------------------------------------------
 
 fn named(id: &str, name: &str) -> Value {

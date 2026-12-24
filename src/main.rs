@@ -16,7 +16,6 @@ mod jam;
 mod jam_guest;
 mod journal;
 mod keyboard;
-mod discover;
 mod downloads;
 mod ids;
 mod import;

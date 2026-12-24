@@ -53,8 +53,6 @@ pub struct Paths {
     pub downloads: PathBuf,
     /// When songs were added to playlists, as far as this app has seen.
     pub added: PathBuf,
-    /// Artists worth a look, as last worked out (see `discover`).
-    pub discover: PathBuf,
     /// Every play and when it happened (see `plays`).
     pub plays: PathBuf,
 }
@@ -117,7 +115,6 @@ impl Paths {
             history: config.join("history.json"),
             pending: config.join("pending.json"),
             added: config.join("playlist-added.json"),
-            discover: cache.join("discover.json"),
             covers: cache.join("covers"),
             pages: cache.join("pages"),
             buffers: cache.join("buffers"),
@@ -1792,8 +1789,8 @@ mod tests {
     fn everything_of_1x_is_in_folders_of_its_own() {
         let home = Path::new("home");
         let paths = Paths::own(&home.join("config"), &home.join("cache"), &home.join("data"));
-        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, discover, plays } = &paths;
-        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, discover, plays] {
+        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, plays } = &paths;
+        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, added, plays] {
             let own = ["config", "cache", "data"].iter().any(|dir| path.starts_with(home.join(dir).join(OWN)));
             assert!(own, "{} is not 1.x's own", path.display());
         }
@@ -1870,10 +1867,9 @@ mod tests {
             songs,
             downloads,
             added,
-            discover,
             plays,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &discover, &plays].map(|path| name(path)));
+        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &plays].map(|path| name(path)));
         named.extend([&exports, &covers, &buffers, &songs, &downloads].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]

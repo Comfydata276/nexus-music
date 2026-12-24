@@ -380,7 +380,6 @@ pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn
     match route {
         Route::Search(query) if !query.is_empty() => search_extras(query, page, publish, wanted),
         Route::Album(id) => album_extras(client, id, page),
-        Route::Home => home_extras(client, page),
         Route::Artist(id) => artist_extras(client, id, page, publish),
         Route::OutsideArtist(id) => outside_artist_extras(id, page),
         Route::Playlist(_) => playlist_extras(client, page),
@@ -932,9 +931,6 @@ fn home(client: &Client) -> ApiResult<PageData> {
         })
         .collect();
     let made = (!mixes.is_empty()).then(|| ShelfData { title: "Made for you".into(), route: String::new(), wrap: false, cards: mixes });
-    // Artists that aren't here but might be wanted, if there's a way to ask for them.
-    let discover = crate::requests::current().zip(crate::search::current())
-        .and_then(|(connection, index)| discover_shelf(&crate::discover::shown(&index), connection.offers()));
     // Albums played a lot, but not for a while.
     let now = chrono::Utc::now().timestamp();
     let neglected: Vec<Album> = frequent
@@ -951,7 +947,6 @@ fn home(client: &Client) -> ApiResult<PageData> {
         made,
         shelf("Recently added", "albums:0", &newest),
         shelf("Recently played", "albums:3", &recent),
-        discover,
         shelf("Most played", "albums:4", frequent),
         (neglected.len() >= 4).then(|| shelf("It's been a while", "", &neglected)).flatten(),
         shelf("Something different", "", &random),
@@ -965,49 +960,6 @@ fn home(client: &Client) -> ApiResult<PageData> {
         String::new()
     };
     Ok(PageData { title: greeting().into(), tiles, shelves, empty, ..Default::default() })
-}
-
-const DISCOVER: &str = "Artists you might like";
-
-/// The row of artists that aren't in the library but are like the ones played most.
-fn discover_shelf(artists: &[crate::discover::Suggestion], remembered: &nexus_core::lidarr::Offers) -> Option<ShelfData> {
-    if artists.is_empty() {
-        return None;
-    }
-    // Their pages are opened by Lidarr's name for them, and want their name and picture.
-    let offers: Vec<nexus_core::lidarr::ArtistOffer> = artists
-        .iter()
-        .map(|artist| nexus_core::lidarr::ArtistOffer { id: artist.id.clone(), name: artist.name.clone(), cover: artist.cover.clone(), ..Default::default() })
-        .collect();
-    remembered.remember_artists(&offers);
-    Some(ShelfData {
-        title: DISCOVER.into(),
-        route: String::new(),
-        wrap: false,
-        cards: artists
-            .iter()
-            .map(|artist| CardData { kind: Kind::OutsideArtist, id: artist.id.clone(), title: artist.name.clone(), subtitle: format!("Like {}", artist.like), cover: artist.cover.clone() })
-            .collect(),
-    })
-}
-
-/// Looks for artists worth suggesting, when that's due. It takes a while, so Home is
-/// on screen long before; the row joins it when it's ready.
-fn home_extras(client: &Client, page: &PageData) -> Option<PageData> {
-    let connection = crate::requests::current()?;
-    let index = crate::search::current()?;
-    let now = chrono::Utc::now().timestamp();
-    if crate::discover::fresh(now) || index.library.songs.is_empty() {
-        return None;
-    }
-    crate::discover::find(client, &index, connection.lidarr(), now);
-    let shelf = discover_shelf(&crate::discover::shown(&index), connection.offers())?;
-    let mut page = page.clone();
-    page.shelves.retain(|shelf| shelf.title != DISCOVER);
-    // After what's been played lately, as on the page when it's loaded with them known.
-    let place = page.shelves.iter().position(|shelf| shelf.title == "Recently played").map_or(page.shelves.len().min(1), |at| at + 1);
-    page.shelves.insert(place, shelf);
-    Some(page)
 }
 
 fn search(client: &Client, query: &str) -> ApiResult<PageData> {

@@ -832,7 +832,6 @@ fn note_search_results(ticket: Option<crate::journal::SearchTicket>, page: &Page
 impl Controller {
     pub fn install(ui: ui::MainWindow, paths: Paths) -> Rc<Controller> {
         let ctl = Rc::new(Self::assemble(ui, paths));
-        crate::discover::set_place(ctl.paths.discover.clone());
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(ctl.clone()));
         ctl.wire();
         ctl.start();
@@ -2796,7 +2795,6 @@ impl Controller {
         let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
         self.send_hand(connection, Change::AddArtist { artist: artist_id }, nexus_core::requests::adding_now(&name), move |ctl, _| {
             ctl.refresh_outside();
-            crate::discover::forget(&artist);
             ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
         });
     }
