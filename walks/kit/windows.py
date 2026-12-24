@@ -910,8 +910,16 @@ class Windows:
         self.click(card, f"album {album}")
         # (Up to 15 s: the page waits for the server's answer, slow through Wine.)
         # (The heading is read by itself too: on Copper Rooms' green a reading of the whole screen passes it over.)
-        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)) or self.seen_in((440, 140 + self.dy, 390, 80), album), 15, 0.5):
+        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)) or self.seen_in(self.heading(), album), 15, 0.5):
             raise WindowsError(f"the album page of {album} did not open")
+
+    def heading(self):
+        """Where a page's heading is, for `seen_in`: left, top, width, height on the screen."""
+        return 440, 140 + self.dy, 390, 80
+
+    def side_lists(self):
+        """Where the side bar's playlists are, for `seen_in`."""
+        return 12, 480 + self.dy, 250, 210
 
     def play_row(self, title):
         """Double-clicks a song's row on the page shown: plays from it."""
@@ -956,7 +964,7 @@ class Windows:
         if not row:
             raise WindowsError(f"no playlist {name!r} in the side bar")
         self.click(row, f"playlist {name}")
-        if not wait_for(lambda: self.words(name, box=(440, 120, 830, 260)), 15, 0.5):
+        if not wait_for(lambda: self.words(name, box=(440, 120, 830, 260)) or self.seen_in(self.heading(), name), 15, 0.5):
             raise WindowsError(f"the page of the playlist {name} did not open")
 
     def colours(self, box):

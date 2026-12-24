@@ -315,11 +315,11 @@ def windows_checks(w):
 
     def side_bar():
         # (Asked for as the sign-in ends; without an answer taken then, the next look is a minute later.)
-        took = until(lambda: w.pc.words(PLAYLIST, box=(0, 480, 270, 700)), 20, 1)
+        took = until(lambda: w.pc.seen_in(w.pc.side_lists(), PLAYLIST), 20, 1)
         w.pc.shot(w.out / "evidence" / "W10" / "side-bar.png")
         if not took:
             raise Fail(f"{PLAYLIST}, on the server before the sign-in, is not in the side bar 20 s after the library is there; "
-                       + ("it says there are none" if w.pc.words("show up here", box=(0, 480, 270, 700)) else "and nothing is said of it"))
+                       + ("it says there are none" if w.pc.seen_in(w.pc.side_lists(), "show up here") else "and nothing is said of it"))
         return f"{PLAYLIST}, made before the sign-in, is in the side bar"
 
     checks = app_checks(w, Pc(w), "W", "Copper Two")
