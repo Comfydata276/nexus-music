@@ -571,9 +571,7 @@ impl Controller {
             entries.push(self.entry("artist", "Go to artist", icons.get_user_round()));
         }
         if let What::Song(song) = &what && mark != Mark::Here {
-            let clip = Sampled::Clip(song.clone());
-            let quiet = self.sample_mark(&clip) == asks::SampleMark::Quiet;
-            if !quiet || self.clips_offered() { entries.push(self.entry("clip", if quiet { clip.button() } else { "Stop" }, if quiet { icons.get_play_fill() } else { icons.get_square() })); }
+            entries.extend(self.sample_entry("clip", &Sampled::Clip(song.clone()), self.clips_offered()));
         }
         if entries.is_empty() { return; }
         let (title, connection) = (what.title().to_owned(), self.page.borrow().request_connection);
@@ -590,6 +588,7 @@ impl Controller {
                 if let Some(album) = album { self.ask_for(album) }
             },
             "clip" => if let What::Song(song) = what { self.press_sample(Sampled::Clip(song.clone())) },
+            "stop-sample" => if let What::Song(song) = what { self.leave_sample(&Sampled::Clip(song.clone())) },
             "requests" => self.navigate(Route::Requests),
             "open" => if let Some(route) = page {
                 self.opened_for(route, what);
@@ -679,15 +678,21 @@ impl Controller {
         }
     }
 
+    /// To hear it, or to stop it: which of the two is settled as the menu opens. (It can end by
+    /// itself while the menu is open, and "Stop" doesn't start it again.)
+    fn sample_entry(&self, hear: &str, what: &Sampled, offered: bool) -> Option<ui::MenuEntry> {
+        let icons = self.ui.global::<ui::Icons>();
+        match self.sample_mark(what) {
+            asks::SampleMark::Quiet => offered.then(|| self.entry(hear, what.button(), icons.get_play_fill())),
+            _ => Some(self.entry("stop-sample", "Stop", icons.get_square())),
+        }
+    }
+
     /// The entries of a song's row for the file that needs a check.
     pub(crate) fn held_entries(&self, asked: &beyond::Asked, entries: &mut Vec<ui::MenuEntry>) {
         let icons = self.ui.global::<ui::Icons>();
         let Some(file) = asked.song_to_check() else { return };
-        let what = Sampled::Held(file.this.clone());
-        let quiet = self.sample_mark(&what) == asks::SampleMark::Quiet;
-        if !quiet || self.samples_offered() {
-            entries.push(self.entry("listen-held", if quiet { what.button() } else { "Stop" }, if quiet { icons.get_play_fill() } else { icons.get_square() }));
-        }
+        entries.extend(self.sample_entry("listen-held", &Sampled::Held(file.this.clone()), self.samples_offered()));
         entries.push(self.entry("keep-held", "Keep it", icons.get_check()));
         entries.push(self.entry("another-held", "Find another", icons.get_refresh_cw()));
     }
@@ -704,6 +709,7 @@ impl Controller {
                 let press = match id { "listen-held" => HeldPress::Listen, "keep-held" => HeldPress::Keep, _ => HeldPress::Another };
                 self.held_chosen(file, press);
             },
+            "stop-sample" => if let Some(file) = asked.song_to_check() { self.leave_sample(&Sampled::Held(file.this.clone())) },
             _ => {}
         }
     }

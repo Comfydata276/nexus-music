@@ -1135,15 +1135,31 @@ fn a_menu_decides_on_the_file_it_was_opened_for() {
                 kept.lock().unwrap().push(this.held.as_str().to_owned());
                 Answer::Row { row: scene::row(this.row.0.get(), What::Song(song(1, "Fog")), State::Coming) }
             }
+            Call::Listen { .. } => Answer::Refused { reason: asks::Refusal::NotNow },
             Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
             other => panic!("{other:?}"),
         }
     });
     page.read(vec![checks(1, "Fog")]);
     let menu = ctl.asked_row(0).unwrap();
-    let mut entries = Vec::new();
-    ctl.held_entries(&menu, &mut entries);
-    assert_eq!(entries.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(), ["Listen", "Keep it", "Find another"]);
+    let entries = || { let mut entries = Vec::new(); ctl.held_entries(&menu, &mut entries); entries };
+    let labels = || entries().iter().map(|entry| entry.label.to_string()).collect::<Vec<_>>();
+    assert_eq!(labels(), ["Listen", "Keep it", "Find another"]);
+
+    // "Stop" in a menu only ever stops: also when it was over before the press.
+    let file = Sampled::Held(menu.song_to_check().unwrap().this.clone());
+    ctl.request_menu_chosen(&entries()[0].id, ON, &menu);
+    assert_eq!((ctl.sample_mark(&file), labels()[0].as_str()), (asks::SampleMark::Asking, "Stop"));
+    let stop = entries()[0].id.clone();
+    for _ in 0..2 {
+        ctl.request_menu_chosen(&stop, ON, &menu);
+        assert_eq!(ctl.sample_mark(&file), asks::SampleMark::Quiet);
+    }
+    let clip = song(3, "Isobar");
+    let choose = |id: &str| ctl.outside_menu_chosen(id, ON, &What::Song(clip.clone()), None);
+    choose("stop-sample");
+    assert_eq!(ctl.sample_mark(&Sampled::Clip(clip.clone())), asks::SampleMark::Quiet);
+
     page.read(vec![checks(2, "Dew"), checks(1, "Fog")]);
     assert_eq!(ctl.asked_row(0).unwrap().what.title(), "Dew", "another is in its place now");
     ctl.request_menu_chosen("keep-held", ON, &menu);
