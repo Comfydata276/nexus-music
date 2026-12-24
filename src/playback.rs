@@ -63,6 +63,15 @@ pub(crate) enum Form {
     Undecodable,
 }
 
+/// A download a song plays from.
+struct SavedCopy {
+    path: PathBuf,
+    suffix: String,
+    bytes: u64,
+    /// The song it was downloaded as, if that is another album's.
+    stands_in: Option<Box<Song>>,
+}
+
 /// The sound of the current track, or of the next.
 #[derive(Debug, Clone)]
 pub(crate) struct Sounding {
@@ -367,6 +376,11 @@ impl Playback {
         let (current, next) = (self.current_token, self.next_token);
         self.sounding.retain(|of| of.token != token && (of.token == current || of.token == next));
         self.sounding.push(Sounding { token, form, heard: None });
+    }
+
+    /// Whether what was opened for the current song is a download.
+    fn opened_a_download(&self) -> bool {
+        self.sounding.iter().any(|of| of.token == self.current_token && matches!(of.form, Form::Saved { .. }))
     }
 
     fn new_token(&mut self) -> u64 {
@@ -744,12 +758,11 @@ impl Controller {
         }
         // Offline, only what's downloaded can play: skip the rest.
         let (songs, origins, start) = if self.is_offline() {
-            let downloads = self.downloads.borrow();
             let mut kept = Vec::new();
             let mut kept_origins = Vec::new();
             let mut kept_start = 0;
             for (index, (song, origin)) in songs.into_iter().zip(origins).enumerate() {
-                if downloads.has(&song.id) || self.plays_offline(&song) {
+                if self.plays_offline(&song) {
                     if index == start {
                         kept_start = kept.len();
                     }
@@ -920,12 +933,14 @@ impl Controller {
             let neighbour = |at: Option<usize>| at.and_then(|at| pb.order.get(at)).and_then(|&i| pb.queue.get(i));
             in_album_order(song, neighbour(at.checked_sub(1)), neighbour(Some(at + 1)), pb.shuffle)
         });
-        let gain = level_gain(&settings, song, album_run);
-        let duration_secs = song.duration as f64;
-        if let Some(path) = self.downloads.borrow().path_of(&song.id).filter(|_| !pb.bad_downloads.contains(&song.id)) {
+        let saved = self.saved_copy(pb, song);
+        // Another album's file has a length and levelling of its own.
+        let sounds = saved.as_ref().and_then(|saved| saved.stands_in.as_deref()).unwrap_or(song);
+        let gain = level_gain(&settings, sounds, album_run);
+        let duration_secs = sounds.duration as f64;
+        if let Some(SavedCopy { path, suffix, .. }) = saved {
             journal::source(token, Sound::Download, token == pb.current_token);
             // A downloaded copy plays from disk, whatever the streaming quality is set to.
-            let suffix = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             return TrackRequest {
                 token,
                 local: Some(path),
@@ -1009,9 +1024,31 @@ impl Controller {
         (self.song_cache.file(&song.id, bitrate, &kept_as), bitrate)
     }
 
-    /// Whether a song can play without the server: it's downloaded, or a copy has been kept.
+    /// The download `song` plays from as things are now: its own; or, with no server and no
+    /// copy of its own kept either, that of the same recording on another album.
+    fn saved_copy(&self, pb: &Playback, song: &Song) -> Option<SavedCopy> {
+        let copy = |offline: bool| {
+            let downloads = self.downloads.borrow();
+            let id = downloads.plays_for(&song.id, offline).filter(|id| !pb.bad_downloads.contains(*id))?;
+            let (path, entry) = (downloads.path_of(id)?, downloads.entry(id)?);
+            Some(SavedCopy {
+                suffix: path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(),
+                bytes: entry.bytes,
+                stands_in: (id != song.id).then(|| Box::new(entry.song.clone())),
+                path,
+            })
+        };
+        copy(false).or_else(|| {
+            let other = if self.is_offline() { copy(true) } else { None }?;
+            let kept = self.settings.borrow().cache_limit_mb > 0 && crate::songcache::ready(&self.kept_file(pb, song).0);
+            (!kept).then_some(other)
+        })
+    }
+
+    /// Whether a song can play without the server: it's downloaded, here or on another album,
+    /// or a copy has been kept.
     pub fn plays_offline(&self, song: &Song) -> bool {
-        if self.downloads.borrow().has(&song.id) {
+        if self.downloads.borrow().plays_for(&song.id, true).is_some() {
             return true;
         }
         let settings = self.settings.borrow();
@@ -1928,6 +1965,13 @@ impl Controller {
                         ));
                         return self.restart_current(position);
                     }
+                    // Another album's in its place, with no server: there's nothing to stream.
+                    let other = self.saved_copy(&pb, &song).and_then(|saved| saved.stands_in);
+                    if let Some(other) = other && pb.opened_a_download() {
+                        pb.bad_downloads.insert(other.id);
+                        drop(pb);
+                        return self.pass_over(&song.title, &message, shape);
+                    }
                     // So is a copy kept from an earlier play (once: if the song still won't
                     // play after that, the copy wasn't what was wrong).
                     let (kept, _) = self.kept_file(&pb, &song);
@@ -2006,6 +2050,10 @@ impl Controller {
                         diagnostics::music_connection_failed(&error);
                         ctl.playback.borrow_mut().waiting_for_server = true;
                         ctl.set_unreachable(true);
+                        if ctl.saved_copy_now() {
+                            // Downloaded on another album: it carries on from that.
+                            return ctl.resume_waiting();
+                        }
                         ctl.toast(crate::offline::unreached(false, error.not_accepted(), "Lost the connection to the server. The music will carry on when it's back."));
                     }
                 }
@@ -2423,10 +2471,8 @@ impl Controller {
 
     /// What is opened for `song` as things are now: as `request_for` asks for it.
     pub(crate) fn form(&self, pb: &Playback, song: &Song) -> Form {
-        let downloads = self.downloads.borrow();
-        if let Some(path) = downloads.path_of(&song.id).filter(|_| !pb.bad_downloads.contains(&song.id)) {
-            let suffix = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            return Form::Saved { suffix, bytes: downloads.saved_size(song) };
+        if let Some(SavedCopy { suffix, bytes, .. }) = self.saved_copy(pb, song) {
+            return Form::Saved { suffix, bytes };
         }
         let suffix = song.suffix.to_lowercase();
         let native = NATIVE_SUFFIXES.contains(&suffix.as_str()) && !pb.needs_transcode.contains(&song.id);
@@ -2436,6 +2482,12 @@ impl Controller {
             (_, 0) => Form::Undecodable,
             _ => Form::Limited,
         }
+    }
+
+    /// Whether the current song would play from a download as things are now.
+    fn saved_copy_now(&self) -> bool {
+        let pb = self.playback.borrow();
+        pb.current().is_some_and(|song| self.saved_copy(&pb, song).is_some())
     }
 
     /// The sound of `song`, which is the current one. It goes by what was opened, whatever was
@@ -3596,10 +3648,9 @@ impl Controller {
                 cursor: pb.cursor,
             };
             let offline = self.is_offline();
-            let downloads = self.downloads.borrow();
-            // Offline, a song that isn't downloaded can't join the queue; nor, ever, an entry
+            // Offline, a song that can't play can't join the queue; nor, ever, an entry
             // with no song of the library behind it.
-            let song_at = |place: usize| songs.get(place).filter(|song| !crate::ids::not_in_library(song) && (!offline || downloads.has(&song.id))).cloned();
+            let song_at = |place: usize| songs.get(place).filter(|song| !crate::ids::not_in_library(song) && (!offline || self.plays_offline(song))).cloned();
             let turn = pb.turn;
             let lost = pb.lost_place.filter(|&(noted, _)| noted == turn).map(|(_, lost)| lost);
             let (lineup, lost) = follow_list(lineup, pb.shuffle, &pb.source_list, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
@@ -3916,6 +3967,98 @@ mod tests {
         fail(true);
         ctl.next_track_here();
         assert!(!asked(), "another song");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The contract, 1.2.2: with no server a song with nothing of its own on this PC plays from
+    /// the download of the same recording on another album, by that file's own length and
+    /// levelling; its own kept copy goes first; and it is not a downloaded song for that.
+    #[test]
+    fn with_no_server_another_albums_download_plays() {
+        const COPY: &str = "song:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-stand-in")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        ctl.settings.borrow_mut().normalize = true;
+        let of = |id: &str, size: u64, duration: u32, gain: f32| Song {
+            id: id.into(), title: "Low tide".into(), suffix: "flac".into(), size, duration, ..song(gain, 0.5)
+        };
+        let pressed = of("album-song:4:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", 905_851, 200, -3.0);
+        let copy = of(COPY, 873_495, 203, -9.0);
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: copy.clone(), file: "copy.flac".into(), bytes: 873_495, at: 1 });
+        let file = ctl.downloads.borrow().path_of(COPY).unwrap();
+        let opened = || {
+            let mut pb = ctl.playback.borrow_mut();
+            let request = ctl.request_for(&mut pb, &pressed, 7, 0.0);
+            (request.local, request.duration_secs, request.gain)
+        };
+        let level = |song: &Song| level_gain(&ctl.settings.borrow(), song, false);
+        let form = || ctl.form(&ctl.playback.borrow(), &pressed);
+
+        assert_eq!(opened(), (None, 200.0, level(&pressed)), "the server is there: the song itself is streamed");
+        assert_eq!(form(), Form::AsStored);
+        ctl.settings.borrow_mut().offline = true;
+        assert_eq!(opened(), (Some(file.clone()), 203.0, level(&copy)));
+        assert_ne!(level(&copy), level(&pressed));
+        assert_eq!(form(), Form::Saved { suffix: "flac".into(), bytes: 873_495 });
+        let row = ctl.track_row(&pressed);
+        assert!(!row.unavailable && !row.downloaded, "it plays, and has no mark of its own");
+        ctl.play_songs(vec![named("elsewhere"), pressed.clone()], 0, "", Asked::Song);
+        assert_eq!(ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>(), [pressed.id.clone()], "queued as what it is");
+
+        let (kept, _) = ctl.kept_file(&ctl.playback.borrow(), &pressed);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"music").unwrap();
+        assert_eq!(opened(), (Some(kept.clone()), 200.0, level(&pressed)), "its own kept copy first");
+        std::fs::remove_file(&kept).unwrap();
+
+        // One that won't play is not tried again, and nothing is said of streaming.
+        let token = ctl.playback.borrow().current_token;
+        let shape = FaultShape::Unavailable;
+        ctl.on_engine_event(Event::Failed { token, message: "It wouldn't play.".into(), unsupported: false, network: false, silent: false, shape });
+        assert!(ctl.playback.borrow().bad_downloads.contains(COPY));
+        assert_eq!((opened().0, ctl.playback.borrow().current_token), (None, 0), "passed over");
+        ctl.playback.borrow_mut().bad_downloads.clear();
+
+        // The copy goes: so does what stood on it.
+        ctl.tracks_model.push(row);
+        assert!(ctl.remove_downloads(&[COPY.to_string()]));
+        assert!(ctl.tracks_model.row_data(0).unwrap().unavailable && !ctl.plays_offline(&pressed));
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same, the server going away as a song is streamed: it goes on from the download of
+    /// another album. One with nothing on this PC waits for the server, as ever.
+    #[test]
+    fn a_song_cut_off_goes_on_from_another_albums_download() {
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-stand-in-cut")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        let long = |id: &str| Song { id: id.into(), duration: 600, suffix: "flac".into(), ..Default::default() };
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: long("song:recording:low"), file: "low.flac".into(), bytes: 5, at: 1 });
+        for (id, waits) in [("album-song:4:recording:low", false), ("song:recording:high", true)] {
+            ctl.unreachable.set(false);
+            ctl.play_songs(vec![long(id)], 0, "", Asked::Song);
+            let token = {
+                let mut pb = ctl.playback.borrow_mut();
+                (pb.reconnects, pb.position) = (4, 90.0);
+                pb.current_token
+            };
+            let message = "The connection to the server went quiet.".to_string();
+            ctl.on_engine_event(Event::Failed { token, message, unsupported: false, network: true, silent: false, shape: FaultShape::Connection });
+            while !ctl.is_offline() {
+                events.jobs.recv_timeout(Duration::from_secs(10)).expect("the server is found gone")();
+            }
+            let pb = ctl.playback.borrow();
+            assert_eq!((pb.waiting_for_server, pb.current_token == token, pb.position), (waits, waits, 90.0), "{id}");
+            assert_eq!(pb.opened_a_download(), !waits, "{id}");
+        }
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);

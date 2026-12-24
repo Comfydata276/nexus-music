@@ -5,7 +5,7 @@
 //! `:` and `%`, are up to a thousand characters long, and two that differ only in what was
 //! taken out would share a file.
 
-pub use nexus_core::ids::{ok, one_of_each, recording, release_group, same};
+pub use nexus_core::ids::{ok, one_of_each, plays_for, recording, release_group, same};
 
 /// Whether this entry of a playlist stands for a song that isn't in the library: Aurral keeps
 /// the entry, with no file (`size` 0) and an id of the playlist's own. It is shown, dimmed; it

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -53,6 +54,9 @@ pub struct Downloads {
     /// Oldest first.
     entries: Vec<Entry>,
     files: HashMap<String, String>,
+    /// Which download plays for a recording with no server: made when first asked for, and
+    /// again after a download came or went.
+    stand_ins: OnceCell<HashMap<String, String>>,
     /// Playlists downloaded as a whole (their ids, or "liked" for Liked songs), so songs
     /// added to them later are downloaded too.
     collections: Vec<String>,
@@ -213,6 +217,7 @@ impl Downloads {
             dir,
             entries,
             files,
+            stand_ins: OnceCell::new(),
             collections,
             cancelled: HashSet::new(),
             checked: HashMap::new(),
@@ -397,6 +402,30 @@ impl Downloads {
         self.files.contains_key(id)
     }
 
+    /// The download that plays for `id`: its own; or, with no server (`offline`), that of the
+    /// same recording on another album (the contract, 1.2.2). Only the first makes the song a
+    /// downloaded one (`has`).
+    pub fn plays_for(&self, id: &str, offline: bool) -> Option<&str> {
+        if let Some((own, _)) = self.files.get_key_value(id) {
+            return Some(own);
+        }
+        let stand_ins = offline.then(|| self.stand_ins.get_or_init(|| {
+            let mut copies: HashMap<_, Vec<&str>> = HashMap::new();
+            for copy in self.files.keys() {
+                copies.entry(crate::ids::recording(copy)).or_default().push(copy);
+            }
+            copies.into_iter().filter_map(|(recording, copies)| {
+                let plays = crate::ids::plays_for(&recording, copies)?.to_string();
+                Some((recording.into_owned(), plays))
+            }).collect()
+        }))?;
+        stand_ins.get(&*crate::ids::recording(id)).map(String::as_str)
+    }
+
+    pub(crate) fn entry(&self, id: &str) -> Option<&Entry> {
+        self.entries.iter().rev().find(|entry| entry.song.id == id)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -440,7 +469,7 @@ impl Downloads {
 
     /// The size of a downloaded song's file, in bytes.
     pub fn saved_size(&self, song: &Song) -> u64 {
-        self.entries.iter().rev().find(|entry| entry.song.id == song.id).map_or(0, |entry| entry.bytes)
+        self.entry(&song.id).map_or(0, |entry| entry.bytes)
     }
 
     /// One line about the songs that couldn't be downloaded, or nothing if they all could.
@@ -522,6 +551,7 @@ impl Downloads {
         }
         self.arrived.insert(entry.song.id.clone(), arrived_at(&entry, || self.dir.join(&entry.file).metadata().ok()?.modified().ok()));
         self.entries.push(entry);
+        self.stand_ins.take();
         self.unsaved = true;
     }
 
@@ -530,6 +560,7 @@ impl Downloads {
             let _ = fs::remove_file(self.dir.join(file));
             self.entries.retain(|e| e.song.id != id);
             self.arrived.remove(id);
+            self.stand_ins.take();
             self.unsaved = true;
         }
     }
@@ -2141,17 +2172,18 @@ impl Controller {
 
     /// Brings every row for this song up to date with whether it's downloaded or on its way.
     fn mark_download(&self, id: &str) {
-        let (downloaded, progress) = {
-            let downloads = self.downloads.borrow();
-            (downloads.has(id), downloads.progress_of(id))
-        };
-        let unavailable = self.is_offline() && !downloaded;
+        let (offline, downloads) = (self.is_offline(), self.downloads.borrow());
+        let (downloaded, progress) = (downloads.has(id), downloads.progress_of(id));
         self.each_row_of(id, |track| {
-            let changed = track.downloaded != downloaded || track.progress != progress || track.unavailable != unavailable;
+            let changed = track.downloaded != downloaded || track.progress != progress;
             track.downloaded = downloaded;
             track.progress = progress;
-            track.unavailable = unavailable;
             changed
+        });
+        // With no server, whether it plays goes for the recording's rows on other albums too.
+        self.each_row_like(id, |track| {
+            let unavailable = offline && downloads.plays_for(&track.id, true).is_none();
+            std::mem::replace(&mut track.unavailable, unavailable) != unavailable
         });
     }
 
@@ -2359,6 +2391,30 @@ mod tests {
 
     fn entry(id: &str, file: &str, bytes: u64) -> Entry {
         Entry { song: Song { id: id.into(), title: id.to_uppercase(), suffix: "flac".into(), duration: 100, ..Default::default() }, file: file.into(), bytes, at: 5 }
+    }
+
+    /// Which download plays is core's rule (`ids::plays_for`); here, that the table made of it
+    /// goes along with the downloads, and that a stand-in is asked for only with no server.
+    #[test]
+    fn a_stand_in_comes_and_goes_with_the_downloads() {
+        let (plain, four, nine) = ("song:recording:low", "album-song:4:recording:low", "album-song:9:recording:low");
+        let dir = folder("stand-ins");
+        let mut downloads = Downloads::load(dir.clone(), "walker");
+        let plays = |downloads: &Downloads, id: &str| (downloads.plays_for(id, false).map(str::to_owned), downloads.plays_for(id, true).map(str::to_owned));
+        let some = |id: &str| Some(id.to_string());
+        assert_eq!(plays(&downloads, plain), (None, None));
+        downloads.add(entry(nine, "nine.flac", 5));
+        assert_eq!(plays(&downloads, plain), (None, some(nine)));
+        downloads.add(entry(four, "four.flac", 5));
+        assert_eq!(plays(&downloads, plain), (None, some(four)));
+        assert_eq!(plays(&downloads, nine), (some(nine), some(nine)), "its own first");
+        assert!(!downloads.has(plain));
+        assert_eq!(plays(&downloads, "song:recording:high"), (None, None));
+        downloads.remove(four);
+        assert_eq!(plays(&downloads, four), (None, some(nine)));
+        downloads.remove(nine);
+        assert_eq!(plays(&downloads, four), (None, None));
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// W7c item 5: two accounts given the same place never share a file name (each has a
