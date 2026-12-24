@@ -461,7 +461,9 @@ rising sequence of its own.
   page and joins nothing. **The scheme and the path are promised to installed apps.** The page opens
   nothing by itself and says nothing over a line. With no app there, or one from before it could join,
   the browser stays on this page or comes back to it, and the line "If nothing opens, …" is under the button
-  from the press on; `#here` shows that line and nothing else. Not in a page shown inside another app
+  from the press on; `#here` shows that line and nothing else. So do `#here2` and `#here3`: a press names
+  one of the three that the page is not at, since Chrome loads the page anew, and forgets the name typed,
+  where it is sent to the address it is at. Not in a page shown inside another app
   (`; wv)` in what the browser says of itself), which may put an error in the page's place.
 - **A song on its way is not a pause.** The host says a song is silent until its player has it. After one
   that played it counts as playing until it sounds, for 3 s at most (`LOADS`), by the app guest's rule

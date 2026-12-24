@@ -12,11 +12,19 @@
 // The address names our own app, so that no other is handed the link, and this very page to come
 // back to where there is none (or one that can't join). Nothing is opened but by a press.
 if (/Android/.test(navigator.userAgent) && !/; wv\)/.test(navigator.userAgent)) {
-  const app = document.getElementById("app"), line = document.getElementById("noapp"), here = "#here";
-  app.href = "intent://" + location.host + location.pathname + "#Intent;scheme=nexusmusic;package=org.medianexus.music;S.browser_fallback_url="
-    + encodeURIComponent("https://" + location.host + location.pathname + here) + ";end";
-  app.onclick = () => { line.hidden = false; };
+  // Three words for this same page: a browser sent to the very address it is at loads the page anew,
+  // and what was typed is gone. So a press never names where it stands, or was last sent.
+  const app = document.getElementById("app"), line = document.getElementById("noapp"), here = ["#here", "#here2", "#here3"];
+  let sent = "";
+  const aim = () => {
+    const next = here.find(word => word !== location.hash && word !== sent);
+    app.href = "intent://" + location.host + location.pathname + "#Intent;scheme=nexusmusic;package=org.medianexus.music;S.browser_fallback_url="
+      + encodeURIComponent("https://" + location.host + location.pathname + next) + ";end";
+    return next;
+  };
+  aim();
+  app.onclick = () => { sent = aim(); line.hidden = false; };
   app.hidden = false;
-  line.hidden = location.hash !== here;
+  line.hidden = !here.includes(location.hash);
 }
 </script>
