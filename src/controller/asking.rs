@@ -85,12 +85,6 @@ enum Change {
     Again,
 }
 
-/// How a request stands, in words.
-// Core is to have the whole sentence for each state (aurral-requests-ux.md, 8).
-fn line(row: &Row) -> String {
-    row.state.words().to_owned()
-}
-
 impl Controller {
     /// The account that can ask now, and the number of its connection.
     fn asking_as(&self) -> Option<(Context, u64)> {
@@ -205,7 +199,7 @@ impl Controller {
     fn requests_page(&self) -> Option<PageData> {
         let index = crate::search::current();
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-        let page = beyond::requests(&self.asking.known.borrow(), now, self.asking.all_arrived.get(), index.as_deref(), line);
+        let page = beyond::requests(&self.asking.known.borrow(), now, self.asking.all_arrived.get(), index.as_deref(), Row::line);
         let Some(trouble) = self.asking.trouble.get() else { return page };
         // Rows that were known stay, with the words for why they may be old above them.
         let mut page = page.unwrap_or_else(pages::opening_requests);
