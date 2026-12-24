@@ -77,6 +77,36 @@ fn a_song_that_came_by_another_way_goes_in_too() {
     assert_eq!(due[0].songs, [(recording(7), 5)]);
 }
 
+/// Three songs an import missed; one of them came by another way before the button was pressed.
+#[test]
+fn an_imported_playlist_gets_every_missing_song_and_none_twice() {
+    // Into a playlist there is, and into one that is made for them and that the report has no id for.
+    for (id, made) in [("p1", "p1"), ("", "p9")] {
+        let missing = vec![fill("Isobar", id), fill("Tidewrack", id), fill("Halfway Tram", id)];
+        let mut kept = Kept::default();
+        let fills = kept.still_to_give(missing.clone());
+        assert_eq!(fills, missing, "also the one that is here");
+        kept.wait_for(fills);
+        let here = Copy(vec![(1, "Isobar")]);
+        let due = kept.due(&known(Vec::new()), &here);
+        assert_eq!(due[0].songs, [(recording(1), 5)]);
+        kept.filled(&due[0], made);
+        // Pressed again for the rest: the person may have taken the first out of it by hand.
+        let fills = kept.still_to_give(missing.clone());
+        assert_eq!(fills, missing[1..]);
+        kept.wait_for(fills);
+        assert!(kept.due(&known(Vec::new()), &here).is_empty());
+        let due = kept.due(&known(Vec::new()), &Copy(vec![(1, "Isobar"), (2, "Tidewrack")]));
+        kept.filled(&due[0], made);
+        assert_eq!(kept.still_to_give(missing.clone()), missing[2..]);
+        // The same song for another playlist is another matter, and so is another import.
+        let other = vec![Fill { name: "Winter".into(), ..fill("Isobar", "p2") }];
+        assert_eq!(kept.still_to_give(other.clone()), other);
+        kept.imported();
+        assert_eq!(kept.still_to_give(missing.clone()), missing);
+    }
+}
+
 #[test]
 fn a_song_is_waited_for_once_until_taken_off_or_too_long_ago() {
     let mut kept = Kept::default();

@@ -60,6 +60,9 @@ pub struct Kept {
     /// The playlists' songs whose request was just taken off, should that be undone.
     #[serde(skip)]
     taken_off: Vec<Fill>,
+    /// What playlists were given since the last import.
+    #[serde(skip)]
+    given: Vec<Fill>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +90,28 @@ impl Kept {
     }
 
     // ---- playlists that wait for songs ---------------------------------------------------------------
+
+    /// A file was imported, and has a report of its own: what playlists were given before it is no
+    /// reason to leave any of its songs out.
+    pub fn imported(&mut self) {
+        self.given.clear();
+    }
+
+    /// An import's missing songs were asked for with a press: those of `fills` the playlists are
+    /// still to have, for [`Kept::wait_for`]. All of them, also the ones that are on their way or
+    /// here by now without the playlist having them; but not one it was given since the import:
+    /// if it is not there, the person took it out.
+    ///
+    /// Then ask [`Kept::due`] at once, as some may be here, and also where nothing is left to
+    /// ask for ([`super::Left::Songs`] with none).
+    pub fn still_to_give(&self, fills: Vec<Fill>) -> Vec<Fill> {
+        let given = |fill: &Fill| self.given.iter().any(|given| {
+            // (The import knows a playlist that it did not make by its name alone.)
+            let same_list = fill.beside(given) || fill.playlist.is_empty() && fill.name == given.name;
+            same_list && fill.what.same(&given.what)
+        });
+        fills.into_iter().filter(|fill| !given(fill)).collect()
+    }
 
     /// A list is about to be asked for, for a playlist: write the file, and only then send it,
     /// so that an app closed meanwhile still knows. The same song for the same playlist waits
@@ -140,6 +165,7 @@ impl Kept {
     /// due again, and a song that is there already is not added twice.) `playlist`: its id now;
     /// one that was just made has the rest of its songs come to it by that.
     pub fn filled(&mut self, done: &Due, playlist: &str) {
+        self.given.extend(self.fills.iter().filter(|fill| fill.is_for(&done.playlist, &done.name) && done.fills.iter().any(|what| what.same(&fill.what))).cloned());
         self.fills.retain(|fill| !fill.is_for(&done.playlist, &done.name) || !done.fills.iter().any(|what| what.same(&fill.what)));
         for fill in self.fills.iter_mut().chain(&mut self.taken_off).filter(|fill| fill.playlist.is_empty() && fill.is_for(&done.playlist, &done.name)) {
             fill.playlist = playlist.to_owned();
