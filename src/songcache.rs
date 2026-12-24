@@ -207,7 +207,8 @@ impl Least {
     }
 }
 
-/// The bit rate that an MP3's first frame gives, after a tag if it begins with one.
+/// The bit rate of an MP3's music, after a tag if it begins with one: what its second frame
+/// gives. (The first can be the encoder's own note of the file, at a rate the music hasn't.)
 fn mp3_kbps(mut file: impl Read + std::io::Seek) -> Option<u32> {
     let mut head = [0u8; 10];
     file.read_exact(&mut head).ok()?;
@@ -220,15 +221,26 @@ fn mp3_kbps(mut file: impl Read + std::io::Seek) -> Option<u32> {
     let mut near = Vec::new();
     // (A tag can be followed by a few empty bytes.)
     file.take(4096).read_to_end(&mut near).ok()?;
-    near.windows(3).find_map(|frame| {
-        let (version, layer, rate) = (frame[1] >> 3 & 3, frame[1] >> 1 & 3, usize::from(frame[2] >> 4));
-        if frame[0] != 0xff || frame[1] >> 5 != 7 || version == 1 || layer != 1 || !(1..15).contains(&rate) || frame[2] >> 2 & 3 == 3 {
-            return None;
-        }
-        const FULL: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
-        const LOW: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
-        Some(if version == 3 { FULL } else { LOW }[rate - 1])
-    })
+    let first = (0..near.len()).find_map(|at| Some((at, mp3_frame(&near[at..])?)));
+    let (at, (kbps, length)) = first?;
+    Some(near.get(at + length..).and_then(mp3_frame).map_or(kbps, |(kbps, _)| kbps))
+}
+
+/// The bit rate and the length in bytes of the MP3 frame that begins here, if one does.
+fn mp3_frame(frame: &[u8]) -> Option<(u32, usize)> {
+    if frame.len() < 3 { return None; }
+    let (version, layer, rate) = (frame[1] >> 3 & 3, frame[1] >> 1 & 3, usize::from(frame[2] >> 4));
+    let hz = usize::from(frame[2] >> 2 & 3);
+    if frame[0] != 0xff || frame[1] >> 5 != 7 || version == 1 || layer != 1 || !(1..15).contains(&rate) || hz == 3 {
+        return None;
+    }
+    const FULL: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const LOW: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let kbps = if version == 3 { FULL } else { LOW }[rate - 1];
+    // (MPEG 1 has two halves to a frame; the others one, at half or a quarter of the sample rate.)
+    let hz = [44_100, 48_000, 32_000][hz] >> [2, 0, 1, 0][usize::from(version)];
+    let length = (if version == 3 { 144_000 } else { 72_000 }) * kbps / hz + u32::from(frame[2] >> 1 & 1);
+    Some((kbps, length as usize))
 }
 
 struct Plan {
@@ -620,7 +632,7 @@ mod tests {
             assert_eq!(least(&bytes, asked), 100 * wanted * 100, "{frame:x?}, no tag");
         }
         assert_eq!(least(b"nothing of the kind", 320), 100 * 320 * 100);
-        assert_eq!(least(include_bytes!("../tests/fixtures/half-second.mp3"), 320), 100 * 64 * 100);
+        assert_eq!(least(include_bytes!("../tests/fixtures/half-second.mp3"), 320), 100 * 32 * 100, "its first frame says 56, and holds no music");
         assert_eq!(Least::default().bytes(&file), 0, "a file as it is says its length itself");
         fs::remove_file(&file).unwrap();
         assert_eq!(Least { seconds: 100, kbps: 128 }.bytes(&file), 100 * 128 * 100);
