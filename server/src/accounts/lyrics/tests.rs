@@ -18,7 +18,7 @@ fn disabled_by_default_and_only_the_admin_page_can_read_status() {
     let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, &pass), 1));
     let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, &pass), 2));
     let origin = "https://fixture.example.test";
-    let service = router(Router::new(), bench.accounts.clone(), Some(Arc::from(origin)), Lyrics::disabled());
+    let service = router(Router::new(), bench.accounts.clone(), Some(Arc::from(origin)), Lyrics::disabled(), Quality::disabled());
     let send = |path: &str, who: &account::SignedIn, browser: bool| {
         let mut request = Request::post(path)
             .header("content-type", "application/json")

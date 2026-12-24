@@ -719,6 +719,7 @@ dialog .choice { border-color: #ffffff24; }
         <h2 id="lyrics-title">Lyric search</h2>
         <p class="note">Everyone signed in can find any song the reader can see.</p>
         <p id="lyrics-status" class="note" role="status"></p>
+        <p id="quality-status" class="note" role="status"></p>
         <div class="actions">
           <button id="lyrics-check" type="button">Refresh status</button>
           <button id="lyrics-rebuild" type="button" hidden>Rebuild index</button>
@@ -3105,6 +3106,23 @@ dialog .choice { border-color: #ffffff24; }
     invalid: "Aurral returned an incomplete answer.",
   };
 
+  /* The kHz and bit depth the apps show are read with the same sign-in as the lyrics. */
+  function qualityWords(quality) {
+    if (typeof quality?.state !== "string" || !Object.hasOwn(lyricStates, quality.state) ||
+        ![quality.files, quality.known, quality.waiting].every(isU64)) throw new Error();
+    const { state, files, known, waiting } = quality;
+    const own = {
+      off: "Off, as no lyric reader is configured. The apps then show no kHz or bit depth, and Apple Lossless looks like any other M4A.",
+      configuration: "Off until the lyric reader works. The apps then show no kHz or bit depth, and Apple Lossless looks like any other M4A.",
+      filling: "Reading what sound the files hold…",
+      cache: "The file they are kept in couldn’t be opened or updated. Check permissions and free space.",
+    };
+    const parts = ["Audio quality details: " + (own[state] ?? lyricStates[state])];
+    if (files) parts.push("Known for " + known + " of " + files + " files.");
+    if (waiting) parts.push(waiting + " waiting.");
+    return parts.join(" ");
+  }
+
   async function loadLyrics(current, rebuild, passive) {
     if (!current) return;
     const generation = ++lyricsRead;
@@ -3133,12 +3151,15 @@ dialog .choice { border-color: #ffffff24; }
       if (bytes) parts.push("Index size " + (Number(bytes) / 1000000).toFixed(1) + " MB.");
       if (last_list) parts.push("Last library check " + listeningTime(last_list * 1000n).toLocaleString() + ".");
       if (retry_at) parts.push("Next attempt " + listeningTime(retry_at * 1000n).toLocaleString() + ".");
+      const quality = qualityWords(result.quality);
       say(status, parts.join(" "));
+      say(byId("quality-status"), quality);
       button.hidden = state !== "current";
     } catch {
       if (session !== current || generation !== lyricsRead) return;
       say(status, rebuild ? "Couldn’t confirm the rebuild. Refresh the status to check." :
         "Couldn’t read the lyric search status. Try again.", true);
+      say(byId("quality-status"), "");
     } finally {
       if (session === current && generation === lyricsRead) byId("lyrics-check").disabled = false;
     }
@@ -3497,7 +3518,7 @@ dialog .choice { border-color: #ffffff24; }
   };
   const requestRefusals = {
     not_set_up: "Add the Aurral admin sign-in under Aurral first.",
-    unreachable: "This server couldn’t reach Aurral. Nothing was changed. Try again in a moment.",
+    unreachable: "Aurral didn’t answer. Reload the list to see how it stands, then try again.",
     no_such_row: "That request is no longer kept here. Reload the list.",
     not_now: "That request has moved on. The list shows how it is now.",
     busy: "Too much is being asked for at once. Try again in a moment.",
@@ -3912,6 +3933,7 @@ dialog .choice { border-color: #ffffff24; }
     aurralRead++;
     lyricsRead++;
     say(byId("lyrics-status"), "");
+    say(byId("quality-status"), "");
     byId("lyrics-confirm").hidden = true;
     byId("lyrics-rebuild").hidden = true;
     byId("lyrics-check").disabled = false;

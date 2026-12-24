@@ -10,6 +10,8 @@
 //!   words are the same, so one of them is read and indexed.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path, time::Duration};
 
+use axum::http::{Method, header::CONTENT_RANGE};
+use http_body_util::{BodyExt, Limited};
 use nexus_core::{ids, library::{NEVER_SINCE_MS, Stamp}, nexus::{account::MusicSalt, music::{SaltedToken, sign_in_refused}}, text::encode};
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,10 +19,11 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use zeroize::Zeroizing;
 
-use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::MusicClient};
+use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::{MusicClient, aurral::As}};
 use super::index::{MAX_BODY, MAX_SONGS};
 
 const PAGE: usize = 200;
+const LIBRARY_WITHIN: Duration = Duration::from_secs(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -76,13 +79,17 @@ async fn pace(next: &mut Instant) {
     *next = Instant::now() + Duration::from_millis(250);
 }
 
+/// How long a busy server asked to be left alone, in seconds.
+fn wait(retry: Option<&str>, now: u64) -> u64 {
+    retry.and_then(|s| s.trim().parse::<u64>().ok().or_else(|| {
+        nexus_core::time::http_date(s).map(|at| (at.max(0) as u64).saturating_sub(now))
+    })).unwrap_or(0)
+}
+
 fn read_reply(status: u16, raw: Option<&[u8]>, retry: Option<&str>, now: u64) -> Result<Value, Failure> {
     if matches!(status, 401 | 403) { return Err(Failure::Denied); }
     if status != 200 {
-        let wait = retry.and_then(|s| s.trim().parse::<u64>().ok().or_else(|| {
-            nexus_core::time::http_date(s).map(|at| (at.max(0) as u64).saturating_sub(now))
-        })).unwrap_or(0);
-        return Err(Failure::Later(wait));
+        return Err(Failure::Later(wait(retry, now)));
     }
     let mut root: Value = serde_json::from_slice(raw.ok_or(Failure::BadItem)?).map_err(|_| Failure::BadItem)?;
     let reply = root.get_mut("subsonic-response").ok_or(Failure::BadItem)?.take();
@@ -201,13 +208,63 @@ impl Reader {
         }))
     }
 
+    async fn turn(&mut self) -> Result<(), Failure> {
+        pace(&mut self.next).await;
+        if super::worker::pause((self.clock)() / 1000) > 0 { Err(Failure::Maintenance) } else { Ok(()) }
+    }
+
+    /// One of Aurral's own answers about its library.
+    pub(crate) async fn library(&mut self, path: &str, ceiling: usize) -> Result<Vec<u8>, Failure> {
+        let header = As::Person { name: &self.name, password: &self.password }.header();
+        self.turn().await?;
+        let request = self.client.catalogue(&self.internal, path, Method::GET, &header, &[], ceiling, LIBRARY_WITHIN);
+        #[cfg(test)]
+        let request = async {
+            if let Some(fake) = &mut self.fake { fake(path, "") } else { request.await }
+        };
+        match request.await.ok_or(Failure::Later(0))? {
+            (200, Some(body), _) => Ok(body),
+            (200, None, _) => Err(Failure::Oversized),
+            (401 | 403, ..) => Err(Failure::Denied),
+            (_, _, retry) => Err(Failure::Later(wait(retry.as_deref(), (self.clock)() / 1000))),
+        }
+    }
+
+    /// A piece of a song's file as it is on the disk, if the whole of it has that size.
+    pub(crate) async fn piece(&mut self, id: &str, size: u64, from: u64, count: usize) -> Result<Vec<u8>, Failure> {
+        let last = from.saturating_add(count as u64).saturating_sub(1);
+        self.turn().await?;
+        let salt = MusicSalt::from_random(*random().ok_or(Failure::Later(0))?);
+        let pair = SaltedToken::from_password(self.password.as_bytes(), salt);
+        let path = Zeroizing::new(format!("/rest/stream?v=1.16.1&c=nexus-music&format=raw&u={}&s={}&t={}&id={}",
+            encode(&self.name), pair.salt().as_str(), pair.token().expose_hex().as_str(), encode(id)));
+        let request = async {
+            let opened = self.client.open(&self.internal, &path, None, Some(&format!("bytes={from}-{last}")), LIBRARY_WITHIN).await?;
+            let range = opened.headers.get(CONTENT_RANGE).and_then(|range| range.to_str().ok()).map(str::to_owned);
+            // Of a whole file nothing is read: it was a piece that was asked for.
+            if opened.status != 206 { return Some((opened.status, None, range)); }
+            let body = tokio::time::timeout(LIBRARY_WITHIN, Limited::new(opened.body, count).collect()).await.ok()?.ok()?;
+            Some((206, Some(body.to_bytes().to_vec()), range))
+        };
+        #[cfg(test)]
+        let request = async {
+            if let Some(fake) = &mut self.fake { fake("/rest/stream", &format!("{id} {from}-{last}")) } else { request.await }
+        };
+        match request.await.ok_or(Failure::Later(0))? {
+            (206, Some(body), Some(range)) if range == format!("bytes {from}-{last}/{size}") && body.len() == count => Ok(body),
+            // The file is not the one that was listed any more, or is not there at all.
+            (200 | 206 | 404 | 416, ..) => Err(Failure::BadItem),
+            (401 | 403, ..) => Err(Failure::Denied),
+            _ => Err(Failure::Later(0)),
+        }
+    }
+
     async fn ask(&mut self, path: &str, extra: &str, ceiling: usize) -> Result<Value, Failure> {
         let salt = MusicSalt::from_random(*random().ok_or(Failure::Later(0))?);
         let pair = SaltedToken::from_password(self.password.as_bytes(), salt);
         let form = Zeroizing::new(format!("v=1.16.1&c=nexus-music&f=json&u={}&s={}&t={}{}",
             encode(&self.name), pair.salt().as_str(), pair.token().expose_hex().as_str(), extra));
-        pace(&mut self.next).await;
-        if super::worker::pause((self.clock)() / 1000) > 0 { return Err(Failure::Maintenance); }
+        self.turn().await?;
         let request = self.client.lyric_read(&self.internal, path, form.as_bytes(), ceiling);
         #[cfg(test)]
         let request = async {
@@ -273,4 +330,4 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

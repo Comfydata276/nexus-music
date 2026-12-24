@@ -1,11 +1,11 @@
 //! A disposable, private SQLite file. Never attach it to the account database.
 //! Only the worker writes. Each read sees one complete snapshot of text and postings.
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path};
 
 use nexus_core::nexus::lyrics;
 use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params};
 
-use crate::store::{data, private};
+use crate::store::cache;
 use nexus_core::library::Stamp;
 
 /// (0.x called its own `lyrics-index.db`.)
@@ -18,11 +18,7 @@ pub const MAX_SONGS: usize = 100_000;
 
 pub struct Index(Connection);
 
-pub fn bytes(dir: &Path) -> u64 {
-    ["", "-wal", "-shm"].iter()
-        .filter_map(|suffix| fs::symlink_metadata(dir.join(format!("{FILE}{suffix}"))).ok())
-        .filter(|m| m.is_file()).map(|m| m.len()).fold(0, u64::saturating_add)
-}
+pub fn bytes(dir: &Path) -> u64 { cache::bytes(dir, FILE) }
 
 #[derive(Default, Clone, serde::Serialize)]
 pub struct Counts {
@@ -49,19 +45,12 @@ fn number(row: &rusqlite::Row<'_>, column: usize) -> Result<u64> {
     u64::try_from(value).map_err(|_| Error::IntegralValueOutOfRange(column, value))
 }
 
-fn connection(dir: &Path, flags: OpenFlags) -> Result<Connection> {
-    let db = data::connect(&dir.join(FILE), flags)?;
-    db.busy_timeout(Duration::from_millis(20))?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA cache_size=-8192;")?;
-    Ok(db)
-}
-
 fn compatible(db: &Connection) -> Result<bool> {
     db.query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? == VERSION))
 }
 
 pub fn reader(dir: &Path, source: &str) -> Result<Connection> {
-    let db = connection(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = cache::connection(dir, FILE, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.execute_batch("BEGIN")?;
     if !compatible(&db)? || !db.query_row("SELECT source=?1 FROM library", [source], |r| r.get::<_, bool>(0))? {
         return Err(Error::InvalidQuery);
@@ -71,26 +60,10 @@ pub fn reader(dir: &Path, source: &str) -> Result<Connection> {
 
 impl Index {
     pub fn open(dir: &Path, source: &str) -> Result<Self> {
-        let path = dir.join(FILE);
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let file = dir.join(format!("{FILE}{suffix}"));
-            match fs::symlink_metadata(&file) {
-                Ok(meta) if meta.is_file() => private::file(&file).map_err(|_| Error::InvalidPath(file))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                _ => return Err(Error::InvalidPath(file)),
-            }
-        }
-        if !path.exists() { private::create(&path).map_err(|_| Error::InvalidPath(path.clone()))?; }
-        let mut db = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let mark: i64 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        if mark != MARK && (mark != 0 || db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0))? != 0) {
-            return Err(Error::InvalidQuery);
-        }
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-            PRAGMA max_page_count=32768; PRAGMA journal_size_limit=8388608;")?;
+        let (mut db, ours) = cache::open(dir, FILE, MARK)?;
         let tx = db.transaction()?;
-        if mark == 0 || !compatible(&tx)? {
-            if mark == MARK {
+        if !ours || !compatible(&tx)? {
+            if ours {
                 // Only our own cache. If any step fails, keep the previous file intact.
                 tx.execute_batch("DROP TABLE matches; DROP TABLE songs; DROP TABLE library;")?;
             }

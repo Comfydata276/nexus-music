@@ -7,7 +7,7 @@ use nexus_core::nexus::{
     account::{self, NotSignedIn, Refusal, RequestHead}, admin, kept::{Access, Fingerprint, SessionKind}, lyrics, wire,
 };
 
-use crate::{events, head::Route, lyrics::Lyrics};
+use crate::{events, head::Route, lyrics::Lyrics, quality::Quality};
 use super::{routes::bearer, session::{Accounts, Answer}};
 
 const STATUS: &str = "/nexus/api/admin/lyrics";
@@ -24,17 +24,19 @@ struct Calls {
     accounts: Arc<Accounts>,
     origin: Option<Arc<str>>,
     service: Lyrics,
+    /// Its status is on the same page: both are read with the one login.
+    quality: Quality,
 }
 
-pub(crate) fn router(base: Router, accounts: Arc<Accounts>, origin: Option<Arc<str>>, service: Lyrics) -> Router {
+pub(crate) fn router(base: Router, accounts: Arc<Accounts>, origin: Option<Arc<str>>, service: Lyrics, quality: Quality) -> Router {
     base.merge(Router::new()
         .route(lyrics::PATH, post(search))
         .route(STATUS, post(|State(calls), headers, body| manage(calls, headers, body, false)))
         .route(REBUILD, post(|State(calls), headers, body| manage(calls, headers, body, true)))
-        .with_state(Calls { accounts, origin, service }))
+        .with_state(Calls { accounts, origin, service, quality }))
 }
 
-async fn authorize(accounts: &Accounts, head: &RequestHead, hash: &Fingerprint) -> Result<(u64, u64), Refusal> {
+pub(super) async fn authorize(accounts: &Accounts, head: &RequestHead, hash: &Fingerprint) -> Result<(u64, u64), Refusal> {
     accounts.live(head, hash)?;
     let head = RequestHead { restore: head.restore, speaks: head.speaks };
     let hash = hash.clone();
@@ -86,18 +88,20 @@ async fn manage(calls: Calls, headers: HeaderMap, body: Bytes, rebuild: bool) ->
         let head = admin::read::<admin::GetMusicAdmin>(&body).map_err(|_| Problem::Malformed)?.head;
         calls.accounts.admin_live(&head.speaks, head.restore, &hash)?;
         let clock = calls.accounts.clock.clone();
-        let service = calls.service;
+        let (service, quality) = (calls.service, calls.quality);
         calls.accounts.desk.ask(move |keeper| {
             super::listening::authorize(keeper, &head, &hash, clock(), passive)?;
             // Ephemeral worker notification only. This cannot change an
             // account, setting or credential or bypass the worker's pacing.
             if rebuild && !service.rebuild() { return Err(super::music::busy()); }
-            Ok(service.status())
+            Ok((service.status(), quality.status()))
         }).await.map_err(|_| super::music::busy())?
     }.await;
     match result {
-        Ok(status) => {
-            let json = serde_json::json!({ "done": status });
+        Ok((lyrics, quality)) => {
+            #[derive(serde::Serialize)]
+            struct Both<L, Q> { #[serde(flatten)] lyrics: L, quality: Q }
+            let json = serde_json::json!({ "done": Both { lyrics, quality } });
             Response::builder().header("content-type", "application/json")
                 .body(Body::from(json.to_string())).expect("fixed content type")
         }

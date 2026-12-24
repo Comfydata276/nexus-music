@@ -1,0 +1,331 @@
+{
+ "about": "Aurral 3.5.2 about the same made-up songs: its own list, and the ids its Subsonic answers give them.",
+ "library": {
+  "page": 1,
+  "pageSize": 3,
+  "total": 198,
+  "hasMore": true,
+  "kind": "tracks",
+  "tracks": [
+   {
+    "id": 135,
+    "identityKey": "recording:b546d2e3-a4cc-4e8f-a2fc-7cbaa94490ae",
+    "mbid": "b546d2e3-a4cc-4e8f-a2fc-7cbaa94490ae",
+    "title": "50% & Rising + More; Less=None",
+    "artistName": "Q/A: \"Quibble\" & <Angles>?",
+    "artistMbid": "c702cce3-8504-4cfb-a6db-32cfb452bd7c",
+    "artistMbids": [
+     "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+    ],
+    "createdAt": 1798077864040,
+    "metadata": {
+     "durationMs": 42000,
+     "genres": [
+      "Experimental"
+     ],
+     "tags": {
+      "title": "50% & Rising + More; Less=None",
+      "artist": "Q/A: \"Quibble\" & <Angles>?",
+      "albumArtist": "Q/A: \"Quibble\" & <Angles>?",
+      "album": "...And/Or \\ 100% #1 [Deluxe?]",
+      "trackNumber": 4,
+      "discNumber": 1,
+      "date": "2020-12-31",
+      "year": 2020,
+      "mbRecordingId": "b546d2e3-a4cc-4e8f-a2fc-7cbaa94490ae",
+      "mbReleaseTrackId": "b99746ce-5845-4357-a30f-4e4ff7693d20",
+      "mbReleaseId": "44124b57-310d-4fd0-a1d6-db972cb6e233",
+      "mbReleaseGroupId": "5f008d5c-60bc-4d14-ae65-618a020900d5",
+      "mbArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "mbAlbumArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "replayGainTrackGain": {
+       "dB": -3.9,
+       "ratio": 0.40738027780411273
+      },
+      "replayGainTrackPeak": {
+       "dB": -2.4499994720228266,
+       "ratio": 0.568853
+      },
+      "replayGainAlbumGain": {
+       "dB": -2.82,
+       "ratio": 0.5223961889991198
+      },
+      "replayGainAlbumPeak": {
+       "dB": -2.4499994720228266,
+       "ratio": 0.568853
+      }
+     }
+    },
+    "monitored": false,
+    "albums": [
+     {
+      "albumId": 148,
+      "discNumber": 1,
+      "trackNumber": 4,
+      "monitored": false
+     }
+    ],
+    "files": [
+     {
+      "id": 135,
+      "albumId": 148,
+      "source": "readonly",
+      "format": "flac",
+      "size": 765848,
+      "mtimeMs": 1798077601190.613,
+      "durationMs": 42000,
+      "quality": {
+       "format": "FLAC",
+       "bitrate": 143722,
+       "sampleRate": 44100,
+       "bitsPerSample": 16
+      },
+      "available": true,
+      "createdAt": 1798077864040
+     }
+    ],
+    "sources": [
+     "readonly"
+    ],
+    "available": true,
+    "managed": true,
+    "monitorMode": null,
+    "source": "readonly",
+    "libraryArtistId": 125,
+    "userFavorite": false
+   },
+   {
+    "id": 134,
+    "identityKey": "recording:1602f69f-5c94-439f-a4e1-541e06c144a2",
+    "mbid": "1602f69f-5c94-439f-a4e1-541e06c144a2",
+    "title": "<script>alert(1)</script>",
+    "artistName": "Q/A: \"Quibble\" & <Angles>?",
+    "artistMbid": "c702cce3-8504-4cfb-a6db-32cfb452bd7c",
+    "artistMbids": [
+     "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+    ],
+    "createdAt": 1798077864040,
+    "metadata": {
+     "durationMs": 70000,
+     "genres": [
+      "Experimental"
+     ],
+     "tags": {
+      "title": "<script>alert(1)</script>",
+      "artist": "Q/A: \"Quibble\" & <Angles>?",
+      "albumArtist": "Q/A: \"Quibble\" & <Angles>?",
+      "album": "...And/Or \\ 100% #1 [Deluxe?]",
+      "trackNumber": 3,
+      "discNumber": 1,
+      "date": "2020-12-31",
+      "year": 2020,
+      "mbRecordingId": "1602f69f-5c94-439f-a4e1-541e06c144a2",
+      "mbReleaseTrackId": "8e2eb080-4646-4c70-a435-f2f3b2668a91",
+      "mbReleaseId": "44124b57-310d-4fd0-a1d6-db972cb6e233",
+      "mbReleaseGroupId": "5f008d5c-60bc-4d14-ae65-618a020900d5",
+      "mbArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "mbAlbumArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "replayGainTrackGain": {
+       "dB": -3.3,
+       "ratio": 0.46773514128719823
+      },
+      "replayGainTrackPeak": {
+       "dB": -2.7500036340704597,
+       "ratio": 0.530884
+      },
+      "replayGainAlbumGain": {
+       "dB": -2.82,
+       "ratio": 0.5223961889991198
+      },
+      "replayGainAlbumPeak": {
+       "dB": -2.4499994720228266,
+       "ratio": 0.568853
+      }
+     }
+    },
+    "monitored": false,
+    "albums": [
+     {
+      "albumId": 148,
+      "discNumber": 1,
+      "trackNumber": 3,
+      "monitored": false
+     }
+    ],
+    "files": [
+     {
+      "id": 134,
+      "albumId": 148,
+      "source": "readonly",
+      "format": "flac",
+      "size": 1256039,
+      "mtimeMs": 1798077600536.5786,
+      "durationMs": 70000,
+      "quality": {
+       "format": "FLAC",
+       "bitrate": 142256,
+       "sampleRate": 44100,
+       "bitsPerSample": 16
+      },
+      "available": true,
+      "createdAt": 1798077864040
+     }
+    ],
+    "sources": [
+     "readonly"
+    ],
+    "available": true,
+    "managed": true,
+    "monitorMode": null,
+    "source": "readonly",
+    "libraryArtistId": 125,
+    "userFavorite": false
+   },
+   {
+    "id": 132,
+    "identityKey": "recording:b809e918-722b-466a-a139-d48e347c0c4e",
+    "mbid": "b809e918-722b-466a-a139-d48e347c0c4e",
+    "title": "A/B/C",
+    "artistName": "Q/A: \"Quibble\" & <Angles>?",
+    "artistMbid": "c702cce3-8504-4cfb-a6db-32cfb452bd7c",
+    "artistMbids": [
+     "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+    ],
+    "createdAt": 1798077864039,
+    "metadata": {
+     "durationMs": 69000,
+     "genres": [
+      "Experimental"
+     ],
+     "tags": {
+      "title": "A/B/C",
+      "artist": "Q/A: \"Quibble\" & <Angles>?",
+      "albumArtist": "Q/A: \"Quibble\" & <Angles>?",
+      "album": "...And/Or \\ 100% #1 [Deluxe?]",
+      "trackNumber": 1,
+      "discNumber": 1,
+      "date": "2020-12-31",
+      "year": 2020,
+      "mbRecordingId": "b809e918-722b-466a-a139-d48e347c0c4e",
+      "mbReleaseTrackId": "45d76c57-c7bf-4b82-a790-92408529cb25",
+      "mbReleaseId": "44124b57-310d-4fd0-a1d6-db972cb6e233",
+      "mbReleaseGroupId": "5f008d5c-60bc-4d14-ae65-618a020900d5",
+      "mbArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "mbAlbumArtistId": [
+       "c702cce3-8504-4cfb-a6db-32cfb452bd7c"
+      ],
+      "replayGainTrackGain": {
+       "dB": -1.8,
+       "ratio": 0.660693448007596
+      },
+      "replayGainTrackPeak": {
+       "dB": -3.4999960346314833,
+       "ratio": 0.446684
+      },
+      "replayGainAlbumGain": {
+       "dB": -2.82,
+       "ratio": 0.5223961889991198
+      },
+      "replayGainAlbumPeak": {
+       "dB": -2.4499994720228266,
+       "ratio": 0.568853
+      }
+     }
+    },
+    "monitored": false,
+    "albums": [
+     {
+      "albumId": 148,
+      "discNumber": 1,
+      "trackNumber": 1,
+      "monitored": false
+     }
+    ],
+    "files": [
+     {
+      "id": 132,
+      "albumId": 148,
+      "source": "readonly",
+      "format": "flac",
+      "size": 1170697,
+      "mtimeMs": 1798077599549.5264,
+      "durationMs": 69000,
+      "quality": {
+       "format": "FLAC",
+       "bitrate": 134425,
+       "sampleRate": 44100,
+       "bitsPerSample": 16
+      },
+      "available": true,
+      "createdAt": 1798077864039
+     }
+    ],
+    "sources": [
+     "readonly"
+    ],
+    "available": true,
+    "managed": true,
+    "monitorMode": null,
+    "source": "readonly",
+    "libraryArtistId": 125,
+    "userFavorite": false
+   }
+  ]
+ },
+ "subsonic": [
+  {
+   "id": "song:recording:b546d2e3-a4cc-4e8f-a2fc-7cbaa94490ae",
+   "size": 765848,
+   "suffix": "flac",
+   "bitRate": 144
+  },
+  {
+   "id": "song:recording:1602f69f-5c94-439f-a4e1-541e06c144a2",
+   "size": 1256039,
+   "suffix": "flac",
+   "bitRate": 142
+  },
+  {
+   "id": "song:recording:b809e918-722b-466a-a139-d48e347c0c4e",
+   "size": 1170697,
+   "suffix": "flac",
+   "bitRate": 134
+  }
+ ],
+ "keys": [
+  [
+   "name:track:name album name artist the extraordinarily long winded municipal brass ensemble of lower winterbottom on the marsh selections from the winterbottom songbook volume the first:1:3:ending or is it",
+   "song:name:track:name%20album%20name%20artist%20the%20extraordinarily%20long%20winded%20municipal%20brass%20ensemble%20of%20lower%20winterbottom%20on%20the%20marsh%20selections%20from%20the%20winterbottom%20songbook%20volume%20the%20first:1:3:ending%20or%20is%20it"
+  ],
+  [
+   "name:track:name album name artist the extraordinarily long winded municipal brass ensemble of lower winterbottom on the marsh selections from the winterbottom songbook volume the first:1:1:an unreasonably long song title that was written down in full by a clerk who had never once been told to stop including the weather the tide tables the price of turnips and every lamp post between the station and the sea extended municipal version",
+   "song:name:track:name%20album%20name%20artist%20the%20extraordinarily%20long%20winded%20municipal%20brass%20ensemble%20of%20lower%20winterbottom%20on%20the%20marsh%20selections%20from%20the%20winterbottom%20songbook%20volume%20the%20first:1:1:an%20unreasonably%20long%20song%20title%20that%20was%20written%20down%20in%20full%20by%20a%20clerk%20who%20had%20never%20once%20been%20told%20to%20stop%20including%20the%20weather%20the%20tide%20tables%20the%20price%20of%20turnips%20and%20every%20lamp%20post%20between%20the%20station%20and%20the%20sea%20extended%20municipal%20version"
+  ],
+  [
+   "name:track:name album name artist the extraordinarily long winded municipal brass ensemble of lower winterbottom on the marsh selections from the winterbottom songbook volume the first:1:2:fanfare",
+   "song:name:track:name%20album%20name%20artist%20the%20extraordinarily%20long%20winded%20municipal%20brass%20ensemble%20of%20lower%20winterbottom%20on%20the%20marsh%20selections%20from%20the%20winterbottom%20songbook%20volume%20the%20first:1:2:fanfare"
+  ],
+  [
+   "name:track:name album name artist cellar door radio club live at the boiler room door:1:3:borrowed ferry",
+   "song:name:track:name%20album%20name%20artist%20cellar%20door%20radio%20club%20live%20at%20the%20boiler%20room%20door:1:3:borrowed%20ferry"
+  ],
+  [
+   "name:track:name album name artist cellar door radio club live at the boiler room door:1:5:velvet causeway",
+   "song:name:track:name%20album%20name%20artist%20cellar%20door%20radio%20club%20live%20at%20the%20boiler%20room%20door:1:5:velvet%20causeway"
+  ],
+  [
+   "name:track:name album name artist cellar door radio club live at the boiler room door:1:7:drowsy viaduct",
+   "song:name:track:name%20album%20name%20artist%20cellar%20door%20radio%20club%20live%20at%20the%20boiler%20room%20door:1:7:drowsy%20viaduct"
+  ]
+ ]
+}

@@ -22,6 +22,7 @@ pub mod lyrics;
 pub mod music;
 pub mod probe;
 pub mod proxy;
+pub mod quality;
 mod queue;
 pub mod record;
 pub mod serve;

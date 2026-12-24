@@ -223,10 +223,11 @@ impl hyper::body::Body for Flowing {
 impl MusicClient {
     /// One `GET`, of which the answer's head is read: no redirect is followed, and the body is
     /// for whoever asked to read or to drop.
-    pub(crate) async fn open(&self, address: &str, path: &str, authorization: &str, range: Option<&str>, within: Duration) -> Option<Opened> {
+    pub(crate) async fn open(&self, address: &str, path: &str, authorization: Option<&str>, range: Option<&str>, within: Duration) -> Option<Opened> {
         let place = Place::of(address)?;
         let mut request = Request::builder().method(Method::GET).uri(format!("{}{path}", place.base))
-            .header(HOST, &place.authority).header(AUTHORIZATION, authorization).header(CONNECTION, "close");
+            .header(HOST, &place.authority).header(CONNECTION, "close");
+        if let Some(authorization) = authorization { request = request.header(AUTHORIZATION, authorization); }
         if let Some(range) = range { request = request.header(RANGE, range); }
         let request = request.body(Full::new(Bytes::new())).ok()?;
         tokio::time::timeout(within, async {

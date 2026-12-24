@@ -897,7 +897,7 @@ test("a request is cancelled or tried again where it stands", async () => {
   page.press("request-history-list", "Cancel it");
   await settle();
   assert.deepEqual(JSON.parse(calls[2]).call, { take_back: 31 });
-  assert.match(page.from("request-history-error").textContent, /couldn’t reach Aurral\. Nothing was changed/);
+  assert.match(page.from("request-history-error").textContent, /Aurral didn’t answer\. Reload the list/);
   assert.equal(list.children.length, 1);
   page.press("request-history-list", "Cancel it");
   await settle();
@@ -2686,6 +2686,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   const mock = adminStandIn();
   let state = "current";
   let rebuilds = 0;
+  let quality = { state: "filling", files: 510, known: 500, waiting: 8 };
   const page = loadPage((path, options) => {
     if (!path.startsWith("/nexus/api/admin/lyrics")) return mock.fetch(path, options);
     assert.equal(options.headers["X-Nexus-Admin"], "1");
@@ -2698,7 +2699,7 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
       assert.equal(options.headers["X-Nexus-Passive"], "1");
     }
     return doneListening({ state, last_list: 0, retry_at: 0, bytes: 31100000,
-      counts: { total: 500, indexed: 480, missing: 19, skipped: 1, pending: 0 } });
+      counts: { total: 500, indexed: 480, missing: 19, skipped: 1, pending: 0 }, quality });
   });
   await page.signIn("owner@example.test", adminPassword);
   await settle();
@@ -2706,6 +2707,8 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   await settle();
   assert.match(page.from("lyrics-status").textContent, /480 of 500/);
   assert.match(page.from("lyrics-status").textContent, /31.1 MB/);
+  assert.equal(page.from("quality-status").textContent,
+    "Audio quality details: Reading what sound the files hold… Known for 500 of 510 files. 8 waiting.");
   page.click("lyrics-rebuild");
   assert.equal(page.from("lyrics-confirm").hidden, false);
   page.click("lyrics-cancel");
@@ -2728,9 +2731,13 @@ test("lyric status is passive, a cancelled rebuild does nothing and a confirmed 
   }
   assert.match(html, /Everyone signed in can find any song the reader can see/);
   state = "off";
+  quality = { state: "off", files: 0, known: 0, waiting: 0 };
   await page.click("lyrics-check");
   assert.match(page.from("lyrics-status").textContent, /off/i);
+  assert.equal(page.from("quality-status").textContent,
+    "Audio quality details: Off, as no lyric reader is configured. The apps then show no kHz or bit depth, and Apple Lossless looks like any other M4A.");
   assert.equal(page.from("lyrics-rebuild").hidden, true);
   await page.click("signout");
   assert.equal(page.from("lyrics-status").textContent, "");
+  assert.equal(page.from("quality-status").textContent, "");
 });

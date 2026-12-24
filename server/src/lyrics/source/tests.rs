@@ -101,10 +101,10 @@ fn reader_secret_must_be_a_private_read_only_file() {
     fs::remove_file(file).unwrap();
 }
 
-pub(super) type Transport = Box<dyn FnMut(&str, &str) -> crate::music::Detailed + Send + Sync>;
+pub(crate) type Transport = Box<dyn FnMut(&str, &str) -> crate::music::Detailed + Send + Sync>;
 
 impl Reader {
-    pub(in crate::lyrics) fn fake(clock: Clock, transport: Transport) -> Self {
+    pub(crate) fn fake(clock: Clock, transport: Transport) -> Self {
         Self {
             fake: Some(transport),
             client: MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()),

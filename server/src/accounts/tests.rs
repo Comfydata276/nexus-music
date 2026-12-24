@@ -814,7 +814,7 @@ mod passive_reads {
 #[test]
 fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     use axum::{Router, body::Body, http::Request};
-    use nexus_core::nexus::{lyrics, wire};
+    use nexus_core::nexus::{lyrics, quality, wire};
     use tower::ServiceExt;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -850,18 +850,28 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     upstream.abort();
     let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[1].code, PASSWORD), 3));
     let (index, _guard) = crate::lyrics::tests::prepared();
-    let service = super::lyrics::router(Router::new(), bench.accounts.clone(), None, index);
-    let ask = |words: &str| {
-        let body = serde_json::json!({"head":bench::head(app.restore),"words":words});
-        let request = Request::post(lyrics::PATH).header("authorization", app.session.authorization().as_str())
+    let (sound, _sound) = crate::quality::tests::prepared();
+    let service = super::lyrics::router(Router::new(), bench.accounts.clone(), None, index, sound.clone());
+    let service = super::quality::router(service, bench.accounts.clone(), sound);
+    let send = |path: &str, more: serde_json::Value| {
+        let mut body = serde_json::json!({"head":bench::head(app.restore)});
+        body.as_object_mut().unwrap().append(&mut more.as_object().unwrap().clone());
+        let request = Request::post(path).header("authorization", app.session.authorization().as_str())
             .body(Body::from(body.to_string())).unwrap();
         bench.runtime.block_on(async {
             let reply = service.clone().oneshot(request).await.unwrap();
             let status = reply.status().as_u16();
-            let bytes = axum::body::to_bytes(reply.into_body(), lyrics::ANSWER_BYTES).await.unwrap();
+            let bytes = axum::body::to_bytes(reply.into_body(), quality::ANSWER_BYTES).await.unwrap();
             (status, bytes)
         })
     };
+    let ask = |words: &str| send(lyrics::PATH, serde_json::json!({"words":words}));
+    let sound = |list: Option<&str>, after: u64| send(quality::PATH, serde_json::json!({"list":list,"after":after}));
+    let all = wire::read::<quality::Answer>(&sound(None, 0).1).unwrap();
+    assert_eq!((all.songs.len(), all.kinds[0].hz, all.more), (1, Some(96_000), false));
+    let news = wire::read::<quality::Answer>(&sound(Some(&all.list), all.upto).1).unwrap();
+    assert_eq!((news.songs.len(), news.list, news.upto), (0, all.list, all.upto));
+    assert_ne!(sound(Some("not a list"), 0).0, 200);
     let (status, body) = ask("copper kties skim");
     assert_eq!(status, 200);
     let answer = wire::read::<lyrics::Answer>(&body).unwrap();

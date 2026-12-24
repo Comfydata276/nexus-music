@@ -1,8 +1,8 @@
 //! Optional lyric search over a separate, rebuildable library cache.
-mod index;
+pub(crate) mod index;
 mod search;
-mod source;
-mod worker;
+pub(crate) mod source;
+pub(crate) mod worker;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -12,7 +12,8 @@ use tokio::sync::Semaphore;
 use nexus_core::nexus::lyrics::{self, Answer};
 use crate::accounts::session::Accounts;
 
-const READER_FILE: &str = "/run/secrets/nexus-lyrics-reader";
+/// The login that reads for this server: an ordinary Aurral user, no admin.
+pub(crate) const READER_FILE: &str = "/run/secrets/nexus-lyrics-reader";
 
 #[derive(Clone)]
 pub struct Lyrics {

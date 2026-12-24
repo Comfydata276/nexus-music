@@ -12,12 +12,12 @@ use tokio::sync::Notify;
 use crate::accounts::session::Clock;
 use super::{index::{Counts, Index}, source::{Failure, Reader}};
 
-const DAY: u64 = 86400;
+pub(crate) const DAY: u64 = 86400;
 const BRISBANE: u64 = 10 * 3600;
 const PAUSE: u64 = 2 * 3600;
 const MISSING: u64 = 5 * 3600 + 15 * 60;
 const RECENT: u64 = MISSING + 4 * 3600;
-const POLL: u64 = 300;
+pub(crate) const POLL: u64 = 300;
 
 #[derive(Clone, Serialize)]
 pub struct Status {
@@ -96,7 +96,7 @@ pub fn pause(now: u64) -> u64 {
 
 // A poll can straddle a daily boundary. Wake to check local work then,
 // keeping the next upstream scan on its original five-minute schedule.
-fn idle_seconds(now: u64, check: u64) -> u64 {
+pub(crate) fn idle_seconds(now: u64, check: u64) -> u64 {
     let local = (now + BRISBANE) % DAY;
     let poll = check.saturating_sub(now);
     [PAUSE, MISSING, RECENT].into_iter().find(|&at| at > local)
@@ -118,12 +118,32 @@ fn missing_due(now: u64, added: u64) -> u64 {
 /// Whether the library is to be listed again: never listed, a clock that went back, or another
 /// library than was listed. A library that only moved its time has its list read again, and no
 /// lyric is asked for again because of it.
-fn list_again(listed: Stamp, checked: u64, shelf: Stamp, now: u64) -> bool {
+pub(crate) fn list_again(listed: Stamp, checked: u64, shelf: Stamp, now: u64) -> bool {
     checked == 0 || checked > now || listed.look_index(shelf, false) == Look::Fetch
 }
 
-fn delay(failures: u32, requested: u64) -> u64 {
+pub(crate) fn delay(failures: u32, requested: u64) -> u64 {
     (30u64 << failures.min(5)).min(900).max(requested)
+}
+
+/// What a worker says of itself after that, and for how long it leaves Aurral alone.
+pub(crate) fn rest(error: &Failure, now: u64, failures: &mut u32) -> (&'static str, u64) {
+    let mut longer = |after| {
+        let seconds = delay(*failures, after);
+        *failures = failures.saturating_add(1);
+        seconds
+    };
+    match error {
+        Failure::Maintenance => ("paused", pause(now)),
+        Failure::Oversized => ("oversized", 900),
+        Failure::Scanning => ("scanning", 30),
+        Failure::Denied => ("denied", 900),
+        Failure::Damaged => ("damaged", 0),
+        Failure::Cache => ("cache", 300),
+        Failure::Later(after) => ("waiting", longer(*after)),
+        Failure::Mismatch => ("mismatch", longer(0)),
+        Failure::BadItem => ("invalid", 300),
+    }
 }
 
 pub struct Worker {
@@ -146,35 +166,16 @@ impl Worker {
     pub async fn run(mut self) {
         let mut failures = 0;
         loop {
-            let result = self.fill(&mut failures).await;
-            let (state, seconds) = match result {
-                Err(Failure::Maintenance) => ("paused", pause(self.now())),
-                Err(Failure::Oversized) => ("oversized", 900),
-                Err(Failure::Scanning) => ("scanning", 30),
-                Err(Failure::Denied) => {
-                    self.shared.ready.store(false, Ordering::Release);
-                    ("denied", 900)
-                }
-                Err(Failure::Damaged) => {
+            let Err(error) = self.fill(&mut failures).await else { return; };
+            match error {
+                Failure::Damaged => {
                     self.shared.damage();
                     return;
                 }
-                Err(Failure::Cache) => {
-                    self.shared.ready.store(false, Ordering::Release);
-                    ("cache", 300)
-                }
-                Err(error @ (Failure::Later(_) | Failure::Mismatch)) => {
-                    let (state, after) = match error {
-                        Failure::Later(after) => ("waiting", after),
-                        _ => ("mismatch", 0),
-                    };
-                    let seconds = delay(failures, after);
-                    failures = failures.saturating_add(1);
-                    (state, seconds)
-                }
-                Err(Failure::BadItem) => ("invalid", 300),
-                Ok(()) => return,
-            };
+                Failure::Denied | Failure::Cache => self.shared.ready.store(false, Ordering::Release),
+                _ => {}
+            }
+            let (state, seconds) = rest(&error, self.now(), &mut failures);
             let retry = self.now().saturating_add(seconds);
             self.shared.report(state, retry);
             // No rebuild or notification can bypass a Retry-After.

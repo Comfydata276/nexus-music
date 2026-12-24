@@ -69,7 +69,7 @@ The service shares an index across listeners. It cannot enforce different librar
 for different people.
 
 Use a dedicated non-admin Aurral account limited to the shared library. Nexus only
-reads its own user record, scan status, song list and lyrics. A non-admin login can still
+reads its own user record, scan status, song lists, lyrics and the headers of M4A files. A non-admin login can still
 make personal changes in Aurral, so keep the credential private. The separate Aurral
 admin sign-in on the page has no part in indexing.
 
@@ -89,6 +89,17 @@ and checks for library changes about every five minutes. It pauses from 02:00 to
 Brisbane time. It checks missing lyrics after 05:15 and recent misses again after 09:15.
 A newly added sidecar may first need Aurral's normal scan. A changed file can be picked
 up without a change to the song itself, so the worker revisits existing lyrics over 60 days.
+
+**The same login also reads what sound each file holds**, for the apps' format line and song
+details: kHz, bit depth, and whether an M4A is Apple Lossless. Without it the apps show none of
+those. Nexus takes them from Aurral's own list of its songs. For M4A files, where that list is
+not reliable, it reads the first few kilobytes of the file through Aurral, once for each file.
+FLAC and MP3 are done within a minute or two; M4A at about two a second. New songs follow
+within about five minutes, and once a day the whole list is read again. The facts are in
+`song-quality.db` beside `nexus.db`. It can be left out of backups. A damaged one is set aside
+as `song-quality.db.damaged` and made again without anybody's help. The page shows progress
+under the lyric search. Apps ask with `POST /nexus/api/song-quality` where `hello` has
+`song_quality`.
 
 Exclude `lyric-search.db` and its SQLite companions from backups. They live beside
 `nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files

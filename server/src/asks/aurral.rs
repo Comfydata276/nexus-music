@@ -157,7 +157,7 @@ impl Aurral<'_> {
 
     /// The head of an answer, with its body still to come.
     async fn open(&self, who: Who<'_>, path: &str, range: Option<&str>, within: Duration) -> Result<Opened, Trouble> {
-        let opened = self.client.open(self.address, path, &self.header(who)?, range, within).await.ok_or(Trouble::Unreachable)?;
+        let opened = self.client.open(self.address, path, Some(&self.header(who)?), range, within).await.ok_or(Trouble::Unreachable)?;
         match opened.status {
             401 => Err(Trouble::Login),
             429 => Err(Trouble::TooMany(None)),
