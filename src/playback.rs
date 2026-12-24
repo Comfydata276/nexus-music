@@ -3260,13 +3260,7 @@ impl Controller {
         // The server is asked all the same: for a first look, or in case they've changed.
         let id = song.id.clone();
         self.request(
-            move |client| {
-                let found = client.lyrics(&id)?;
-                if let Some(dir) = &dir {
-                    crate::lyrics::keep(dir, &id, &found);
-                }
-                Ok(found)
-            },
+            move |client| crate::lyrics::ask(client, dir.as_deref(), &id),
             move |ctl, result| {
                 if ctl.lyrics.borrow().song_id != song.id {
                     return;
@@ -3276,13 +3270,6 @@ impl Controller {
                     Ok(found) => {
                         if had.as_ref() != Some(&found) {
                             ctl.show_lyrics(found);
-                        }
-                    }
-                    // It was asked, and no longer knows the song (one a flow had last week): it has none.
-                    // What's kept stays all the same.
-                    Err(crate::subsonic::ApiError::Server { code: 70, .. }) => {
-                        if had.is_none() {
-                            ctl.show_lyrics(None);
                         }
                     }
                     // The server couldn't be asked: what's kept stays. With nothing kept that is
@@ -3332,9 +3319,7 @@ impl Controller {
                 if crate::lyrics::kept(&dir, &id).is_some_and(|kept| kept.lyrics.is_some() && kept.age < FRESH) {
                     continue;
                 }
-                if let Ok(found) = client.lyrics(&id) {
-                    crate::lyrics::keep(&dir, &id, &found);
-                }
+                let _ = crate::lyrics::ask(&client, Some(&dir), &id);
             }
         });
     }
