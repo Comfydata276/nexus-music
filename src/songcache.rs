@@ -22,6 +22,9 @@ const ARRIVING: [&str; 2] = ["fetch", "adopt"];
 #[derive(Clone)]
 pub struct SongCache {
     dir: PathBuf,
+    /// The person chose this folder: only what is this cache's by name is ever counted or
+    /// removed (`own_files`).
+    chosen: bool,
     /// The names of the files kept, and when the folder was last read for them.
     listed: Arc<Mutex<Option<(Instant, HashSet<std::ffi::OsString>)>>>,
     /// Whose songs these are: the account and the music server (a short hash of them, first
@@ -31,19 +34,23 @@ pub struct SongCache {
 }
 
 impl SongCache {
+    /// The cache in the app's own folder.
     pub fn new(dir: PathBuf) -> SongCache {
-        // Whatever was half-fetched when the app last closed is no use.
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if is_arriving(&entry.path()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        SongCache { dir, listed: Arc::default(), scope: Arc::default() }
+        SongCache::at(dir, false)
     }
 
     /// The cache in a folder the person chose, which may hold files of their own.
     pub fn chosen(dir: PathBuf) -> SongCache {
-        SongCache::new(dir)
+        SongCache::at(dir, true)
+    }
+
+    fn at(dir: PathBuf, chosen: bool) -> SongCache {
+        let cache = SongCache { dir, chosen, listed: Arc::default(), scope: Arc::default() };
+        // Whatever was half-fetched when the app last closed is no use.
+        for (_, path) in cache.own_files().filter(|(_, path)| is_arriving(path)) {
+            let _ = fs::remove_file(path);
+        }
+        cache
     }
 
     /// Whose songs are kept and looked for from now on (`who`: the person's folder, the music
@@ -82,9 +89,9 @@ impl SongCache {
         self.dir.join(format!("{scope}{safe}.{form}.{}", if suffix.is_empty() { "bin" } else { suffix }))
     }
 
-    /// Bytes kept.
+    /// Bytes kept, with what is still arriving.
     pub fn size(&self) -> u64 {
-        crate::config::dir_size(&self.dir)
+        self.own_files().map(|(meta, _)| meta.len()).sum()
     }
 
     /// Bytes in completed copies that a positive limit is allowed to evict.
@@ -93,16 +100,26 @@ impl SongCache {
     }
 
     fn completed_files(&self) -> impl Iterator<Item = (fs::Metadata, PathBuf)> {
-        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|entry| {
+        self.own_files().filter(|(_, path)| !is_arriving(path))
+    }
+
+    /// The files in the folder that are this cache's, by their names. The folder may hold the
+    /// person's own music, or the app's downloads: **nothing else in it is ever counted or
+    /// removed.**
+    fn own_files(&self) -> impl Iterator<Item = (fs::Metadata, PathBuf)> {
+        let chosen = self.chosen;
+        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(move |entry| {
+            if !entry.file_name().to_str().is_some_and(|name| is_own_name(name, chosen)) {
+                return None;
+            }
             let meta = entry.metadata().ok()?;
-            let path = entry.path();
-            (meta.is_file() && !is_arriving(&path)).then_some((meta, path))
+            meta.is_file().then(|| (meta, entry.path()))
         })
     }
 
     pub fn clear(&self) {
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let _ = fs::remove_file(entry.path());
+        for (_, path) in self.own_files() {
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -123,6 +140,20 @@ impl SongCache {
             }
         }
     }
+}
+
+/// Whether `name` is as [`SongCache::file`] makes them: whose it is (12 digits of a hash), the
+/// song's id, the form and the kind of file. Before 0.41.6 there was no telling whose; such a name
+/// (`song.320.mp3`) could be anybody's, so it counts only in the app's own folder. (A download
+/// has no form: `id.mp3`.)
+fn is_own_name(name: &str, chosen: bool) -> bool {
+    let mut parts = name.splitn(3, '.');
+    let (Some(stem), Some(form), Some(kind)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let id = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+    let whose = |text: &str| text.len() == 12 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    !kind.is_empty()
+        && (form == "raw" || (!form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit())))
+        && (stem.split_once('-').is_some_and(|(before, song)| whose(before) && id(song)) || (!chosen && id(stem)))
 }
 
 fn is_arriving(path: &Path) -> bool {
@@ -416,9 +447,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-songcache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("half.fetch"), b"xx").unwrap();
+        fs::write(dir.join("half.raw.fetch"), b"xx").unwrap();
         let cache = SongCache::new(dir.clone());
-        assert!(!dir.join("half.fetch").exists());
+        assert!(!dir.join("half.raw.fetch").exists());
 
         let (a, b, c) = (cache.file("song/a", 0, "flac"), cache.file("song-b", 320, "mp3"), cache.file("c", 0, ""));
         assert_eq!(a.file_name().unwrap(), "song_a.raw.flac");
@@ -430,7 +461,7 @@ mod tests {
             fs::File::options().write(true).open(path).unwrap().set_modified(old + std::time::Duration::from_secs(10 - age)).unwrap();
         }
         assert_eq!(cache.size(), 3000);
-        fs::write(dir.join("another.fetch"), vec![0u8; 2000]).unwrap();
+        fs::write(dir.join("another.raw.fetch"), vec![0u8; 2000]).unwrap();
         assert_eq!(cache.size(), 5000);
         assert_eq!(cache.completed_size(), 3000);
         assert!(ready(&a) && !ready(&dir.join("missing")));
@@ -440,7 +471,7 @@ mod tests {
         // Room for two: the oldest goes, unless it's being kept for playing.
         cache.trim(2000, &HashSet::from([a.clone()]));
         assert!(a.exists() && !b.exists() && c.exists());
-        assert!(dir.join("another.fetch").exists());
+        assert!(dir.join("another.raw.fetch").exists());
         // Played just now, it outlasts the other.
         touch(&a);
         cache.trim(1000, &HashSet::new());
@@ -547,7 +578,7 @@ mod tests {
         assert!(!kept.exists() && !kept.with_extension("fetch").exists() && !kept.with_extension("adopt").exists());
     }
 
-    /// In the app's own folder what 0.40 kept (no account in its name) still makes room.
+    /// In the app's own folder what versions before 0.41.6 kept (no account in its name) still makes room.
     #[test]
     fn the_apps_own_folder_still_gives_up_what_older_versions_kept() {
         let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-own-older")));
