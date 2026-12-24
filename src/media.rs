@@ -29,7 +29,7 @@ pub struct MediaKeys {
 fn icon_file() -> Option<PathBuf> {
     static FILE: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
         let icon = include_bytes!("../assets/app-icon.png");
-        let path = std::env::temp_dir().join("nexus-music-icon.png");
+        let path = std::env::temp_dir().join("nexus-music-1-icon.png");
         let there = std::fs::read(&path).is_ok_and(|bytes| bytes == icon);
         (there || std::fs::write(&path, icon).is_ok()).then_some(path)
     });

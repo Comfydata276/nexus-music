@@ -996,6 +996,94 @@ fn an_entry_that_is_not_in_the_library_is_shown_and_never_asked_for() {
     assert_eq!(rig.lib().playlist, ids(&["shared-song:6f0d2f2e:0b", "alder", "birch"]));
 }
 
+/// Played from the side bar, a card or its menu, a playlist is counted with its entries that
+/// aren't in the library: the row marked is the song's own, and "Date added" of what is missing
+/// stays what it was.
+#[test]
+fn a_playlist_with_a_missing_song_played_from_its_menu_keeps_places_and_dates() {
+    const GONE: &str = "shared-song:6f0d2f2e:81c0a9f8";
+    let rig = Rig::new(&[], &["alder", GONE, "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", GONE, "birch"]);
+    ctl.set_track_sort(0);
+    let dates = || ctl.added.borrow().dates("p", &ctl.page.borrow().songs);
+    // (All there when the list was first seen: no date is known for any.)
+    assert_eq!(dates(), [0, 0, 0]);
+    ctl.open_menu(Target::Playlist { id: "p".into(), name: "Porch".into() }, "Porch", Vec::new(), 0., 0.);
+    ctl.menu_activated("play");
+    rig.until("the playlist plays", |ctl| ctl.playback.borrow().queue.len() == 2);
+    rig.settle();
+    assert_eq!(ctl.playback.borrow().origins, [Some(0), Some(2)]);
+    // Read again: the missing one hadn't gone, so it isn't new.
+    let songs = ctl.page.borrow().songs.clone();
+    ctl.playlist_order("p", &songs);
+    assert_eq!(dates(), [0, 0, 0]);
+
+    // Nothing in it is in the library: said, and what plays goes on.
+    rig.lib().playlist = ids(&[GONE]);
+    ctl.open_menu(Target::Playlist { id: "p".into(), name: "Porch".into() }, "Porch", Vec::new(), 0., 0.);
+    ctl.menu_activated("play");
+    rig.until("said", |_| rig.toast() == "Not in your library");
+    assert_eq!(ctl.playback.borrow().queue.len(), 2);
+}
+
+/// One recording on two albums has one rating, whichever of them it was given on.
+#[test]
+fn a_rating_follows_the_recording() {
+    let rig = Rig::new(&[], &[]);
+    let (one, other) = (song("album-song:12:recording:9b1c"), song("album-song:40:recording:9b1c"));
+    rig.ctl.open_menu(Target::Song { song: one.clone(), playlist: None, upcoming: None, opened_on: None }, "", Vec::new(), 0., 0.);
+    rig.ctl.menu_activated("rate:4");
+    rig.settle();
+    assert_eq!((rig.ctl.rating_of(&one), rig.ctl.rating_of(&other), rig.ctl.rating_of(&song("song:recording:9b1c"))), (4, 4, 4));
+    assert_eq!(rig.ctl.rating_of(&song("song:recording:77aa")), 0);
+}
+
+/// A server that has been asked for too much at once (429) is there: the app isn't offline, what
+/// is pressed waits as long as the server says and then goes, and so does the song playing.
+#[test]
+fn too_much_asked_for_at_once_is_waited_out_and_is_not_out_of_reach() {
+    use std::io::Write;
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (rated, open) = (Arc::new(Mutex::new(0)), over.clone());
+    let count = rated.clone();
+    let address = fake::server(move |target, _, stream| {
+        if !open.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 780\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if target.starts_with("/rest/setRating") { *count.lock().unwrap() += 1; }
+        fake::ok(stream, "");
+    });
+    ctl.set_test_client(Client::new(&address, "fixture", "fixture"));
+    let app = ctl.ui.global::<ui::App>();
+    ctl.submit(crate::offline::Pending::Rating { id: "alder".into(), rating: 3 }, |_, _| panic!("refused"));
+    rig.until("held", |ctl| ctl.pending.borrow().len() == 1);
+    assert!(!app.get_offline() && ctl.busy_timer.running() && !ctl.reconnect_timer.running());
+    // The look once a minute finds the same.
+    ctl.check_server();
+    rig.settle();
+    assert!(!app.get_offline());
+
+    // The song playing: said as what it is, at once, and it waits where it is.
+    ctl.play_songs(vec![song("alder")], 0, "", crate::playback::Asked::Song);
+    let token = ctl.playback.borrow().current_token;
+    ctl.on_engine_event(crate::audio::engine::Event::Failed {
+        token, message: "HTTP status 429.".into(), unsupported: false, network: true, silent: false, shape: crate::diagnostics::FaultShape::Connection,
+    });
+    assert_eq!(rig.toast(), "Your music server has been asked for too much at once. The music will carry on in 13 minutes.");
+    assert!(!app.get_offline() && ctl.waits_for_server() && !ctl.retry_timer.running());
+
+    // The wait is over (the timer's own call): both go.
+    over.store(true, std::sync::atomic::Ordering::SeqCst);
+    ctl.busy_over();
+    assert!(!ctl.waits_for_server());
+    rig.until("the rating sent", |ctl| *rated.lock().unwrap() == 1 && ctl.pending.borrow().is_empty());
+    assert!(!app.get_offline());
+}
+
 /// A playlist the server makes by itself is played, queued and downloaded like any other;
 /// nothing offers to change it, and what is tried all the same is said and not sent.
 #[test]

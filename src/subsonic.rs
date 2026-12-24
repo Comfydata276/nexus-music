@@ -57,6 +57,11 @@ fn in_minutes(seconds: u64) -> String {
     }
 }
 
+/// What is said when a song stops for the server's wait.
+pub fn song_waits(seconds: u64) -> String {
+    format!("Your music server has been asked for too much at once. The music will carry on {}.", in_minutes(seconds))
+}
+
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

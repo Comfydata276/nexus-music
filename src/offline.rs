@@ -130,11 +130,13 @@ struct Sent {
     kept: Vec<Pending>,
     /// The server stopped answering part-way.
     lost_touch: bool,
+    /// The server is there, and does nothing more for a while (429).
+    busy: bool,
 }
 
 /// Sends held changes in order, keeping every one the server hasn't dealt with.
 fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>) -> Sent {
-    let mut sent = Sent { done: 0, kept: Vec::new(), lost_touch: false };
+    let mut sent = Sent { done: 0, kept: Vec::new(), lost_touch: false, busy: false };
     // Things with a change that was kept: later changes to them wait behind it.
     let mut held: Vec<&str> = Vec::new();
     let mut strange = 0;
@@ -166,6 +168,12 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
                 sent.done += 1;
                 sent.kept.extend_from_slice(&waiting[index + 1..]);
                 sent.lost_touch = true;
+                break;
+            }
+            // Asked for too much at once: this one and the rest wait as long as it says.
+            Err(ApiError::Busy(_)) => {
+                sent.kept.extend_from_slice(&waiting[index..]);
+                sent.busy = true;
                 break;
             }
             // No server to speak of: this one and the rest wait.
@@ -246,11 +254,11 @@ impl Controller {
                 }
                 // It couldn't be asked: no connection, or a proxy answering in its place.
                 // (An answer from the network: in passing.)
-                Err(_) => {
+                Err(error) => {
                     settled(ctl);
                     ctl.pending.borrow_mut().push(change);
                     ctl.save_pending(Durable::InPassing);
-                    ctl.set_unreachable(true);
+                    ctl.lost_touch(&error);
                 }
             },
         );
@@ -288,6 +296,9 @@ impl Controller {
                 ctl.save_pending(Durable::InPassing);
                 if sent.lost_touch && ctl.client().is_some() {
                     ctl.set_unreachable(true);
+                }
+                if sent.busy {
+                    ctl.wait_while_busy();
                 }
             });
         });
@@ -423,6 +434,35 @@ impl Controller {
         }
     }
 
+    /// What was asked didn't come, for `error`. A server that has been asked for too much at once
+    /// (429) is there all the same: the app isn't offline, and what is held goes when the
+    /// server's wait is over.
+    pub(crate) fn lost_touch(self: &Rc<Self>, error: &ApiError) {
+        if matches!(error, ApiError::Busy(_)) {
+            self.set_unreachable(false);
+            self.wait_while_busy();
+        } else {
+            self.set_unreachable(true);
+        }
+    }
+
+    /// Once the server's wait is over, sends what is held and carries on with a song that waits.
+    pub(crate) fn wait_while_busy(self: &Rc<Self>) {
+        if self.busy_timer.running() {
+            return;
+        }
+        let left = self.client().and_then(|client| client.busy_for()).unwrap_or_default();
+        self.busy_timer.start(slint::TimerMode::SingleShot, left + Duration::from_millis(500), || {
+            with(|ctl| ctl.busy_over());
+        });
+    }
+
+    pub(crate) fn busy_over(self: &Rc<Self>) {
+        if self.client().is_some() && !self.is_offline() {
+            self.came_online();
+        }
+    }
+
     /// Each outstanding ping holds one reference until its reply is handled or dropped.
     /// A replacement window can reuse the turn number, but never this window's reference.
     pub(crate) fn ping_music(&self, done: impl FnOnce(&Rc<Self>, ApiResult<crate::subsonic::ServerInfo>) + Send + 'static) {
@@ -453,7 +493,7 @@ impl Controller {
                 // design 6.3), and what is on this PC plays meanwhile.
                 Err(error) => {
                     crate::diagnostics::music_connection_failed(&error);
-                    ctl.set_unreachable(true);
+                    ctl.lost_touch(&error);
                 }
             },
         );
@@ -471,7 +511,7 @@ impl Controller {
                 && !ctl.is_offline() && ctl.client().is_some_and(|current| current.is(&client))
             {
                 crate::diagnostics::music_connection_failed(&error);
-                ctl.set_unreachable(true);
+                ctl.lost_touch(&error);
             }
         });
     }
@@ -590,6 +630,9 @@ mod tests {
         // A sign-in the server no longer accepts refuses nothing in particular: all of it waits.
         let sent = send_all(&waiting, |_| Err(ApiError::Server { code: 40, message: "wrong password".into() }));
         assert_eq!((sent.done, sent.kept.len(), sent.lost_touch), (0, 4, true));
+        // Asked for too much at once: they wait, and the server isn't out of reach.
+        let sent = send_all(&waiting, |change| if change.id() == "b" { Err(ApiError::Busy(60)) } else { Ok(()) });
+        assert_eq!((sent.done, ids(&sent.kept), sent.lost_touch, sent.busy), (1, vec!["b", "c", "d"], false, true));
     }
 
     #[test]

@@ -1973,6 +1973,10 @@ impl Controller {
         const WAITS: [u64; 4] = [1, 2, 4, 8];
         let player = self.ui.global::<ui::Player>();
         player.set_reconnecting(true);
+        // Asked for too much at once (429): the server is there, and says how long it does nothing.
+        if song.radio_url.is_empty() && let Some(left) = self.client().and_then(|client| client.busy_for()) {
+            return self.wait_for_the_server(left);
+        }
         // Asked for under a login that has since been renewed (it missed the renewal's edge):
         // asked for again at once, once, under the current one (W7c item 4).
         if attempt == 0 && self.renewed_since(self.playback.borrow().opened_with) {
@@ -1996,6 +2000,7 @@ impl Controller {
                 }
                 match answer {
                     Ok(_) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape),
+                    Err(ApiError::Busy(seconds)) => ctl.wait_for_the_server(Duration::from_secs(seconds)),
                     Err(error) => {
                         diagnostics::music_connection_failed(&error);
                         ctl.playback.borrow_mut().waiting_for_server = true;
@@ -2005,6 +2010,18 @@ impl Controller {
                 }
             },
         );
+    }
+
+    /// The song waits where it is until the server's own wait is over (`resume_waiting`).
+    fn wait_for_the_server(self: &Rc<Self>, left: Duration) {
+        self.playback.borrow_mut().waiting_for_server = true;
+        self.wait_while_busy();
+        self.toast(crate::subsonic::song_waits(left.as_secs()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_for_server(&self) -> bool {
+        self.playback.borrow().waiting_for_server
     }
 
     /// Asks for the current song's stream again, from where it had got to.
@@ -3666,6 +3683,8 @@ impl Controller {
 /// long it will be, so one that ends well short of this was cut off, and isn't kept.
 pub fn least_bytes(song: &Song, bitrate: u32) -> u64 {
     let rate = if song.bit_rate > 0 { bitrate.min(song.bit_rate) } else { bitrate };
+    // An MP3 of 24 kHz or less can't be over 160 kbps, whatever was asked for.
+    let rate = if (1..=24_000).contains(&song.sampling_rate) { rate.min(160) } else { rate };
     song.duration as u64 * rate as u64 * 125 * 4 / 5
 }
 
@@ -3769,6 +3788,15 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
+    }
+
+    /// An MP3 made from a file of 24 kHz or less stops at 160 kbps: whole at that, not cut short.
+    #[test]
+    fn a_conversion_of_a_low_sample_rate_is_whole_at_the_formats_own_limit() {
+        let song = |sampling_rate| Song { duration: 100, sampling_rate, ..Song::default() };
+        for (sampling_rate, bitrate, rate) in [(22_050, 320, 160), (24_000, 256, 160), (24_000, 128, 128), (32_000, 320, 320), (44_100, 320, 320), (0, 320, 320)] {
+            assert_eq!(least_bytes(&song(sampling_rate), bitrate), 100 * rate * 100, "{sampling_rate} Hz at {bitrate}");
+        }
     }
 
     /// One rule for playing and downloading (the contract, 2.3): the file itself whenever its bit

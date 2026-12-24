@@ -705,6 +705,8 @@ pub struct Controller {
     /// "Try again" from the offline chip is asking the server now (W27).
     pub retrying: Cell<bool>,
     pub reconnect_timer: slint::Timer,
+    /// Runs out when the music server's own wait does (`wait_while_busy`).
+    pub busy_timer: slint::Timer,
     /// Music checks in this account turn, and the earliest next check prompted by a failed page.
     pub server_checks: RefCell<std::sync::Arc<()>>,
     pub gateway_check_after_ms: Cell<u64>,
@@ -942,6 +944,7 @@ impl Controller {
             page_away: RefCell::new("Can't reach your server.".into()),
             retrying: Cell::new(false),
             reconnect_timer: slint::Timer::default(),
+            busy_timer: slint::Timer::default(),
             server_checks: RefCell::default(),
             gateway_check_after_ms: Cell::new(0),
             retry_timer: slint::Timer::default(),
@@ -2235,6 +2238,7 @@ impl Controller {
             // A failed check for the outgoing music account is not a check for this one.
             self.unreachable.set(false);
             self.reconnect_timer.stop();
+            self.busy_timer.stop();
         }
         self.enter(client, None, fresh_sign_in);
         if fresh_sign_in {
@@ -4026,8 +4030,9 @@ impl Controller {
                 }
             };
             if matches!(route, Route::Artist(_)) && page.local {
+                let busy = client.busy_for().is_some();
                 post(move |ctl| {
-                    if !ctl.settings.borrow().offline {
+                    if !busy && !ctl.settings.borrow().offline {
                         ctl.set_unreachable(true);
                     }
                     if !shown && ctl.nav.borrow().generation == generation {

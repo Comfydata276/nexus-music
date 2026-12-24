@@ -245,6 +245,11 @@ impl Controller {
                         ctl.set_unreachable(false);
                         ctl.came_online();
                     }
+                    // It is there, and does nothing more for a while: said as that.
+                    Err(error @ crate::subsonic::ApiError::Busy(_)) => {
+                        ctl.lost_touch(&error);
+                        ctl.toast(error.to_string());
+                    }
                     Err(error) => {
                         crate::diagnostics::music_connection_failed(&error);
                         ctl.set_unreachable(true);
@@ -290,7 +295,8 @@ impl Controller {
 
     /// The user's rating for a song, 0 to 5, counting changes made in this session.
     pub fn rating_of(&self, song: &Song) -> u8 {
-        self.ratings.borrow().get(&song.id).copied().unwrap_or(song.user_rating)
+        // (By recording, as the hearts: one song on two albums has one rating.)
+        self.ratings.borrow().get(&*crate::ids::recording(&song.id)).copied().unwrap_or(song.user_rating)
     }
 
     fn song_menu(&self, song: Song, playlist: Option<(String, (String, usize))>, upcoming: Option<usize>, x: f32, y: f32) {
@@ -604,8 +610,8 @@ impl Controller {
     /// Saves a song's rating on the server; 0 clears it.
     fn rate_song(self: &Rc<Self>, song: &Song, rating: u8) {
         let previous = self.rating_of(song);
-        self.ratings.borrow_mut().insert(song.id.clone(), rating);
-        let undo = song.id.clone();
+        let undo = crate::ids::recording(&song.id).into_owned();
+        self.ratings.borrow_mut().insert(undo.clone(), rating);
         self.toast(match rating {
             0 => "Rating removed".to_string(),
             1 => "Rated 1 star".to_string(),
@@ -677,6 +683,17 @@ impl Controller {
         then: impl FnOnce(&Rc<Controller>, Vec<Song>) + Send + 'static,
         otherwise: impl FnOnce(&Rc<Controller>) + Send + 'static,
     ) {
+        self.with_songs_of(target, false, then, otherwise);
+    }
+
+    /// `with_songs_or`; `whole` leaves in the entries that stand for no song of the library.
+    fn with_songs_of(
+        self: &Rc<Self>,
+        target: Target,
+        whole: bool,
+        then: impl FnOnce(&Rc<Controller>, Vec<Song>) + Send + 'static,
+        otherwise: impl FnOnce(&Rc<Controller>) + Send + 'static,
+    ) {
         type Then = Box<dyn FnOnce(&Rc<Controller>, Vec<Song>) + Send>;
         type Otherwise = Box<dyn FnOnce(&Rc<Controller>) + Send>;
         let finish = |ctl: &Rc<Controller>, result: crate::subsonic::ApiResult<Vec<Song>>, then: Then, otherwise: Otherwise| match result {
@@ -690,12 +707,14 @@ impl Controller {
                 ctl.toast(e.to_string())
             }
         };
-        // Whatever is asked of them, entries with no song of the library behind them are left out.
+        // Whatever is asked of them, entries with no song of the library behind them are left out;
+        // but for a playlist to be played, whose rows are counted with them (`play_songs` passes
+        // over them, and says so when there is nothing else).
         let then: Then = Box::new(then);
         let otherwise: Otherwise = Box::new(otherwise);
         let finish = move |ctl: &Rc<Controller>, result: crate::subsonic::ApiResult<Vec<Song>>, then: Then, otherwise: Otherwise| {
             let listed = result.as_ref().is_ok_and(|songs| !songs.is_empty());
-            let result = result.map(crate::ids::in_library);
+            let result = if whole { result } else { result.map(crate::ids::in_library) };
             if listed && result.as_ref().is_ok_and(Vec::is_empty) {
                 otherwise(ctl);
                 return ctl.toast(crate::ids::NOT_IN_LIBRARY);
@@ -1922,8 +1941,9 @@ impl Controller {
         let choice = self.link_choice();
         // One song from its menu is that song, and not a list with one in it (a Jam knows them apart).
         let asked = if matches!(target, Target::Song { .. }) { Asked::Song } else { Asked::List };
-        self.with_songs_or(
+        self.with_songs_of(
             target,
+            playlist.is_some(),
             move |ctl, all| {
                 if !ctl.link_choice_done(choice) {
                     return;

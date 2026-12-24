@@ -198,7 +198,9 @@ impl Ahead {
                     }
                 };
                 halt.store(false, Ordering::Relaxed);
-                if !ready(&next.path) {
+                // (While the server does nothing more for a while it isn't asked; what is wanted
+                // is named again every few seconds.)
+                if !ready(&next.path) && next.client.busy_for().is_none() {
                     fetch(&next, &halt);
                 }
             }
