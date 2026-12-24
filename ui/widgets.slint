@@ -69,6 +69,11 @@ export component Icon inherits Image {
     accessible-role: none;
 }
 
+// How wide the window is that a button's name comes up in: each window writes its own.
+export global Names {
+    in-out property <length> room;
+}
+
 export component IconButton inherits Rectangle {
     in property <image> icon;
     in property <length> icon-size: 18px;
@@ -131,18 +136,26 @@ export component IconButton inherits Rectangle {
         tint: root.active ? Theme.accent-bright : touch.has-hover ? root.hover-tint : root.tint;
     }
 
+    // Slint measures a tooltip once, as it comes up. A button whose name changes under the pointer
+    // ("Repeat", pressed: "Repeat one") had the longer name run over the edge of its box. So the
+    // box is drawn as wide as the name of the moment, never narrower than it came up, and moved
+    // left as far as the window's edge asks: never further than the button leaves room for.
+    property <length> name-left: self.absolute-position.x;
     if root.label != "": Tooltip {
         Rectangle {
-            background: Theme.overlay;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: Theme.line;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                padding-top: 6px;
-                padding-bottom: 6px;
-                Text {
+            preferred-width: name.preferred-width + 20px;
+            preferred-height: name.preferred-height + 12px;
+            Rectangle {
+                x: Names.room <= 0px ? 0px
+                    : min(0px, Names.room - self.width - clamp(root.name-left + root.width, 0px, max(0px, Names.room - parent.width)));
+                y: 0px;
+                width: max(parent.width, name.preferred-width + 20px);
+                height: parent.height;
+                background: Theme.overlay;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.line;
+                name := Text {
                     text: root.label;
                     color: Theme.text;
                     font-size: 12px;

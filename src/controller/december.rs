@@ -203,6 +203,12 @@ fn content(page: &Content, announcement: &str) -> ui::DecemberPage {
             }
             Block::List(list) => ui::DecemberBlock {
                 songs: list.section == ListSection::Songs,
+                kind: match list.section {
+                    ListSection::Songs | ListSection::Albums => ui::CardKind::Album,
+                    ListSection::Artists => ui::CardKind::Artist,
+                    ListSection::Genres => ui::CardKind::Genre,
+                    ListSection::Playlists => ui::CardKind::Playlist,
+                },
                 heading: list.heading.as_str().into(), summary: optional(&list.summary),
                 note: list.note.as_str().into(), notes: lines(&list.footnotes),
                 rows: model(list.rows.iter().map(|row| {

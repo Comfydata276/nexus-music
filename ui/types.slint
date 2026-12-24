@@ -110,7 +110,8 @@ export struct DecemberSeries {
 }
 
 export struct DecemberBlock {
-    songs: bool,
+    // Of a list: its songs, or what else it is of (the icon where a row has no picture).
+    songs: bool, kind: CardKind,
     slot: int, heading: string, spoken: string,
     song: string, artist: string, album: string, playlist: string, time: string,
     figures: [DecemberFigure],

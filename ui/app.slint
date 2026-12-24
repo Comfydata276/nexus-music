@@ -9,7 +9,7 @@ import "fonts/BricolageGrotesque-ExtraBold.ttf";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Drag, Held, App, PressedIn, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, RequestQueueRow } from "types.slint";
-import { PageStatus, IconButton } from "widgets.slint";
+import { PageStatus, IconButton, Names } from "widgets.slint";
 import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStrip, KeyHome, PlayerBar, SearchOverlay } from "chrome.slint";
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay, HeldOverlay } from "overlays.slint";
@@ -83,6 +83,8 @@ export component Tray inherits SystemTrayIcon {
 // top of other apps. It's a window of its own, told what to show by the app (it doesn't share
 // the main window's `Player`).
 export component MiniPlayer inherits Window {
+    init => { Names.room = self.width; }
+    changed width => { Names.room = self.width; }
     in property <string> song;
     in property <string> artist;
     in property <string> steering;
@@ -331,6 +333,8 @@ export component MiniPlayer inherits Window {
 }
 
 export component MainWindow inherits Window {
+    init => { Names.room = self.width; }
+    changed width => { Names.room = self.width; }
     title: self.named;
     out property <string> named: self.guest-in ? (Guest.has-song ? Guest.title + " - " + Guest.artist : Guest.strip)
         : Player.has-track ? Player.track.title + " - " + Player.track.artist : "Nexus Music";

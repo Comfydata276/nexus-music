@@ -1,7 +1,8 @@
 // One page inside StackPage's scroll view. All wording and section order come from core.
 import { Theme } from "theme.slint";
-import { App, View, DecemberBlock, DecemberFigure, DecemberRow, HabitBar } from "types.slint";
+import { App, View, CardKind, DecemberBlock, DecemberFigure, DecemberRow, HabitBar } from "types.slint";
 import { HabitPlot } from "habits.slint";
+import { Icons } from "icons.slint";
 import { Cover, TextButton, TrackRow } from "widgets.slint";
 
 component Note inherits Text {
@@ -70,6 +71,7 @@ component RankedRow inherits Rectangle {
     in property <DecemberRow> item;
     in property <int> index;
     in property <bool> songs;
+    in property <CardKind> kind;
     property <bool> song: root.item.track.id != "";
     callback activate();
     callback keys-gained();
@@ -86,9 +88,14 @@ component RankedRow inherits Rectangle {
         spacing: root.songs ? 16px : 10px;
         Rectangle {
             width: root.songs ? 40px : 32px;
-            if root.item.art != "": Cover {
+            // Without a picture too (gone from the library, or a genre), as in every other list.
+            if root.item.name != "": Cover {
                 y: (parent.height - self.height) / 2;
-                width: 32px; height: 32px; art: root.item.art;
+                width: parent.width; height: self.width; art: root.item.art;
+                placeholder: root.songs ? Icons.music
+                    : root.kind == CardKind.artist ? Icons.user-round
+                    : root.kind == CardKind.genre ? Icons.tags
+                    : root.kind == CardKind.playlist ? Icons.list-music : Icons.disc-3;
             }
         }
         VerticalLayout {
@@ -271,6 +278,7 @@ export component DecemberContent inherits VerticalLayout {
             item: root.populated ? item : root.empty-row;
             index: index;
             songs: section.songs;
+            kind: section.kind;
             activate => { View.december-activate(section.slot, index); }
             keys-gained => { root.reveal(self.absolute-position.y, self.absolute-position.y + self.height); }
         }
