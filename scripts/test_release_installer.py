@@ -68,6 +68,7 @@ class PutInPlaceWhole(unittest.TestCase):
         given_up = next(at for at, line in enumerate(body) if at > put and line == "Abort")
         said = min(at for at, line in enumerate(body) if re.match(r"(WriteRegStr|WriteUninstaller|CreateShortcut)\b", line))
         self.assertEqual(cleared + 1, written)
+        self.assertRegex(body[cleared - 1], rf"^Delete .*{NEW}", "one left from before is never taken for this one")
         self.assertRegex(body[written + 1], r"^(IfErrors|\$\{If\} \$\{Errors\})")
         self.assertTrue(written < put < given_up < said, (written, put, given_up, said))
 

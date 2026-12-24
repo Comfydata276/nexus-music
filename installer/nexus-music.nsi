@@ -165,7 +165,9 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   ; Never over the program itself: see PutInPlace. A full disk ends the install in File, a file
-  ; that can't be made sets the error flag; either way the version there before is untouched.
+  ; that can't be made sets the error flag; either way the version there before is untouched. One
+  ; left by an install that was cut short goes first, so it is never taken for this one.
+  Delete "$INSTDIR\${APP_EXE}.new"
   ClearErrors
   File "/oname=${APP_EXE}.new" "../target/x86_64-pc-windows-msvc/release/nexus-music.exe"
   ${If} ${Errors}
