@@ -35,7 +35,7 @@ fn lyric_search_only_runs_on_an_eligible_copy() {
 fn lyric_search_reprojects_after_outside_updates_without_mutating_the_original() {
     let mut original = PageData {
         songs: ["a", "b", "c", "d", "e"].map(song).to_vec(),
-        outside_search: Some(Default::default()), ..Default::default()
+        beyond: Some(Default::default()), ..Default::default()
     };
     let hits = found();
     for note in ["Looking for more matches…", "Outside is ready"] {

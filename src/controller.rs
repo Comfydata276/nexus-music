@@ -6532,7 +6532,7 @@ fn outside_search_window_deadline_replaces_the_spinner_even_without_a_worker() {
     searches.started(&key, 7);
     drop(searches);
     let page = PageData {
-        context: "“Lost answer”".into(), outside_search: Some(Default::default()),
+        context: "“Lost answer”".into(), beyond: Some(Default::default()),
         offers_note: "Looking for more matches…".into(), ..Default::default()
     };
     ctl.remember(&key, Instant::now(), page.clone());

@@ -197,7 +197,7 @@ fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do()
     let page = beyond_page(&requests, &line);
     assert_eq!(page.songs.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Isobar", "Gone", "Fog", "Dew", "Tide"]);
     assert_eq!(page.asked_sections, ["Arrived", "", "On their way (2)", "", "Couldn't get (1)"]);
-    assert_eq!(page.songs[2].artist, "Brindle Hollow • Downloading");
+    assert_eq!((page.songs[2].artist.as_str(), &page.song_notes[1..3]), ("Brindle Hollow", &["In your library".to_owned(), "Downloading".to_owned()][..]));
     assert_eq!((page.asked[0].own.clone(), page.asked[1].own.clone()), (Some(recording(1)), None), "no button before this PC's copy has it");
     assert_eq!((page.asked[4].may_take_back, page.asked[4].may_try_again), (true, true));
     assert!(requests.change(page.asked[4].row));
@@ -206,7 +206,7 @@ fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do()
 }
 
 fn beyond_page(known: &Known, line: &dyn Fn(&Row) -> String) -> PageData {
-    requests(known, 2_000, Some(&index()), line).unwrap()
+    requests(known, 2_000, false, Some(&index()), line).unwrap()
 }
 
 #[test]
@@ -214,7 +214,18 @@ fn nothing_asked_for_is_said_once_it_is_known() {
     let mut fresh = Known::default();
     fresh.select(ON);
     let line = |_: &Row| String::new();
-    assert!(requests(&fresh, 0, None, line).is_none());
-    assert_eq!(requests(&known(Vec::new()), 0, None, line).unwrap().empty, NOTHING_ASKED);
+    assert!(requests(&fresh, 0, false, None, line).is_none());
+    assert_eq!(requests(&known(Vec::new()), 0, false, None, line).unwrap().empty, NOTHING_ASKED);
     assert_eq!((entry(0), entry(3)), ("Requests".to_owned(), "Requests (3)".to_owned()));
+}
+
+#[test]
+fn four_of_what_has_arrived_are_listed_until_all_are_wanted() {
+    let rows = (1..=6).rev().map(|n| row(n, What::Song(song(n, &format!("Song {n}")).song), State::Here)).collect();
+    let known = known(rows);
+    let line = |_: &Row| String::new();
+    let page = requests(&known, 2_000, false, None, line).unwrap();
+    assert_eq!((page.songs.len(), page.more_arrived, page.songs[0].title.as_str()), (4, true, "Song 6"));
+    let page = requests(&known, 2_000, true, None, line).unwrap();
+    assert_eq!((page.songs.len(), page.more_arrived), (6, false));
 }
